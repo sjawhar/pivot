@@ -24,8 +24,6 @@ if TYPE_CHECKING:
     import pathlib
     from collections.abc import Iterator
 
-    from anyio.abc import SocketListener, SocketStream, TaskGroup
-
 _MAX_MESSAGE_SIZE = 1024 * 1024
 _MAX_VERSION = 2**63 - 1
 _STOP_BACKSTOP_S = 2.0
@@ -64,7 +62,7 @@ class VersionedEvent(TypedDict):
 
 
 class _HeldReply(TypedDict):
-    connection: SocketStream
+    connection: anyio.abc.SocketStream
     payload: bytes
     released: anyio.Event
 
@@ -73,8 +71,8 @@ class FakeRpcServer:
     """Configurable JSON-RPC replies, arrival tracking, and readiness-driven socket teardown."""
 
     _socket_path: pathlib.Path | None
-    _listener: SocketListener | None
-    _task_group: TaskGroup | None
+    _listener: anyio.abc.SocketListener | None
+    _task_group: anyio.abc.TaskGroup | None
     _committed: list[str]
     _failed: list[str]
     _stages: list[str]
@@ -93,7 +91,7 @@ class FakeRpcServer:
     _diff_results: dict[str, dict[str, object]]
 
     _task: asyncio.Task[None] | None
-    _connections: set[SocketStream]
+    _connections: set[anyio.abc.SocketStream]
     _socket_scopes: set[anyio.CancelScope]
     _wake: anyio.Event | None
     _arrived: anyio.Event | None
@@ -289,7 +287,7 @@ class FakeRpcServer:
 
     async def _serve(
         self,
-        listener: SocketListener,
+        listener: anyio.abc.SocketListener,
         wake: anyio.Event,
         reserve: BinaryIO,
         bound: os.stat_result,
@@ -300,7 +298,7 @@ class FakeRpcServer:
                     async with anyio.create_task_group() as tg:
                         self._task_group = tg
                         while not self._stopping:
-                            conn: SocketStream | None = None
+                            conn: anyio.abc.SocketStream | None = None
                             with self._socket_scope():
                                 if await unix_socket.wait_for_connection(listener, wake):
                                     conn = await listener.accept()
@@ -315,7 +313,7 @@ class FakeRpcServer:
                     assert path is not None
                     unix_socket.cleanup_listener(listener, path, bound, reserve)
 
-    async def _handle_connection(self, conn: SocketStream) -> None:
+    async def _handle_connection(self, conn: anyio.abc.SocketStream) -> None:
         try:
             await self._process_requests(conn)
         except Exception:
@@ -330,7 +328,7 @@ class FakeRpcServer:
             await conn.aclose()
             self._connections.discard(conn)
 
-    async def _receive(self, conn: SocketStream, max_bytes: int) -> bytes:
+    async def _receive(self, conn: anyio.abc.SocketStream, max_bytes: int) -> bytes:
         if self._stopping:
             return b""
         chunk = b""
@@ -338,12 +336,12 @@ class FakeRpcServer:
             chunk = await conn.receive(max_bytes)
         return chunk
 
-    async def _send(self, conn: SocketStream, payload: bytes) -> None:
+    async def _send(self, conn: anyio.abc.SocketStream, payload: bytes) -> None:
         if not self._stopping:
             with self._socket_scope():
                 await conn.send(payload)
 
-    async def _hold(self, conn: SocketStream, payload: bytes) -> None:
+    async def _hold(self, conn: anyio.abc.SocketStream, payload: bytes) -> None:
         held = _HeldReply(connection=conn, payload=payload, released=anyio.Event())
         self._held.append(held)
         try:
@@ -351,7 +349,7 @@ class FakeRpcServer:
         finally:
             self._held = [item for item in self._held if item is not held]
 
-    async def _process_requests(self, conn: SocketStream) -> None:
+    async def _process_requests(self, conn: anyio.abc.SocketStream) -> None:
         buffer: bytes = b""
         while True:
             if len(buffer) >= _MAX_MESSAGE_SIZE:

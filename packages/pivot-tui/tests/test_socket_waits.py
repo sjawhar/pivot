@@ -19,7 +19,7 @@ from pivot_tui.testing import socket_waits
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from types import ModuleType
 
 
@@ -204,13 +204,31 @@ async def _helper_wait_for_thread(event: threading.Event) -> None:
     assert await anyio.to_thread.run_sync(event.wait, 5), "the other loop must reach its barrier"
 
 
+async def _helper_exit_at_once(*_unused: object) -> None:
+    """Leave this loop's recorder first, while the other loop's recorder still records."""
+
+
+async def _helper_thread_receives_after_the_app_exits(
+    path: pathlib.Path, app_exited: threading.Event
+) -> None:
+    await _helper_wait_for_thread(app_exited)
+    await _helper_receive_data(path.with_suffix(".after.sock"), b"thread-after")
+
+
+async def _helper_app_receives_after_the_thread_exits(
+    path: pathlib.Path, worker: asyncio.Task[socket_waits.SocketWaits]
+) -> None:
+    await worker
+    await _helper_receive_data(path / "app-after.sock", b"app-after")
+
+
 async def _helper_overlapping_thread(
     path: pathlib.Path,
     ready: threading.Event,
     observed: threading.Event,
     app_observed: threading.Event,
     app_exited: threading.Event,
-    exits_first: bool,
+    tail: Callable[[pathlib.Path, threading.Event], Awaitable[None]],
 ) -> socket_waits.SocketWaits:
     with anyio.fail_after(10):
         loop = asyncio.get_running_loop()
@@ -220,9 +238,7 @@ async def _helper_overlapping_thread(
             await _helper_receive_data(path, b"thread-overlap")
             observed.set()
             await _helper_wait_for_thread(app_observed)
-            if not exits_first:
-                await _helper_wait_for_thread(app_exited)
-                await _helper_receive_data(path.with_suffix(".after.sock"), b"thread-after")
+            await tail(path, app_exited)
             cycle = await _helper_cyclic_failure()
             del cycle
         assert loop.get_exception_handler() is previous, "the thread's handler must be restored"
@@ -231,14 +247,30 @@ async def _helper_overlapping_thread(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "thread_exits_first",
+    ("app_tail", "thread_tail", "expected_app", "expected_thread"),
     [
-        pytest.param(False, id="app-exits-first"),
-        pytest.param(True, id="thread-exits-first"),
+        pytest.param(
+            _helper_exit_at_once,
+            _helper_thread_receives_after_the_app_exits,
+            [b"app-before", b"app-overlap"],
+            [b"thread-overlap", b"thread-after"],
+            id="app-exits-first",
+        ),
+        pytest.param(
+            _helper_app_receives_after_the_thread_exits,
+            _helper_exit_at_once,
+            [b"app-before", b"app-overlap", b"app-after"],
+            [b"thread-overlap"],
+            id="thread-exits-first",
+        ),
     ],
 )
 async def test_overlapping_recorders_own_their_loops_and_restore_all_methods(
-    tmp_path: pathlib.Path, thread_exits_first: bool
+    tmp_path: pathlib.Path,
+    app_tail: Callable[[pathlib.Path, asyncio.Task[socket_waits.SocketWaits]], Awaitable[None]],
+    thread_tail: Callable[[pathlib.Path, threading.Event], Awaitable[None]],
+    expected_app: list[bytes],
+    expected_thread: list[bytes],
 ) -> None:
     with anyio.fail_after(10):
         originals = _helper_socket_methods()
@@ -261,7 +293,7 @@ async def test_overlapping_recorders_own_their_loops_and_restore_all_methods(
                         observed,
                         app_observed,
                         app_exited,
-                        thread_exits_first,
+                        thread_tail,
                     ),
                 )
             )
@@ -270,9 +302,7 @@ async def test_overlapping_recorders_own_their_loops_and_restore_all_methods(
                 await _helper_receive_data(tmp_path / "app-overlap.sock", b"app-overlap")
                 await _helper_wait_for_thread(observed)
                 app_observed.set()
-                if thread_exits_first:
-                    await worker
-                    await _helper_receive_data(tmp_path / "app-after.sock", b"app-after")
+                await app_tail(tmp_path, worker)
                 cycle = await _helper_cyclic_failure()
                 del cycle
             finally:
@@ -285,12 +315,6 @@ async def test_overlapping_recorders_own_their_loops_and_restore_all_methods(
             current is original
             for current, original in zip(_helper_socket_methods(), originals, strict=True)
         ), "every original socket method and listener helper must be restored"
-        expected_app = [b"app-before", b"app-overlap"]
-        expected_thread = [b"thread-overlap"]
-        if thread_exits_first:
-            expected_app.append(b"app-after")
-        else:
-            expected_thread.append(b"thread-after")
         for waits, expected in ((app_waits, expected_app), (thread_waits, expected_thread)):
             assert [
                 ending["data"] for ending in waits.endings if ending["op"] == "receive"
@@ -307,11 +331,14 @@ async def test_overlapping_recorders_own_their_loops_and_restore_all_methods(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "first_to_exit",
-    [pytest.param(0, id="first-exits-first"), pytest.param(1, id="second-exits-first")],
+    ("first_to_exit", "expected"),
+    [
+        pytest.param(0, ([b"both"], [b"both", b"remaining"]), id="first-exits-first"),
+        pytest.param(1, ([b"both", b"remaining"], [b"both"]), id="second-exits-first"),
+    ],
 )
 async def test_recorders_on_one_loop_restore_its_handler_only_after_the_last_exit(
-    tmp_path: pathlib.Path, first_to_exit: int
+    tmp_path: pathlib.Path, first_to_exit: int, expected: tuple[list[bytes], list[bytes]]
 ) -> None:
     with anyio.fail_after(10):
         loop = asyncio.get_running_loop()
@@ -333,22 +360,8 @@ async def test_recorders_on_one_loop_restore_its_handler_only_after_the_last_exi
             current is original
             for current, original in zip(_helper_socket_methods(), originals, strict=True)
         ), "the last recorder must restore every original socket method and helper"
-        for index, waits in enumerate(recorders):
-            expected = [b"both"] if index == first_to_exit else [b"both", b"remaining"]
+        for waits, received in zip(recorders, expected, strict=True):
             assert [
                 ending["data"] for ending in waits.endings if ending["op"] == "receive"
-            ] == expected, "only active recorders must observe each receive"
+            ] == received, "only active recorders must observe each receive"
             waits.assert_clean()
-
-
-@pytest.mark.anyio
-async def test_an_older_pivot_without_the_listener_helper_can_be_recorded(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delattr(pivot.unix_socket, "wait_for_connection")
-    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
-        async with _helper_pair(tmp_path / "older.sock") as (client, _peer):
-            unix_socket.end_waits(client)
-            with pytest.raises(anyio.EndOfStream):
-                await client.receive()
-    waits.assert_clean()

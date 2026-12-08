@@ -248,15 +248,13 @@ def _patch_socket_methods() -> contextlib.ExitStack:
             )
         )
         for module in (pivot.unix_socket, pivot_tui.unix_socket):
-            original = getattr(module, "wait_for_connection", None)
-            if original is not None:
-                patches.enter_context(
-                    unittest.mock.patch.object(
-                        module,
-                        "wait_for_connection",
-                        functools.partial(_connection, original=original),
-                    )
+            patches.enter_context(
+                unittest.mock.patch.object(
+                    module,
+                    "wait_for_connection",
+                    functools.partial(_connection, original=module.wait_for_connection),
                 )
+            )
         for name in ("receive", "send"):
             original = getattr(backend.UNIXSocketStream, name)
             patches.enter_context(

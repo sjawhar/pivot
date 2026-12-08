@@ -31,7 +31,6 @@ from pivot.types import DataDiffResult, OnError, StageExplanation
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from anyio.abc import SocketListener, SocketStream
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.engine import Engine
@@ -615,7 +614,7 @@ class AgentRpcSource:
     _handler: AgentRpcHandler | None
     _ready: threading.Event | None
     _ending: bool
-    _open: set[SocketStream]
+    _open: set[anyio.abc.SocketStream]
     _socket_scopes: set[anyio.CancelScope]
     _wake: anyio.Event
 
@@ -675,7 +674,7 @@ class AgentRpcSource:
                         failing = False
                         try:
                             while True:
-                                conn: SocketStream | None = None
+                                conn: anyio.abc.SocketStream | None = None
                                 try:
                                     with self._socket_wait() as waiting:
                                         if waiting and await unix_socket.wait_for_connection(
@@ -743,7 +742,7 @@ class AgentRpcSource:
             while raw.recv(65536):
                 pass
 
-    async def _close_connection(self, conn: SocketStream) -> None:
+    async def _close_connection(self, conn: anyio.abc.SocketStream) -> None:
         try:
             unix_socket.end_waits(conn)
             self._drain_socket(conn.extra(anyio.abc.SocketAttribute.raw_socket))
@@ -751,7 +750,7 @@ class AgentRpcSource:
         finally:
             self._open.discard(conn)
 
-    async def _listen(self) -> SocketListener:  # pyright: ignore[reportReturnType] - CancelScope.__exit__ is typed -> bool but never swallows an exception it did not raise
+    async def _listen(self) -> anyio.abc.SocketListener:  # pyright: ignore[reportReturnType] - CancelScope.__exit__ is typed -> bool but never swallows an exception it did not raise
         """Bind the listener; a cancellation waits until the bind has finished.
 
         anyio binds in a worker thread that it abandons on cancellation, so a cancel landing
@@ -763,7 +762,7 @@ class AgentRpcSource:
 
     async def _handle_connection(
         self,
-        conn: SocketStream,
+        conn: anyio.abc.SocketStream,
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
         """Handle a single agent connection until its client closes it, a message breaks the
@@ -779,7 +778,7 @@ class AgentRpcSource:
         finally:
             await self._close_connection(conn)
 
-    async def _send_response(self, conn: SocketStream, response: bytes) -> bool:
+    async def _send_response(self, conn: anyio.abc.SocketStream, response: bytes) -> bool:
         """Send one response, treating a client-side close as a normal disconnect."""
         try:
             with self._socket_wait() as waiting:
@@ -792,7 +791,7 @@ class AgentRpcSource:
 
     async def _process_requests(
         self,
-        conn: SocketStream,
+        conn: anyio.abc.SocketStream,
         send: MemoryObjectSendStream[InputEvent],
     ) -> None:
         """Process JSON-RPC requests from a connection."""

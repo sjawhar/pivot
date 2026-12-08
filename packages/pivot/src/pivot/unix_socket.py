@@ -9,10 +9,6 @@ closes with the process, so nothing is written outside the socket's directory. E
 a symlink in a private temporary directory, removed when the call returns; a process killed
 during the call leaves that directory behind. The non-Linux branch has not been run on macOS.
 
-``end_waits`` ends a stream's waits by shutting down its socket, not by cancelling or closing
-under them. ``wait_for_connection`` waits for listener readiness or an explicit wake on asyncio,
-without cancelling any socket wait.
-
 pivot and pivot-tui each carry this module, byte for byte, so that a pivot-tui release runs
 beside a pivot release that has none. ``test_unix_socket.py`` checks that the copies match.
 """

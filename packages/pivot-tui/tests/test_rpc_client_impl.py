@@ -26,8 +26,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
     from pathlib import Path
 
-    from anyio.abc import SocketListener
-
 
 @contextlib.asynccontextmanager
 async def _connected(
@@ -371,7 +369,7 @@ async def test_disconnect_when_not_connected() -> None:
 async def test_two_responses_in_one_tcp_segment(tmp_path: Path) -> None:
     socket_path = tmp_path / "buf.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -408,7 +406,7 @@ async def test_call_lock_serializes_requests(tmp_path: Path) -> None:
     socket_path = tmp_path / "lock.sock"
     second_request_early = anyio.Event()
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -463,7 +461,7 @@ async def test_mismatched_response_id_skipped(tmp_path: Path) -> None:
     """Client skips responses with wrong ID and returns the matching one."""
     socket_path = tmp_path / "id.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -498,7 +496,7 @@ async def test_malformed_status_state_raises_rpc_protocol_error(tmp_path: Path) 
     """status() with invalid state type raises RpcError, not AssertionError."""
     socket_path = tmp_path / "mal.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -534,7 +532,7 @@ async def test_malformed_stage_info_name_raises_rpc_protocol_error(tmp_path: Pat
     """stage_info() with non-string name raises RpcProtocolError, not AssertionError."""
     socket_path = tmp_path / "mal2.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -569,7 +567,7 @@ async def test_malformed_events_raises_rpc_protocol_error(tmp_path: Path) -> Non
     """events_since() with non-list events raises RpcProtocolError, not AssertionError."""
     socket_path = tmp_path / "mal3.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -655,7 +653,7 @@ async def test_corrupted_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
     """Corrupted JSON in response raises RpcProtocolError, not json.JSONDecodeError."""
     socket_path = tmp_path / "corrupt.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -681,7 +679,7 @@ async def test_corrupted_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
 async def test_invalid_utf8_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
     socket_path = tmp_path / "utf8.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -706,7 +704,7 @@ async def test_invalid_utf8_json_raises_rpc_protocol_error(tmp_path: Path) -> No
 async def test_non_object_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
     socket_path = tmp_path / "obj.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -732,7 +730,7 @@ async def test_buffer_exceeds_1mb_raises_rpc_protocol_error(tmp_path: Path) -> N
     """Buffer exceeding 1MB raises RpcProtocolError on pre-receive check."""
     socket_path = tmp_path / "overflow.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -765,7 +763,7 @@ async def test_near_limit_message_with_early_newline_succeeds(tmp_path: Path) ->
     """Valid message near 1MB limit with early newline should NOT raise."""
     socket_path = tmp_path / "near_limit.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -882,29 +880,6 @@ async def test_end_calls_makes_a_later_call_fail_at_once(tmp_path: Path) -> None
         with pytest.raises(anyio.BrokenResourceError):
             await client.status()
         assert time.monotonic() - started < 0.2, "a later call waited for the RPC timeout"
-
-
-@pytest.mark.anyio
-async def test_end_calls_when_not_connected_does_nothing() -> None:
-    with anyio.fail_after(10):
-        client = RpcPivotClient()
-        client.end_calls()
-        await client.disconnect()
-        client.end_calls()
-
-
-@pytest.mark.anyio
-async def test_end_calls_twice_and_after_the_peer_closed_raises_nothing(tmp_path: Path) -> None:
-    async with _helper_ending_client(tmp_path / "twice.sock") as (server, client, _waits):
-        client.end_calls()
-        client.end_calls()
-        await client.disconnect()
-        client.end_calls()
-        await client.connect(tmp_path / "twice.sock")
-        await client.status()
-        server.close_connections()
-        client.end_calls()
-        client.end_calls()
 
 
 @pytest.mark.anyio

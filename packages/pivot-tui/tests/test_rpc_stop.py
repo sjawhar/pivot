@@ -19,7 +19,7 @@ from pivot_tui.testing import fake_server, socket_waits
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from pivot_tui.types import TuiMessage
 
@@ -137,22 +137,32 @@ async def test_a_stop_in_the_sleep_between_calls_ends_the_poller_at_once(
         )
 
 
+async def _helper_back_off_after_a_closed_connection(s: _Session) -> None:
+    s.server.hold_reply("events_since")
+    s.start()
+    await _helper_waiting(s)
+    s.server.close_connections()
+
+
+async def _helper_back_off_after_a_failed_call(s: _Session) -> None:
+    s.server.inject_error("events_since", -32000, "temporary failure")
+    s.start()
+    await _helper_waiting(s)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "mode", [pytest.param("closed", id="closed"), pytest.param("failed", id="failed")]
+    "back_off",
+    [
+        pytest.param(_helper_back_off_after_a_closed_connection, id="closed"),
+        pytest.param(_helper_back_off_after_a_failed_call, id="failed"),
+    ],
 )
 async def test_a_stop_in_the_retry_back_off_ends_the_poller_at_once(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path, back_off: Callable[[_Session], Awaitable[None]]
 ) -> None:
     async with _helper_session(tmp_path / "retry.sock") as s:
-        if mode == "failed":
-            s.server.inject_error("events_since", -32000, "temporary failure")
-        else:
-            s.server.hold_reply("events_since")
-        s.start()
-        await _helper_waiting(s)
-        if mode == "closed":
-            s.server.close_connections()
+        await back_off(s)
         await anyio.sleep(0.1)
         s.stop()
         await s.join(0.05)
@@ -176,15 +186,20 @@ async def test_a_reply_in_the_loop_turn_of_the_stop_is_read_and_not_posted(
             assert any(e["data"] for e in _helper_client_endings(s)), "the reply was not read"
 
 
-async def _helper_delayed_stop(path: pathlib.Path, delay: float, *, twice: bool = False) -> None:
+def _helper_stop_twice(s: _Session) -> None:
+    s.stop()
+    s.poller.stop()
+
+
+async def _helper_delayed_stop(
+    path: pathlib.Path, delay: float, stop: Callable[[_Session], None]
+) -> None:
     async with _helper_session(path) as s:
         s.server.inject_event(_EVENT)
         s.server.delay_reply("events_since", delay)
         s.start()
         await _helper_waiting(s)
-        s.stop()
-        if twice:
-            s.poller.stop()
+        stop(s)
         await s.join()
         endings = _helper_client_endings(s)
         assert [e["outcome"] for e in endings] == [socket_waits.Outcome.END_OF_STREAM], (
@@ -197,14 +212,14 @@ async def _helper_delayed_stop(path: pathlib.Path, delay: float, *, twice: bool 
 async def test_a_stop_while_the_reply_is_delayed_ends_the_call_by_end_of_stream(
     tmp_path: pathlib.Path,
 ) -> None:
-    await _helper_delayed_stop(tmp_path / "delayed.sock", 0.5)
+    await _helper_delayed_stop(tmp_path / "delayed.sock", 0.5, _Session.stop)
 
 
 @pytest.mark.anyio
 async def test_a_stop_while_the_engine_is_silent_ends_the_call_within_2_s(
     tmp_path: pathlib.Path,
 ) -> None:
-    await _helper_delayed_stop(tmp_path / "silent.sock", 60)
+    await _helper_delayed_stop(tmp_path / "silent.sock", 60, _Session.stop)
 
 
 def _helper_release_and_end(s: _Session, original: object) -> None:
@@ -221,7 +236,6 @@ async def test_a_reply_and_the_pollers_own_end_of_stream_in_one_loop_turn(
         async with _helper_session(tmp_path / "own-end.sock") as s:
             s.server.hold_reply("events_since")
             s.server.inject_event(_EVENT)
-            # This guard intentionally calls the planned API at run time, not at collection.
             original = s.client.end_calls
             with monkeypatch.context() as patch:
                 patch.setattr(
@@ -234,21 +248,40 @@ async def test_a_reply_and_the_pollers_own_end_of_stream_in_one_loop_turn(
                 assert s.posts == [], "the same-turn reply was posted after the stop"
 
 
+def _helper_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def _helper_stop_then_close(s: _Session, caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Stop, then close the connection; return the warnings logged before the stop."""
+    before_stop = _helper_warnings(caplog)
+    s.stop()
+    s.server.close_connections()
+    return before_stop
+
+
+async def _helper_close_then_stop(s: _Session, caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Close the connection and let the poller read its end, then stop and close again."""
+    s.server.close_connections()
+    await anyio.sleep(0.05)
+    return await _helper_stop_then_close(s, caplog)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("oneshot", "close_first", "warning_count"),
+    ("oneshot", "stop_and_close", "warning_count"),
     [
-        pytest.param(False, True, 0, id="watch-close-then-stop"),
-        pytest.param(False, False, 0, id="watch-stop-then-close"),
-        pytest.param(True, True, 1, id="oneshot-close-then-stop"),
-        pytest.param(True, False, 0, id="oneshot-stop-then-close"),
+        pytest.param(False, _helper_close_then_stop, 0, id="watch-close-then-stop"),
+        pytest.param(False, _helper_stop_then_close, 0, id="watch-stop-then-close"),
+        pytest.param(True, _helper_close_then_stop, 1, id="oneshot-close-then-stop"),
+        pytest.param(True, _helper_stop_then_close, 0, id="oneshot-stop-then-close"),
     ],
 )
 async def test_a_stop_and_a_closed_connection_make_no_retry(
     tmp_path: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
     oneshot: bool,
-    close_first: bool,
+    stop_and_close: Callable[[_Session, pytest.LogCaptureFixture], Awaitable[list[str]]],
     warning_count: int,
 ) -> None:
     caplog.set_level(logging.WARNING, logger=event_poller.__name__)
@@ -256,14 +289,9 @@ async def test_a_stop_and_a_closed_connection_make_no_retry(
         s.server.hold_reply("events_since")
         s.start()
         await _helper_waiting(s)
-        if close_first:
-            s.server.close_connections()
-            await anyio.sleep(0.05)
-        before_stop = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        s.stop()
-        s.server.close_connections()
+        before_stop = await stop_and_close(s, caplog)
         await s.join()
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        warnings = _helper_warnings(caplog)
         assert warnings == before_stop, "stop itself logged a warning"
         assert len(warnings) == warning_count, warnings
         assert all("Event stream closed in oneshot mode" in w for w in warnings), warnings
@@ -286,7 +314,7 @@ async def test_a_stop_from_the_first_post_posts_nothing_more_of_its_batch(
 
 @pytest.mark.anyio
 async def test_a_second_stop_changes_nothing(tmp_path: pathlib.Path) -> None:
-    await _helper_delayed_stop(tmp_path / "twice.sock", 60, twice=True)
+    await _helper_delayed_stop(tmp_path / "twice.sock", 60, _helper_stop_twice)
 
 
 @pytest.mark.anyio

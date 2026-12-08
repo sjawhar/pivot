@@ -28,13 +28,12 @@ from pivot_tui import rpc_client_impl, unix_socket
 from pivot_tui.testing import FakeRpcServer, fake_server, socket_waits
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterator
-    from pathlib import Path
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 
     import pytest_mock
 
 
-async def _send_request(socket_path: Path, request: dict[str, object]) -> dict[str, object]:
+async def _send_request(socket_path: pathlib.Path, request: dict[str, object]) -> dict[str, object]:
     async with await anyio.connect_unix(str(socket_path)) as conn:
         await conn.send(json.dumps(request).encode() + b"\n")
         response_line = await conn.receive(4096)
@@ -42,7 +41,7 @@ async def _send_request(socket_path: Path, request: dict[str, object]) -> dict[s
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_run_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_run_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     await server.start(socket_path)
@@ -57,7 +56,7 @@ async def test_fake_rpc_server_run_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_cancel_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_cancel_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     await server.start(socket_path)
@@ -72,7 +71,7 @@ async def test_fake_rpc_server_cancel_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_status_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_status_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.set_status("active", running=["train"], pending=["eval"])
@@ -92,7 +91,7 @@ async def test_fake_rpc_server_status_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_stages_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_stages_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.set_stages(["train", "eval"])
@@ -112,7 +111,7 @@ async def test_fake_rpc_server_stages_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_stage_info_known_stage(tmp_path: Path) -> None:
+async def test_fake_rpc_server_stage_info_known_stage(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.set_stage_info(
@@ -137,7 +136,7 @@ async def test_fake_rpc_server_stage_info_known_stage(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_stage_info_unknown_stage(tmp_path: Path) -> None:
+async def test_fake_rpc_server_stage_info_unknown_stage(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     await server.start(socket_path)
@@ -160,7 +159,7 @@ async def test_fake_rpc_server_stage_info_unknown_stage(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_explain_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_explain_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.set_explanation(
@@ -191,7 +190,7 @@ async def test_fake_rpc_server_explain_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_events_since_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_events_since_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.inject_event({"type": "stage_started", "stage": "train", "index": 0, "total": 1})
@@ -214,7 +213,7 @@ async def test_fake_rpc_server_events_since_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_commit_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_commit_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.set_commit_result(["train"], failed=["eval"])
@@ -232,7 +231,7 @@ async def test_fake_rpc_server_commit_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_set_on_error_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_set_on_error_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     await server.start(socket_path)
@@ -253,7 +252,7 @@ async def test_fake_rpc_server_set_on_error_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_unknown_method(tmp_path: Path) -> None:
+async def test_fake_rpc_server_unknown_method(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     await server.start(socket_path)
@@ -270,7 +269,7 @@ async def test_fake_rpc_server_unknown_method(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_injected_error(tmp_path: Path) -> None:
+async def test_fake_rpc_server_injected_error(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     server.inject_error("status", -32099, "boom")
@@ -289,7 +288,7 @@ async def test_fake_rpc_server_injected_error(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_fake_rpc_server_parse_error(tmp_path: Path) -> None:
+async def test_fake_rpc_server_parse_error(tmp_path: pathlib.Path) -> None:
     socket_path = tmp_path / "fake.sock"
     server = FakeRpcServer()
     await server.start(socket_path)
@@ -329,7 +328,7 @@ def _helper_watchdog(server: FakeRpcServer) -> Iterator[None]:
 
 
 @pytest.mark.anyio
-async def test_a_held_reply_is_written_in_the_releasers_loop_turn(tmp_path: Path) -> None:
+async def test_a_held_reply_is_written_in_the_releasers_loop_turn(tmp_path: pathlib.Path) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         async with FakeRpcServer() as server:
             with _helper_watchdog(server):
@@ -354,7 +353,7 @@ async def test_a_held_reply_is_written_in_the_releasers_loop_turn(tmp_path: Path
 
 
 @pytest.mark.anyio
-async def test_wait_for_request_returns_once_the_request_arrived(tmp_path: Path) -> None:
+async def test_wait_for_request_returns_once_the_request_arrived(tmp_path: pathlib.Path) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         async with FakeRpcServer() as server:
             with _helper_watchdog(server):
@@ -388,7 +387,9 @@ async def test_wait_for_request_returns_once_the_request_arrived(tmp_path: Path)
 
 
 @pytest.mark.anyio
-async def test_close_connections_gives_a_waiting_client_an_end_of_stream(tmp_path: Path) -> None:
+async def test_close_connections_gives_a_waiting_client_an_end_of_stream(
+    tmp_path: pathlib.Path,
+) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         async with FakeRpcServer() as server:
             with _helper_watchdog(server):
@@ -413,39 +414,95 @@ async def test_close_connections_gives_a_waiting_client_an_end_of_stream(tmp_pat
     waits.assert_clean()
 
 
-async def _helper_stop_scenario(
-    server: FakeRpcServer, path: Path, mode: str, waits: socket_waits.SocketWaits
-) -> None:
-    await server.start(path)
-    match mode:
-        case "listener":
-            await anyio.wait_all_tasks_blocked()
-        case "receive" | "held" | "send" | "queued":
-            async with await unix_socket.connect_unix(path) as conn:
-                match mode:
-                    case "receive":
-                        await conn.send(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
-                        await conn.receive()
-                        await anyio.wait_all_tasks_blocked()
-                    case "held":
-                        server.hold_reply("status")
-                        await conn.send(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
-                        await server.wait_for_request("status")
-                    case "send":
-                        server.set_diff_result("large", {"payload": "x" * 900_000})
-                        await conn.send(
-                            b'{"jsonrpc":"2.0","method":"diff_output","params":{"path":"large"},"id":1}\n'
-                        )
-                        await server.wait_for_request("diff_output")
-                        await anyio.wait_all_tasks_blocked()
-                    case "queued":
-                        pass
-                started = time.monotonic()
+_STATUS_REQUEST = b'{"jsonrpc":"2.0","method":"status","id":1}\n'
+
+
+async def _helper_stop_within_1_s(server: FakeRpcServer) -> None:
+    started = time.monotonic()
+    await server.stop()
+    assert time.monotonic() - started < 1, "socket waits must end before the 2 s backstop"
+
+
+async def _helper_read_to_eof(conn: anyio.abc.SocketStream) -> None:
+    with pytest.raises(anyio.EndOfStream):
+        while True:
+            await conn.receive()
+
+
+@pytest.mark.anyio
+async def test_stop_cancels_no_wait_in_accept(tmp_path: pathlib.Path) -> None:
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "stop.sock"
+                await server.start(path)
+                await anyio.wait_all_tasks_blocked()
                 await server.stop()
-                assert time.monotonic() - started < 1, (
-                    "socket waits must end before the 2 s backstop"
-                )
-                if mode == "send":
+                assert not path.exists(), "stop must remove the socket path"
+                await server.stop()
+    waits.assert_clean()
+
+
+async def _helper_wait_in_receive(_server: FakeRpcServer, conn: anyio.abc.SocketStream) -> None:
+    await conn.send(_STATUS_REQUEST)
+    await conn.receive()
+    await anyio.wait_all_tasks_blocked()
+
+
+async def _helper_wait_on_a_held_reply(server: FakeRpcServer, conn: anyio.abc.SocketStream) -> None:
+    server.hold_reply("status")
+    await conn.send(_STATUS_REQUEST)
+    await server.wait_for_request("status")
+
+
+async def _helper_stop_at_once(_server: FakeRpcServer, _conn: anyio.abc.SocketStream) -> None:
+    """Stop right after the connect, which the server may not have accepted yet."""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        pytest.param(_helper_wait_in_receive, id="receive"),
+        pytest.param(_helper_wait_on_a_held_reply, id="held-reply"),
+        pytest.param(_helper_stop_at_once, id="connection-queued-at-stop"),
+    ],
+)
+async def test_stop_cancels_no_wait_on_a_socket(
+    tmp_path: pathlib.Path,
+    arrange: Callable[[FakeRpcServer, anyio.abc.SocketStream], Awaitable[None]],
+) -> None:
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "stop.sock"
+                await server.start(path)
+                async with await unix_socket.connect_unix(path) as conn:
+                    await arrange(server, conn)
+                    await _helper_stop_within_1_s(server)
+                    await _helper_read_to_eof(conn)
+                assert not path.exists(), "stop must remove the socket path"
+                await server.stop()
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_stop_ends_a_send_waiting_on_a_full_buffer_by_a_broken_pipe(
+    tmp_path: pathlib.Path,
+) -> None:
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "stop.sock"
+                await server.start(path)
+                async with await unix_socket.connect_unix(path) as conn:
+                    server.set_diff_result("large", {"payload": "x" * 900_000})
+                    await conn.send(
+                        b'{"jsonrpc":"2.0","method":"diff_output","params":{"path":"large"},"id":1}\n'
+                    )
+                    await server.wait_for_request("diff_output")
+                    await anyio.wait_all_tasks_blocked()
+                    await _helper_stop_within_1_s(server)
                     sends = [
                         ending
                         for ending in waits.endings
@@ -454,39 +511,14 @@ async def _helper_stop_scenario(
                     assert len(sends) == 1, "the server must actually have waited on its send"
                     assert sends[0]["outcome"] == socket_waits.Outcome.BROKEN_RESOURCE, sends
                     assert isinstance(sends[0]["cause"], BrokenPipeError), sends
-                with pytest.raises(anyio.EndOfStream):
-                    while True:
-                        await conn.receive()
-                return
-        case _:
-            raise AssertionError(mode)
-    await server.stop()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "mode",
-    [
-        pytest.param("listener", id="accept"),
-        pytest.param("receive", id="receive"),
-        pytest.param("held", id="held-reply"),
-        pytest.param("send", id="send-buffer-full"),
-        pytest.param("queued", id="connection-queued-at-stop"),
-    ],
-)
-async def test_stop_cancels_no_wait_on_a_socket(tmp_path: Path, mode: str) -> None:
-    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
-        async with FakeRpcServer() as server:
-            with _helper_watchdog(server):
-                path = tmp_path / "stop.sock"
-                await _helper_stop_scenario(server, path, mode, waits)
+                    await _helper_read_to_eof(conn)
                 assert not path.exists(), "stop must remove the socket path"
                 await server.stop()
     waits.assert_clean()
 
 
 @pytest.mark.anyio
-async def test_stop_ends_a_reply_delayed_by_delay_reply(tmp_path: Path) -> None:
+async def test_stop_ends_a_reply_delayed_by_delay_reply(tmp_path: pathlib.Path) -> None:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         async with FakeRpcServer() as server:
             with _helper_watchdog(server):
@@ -510,14 +542,13 @@ async def test_stop_ends_a_reply_delayed_by_delay_reply(tmp_path: Path) -> None:
     waits.assert_clean()
 
 
-def _helper_queued_client(path: Path, clients: list[socket.socket], with_request: bool) -> None:
+def _helper_queued_client(path: pathlib.Path, clients: list[socket.socket]) -> None:
     client = socket.socket(socket.AF_UNIX)
     clients.append(client)
     client.setblocking(False)
     with unix_socket._address(path) as address:
         client.connect(address)
-    if with_request:
-        client.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+    client.sendall(_STATUS_REQUEST)
 
 
 async def _helper_raw_eof(raw: socket.socket) -> bytes:
@@ -538,7 +569,7 @@ async def _helper_raw_eof(raw: socket.socket) -> bytes:
 def _helper_refill_accept(
     original: Callable[[socket.socket], tuple[socket.socket, object]],
     listener_fd: int,
-    path: Path,
+    path: pathlib.Path,
     candidates: list[socket.socket],
     attempts: list[int],
     raw: socket.socket,
@@ -551,8 +582,7 @@ def _helper_refill_accept(
         candidate = candidates[len(attempts)]
         with unix_socket._address(path) as address:
             attempts.append(candidate.connect_ex(address))
-        if delay:
-            time.sleep(delay)
+        time.sleep(delay)
     return accepted
 
 
@@ -562,16 +592,18 @@ _INJECTED_DRAIN_LIMIT = 8
 # hang the test. At 0.03 s each, 70 refills outlast the 2 s end bound.
 _REFILLS = 70
 _REFILL_DELAY = 0.03
-# Above the former 64-accept limit, and far below the kernel's queue limit.
 _LARGE_BACKLOG = 100
 
 
-def _helper_second_path(path: Path, alias: str) -> Path:
-    """Give the bound socket a second path; return the path that still reaches the listener."""
-    if alias == "hardlink":
-        linked = path.with_name("linked.sock")
-        os.link(path, linked)
-        return linked
+def _helper_hard_link(path: pathlib.Path) -> pathlib.Path:
+    """Hard-link the bound socket; return the link, which still reaches the listener."""
+    linked = path.with_name("linked.sock")
+    os.link(path, linked)
+    return linked
+
+
+def _helper_rename_behind_a_symlink(path: pathlib.Path) -> pathlib.Path:
+    """Move the bound socket behind a symlink at its path, which still reaches the listener."""
     moved = path.with_name("moved.sock")
     path.rename(moved)
     path.symlink_to(moved)
@@ -580,7 +612,7 @@ def _helper_second_path(path: Path, alias: str) -> Path:
 
 @pytest.mark.anyio
 async def test_stop_withdraws_the_path_before_clients_can_replenish_the_backlog(
-    tmp_path: Path, mocker: pytest_mock.MockerFixture
+    tmp_path: pathlib.Path, mocker: pytest_mock.MockerFixture
 ) -> None:
     clients = list[socket.socket]()
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
@@ -590,7 +622,7 @@ async def test_stop_withdraws_the_path_before_clients_can_replenish_the_backlog(
                 await server.start(path)
                 await anyio.wait_all_tasks_blocked()
                 try:
-                    _helper_queued_client(path, clients, True)
+                    _helper_queued_client(path, clients)
                     candidates = [socket.socket(socket.AF_UNIX) for _ in range(4)]
                     clients.extend(candidates)
                     for candidate in candidates:
@@ -633,17 +665,67 @@ def _helper_open_reserve(opened: list[BinaryIO], path: str, mode: Literal["rb"])
     return stream
 
 
+def _helper_listen_at(newer: socket.socket, target: pathlib.Path) -> None:
+    with unix_socket._address(target) as address:
+        newer.bind(address)
+    newer.listen()
+
+
+def _helper_leave_the_path_absent(path: pathlib.Path, newer: socket.socket) -> None:
+    _helper_listen_at(newer, path.with_name("new.sock"))
+
+
+def _helper_replace_with_a_socket(path: pathlib.Path, newer: socket.socket) -> os.stat_result:
+    _helper_listen_at(newer, path)
+    return path.lstat()
+
+
+def _helper_replace_with_a_symlink(path: pathlib.Path, newer: socket.socket) -> os.stat_result:
+    target = path.with_name("new.sock")
+    _helper_listen_at(newer, target)
+    path.symlink_to(target)
+    return path.lstat()
+
+
+def _helper_nothing_recreated(
+    path: pathlib.Path, _newer: socket.socket, _identity: os.stat_result | None
+) -> None:
+    assert not path.exists(), "stop recreated an absent path"
+
+
+def _helper_replacement_kept(
+    path: pathlib.Path, newer: socket.socket, identity: os.stat_result | None
+) -> None:
+    assert identity is not None, "the replacement must exist before the stop"
+    current = path.lstat()
+    assert (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino), (
+        "stop removed or replaced the newer socket path"
+    )
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(1)
+        with unix_socket._address(path) as address:
+            probe.connect(address)
+        accepted, _ = newer.accept()
+        accepted.close()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "replacement",
+    ("replace", "observe"),
     [
-        pytest.param("absent", id="path-absent"),
-        pytest.param("socket", id="replacement-socket"),
-        pytest.param("symlink", id="replacement-symlink"),
+        pytest.param(_helper_leave_the_path_absent, _helper_nothing_recreated, id="path-absent"),
+        pytest.param(
+            _helper_replace_with_a_socket, _helper_replacement_kept, id="replacement-socket"
+        ),
+        pytest.param(
+            _helper_replace_with_a_symlink, _helper_replacement_kept, id="replacement-symlink"
+        ),
     ],
 )
 async def test_stop_preserves_a_replacement_and_drains_only_its_old_listener(
-    tmp_path: Path, replacement: str
+    tmp_path: pathlib.Path,
+    replace: Callable[[pathlib.Path, socket.socket], os.stat_result | None],
+    observe: Callable[[pathlib.Path, socket.socket, os.stat_result | None], None],
 ) -> None:
     clients = list[socket.socket]()
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
@@ -653,37 +735,18 @@ async def test_stop_preserves_a_replacement_and_drains_only_its_old_listener(
                 await server.start(path)
                 await anyio.wait_all_tasks_blocked()
                 try:
-                    _helper_queued_client(path, clients, True)
+                    _helper_queued_client(path, clients)
                     path.unlink()
                     with socket.socket(socket.AF_UNIX) as newer:
                         newer.settimeout(1)
-                        target = path if replacement == "socket" else tmp_path / "new.sock"
-                        with unix_socket._address(target) as address:
-                            newer.bind(address)
-                        newer.listen()
-                        if replacement == "symlink":
-                            path.symlink_to(target)
-                        identity = None if replacement == "absent" else path.lstat()
+                        identity = replace(path, newer)
                         started = time.monotonic()
                         await server.stop()
                         assert time.monotonic() - started < 2, "a changed pathname delayed stop"
                         assert await _helper_raw_eof(clients[0]) == b"", (
                             "the old backlog did not read EOF"
                         )
-                        if identity is None:
-                            assert not path.exists(), "stop recreated an absent path"
-                        else:
-                            current = path.lstat()
-                            assert (current.st_dev, current.st_ino) == (
-                                identity.st_dev,
-                                identity.st_ino,
-                            ), "stop removed or replaced the newer socket path"
-                            with socket.socket(socket.AF_UNIX) as probe:
-                                probe.settimeout(1)
-                                with unix_socket._address(path) as address:
-                                    probe.connect(address)
-                                accepted, _ = newer.accept()
-                                accepted.close()
+                        observe(path, newer, identity)
                 finally:
                     for client in clients:
                         client.close()
@@ -692,7 +755,7 @@ async def test_stop_preserves_a_replacement_and_drains_only_its_old_listener(
 
 @pytest.mark.anyio
 async def test_stop_without_queued_clients_closes_the_reserved_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     opened = list[BinaryIO]()
     monkeypatch.setattr(
@@ -718,7 +781,7 @@ async def test_stop_without_queued_clients_closes_the_reserved_file(
 
 @pytest.mark.anyio
 async def test_reserve_allocation_failure_does_not_publish_a_socket(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: pytest_mock.MockerFixture
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: pytest_mock.MockerFixture
 ) -> None:
     failure = OSError(errno.EMFILE, "reserve allocation failed")
     monkeypatch.setattr(
@@ -741,31 +804,39 @@ def _helper_refuse_task(failure: OSError, coroutine: Coroutine[object, object, N
     raise failure
 
 
+def _helper_fail_the_bind(mocker: pytest_mock.MockerFixture, failure: OSError) -> None:
+    mocker.patch.object(unix_socket, "create_unix_listener", autospec=True, side_effect=failure)
+
+
+def _helper_fail_the_task_creation(mocker: pytest_mock.MockerFixture, failure: OSError) -> None:
+    mocker.patch.object(
+        asyncio,
+        "create_task",
+        autospec=True,
+        side_effect=functools.partial(_helper_refuse_task, failure),
+    )
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "failure_step",
-    [pytest.param("bind", id="bind"), pytest.param("task", id="task-creation")],
+    "inject",
+    [
+        pytest.param(_helper_fail_the_bind, id="bind"),
+        pytest.param(_helper_fail_the_task_creation, id="task-creation"),
+    ],
 )
 async def test_startup_failure_closes_the_reserved_file_and_preserves_the_error(
-    tmp_path: Path,
+    tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
-    failure_step: str,
+    inject: Callable[[pytest_mock.MockerFixture, OSError], None],
 ) -> None:
     opened = list[BinaryIO]()
     monkeypatch.setattr(
         fake_server, "open", functools.partial(_helper_open_reserve, opened), raising=False
     )
     failure = OSError(errno.EACCES, "startup failed")
-    if failure_step == "bind":
-        mocker.patch.object(unix_socket, "create_unix_listener", autospec=True, side_effect=failure)
-    else:
-        mocker.patch.object(
-            asyncio,
-            "create_task",
-            autospec=True,
-            side_effect=functools.partial(_helper_refuse_task, failure),
-        )
+    inject(mocker, failure)
     path = tmp_path / "failed.sock"
     with anyio.fail_after(10):
         async with fake_server.FakeRpcServer() as server:
@@ -778,9 +849,9 @@ async def test_startup_failure_closes_the_reserved_file_and_preserves_the_error(
 
 def _helper_fail_unlink(
     original: Callable[..., None],
-    target: Path,
+    target: pathlib.Path,
     failure: OSError,
-    path: Path,
+    path: pathlib.Path,
     *,
     missing_ok: bool = False,
 ) -> None:
@@ -790,7 +861,10 @@ def _helper_fail_unlink(
 
 
 def _helper_fail_lstat(
-    original: Callable[[Path], os.stat_result], target: Path, failure: OSError, path: Path
+    original: Callable[[pathlib.Path], os.stat_result],
+    target: pathlib.Path,
+    failure: OSError,
+    path: pathlib.Path,
 ) -> os.stat_result:
     if path == target:
         raise failure
@@ -800,13 +874,57 @@ def _helper_fail_lstat(
 def _helper_fail_cleanup_accept(
     original: Callable[[socket.socket], tuple[socket.socket, object]],
     listener_fd: int,
-    path: Path,
+    path: pathlib.Path,
     failure: OSError,
     raw: socket.socket,
 ) -> tuple[socket.socket, object]:
     if raw.fileno() == listener_fd and not path.exists():
         raise failure
     return original(raw)
+
+
+def _helper_fail_path_lookup(
+    mocker: pytest_mock.MockerFixture,
+    _listening: socket.socket,
+    path: pathlib.Path,
+    failure: OSError,
+) -> None:
+    mocker.patch.object(
+        pathlib.Path,
+        "lstat",
+        autospec=True,
+        side_effect=functools.partial(_helper_fail_lstat, pathlib.Path.lstat, path, failure),
+    )
+
+
+def _helper_fail_path_withdrawal(
+    mocker: pytest_mock.MockerFixture,
+    _listening: socket.socket,
+    path: pathlib.Path,
+    failure: OSError,
+) -> None:
+    mocker.patch.object(
+        pathlib.Path,
+        "unlink",
+        autospec=True,
+        side_effect=functools.partial(_helper_fail_unlink, pathlib.Path.unlink, path, failure),
+    )
+
+
+def _helper_fail_cleanup_accepts(
+    mocker: pytest_mock.MockerFixture,
+    listening: socket.socket,
+    path: pathlib.Path,
+    failure: OSError,
+) -> None:
+    mocker.patch.object(
+        socket.socket,
+        "accept",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_fail_cleanup_accept, socket.socket.accept, listening.fileno(), path, failure
+        ),
+    )
 
 
 async def _helper_raw_closed(raw: socket.socket) -> None:
@@ -822,38 +940,116 @@ async def _helper_raw_closed(raw: socket.socket) -> None:
             return
 
 
+async def _helper_drained_by_eof(raw: socket.socket) -> None:
+    assert await _helper_raw_eof(raw) == b"", "a drained client was reset"
+
+
 async def _helper_context_end(server: FakeRpcServer, trigger: anyio.Event) -> None:
     async with server:
         await trigger.wait()
         raise RuntimeError("original context failure")
 
 
+type _End = Callable[[], Awaitable[None]]
+type _EndContext = Callable[[FakeRpcServer], contextlib.AbstractAsyncContextManager[_End]]
+
+
+@contextlib.asynccontextmanager
+async def _helper_end_by_stop(server: FakeRpcServer) -> AsyncIterator[_End]:
+    yield server.stop
+
+
+async def _helper_raise_in_the_context(trigger: anyio.Event, end: asyncio.Task[None]) -> None:
+    trigger.set()
+    with pytest.raises(RuntimeError, match="original context failure"):
+        await end
+
+
+async def _helper_cancel_the_context(_trigger: anyio.Event, end: asyncio.Task[None]) -> None:
+    end.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await end
+
+
+@contextlib.asynccontextmanager
+async def _helper_end_inside_the_context(
+    finish: Callable[[anyio.Event, asyncio.Task[None]], Awaitable[None]], server: FakeRpcServer
+) -> AsyncIterator[_End]:
+    trigger = anyio.Event()
+    end = asyncio.create_task(_helper_context_end(server, trigger))
+    await anyio.wait_all_tasks_blocked()
+    try:
+        yield functools.partial(finish, trigger, end)
+    finally:
+        trigger.set()
+        await asyncio.gather(end, return_exceptions=True)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "failure_site",
+    ("code", "inject", "observe_queued", "path_remains"),
     [
-        pytest.param("lookup", id="path-lookup"),
-        pytest.param("unlink", id="path-withdrawal"),
-        pytest.param(errno.EMFILE, id="accept-emfile"),
-        pytest.param(errno.ENFILE, id="accept-enfile"),
-        pytest.param(errno.EIO, id="accept-other-oserror"),
+        pytest.param(
+            errno.EACCES,
+            _helper_fail_path_lookup,
+            _helper_drained_by_eof,
+            True,
+            id="path-lookup",
+        ),
+        pytest.param(
+            errno.EACCES,
+            _helper_fail_path_withdrawal,
+            _helper_drained_by_eof,
+            True,
+            id="path-withdrawal",
+        ),
+        pytest.param(
+            errno.EMFILE,
+            _helper_fail_cleanup_accepts,
+            _helper_raw_closed,
+            False,
+            id="accept-emfile",
+        ),
+        pytest.param(
+            errno.ENFILE,
+            _helper_fail_cleanup_accepts,
+            _helper_raw_closed,
+            False,
+            id="accept-enfile",
+        ),
+        pytest.param(
+            errno.EIO,
+            _helper_fail_cleanup_accepts,
+            _helper_raw_closed,
+            False,
+            id="accept-other-oserror",
+        ),
     ],
 )
 @pytest.mark.parametrize(
-    "outcome",
+    "end_context",
     [
-        pytest.param("normal", id="normal-end"),
-        pytest.param("exception", id="existing-exception"),
-        pytest.param("native", id="existing-cancellation"),
+        pytest.param(_helper_end_by_stop, id="normal-end"),
+        pytest.param(
+            functools.partial(_helper_end_inside_the_context, _helper_raise_in_the_context),
+            id="existing-exception",
+        ),
+        pytest.param(
+            functools.partial(_helper_end_inside_the_context, _helper_cancel_the_context),
+            id="existing-cancellation",
+        ),
     ],
 )
 async def test_cleanup_errors_keep_the_original_end_and_warn_once(
-    tmp_path: Path,
+    tmp_path: pathlib.Path,
     mocker: pytest_mock.MockerFixture,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    failure_site: str | int,
-    outcome: str,
+    code: int,
+    inject: Callable[[pytest_mock.MockerFixture, socket.socket, pathlib.Path, OSError], None],
+    observe_queued: Callable[[socket.socket], Awaitable[None]],
+    path_remains: bool,
+    end_context: _EndContext,
 ) -> None:
     clients = list[socket.socket]()
     opened = list[BinaryIO]()
@@ -869,108 +1065,73 @@ async def test_cleanup_errors_keep_the_original_end_and_warn_once(
                 assert listener is not None, "a ready server must own its listener"
                 listening = listener.extra(anyio.abc.SocketAttribute.raw_socket)
                 async with await unix_socket.connect_unix(path) as active:
-                    await active.send(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+                    await active.send(_STATUS_REQUEST)
                     await active.receive()
                     await anyio.wait_all_tasks_blocked()
-                    trigger = anyio.Event()
-                    end = None
-                    if outcome != "normal":
-                        end = asyncio.create_task(_helper_context_end(server, trigger))
-                        await anyio.wait_all_tasks_blocked()
-                    try:
-                        for _ in range(3):
-                            _helper_queued_client(path, clients, True)
-                        failure = OSError(
-                            failure_site if isinstance(failure_site, int) else errno.EACCES,
-                            "injected cleanup failure",
-                        )
-                        if failure_site == "lookup":
-                            mocker.patch.object(
-                                pathlib.Path,
-                                "lstat",
-                                autospec=True,
-                                side_effect=functools.partial(
-                                    _helper_fail_lstat, pathlib.Path.lstat, path, failure
-                                ),
+                    async with end_context(server) as end:
+                        try:
+                            for _ in range(3):
+                                _helper_queued_client(path, clients)
+                            failure = OSError(code, "injected cleanup failure")
+                            inject(mocker, listening, path, failure)
+                            started = time.monotonic()
+                            await end()
+                            assert time.monotonic() - started < 2, "cleanup exceeded the end bound"
+                            with pytest.raises(anyio.EndOfStream):
+                                await active.receive()
+                            for client in clients:
+                                await observe_queued(client)
+                            assert len(opened) == 1 and opened[0].closed, (
+                                "cleanup leaked the reserve"
                             )
-                        elif failure_site == "unlink":
-                            mocker.patch.object(
-                                pathlib.Path,
-                                "unlink",
-                                autospec=True,
-                                side_effect=functools.partial(
-                                    _helper_fail_unlink, pathlib.Path.unlink, path, failure
-                                ),
-                            )
-                        else:
-                            listener = server._listener
-                            assert listener is not None
-                            raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
-                            mocker.patch.object(
-                                socket.socket,
-                                "accept",
-                                autospec=True,
-                                side_effect=functools.partial(
-                                    _helper_fail_cleanup_accept,
-                                    socket.socket.accept,
-                                    raw.fileno(),
-                                    path,
-                                    failure,
-                                ),
-                            )
-                        started = time.monotonic()
-                        if end is None:
-                            await server.stop()
-                        elif outcome == "exception":
-                            trigger.set()
-                            with pytest.raises(RuntimeError, match="original context failure"):
-                                await end
-                        else:
-                            end.cancel()
-                            with pytest.raises(asyncio.CancelledError):
-                                await end
-                        assert time.monotonic() - started < 2, "cleanup exceeded the end bound"
-                        with pytest.raises(anyio.EndOfStream):
-                            await active.receive()
-                        for client in clients:
-                            if isinstance(failure_site, int):
-                                await _helper_raw_closed(client)
-                            else:
-                                assert await _helper_raw_eof(client) == b"", (
-                                    "a drained client was reset"
-                                )
-                        assert len(opened) == 1 and opened[0].closed, "cleanup leaked the reserve"
-                        assert listening.fileno() == -1, "cleanup leaked the listener"
-                        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
-                        assert len(warnings) == 1, "cleanup must warn once, not per client"
-                        assert "injected cleanup failure" in warnings[0].getMessage()
-                        assert path.exists() == isinstance(failure_site, str)
-                    finally:
-                        for client in clients:
-                            client.close()
-                        if end is not None:
-                            trigger.set()
-                            await asyncio.gather(end, return_exceptions=True)
+                            assert listening.fileno() == -1, "cleanup leaked the listener"
+                            warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+                            assert len(warnings) == 1, "cleanup must warn once, not per client"
+                            assert "injected cleanup failure" in warnings[0].getMessage()
+                            assert path.exists() == path_remains
+                        finally:
+                            for client in clients:
+                                client.close()
     waits.assert_clean()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("count", "delay"),
+    ("count", "delay", "drained", "accepted"),
     [
-        pytest.param(_INJECTED_DRAIN_LIMIT - 1, 0, id="limit-minus-1"),
-        pytest.param(_INJECTED_DRAIN_LIMIT, 0, id="limit"),
-        pytest.param(_INJECTED_DRAIN_LIMIT + 1, 0, id="limit-plus-1"),
-        pytest.param(4, 0.3, id="time-limit"),
+        pytest.param(
+            _INJECTED_DRAIN_LIMIT - 1,
+            0,
+            _INJECTED_DRAIN_LIMIT - 1,
+            _INJECTED_DRAIN_LIMIT,
+            id="limit-minus-1",
+        ),
+        pytest.param(
+            _INJECTED_DRAIN_LIMIT,
+            0,
+            _INJECTED_DRAIN_LIMIT,
+            _INJECTED_DRAIN_LIMIT,
+            id="limit",
+        ),
+        pytest.param(
+            _INJECTED_DRAIN_LIMIT + 1,
+            0,
+            _INJECTED_DRAIN_LIMIT,
+            _INJECTED_DRAIN_LIMIT,
+            id="limit-plus-1",
+        ),
+        pytest.param(4, 0.3, 1, 1, id="time-limit"),
     ],
 )
 async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
-    tmp_path: Path,
+    tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
     caplog: pytest.LogCaptureFixture,
     count: int,
     delay: float,
+    drained: int,
+    accepted: int,
 ) -> None:
     monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", _INJECTED_DRAIN_LIMIT)
     clients = list[socket.socket]()
@@ -981,7 +1142,7 @@ async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
                 await server.start(path)
                 await anyio.wait_all_tasks_blocked()
                 try:
-                    _helper_queued_client(path, clients, True)
+                    _helper_queued_client(path, clients)
                     candidates = [socket.socket(socket.AF_UNIX) for _ in range(count - 1)]
                     clients.extend(candidates)
                     for candidate in candidates:
@@ -1017,12 +1178,10 @@ async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
                     await server.stop()
                     assert time.monotonic() - started < 2, "finite replenishment delayed stop"
                     assert await _helper_raw_eof(clients[0]) == b""
-                    drained = 1 if delay else min(count, _INJECTED_DRAIN_LIMIT)
                     assert attempts == [0] * min(count - 1, drained), (
                         "replenishment did not connect"
                     )
-                    expected = 1 if delay else min(count + 1, _INJECTED_DRAIN_LIMIT)
-                    assert accepts.call_count == expected, "drain exceeded its work or time limit"
+                    assert accepts.call_count == accepted, "drain exceeded its work or time limit"
                     for client in candidates[: drained - 1]:
                         assert await _helper_raw_eof(client) == b"", "an accepted client was reset"
                     for client in candidates[drained - 1 : len(attempts)]:
@@ -1035,32 +1194,51 @@ async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
     waits.assert_clean()
 
 
+def _helper_own_path_withdrawn(path: pathlib.Path, _identity: os.stat_result) -> None:
+    assert not path.exists(), "stop left its own pathname published"
+
+
+def _helper_symlink_kept(path: pathlib.Path, identity: os.stat_result) -> None:
+    current = path.lstat()
+    assert (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino), (
+        "stop removed the symlink that replaced its pathname"
+    )
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "alias",
+    ("second_path", "observe_path"),
     [
-        pytest.param("hardlink", id="hard-link"),
-        pytest.param("symlink", id="renamed-behind-symlink"),
+        pytest.param(_helper_hard_link, _helper_own_path_withdrawn, id="hard-link"),
+        pytest.param(
+            _helper_rename_behind_a_symlink, _helper_symlink_kept, id="renamed-behind-symlink"
+        ),
     ],
 )
 @pytest.mark.parametrize(
-    ("limit", "delay"),
+    ("limit", "delay", "expected_drained"),
     [
-        pytest.param(_INJECTED_DRAIN_LIMIT, 0, id="work-limit"),
-        pytest.param(None, _REFILL_DELAY, id="time-limit"),
+        pytest.param(
+            _INJECTED_DRAIN_LIMIT,
+            0,
+            range(_INJECTED_DRAIN_LIMIT, _INJECTED_DRAIN_LIMIT + 1),
+            id="work-limit",
+        ),
+        pytest.param(unix_socket._DRAIN_LIMIT, _REFILL_DELAY, range(1, _REFILLS), id="time-limit"),
     ],
 )
 async def test_stop_bounds_a_drain_that_another_path_refills(
-    tmp_path: Path,
+    tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
     caplog: pytest.LogCaptureFixture,
-    alias: str,
-    limit: int | None,
+    second_path: Callable[[pathlib.Path], pathlib.Path],
+    observe_path: Callable[[pathlib.Path, os.stat_result], None],
+    limit: int,
     delay: float,
+    expected_drained: range,
 ) -> None:
-    if limit is not None:
-        monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", limit)
+    monkeypatch.setattr(unix_socket, "_DRAIN_LIMIT", limit)
     clients = list[socket.socket]()
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         async with FakeRpcServer() as server:
@@ -1069,8 +1247,8 @@ async def test_stop_bounds_a_drain_that_another_path_refills(
                 await server.start(path)
                 await anyio.wait_all_tasks_blocked()
                 try:
-                    _helper_queued_client(path, clients, True)
-                    reach = _helper_second_path(path, alias)
+                    _helper_queued_client(path, clients)
+                    reach = second_path(path)
                     identity = path.lstat()
                     candidates = [socket.socket(socket.AF_UNIX) for _ in range(_REFILLS)]
                     clients.extend(candidates)
@@ -1104,22 +1282,14 @@ async def test_stop_bounds_a_drain_that_another_path_refills(
                     assert attempts == [0] * drained, (
                         "an accept did not refill through the second path"
                     )
-                    if limit is not None:
-                        assert drained == limit, "the work limit did not end the drain"
+                    assert drained in expected_drained, "the drain did not end at its limit"
                     assert await _helper_raw_eof(clients[0]) == b"", "an accepted client was reset"
                     for client in candidates[: drained - 1]:
                         assert await _helper_raw_eof(client) == b"", "an accepted client was reset"
                     await _helper_raw_closed(candidates[drained - 1])
                     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
                     assert len(warnings) == 1, f"a limited drain must warn once: {warnings!r}"
-                    if alias == "hardlink":
-                        assert not path.exists(), "stop left its own pathname published"
-                    else:
-                        current = path.lstat()
-                        assert (current.st_dev, current.st_ino) == (
-                            identity.st_dev,
-                            identity.st_ino,
-                        ), "stop removed the symlink that replaced its pathname"
+                    observe_path(path, identity)
                 finally:
                     for client in clients:
                         client.close()
@@ -1128,7 +1298,7 @@ async def test_stop_bounds_a_drain_that_another_path_refills(
 
 @pytest.mark.anyio
 async def test_stop_ends_each_client_of_a_large_finite_backlog_by_eof(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     clients = list[socket.socket]()
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
@@ -1139,7 +1309,7 @@ async def test_stop_ends_each_client_of_a_large_finite_backlog_by_eof(
                 await anyio.wait_all_tasks_blocked()
                 try:
                     for _ in range(_LARGE_BACKLOG):
-                        _helper_queued_client(path, clients, True)
+                        _helper_queued_client(path, clients)
                     started = time.monotonic()
                     await server.stop()
                     assert time.monotonic() - started < 2, "a finite backlog delayed stop"

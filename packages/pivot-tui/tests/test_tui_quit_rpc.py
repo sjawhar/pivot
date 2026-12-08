@@ -21,7 +21,7 @@ from pivot_tui.testing import fake_server, socket_waits
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from pytest_mock import MockerFixture
     from textual.pilot import Pilot
@@ -31,16 +31,15 @@ if TYPE_CHECKING:
 
 @final
 class _Client(rpc_client_impl.RpcPivotClient):
-    def __init__(self, server: fake_server.FakeRpcServer, same_turn: bool) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.server = server
-        self.same_turn = same_turn
+        self.during_end: Callable[[], object] | None = None
         self.during_disconnect: Callable[[], None] | None = None
 
     @override
     def end_calls(self) -> None:
-        if self.same_turn:
-            self.server.release_held()
+        if self.during_end is not None:
+            self.during_end()
         super().end_calls()
 
     @override
@@ -60,18 +59,11 @@ class _AppSession:
 
 
 @contextlib.asynccontextmanager
-async def _helper_app(
-    path: pathlib.Path, *, watch: bool = False, method: str = "", reply: str = "never"
-) -> AsyncIterator[_AppSession]:
+async def _helper_app(path: pathlib.Path, *, watch: bool = False) -> AsyncIterator[_AppSession]:
     with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
         server = fake_server.FakeRpcServer()
         server.set_stages(["s"])
-        if method:
-            if reply == "delayed":
-                server.delay_reply(method, 0.5)
-            else:
-                server.hold_reply(method)
-        client = _Client(server, reply == "same-turn")
+        client = _Client()
         with rpc_helpers.socket_watchdog(server, [client]):
             await server.start(path)
             await client.connect(path)
@@ -104,87 +96,166 @@ async def _helper_exit(app: run_tui.PivotApp, started: float) -> None:
     assert time.monotonic() - started < 2, "the app exceeded the 2 s quit bound"
 
 
-async def _helper_quit(path: str, app: run_tui.PivotApp, pilot: Pilot[None]) -> float:
-    if path == "run-q-confirmed":
-        await _helper_running(app, pilot)
-        await _helper_prompt(app, pilot)
-        started = time.monotonic()
-        await pilot.press("y")
-    elif path in ("run-q", "watch-q"):
-        started = time.monotonic()
-        await pilot.press("q")
-    else:
-        started = time.monotonic()
-        app.post_message(
-            run_tui.TuiShutdown(
-                error="RuntimeError: engine crashed" if path == "shutdown-error-watch" else None
-            )
-        )
+async def _helper_press_q(_app: run_tui.PivotApp, pilot: Pilot[None]) -> float:
+    started = time.monotonic()
+    await pilot.press("q")
     return started
 
 
-_WORKERS = {
-    "_load_templates": ("stages", None),
-    "_send_on_error": ("set_on_error", "g"),
-    "_send_commit": ("commit", "c"),
-    "_send_run": ("run", "R"),
-}
-_PATHS = [
-    ("run-q", "_load_templates", False, 0),
-    ("run-q-confirmed", "_load_templates", False, 0),
-    ("shutdown-run", "_load_templates", False, 0),
-    *[
-        (path, worker, True, code)
-        for path, code in (("watch-q", 0), ("shutdown-error-watch", 1))
-        for worker in _WORKERS
-    ],
+async def _helper_confirm_q(app: run_tui.PivotApp, pilot: Pilot[None]) -> float:
+    await _helper_running(app, pilot)
+    await _helper_prompt(app, pilot)
+    started = time.monotonic()
+    await pilot.press("y")
+    return started
+
+
+async def _helper_shut_down(error: str | None, app: run_tui.PivotApp, _pilot: Pilot[None]) -> float:
+    started = time.monotonic()
+    app.post_message(run_tui.TuiShutdown(error=error))
+    return started
+
+
+def _helper_reply_in_the_turn_of_the_end(s: _AppSession, method: str) -> None:
+    s.server.hold_reply(method)
+    s.client.during_end = s.server.release_held
+
+
+def _helper_reply_after_0_5_s(s: _AppSession, method: str) -> None:
+    s.server.delay_reply(method, 0.5)
+
+
+def _helper_never_reply(s: _AppSession, method: str) -> None:
+    s.server.hold_reply(method)
+
+
+async def _helper_call_from_the_mount(s: _AppSession, _pilot: Pilot[None], method: str) -> None:
+    await s.server.wait_for_request(method)
+
+
+async def _helper_call_from_a_key(
+    key: str, s: _AppSession, pilot: Pilot[None], method: str
+) -> None:
+    await s.app.workers.wait_for_complete()
+    await pilot.press(key)
+    await s.server.wait_for_request(method)
+
+
+def _helper_records_the_run_quit(app: run_tui.PivotApp) -> None:
+    assert app.quit_requested, "a committed run-mode quit must be recorded"
+
+
+def _helper_reports_the_cancelled_run(message: str, app: run_tui.PivotApp) -> None:
+    _helper_records_the_run_quit(app)
+    assert app.exit_message == message
+
+
+def _helper_nothing_more_to_observe(_app: run_tui.PivotApp) -> None:
+    """This quit's exit code is its whole observed outcome."""
+
+
+_CANCELLED = "Run cancelled: 1 running stage(s) stopped."
+_NO_CANCEL_REPLY = " The cancel request failed: no reply."
+_ENGINE_CRASH = "RuntimeError: engine crashed"
+# Each call: its app worker, its RPC method, and how the test starts it.
+_MOUNT_CALL = ("_load_templates", "stages", _helper_call_from_the_mount)
+_WATCH_CALLS = [
+    _MOUNT_CALL,
+    ("_send_on_error", "set_on_error", functools.partial(_helper_call_from_a_key, "g")),
+    ("_send_commit", "commit", functools.partial(_helper_call_from_a_key, "c")),
+    ("_send_run", "run", functools.partial(_helper_call_from_a_key, "R")),
+]
+# Each reply: how the engine answers the call, its repetitions, and the exit message of a
+# confirmed quit, whose cancel waits for the call to release the client's lock.
+_REPLIES = [
+    ("same-turn", _helper_reply_in_the_turn_of_the_end, 20, _CANCELLED + _NO_CANCEL_REPLY),
+    ("delayed", _helper_reply_after_0_5_s, 1, _CANCELLED),
+    ("never", _helper_never_reply, 1, _CANCELLED + _NO_CANCEL_REPLY),
+]
+# Each unprompted quit: how it is committed, watch mode, the exit code, what else it leaves
+# observable, and the calls it meets.
+_QUITS = [
+    ("run-q", _helper_press_q, False, 0, _helper_records_the_run_quit, [_MOUNT_CALL]),
+    (
+        "shutdown-run",
+        functools.partial(_helper_shut_down, None),
+        False,
+        0,
+        _helper_nothing_more_to_observe,
+        [_MOUNT_CALL],
+    ),
+    ("watch-q", _helper_press_q, True, 0, _helper_nothing_more_to_observe, _WATCH_CALLS),
+    (
+        "shutdown-error-watch",
+        functools.partial(_helper_shut_down, _ENGINE_CRASH),
+        True,
+        1,
+        _helper_nothing_more_to_observe,
+        _WATCH_CALLS,
+    ),
 ]
 _CASES = [
-    pytest.param(
-        path,
-        worker,
-        watch,
-        code,
-        reply,
-        20 if reply == "same-turn" else 1,
-        id=f"{path}-{worker}-{reply}",
-    )
-    for path, worker, watch, code in _PATHS
-    for reply in ("same-turn", "delayed", "never")
+    *(
+        pytest.param(
+            commit_quit,
+            watch,
+            method,
+            start,
+            answer,
+            repeats,
+            code,
+            observe,
+            id=f"{path}-{worker}-{reply}",
+        )
+        for path, commit_quit, watch, code, observe, calls in _QUITS
+        for worker, method, start in calls
+        for reply, answer, repeats, _confirmed in _REPLIES
+    ),
+    *(
+        pytest.param(
+            _helper_confirm_q,
+            False,
+            method,
+            start,
+            answer,
+            repeats,
+            0,
+            functools.partial(_helper_reports_the_cancelled_run, confirmed),
+            id=f"run-q-confirmed-{worker}-{reply}",
+        )
+        for worker, method, start in [_MOUNT_CALL]
+        for reply, answer, repeats, confirmed in _REPLIES
+    ),
 ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("path", "worker", "watch", "code", "reply", "repeats"), _CASES)
+@pytest.mark.parametrize(
+    ("commit_quit", "watch", "method", "start", "answer", "repeats", "code", "observe"),
+    _CASES,
+)
 async def test_a_committed_quit_ends_each_waiting_rpc_call_without_a_cancel(
     tmp_path: pathlib.Path,
-    path: str,
-    worker: str,
+    commit_quit: Callable[[run_tui.PivotApp, Pilot[None]], Awaitable[float]],
     watch: bool,
-    code: int,
-    reply: str,
+    method: str,
+    start: Callable[[_AppSession, Pilot[None], str], Awaitable[None]],
+    answer: Callable[[_AppSession, str], None],
     repeats: int,
+    code: int,
+    observe: Callable[[run_tui.PivotApp], None],
 ) -> None:
-    method, key = _WORKERS[worker]
     for _ in range(repeats):
-        async with _helper_app(tmp_path / "app.sock", watch=watch, method=method, reply=reply) as s:
+        async with _helper_app(tmp_path / "app.sock", watch=watch) as s:
+            answer(s, method)
             conn = s.client._conn
             async with s.app.run_test() as pilot:
-                if key is not None:
-                    await s.app.workers.wait_for_complete()
-                    await pilot.press(key)
-                await s.server.wait_for_request(method)
+                await start(s, pilot, method)
                 await anyio.sleep(0.01)
-                started = await _helper_quit(path, s.app, pilot)
+                started = await commit_quit(s.app, pilot)
                 await _helper_exit(s.app, started)
                 assert s.app.return_code == code, "the quit lost the engine's exit outcome"
-                if path in ("run-q", "run-q-confirmed"):
-                    assert s.app.quit_requested, "a committed run-mode quit must be recorded"
-                if path == "run-q-confirmed":
-                    suffix = "" if reply == "delayed" else " The cancel request failed: no reply."
-                    assert (
-                        s.app.exit_message == "Run cancelled: 1 running stage(s) stopped." + suffix
-                    )
+                observe(s.app)
             endings = [e for e in s.waits.endings if e["stream"] is conn and e["op"] == "receive"]
             assert endings, "the worker never reached the real socket receive"
             assert all(
@@ -197,7 +268,8 @@ async def test_a_committed_quit_ends_each_waiting_rpc_call_without_a_cancel(
 async def test_a_committed_quit_ends_a_call_queued_behind_the_call_lock(
     tmp_path: pathlib.Path,
 ) -> None:
-    async with _helper_app(tmp_path / "queued.sock", watch=True, method="commit") as s:
+    async with _helper_app(tmp_path / "queued.sock", watch=True) as s:
+        s.server.hold_reply("commit")
         conn = s.client._conn
         async with s.app.run_test() as pilot:
             await s.app.workers.wait_for_complete()
@@ -205,7 +277,7 @@ async def test_a_committed_quit_ends_a_call_queued_behind_the_call_lock(
             await s.server.wait_for_request("commit")
             await pilot.press("R")
             assert s.server.request_times("run") == [], "the run was not queued behind commit"
-            started = await _helper_quit("watch-q", s.app, pilot)
+            started = await _helper_press_q(s.app, pilot)
             await _helper_exit(s.app, started)
         endings = [e for e in s.waits.endings if e["stream"] is conn]
         assert any(
@@ -291,28 +363,34 @@ class _PollThread:
         assert not self.thread.is_alive(), "test teardown left its poller thread alive"
 
 
+async def _helper_shut_down_then_decline(app: run_tui.PivotApp, pilot: Pilot[None]) -> None:
+    await _helper_running(app, pilot)
+    await _helper_prompt(app, pilot)
+    app.post_message(run_tui.TuiShutdown())
+    await pilot.pause()
+    await pilot.press("n")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path",
+    ("quit_path", "watch"),
     [
-        pytest.param(p, id=p)
-        for p in (
-            "run-q",
-            "run-q-confirmed",
-            "watch-q",
-            "shutdown-run",
-            "shutdown-error-watch",
-            "shutdown-then-decline",
-        )
+        pytest.param(_helper_press_q, False, id="run-q"),
+        pytest.param(_helper_confirm_q, False, id="run-q-confirmed"),
+        pytest.param(_helper_press_q, True, id="watch-q"),
+        pytest.param(functools.partial(_helper_shut_down, None), False, id="shutdown-run"),
+        pytest.param(
+            functools.partial(_helper_shut_down, _ENGINE_CRASH), True, id="shutdown-error-watch"
+        ),
+        pytest.param(_helper_shut_down_then_decline, False, id="shutdown-then-decline"),
     ],
 )
 async def test_each_quit_path_stops_a_real_poller_without_a_cancel(
     tmp_path: pathlib.Path,
-    path: str,
+    quit_path: Callable[[run_tui.PivotApp, Pilot[None]], Awaitable[object]],
+    watch: bool,
 ) -> None:
-    async with _helper_app(
-        tmp_path / "thread.sock", watch=path in ("watch-q", "shutdown-error-watch")
-    ) as s:
+    async with _helper_app(tmp_path / "thread.sock", watch=watch) as s:
         s.server.hold_reply("events_since")
         s.server.inject_event(
             {"type": "log_line", "stage": "s", "line": "held", "is_stderr": False, "timestamp": 1.0}
@@ -322,14 +400,7 @@ async def test_each_quit_path_stops_a_real_poller_without_a_cancel(
         try:
             async with s.app.run_test() as pilot:
                 await s.server.wait_for_request("events_since")
-                if path == "shutdown-then-decline":
-                    await _helper_running(s.app, pilot)
-                    await _helper_prompt(s.app, pilot)
-                    s.app.post_message(run_tui.TuiShutdown())
-                    await pilot.pause()
-                    await pilot.press("n")
-                else:
-                    await _helper_quit(path, s.app, pilot)
+                await quit_path(s.app, pilot)
                 await thread.join()
         finally:
             await thread.cleanup()
@@ -339,7 +410,8 @@ async def test_each_quit_path_stops_a_real_poller_without_a_cancel(
 async def test_a_declined_quit_prompt_keeps_the_app_its_poller_and_its_call(
     tmp_path: pathlib.Path,
 ) -> None:
-    async with _helper_app(tmp_path / "decline.sock", method="stages") as s:
+    async with _helper_app(tmp_path / "decline.sock") as s:
+        s.server.hold_reply("stages")
         thread = _PollThread(tmp_path / "decline.sock", s.server, s.app)
         thread.thread.start()
         try:
@@ -361,51 +433,86 @@ async def test_a_declined_quit_prompt_keeps_the_app_its_poller_and_its_call(
         assert not thread.errors, thread.errors
 
 
+def _helper_answer_at_once(_server: fake_server.FakeRpcServer) -> None:
+    """Keep the fake server's default: it answers each call at once."""
+
+
+async def _helper_after_the_mount_calls(s: _AppSession) -> None:
+    await s.app.workers.wait_for_complete()
+
+
+async def _helper_while_the_stages_call_waits(s: _AppSession) -> None:
+    await s.server.wait_for_request("stages")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("reply", "delay", "lock_held", "suffix"),
+    ("answer", "ready", "exit_message"),
     [
-        pytest.param("accepted", 0.0, False, "", id="accepted"),
-        pytest.param("delayed", 0.5, False, "", id="reply-after-0.5s"),
         pytest.param(
-            "delayed", 1.5, False, " The cancel request failed: no reply.", id="reply-after-1.5s"
+            _helper_answer_at_once, _helper_after_the_mount_calls, _CANCELLED, id="accepted"
         ),
-        pytest.param("never", 0.0, False, " The cancel request failed: no reply.", id="no-reply"),
         pytest.param(
-            "accepted", 0.0, True, " The cancel request failed: no reply.", id="lock-held"
+            functools.partial(fake_server.FakeRpcServer.delay_reply, method="cancel", seconds=0.5),
+            _helper_after_the_mount_calls,
+            _CANCELLED,
+            id="reply-after-0.5s",
+        ),
+        pytest.param(
+            functools.partial(fake_server.FakeRpcServer.delay_reply, method="cancel", seconds=1.5),
+            _helper_after_the_mount_calls,
+            _CANCELLED + _NO_CANCEL_REPLY,
+            id="reply-after-1.5s",
+        ),
+        pytest.param(
+            functools.partial(fake_server.FakeRpcServer.hold_reply, method="cancel"),
+            _helper_after_the_mount_calls,
+            _CANCELLED + _NO_CANCEL_REPLY,
+            id="no-reply",
+        ),
+        pytest.param(
+            functools.partial(fake_server.FakeRpcServer.hold_reply, method="stages"),
+            _helper_while_the_stages_call_waits,
+            _CANCELLED + _NO_CANCEL_REPLY,
+            id="lock-held",
         ),
     ],
 )
 async def test_a_confirmed_quit_exits_within_2_s_of_the_confirmation(
     tmp_path: pathlib.Path,
-    reply: str,
-    delay: float,
-    lock_held: bool,
-    suffix: str,
+    answer: Callable[[fake_server.FakeRpcServer], None],
+    ready: Callable[[_AppSession], Awaitable[None]],
+    exit_message: str,
 ) -> None:
-    async with _helper_app(tmp_path / "confirm.sock", method="stages" if lock_held else "") as s:
-        if reply == "never":
-            s.server.hold_reply("cancel")
-        elif delay:
-            s.server.delay_reply("cancel", delay)
+    async with _helper_app(tmp_path / "confirm.sock") as s:
+        answer(s.server)
         async with s.app.run_test() as pilot:
-            if lock_held:
-                await s.server.wait_for_request("stages")
-            else:
-                await s.app.workers.wait_for_complete()
-            started = await _helper_quit("run-q-confirmed", s.app, pilot)
+            await ready(s)
+            started = await _helper_confirm_q(s.app, pilot)
             await _helper_exit(s.app, started)
-            assert s.app.exit_message == "Run cancelled: 1 running stage(s) stopped." + suffix
+            assert s.app.exit_message == exit_message
+
+
+async def _helper_quit_before_the_prompt(app: run_tui.PivotApp, _pilot: Pilot[None]) -> None:
+    await app.action_quit()
+    assert not helpers.prompting(app), "the shutdown must precede the prompt"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "answer", "early", "code", "bells"),
+    ("error", "answer", "begin_quit", "code", "bells"),
     [
-        pytest.param(None, "n", False, 0, 1, id="shutdown-then-decline"),
-        pytest.param("RuntimeError: engine crashed", "n", False, 1, 0, id="error-then-decline"),
-        pytest.param(None, "y", False, 0, 0, id="shutdown-then-confirm"),
-        pytest.param(None, "n", True, 0, 1, id="shutdown-before-the-prompt-then-decline"),
+        pytest.param(None, "n", _helper_prompt, 0, 1, id="shutdown-then-decline"),
+        pytest.param(_ENGINE_CRASH, "n", _helper_prompt, 1, 0, id="error-then-decline"),
+        pytest.param(None, "y", _helper_prompt, 0, 0, id="shutdown-then-confirm"),
+        pytest.param(
+            None,
+            "n",
+            _helper_quit_before_the_prompt,
+            0,
+            1,
+            id="shutdown-before-the-prompt-then-decline",
+        ),
     ],
 )
 async def test_a_shutdown_during_the_quit_prompt_is_kept(
@@ -413,7 +520,7 @@ async def test_a_shutdown_during_the_quit_prompt_is_kept(
     mocker: MockerFixture,
     error: str | None,
     answer: str,
-    early: bool,
+    begin_quit: Callable[[run_tui.PivotApp, Pilot[None]], Awaitable[None]],
     code: int,
     bells: int,
 ) -> None:
@@ -422,11 +529,7 @@ async def test_a_shutdown_during_the_quit_prompt_is_kept(
         async with s.app.run_test() as pilot:
             await s.app.workers.wait_for_complete()
             await _helper_running(s.app, pilot)
-            if early:
-                await s.app.action_quit()
-                assert not helpers.prompting(s.app), "the shutdown must precede the prompt"
-            else:
-                await _helper_prompt(s.app, pilot)
+            await begin_quit(s.app, pilot)
             s.app.post_message(run_tui.TuiShutdown(error=error))
             await pilot.pause()
             await helpers.wait_until(pilot, lambda: helpers.prompting(s.app), "the quit prompt")
@@ -437,25 +540,25 @@ async def test_a_shutdown_during_the_quit_prompt_is_kept(
             assert bell.call_count == bells, "a kept shutdown lost its bell outcome"
 
 
-def _helper_key(app: run_tui.PivotApp, key: str) -> None:
-    actions = {
-        "c": app.action_commit,
-        "R": app.action_force_rerun_all,
-        "g": app.action_toggle_keep_going,
-    }
-    actions[key]()
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", [pytest.param(k, id=k) for k in ("c", "R", "g")])
-async def test_a_key_during_the_quit_sends_no_request(tmp_path: pathlib.Path, key: str) -> None:
+@pytest.mark.parametrize(
+    "action",
+    [
+        pytest.param(run_tui.PivotApp.action_commit, id="c"),
+        pytest.param(run_tui.PivotApp.action_force_rerun_all, id="R"),
+        pytest.param(run_tui.PivotApp.action_toggle_keep_going, id="g"),
+    ],
+)
+async def test_a_key_during_the_quit_sends_no_request(
+    tmp_path: pathlib.Path, action: Callable[[run_tui.PivotApp], None]
+) -> None:
     async with _helper_app(tmp_path / "key.sock", watch=True) as s:
         conn = s.client._conn
         assert conn is not None, "the p2 row must observe the app's real stream"
         async with s.app.run_test() as pilot:
             await s.app.workers.wait_for_complete()
-            s.client.during_disconnect = functools.partial(_helper_key, s.app, key)
-            started = await _helper_quit("watch-q", s.app, pilot)
+            s.client.during_disconnect = functools.partial(action, s.app)
+            started = await _helper_press_q(s.app, pilot)
             await _helper_exit(s.app, started)
             s.client.during_disconnect = None
         late_sends = [
@@ -473,16 +576,15 @@ async def test_a_key_during_the_quit_sends_no_request(tmp_path: pathlib.Path, ke
 async def test_a_key_just_before_the_quit_starts_a_call_that_ends_without_a_cancel(
     tmp_path: pathlib.Path,
 ) -> None:
-    async with (
-        _helper_app(tmp_path / "before.sock", watch=True, method="commit") as s,
-        s.app.run_test() as _pilot,
-    ):
-        await s.app.workers.wait_for_complete()
-        s.app.action_commit()
-        started = time.monotonic()
-        await s.app.action_quit()
-        await _helper_exit(s.app, started)
-        assert s.app.return_code == 0, "a pending RPC worker failed after the client closed"
+    async with _helper_app(tmp_path / "before.sock", watch=True) as s:
+        s.server.hold_reply("commit")
+        async with s.app.run_test() as _pilot:
+            await s.app.workers.wait_for_complete()
+            s.app.action_commit()
+            started = time.monotonic()
+            await s.app.action_quit()
+            await _helper_exit(s.app, started)
+            assert s.app.return_code == 0, "a pending RPC worker failed after the client closed"
 
 
 @pytest.mark.asyncio
@@ -501,7 +603,7 @@ async def test_a_worker_that_outlives_the_quit_budget_still_lets_the_app_exit_wi
                 assert any(call.method == "commit" for call in client.calls), (
                     "the event wait never began"
                 )
-                started = await _helper_quit("watch-q", app, pilot)
+                started = await _helper_press_q(app, pilot)
                 await _helper_exit(app, started)
                 assert not release.is_set(), (
                     "the held event was released before the budget was tested"
