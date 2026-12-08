@@ -17,8 +17,9 @@ in-process moto server (``moto_services``), or on fake-gcs-server (``gcs_bucket`
 Docker: skipped without it, run in CI). Each stage function appends its name to a log outside
 both clones, so a test sees which stages ran. L10, U4, U5 and P21 drive the same command through
 a probe (``python -c``) that runs ``pivot``'s CLI: L10's logs each HTTP request its S3 client
-sends, U4's makes its S3 backend's row read fail, and U5's and P21's do both, failing the backend
-methods they name.
+sends, U4's makes its S3 backend's row read fail, U5's does both, failing the backend methods it
+names, and P21's probes log each request and fail either the backend methods they name or the
+read of one stage's records for its row push (``run_cache.stage_row``).
 
 This module imports no module that v0.11.3 lacks (``pivot.remote.run_cache`` is new): there it
 collects, and each test fails on the option, the row layout or the restore it names. Keys are
@@ -3908,3 +3909,382 @@ def test_push_dry_run_checks_existing_row_without_writing(
     assert _lines_starting(pushed.stdout, "Run-cache rows to ") == expected.rows, pushed.stdout
     assert _bucket_read(bucket, row) == existing.row, "the push leaves the row's bytes it should"
     assert set(_object_keys(existing.restored)) <= set(_bucket_keys(bucket, f"{_PREFIX}files/"))
+
+
+# =============================================================================
+# Table P: a push and its dry run take a listing another stage commits (P21)
+# =============================================================================
+
+# A project of two stages that each write a directory. p/first, from in.txt, writes a.txt,
+# stamped as ``_STAMPED_PAIR_PIPELINE``'s p/tree stamps it, and b.txt, the same bytes in every
+# run; p/tree writes each file files.json names, with the text files.json gives it. Either stage
+# can be registered first.
+_TWO_DIRECTORIES = """\
+import uuid
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def first(text: str) -> Annotated[dict[str, str], directory]:
+    return {"a.txt": text + uuid.uuid4().hex, "b.txt": text + "b"}
+
+
+@stage
+def tree(files: dict[str, str]) -> Annotated[dict[str, str], directory]:
+    return files
+
+
+with Pipeline("p") as pipeline:
+"""
+_FIRST_REGISTERED = '    first(pipeline.input("in.txt", t=str))\n'
+_TREE_REGISTERED = '    tree(pipeline.input("files.json", t=dict[str, str]))\n'
+_FIRST_REGISTERED_FIRST = _TWO_DIRECTORIES + _FIRST_REGISTERED + _TREE_REGISTERED
+_TREE_REGISTERED_FIRST = _TWO_DIRECTORIES + _TREE_REGISTERED + _FIRST_REGISTERED
+# The inputs as committed: files.json names one file, of p/tree's own
+_TWO_DIRECTORIES_FILES = {
+    "data/raw/in.txt": "hello\n",
+    "data/raw/files.json": json.dumps({"seed.txt": "seed"}),
+}
+# The targets of an explicit push of both stages, p/first first
+_BOTH_TARGETS = ("p/first", "p/tree")
+# The line of a push's dry run that would push the rows of both stages, in the order it names
+# them: its targets' order, or, with none, the order the pipeline registers them in
+_FIRST_THEN_TREE_PLAN = ["Would push run-cache rows to 'origin': p/first, p/tree"]
+_TREE_THEN_FIRST_PLAN = ["Would push run-cache rows to 'origin': p/tree, p/first"]
+# The row line of a push that creates p/tree's row and keeps the first writer's p/first row,
+# sending none of the objects that row names (the remote held them, or the command sent them
+# before it reached that row) or sending the listing it names that the remote lost; or that fails
+# p/first
+_KEPT_ROWS = [rows_line("origin", created=1, already=1)]
+_REPAIRED_ROWS = [rows_line("origin", created=1, repaired=1)]
+_FAILED_ROWS = [rows_line("origin", created=1, failed=1)]
+# The requests a dry run that takes each listing from the cache or a committed file may send
+_NO_LISTING_READS = _PREVIEW_READS - {"listing"}
+# What the error of a listing that disagrees with its directory's record names
+_RECORD_MISMATCH = "but its lock or .pvt records"
+
+
+def _listing_from_another_stage(made: _Clones, bucket: _Bucket) -> str:
+    """Clone A runs the project and pushes its objects and rows. Clone B runs it with files.json
+    naming each file of clone A's p/first directory, with its text: its p/first runs at clone A's
+    run key and writes another directory, and its p/tree writes clone A's p/first directory, so
+    the listing p/tree commits is the one clone A's p/first row names. That listing is then lost
+    from clone B's cache and from the remote, so only p/tree's committed listing file holds it.
+    Returns its hash."""
+    _run_and_push(made, bucket.remote)
+    (record,) = _lock_data(made.a, "p/first")["output_hashes"].values()
+    assert types.is_dir_hash(record), record
+    a_files = made.a / ".pivot" / "cache" / "files"
+    written = {
+        member["relpath"]: cache.get_cache_path(a_files, member["hash"]).read_bytes().decode()
+        for member in listing.read(None, record, a_files)["files"]
+    }
+    (made.b / "data" / "raw" / "files.json").write_text(json.dumps(written))
+    helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
+    listed = record["hash"]
+    assert _run_key(made.b, "p/first") == _run_key(made.a, "p/first"), "p/first keeps its key"
+    assert _output_hashes(made.b, "p/first") != {listed}, "p/first writes another directory"
+    assert _output_hashes(made.b, "p/tree") == {listed}, "p/tree writes A's p/first directory"
+
+    ((identity, tree),) = _lock_data(made.b, "p/tree")["output_hashes"].items()
+    assert types.is_dir_hash(tree), tree
+    b_files = made.b / ".pivot" / "cache" / "files"
+    cache.get_cache_path(b_files, listed).unlink()
+    _lose(bucket, (listed,))
+    committed = listing.output_listing_path(lock.get_stages_dir(made.b / ".pivot"), identity)
+    assert listing.read(committed, tree, b_files)["files"], "p/tree's listing stays readable"
+    lost = keys.hash_to_key(_PREFIX, listed)
+    assert lost not in _bucket_keys(bucket, _PREFIX), "the remote lacks the listing"
+    return listed
+
+
+def _one_more_file(bucket: _Bucket, key: str) -> None:
+    """Make the directory the remote's row at ``key`` names record one file more than its listing
+    holds: a count a row may hold, which the listing's check against that record refuses."""
+    entry = json.loads(_bucket_read(bucket, key))
+    (output,) = entry["output_hashes"]
+    body = json.dumps(
+        {**entry, "output_hashes": [{**output, "nfiles": output["nfiles"] + 1}]}
+    ).encode()
+    bucket.client.put_object(Bucket=bucket.name, Key=key, Body=body)
+
+
+@pytest.mark.parametrize(
+    ("targets", "pipeline", "metadata", "expected"),
+    [
+        pytest.param(
+            _BOTH_TARGETS,
+            _FIRST_REGISTERED_FIRST,
+            None,
+            _Expected(_FIRST_THEN_TREE_PLAN, _KEPT_ROWS, 0, 0, _NO_LISTING_READS),
+            id="explicit-first-valid",
+        ),
+        pytest.param(
+            _BOTH_TARGETS,
+            _FIRST_REGISTERED_FIRST,
+            _one_more_file,
+            _Expected(_plan("p/tree"), _FAILED_ROWS, 1, 1, _NO_LISTING_READS),
+            id="explicit-first-bad-metadata",
+        ),
+        pytest.param(
+            _BOTH_TARGETS,
+            _TREE_REGISTERED_FIRST,
+            None,
+            _Expected(_FIRST_THEN_TREE_PLAN, _KEPT_ROWS, 0, 0, _NO_LISTING_READS),
+            id="explicit-reverse-valid",
+        ),
+        pytest.param(
+            _BOTH_TARGETS,
+            _TREE_REGISTERED_FIRST,
+            _one_more_file,
+            _Expected(_plan("p/tree"), _FAILED_ROWS, 1, 1, _NO_LISTING_READS),
+            id="explicit-reverse-bad-metadata",
+        ),
+        pytest.param(
+            (),
+            _FIRST_REGISTERED_FIRST,
+            None,
+            _Expected(_FIRST_THEN_TREE_PLAN, _REPAIRED_ROWS, 0, 0, _NO_LISTING_READS),
+            id="untargeted-first-valid",
+        ),
+        pytest.param(
+            (),
+            _FIRST_REGISTERED_FIRST,
+            _one_more_file,
+            _Expected(_plan("p/tree"), _FAILED_ROWS, 1, 1, _NO_LISTING_READS),
+            id="untargeted-first-bad-metadata",
+        ),
+        pytest.param(
+            (),
+            _TREE_REGISTERED_FIRST,
+            None,
+            _Expected(_TREE_THEN_FIRST_PLAN, _KEPT_ROWS, 0, 0, _NO_LISTING_READS),
+            id="untargeted-reverse-valid",
+        ),
+        pytest.param(
+            (),
+            _TREE_REGISTERED_FIRST,
+            _one_more_file,
+            _Expected(_plan("p/tree"), _FAILED_ROWS, 1, 1, _NO_LISTING_READS),
+            id="untargeted-reverse-bad-metadata",
+        ),
+    ],
+)
+def test_row_preview_uses_another_targets_committed_listing(
+    tmp_path: pathlib.Path,
+    moto_services: dict[str, str],
+    targets: tuple[str, ...],
+    pipeline: str,
+    metadata: Callable[[_Bucket, str], None] | None,
+    expected: _Expected,
+) -> None:
+    """P21, a listing another stage commits: clone A ran the two-directory project and pushed
+    its objects and rows. In clone B, p/first runs at clone A's run key and writes another
+    directory, and p/tree writes clone A's p/first directory, whose listing only p/tree's
+    committed listing file holds: clone B's cache and the remote lack it
+    (``_listing_from_another_stage``). At p/first's key the remote holds clone A's row as it
+    pushed it, or with its directory recording one file more than the listing holds
+    (``metadata``). Clone B runs `pivot push --remote-run-cache --jobs 1` of ``targets`` (both
+    stages, p/first first, or none), the pipeline registering either stage first: with
+    ``--dry-run``, then without.
+
+    The dry run and the push decide p/first's row with that listing, whichever stage they read
+    first. With the row as pushed, both keep it; with the extra file, both fail p/first on the
+    listing's check against the row's record, naming the listing, exit 1 and keep the row.
+    Either way p/tree's row goes: the dry run names it as a row it would push, and the push
+    creates it and sends the listing. The dry run writes nothing (the remote's objects, the
+    clone's cache, local rows and remote index are as they were), and sends only reads of
+    whether objects exist and of rows: it downloads no listing. Whether the command sends the
+    lost listing before it reaches p/first's row (``already``) or p/first's row push sends it
+    (``repaired``) depends on the targets and the order the stages are registered in, so each
+    case names its own row line; in every case the first writer's row is kept."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, pipeline, _TWO_DIRECTORIES_FILES)
+    listed = _listing_from_another_stage(made, bucket)
+    first_row = _row_on_remote(made, "p/first")
+    tree_row = keys.run_cache_key(_PREFIX, "p/tree", _run_key(made.b, "p/tree"))
+    if metadata is not None:
+        metadata(bucket, first_row)
+    remote_before = _remote_state(bucket)
+    local_before = _local_state(made.b, remote_before)
+    assert tree_row not in remote_before, "the remote holds no row at clone B's p/tree key"
+    probe = (sys.executable, "-c", _FAILING_BACKEND_PROBE)
+    # No backend method fails: the probe only logs each request
+    logged = ("", "RemoteAccessDeniedError", json.dumps(_DENIAL))
+    command = ("push", *_ROWS_ON, "--jobs", "1")
+    log = tmp_path / "dry-run-requests.jsonl"
+
+    dry = helpers.run_cli(
+        made.b,
+        made.home,
+        *probe,
+        str(log),
+        *logged,
+        *command,
+        "--dry-run",
+        *targets,
+        extra_env=bucket.remote.env,
+    )
+    remote_after_dry = _remote_state(bucket)
+    local_after_dry = _local_state(made.b, remote_before)
+    pushed = helpers.run_cli(
+        made.b,
+        made.home,
+        *probe,
+        str(tmp_path / "push-requests.jsonl"),
+        *logged,
+        *command,
+        *targets,
+        extra_env=bucket.remote.env,
+    )
+
+    # The dry run
+    head = "  Error: "
+    dry_errors = _lines_starting(dry.stderr, head)
+    assert len(dry_errors) == expected.errors, dry.stderr
+    for line in dry_errors:
+        assert line.startswith(f"{head}p/first: "), line
+        for piece in (listed, _RECORD_MISMATCH):
+            assert piece in line, line
+    assert dry.returncode == expected.code, dry.stdout + dry.stderr
+    assert _row_plan(dry.stdout) == expected.plan, dry.stdout
+    assert remote_after_dry == remote_before, "the dry run writes nothing on the remote"
+    assert local_after_dry == local_before, "the dry run writes no object, row or index entry"
+    sent = _sent(log)
+    listings = frozenset(
+        content_hash
+        for clone in (made.a, made.b)
+        for stage in ("p/first", "p/tree")
+        for content_hash in _output_hashes(clone, stage)
+    )
+    assert {entry.method for entry in sent} <= {"GET", "HEAD"}, sent
+    assert {_request_kind(entry, listings) for entry in sent} <= expected.reads, sent
+    # The push
+    assert _lines_starting(pushed.stderr, head) == dry_errors, (dry.stderr, pushed.stderr)
+    assert pushed.returncode == expected.code, pushed.stdout + pushed.stderr
+    kept = _bucket_read(bucket, first_row)
+    assert kept == remote_before[first_row], "the push keeps the first writer's p/first row"
+    created = _bucket_read(bucket, tree_row)
+    assert created == _local_row(made.b, "p/tree"), "the push creates clone B's p/tree row"
+    assert _lines_starting(pushed.stdout, "Run-cache rows to ") == expected.rows, pushed.stdout
+    sent_listing = keys.hash_to_key(_PREFIX, listed)
+    assert sent_listing in _bucket_keys(bucket, _PREFIX), "the push sends the listing"
+
+
+# `python -c _FAILING_STAGE_ROW_PROBE <log> <stage> <cause> <pivot argument>...` runs `pivot`
+# with each HTTP request its S3 client sends logged to <log>, as ``_REQUEST_LOG_PROBE`` logs it,
+# and each read of the records of <stage> for its row push (``run_cache.stage_row``) failing with
+# ``ValueError(<cause>)``, an error no row push handles, as a listing that read stores in the
+# cache fails when its bytes hash to another directory (``listing.store_object``). The records
+# of every other stage are read as they are.
+_FAILING_STAGE_ROW_PROBE = r"""
+import functools
+import itertools
+import json
+import sys
+import unittest.mock
+
+from aiobotocore import httpsession
+
+from pivot import cli
+from pivot.remote import run_cache
+
+log = open(sys.argv.pop(1), "a", buffering=1)
+failing = sys.argv.pop(1)
+cause = sys.argv.pop(1)
+numbers = itertools.count()
+send = httpsession.AIOHTTPSession.send
+stage_row = run_cache.stage_row
+
+
+@functools.wraps(send)
+async def logged(self, request):
+    number = next(numbers)
+    log.write(json.dumps([number, True, request.method, request.url]) + "\n")
+    try:
+        return await send(self, request)
+    finally:
+        log.write(json.dumps([number, False, request.method, request.url]) + "\n")
+
+
+@functools.wraps(stage_row)
+def read(stage_name, *args, **kwargs):
+    if stage_name == failing:
+        raise ValueError(cause)
+    return stage_row(stage_name, *args, **kwargs)
+
+
+with (
+    unittest.mock.patch.object(httpsession.AIOHTTPSession, "send", logged),
+    unittest.mock.patch.object(run_cache, "stage_row", read),
+):
+    cli.cli()
+"""
+# The cause ``_FAILING_STAGE_ROW_PROBE`` fails p/first's read with
+_DISCOVERY_FAILURE = "the listing bytes hash to another directory"
+
+
+def test_row_push_discovery_error_does_not_prevent_another_stage_push(
+    tmp_path: pathlib.Path, moto_services: dict[str, str]
+) -> None:
+    """P21, a stage whose records cannot be read: clone A ran the two-directory project, which
+    registers p/first first, and pushed nothing. The probe makes the read of p/first's records
+    for its row push fail with an error no row push handles. Clone A runs `pivot push
+    --remote-run-cache --jobs 1` with no targets, with ``--dry-run``, then without.
+
+    The dry run raises the error at once: it names it, exits 1, reads no row, and writes nothing
+    (the remote's objects, the clone's cache, local rows and remote index are as they were). The
+    push fails p/first alone: with one stage pushed at a time, p/first's error stops no push of
+    p/tree, which creates p/tree's row; the push then names p/first's error and exits 1, and the
+    remote holds no row of p/first."""
+    bucket = _s3_bucket(moto_services["s3"])
+    made = _clones(tmp_path, bucket.remote, _FIRST_REGISTERED_FIRST, _TWO_DIRECTORIES_FILES)
+    helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
+    tree_row = _row_on_remote(made, "p/tree")
+    remote_before = _remote_state(bucket)
+    local_before = _local_state(made.a, remote_before)
+    probe = (sys.executable, "-c", _FAILING_STAGE_ROW_PROBE)
+    failure = ("p/first", _DISCOVERY_FAILURE)
+    command = ("push", *_ROWS_ON, "--jobs", "1")
+    log = tmp_path / "dry-run-requests.jsonl"
+
+    dry = helpers.run_cli(
+        made.a,
+        made.home,
+        *probe,
+        str(log),
+        *failure,
+        *command,
+        "--dry-run",
+        extra_env=bucket.remote.env,
+    )
+    remote_after_dry = _remote_state(bucket)
+    local_after_dry = _local_state(made.a, remote_before)
+    pushed = helpers.run_cli(
+        made.a,
+        made.home,
+        *probe,
+        str(tmp_path / "push-requests.jsonl"),
+        *failure,
+        *command,
+        extra_env=bucket.remote.env,
+    )
+
+    # The dry run
+    assert dry.returncode == 1, dry.stdout + dry.stderr
+    (named,) = _lines_starting(dry.stderr, "Error: ")
+    assert _DISCOVERY_FAILURE in named, dry.stderr
+    assert remote_after_dry == remote_before, "the dry run writes nothing on the remote"
+    assert local_after_dry == local_before, "the dry run writes no object, row or index entry"
+    sent = _sent(log)
+    assert {entry.method for entry in sent} <= {"GET", "HEAD"}, sent
+    assert {_request_kind(entry, frozenset[str]()) for entry in sent} <= _OBJECT_READS, sent
+    # The push
+    assert pushed.returncode == 1, pushed.stdout + pushed.stderr
+    (raised,) = _lines_starting(pushed.stderr, "Error: ")
+    assert _DISCOVERY_FAILURE in raised, pushed.stderr
+    assert _bucket_keys(bucket, f"{_PREFIX}ac/") == [tree_row], "p/tree's row alone is pushed"
+    created = _bucket_read(bucket, tree_row)
+    assert created == _local_row(made.a, "p/tree"), "p/tree's row holds its local row"
