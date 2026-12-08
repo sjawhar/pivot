@@ -339,3 +339,51 @@ def test_completion_cache_preserves_carriage_return(
         ["p/a\rb", "p/plain", "a\rb", "plain"],
         ["p/a\rb", "p/plain", "a\rb", "plain"],
     ]
+
+
+@pytest.mark.parametrize("shell", cases.SHELLS)
+@pytest.mark.parametrize(
+    "emission",
+    (
+        pytest.param(
+            "import warnings\n"
+            "warnings.warn_explicit({field}, UserWarning, 'source\\nforged\\x1b.py', 7)\n",
+            id="warning",
+        ),
+        pytest.param(
+            "import logging\nlogging.getLogger('external').warning({field})\n",
+            id="logging",
+        ),
+    ),
+)
+def test_completion_diagnostics_escape_outside_controls(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    shell: str,
+    emission: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe.project("completion-diagnostics")
+    (root / "pipeline.py").write_text(
+        "import pivot\n"
+        + emission.format(field=repr(cases.FRAGMENT))
+        + "@pivot.stage\ndef produce() -> str:\n    return 'value'\n"
+        + "with pivot.Pipeline('p') as pipeline:\n    produce()\n"
+    )
+
+    result = terminal_probe.completion_capture(
+        probe,
+        root,
+        shell,
+        ("checkout",),
+        "p/",
+        {"PYTHONPATH": path} if path else None,
+    )
+
+    assert result.status == 0, result
+    assert result.stdout == terminal_probe.protocol_bytes(shell, ("p/produce",)), result
+    assert cases.VISIBLE_FRAGMENT.encode() in result.stderr, result
+    assert b"\nforged" not in result.stderr, result
+    assert not any(control in result.stderr for control in (b"\x1b", b"\r", b"\t")), result
+    assert "\u202e".encode() not in result.stderr, result
