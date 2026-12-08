@@ -1,20 +1,25 @@
+import collections.abc
 import contextlib
-import copy
 import fcntl
+import io
 import logging
 import os
 import pathlib
 import secrets
 import stat
+import warnings
 from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
 
 import pydantic
 import ruamel.yaml
+import ruamel.yaml.comments
+import ruamel.yaml.error
+import ruamel.yaml.representer
 
 from pivot import config_files, display, exceptions, project
 from pivot import state_dir as state_dir_mod
-from pivot.config import models
+from pivot.config import models, round_trip
 
 if TYPE_CHECKING:
     import pydantic_core
@@ -40,6 +45,13 @@ _MAPPING_FIELDS = tuple(
     for name, info in models.PivotConfig.model_fields.items()
     if get_origin(info.annotation) is dict
 )
+
+
+class _ConfigRepresenter(ruamel.yaml.representer.RoundTripRepresenter):
+    """Write pairs as lists with aliases intact for the read-back kind check."""
+
+
+_ConfigRepresenter.add_representer(config_files.Pairs, _ConfigRepresenter.represent_list)
 
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
@@ -91,10 +103,45 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
     return config_files.parse_yaml(raw, source, as_dict=False)
 
 
+def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
+    """``header`` then ``data`` as YAML, the text a save of ``data`` writes to the config file
+    ``path``, once that whole text reads back through ``config_files.parse_yaml`` as ``data``
+    means (``round_trip.same_meaning``). Text that the read refuses, or reads as other data, is
+    refused with ``Cannot write <path> without changing what it means; the file is unchanged``:
+    ruamel writes an alias used as a key of a flow mapping as an alias of another name
+    (``{*k: 2}``, the alias ``k:``). Pairs (``!!pairs``, ``config_files.Pairs``) are written as
+    lists with aliases intact, so the read-back check refuses their changed YAML kind, even
+    when empty, without expanding a shared graph into ruamel's error text. The read back warns of
+    nothing: the read of the file gave each warning for an anchor given twice, which the text
+    gives again."""
+    yaml = ruamel.yaml.YAML(typ="rt")
+    yaml.Representer = _ConfigRepresenter
+    yaml.default_flow_style = False
+    stream = io.StringIO()
+    stream.write(header)
+    try:
+        yaml.dump(data, stream)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
+            written = config_files.parse_yaml(stream.getvalue(), path, as_dict=False)
+        reads_back = round_trip.same_meaning(data, written)
+    except (ruamel.yaml.YAMLError, exceptions.ConfigError):
+        reads_back = False
+    # Raised after the `try` statement, so neither ruamel's error nor the read's, whose text can
+    # hold a value of the file, is the refusal's cause or context
+    if not reads_back:
+        raise exceptions.ConfigError(
+            f"Cannot write {path} without changing what it means; the file is unchanged"
+        )
+    return stream.getvalue()
+
+
 def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:
     """Save ``header`` then ``data`` as YAML, in UTF-8 whatever the locale's codec, atomically:
     write a new file beside the file ``path`` resolves to, then rename it over that file.
 
+    The text is written only once it reads back as ``data`` means (``_written_text``), so a save
+    that would change what the file means makes no file and leaves ``path`` as it was.
     ``path`` is resolved through its links (a chain of them, or one to a file not made yet), so a
     link at ``path`` stays a link and the file it names gets the contents. The rename gives the
     file the new file's mode, so the new file takes the mode of the file it replaces, or 0o600
@@ -103,6 +150,7 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
     umask, which can be wider, so a private config is never readable through it; the mode is set
     again once the file is open, since the umask may have taken bits from it at creation.
     """
+    text = _written_text(path, data, header)
     target = pathlib.Path(os.path.realpath(path))
     tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
 
@@ -113,12 +161,9 @@ def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") 
             mode = _NEW_CONFIG_MODE
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
-            yaml = ruamel.yaml.YAML(typ="rt")
-            yaml.default_flow_style = False
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 os.fchmod(fd, mode)
-                f.write(header)
-                yaml.dump(data, f)
+                f.write(text)
             os.rename(tmp_path, target)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -142,7 +187,10 @@ def edit_config(
         # File is automatically saved on context exit, then the merged-config cache is cleared
 
     A block that raises saves nothing and clears nothing. A file that holds only comments keeps
-    them, above the YAML the edit writes.
+    them, above the YAML the edit writes. When the text the save would write does not read back
+    as the edited document (``_written_text``), the save raises ``ConfigError`` (``Cannot write
+    <file> without changing what it means; the file is unchanged``) and leaves the file as it
+    was.
     """
     path = get_config_path(scope)
     lock_path = _config_lock_path(path)
@@ -171,9 +219,10 @@ def load_config_file(path: pathlib.Path) -> dict[str, Any]:
 
 
 def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
-    """Set nested value, creating intermediate dicts as needed.
+    """Set a nested value, replacing non-dict intermediates with empty dicts as needed.
 
-    Non-dict intermediate values are overwritten with empty dicts.
+    Then each mapping that merges others is formed again (``_form_merge``), its sources before
+    it, so a mapping that merges an edited mapping holds the entries a reader gets.
     """
     if not keys:
         raise ValueError("keys cannot be empty")
@@ -184,43 +233,237 @@ def set_nested(data: dict[str, Any], keys: list[str], value: Any) -> None:
             current[k] = {}
         current = current[k]
     current[keys[-1]] = value
+    for container in _children_first(data):
+        if isinstance(container, ruamel.yaml.comments.CommentedMap):
+            _form_merge(container, ())
 
 
-def unset_nested(data: dict[str, Any], keys: list[str]) -> bool:
-    """Remove nested key, cleaning up empty parent dicts. Returns True if removed."""
-    if not keys:
+def unset_nested(data: dict[str, Any], keys: list[str], *extra: list[str]) -> bool:
+    """Remove a nested key and each parent it leaves empty, returning whether the key was
+    present. When it was, each key path of ``extra`` that ``data`` holds is removed with it in
+    the same way, and an empty or absent one is skipped; a key that several paths reach is
+    removed once. Then each mapping that merges others is formed again (``_form_merge``) once,
+    its sources before it, so a mapping that merges an edited mapping gets its edited entries,
+    and no path's removal gives back another's.
+
+    Removing an own key reveals any inherited value. A key the mapping only inherits stays
+    removed, so the read-back check refuses text that would restore it, unless the mapping is
+    left empty: then its merge key goes too, so the mapping, and every alias of it, holds no
+    entry. A parent left empty is removed only from a mapping that holds it as its own entry: a
+    mapping that only inherits it keeps it, as its merge source gives it.
+    """
+    first = _held_path(data, keys)
+    if first is None:
         return False
 
-    if len(keys) == 1:
-        if keys[0] in data:
-            del data[keys[0]]
-            return True
-        return False
+    # The keys to remove from each mapping that holds a path's last key, and the keys of the
+    # paths below each parent on them, by the mapping's id
+    target_keys = dict[int, set[str]]()
+    parent_keys = dict[int, set[str]]()
+    for path in (first, *(_held_path(data, more) for more in extra)):
+        if path is None:
+            continue
+        *parents, (target, key) = path
+        target_keys.setdefault(id(target), set()).add(key)
+        for parent, below in parents:
+            parent_keys.setdefault(id(parent), set()).add(below)
 
-    parent_keys = keys[:-1]
-    final_key = keys[-1]
-
-    parent = config_files.get_nested(data, parent_keys)
-    if not isinstance(parent, dict) or final_key not in parent:
-        return False
-
-    del parent[final_key]
-
-    if not parent:
-        unset_nested(data, parent_keys)
-
+    for container in _children_first(data):
+        if not isinstance(container, dict):
+            continue
+        mapping = cast("dict[str, Any]", container)
+        excluded = set[str]()
+        for key in target_keys.get(id(mapping), ()):
+            if _remove_entry(mapping, key):
+                excluded.add(key)
+        for key in parent_keys.get(id(mapping), ()):
+            # A key another path removed from this mapping is gone already
+            if key in mapping and not mapping[key] and not _inherited_only(mapping, key):
+                _remove_entry(mapping, key)
+        if isinstance(mapping, ruamel.yaml.comments.CommentedMap):
+            _form_merge(mapping, excluded)
+            if excluded and not mapping:
+                delattr(mapping, ruamel.yaml.comments.merge_attrib)
     return True
 
 
-def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Merge override into base, recursively for nested dicts."""
-    result = copy.deepcopy(base)
+def _held_path(data: dict[str, Any], keys: list[str]) -> list[tuple[dict[str, Any], str]] | None:
+    """Each mapping of ``data`` the key path ``keys`` passes, from ``data`` on, with the key of
+    the path it holds, the last the mapping that holds the last key; None for an empty path or
+    one ``data`` does not hold."""
+    if not keys:
+        return None
+    path = list[tuple[dict[str, Any], str]]()
+    current = data
+    for key in keys[:-1]:
+        if key not in current or not isinstance(current[key], dict):
+            return None
+        path.append((current, key))
+        current = current[key]
+    if keys[-1] not in current:
+        return None
+    path.append((current, keys[-1]))
+    return path
+
+
+def _children_first(data: object) -> Generator[object]:
+    """Each mapping, list and tuple of ``data``, ``data`` included, once however many aliases
+    share it, after each one it holds: a mapping's keys, values and merge sources, and a list's
+    or a tuple's items. That order holds for a config file as ``config_files.parse_yaml`` reads
+    it, which refuses a mapping or list that holds itself, so its graph has no cycle. The walk
+    keeps a stack of its own, so it stays linear in a graph that aliases share, and no depth of
+    nesting overflows Python's stack."""
+    visited = set[int]()
+    pending: list[tuple[object, bool]] = [(data, False)]
+    while pending:
+        value, held_done = pending.pop()
+        value_id = id(value)
+        if not isinstance(value, (collections.abc.Mapping, list, tuple)):
+            continue
+        if held_done:
+            yield value
+            continue
+        if value_id in visited:
+            continue
+        visited.add(value_id)
+        pending.append((cast("object", value), True))
+        if isinstance(value, collections.abc.Mapping):
+            mapping = cast("collections.abc.Mapping[object, object]", value)
+            pending.extend((item, False) for pair in mapping.items() for item in pair)
+            if isinstance(value, ruamel.yaml.comments.CommentedMap):
+                pending.extend((source, False) for source in _merge_sources(value))
+        else:
+            pending.extend(
+                (item, False) for item in cast("list[object] | tuple[object, ...]", value)
+            )
+
+
+# The ruamel.yaml 0.19 internals this module's config edits read: the merge key's attribute
+# (``merge_attrib``, a ``MergeValue`` of the merged mappings with their position and written
+# list, which the representer reads with a default, so deleting it drops the merge key), each
+# mapping's private ``_ref`` (``_remove_entry``) and the ``OrderedDict`` base (``_ORDERED_BASE``).
+# ``packages/pivot/pyproject.toml`` caps ruamel.yaml below 0.20 for them.
+def _merge_sources(
+    mapping: ruamel.yaml.comments.CommentedMap,
+) -> collections.abc.Sequence[ruamel.yaml.comments.CommentedMap]:
+    """The mappings ``mapping``'s merge key (``<<``) gives, in its order; none without one. Read
+    from ruamel's attribute, not its ``merge`` property, which sets an empty list on each mapping
+    it reads that has no merge key."""
+    return getattr(mapping, ruamel.yaml.comments.merge_attrib, ())
+
+
+def _inherited_only(mapping: dict[str, Any], key: str) -> bool:
+    """Whether ``mapping`` holds ``key`` only from a merge key (``<<``), as no entry of its own."""
+    return isinstance(mapping, ruamel.yaml.comments.CommentedMap) and not any(
+        own_key == key for own_key, _ in mapping.non_merged_items()
+    )
+
+
+def _remove_entry(mapping: dict[str, Any], key: str) -> bool:
+    """Delete ``key`` from ``mapping``, returning whether the mapping only inherited it
+    (``_inherited_only``): a key the mapping's merge must not give back (``_form_merge``)."""
+    if not isinstance(mapping, ruamel.yaml.comments.CommentedMap):
+        del mapping[key]
+        return False
+    inherited = _inherited_only(mapping, key)
+    # ruamel's `CommentedMap.__delitem__` calls `update_key_value` on each mapping that merges
+    # this one, which it lists in its private `_ref`, and `update_key_value` still indexes each
+    # merge source as a tuple. Keep the delete's own bookkeeping, clear `_ref` around it, and leave
+    # those mappings to `_form_merge`. The stub leaves ruamel's private `_ref` out, because
+    # pyright reads a protected member that a stub declares as public.
+    referents = cast(
+        "list[ruamel.yaml.comments.CommentedMap]",
+        mapping._ref,  # pyright: ignore[reportAttributeAccessIssue] - private ruamel member
+    )
+    saved = referents[:]
+    referents.clear()
+    try:
+        del mapping[key]
+    finally:
+        referents.extend(saved)
+    return inherited
+
+
+# The ordered dict ruamel's CommentedMap is built on: its methods change the entries alone,
+# without the CommentedMap's own-key bookkeeping
+_ORDERED_BASE = collections.OrderedDict[Any, Any]
+
+
+def _form_merge(
+    mapping: ruamel.yaml.comments.CommentedMap, excluded: collections.abc.Container[object]
+) -> None:
+    """Form ``mapping``'s entries as the reader forms a mapping with a merge key (``<<``): its
+    own entries first, in their order, then the entries of its merge sources, source by source
+    in the merge key's order, each whose key the mapping does not hold yet, so the first source
+    that holds a key gives it. ``excluded`` holds the keys an unset removed from ``mapping``,
+    which only inherited them: no source gives them back.
+
+    Each source must be formed before ``mapping``, so a source that merges others gives its own
+    formed entries. A mapping without a merge key is left as it is.
+    """
+    sources = _merge_sources(mapping)
+    if not sources:
+        return
+    own = list(mapping.non_merged_items())
+    # ruamel's `add_yaml_merge` fills inherited entries through the ordered base, not through
+    # `CommentedMap.__setitem__`, which would make them own keys. The base clear also leaves merge
+    # positions, comments, anchors and own-key bookkeeping intact.
+    _ORDERED_BASE.clear(mapping)
+    for key, item in own:
+        _ORDERED_BASE.__setitem__(mapping, key, item)
+    for source in sources:
+        for key, item in source.items():
+            if key not in mapping and key not in excluded:
+                _ORDERED_BASE.__setitem__(mapping, key, item)
+
+
+def deep_merge(
+    base: dict[str, Any], override: dict[str, Any], *, source: pathlib.Path | None = None
+) -> dict[str, Any]:
+    """``base`` with ``override`` merged into it, as a new dict; neither changes. A mapping both
+    hold is merged key by key, recursively, into a new dict; every other value of ``override``
+    replaces ``base``'s. Each pair of mappings both hold, ``base``'s then ``override``'s, is
+    merged once per call, into one new dict that each place of the pair holds, so mappings whose
+    aliases double at each level cost one merge per pair, not one per path. Every value not
+    merged (a list, a scalar, a mapping one side holds) is shared as it is, not copied: nothing
+    changes the merged config, which the model validates into values of its own, and a copy of a
+    value that aliases nest hundreds of levels deep would pass Python's recursion limit. Mappings
+    both hold that nest too deep to merge pass it too: given ``source``, the config file
+    ``override`` was read from, they are refused as ``config_files.unbuildable_value_error`` at
+    the line where ``override``'s top-level value that holds them starts
+    (``config_files.value_line``); with no file the error goes on."""
+    return _merged(base, override, dict[tuple[int, int], dict[str, Any]](), source)
+
+
+def _merged(
+    base: dict[str, Any],
+    override: dict[str, Any],
+    merged: dict[tuple[int, int], dict[str, Any]],
+    source: pathlib.Path | None,
+) -> dict[str, Any]:
+    """``deep_merge(base, override, source=source)`` with ``merged``, the new dict of each pair
+    of mappings both hold that this merge has merged, keyed by the ids of the pair's mapping of
+    ``base``, then of ``override``. Each id stays unique while the merge runs, as both inputs
+    keep their mappings alive."""
+    result = dict(base)
     for key, val in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(val, dict):
+            nested_base = result[key]
             nested_override = cast("dict[str, Any]", val)
-            result[key] = deep_merge(result[key], nested_override)
+            pair = (id(nested_base), id(nested_override))
+            if pair not in merged:
+                try:
+                    merged[pair] = _merged(nested_base, nested_override, merged, None)
+                except RecursionError:
+                    # Only the top-level call has the file, where the stack has unwound to word it
+                    if source is None:
+                        raise
+                    raise config_files.unbuildable_value_error(
+                        source, config_files.value_line(nested_override)
+                    ) from None
+            result[key] = merged[pair]
         else:
-            result[key] = copy.deepcopy(val)
+            result[key] = val
     return result
 
 
@@ -236,11 +479,13 @@ def _default_cache_dir() -> str:
 
 class _Refusal(NamedTuple):
     """A value the model refuses: its location (an entry of a mapping field at the entry's own
-    key object, else as pydantic gives it), the value refused, and the rule."""
+    key object, else as pydantic gives it), the value refused, the rule, and whether the value
+    refused is the entry's key, which the model refuses when it is not text."""
 
     location: tuple[object, ...]
     value: object
     rule: str
+    is_key: bool = False
 
 
 def _model_rule(detail: "pydantic_core.ErrorDetails") -> str:
@@ -273,7 +518,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     model refuses no entry alone (a rule over several entries, such as a resource declared twice).
 
     The value refused is the error's input, except for a field validator's error (located at
-    ``(field,)``), whose value refused is the entry's value. The rule is ``_model_rule``'s.
+    ``(field,)``), whose value refused is the entry's value. An error of the entry's key, which
+    pydantic locates at ``(field, <the key's text>, "[key]")``, refuses the key itself, its
+    input. The rule is ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -281,38 +528,43 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
             models.PivotConfig.model_validate({field: {key: value}})
         except pydantic.ValidationError as error:
             for detail in error.errors():
+                location = detail["loc"]
                 # A field validator's error is located at the field, and its input is the whole
                 # mapping: the entry's own value is the one refused
-                refused = value if detail["loc"] == (field,) else detail["input"]
-                invalid.append(_Refusal((field, key), refused, _model_rule(detail)))
+                refused = value if location == (field,) else detail["input"]
+                invalid.append(
+                    _Refusal((field, key), refused, _model_rule(detail), location[2:] == ("[key]",))
+                )
     return invalid
 
 
-def _holds_location(data: object, location: tuple[object, ...]) -> bool:
-    """Whether ``data`` holds ``location``: each part is a key of the mapping reached so far, and
-    a value that is not a mapping (a list, whose item the location goes on to name) ends the walk
-    held."""
+def _held_value(data: object, location: tuple[object, ...]) -> object:
+    """The value ``data`` holds at ``location``: each part is a key of the mapping reached so far,
+    and a value that is not a mapping (a list, whose item the location goes on to name) ends the
+    walk at that value; ``config_files.NOT_FOUND`` when a mapping reached lacks a part."""
     current = data
     for part in location:
         if not isinstance(current, dict):
-            return True
+            return current
         mapping = cast("dict[object, object]", current)
         if part not in mapping:
-            return False
+            return config_files.NOT_FOUND
         current = mapping[part]
-    return True
+    return current
 
 
 def _config_key(location: tuple[object, ...]) -> str:
-    """The dotted key up to its first non-string part, with unsafe remote names masked and
-    control characters escaped."""
+    """The dotted key up to its first non-string part as a refusal names it: a remote's name
+    through ``display.redact_remote_name``, every other part through
+    ``display.redact_config_key``, then control characters escaped."""
     key_parts = list[str]()
     for index, part in enumerate(location):
         if not isinstance(part, str):
             break
         if index == 1 and location[0] == "remotes":
-            part = display.redact_remote_name(part)
-        key_parts.append(part)
+            key_parts.append(display.redact_remote_name(part))
+        else:
+            key_parts.append(display.redact_config_key(part))
     return display.escape_control(".".join(key_parts))
 
 
@@ -322,6 +574,7 @@ def _format_config_validation_error(
     project_path: pathlib.Path,
     project_data: dict[str, Any],
     global_path: pathlib.Path,
+    global_data: dict[str, Any],
 ) -> str:
     """The words of the merged config ``merged`` the model refuses: one clause per error, in the
     model's order, joined by ``". "``.
@@ -333,14 +586,26 @@ def _format_config_validation_error(
     validator's refusal of an entry shows the entry's value. When the model refuses no entry
     alone (a rule over several entries), the field's own errors stand. The key is a
     location's parts up to the first that is not a string, so a list item is named by its list's
-    key and an entry at a key that is not a string by its mapping's key. The project file is
-    named when ``project_data`` (the project file's data as its read returned it) holds the
-    location, else the global file. Control characters in a key or a rule are escaped, so the
-    words stay on one line. A value under ``remotes``, the whole field or one entry, shows as
-    ``_shown_remote`` gives it; a value at ``default_remote``, which the model refuses only when
-    it is not text, shows by its kind alone (``display.remote_value_kind``): a list or a mapping
-    can hold a URL whose credentials no redaction of its text finds. Any other value shows as its
-    ``repr()``. A remote's rule shows a refused URL as ``display.redact_remote_url`` gives it
+    key and an entry at a key that is not a string by its mapping's key; ``_config_key`` shows
+    it. The project file is named when ``project_data`` (the project file's data as its read
+    returned it) holds the location, else the global file. Control characters in a key or a
+    rule are escaped, so the words stay on one line. A value under ``remotes``, the whole field
+    or one entry, shows as ``_shown_remote`` gives it; a value at ``default_remote``, which the
+    model refuses only when it is not text, shows by its kind alone
+    (``display.remote_value_kind``): a list or a mapping can hold a URL whose credentials no
+    redaction of its text finds. A refused key of any other entry, one that is not text, shows
+    as ``display.config_key_repr`` gives it, by the rule a key inside a value shows by. Any
+    other value that is a tagged scalar, one tagged ``!!str`` included, or holds one at any depth
+    (``display.holds_a_tagged_value``), shows by its kind alone (``display.remote_value_kind``):
+    its text can hold a password the free-text rule misses, and its tag can be a URL. So does
+    any other value that holds one list or mapping more than once
+    (``display.holds_a_container_twice``), as aliases share one: its text writes the shared one
+    each time. A value that repeats only a scalar does not, and shows it at each alias. Any
+    other value shows as ``display.config_value_repr`` gives it. A refused value or key too deep
+    to show on Python's stack is refused as ``config_files.unbuildable_value_error``, naming the
+    selected file and its own recorded start line. If merging lost that record, the selected
+    file's value supplies the line (``_held_value``, ``config_files.value_line``). A remote's
+    rule shows a refused URL as ``display.redact_remote_url`` gives it
     (``remote.config.validate_remote_url``). Other URLs follow
     ``display.redact_url_credentials``'s policy. These apply to library callers too.
     """
@@ -360,14 +625,25 @@ def _format_config_validation_error(
                 continue
         refusals.append(_Refusal(location, detail["input"], _model_rule(detail)))
     clauses = list[str]()
-    for location, value, rule in refusals:
-        path = project_path if _holds_location(project_data, location) else global_path
-        if location[:1] == ("remotes",):
-            shown = _shown_remote(value)
-        elif location == ("default_remote",):
-            shown = display.remote_value_kind(value)
-        else:
-            shown = repr(value)
+    for location, value, rule, is_key in refusals:
+        path, held = project_path, _held_value(project_data, location)
+        if held is config_files.NOT_FOUND:
+            path, held = global_path, _held_value(global_data, location)
+        try:
+            if location[:1] == ("remotes",):
+                shown = _shown_remote(value)
+            elif location == ("default_remote",):
+                shown = display.remote_value_kind(value)
+            elif is_key:
+                shown = display.config_key_repr(value)
+            elif display.holds_a_tagged_value(value) or display.holds_a_container_twice(value):
+                shown = display.remote_value_kind(value)
+            else:
+                shown = display.config_value_repr(value)
+        except RecursionError:
+            raise config_files.unbuildable_value_error(
+                path, config_files.value_line(value, fallback=held)
+            ) from None
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)
@@ -375,16 +651,106 @@ def _format_config_validation_error(
     return display.redact_url_credentials(". ".join(clauses))
 
 
-def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
+class ConfigFile(NamedTuple):
+    """A config file as one read returned it: its path and its data (``load_config_file``),
+    which nothing changes."""
+
+    path: pathlib.Path
+    data: dict[str, Any]
+
+
+class ConfigFiles(NamedTuple):
+    """The global and the project config file of one project as a merged listing reads them,
+    each read once, and, for each of the model's mapping fields (``_MAPPING_FIELDS``), each name
+    the model gives a key of it with the value and the source of the entry the model keeps under
+    that name (``_kept_entries``), as ``get_path_value`` gives them."""
+
+    global_file: ConfigFile
+    project_file: ConfigFile
+    entries: dict[str, dict[str, tuple[object, models.ConfigSource]]]
+
+
+def _kept_entries(
+    global_data: dict[str, Any], project_data: dict[str, Any]
+) -> dict[str, dict[str, tuple[object, models.ConfigSource]]]:
+    """For each of the model's mapping fields, each name the model gives a key of the field's
+    merged mapping, with the value of the entry the model keeps under it, as the file holds it,
+    and the file that holds that entry.
+
+    The merge (``deep_merge``) places each key of the field where the global file holds it, then
+    each key only the project file holds, in its order, and the project file's value replaces the
+    global file's under a key both hold; a value that is not a mapping replaces the field whole.
+    The model gives each key its name (``models.entry_name``) in that order, and the last entry of
+    a name stands, so a global key after the key the project file overrides keeps its name."""
+    entries = dict[str, dict[str, tuple[object, models.ConfigSource]]]()
+    for field in _MAPPING_FIELDS:
+        merged = dict[object, tuple[object, models.ConfigSource]]()
+        for source, data in (
+            (models.ConfigSource.GLOBAL, global_data),
+            (models.ConfigSource.LOCAL, project_data),
+        ):
+            if field not in data:
+                continue
+            mapping = data[field]
+            if not isinstance(mapping, dict):
+                merged.clear()
+                continue
+            # Assigning a key the merged mapping holds keeps its place, as the merge's does
+            for key, value in cast("dict[object, object]", mapping).items():
+                merged[key] = (value, source)
+        named = dict[str, tuple[object, models.ConfigSource]]()
+        for key, entry in merged.items():
+            name = models.entry_name(field, key)
+            if name is not None:
+                named[name] = entry
+        entries[field] = named
+    return entries
+
+
+def _read_config_files(root: pathlib.Path) -> tuple[ConfigFile, ConfigFile]:
+    """The global, then the project config file of the project at ``root``, each read once."""
+    global_path = config_files.get_global_config_path()
+    global_file = ConfigFile(global_path, load_config_file(global_path))
+    project_path = get_local_config_path(root)
+    return global_file, ConfigFile(project_path, load_config_file(project_path))
+
+
+def read_config_files() -> ConfigFiles:
+    """The current project's config files as a merged listing reads them, each read once, the
+    global file first, as ``get_merged_config`` reads them: one read for the listing's model
+    (``merged_config``) and the value and source of each of its rows (``get_path_value``). The
+    state directory's resolution and notices read the files on their own. Nothing caches them:
+    they last while the caller holds them."""
+    global_file, project_file = _read_config_files(project.get_project_root())
+    return ConfigFiles(
+        global_file, project_file, _kept_entries(global_file.data, project_file.data)
+    )
+
+
+def _without_state_dir(data: dict[str, Any]) -> dict[str, Any]:
+    """A global config file's ``data`` as the merge reads it: without ``core.state_dir``, which
+    has no effect there, in a new dict sharing every other value, or ``data`` itself when it holds
+    none. ``data`` does not change, so a source lookup still finds the value."""
+    core = data.get("core")
+    if not isinstance(core, dict) or "state_dir" not in core:
+        return data
+    rest = dict(cast("dict[str, Any]", core))
+    del rest["state_dir"]
+    return {**data, "core": rest}
+
+
+def merged_config(global_file: ConfigFile, project_file: ConfigFile) -> models.PivotConfig:
+    """The merged config of the two files: defaults < global < project, with the global file's
+    ``core.state_dir`` left out, so the merged config is the one in effect; neither file's data
+    changes. A value the model refuses raises ``ConfigValidationError``
+    (``_format_config_validation_error``), and mappings both files hold too deep to merge a
+    ``ConfigError`` (``deep_merge``). Nothing caches it (``get_merged_config`` caches its own)."""
     defaults = models.PivotConfig.get_default().model_dump()
     del defaults["cache"]["dir"]
-    global_path = config_files.get_global_config_path()
-    global_data = load_config_file(global_path)
-    unset_nested(global_data, ["core", "state_dir"])
-    merged = deep_merge(defaults, global_data)
-    project_path = get_local_config_path(root)
-    project_data = load_config_file(project_path)
-    merged = deep_merge(merged, project_data)
+    global_path, global_data = global_file.path, _without_state_dir(global_file.data)
+    merged = deep_merge(defaults, global_data, source=global_path)
+    project_path, project_data = project_file.path, project_file.data
+    merged = deep_merge(merged, project_data, source=project_path)
     try:
         return models.PivotConfig.model_validate(merged)
     except pydantic.ValidationError as e:
@@ -393,8 +759,14 @@ def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
     # as written, is neither the cause nor the context of the config error, nor of an error the
     # wording raises
     raise exceptions.ConfigValidationError(
-        _format_config_validation_error(error, merged, project_path, project_data, global_path)
+        _format_config_validation_error(
+            error, merged, project_path, project_data, global_path, global_data
+        )
     )
+
+
+def _load_merged_config(root: pathlib.Path) -> models.PivotConfig:
+    return merged_config(*_read_config_files(root))
 
 
 def get_merged_config() -> models.PivotConfig:
@@ -402,13 +774,15 @@ def get_merged_config() -> models.PivotConfig:
 
     A global ``core.state_dir`` is left out, so the merged config is the one in effect. A value
     the config model refuses raises ``ConfigValidationError`` naming its key, its file and the
-    rule (``_format_config_validation_error``), and a config file that is not UTF-8 raises a
-    ``ConfigError`` naming the file. Results are cached to avoid repeated disk I/O within a
-    single command. Call clear_config_cache() to reset (e.g., in tests). The cache is
-    process-wide, so it holds nothing derived from the state directory: an unset ``cache.dir``
-    keeps the model default and stays out of ``cache.model_fields_set``, and the cache in effect
-    is then ``<state dir>/cache``, derived from the current state-directory record where it is
-    used (``locate_cache_dir``).
+    rule (``_format_config_validation_error``), a config file that is not UTF-8 raises a
+    ``ConfigError`` naming the file, and so do a refused value too deep to show and mappings
+    both files hold too deep to merge (``deep_merge``).
+    Results are cached to avoid repeated disk I/O within a single command. Call
+    clear_config_cache() to reset (e.g., in tests). The cache is process-wide, so it holds
+    nothing derived from the state directory: an unset ``cache.dir`` keeps the model default and
+    stays out of ``cache.model_fields_set``, and the cache in effect is then
+    ``<state dir>/cache``, derived from the current state-directory record where it is used
+    (``locate_cache_dir``).
     """
     global _merged_config_cache
     if _merged_config_cache is not None:
@@ -451,34 +825,62 @@ def project_bound(root: pathlib.Path) -> Generator[None]:
             _merged_config_cache = previous
 
 
-def get_config_value(key: str) -> tuple[Any, models.ConfigSource]:
-    """Get value for dotted key, returns (value, source).
+def get_path_value(
+    path: tuple[str, ...], files: ConfigFiles | None = None
+) -> tuple[Any, models.ConfigSource]:
+    """The value at the key path ``path`` and its source: the project file's, else the global
+    file's (the merge takes the project file's value over the global file's), else the default.
 
-    A global ``core.state_dir`` is reported with source ``global, ignored``, and the ignored-value
-    warning is issued.
+    Each key is looked up whole, never split at a period.
+    Without ``files`` each file is read when the lookup reaches it, so a value the project file
+    holds reads no global file. ``files`` are the files a merged listing read once for its model
+    and its rows (``read_config_files``), and the lookup of a value they hold reads no file. The
+    default ``cache.dir`` still resolves the state directory (``_default_cache_dir``), and a
+    ``core.state_dir`` still issues the ignored-value warning, each reading config files of its
+    own. A resource or remote name there (a ``path`` of two keys, under ``resources`` or
+    ``remotes``) gives the value and the file of the entry the model keeps under the name the
+    model gives it (``models.entry_name``, which reads a ``!!binary`` key as its text), whichever
+    file holds another key of that name; a name the model keeps no entry under is unknown. A
+    global ``core.state_dir`` is reported with source ``global, ignored``.
     """
-    keys = config_files.parse_dotted_key(key)
-    if key == "core.state_dir":
+    if path == ("core", "state_dir"):
         state_dir_mod.report_ignored_global_state_dir()
 
-    local_data = load_config_file(get_local_config_path())
-    local_value = config_files.get_nested(local_data, keys)
+    if files is not None and len(path) == 2 and path[0] in files.entries:
+        name = models.entry_name(path[0], path[1])
+        kept = None if name is None else files.entries[path[0]].get(name)
+        return (None, models.ConfigSource.UNKNOWN) if kept is None else kept
+
+    project_data = (
+        load_config_file(get_local_config_path()) if files is None else files.project_file.data
+    )
+    local_value = config_files.get_nested(project_data, path)
     if local_value is not config_files.NOT_FOUND:
         return local_value, models.ConfigSource.LOCAL
 
-    global_data = load_config_file(config_files.get_global_config_path())
-    global_value = config_files.get_nested(global_data, keys)
+    global_data = (
+        load_config_file(config_files.get_global_config_path())
+        if files is None
+        else files.global_file.data
+    )
+    global_value = config_files.get_nested(global_data, path)
     if global_value is not config_files.NOT_FOUND:
-        if key == "core.state_dir":
+        if path == ("core", "state_dir"):
             return global_value, models.ConfigSource.GLOBAL_IGNORED
         return global_value, models.ConfigSource.GLOBAL
 
-    if key == "cache.dir":
+    if path == ("cache", "dir"):
         return _default_cache_dir(), models.ConfigSource.DEFAULT
+    key = ".".join(path)
     if key in models.CONFIG_KEY_DESCRIPTIONS:
         return models.get_config_default(key), models.ConfigSource.DEFAULT
 
     return None, models.ConfigSource.UNKNOWN
+
+
+def get_config_value(key: str) -> tuple[Any, models.ConfigSource]:
+    """``get_path_value`` of the dotted key ``key``, split at each period."""
+    return get_path_value(tuple(config_files.parse_dotted_key(key)))
 
 
 def _changes_local_state_dir(key: str, scope: models.ConfigScope) -> bool:
@@ -885,6 +1287,19 @@ def get_remote_connect_timeout() -> int:
     """Get remote transfer connection timeout from merged config."""
     merged = get_merged_config()
     return merged.remote.connect_timeout
+
+
+def get_remote_run_cache() -> bool:
+    """Whether commands read and send run-cache rows when no flag says (``remote.run_cache``)."""
+    merged = get_merged_config()
+    return merged.remote.run_cache
+
+
+def get_remote_push_on_repro() -> bool:
+    """Whether `pivot repro` pushes each stage it finishes when no flag says
+    (``remote.push_on_repro``)."""
+    merged = get_merged_config()
+    return merged.remote.push_on_repro
 
 
 def get_watch_debounce() -> int:

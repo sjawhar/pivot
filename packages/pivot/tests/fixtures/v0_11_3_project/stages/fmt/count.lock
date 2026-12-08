@@ -1,0 +1,25 @@
+schema_version: 3
+code_manifest:
+  dep:plan:loader:pivot.loaders.Text:empty: f346543fc28fb29c
+  dep:plan:loader:pivot.loaders.Text:load: 69b78870ffe7932d
+  dep:plan:loader:pivot.loaders.Text:save: 952962a56fe6457b
+  out:fmt/count:loader:pivot.loaders.Text:empty: f346543fc28fb29c
+  out:fmt/count:loader:pivot.loaders.Text:load: 69b78870ffe7932d
+  out:fmt/count:loader:pivot.loaders.Text:save: 952962a56fe6457b
+  out:fmt/count:tag: data
+  self:count: dd73b0985ee49559
+  wire:plan: fmt/plan
+params: {}
+deps: []
+outs: []
+records:
+  deps:
+  - producer: fmt/plan
+    key: null
+    listing: 4a42136d787f2300
+    size: 4
+    nfiles: 2
+  outs:
+  - key: null
+    hash: 6021b5621680598b
+    path: data/fmt/count.txt

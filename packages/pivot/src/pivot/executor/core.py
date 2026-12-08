@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
+    from pivot.remote import run_cache
 
 logger = logging.getLogger(__name__)
 
@@ -1868,12 +1869,14 @@ def prepare_worker_info(
     default_state_dir: pathlib.Path,
     store_spec: store_mod.StoreSpec,
     pickle_trials: PickleTrials,
+    remote_run_cache: run_cache.RemoteRef | None = None,
 ) -> worker.WorkerStageInfo:
     """Prepare stage info for pickling to worker process.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
     `pickle_trials` is the engine run's record of the modules it tried to pickle (`PickleTrials`).
+    `remote_run_cache` is the remote whose run-cache rows the run reads (None: it reads none).
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     state_dir_mod.make_state_dir(state_dir)
@@ -1902,6 +1905,7 @@ def prepare_worker_info(
         unsafe_fingerprint=stage_info["unsafe_fingerprint"],
         no_fingerprint=stage_info["no_fingerprint"],
         loaded_sources_token=loaded_source.token(),
+        remote_run_cache=remote_run_cache,
     )
     # The workers started with other digests: the coordinator loaded user code since then.
     if (digests := loaded_source.digests_for_stage()) is not None:

@@ -91,7 +91,7 @@ class Recording:
             ]
 
 
-def _run_async[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
+def run_async[T](make: Callable[[], Coroutine[object, object, T]]) -> T:
     """Run the coroutine ``make`` returns to completion from synchronous code. A read may come
     from a coroutine (a stage's helper under ``asyncio.run``), where this thread already runs an
     event loop that a second loop may not join, so the coroutine then runs on a thread of its
@@ -250,7 +250,7 @@ def _fetch(current: Recording, cache_dir: pathlib.Path, content_hash: str) -> pa
     name, storage = remote
     destination = cache.get_cache_path(cache_dir, content_hash)
     try:
-        (result,) = _run_async(
+        (result,) = run_async(
             lambda: storage.download_batch([(content_hash, destination)], readonly=True)
         )
     except exceptions.RemoteError as error:

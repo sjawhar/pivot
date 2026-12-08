@@ -1,0 +1,12 @@
+{
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>fixture/none.json</Key><RequestId>QKHEEWD8QZE4H06S</RequestId><HostId>HOZH/iVCfk1Ctd9vX/3vFKEdVHSZopIxlGS9p2P+qbHYKrgPMOqFrSA7m6Pcr4zNIx6fwTTxwME=</HostId></Error>",
+  "headers": {
+    "content-type": "application/xml",
+    "date": "Mon, 07 Dec 2026 18:25:14 GMT",
+    "server": "AmazonS3",
+    "transfer-encoding": "chunked",
+    "x-amz-id-2": "HOZH/iVCfk1Ctd9vX/3vFKEdVHSZopIxlGS9p2P+qbHYKrgPMOqFrSA7m6Pcr4zNIx6fwTTxwME=",
+    "x-amz-request-id": "QKHEEWD8QZE4H06S"
+  },
+  "status": 404
+}

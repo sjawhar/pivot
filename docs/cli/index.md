@@ -237,6 +237,8 @@ pivot repro [STAGES...] [OPTIONS]
 | `--checkout-missing` | Restore tracked files that do not exist on disk from the cache before running. Without `--watch`, `--all --keep-going` then excludes only the stages that read a file that the restore does not bring back: one that the cache lacks, or one whose restore fails, with a `Cannot restore` warning, because the restore could not write it (this user cannot write in and search its nearest existing directory) or read its cache objects, because a socket, a FIFO or a device, or a symlink to one, stands in its place (the restore neither replaces nor opens it), or because it lies in a tracked directory whose committed listing is stale, empty or unreadable with no cached copy. `--dry-run` and `--explain` restore nothing. With `--all --keep-going`, and neither `--watch` nor `--fail-fast`, they count as present each path that the restore brings back: the file or directory itself, and each file and subdirectory that the directory's listing holds. So a stage that reads one of those paths is not excluded for it. A path that the restore does not create, such as a file that the restored directory's listing does not hold, still excludes its stage, as in the run. A stage that reads a created directory holding a missing tracked file that the restore does not bring back is excluded too, as in the run. On a cache whose filesystem is read-only here, the run's restore copies each object, and they read each object as the copy does. They write nothing, so they cannot tell that the run cannot register the project in the cache (a cache register that this user cannot write): the run then stops before any stage runs, while they list the stages. Limit: they take the hash of a cached tracked file from its `.pvt` only for a stage that reads the file or directory itself, or a file of the directory's listing. When a stage reads a directory that holds a cached tracked file, a subdirectory of a restored directory, or a path that reaches a cached tracked file through a symlink, the stage is listed, but its `would_run` and reason come from the files as they are on disk. So when that stage is the producer of a mapped stage, or is upstream of that producer, the dry run can show the producer as one that runs and the mapped stage as one row that is not yet expanded, while the run restores the file, finds the producer current and runs the mapped stage's instances. For such a mapped stage, `--dry-run` and `--explain` print one `Notice:` line on stderr, but only where the run may expand it. The mapped stage waits for its producer. Of the producer and the stages upstream of it, each stage that would run for a reason of its own, not only because a stage upstream of it runs, reads such a path, and its explanation, computed again with each such path at the hash that the stage's lock recorded, says that the stage would not run. No stage of them that would not run reads such a path: the restore changes what that stage reads, so the run runs it. So there is no notice when one of those stages has not run before, is forced (`--force`), or has any other change, such as its code, its params or another input. The notice says that the run *may* expand the mapped stage, because the restore can bring back contents other than the ones the stage last read. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents, the restored file's mode differs (a single file's `.pvt` records no executable bit), or the stage never read the file (it was tracked after the stage's last run). It names the mapped stage, the stage that reads the path (the producer, when the producer is one of those stages), the path and the tracked file. The JSON document on stdout does not change. |
 | `--allow-missing` | Allow missing dep files if tracked (`.pvt` exists). Only affects `--dry-run` and `--explain`. Refused (exit 2) with `--all --keep-going` and neither `--watch` nor `--fail-fast`: that mode excludes each stage with a missing input. |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
+| `--remote-run-cache` / `--no-remote-run-cache` | Restore a stage that no lock matches and the local run cache has no row for from the default remote's run-cache row, with no run; a row that cannot restore it is named on stderr and the stage runs. `--dry-run` and `--explain` show a stage such a row would restore as skipped (`remote run cache`), restoring nothing and putting nothing from the remote into the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Refused (exit 2) with `--watch`, `--serve` and `--tui`, with `--dry-run` or `--explain` too. Default: the `remote.run_cache` config key ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
+| `--push` / `--no-push` | Push each stage's objects and run-cache row to the default remote as soon as the stage finishes, so that `pivot repro --remote-run-cache` in another clone restores it with no run; a push that fails is named after the summary and the command exits 1. Refused (exit 2) with `--dry-run`, `--explain`, `--watch`, `--serve` and `--tui`. Default: the `remote.push_on_repro` config key |
 
 **Examples:**
 
@@ -350,6 +352,7 @@ pivot status [STAGES...] [OPTIONS]
 | `--remote-only` | Show only remote status |
 | `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload (it lists the remote), and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds |
 | `--check-imports` | Check for import updates (requires network). JSON adds an `imports` field. |
+| `--remote-run-cache` / `--no-remote-run-cache` | Decide each stage as `pivot repro --remote-run-cache` would: a stage that no lock matches and that a local run-cache row, or the default remote's, would restore is cached (reason `local run cache` or `remote run cache`), and JSON names its source (`"source": "local"` or `"remote"`); nothing is restored and nothing from the remote enters the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Default: the `remote.run_cache` config key |
 | `--all` | Show status across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
 
 ---
@@ -945,6 +948,7 @@ A file the remote lacks and the local cache does not hold fails the push (exit 1
 | `--remote` / `-r NAME` | Remote name (uses default if not specified) |
 | `--dry-run` / `-n` | Show how many files a push would upload, asking the remote which it holds; fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does |
 | `--jobs` / `-j N` | Parallel upload jobs (default: 20) |
+| `--remote-run-cache` / `--no-remote-run-cache` | Also push the run-cache row of each stage pushed that has a lock and a local row at its key, once the remote itself holds every object the row names, and print how many rows had each outcome; a row push that fails fails the push (exit 1), and each stage whose row push failed is named on stderr, as is each stage whose row was left because the remote's row at its key cannot be read (it does not parse, or the objects it names cannot be known) or names other outputs than the stage declares. With `--dry-run`, the dry run decides each stage's row push by the push's own rules and, beyond the inline listings `--dry-run` says a lock read stores, writes nothing on the remote, in the cache or in the remote index. It asks the remote itself which of each stage's objects it holds, counting a committed listing the push would store in the cache as the cache's without storing it; then it reads the row already at the stage's key, its bytes alone, and checks it as the push does. A directory listing that row names and the cache lacks is taken from such a committed listing, else read from the remote when the remote holds it, through a temporary directory that it removes, and each listing is checked against the row's file count and size for its directory. It names on stderr, in the push's words, each stage whose lock, a directory listing its lock records, or local row cannot be read; each stage with a lock, with or without a row to push, one of whose objects is in neither the local cache nor the remote; and each stage whose row on the remote cannot be read or checked, or is an unreadable row the push leaves in place. It exits 1 for each of these but an unreadable row left in place, and names each other stage with a row to push as one whose row it would push. It foresees no later upload or write failing and no row another writer changes meanwhile, and its requests keep to the push's limit on requests at once. With `--remote NAME`, the rows go to that remote. Default: the `remote.run_cache` config key ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
 | `--all` | Push all stages (ignore target filtering) |
 
 ---
@@ -973,6 +977,7 @@ Without targets, a pull fetches what is committed on disk, read without loading 
 | `--force` / `-f` | Overwrite existing workspace files |
 | `--only-missing` | Only restore files that don't exist in workspace (the default without `--force`). A directory is replaced when every changed or extra file is pivot's own earlier output (an extra empty directory holds nothing to lose), and refused (naming the files) when one holds a local change the cache lacks |
 | `--checkout-mode MODE` | `symlink`, `hardlink`, or `copy` |
+| `--remote-run-cache` / `--no-remote-run-cache` | Also fetch the run-cache row of each stage pulled that has no lock and that the remote's rows resolve at its current key (as `pivot status --remote-run-cache` decides it), with each object it names, and file it locally, so that `pivot repro` restores the stage with no run; no lock is written and nothing of such a stage is checked out. Each stage it fetches no row for is named with why, each URL's credentials shown as `***`. It prints how many stages it fetched the row of, how many have no row it can fetch, and how many have a row it found whose objects it could not fetch; a stage of the last kind is named with why and fails the pull (exit 1). The row step keeps to the `--jobs` limit, else `remote.jobs`: the walk's existence checks and listing reads, a mapped stage's expansion walk and the object downloads, the dry run's walk too. With `--remote NAME`, the rows come from that remote. Default: the `remote.run_cache` config key |
 | `--all` | Load every pipeline in the project: targets may name any of their stages, and the checkout after the fetch restores all of their outputs (needed where no `pipeline.py` is found) |
 
 ---
@@ -1112,6 +1117,25 @@ pivot config list [OPTIONS]
 | `--json` | Output as JSON |
 
 Without `--global` or `--local`, `config list` shows the merged configuration after validation.
+It reads each config file once for the values it lists and every row's label; resolving the
+state directory and its notices read the files on their own. Each row names the file in effect
+for its key: the project file when it holds the key, else the global file, else the default. A
+remote is looked up by its whole name, never split at a period, and a resource by the model's
+rule for resource names (white space stripped from each end, then case-folded), so a project
+`resources: {GPU: 2}` shows as `resources.gpu = 2 (local)`. A resource or remote name is matched
+as the model reads it, so a `!!binary` name, bytes, matches the text it decodes to: a project
+`resources: {!!binary IEdQVSA=: 1}` (` GPU `) shows as `resources.gpu = 1 (local)`, and a global
+`remotes: {!!binary b3JpZ2lu: s3://b/x}` (`origin`) as `remotes.origin = s3://b/x (global)`.
+Where several keys give one name, the row shows the entry the model keeps and labels the file
+that holds it: the merge keeps each key where the global file holds it, then adds the keys only
+the project file holds, and the last entry of a name stands. So with a project
+`remotes: {!!binary b3JpZ2lu: s3://b/p}` and a global
+`remotes: {!!binary b3JpZ2lu: s3://b/g, origin: s3://b/t}`, the project value replaces the first
+global entry, the global `origin` after it stands, and the row is
+`remotes.origin = s3://b/t (global)`. The scoped forms show a `!!binary` name as its bytes
+(`remotes.b'origin'`), and `config get remotes.origin` matches a name as the file writes it, so
+it does not find a remote whose only key is a `!!binary` name, such as the global
+`remotes: {!!binary b3JpZ2lu: s3://b/x}` above.
 A local `core.state_dir` that is not a string is a value the config model refuses (below); a
 string `core.state_dir` that is not a path, such as an empty value, is marked with
 `invalid: core.state_dir must be a path`. A config file whose top level is not a mapping (a list
@@ -1119,10 +1143,57 @@ or a scalar) fails, in one line naming the file, each command that reads the mer
 or one config file's settings, such as `config list`, `config get`, `remote list`, `status`, `push`
 and `checkout`; `config set` and `config unset` refuse it the same way and leave it as it is. The
 read of `core.state_dir` alone takes such a file as one that holds no key, so a command that reads
-nothing else from it, such as `list` or `dag`, still runs. A value that the config model refuses
+nothing else from it, such as `list` or `dag`, still runs. A config file YAML cannot parse fails
+the same commands in one line, `Invalid YAML in <file>: ` and the parser's words; for a key that
+one mapping, set or ordered map (`!!omap`) holds twice, the words are
+`duplicate key "<key>" at lines <a> and <b>` (`at line <a>` when both keys are on one line), the
+key shown by the key rule below (a remote name by the remote name rule, also under a `remotes`
+the top level gets through a merge key `<<`, or from a list in that key's list at any depth, or
+holds as an ordered map, `--- !!omap`, and in a mapping or an ordered map that a merge key
+inside `remotes` gives it, that a list in such a merge key's list holds at any depth, or that a
+`remotes` written as a list or an ordered map holds or merges) and no value; a key
+written as a list or a mapping, as YAML writes it (an ordered map is written as a list), shows by
+its kind alone, unquoted: `duplicate key (a list) at lines <a> and <b>`, or `(a mapping)`. An
+ordered map refuses a key it holds twice before it builds that entry's value. Pairs
+(`!!pairs`) may hold a key more than once. For a value or a key YAML cannot build, such as
+`!!int abc`, `!!timestamp` on text that is not a date, an ordered-map entry that holds two pairs
+(`!!omap [{a: 1, b: 2}]`) or a key that cannot be hashed, the words are
+`cannot build the value at line <n>`, the line where the value that failed
+starts (for a key that cannot be hashed, the mapping that holds it), with neither the value nor
+the reason. A file nested too deep to read, such as block mappings 400 levels deep, fails with
+the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
+a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
+deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
+failed starts (an alias's value starts at its anchor).
+Scoped commands first normalize the file's mappings and lists. This preparation can refuse
+another entry before `config get` selects its requested value. A plain scoped listing then
+flattens each top-level entry into rows and formats each row's value. A JSON listing converts
+and encodes each top-level entry. After preparation, `config get` formats the requested value.
+A merged read also refuses a value too deep to show in the config model's refusal message.
+The name of an alias that names no anchor, in
+`found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
+`found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
+the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
+file in which a mapping or list holds itself through an alias, directly or through other mappings
+and lists (`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands
+in one line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every
+alias of a file before it builds a value, so this refusal comes before a key held twice or a
+value that cannot be built, wherever they stand, and before a syntax error after the alias. A
+value that the config model refuses
 makes each command that reads the merged configuration exit 1, in one line with one clause for each
 refused value, including each refused remote: the clause names the dotted key, the file that sets
 it (the project file when it holds the key, else the global file), the value, and the rule. A
+refused value that is a YAML-tagged scalar, one tagged `!!str` included, shows by its kind alone,
+`a tagged value`, and a refused list, mapping or set that holds one at any depth (as a key, a
+value, a list item, a set member or in a `!!pairs` pair) as `a list`, `a mapping` or `a set`:
+neither its text, which can hold a password with a space or a `/`, nor its tag, which can be a
+URL, shows. A
+refused value that holds one list or mapping more than once through aliases shows by its kind
+alone, `a list` or `a mapping`, since its text can be many times the file's size; one that
+repeats only a scalar shows that scalar in full at each alias. A value that
+`config list` or `config get` is asked to print, in any form (scoped or merged, plain or
+`--json`), is printed at its full size, each alias expanded, under a key whose value it does not
+mask, so a value built from aliases can print many times the file's size. A
 refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
 the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name
 Cloud Storage does not allow, or the remote's name. This also applies to YAML `!!binary` URLs,
@@ -1149,9 +1220,11 @@ such as `list` or `dag`, still runs, and warns when the project file is the one 
 
 `--local` and `--global` inspect that one file without validating the merged configuration.
 The supported remote forms below remain readable with exit 0 even when the model refuses them.
-For example, `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a
-project, the text forms label every row of a global `core.state_dir` `(global, ignored)`, whatever
-its type: a mapping shows one row for each nested key. Only the project's own
+`--local` labels every row `(local)`, as `--global` labels every row `(global)`, whatever the
+key: a remote name or another key that holds a period, or a key YAML reads as a number or a date.
+For example, `core.state_dir: 5` shows as `core.state_dir = 5 (local)`. Inside a project, the
+text forms label every row of a global `core.state_dir` `(global, ignored)` instead, whatever its
+type: a mapping shows one row for each nested key. Only the project's own
 `.pivot/config.yaml` sets the state directory. `--json` prints the values as JSON, with no source
 labels for any key.
 
@@ -1172,15 +1245,83 @@ or it has no `://`. A list, mapping or YAML `!!set` used as a remote value shows
 including a whole `remotes` list or set; its contents are not parsed. A set shows as `a set`.
 Bytes and YAML-tagged scalars are checked through their URL text: valid URLs stay whole, and
 unsafe ones are masked. Bytes keep the `b'...'` text form, such as `b's3://good/x'` or
-`b's3://***'`. JSON writes bytes and tagged scalars as the same text that ordinary output
-shows. These conversions do not add general JSON support for every other YAML kind. The
-`default_remote` value follows the remote name rule in `config set`, `config get` and
-`config list`, text and JSON, merged or raw: text that holds `@`, `:`, `/` or a control
-character shows as `***`, other text as written, and a value that is not text, such as a list or
-a mapping, only its kind, as one value, also in a merged-config refusal; the merged
-configuration reads bytes as text. The file keeps the value as written. Other stored values
-keep the free-text URL redaction described under
-[Global Options](#global-options).
+`b's3://***'`. The `default_remote` value follows the remote name rule in `config set`,
+`config get` and `config list`, text and JSON, merged or raw: text that holds `@`, `:`, `/` or a
+control character shows as `***`, other text as written, and a value that is not text, such as a
+list or a mapping, only its kind, as one value, also in a merged-config refusal; the merged
+configuration reads bytes as text. The file keeps the value as written. Other stored values keep
+the free-text URL redaction described under [Global Options](#global-options).
+
+`--json` writes text, numbers, booleans, null, lists and mappings as JSON (a non-finite float as
+`"NaN"`, `"Infinity"` or `"-Infinity"`), each pair of a YAML `!!pairs` as a two-item array
+(below), and every other value, such as bytes, a YAML-tagged scalar, a date, a timestamp or a
+set, as the text ordinary output shows for it.
+
+A boolean with a YAML anchor displays as a boolean without one, including in a key, set member
+or pair, and in a key written as a sequence or a mapping, at any depth of the keys it holds. For
+example, the scalar `&a false` shows as `False` in text and `false` in JSON, not `0`, and the key
+`? [&a true, x]` shows as `(True, 'x')`, not `(1, 'x')`. A refused remote value or name of this
+kind shows as `a boolean`, not `an integer`.
+Only output is converted: the loaded document keeps its boolean anchors and aliases, and an
+unrelated `config set` keeps them in the file. Integers `0` and `1` remain integers.
+
+A config key that holds `://` shows its text up to its first `://`, then `***`, whatever follows
+(user-info or not), and the file keeps the key as written: a project
+`resources: {'s3://bucket/x': 1}` lists as `resources.s3://*** = 1 (local)` and `--json` writes
+the key `"s3://***"`. The rule applies to each key of a row, to each mapping key `--json` writes
+at any depth, to each mapping key and set member inside a value ordinary output shows (a row of
+`config list`, the value of `config get`, and the value a refusal of the merged configuration
+shows, which for a refused key that is not text, such as a tagged or complex resource name, is
+that key), to the dotted key of that refusal and the name in
+`resource '<name>' is declared more than once`, and to the key in the `Unknown config key` error
+of `config get`, `config set` and `config unset`: `config get 'foo.s3://u:SEC RET@b/x'` fails
+with `Unknown config key: 'foo.s3://***'`. A key without `://` shows as written. Rows sort by the
+key text they show, so rows that show one text keep their file order. A mapping inside a list is
+part of a row's value, so `resources: {a: [{'https://someuser@h': 2}]}` lists as
+`resources.a = {'https://***': 2} (local)`; values inside keep their own rule (see
+[Global Options](#global-options)): `resources: {b: [{'s3://u:SEC RET@b/x': 'https://someuser@h/p'}]}`
+lists as `resources.b = {'s3://***': 'https://***@h/p'} (local)`. A YAML `!!set` shows as
+`{<member>, …}`, its members in the file's order, each by the key rule, so members that show one
+text all stay: `foo: !!set {'s3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}` lists as
+`foo = {'s3://***', 's3://***'} (local)`, and an empty set as `foo = set() (local)`; `--json`
+writes that text. A YAML `!!pairs` shows each pair as `(<key>, <value>)`, its key by the key rule:
+`foo: !!pairs [{'s3://u:SEC RET@b/x': 1}]` lists as `foo = ('s3://***', 1) (local)`. `--json`
+writes each pair as a two-item array, at any depth: the key's text as a mapping key's before
+`:<n>` (`5` as `"5"`, `true` as `"true"`, `null` as `"null"`), never numbered, so pairs that
+repeat a key or show one key text all stay, and the value as `--json` writes any value:
+`foo: !!pairs [{'s3://u:SEC RET@b/x': 1}, {5: [true]}]` writes `[["s3://***", 1], ["5", [true]]]`.
+A key tagged `!!str` is read as its text wherever it stands, the key of an ordered map
+(`!!omap`) and of a pair (`!!pairs`) included: `!!str remotes` is the key `remotes`, a mapping,
+set or ordered map that holds both `a` and `!!str a` holds a key twice (above), and
+`foo: !!pairs [{!!str a: 1}, {a: 2}]` lists as `foo = ('a', 1), ('a', 2) (local)`, which
+`--json` writes as `[["a", 1], ["a", 2]]`. A
+key under a tag YAML does not define, such as `!custom remotes`, is read two ways. The scoped
+forms (`config list` and `config get` with `--local` or `--global`, plain and `--json`) read
+every such key, in every mapping they reach through other mappings and lists, as its text
+before they match it, so `!custom remotes` lists and masks remotes as `remotes` does, a global
+`core: {!custom state_dir: /x}` lists as `core.state_dir = /x (global, ignored)` inside a
+project, and `config get --local default_remote` finds `!custom default_remote`.
+Where its mapping already holds that text, before or after it, the key stays an entry of its
+own, matched by the same text: `a: 1` beside `!custom a: 2` lists as `a = 1 (local)` and
+`a = 2 (local)`, and `--json` writes the keys `"a"` and `"a:1"` (below). For each part of its
+key, `config get` tries the text key of that text first, then each such tagged key in file
+order, and takes the first that leads to the rest of the key: with `core: {max_workers: 2}`
+beside `!custom core: {state_dir: /tmp/x}`, `config get --local core.state_dir` shows `/tmp/x`,
+and the same global file shows `/tmp/x (global, ignored)` with `--global` inside a project. The
+warning that a global `core.state_dir` is ignored prints only when the merged configuration
+holds that value, under keys with no such tag. The merged forms (`config list` and
+`config get` without a scope) read the configuration the model reads, where such a key is not
+the key its text names: a project `!custom resources: {gpu: 2}` sets no resource, and with a
+project `!custom default_remote: origin` alone, `config get default_remote` shows the default.
+In `--json` a text key the rule leaves unchanged is written as it is.
+A mapping key that is a number, a boolean or null is written as JSON writes it as a key (`5`,
+`true`, `null`), and any other key that is not text, such as a date, as ordinary output shows
+it, after the key rule. When the text of such a key, or of a text key the rule changed, is a
+text key of the same mapping written as it is or a key already written, the key gets `:<n>`,
+the smallest `n` from 1 that gives a key no text key written as it is and no key already
+written holds: `resources: {5: 1, '5': 2}` writes the keys `"5:1"` and `"5"`, and
+`foo: {'https://h/x': 1, 'https://h/y': 2}` the keys `"https://***"` and `"https://***:1"`. The
+keys of `remotes` keep the `***:<n>` rule above.
 
 ---
 
@@ -1209,10 +1350,13 @@ For a valid key, a supported stored value can still be inspected with exit 0 whe
 refuses it, using the remote URL and kind masks of a raw [config listing](#pivot-config-list).
 Inspection does not change the file. `config set` and `config unset` can still repair values
 under valid keys; invalid keys remain errors with exit 1. An unsafe remote name in an
-`Unknown config key` error shows as `remotes.***`, without an ordinal.
-A missing value stays `(not set)` in text and `null` in JSON. For bytes and YAML-tagged scalars,
-`--json` writes the exact text value that ordinary output shows, including the `b'...'`
-wrapper for bytes. A `default_remote` value that is not text, bytes and tagged scalars
+`Unknown config key` error shows as `remotes.***`, without an ordinal, and a key that holds `://`
+shows by the key rule of [`config list`](#pivot-config-list).
+A missing value stays `(not set)` in text and `null` in JSON. `--json` writes the value by the
+rule of [`config list --json`](#pivot-config-list): a value JSON cannot hold, such as bytes, a
+YAML-tagged scalar, a date, a timestamp or a set, as the exact text ordinary output shows,
+including the `b'...'` wrapper for bytes, and a mapping key that is not text or that holds `://`
+as that rule writes it. A `default_remote` value that is not text, bytes and tagged scalars
 included, shows only its kind in text and JSON (see [`pivot config list`](#pivot-config-list)).
 
 ---
@@ -1225,7 +1369,35 @@ Set a configuration value.
 keys and its comments (a file that holds only comments keeps them above the new keys), and its
 mode. A config file that `config set` creates is readable by its owner alone (mode 0600),
 whatever the umask, since a remote URL can hold credentials. A config file that is a symbolic
-link stays one: the file it names is the one rewritten.
+link stays one: the file it names is the one rewritten. Before either writes anything, it reads
+the text it would write back as Pivot reads a config file and compares it with the edited file
+by meaning: the same keys in the same order (a mapping that holds a merge key `<<` has its own
+keys first, then the keys of its merge sources in their order, skipping keys already held; the
+first source wins when several hold one key), the same kind of value at each, compared as YAML
+reads it (null, a boolean, an integer, a float, text, `!!binary` bytes, a timestamp, a date, a mapping,
+an `!!omap` ordered map, a list, a `!!pairs` value and each of its pairs, a set, or a tagged
+value with its tag and text, so `1` and `1.0` differ, and so do a timestamp and a date, and an
+empty `!!pairs []` is not an empty list `[]`), never by its comments, spacing, quoting, flow or
+block style, or anchors and aliases.
+When the text reads back with another meaning, or not at all, such as an alias used as a key
+of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined alias `k:`) or a
+`!!pairs` value, empty or not (which the writer writes as a list), the command exits 1 with
+`Error: Cannot write <file> without changing what it means; the file is unchanged` and leaves
+the file byte for byte as it was. An unset that removes nothing writes nothing.
+
+Removing a mapping's own override reveals the inherited value. Changing a merge source updates
+the mappings that merge it, including when adding or removing an entry. Removing an inherited-only
+key still refuses while its mapping holds any other entry, its own or inherited: the unchanged
+merge would bring that key back when the file is read again. When the removal leaves the mapping
+empty, `config unset` removes its merge key too, so the mapping holds nothing: every other alias of
+it, as an entry or a list item, keeps it, empty. A mapping that a removal leaves empty is removed
+from the mapping that holds it as its own entry, but stays, empty, where only a merge key gives it,
+as its merge source still holds it. The library function
+`pivot.remote.config.remove_remote` refuses instead when removing its own remote, or its own
+`default_remote` that names it, reveals the same remote again or a default that names it: it
+raises
+`Cannot remove remote '<name>' from <file>: a merge key (<<) gives it back; the file is unchanged`
+and writes nothing.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]
@@ -1303,6 +1475,8 @@ pivot config unset default_remote
 | `remote.jobs` | Parallel transfer jobs | `20` |
 | `remote.retries` | Transfer retry count | `10` |
 | `remote.connect_timeout` | Connection timeout (seconds) | `30` |
+| `remote.run_cache` | Read run-cache rows from the default remote (`pivot repro`, `status`, `pull`) and send them (`pivot push`) when a command is given neither `--remote-run-cache` nor `--no-remote-run-cache`; `pivot push` and `pivot pull` read and send them on the remote `-r NAME` names when given one. Does not apply with `--watch`, `--serve` or `--tui`, which say so on stderr | `false` |
+| `remote.push_on_repro` | `pivot repro` pushes each stage's objects and run-cache row to the default remote as it finishes, when given neither `--push` nor `--no-push`; with `--dry-run` or `--explain` it pushes nothing and says so, and it does not apply with `--watch`, `--serve` or `--tui` | `false` |
 | `watch.debounce` | Watch debounce (milliseconds) | `300` |
 | `display.precision` | Float display precision | `5` |
 | `diff.max_rows` | Max rows for diff | `10000` |

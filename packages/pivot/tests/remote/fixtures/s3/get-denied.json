@@ -1,0 +1,12 @@
+{
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>User: arn:aws:sts::123456789012:assumed-role/example-role/example-session is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::pivot-test-bucket/denied/ac/p/stage/1111111111111111111111111111111111111111111111111111111111111111.json\" with an explicit deny in a resource-based policy</Message><RequestId>HCW4CWEGSCGB0F15</RequestId><HostId>TyEho27Ib0rwJoKdZ1qc2ou/6rWJBsvkqoFYO6/f2j5ps+h3/f0DYkp/A/bUW0+d749oZzoll2w=</HostId></Error>",
+  "headers": {
+    "content-type": "application/xml",
+    "date": "Mon, 07 Dec 2026 18:25:15 GMT",
+    "server": "AmazonS3",
+    "transfer-encoding": "chunked",
+    "x-amz-id-2": "TyEho27Ib0rwJoKdZ1qc2ou/6rWJBsvkqoFYO6/f2j5ps+h3/f0DYkp/A/bUW0+d749oZzoll2w=",
+    "x-amz-request-id": "HCW4CWEGSCGB0F15"
+  },
+  "status": 403
+}

@@ -4,6 +4,7 @@ import collections
 import concurrent.futures
 import contextlib
 import contextvars
+import functools
 import importlib
 import itertools
 import linecache
@@ -68,6 +69,7 @@ from pivot.engine.types import (
 )
 from pivot.executor import core as executor_core
 from pivot.executor import worker
+from pivot.remote import protocol, run_cache
 from pivot.storage import artifact_lock, lock, member_skip, naming, ownership
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -90,7 +92,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 
     import networkx as nx
-    from anyio.abc import ObjectSendStream, TaskGroup
+    from anyio.abc import ObjectSendStream, TaskGroup, TaskStatus
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
     from pivot.registry import RegistryStageInfo
@@ -233,6 +235,25 @@ class _MapRun:
     fail_fast: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _RunPush:
+    """The pushes of one run (`pivot repro --push`): the remote storage each stage the run
+    finishes is pushed to, opened once, and the run's push task group, whose pushes ``limiter``
+    bounds to ``run_cache.push_slots``' stages at once, each with its ``jobs`` requests at once,
+    so the run's requests at once stay within ``remote.jobs``. ``stop`` tells the group that no
+    push starts any more; ``finished`` is set once its last push has ended."""
+
+    storage: protocol.RemoteStorage
+    tasks: TaskGroup
+    limiter: anyio.CapacityLimiter
+    jobs: int
+    # The cache's object root, where each pushed object is read
+    objects_root: pathlib.Path
+    no_commit: bool
+    stop: anyio.Event
+    finished: anyio.Event
+
+
 # The states of a stage that ``Engine.active_stages`` lists as running, and as pending
 _RUNNING_STATES = frozenset(
     {
@@ -287,6 +308,8 @@ def _same_options(first: RunRequested, second: RunRequested) -> bool:
         and first["cache_dir"] == second["cache_dir"]
         and first["allow_uncached_incremental"] == second["allow_uncached_incremental"]
         and first["checkout_missing"] == second["checkout_missing"]
+        and first["remote_run_cache"] == second["remote_run_cache"]
+        and first["push"] == second["push"]
     )
 
 
@@ -335,6 +358,8 @@ def _merge_run_requests(earlier: _WaitingRequest, later: _WaitingRequest) -> _Wa
         cache_dir=new["cache_dir"],
         allow_uncached_incremental=new["allow_uncached_incremental"],
         checkout_missing=new["checkout_missing"],
+        remote_run_cache=new["remote_run_cache"],
+        push=new["push"],
         run_id=id_from.request["run_id"],
         reply=None,
     )
@@ -402,9 +427,10 @@ def _deferred_writes_to_apply(
 
     Only RAN/CACHED stages persist. A normal run persists its whole deferred dict, file hashes
     included, in the one ``apply_deferred_writes`` transaction. Under ``--no-commit`` only the
-    ``nocommit:`` record and the remote index entries for what the run's reads fetched (the
-    remote holds those whether or not the run is committed) are authoritative, and the file
-    hashes are returned for the best-effort ``state.save_file_hashes``.
+    ``nocommit:`` record, the remote index entries for what the run's reads fetched, and a
+    run-cache row restored from the remote (run id ``run_history.REMOTE_RUN_ID``) are
+    authoritative: the remote holds those whether or not the run is committed. The file hashes
+    are returned for the best-effort ``state.save_file_hashes``.
     """
     if result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
         return None, []
@@ -418,6 +444,13 @@ def _deferred_writes_to_apply(
         writes["no_commit_record"] = deferred["no_commit_record"]
     if "remote_hashes" in deferred:
         writes["remote_hashes"] = deferred["remote_hashes"]
+    if (
+        "run_cache_input_hash" in deferred
+        and "run_cache_entry" in deferred
+        and run_history.is_remote_row(deferred["run_cache_entry"])
+    ):
+        writes["run_cache_input_hash"] = deferred["run_cache_input_hash"]
+        writes["run_cache_entry"] = deferred["run_cache_entry"]
     return writes or None, deferred["file_hash_entries"] if "file_hash_entries" in deferred else []
 
 
@@ -819,6 +852,15 @@ class Engine:
     _reload_done: anyio.Event
     # The running run's templates, or None when it has none
     _map_run: _MapRun | None
+    # The remote whose run-cache rows the running run's stages read, or None: the run's own
+    # (``RunRequested.remote_run_cache``) until a stage finds it unreachable, then None for the
+    # rest of that run (``_name_unreachable_remote``)
+    _run_remote_run_cache: run_cache.RemoteRef | None
+    # The running run's pushes (`pivot repro --push`), or None when it pushes nothing
+    _run_push: _RunPush | None
+    # Each stage the running or latest run pushed or counted, with what its push did
+    # (``push_outcomes``); emptied when a run starts
+    _push_outcomes: dict[str, run_cache.RowPush]
     # The run in progress, or the latest one, once its schedule is built (``active_stages``)
     _run_record: _RunRecord | None
     # Each source directory's (key, file key) pairs that the running or latest run read to
@@ -934,6 +976,9 @@ class Engine:
         self._reload_done = anyio.Event()
         self._reload_done.set()
         self._map_run = None
+        self._run_remote_run_cache = None
+        self._run_push = None
+        self._push_outcomes = dict[str, run_cache.RowPush]()
         self._run_record = None
         self._expansion_keys = dict[types.ArtifactIdentity, list[tuple[str, str]]]()
         self._expansion_failures = dict[str, str]()
@@ -983,6 +1028,10 @@ class Engine:
             cache_dir=None,
             allow_uncached_incremental=False,
             checkout_missing=False,
+            # A watch or serve session reads no remote run-cache rows and pushes nothing
+            # (`pivot repro` refuses both options there)
+            remote_run_cache=None,
+            push=None,
             run_id=None,
             reply=None,
         )
@@ -1062,6 +1111,13 @@ class Engine:
         other targets instead of stopping (``repro --all --keep-going``). Emptied when a run
         starts (returns a copy)."""
         return dict(self._left_out_targets)
+
+    @property
+    def push_outcomes(self) -> dict[str, run_cache.RowPush]:
+        """Each stage the running or latest run pushed (`pivot repro --push`), with what its push
+        did (``run_cache.RowPush``), and each one it ran or restored under ``--no-commit``,
+        counted ``not_committed``. Emptied when a run starts (returns a copy)."""
+        return dict(self._push_outcomes)
 
     @contextlib.asynccontextmanager
     async def reading_registry(self) -> AsyncIterator[None]:
@@ -1716,6 +1772,8 @@ class Engine:
                     cache_dir=event["cache_dir"],
                     allow_uncached_incremental=event["allow_uncached_incremental"],
                     checkout_missing=event["checkout_missing"],
+                    remote_run_cache=event["remote_run_cache"],
+                    push=event["push"],
                 )
         except exceptions.HiddenDependencyError as exc:
             if self._exit_on_completion:
@@ -2057,14 +2115,21 @@ class Engine:
         cache_dir: pathlib.Path | None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
+        remote_run_cache: run_cache.RemoteRef | None = None,
+        push: run_cache.RemoteRef | None = None,
     ) -> dict[str, executor_core.ExecutionSummary]:
-        """Orchestrate parallel stage execution with the async event loop."""
+        """Orchestrate parallel stage execution with the async event loop. Each stage sent to a
+        worker reads its run-cache row from ``remote_run_cache`` (None: none) when it has no lock
+        that matches and no local row, until a stage finds that remote unreachable. Each stage
+        the run finishes is pushed to ``push`` (None: none) as soon as its writes are applied,
+        and the run waits for its pushes before it writes its history."""
         import datetime
 
         from pivot import discovery
         from pivot import exceptions as pivot_exceptions
 
         self._left_out_targets = dict[str, exceptions.DependencyNotFoundError]()
+        self._push_outcomes = dict[str, run_cache.RowPush]()
 
         # Its stages record their locks in the state directory the pipeline loaded with, and
         # `pivot gc` reads the one `core.state_dir` names now: a run after the value, or a link
@@ -2395,6 +2460,9 @@ class Engine:
             if run_templates
             else None
         )
+        self._run_remote_run_cache = remote_run_cache
+        run_push = await self._start_pushes(push, cache_dir, no_commit=no_commit)
+        self._run_push = run_push
 
         child_refusal: exceptions.HiddenDependencyError | None = None
         try:
@@ -2468,6 +2536,7 @@ class Engine:
 
                                 try:
                                     result = future.result()
+                                    self._report_remote_read(result)
                                     if "user_code_files" in result:
                                         self._worker_pool.record_user_code_files(
                                             result["user_code_files"]
@@ -2515,6 +2584,10 @@ class Engine:
                                             # read later in this run take the lock this stage
                                             # just wrote, before any run record names it.
                                             lock.record_lock_written(stage_name, stage_state_dir)
+
+                                    self._queue_push(
+                                        stage_name, result, default_state_dir, on_lock=False
+                                    )
 
                                     # Record result
                                     results[stage_name] = executor_core.ExecutionSummary(
@@ -2662,7 +2735,17 @@ class Engine:
             if self._worker_pool is not None and self._worker_pool.in_run:
                 self._worker_pool.end_run()
             self._map_run = None
-            lock.clear_locks_written()
+            self._run_remote_run_cache = None
+            self._run_push = None
+            if run_push is not None:
+                # No push starts after this; those running go on
+                run_push.stop.set()
+            try:
+                # A push must read the run's current lock before its per-run record is cleared.
+                if run_push is not None:
+                    await run_push.finished.wait()
+            finally:
+                lock.clear_locks_written()
 
         # Write run history after execution completes. The record's order holds each instance
         # the run added (stage_order grows with every expansion), and no template; its targets
@@ -2748,12 +2831,22 @@ class Engine:
         output_queue: mp.Queue[OutputMessage],
         shutdown_event: threading.Event,
     ) -> None:
-        """Drain output messages from worker processes and emit LogLine events.
+        """Drain output messages from worker processes: emit a LogLine event for each log line,
+        move a stage's execution state, and name the run's remote as soon as a worker says a
+        stage's row read found it unreachable (``_name_unreachable_remote``).
 
         Runs a blocking thread that calls queue.get() without polling.
         The thread exits when it receives a sentinel (None).
         Messages are forwarded into the async event loop via anyio.from_thread.run.
         """
+
+        def _remote_unreachable(line: str) -> None:
+            # Runs on the event loop. Once this run's shutdown event is set the run sends no more
+            # stages, so the message changes nothing for it; a drain thread the run abandoned on
+            # its way out can still deliver one while the next run goes on, whose remote it must
+            # not clear.
+            if not shutdown_event.is_set():
+                self._name_unreachable_remote(line)
 
         def _blocking_drain() -> None:
             saw_shutdown = False
@@ -2795,6 +2888,13 @@ class Engine:
                         if current >= new_state:
                             continue
                         anyio.from_thread.run(self._set_stage_state, msg["stage"], new_state)
+                    except Exception:
+                        break
+                    continue
+
+                if msg["kind"] == OutputMessageKind.REMOTE_UNREACHABLE:
+                    try:
+                        anyio.from_thread.run_sync(_remote_unreachable, msg["line"])
                     except Exception:
                         break
                     continue
@@ -2900,6 +3000,7 @@ class Engine:
                 max_workers=self._effective_max_workers,
                 loader_modules=registry.loader_modules(self._require_pipeline()),
                 idle_timeout_s=self._worker_idle_timeout_s,
+                track_remote_unreachable=self._run_remote_run_cache is not None,
             )
         return self._worker_pool
 
@@ -3031,7 +3132,13 @@ class Engine:
                     default_state_dir=state_dir,
                     store_spec=store_spec,
                     pickle_trials=pickle_trials,
+                    remote_run_cache=self._run_remote_run_cache,
                 )
+                if (
+                    worker_info["remote_run_cache"] is not None
+                    and (unreachable_event := pool.remote_unreachable_event) is not None
+                ):
+                    worker_info["remote_unreachable_event"] = unreachable_event
 
                 active_after_parent = len(self._futures)
                 prestart_limit = self._effective_max_workers - active_after_parent
@@ -3531,6 +3638,37 @@ class Engine:
         )
         return outcome
 
+    def _report_remote_read(self, result: StageResult) -> None:
+        """Log at WARNING what the read of a finished stage's remote run-cache row found
+        (``StageResult.remote_miss``), so it reaches stderr in every output mode. A remote the
+        stage could not reach is named by ``_name_unreachable_remote``: the result is the
+        fallback of the message the worker sent as the read returned (``_drain_output_queue``)."""
+        if "remote_miss" not in result:
+            return
+        if "remote_unreachable" in result and result["remote_unreachable"]:
+            self._name_unreachable_remote(result["remote_miss"])
+        else:
+            _logger.warning("%s", result["remote_miss"])
+
+    def _name_unreachable_remote(self, line: str) -> None:
+        """Stop the run's remote row reads and log the first finding at WARNING.
+
+        The worker sets the run's shared flag and reports the finding on the output queue
+        before its stage runs. The stage's result repeats the report as a fallback. After the
+        first finding no stage of the run starts a row read on this remote; reads already in
+        flight still wait out their retries. Later reports do not log again.
+        """
+        if self._run_remote_run_cache is None:
+            return
+        self._run_remote_run_cache = None
+        if (
+            self._worker_pool is not None
+            and (unreachable_event := self._worker_pool.remote_unreachable_event) is not None
+        ):
+            with contextlib.suppress(OSError, EOFError):
+                unreachable_event.set()
+        _logger.warning("%s", line)
+
     async def _record_cached_stage(
         self,
         stage_name: str,
@@ -3555,12 +3693,125 @@ class Engine:
             state_dir,
             run_id=run_id,
         )
+        self._queue_push(stage_name, result, state_dir, on_lock=True)
 
         results[stage_name] = executor_core.ExecutionSummary(
             status=result["status"],
             reason=result["reason"],
             input_hash=result["input_hash"],
         )
+
+    async def _start_pushes(
+        self, push: run_cache.RemoteRef | None, cache_dir: pathlib.Path, *, no_commit: bool
+    ) -> _RunPush | None:
+        """The pushes of a run that pushes to ``push`` (None: it pushes nothing). Their task
+        group runs in the engine's run task group, beside the run, so the run's own errors are
+        never wrapped in it."""
+        if push is None:
+            return None
+        if self._run_task_group is None:
+            raise RuntimeError("A run that pushes runs inside Engine.run()")
+        stop = anyio.Event()
+        finished = anyio.Event()
+        tasks: TaskGroup = await self._run_task_group.start(self._run_pushes, stop, finished)
+        slots = run_cache.push_slots(config.get_remote_jobs())
+        return _RunPush(
+            storage=protocol.open_remote(push.url),
+            tasks=tasks,
+            limiter=anyio.CapacityLimiter(slots.stages),
+            jobs=slots.jobs,
+            objects_root=cache_dir / "files",
+            no_commit=no_commit,
+            stop=stop,
+            finished=finished,
+        )
+
+    async def _run_pushes(
+        self,
+        stop: anyio.Event,
+        finished: anyio.Event,
+        *,
+        task_status: TaskStatus[TaskGroup] = anyio.TASK_STATUS_IGNORED,
+    ) -> None:
+        """Hold one run's push task group open until ``stop`` is set and its pushes have ended,
+        then set ``finished``."""
+        try:
+            async with anyio.create_task_group() as tasks:
+                task_status.started(tasks)
+                await stop.wait()
+        finally:
+            finished.set()
+
+    def _queue_push(
+        self, stage_name: str, result: StageResult, state_dir: pathlib.Path, *, on_lock: bool
+    ) -> None:
+        """Push a stage the running run finished (`pivot repro --push`), once its writes are
+        applied, in the run's push task group, so the run goes on. Nothing of a stage that did
+        not run or restore (failed, blocked, cancelled) is pushed, nor of one restored from a row
+        read from the remote (its row is filed with ``run_history.REMOTE_RUN_ID``), which the
+        remote holds. Under ``--no-commit`` only a stage skipped on its matching lock
+        (``on_lock``) has a lock, a local row and objects to push; any other committed nothing
+        and is counted ``not_committed``."""
+        run_push = self._run_push
+        if run_push is None or result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
+            return
+        if (
+            "deferred_writes" in result
+            and "run_cache_entry" in result["deferred_writes"]
+            and run_history.is_remote_row(result["deferred_writes"]["run_cache_entry"])
+        ):
+            return
+        if run_push.no_commit and not on_lock:
+            self._push_outcomes[stage_name] = run_cache.RowPush("not_committed", 0, "")
+            return
+        stage_info = self._get_stage(stage_name)
+        run_push.tasks.start_soon(
+            self._push_stage,
+            run_push,
+            stage_name,
+            stage_info,
+            registry.get_stage_state_dir(stage_info, state_dir),
+        )
+
+    async def _push_stage(
+        self,
+        run_push: _RunPush,
+        stage_name: str,
+        stage_info: RegistryStageInfo,
+        stage_state_dir: pathlib.Path,
+    ) -> None:
+        """Push one stage's objects and row as `pivot push --remote-run-cache` does
+        (``run_cache.stage_row``, ``run_cache.push_stage``) and keep what the push did for
+        ``push_outcomes``. A failure is logged at ERROR as it happens; it is no stage failure,
+        so no stage is blocked by it."""
+        async with run_push.limiter:
+            try:
+                row = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        run_cache.stage_row,
+                        stage_name,
+                        list(stage_info["deps"].values()),
+                        stage_info["outs"],
+                        stage_state_dir,
+                        run_push.objects_root,
+                    )
+                )
+                if row is None:
+                    return
+                pushed = await run_cache.push_stage(
+                    run_push.storage, run_push.objects_root, stage_name, row, jobs=run_push.jobs
+                )
+            except Exception as e:  # noqa: BLE001 - any failure is this stage's push's alone
+                pushed = run_cache.RowPush(
+                    "failed",
+                    0,
+                    run_cache.safe_detail(exceptions.describe_error(e)),
+                )
+        self._push_outcomes[stage_name] = pushed
+        if pushed.outcome == "failed":
+            _logger.error("Run-cache push failed for %s: %s", stage_name, pushed.detail)
+        elif pushed.outcome == "unreadable":
+            _logger.warning("Run-cache push of %s: %s", stage_name, pushed.detail)
 
     async def _compute_explanation(
         self,
