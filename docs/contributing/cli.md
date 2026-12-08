@@ -152,7 +152,7 @@ Available completers:
 Tests run the command through Click's `CliRunner` against a temporary project with a real `pipeline.py`. Use the `pipeline_dir` fixture from `tests/conftest.py`: it creates `.pivot/`, changes into the directory, and resets the cached project root (`project._project_root_cache` survives between tests in one process). Shown here for `pivot list`; substitute your command:
 
 ```python
-# tests/integration/test_cli_mycommand.py
+# packages/pivot/tests/cli/test_cli_mycommand.py
 import pathlib
 
 from click.testing import CliRunner
