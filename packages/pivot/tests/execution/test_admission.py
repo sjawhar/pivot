@@ -595,6 +595,29 @@ except ImportError:
         pass
 """
 
+# A direct loader catches clean-target failure without retaining it in sys.modules.
+_DIRECT_LOADER = """\
+import importlib.util
+import sys
+
+spec = importlib.util.find_spec("probe_target")
+module = importlib.util.module_from_spec(spec)
+sys.modules["probe_target"] = module
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    sys.modules.pop("probe_target", None)
+LOADED = sys.modules.get("probe_target")
+"""
+
+# A spec query alone must not record a candidate as having started to load.
+_QUERY_ONLY_LOADER = """\
+import importlib.util
+
+assert importlib.util.find_spec("probe_target") is not None
+LOADED = None
+"""
+
 
 @pytest.mark.parametrize(
     ("copied", "catcher", "loader_modules"),
@@ -694,6 +717,95 @@ def test_a_later_caught_load_keeps_the_first_candidate_winner(
         message, [f"repeat_target.py would replace module 'repeat_target' ({location})"]
     )
     assert "sub/repeat_target.py" not in message, message
+
+
+@pytest.mark.parametrize(
+    ("root_files", "loader", "probes", "ordinary_file", "refused"),
+    [
+        pytest.param(
+            {"probe_target.py": ""},
+            _DIRECT_LOADER,
+            1,
+            "project/probe_target.py",
+            [("probe_target.py", "probe_target")],
+            id="row-61-direct-load",
+        ),
+        pytest.param({}, _DIRECT_LOADER, 0, None, [], id="row-61-no-target"),
+        pytest.param({"html.py": ""}, _DIRECT_LOADER, 1, None, [], id="row-61-unused-html"),
+        pytest.param(
+            {"probe_target.py": ""}, _QUERY_ONLY_LOADER, 1, None, [], id="row-61-query-only"
+        ),
+    ],
+)
+def test_a_direct_loader_keeps_a_candidate_after_caught_clean_load_failure(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    root_files: Mapping[str, str],
+    loader: str,
+    probes: int,
+    ordinary_file: str | None,
+    refused: Sequence[tuple[str, str]],
+) -> None:
+    """Row 61: a caught direct clean-load failure keeps its candidate, but a query does not."""
+    root = _hidden_project(tmp_path, monkeypatch, root_files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manual_loader.py").write_text(loader)
+    (outside / "probe_target.py").write_text(
+        'raise ImportError("this probe_target cannot be imported")\n'
+    )
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    items = [
+        f"{shown} would replace module '{name}' ({os.path.realpath(outside / shown)})"
+        for shown, name in refused
+    ]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import manual_loader; print(getattr(manual_loader.LOADED, '__file__', None))",
+        ],
+        cwd=root,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(str(tmp_path / folder) for folder in _ROOT_FIRST),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = "None" if ordinary_file is None else os.path.realpath(tmp_path / ordinary_file)
+    loaded = proc.stdout.strip()
+    assert (loaded if loaded == "None" else os.path.realpath(loaded)) == expected, (
+        proc.stdout + proc.stderr
+    )
+    spy = mocker.spy(admission, "_probe_children")
+
+    message: str | None = None
+    try:
+        assert (
+            admission.refuse_hidden_dependencies(
+                root, ("manual_loader",), executor_core.POOL_CHILDREN
+            )
+            is None
+        )
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == probes, "only a root suspect must trigger the child probes"
+    assert spy.call_count == 0 or _probe_reason(spy) is None, _probe_reason(spy)
+    assert (message is not None) is bool(items), message
+    if message is not None:
+        _assert_hidden_details(message, items)
 
 
 def test_a_namespace_that_gains_an_init_is_probed_again(
