@@ -147,11 +147,13 @@ def remove_remote(name: str) -> None:
                     + f"remotes.{shown}'"
                 )
             raise exceptions.RemoteNotFoundError(f"Remote '{shown}' not found")
-        # The formed entries, read with `in`: ruamel's `get` also answers from a merge source, and
-        # so finds a key the unset excluded, which the read-back check refuses on its own
-        remotes = data["remotes"] if "remotes" in data else None
-        given_back = isinstance(remotes, dict) and name in remotes
-        if given_back or ("default_remote" in data and data["default_remote"] == name):
+        # `get_nested` reads with `in`, so it sees the entries a reader gets: ruamel's `get` also
+        # answers from a merge source, finding a key the unset excluded, which the read-back check
+        # refuses on its own
+        if (
+            config_files.get_nested(data, ("remotes", name)) is not config_files.NOT_FOUND
+            or config_files.get_nested(data, ("default_remote",)) == name
+        ):
             raise exceptions.ConfigError(
                 f"Cannot remove remote '{shown}' from {config_io.get_local_config_path()}: a merge "
                 + "key (<<) gives it back; the file is unchanged"
