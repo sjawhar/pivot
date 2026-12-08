@@ -153,10 +153,16 @@ def my_stage():
 
 ## Watch-Mode Tests
 
-A real file watcher can report a watched file's truncation and later write in separate batches.
-Separate code-change batches can cause separate reloads.
-An exact-count reload test stages the complete file outside the watched root, then publishes it
-with `os.replace`. See `test_watch_reload_checks_dependencies_once` in
+A real file watcher can report a watched file's creation or truncation and its later write in
+separate batches.
+Separate batches can cause separate reloads and runs, and one of them can read the empty file.
+A test with a real watcher (a running `FilesystemSource` with the real `watchfiles.awatch`, or
+`pivot repro --watch`) writes each watched file with `helpers.publish_file` once the watcher runs.
+The helper writes the complete file to a staging directory outside every watched root, on the same
+file system, then publishes it with `os.replace`.
+Stage in `tmp_path` when the project is a directory under it.
+When `tmp_path` is the watched root, stage in a directory from `tmp_path_factory.mktemp`.
+See `test_watch_reload_checks_dependencies_once` in
 `packages/pivot/tests/integration/test_warm_workers.py`.
 
 ## TypedDict Test Patterns

@@ -728,7 +728,9 @@ async def test_watch_reload_restarts_workers_after_user_code_changes(
             first_version, first_pid = output.read_text().split(":")
             assert first_version == "v1"
 
-            pipeline_path.write_text(_helper_pid_pipeline("version-two"))
+            helpers.publish_file(
+                pipeline_path, _helper_pid_pipeline("version-two"), staging=tmp_path
+            )
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -1568,7 +1570,7 @@ def test_watch_tui_warns_once_about_a_changed_tracked_file_across_its_runs(
             lambda: lone.exists() and lone.read_text().strip() == "edited",
             "startup run",
         )
-        tracked.write_text("edited again")
+        helpers.publish_file(tracked, "edited again", staging=tmp_path)
         _helper_wait_for_running_pivot(
             proc,
             log,
@@ -1630,11 +1632,17 @@ def test_watch_tui_prints_the_pipeline_error_it_shows_at_exit_after_a_second_bre
 
     try:
         _helper_wait_for_running_pivot(proc, log, lone.exists, "startup run")
-        pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE + "def first_break(:\n")
+        helpers.publish_file(
+            pipeline_file, _TRACKED_WIDTH_PIPELINE + "def first_break(:\n", staging=tmp_path
+        )
         _helper_wait_for_running_pivot(
             proc, log, lambda: len(reload_errors()) >= 1, "TUI showing the first break"
         )
-        pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE + "\n\n\n\ndef second_break(:\n")
+        helpers.publish_file(
+            pipeline_file,
+            _TRACKED_WIDTH_PIPELINE + "\n\n\n\ndef second_break(:\n",
+            staging=tmp_path,
+        )
         _helper_wait_for_running_pivot(
             proc,
             log,
@@ -1733,12 +1741,14 @@ def test_watch_tui_prints_a_pipeline_error_by_the_engines_state_not_the_tuis(
 
     try:
         _helper_wait_for_running_pivot(proc, log, lone.exists, "startup run")
-        pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE + "def first_break(:\n")
+        helpers.publish_file(
+            pipeline_file, _TRACKED_WIDTH_PIPELINE + "def first_break(:\n", staging=tmp_path
+        )
         _helper_wait_for_running_pivot(
             proc, log, lambda: any(reload_results()), "the engine rejecting the break"
         )
         if repair:
-            pipeline_file.write_text(_TRACKED_WIDTH_PIPELINE)
+            helpers.publish_file(pipeline_file, _TRACKED_WIDTH_PIPELINE, staging=tmp_path)
             _helper_wait_for_running_pivot(
                 proc, log, lambda: reload_results()[-1] is None, "the engine accepting the repair"
             )
@@ -1791,11 +1801,7 @@ async def test_watch_reload_checks_dependencies_once(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
             checks.clear()
-            # Moved in whole: a write_text's truncation and write can reach the watcher as two
-            # batches, and so as two reloads
-            staged = tmp_path / "pipeline.py.next"
-            staged.write_text(_CHAIN_OF_THREE_PIPELINE)
-            os.replace(staged, root / "pipeline.py")
+            helpers.publish_file(root / "pipeline.py", _CHAIN_OF_THREE_PIPELINE, staging=tmp_path)
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -1908,11 +1914,7 @@ async def test_watch_reload_restarts_its_runs_width_of_warm_workers(
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
-            # Moved in whole: a write_text's truncation and write can reach the watcher as two
-            # batches, and so as two reloads
-            staged = tmp_path / "pipeline.py.next"
-            staged.write_text(_CHAIN_OF_THREE_PIPELINE)
-            os.replace(staged, root / "pipeline.py")
+            helpers.publish_file(root / "pipeline.py", _CHAIN_OF_THREE_PIPELINE, staging=tmp_path)
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -1956,8 +1958,10 @@ async def test_watch_reload_keeps_going_past_a_pipeline_with_a_missing_input(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
             assert left.read_text() == "source left"
-            (root / "width" / "pipeline.py").write_text(
-                _WIDTH_PIPELINE.replace('" left"', '" LEFT"')
+            helpers.publish_file(
+                root / "width" / "pipeline.py",
+                _WIDTH_PIPELINE.replace('" left"', '" LEFT"'),
+                staging=tmp_path,
             )
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,

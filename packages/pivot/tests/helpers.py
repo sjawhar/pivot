@@ -6,7 +6,8 @@ repro --all --keep-going`, the CLI's logging set up in this process and put back
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
 swapped once its lookup found it, a copy that must not go through userspace, values that fail the
 test when they are turned into text, a YAML alias chain that doubles at each level, the characters
-that reorder or break a line, and venvs that CI-only tests install with uv."""
+that reorder or break a line, venvs that CI-only tests install with uv, and an edit a file watcher
+sees as one change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -359,6 +360,28 @@ def write_pipeline(root: pathlib.Path, name: str, code: str) -> None:
     """Write pipeline.py ``code`` into the new directory ``root / name``."""
     (root / name).mkdir()
     (root / name / "pipeline.py").write_text(code)
+
+
+def publish_file(
+    target: pathlib.Path,
+    text: str,
+    *,
+    staging: pathlib.Path,
+    times_ns: tuple[int, int] | None = None,
+) -> None:
+    """Put ``text`` at ``target`` in one rename, which a file watcher reports as one change.
+
+    A ``write_text`` of a watched path creates or truncates the file, then writes it, and a real
+    watcher can report the two in separate batches, so a test that counts what the watcher starts
+    could see two reloads or runs. The whole text goes first to ``staging / (target.name +
+    ".next")``: ``staging`` is a directory outside every root the watcher watches, on ``target``'s
+    file system, so the watcher sees only the ``os.replace``. With ``times_ns``, the staged file
+    takes those access and modification times (``os.utime``) before the rename."""
+    staged = staging / f"{target.name}.next"
+    staged.write_text(text)
+    if times_ns is not None:
+        os.utime(staged, ns=times_ns)
+    os.replace(staged, target)
 
 
 def skipping_lines(output: str) -> list[str]:
