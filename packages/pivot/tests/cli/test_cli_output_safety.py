@@ -680,7 +680,8 @@ def test_a_multi_line_pivot_error_keeps_its_line_breaks(
 
 
 def test_the_log_formatter_keeps_a_record_byte_for_byte(caplog: pytest.LogCaptureFixture) -> None:
-    """A record with no control character and no credential formats as the plain formatter does.
+    """A composed record with no outside control character and no credential formats as the plain
+    formatter does.
 
     The traceback of an ``exc_info`` record keeps its line breaks too.
     """
@@ -692,11 +693,10 @@ def test_the_log_formatter_keeps_a_record_byte_for_byte(caplog: pytest.LogCaptur
             logging.ERROR,
             __file__,
             1,
-            "something failed:\n  on two lines",
+            display.compose("something failed:\n  on two lines"),
             None,
             sys.exc_info(),
         )
-
     safe = cli._SafeFormatter("%(message)s")
     plain = logging.Formatter("%(message)s")
 
