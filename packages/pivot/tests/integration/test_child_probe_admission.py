@@ -1,4 +1,4 @@
-"""Step 3b: a worker pool's child probes run off the Engine's event loop.
+"""A worker pool's child probes run off the Engine's event loop.
 
 Each test holds `loaded_source._probe_children` until it releases it, then lets the real probes
 run. A head that runs the probes on the event loop cannot run the test's release while the
@@ -75,11 +75,12 @@ class _HeldProbe:
         path: list[str],
         loader_modules: Collection[str],
         environments: Mapping[str, Mapping[str, str]],
+        context: loaded_source._ProbeContext,
     ) -> tuple[dict[str, loaded_source.ChildNames], str | None]:
         self.entered.set()
         self.released_in_time = self.release.wait(_HOLD_S)
         try:
-            return self._probe(children, path, loader_modules, environments)
+            return self._probe(children, path, loader_modules, environments, context)
         finally:
             self.returned.set()
 

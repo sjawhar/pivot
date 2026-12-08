@@ -1582,7 +1582,7 @@ def test_an_edited_helper_of_main_is_probed_again(
     assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
 
 
-# Steps 3a and 3b: the manager's run of the coordinator's main, and what kept names depend on.
+# The manager's run of the coordinator's main, and what kept names depend on.
 # Each test that keeps names sets `_CHANGE_TIME_SLACK_NS` to 0, so the files it wrote just now can
 # be kept, and a later call probes again only because of the change it makes.
 
@@ -1759,7 +1759,7 @@ def _helper_stale_helper_project(
 def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Step 3b: the manager's run of main uses the helper's bytecode, which CPython's own check
+    """The manager's run of main uses the helper's bytecode, which CPython's own check
     accepts though its source now imports click. Kept names are reused while that bytecode
     stays; removing it, with the source unchanged, probes again and the source's import counts."""
     item = f"click/ would replace module 'click' ({_hidden_description('click')})"
@@ -1803,7 +1803,7 @@ def test_a_mains_helper_bytecode_changed_by_the_measured_run_is_probed_again(
     mocker: "MockerFixture",
     main_text: str,
 ) -> None:
-    """Step 3b: the probe's run of main imports the helper's stale bytecode, which imports no
+    """The probe's run of main imports the helper's stale bytecode, which imports no
     click, then main removes or replaces that bytecode. The first check allows the root's
     `click/`: the measured run imported no click. Every later manager imports the helper's
     source, or bytecode of it, which imports click, so the names that run measured must not be
@@ -1841,7 +1841,7 @@ def _helper_compile_stale(path: pathlib.Path, source: str, *, optimize: int) -> 
 def test_a_main_module_runs_the_bytecode_where_its_manager_looks(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture", late: str
 ) -> None:
-    """Step 3b: a main run by module name runs its bytecode from where the manager looks for
+    """A main run by module name runs its bytecode from where the manager looks for
     it, which a variable set after this process started moves: `PYTHONOPTIMIZE=1` to its
     `opt-1` file, `PYTHONPYCACHEPREFIX` under that prefix. That bytecode, of a source of the
     same size with the mtime put back, imports no click, though main's source does. The first
@@ -1883,7 +1883,7 @@ def test_a_main_module_runs_the_bytecode_where_its_manager_looks(
 def test_kept_names_follow_a_later_change_of_the_inherited_environment(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Step 3d: main imports `html` only in safe-path mode. Two checks with no
+    """Main imports `html` only in safe-path mode. Two checks with no
     `PYTHONSAFEPATH` keep the names of one probe. Once this process sets `PYTHONSAFEPATH=1`,
     its own `sys.flags` unchanged, the next manager inherits it and starts in safe-path mode:
     the next check probes the manager again and refuses the root's html.py."""
@@ -1927,7 +1927,7 @@ class _LateSafePathRun:
 def test_probes_start_in_the_environment_the_check_read(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Step 3d: the check reads the environment once, and its probes start in that one. Main
+    """The check reads the environment once, and its probes start in that one. Main
     imports `html` only in safe-path mode. This process sets `PYTHONSAFEPATH=1` only as each
     probe starts, after the check read the environment without it: the manager's probe still
     runs main outside safe-path mode, and the root's html.py is allowed, as it is again once
@@ -1956,7 +1956,7 @@ def test_probes_start_in_the_environment_the_check_read(
 def test_a_root_namespace_portion_joins_the_installed_namespace_in_mains_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Step 3c control for row 11: the root's `ruamel/`, with no `__init__.py`, is a portion of
+    """Control for row 11: the root's `ruamel/`, with no `__init__.py`, is a portion of
     the installed `ruamel` namespace package, not a module that hides it. Main, outside the
     project, puts the root on `sys.path` and imports a helper from that portion. The manager's
     run of main finds the helper and the installed portions in one package, no probe fails, and
@@ -2412,7 +2412,7 @@ def _helper_assert_tracker_check(proc: subprocess.CompletedProcess[str], refused
 def test_the_trackers_start_path_follows_the_coordinators_path_flags(
     tmp_path: pathlib.Path, flags: tuple[str, ...], refused: bool
 ) -> None:
-    """Step 3b: multiprocessing's and loky's tracker launchers pass `-P` and `-I` on, so the
+    """Multiprocessing's and loky's tracker launchers pass `-P` and `-I` on, so the
     trackers start without the working directory on their path and import no cwd random.py:
     they start. With neither flag the same check refuses random.py. The check is a script
     outside the project, so the coordinator itself imports no random.py with either."""
@@ -2431,7 +2431,7 @@ def test_the_trackers_start_path_follows_the_coordinators_path_flags(
 def test_the_trackers_start_path_follows_the_environment_they_inherit(
     tmp_path: pathlib.Path, flags: tuple[str, ...], assignment: str, refused: bool
 ) -> None:
-    """Step 3b: the coordinator sets one variable after Pivot's imports, so only the trackers it
+    """The coordinator sets one variable after Pivot's imports, so only the trackers it
     starts read it at their start. Under `-P`, `PYTHONPATH=:` puts the working directory back
     on their start path, as CPython reads an empty entry, and the check refuses a cwd random.py
     by the trackers' measured imports; a wholly empty `PYTHONPATH` adds no folder, and they
@@ -2455,7 +2455,7 @@ os.putenv("PYTHONSAFEPATH", "1")
 def test_the_trackers_start_path_follows_the_c_environment_they_inherit(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Step 3d: the coordinator starts outside safe-path mode, then sets `PYTHONSAFEPATH=1`
+    """The coordinator starts outside safe-path mode, then sets `PYTHONSAFEPATH=1`
     with `os.putenv` alone. The trackers inherit it and start without the working directory on
     their path, so they import no cwd random.py: the check passes and they start."""
     proc = _helper_run_flagged_check(tmp_path, _C_SAFE_PATH + _TRACKER_CHECK, (), "random.py")
@@ -2484,7 +2484,7 @@ if __name__ == "__main__":
 def test_a_workers_start_path_keeps_the_working_directory_under_safe_path(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Step 3b control: loky's worker launcher passes no interpreter flags, so under a `-P`
+    """Loky's worker launcher passes no interpreter flags, so under a `-P`
     coordinator a worker still starts with the working directory first and imports a cwd
     argparse.py at its start. The pool's check refuses it, though the trackers' check passes a
     cwd random.py under the same flag."""
@@ -2517,7 +2517,7 @@ if __name__ == "__main__":
 
 
 def test_a_workers_start_path_ignores_the_c_environment(tmp_path: pathlib.Path) -> None:
-    """Step 3d control: loky starts each worker with a mapping built from `os.environ`, not the
+    """Loky starts each worker with a mapping built from `os.environ`, not the
     process's C environment, so `PYTHONSAFEPATH=1` set with `os.putenv` alone does not reach a
     worker: it still starts with the working directory first and imports a cwd argparse.py at
     its start. The worker's own check refuses it, though the manager and the trackers inherit
@@ -2541,7 +2541,7 @@ if sys.flags.safe_path:
 
 
 def test_the_managers_run_of_main_sees_the_managers_own_flags(tmp_path: pathlib.Path) -> None:
-    """Step 3b: with no coordinator flags, multiprocessing's launcher starts the manager without
+    """With no coordinator flags, multiprocessing's launcher starts the manager without
     `-P`, so its run of this main skips the `html` import, and the root's html.py hides nothing
     a child imports: the pool's check passes. A probe that ran main in safe-path mode would
     measure the `html` import and refuse html.py."""

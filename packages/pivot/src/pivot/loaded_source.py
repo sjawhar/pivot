@@ -176,23 +176,37 @@ class _ProbeReport(NamedTuple):
     started_ns: int
 
 
-# The environment element is the environment the child's launcher gives it (`ChildEnvironment`),
-# which can change what Python and main import at start (`PYTHONSAFEPATH`, `PYTHONPATH`, ...).
-# The main element holds the manager's replay data, the coordinator's `sys.argv` and the path
-# main runs on (`_replay_path`); the flags element the flags a child's launcher passes it.
+class _ProbeContext(NamedTuple):
+    """The main replay and launcher inputs shared by a check's cache keys and probes."""
+
+    main: Mapping[str, str]
+    replay_path: list[str]
+    argv: tuple[str, ...]
+    flags: tuple[str, ...]
+
+
+class _MainKey(NamedTuple):
+    preparation: str
+    argv: tuple[str, ...]
+    replay_path: tuple[str, ...]
+
+
 # The key and the probes see this process as the check finds it: a file edited, or the
 # environment changed, after the check and before Pivot starts the child is not seen. Nothing
 # holds them still until the child starts.
-type _ChildKey = tuple[
-    str,
-    ChildModules,
-    tuple[str, ...],
-    str,
-    tuple[tuple[str, str], ...],
-    tuple[str, tuple[str, ...], tuple[str, ...]] | None,
-    tuple[str, ...],
-    frozenset[str],
-]
+class _ChildKey(NamedTuple):
+    """The inputs that determine one kind of child's measured imports."""
+
+    name: str
+    child: ChildModules
+    path: tuple[str, ...]
+    cwd: str
+    environment: tuple[tuple[str, str], ...]
+    main: _MainKey | None
+    flags: tuple[str, ...]
+    loader_modules: frozenset[str]
+
+
 # Each child's names that can be kept (`ChildNames.inputs` not None), which every reuse checks
 # again. Unlike stage import predictions, child imports stay valid across discovery sessions.
 _child_names = dict[_ChildKey, ChildNames]()
@@ -909,21 +923,29 @@ def refuse_hidden_dependencies(
     environment_keys = {
         source: tuple(sorted(environment.items())) for source, environment in environments.items()
     }
-    main = _main_preparation() if any(child.runs_main for child in children.values()) else {}
-    replay_path = _replay_path(path)
-    argv = tuple(sys.argv)
-    flags = tuple(_launcher_flags())
+    context = _ProbeContext(
+        main=_main_preparation() if any(child.runs_main for child in children.values()) else {},
+        replay_path=_replay_path(path, worker),
+        argv=tuple(sys.argv),
+        flags=tuple(_launcher_flags()),
+    )
     modules = frozenset(loader_modules)
     keys: dict[str, _ChildKey] = {
-        name: (
-            name,
-            child,
-            tuple(path),
-            os.getcwd(),
-            environment_keys[child.environment],
-            (repr(sorted(main.items())), argv, tuple(replay_path)) if child.runs_main else None,
-            flags if child.launcher_flags else (),
-            modules if child.loaders else frozenset(),
+        name: _ChildKey(
+            name=name,
+            child=child,
+            path=tuple(path),
+            cwd=os.getcwd(),
+            environment=environment_keys[child.environment],
+            main=(
+                _MainKey(
+                    repr(sorted(context.main.items())), context.argv, tuple(context.replay_path)
+                )
+                if child.runs_main
+                else None
+            ),
+            flags=context.flags if child.launcher_flags else (),
+            loader_modules=modules if child.loaders else frozenset(),
         )
         for name, child in children.items()
     }
@@ -932,14 +954,14 @@ def refuse_hidden_dependencies(
         kept = _child_names.get(key)
         if kept is None:
             continue
-        if kept.inputs is not None and _inputs_unchanged(kept.inputs, replay_path):
+        if kept.inputs is not None and _inputs_unchanged(kept.inputs, context.replay_path):
             known[name] = kept
         else:
             _ = _child_names.pop(key, None)
     missing = {name: child for name, child in children.items() if name not in known}
     reason = None
     if missing:
-        probed, reason = _probe_children(missing, path, modules, child_environments)
+        probed, reason = _probe_children(missing, path, modules, child_environments, context)
         known.update(probed)
         for name, names in probed.items():
             if names.inputs is not None:
@@ -1021,8 +1043,8 @@ def _native_environment() -> tuple[dict[str, str] | None, str | None]:
     """A copy of this process's C environment, or None and why it could not be read, in words
     that hold no value of it. On CPython 3.13 a new instance of the built-in `posix` module
     reads the C environment as it starts (`convertenviron`); it is never put in `sys.modules`,
-    and `os.environ` is left as it is. Row 40's test holds Pivot's `requires-python` to that
-    Python (`test_the_c_environment_reader_is_pinned_to_the_python_pivot_supports`). Native
+    and `os.environ` is left as it is. The test holds Pivot's `requires-python` to that Python
+    (`test_the_c_environment_reader_is_pinned_to_the_python_pivot_supports`). Native
     bytes are decoded once with `os.fsdecode`: on POSIX, `subprocess` encodes them back with
     `os.fsencode`, preserving undecodable bytes through surrogateescape."""
     # Read at run time, not narrowed by the type checker's Python version.
@@ -1093,10 +1115,10 @@ def _main_preparation() -> dict[str, str]:
     }
 
 
-def _replay_path(path: list[str]) -> list[str]:
+def _replay_path(path: list[str], worker: list[str]) -> list[str]:
     """Append main's own folders to the probe's path to find main and its project helpers."""
     kept = set(path)
-    return [*path, *(entry for entry in worker_path() if entry not in kept)]
+    return [*path, *(entry for entry in worker if entry not in kept)]
 
 
 def _launcher_flags() -> list[str]:
@@ -1173,29 +1195,30 @@ def _library_module(module: _ProbedModule) -> bool | None:
 
 
 def _replay_inputs(
-    report: _ProbeReport, child: ChildModules, main: Mapping[str, str], path: list[str]
+    report: _ProbeReport, child: ChildModules, context: _ProbeContext
 ) -> tuple[_ReplayInput, ...] | None:
     """What the names `report` measured depend on besides their cache key: the main source a
     manager replays and each module the probe held that is no library's, each with the bytecode
-    file its import reads, to check again on `path` before the names are reused. Library sources
-    are not checked. None when one cannot be checked: a module outside every library that no
-    path-based loader loaded from a file, or a file or bytecode file changed, written or removed
-    since the probe started, whose bytes the probe may not have run."""
+    file its import reads, to check again on the replay path before the names are reused.
+    Library sources are not checked. None when one cannot be checked: a module outside every
+    library that no path-based loader loaded from a file, or a file or bytecode file changed,
+    written or removed since the probe started, whose bytes the probe may not have run."""
     sources = list[tuple[str, str, str]]()
     by_name = {module.name: module for module in report.modules}
     if child.runs_main:
-        replay = _main_replay(main, path)
+        replay = _main_replay(context.main, context.replay_path)
         if replay is None:
             return None
         # The bytecode file main's run read is the one the probe reports for `__mp_main__`,
         # chosen by the probe's own optimization and pycache prefix; a script has none. Without
         # that run, `__mp_main__` is `multiprocessing`'s alias of this probe's own `__main__`,
         # a record with no file, which names no main.
-        replayed = by_name.get("__mp_main__")
-        if replay and (replayed is None or not replayed.file):
-            return None
-        for name, file in replay:
-            sources.append((name, file, replayed.cached if replayed is not None else ""))
+        if replay:
+            replayed = by_name.get("__mp_main__")
+            if replayed is None or not replayed.file:
+                return None
+            for name, file in replay:
+                sources.append((name, file, replayed.cached))
     inputs = list[_ReplayInput]()
     for module in report.modules:
         if module.name == "__mp_main__":
@@ -1418,16 +1441,13 @@ def _probe_children(
     path: list[str],
     loader_modules: Collection[str],
     environments: Mapping[str, Mapping[str, str]],
+    context: _ProbeContext,
 ) -> tuple[dict[str, ChildNames], str | None]:
     """Measure each child's imports concurrently, each probe started in that child's
     environment (`environments`, by child name); every subprocess is waited for, even on
     failure."""
     if not children:
         return {}, None
-    main = _main_preparation() if any(child.runs_main for child in children.values()) else {}
-    replay_path = _replay_path(path)
-    argv = list(sys.argv)
-    flags = _launcher_flags()
     results = dict[str, ChildNames]()
     # Each thread supplies stdin immediately; sequential communicate(input=...) would leave
     # the other interpreters idle. subprocess.run kills and waits for its process on timeout.
@@ -1438,10 +1458,7 @@ def _probe_children(
                 child,
                 path,
                 loader_modules,
-                main,
-                replay_path,
-                argv,
-                flags,
+                context,
                 environments[name],
             )
             for name, child in children.items()
@@ -1454,7 +1471,7 @@ def _probe_children(
             results[name] = ChildNames(
                 report.start,
                 report.other,
-                _replay_inputs(report, children[name], main, replay_path),
+                _replay_inputs(report, children[name], context),
             )
     return results, None
 
@@ -1463,16 +1480,13 @@ def _probe_child(
     child: ChildModules,
     path: list[str],
     loader_modules: Collection[str],
-    main: Mapping[str, str],
-    replay_path: list[str],
-    argv: list[str],
-    flags: list[str],
+    context: _ProbeContext,
     environment: Mapping[str, str],
 ) -> tuple[_ProbeReport | None, str | None]:
     sections = (
         path,
-        replay_path if child.runs_main else (),
-        argv if child.runs_main else (),
+        context.replay_path if child.runs_main else (),
+        context.argv if child.runs_main else (),
         child.start,
         child.other,
         (*child.optional, *(sorted(loader_modules) if child.loaders else ())),
@@ -1481,11 +1495,16 @@ def _probe_child(
     for section in sections:
         fields.extend((str(len(section)), *section))
     if child.runs_main:
-        for key, value in sorted(main.items()):
+        for key, value in sorted(context.main.items()):
             fields.extend((key, value))
     # Exactly the flags the child's launcher gives it: main's run sees the child's own
     # `sys.flags`. The program replaces `sys.path` before it imports any module.
-    command = [sys.executable, *(flags if child.launcher_flags else ()), "-c", _CHILD_PROBE_PROGRAM]
+    command = [
+        sys.executable,
+        *(context.flags if child.launcher_flags else ()),
+        "-c",
+        _CHILD_PROBE_PROGRAM,
+    ]
     started_ns = time.time_ns()
     try:
         with tempfile.TemporaryFile() as report:
