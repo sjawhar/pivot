@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from pivot.executor import core as executor_core
 from tests import helpers, installed_dists
 from tests.integration import test_state_dir_exit_flush as watch_helpers
 
@@ -1156,3 +1157,93 @@ def test_an_earlier_library_on_the_start_path_imports_a_hidden_root_module(
             "the earlier library argparse.py is the first argparse on the worker's startup path"
         )
         _assert_process_refused(root, proc, items)
+
+
+_STARTUP_CALENDAR_QUERY = """\
+import importlib.util as _pivot_query_util
+import sys as _pivot_query_sys
+
+_pivot_calendar_spec = _pivot_query_util.find_spec("calendar")
+assert _pivot_calendar_spec is not None
+_PIVOT_CALENDAR_QUERY_ORIGIN = _pivot_calendar_spec.origin
+_PIVOT_CALENDAR_QUERY_UNIMPORTED = "calendar" not in _pivot_query_sys.modules
+assert _PIVOT_CALENDAR_QUERY_UNIMPORTED
+"""
+_STARTUP_CALENDAR_QUERY_CONTROL = """\
+import sys
+
+assert not sys.flags.safe_path
+assert not sys.flags.ignore_environment
+assert "calendar" not in sys.modules
+for name in sys.argv[3:]:
+    __import__(name)
+import argparse
+
+assert argparse.__file__ == sys.argv[1], (sys.argv[1], argparse.__file__)
+assert argparse._PIVOT_CALENDAR_QUERY_ORIGIN == sys.argv[2], (
+    sys.argv[2], argparse._PIVOT_CALENDAR_QUERY_ORIGIN
+)
+assert argparse._PIVOT_CALENDAR_QUERY_UNIMPORTED
+assert "calendar" not in sys.modules
+print("ARGPARSE_ORIGIN=" + argparse.__file__)
+print("CALENDAR_QUERY_ORIGIN=" + argparse._PIVOT_CALENDAR_QUERY_ORIGIN)
+print("CALENDAR_NOT_IMPORTED")
+"""
+
+
+def test_a_startup_spec_query_does_not_keep_the_winner_of_a_later_import(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A spec-only startup query cannot exempt a root calendar imported later through pandas."""
+    library = tmp_path / "library"
+    library.mkdir()
+    library_argparse = library / "argparse.py"
+    library_calendar = library / "calendar.py"
+    library_argparse.write_text(
+        pathlib.Path(_description("argparse")).read_text() + "\n" + _STARTUP_CALENDAR_QUERY
+    )
+    shutil.copyfile(_description("calendar"), library_calendar)
+    late_pythonpath = """\
+import os
+
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    [{library!r}, os.path.dirname(os.path.abspath(__file__))]
+)
+
+"""
+    root, home = _project(
+        tmp_path,
+        {"calendar.py": "VALUE = 1\n"},
+        late_pythonpath.format(library=str(library)) + _YAML_OUTPUT,
+    )
+    sub = root / "sub"
+    sub.mkdir()
+    env = {"PYTHONPATH": None, "PYTHONSAFEPATH": None}
+    control = helpers.run_cli(
+        sub,
+        home,
+        sys.executable,
+        "-c",
+        _STARTUP_CALENDAR_QUERY_CONTROL,
+        str(library_argparse),
+        str(library_calendar),
+        *executor_core.CHILD_MODULES["worker"].start,
+        extra_env={**env, "PYTHONPATH": os.pathsep.join((str(library), str(root)))},
+    )
+    assert control.returncode == 0, (
+        "fixture invalid: startup must query the outside calendar without importing it:\n"
+        + control.stdout
+        + control.stderr
+    )
+    assert f"ARGPARSE_ORIGIN={library_argparse}\n" in control.stdout, control.stdout
+    assert f"CALENDAR_QUERY_ORIGIN={library_calendar}\n" in control.stdout, control.stdout
+    assert "CALENDAR_NOT_IMPORTED\n" in control.stdout, control.stdout
+    items = _items([("calendar.py", "calendar")])
+
+    for args in (("repro",), ("run", _STAGE)):
+        proc = helpers.run_pivot(sub, home, *args, extra_env=env)
+        assert " would replace module " in proc.stderr, (
+            "Expected a measured pre-start refusal. Command output:\n" + proc.stdout + proc.stderr
+        )
+        assert "Traceback (most recent call last)" not in proc.stdout, proc.stdout
+        _assert_process_refused(root, proc, items, extension="yaml")
