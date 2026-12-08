@@ -22,11 +22,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import logging
 import os
 import pathlib
 import socket
 import sys
 import tempfile
+import time
 from typing import TYPE_CHECKING
 
 import anyio
@@ -34,10 +36,16 @@ import anyio.abc
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import BinaryIO
 
 
 _LINUX = sys.platform.startswith("linux")
 _SUN_PATH_MAX = 108 if _LINUX else 104
+# Only a failed withdrawal permits replenishment. Bound that residual drain, not a
+# successfully detached listener's finite backlog.
+_FAILED_DRAIN_LIMIT = 64
+_FAILED_DRAIN_S = 0.25
+_logger = logging.getLogger(__name__)
 
 
 @contextlib.contextmanager
@@ -112,3 +120,55 @@ async def wait_for_connection(listener: anyio.abc.SocketListener, wake: anyio.Ev
     finally:
         loop.remove_reader(raw)
     return not wake.is_set()
+
+
+def cleanup_listener(
+    listener: anyio.abc.SocketListener,
+    path: pathlib.Path,
+    bound: os.stat_result,
+    reserve: BinaryIO,
+) -> None:
+    """Withdraw the owned path and drain queued clients without replacing the exit outcome."""
+    failure: OSError | None = None
+    published = False
+    try:
+        # The still-open listener keeps its inode alive; lstat preserves a replacement link.
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        failure = error
+        published = True
+    try:
+        # A separate file frees both a descriptor and a file-table entry, but another
+        # allocation can take them. Accept errors therefore still need a terminal outcome.
+        reserve.close()
+    except OSError as error:
+        failure = failure or error
+    raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+    deadline = time.monotonic() + _FAILED_DRAIN_S
+    accepted = 0
+    try:
+        while not published or (accepted < _FAILED_DRAIN_LIMIT and time.monotonic() < deadline):
+            try:
+                queued, _ = raw.accept()
+            except BlockingIOError:
+                break
+            accepted += 1
+            with queued:
+                queued.setblocking(False)
+                queued.shutdown(socket.SHUT_RDWR)
+                # Closing unread requests resets the peer. Shutdown stops further writes,
+                # so only the bytes already queued remain, followed by EOF.
+                while queued.recv(65536):
+                    pass
+    except OSError as error:
+        failure = failure or error
+    if failure is not None:
+        _logger.warning(
+            "Unix socket cleanup failed for %s: %s. Unaccepted clients may receive a reset.",
+            path,
+            failure,
+        )

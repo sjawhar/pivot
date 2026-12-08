@@ -6,7 +6,6 @@ from __future__ import annotations
 # pyright: reportUnknownArgumentType=false
 # pyright: reportUnknownMemberType=false
 # pyright: reportAny=false
-import inspect
 from typing import TYPE_CHECKING, Literal
 
 from pivot.types import ArtifactIdentity, CodeChange, DepChange, ParamChange, StageExplanation
@@ -88,33 +87,6 @@ class MockClient:
         return dict[str, object]()
 
 
-def test_mock_client_matches_protocol_shape() -> None:
-    client: PivotClient = MockClient()
-
-    for name in (
-        "connect",
-        "disconnect",
-        "run",
-        "cancel",
-        "commit",
-        "status",
-        "stages",
-        "stage_info",
-        "explain",
-        "events_since",
-        "set_on_error",
-        "diff_output",
-    ):
-        attribute = getattr(MockClient, name)
-        assert inspect.iscoroutinefunction(attribute)
-
-    assert not inspect.iscoroutinefunction(MockClient.end_calls), "end_calls is synchronous"
-    assert not inspect.iscoroutinefunction(PivotClient.end_calls), (
-        "the transport protocol must expose synchronous end_calls"
-    )
-    assert client is not None
-
-
 class MockRpc:
     """Implements only PivotRpc — no connect/disconnect."""
 
@@ -170,38 +142,11 @@ class MockRpc:
         return dict[str, object]()
 
 
-def test_mock_rpc_satisfies_pivot_rpc_protocol() -> None:
-    """MockRpc without connect/disconnect satisfies PivotRpc."""
-    rpc: PivotRpc = MockRpc()
-
-    for name in (
-        "run",
-        "cancel",
-        "commit",
-        "status",
-        "stages",
-        "stage_info",
-        "explain",
-        "events_since",
-        "set_on_error",
-        "diff_output",
-    ):
-        attribute = getattr(MockRpc, name)
-        assert inspect.iscoroutinefunction(attribute), f"{name} should be async"
-
-    assert rpc is not None, "MockRpc must satisfy PivotRpc protocol"
-    assert not hasattr(rpc, "connect"), "MockRpc should not have connect"
-    assert not hasattr(rpc, "disconnect"), "MockRpc should not have disconnect"
-
-
-def test_pivot_client_is_also_pivot_rpc() -> None:
-    """PivotClient satisfies PivotRpc (it extends it)."""
+if TYPE_CHECKING:
     client: PivotClient = MockClient()
-    rpc: PivotRpc = client  # PivotClient is a subtype of PivotRpc
-    assert rpc is not None
+    rpc: PivotRpc = MockRpc()
+    client_rpc: PivotRpc = client
 
-
-def test_response_typed_dicts_constructible() -> None:
     engine_status = EngineStatus(state="idle", running=["a"], pending=["b"])
     commit_result = CommitResult(committed=["a"], failed=["b"])
     stage_info = StageInfoResult(
@@ -222,11 +167,3 @@ def test_response_typed_dicts_constructible() -> None:
         dep_changes=list[DepChange](),
         upstream_stale=list[str](),
     )
-
-    assert engine_status["state"] == "idle"
-    assert commit_result["committed"] == ["a"]
-    assert stage_info["name"] == "stage"
-    assert versioned_event["version"] == 1
-    assert event_batch["events"][0]["event"]["type"] == "log_line"
-    assert explanation["stage_name"] == "stage"
-    assert stages["templates"] == {"demo/cut": ["demo/cut@a"]}

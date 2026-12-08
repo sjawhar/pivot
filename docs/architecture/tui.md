@@ -54,19 +54,59 @@ Each thread has its own anyio event loop — socket connections are never shared
 
 ### Shutdown
 
-- `EventPoller.stop()` sets a `threading.Event`, callable from any thread. On the poller's own loop, its stop watcher makes the client's socket ready, so a pending `events_since` call ends by an already queued reply or an end of stream, without cancelling its socket wait. A stop cancels only the poller's own sleep between calls or in a retry back-off. The poller checks the stop before each post, including inside a batch, and ends within 2 s even when the engine does not answer.
-- Each quit path stops the poller, ends pending calls on the app's own connection by socket readiness, waits for its RPC workers within one shared 1.5 s exit budget, then disconnects. The socket calls end before Textual cancels workers at exit. Disconnect waits at most another 0.2 s for the call lock before closing the connection. The app exits within 2 s of a committed quit: the confirmation when it asks, or the `q` press when it does not. Time waiting for the person at a prompt counts toward no bound.
-- `run_tui_with_engine()` owns a second `threading.Event`, `poller_stop`. The engine thread sets it in its `finally` when the engine finishes, and the main thread sets it once `app.run()` returns. The poller's connect-retry loop waits on it between attempts and gives up as soon as it is set, so a one-shot engine that finishes and removes its socket before the poller connects does not leave the poller retrying. A connected poller is stopped by the same event.
-- Because `poller_stop` is always set by the time `app.run()` returns, `poller_thread.join()` waits with no timeout.
-- When the engine thread ends it posts `TuiShutdown(error=...)`. Run mode exits on it. Watch mode ignores a normal shutdown and keeps running until the user quits, but on an engine error it exits with return code 1, and `run_tui_with_engine()` re-raises the engine's exception so the command fails.
-- In run mode, `q` while stages run opens the prompt "Stages are still running. Kill them and quit?". On confirmation, the TUI attempts one `cancel` request to stop new stages. It allows at most 1.0 s to send the request and get its reply, within the same 1.5 s exit budget. It then exits even if no reply came. When the person declines, the TUI sends nothing and stays open unless an engine shutdown was kept. `q` while no stage runs exits with no prompt and no request.
-- An engine shutdown that arrives after run-mode `q` but before the quit is committed is kept, including while the prompt is open. If the person declines, the app exits within 2 s of the decline with that shutdown's outcome: a bell and return code 0 for a normal shutdown, or return code 1 for an error. If the person confirms, the quit proceeds as usual.
-- After a confirmed quit, `PivotApp.exit_message` is "Run cancelled: <n> running stage(s) stopped.", where `<n>` counts the stages in progress when the person confirmed. When the `cancel` call fails, the TUI still exits, and the message adds "The cancel request failed: <reason>." No reply within 1.0 s adds "The cancel request failed: no reply.", also when another call held the connection so the request could not be sent. The read-only property `PivotApp.quit_requested` is true when the TUI exits on a quit: after a confirmed prompt, or on `q` while no stage runs. It stays false after a declined prompt.
-- The 2 s bound is for the TUI's exit, not for the command's later wait for running-stage cleanup.
-- In run mode (`pivot repro --tui`, `pivot run --tui`), once `app.run()` returns, `run_tui_with_engine()` joins the engine thread with no time limit, so no stage runs on after the command returns. It stops the engine first only after a person's quit (`exit_message` set, or `quit_requested` true), an exception from `app.run()`, or a `KeyboardInterrupt` while it waits. To stop the engine, it sets its `threading.Event` `stop_engine`, and the engine thread cancels `engine_fn`. The engine then stops its running stages as on Ctrl+C (`WorkerPool.hard_cancel`): each worker gets SIGTERM, so the stage's cleanup runs, and a worker still alive after `worker.TERMINATION_GRACE_S` (10 s) is killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
-- After a confirmed quit, the command prints `exit_message` on stderr. Then it raises the engine's own error, if the engine failed, or else `KeyboardInterrupt`, so the command ends as the same command without `--tui` ends on Ctrl+C. It never prints "No stages to run" for that run. After `q` while no stage runs, the command reports the run if the run ended before the stop. Otherwise it raises the engine's error, if the engine failed, or else `KeyboardInterrupt`.
-- A TUI that exits for another reason does not stop the run: it ended on `TuiShutdown`, it crashed, or it ended on its own. The command waits for the run to end.
-- Both engine and poller threads are daemon threads — killed on process exit as fallback
+`EventPoller.stop()` sets a `threading.Event`, callable from any thread. On the poller's own loop, its stop watcher makes the client's socket ready. A pending `events_since` call ends with an already queued reply or an end of stream. Its socket wait is not cancelled.
+
+A stop cancels only the poller's own sleep between calls or in a retry back-off. The poller checks the stop before each post, including inside a batch. It ends within 2 s even when the engine does not answer.
+
+Each quit path follows this sequence:
+
+1. Stop the poller.
+2. End pending calls on the app's own connection by socket readiness.
+3. Wait for the app's RPC workers.
+4. Disconnect.
+
+Steps 1 to 3 share one 1.5 s exit budget. The socket calls end before Textual cancels workers at exit. Disconnect then has a separate allowance. It waits at most another 0.2 s for the call lock before closing the connection.
+
+The app exits within 2 s of a committed quit. This bound starts at confirmation when the app asks, or at the `q` press when it does not. Time waiting for the person at a prompt counts toward no bound.
+
+`run_tui_with_engine()` owns a second `threading.Event`, `poller_stop`. The engine thread sets it in its `finally` when the engine finishes. The main thread sets it once `app.run()` returns. The poller's connect-retry loop waits on it between attempts and stops retrying as soon as it is set. Thus, a one-shot engine can finish and remove its socket before the poller connects without leaving the poller retrying. The same event stops a connected poller.
+
+Because `poller_stop` is always set by the time `app.run()` returns, `poller_thread.join()` waits with no timeout.
+
+When the engine thread ends it posts `TuiShutdown(error=...)`. Run mode exits on it. Watch mode ignores a normal shutdown and keeps running until the user quits. On an engine error, watch mode exits with return code 1. `run_tui_with_engine()` re-raises the engine's exception so the command fails.
+
+In run mode, `q` while stages run opens the prompt "Stages are still running. Kill them and quit?". On confirmation, the TUI attempts one `cancel` request to stop new stages. It allows at most 1.0 s to send the request and get its reply, within the same 1.5 s exit budget. It then exits even if no reply came. When the person declines, the TUI sends nothing and stays open unless an engine shutdown was kept. `q` while no stage runs exits with no prompt and no request.
+
+The app keeps an engine shutdown that arrives after run-mode `q` but before the quit is committed. This includes a shutdown while the prompt is open. If the person declines, the app exits within 2 s of the decline with that shutdown's outcome:
+
+- A bell and return code 0 for a normal shutdown.
+- Return code 1 for an error.
+
+If the person confirms, the quit proceeds as usual.
+
+After a confirmed quit, `PivotApp.exit_message` is "Run cancelled: <n> running stage(s) stopped." Here, `<n>` counts the stages in progress when the person confirmed.
+
+When the `cancel` call fails, the TUI still exits. The message adds "The cancel request failed: <reason>." No reply within 1.0 s adds "The cancel request failed: no reply." This also applies when another call held the connection so the request could not be sent.
+
+The read-only property `PivotApp.quit_requested` is true when the TUI exits on a quit. This includes a confirmed prompt and `q` while no stage runs. It stays false after a declined prompt.
+
+The 2 s bound is for the TUI's exit, not for the command's later wait for running-stage cleanup.
+
+In run mode (`pivot repro --tui`, `pivot run --tui`), `run_tui_with_engine()` joins the engine thread once `app.run()` returns. This wait has no time limit, so no stage runs on after the command returns. It stops the engine before this wait only after one of these events:
+
+- A person's quit, with `exit_message` set or `quit_requested` true.
+- An exception from `app.run()`.
+- A `KeyboardInterrupt` while it waits.
+
+To stop the engine, it sets its `threading.Event` `stop_engine`. The engine thread cancels `engine_fn`. The engine then stops its running stages as on Ctrl+C (`WorkerPool.hard_cancel`). Each worker gets SIGTERM, so the stage's cleanup runs. A worker still alive after `worker.TERMINATION_GRACE_S` (10 s) is killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
+
+After a confirmed quit, the command prints `exit_message` on stderr. It then raises the engine's own error if the engine failed, or else `KeyboardInterrupt`. Thus, the command ends as the same command without `--tui` ends on Ctrl+C. It never prints "No stages to run" for that run.
+
+After `q` while no stage runs, the command reports the run if the run ended before the stop. Otherwise it raises the engine's error if the engine failed, or else `KeyboardInterrupt`.
+
+A TUI that exits for another reason does not stop the run. It ended on `TuiShutdown`, it crashed, or it ended on its own. The command waits for the run to end.
+
+Both engine and poller threads are daemon threads, killed on process exit as fallback.
 
 ## Message Types
 

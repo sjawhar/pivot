@@ -12,7 +12,6 @@ import contextlib
 import json
 import math
 import os
-import socket
 import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, TypedDict, cast
 
@@ -237,7 +236,9 @@ class FakeRpcServer:
                 )
                 bound = socket_path.lstat()
                 self._socket_path = socket_path
-                startup.callback(self._withdraw_socket, bound)
+                startup.callback(
+                    unix_socket.cleanup_listener, listener, socket_path, bound, reserve
+                )
                 self._listener = listener
                 self._stopping = False
                 self._deadline = math.inf
@@ -310,28 +311,9 @@ class FakeRpcServer:
                                 unix_socket.end_waits(conn)
                             tg.start_soon(self._handle_connection, conn)
                 finally:
-                    # Withdraw before draining so another process cannot refill the queue.
-                    self._withdraw_socket(bound)
-                    reserve.close()
-                    raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
-                    while True:
-                        try:
-                            queued, _ = raw.accept()
-                        except BlockingIOError:
-                            break
-                        with queued:
-                            queued.shutdown(socket.SHUT_RDWR)
-                            with contextlib.suppress(OSError):
-                                while queued.recv(65536):
-                                    pass
-
-    def _withdraw_socket(self, bound: os.stat_result) -> None:
-        path = self._socket_path
-        if path is not None:
-            with contextlib.suppress(FileNotFoundError):
-                current = path.lstat()
-                if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
-                    path.unlink()
+                    path = self._socket_path
+                    assert path is not None
+                    unix_socket.cleanup_listener(listener, path, bound, reserve)
 
     async def _handle_connection(self, conn: SocketStream) -> None:
         try:

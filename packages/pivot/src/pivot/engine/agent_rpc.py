@@ -657,14 +657,15 @@ class AgentRpcSource:
         # The probe cannot yield; honour a pending stop before entering the shielded bind.
         await anyio.lowlevel.checkpoint()
 
-        # A separate open file description reserves both a descriptor and a file-table entry
-        # for serial backlog accepts, even if serving later exhausts either limit.
+        # A separate file reserves descriptor capacity for serial backlog accepts. Another
+        # allocation can take the freed slot, so cleanup also handles residual accept errors.
         with open(os.devnull, "rb") as reserve:
             listener = await self._listen()
             self._ending = False
             self._wake = anyio.Event()
             async with listener:
                 bound = self._socket_path.lstat()
+                cleaned = False
                 try:
                     self._socket_path.chmod(0o600)  # Owner-only access
                     if self._ready is not None:
@@ -700,19 +701,13 @@ class AgentRpcSource:
                                 else:
                                     tg.start_soon(self._handle_connection, conn, send)
                         finally:
-                            self._withdraw_socket(bound)
-                            reserve.close()
-                            self._drain_backlog(listener)
+                            unix_socket.cleanup_listener(
+                                listener, self._socket_path, bound, reserve
+                            )
+                            cleaned = True
                 finally:
-                    self._withdraw_socket(bound)
-
-    def _withdraw_socket(self, bound: os.stat_result) -> None:
-        # A newer serve can take this pathname while this listener is still open. Its bound
-        # inode cannot be reused yet; lstat also preserves a replacement symbolic link.
-        with contextlib.suppress(FileNotFoundError):
-            current = self._socket_path.lstat()
-            if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
-                self._socket_path.unlink()
+                    if not cleaned:
+                        unix_socket.cleanup_listener(listener, self._socket_path, bound, reserve)
 
     async def _end_on_cancel(self) -> None:
         try:
@@ -747,17 +742,6 @@ class AgentRpcSource:
         with contextlib.suppress(OSError):
             while raw.recv(65536):
                 pass
-
-    def _drain_backlog(self, listener: SocketListener) -> None:
-        raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
-        while True:
-            try:
-                queued, _ = raw.accept()
-            except BlockingIOError:
-                return
-            with queued:
-                queued.shutdown(socket.SHUT_RDWR)
-                self._drain_socket(queued)
 
     async def _close_connection(self, conn: SocketStream) -> None:
         try:

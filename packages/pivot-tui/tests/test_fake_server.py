@@ -15,7 +15,6 @@ import functools
 import json
 import os
 import pathlib
-import resource
 import socket
 import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, cast
@@ -511,31 +510,6 @@ async def test_stop_ends_a_reply_delayed_by_delay_reply(tmp_path: Path) -> None:
     waits.assert_clean()
 
 
-@contextlib.contextmanager
-def _helper_descriptor_pressure() -> Iterator[None]:
-    original = resource.getrlimit(resource.RLIMIT_NOFILE)
-    highest = max(int(path.name) for path in pathlib.Path("/dev/fd").iterdir())
-    fillers = list[int]()
-    try:
-        soft = highest + 16
-        if original[0] != resource.RLIM_INFINITY:
-            soft = min(original[0], soft)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, original[1]))
-        for _ in range(256):
-            try:
-                fillers.append(os.open(os.devnull, os.O_RDONLY))
-            except OSError as error:
-                assert error.errno == errno.EMFILE, "descriptor pressure failed for another reason"
-                break
-        else:
-            pytest.fail("256 owned fillers did not exhaust the lowered descriptor limit")
-        yield
-    finally:
-        resource.setrlimit(resource.RLIMIT_NOFILE, original)
-        for descriptor in fillers:
-            os.close(descriptor)
-
-
 def _helper_queued_client(path: Path, clients: list[socket.socket], with_request: bool) -> None:
     client = socket.socket(socket.AF_UNIX)
     clients.append(client)
@@ -568,46 +542,18 @@ def _helper_refill_accept(
     candidates: list[socket.socket],
     attempts: list[int],
     raw: socket.socket,
+    *,
+    delay: float = 0,
 ) -> tuple[socket.socket, object]:
     accepted = original(raw)
     if raw.fileno() == listener_fd and len(attempts) < len(candidates):
-        # At most four connections, placed exactly where another process could refill the queue.
+        # Replenishment never exceeds the preallocated test candidates.
         candidate = candidates[len(attempts)]
         with unix_socket._address(path) as address:
             attempts.append(candidate.connect_ex(address))
+        if delay:
+            time.sleep(delay)
     return accepted
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "with_request", [pytest.param(False, id="silent"), pytest.param(True, id="with_a_request")]
-)
-async def test_queued_clients_read_eof_under_descriptor_pressure(
-    tmp_path: Path, with_request: bool
-) -> None:
-    clients = list[socket.socket]()
-    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
-        async with FakeRpcServer() as server:
-            with _helper_watchdog(server):
-                path = tmp_path / "pressure.sock"
-                await server.start(path)
-                await anyio.wait_all_tasks_blocked()
-                try:
-                    for _ in range(3):
-                        _helper_queued_client(path, clients, with_request)
-                    with _helper_descriptor_pressure():
-                        started = time.monotonic()
-                        await server.stop()
-                        assert time.monotonic() - started < 2, "descriptor pressure delayed stop"
-                        for client in clients:
-                            assert await _helper_raw_eof(client) == b"", (
-                                "a queued client received a reply"
-                            )
-                    assert not path.exists(), "stop left the listener published"
-                finally:
-                    for client in clients:
-                        client.close()
-    waits.assert_clean()
 
 
 @pytest.mark.anyio
@@ -806,3 +752,261 @@ async def test_startup_failure_closes_the_reserved_file_and_preserves_the_error(
     assert raised.value is failure, "startup replaced its original error"
     assert len(opened) == 1 and opened[0].closed, "failed startup leaked its reserve"
     assert not path.exists(), "failed startup left its socket path"
+
+
+def _helper_fail_unlink(
+    original: Callable[..., None],
+    target: Path,
+    failure: OSError,
+    path: Path,
+    *,
+    missing_ok: bool = False,
+) -> None:
+    if path == target:
+        raise failure
+    original(path, missing_ok=missing_ok)
+
+
+def _helper_fail_lstat(
+    original: Callable[[Path], os.stat_result], target: Path, failure: OSError, path: Path
+) -> os.stat_result:
+    if path == target:
+        raise failure
+    return original(path)
+
+
+def _helper_fail_cleanup_accept(
+    original: Callable[[socket.socket], tuple[socket.socket, object]],
+    listener_fd: int,
+    path: Path,
+    failure: OSError,
+    raw: socket.socket,
+) -> tuple[socket.socket, object]:
+    if raw.fileno() == listener_fd and not path.exists():
+        raise failure
+    return original(raw)
+
+
+async def _helper_raw_closed(raw: socket.socket) -> None:
+    while True:
+        try:
+            chunk = raw.recv(65536)
+        except BlockingIOError:
+            await anyio.sleep(0.001)
+            continue
+        except ConnectionResetError:
+            return
+        if not chunk:
+            return
+
+
+async def _helper_context_end(server: FakeRpcServer, trigger: anyio.Event) -> None:
+    async with server:
+        await trigger.wait()
+        raise RuntimeError("original context failure")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure_site",
+    [
+        pytest.param("lookup", id="path-lookup"),
+        pytest.param("unlink", id="path-withdrawal"),
+        pytest.param(errno.EMFILE, id="accept-emfile"),
+        pytest.param(errno.ENFILE, id="accept-enfile"),
+        pytest.param(errno.EIO, id="accept-other-oserror"),
+    ],
+)
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param("normal", id="normal-end"),
+        pytest.param("exception", id="existing-exception"),
+        pytest.param("native", id="existing-cancellation"),
+    ],
+)
+async def test_cleanup_errors_keep_the_original_end_and_warn_once(
+    tmp_path: Path,
+    mocker: pytest_mock.MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_site: str | int,
+    outcome: str,
+) -> None:
+    clients = list[socket.socket]()
+    opened = list[BinaryIO]()
+    monkeypatch.setattr(
+        fake_server, "open", functools.partial(_helper_open_reserve, opened), raising=False
+    )
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "errors.sock"
+                await server.start(path)
+                listener = server._listener
+                assert listener is not None, "a ready server must own its listener"
+                listening = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+                async with await unix_socket.connect_unix(path) as active:
+                    await active.send(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+                    await active.receive()
+                    await anyio.wait_all_tasks_blocked()
+                    trigger = anyio.Event()
+                    end = None
+                    if outcome != "normal":
+                        end = asyncio.create_task(_helper_context_end(server, trigger))
+                        await anyio.wait_all_tasks_blocked()
+                    try:
+                        for _ in range(3):
+                            _helper_queued_client(path, clients, True)
+                        failure = OSError(
+                            failure_site if isinstance(failure_site, int) else errno.EACCES,
+                            "injected cleanup failure",
+                        )
+                        if failure_site == "lookup":
+                            mocker.patch.object(
+                                pathlib.Path,
+                                "lstat",
+                                autospec=True,
+                                side_effect=functools.partial(
+                                    _helper_fail_lstat, pathlib.Path.lstat, path, failure
+                                ),
+                            )
+                        elif failure_site == "unlink":
+                            mocker.patch.object(
+                                pathlib.Path,
+                                "unlink",
+                                autospec=True,
+                                side_effect=functools.partial(
+                                    _helper_fail_unlink, pathlib.Path.unlink, path, failure
+                                ),
+                            )
+                        else:
+                            listener = server._listener
+                            assert listener is not None
+                            raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+                            mocker.patch.object(
+                                socket.socket,
+                                "accept",
+                                autospec=True,
+                                side_effect=functools.partial(
+                                    _helper_fail_cleanup_accept,
+                                    socket.socket.accept,
+                                    raw.fileno(),
+                                    path,
+                                    failure,
+                                ),
+                            )
+                        started = time.monotonic()
+                        if end is None:
+                            await server.stop()
+                        elif outcome == "exception":
+                            trigger.set()
+                            with pytest.raises(RuntimeError, match="original context failure"):
+                                await end
+                        else:
+                            end.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await end
+                        assert time.monotonic() - started < 2, "cleanup exceeded the end bound"
+                        with pytest.raises(anyio.EndOfStream):
+                            await active.receive()
+                        for client in clients:
+                            if isinstance(failure_site, int):
+                                await _helper_raw_closed(client)
+                            else:
+                                assert await _helper_raw_eof(client) == b"", (
+                                    "a drained client was reset"
+                                )
+                        assert len(opened) == 1 and opened[0].closed, "cleanup leaked the reserve"
+                        assert listening.fileno() == -1, "cleanup leaked the listener"
+                        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+                        assert len(warnings) == 1, "cleanup must warn once, not per client"
+                        assert "injected cleanup failure" in warnings[0].getMessage()
+                        assert path.exists() == isinstance(failure_site, str)
+                    finally:
+                        for client in clients:
+                            client.close()
+                        if end is not None:
+                            trigger.set()
+                            await asyncio.gather(end, return_exceptions=True)
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("count", "delay"),
+    [
+        pytest.param(63, 0, id="limit-minus-1"),
+        pytest.param(64, 0, id="limit"),
+        pytest.param(65, 0, id="limit-plus-1"),
+        pytest.param(4, 0.3, id="time-limit"),
+    ],
+)
+async def test_failed_withdrawal_bounds_a_finitely_replenished_backlog(
+    tmp_path: Path,
+    mocker: pytest_mock.MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    count: int,
+    delay: float,
+) -> None:
+    clients = list[socket.socket]()
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        async with FakeRpcServer() as server:
+            with _helper_watchdog(server):
+                path = tmp_path / "finite.sock"
+                await server.start(path)
+                await anyio.wait_all_tasks_blocked()
+                try:
+                    _helper_queued_client(path, clients, True)
+                    candidates = [socket.socket(socket.AF_UNIX) for _ in range(count - 1)]
+                    clients.extend(candidates)
+                    for candidate in candidates:
+                        candidate.setblocking(False)
+                    listener = server._listener
+                    assert listener is not None
+                    raw = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+                    attempts = list[int]()
+                    failure = OSError(errno.EACCES, "injected withdrawal failure")
+                    mocker.patch.object(
+                        pathlib.Path,
+                        "unlink",
+                        autospec=True,
+                        side_effect=functools.partial(
+                            _helper_fail_unlink, pathlib.Path.unlink, path, failure
+                        ),
+                    )
+                    accepts = mocker.patch.object(
+                        socket.socket,
+                        "accept",
+                        autospec=True,
+                        side_effect=functools.partial(
+                            _helper_refill_accept,
+                            socket.socket.accept,
+                            raw.fileno(),
+                            path,
+                            candidates,
+                            attempts,
+                            delay=delay,
+                        ),
+                    )
+                    started = time.monotonic()
+                    await server.stop()
+                    assert time.monotonic() - started < 2, "finite replenishment delayed stop"
+                    assert await _helper_raw_eof(clients[0]) == b""
+                    drained = 1 if delay else min(count, 64)
+                    assert attempts == [0] * min(count - 1, drained), (
+                        "replenishment did not connect"
+                    )
+                    assert accepts.call_count == (1 if delay else min(count + 1, 64)), (
+                        "drain exceeded its work or time limit"
+                    )
+                    for client in candidates[: drained - 1]:
+                        assert await _helper_raw_eof(client) == b"", "an accepted client was reset"
+                    for client in candidates[drained - 1 : len(attempts)]:
+                        await _helper_raw_closed(client)
+                    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+                    assert path.exists(), "the withdrawal failure did not leave its pathname"
+                finally:
+                    for client in clients:
+                        client.close()
+    waits.assert_clean()
