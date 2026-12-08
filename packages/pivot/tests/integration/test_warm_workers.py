@@ -1094,7 +1094,20 @@ def test_repro_runs_a_chain_of_stages_on_one_worker(
 
 @pytest.mark.parametrize(
     "case",
-    [pytest.param(case, id=case["id"]) for case in worker_capacity_probe.CAPACITY_CASES],
+    [
+        pytest.param(
+            case,
+            id=case["id"],
+            marks=(
+                pytest.mark.skipif(
+                    not sys.platform.startswith("linux"), reason="reads the /proc process table"
+                )
+                if case["pytest_mode"] == "cause"
+                else ()
+            ),
+        )
+        for case in worker_capacity_probe.CAPACITY_CASES
+    ],
 )
 def test_resource_capacity_bounds_workers_started(
     tmp_path: pathlib.Path, case: worker_capacity_probe.CapacityCase
@@ -1111,6 +1124,7 @@ def test_resource_capacity_bounds_workers_started(
     )
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the /proc process table")
 def test_admitted_work_grows_beyond_initial_resource_width(tmp_path: pathlib.Path) -> None:
     worker_capacity_probe.run_case(
         pathlib.Path(helpers.PIVOT),
@@ -1125,15 +1139,33 @@ def test_admitted_work_grows_beyond_initial_resource_width(tmp_path: pathlib.Pat
 
 
 def test_worker_start_observer_counts_only_direct_stage_workers(tmp_path: pathlib.Path) -> None:
-    worker_capacity_probe.run_case(
+    observation = worker_capacity_probe.run_command(
         pathlib.Path(helpers.PIVOT),
         tmp_path,
         worker_capacity_probe.NESTED_PIPELINE,
         "core:\n  max_workers: 1\n",
-        None,
-        1,
         env=helpers.cli_env(tmp_path / "home"),
     )
+    root = observation["project_root"]
+    records = observation["direct_launches"]
+    assert observation["command_returncode"] == 0
+    assert len(records) == 1, f"expected one direct stage worker: {records}"
+    assert observation["raw_launch_count"] == 2, observation
+    nested_pid = int((root / "nested.pid").read_text())
+    outer_pid = int((root / "outer.pid").read_text())
+    observed = {"data/nested/outer.txt": (root / "data/nested/outer.txt").read_text()}
+    (tmp_path / "outputs.json").write_text(json.dumps(observed, indent=2))
+    assert observed == {"data/nested/outer.txt": f"nested {nested_pid}"}, observed
+    assert {row["pid"] for row in records} == {outer_pid}, records
+    assert records[0]["ppid"] == observation["coordinator_pid"], records
+    nested_records = [
+        row
+        for row in worker_capacity_probe.process_starts(tmp_path / "workers.log.trace")
+        if row["pid"] == nested_pid
+    ]
+    assert len(nested_records) == 1 and nested_records[0]["ppid"] == outer_pid
+    assert worker_capacity_probe.is_loky_launcher(nested_records[0]["argv"]), nested_records
+    assert nested_pid != outer_pid
 
 
 # `prep` feeds `middle`, which feeds two tasks: the run is two stages wide only once `middle`

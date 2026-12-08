@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import json
 import math
@@ -9,7 +10,6 @@ import pathlib
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 if TYPE_CHECKING:
@@ -356,7 +356,7 @@ if (
 """
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class FileLatch:
     entered: str
     release: str
@@ -579,27 +579,26 @@ class ProbeResult(TypedDict):
     command_returncode: int | None
 
 
-def run_case(
+class CommandObservation(TypedDict):
+    project_root: pathlib.Path
+    coordinator_pid: int
+    direct_launches: list[ProcessStart]
+    raw_launch_count: int
+    command_returncode: int
+
+
+def run_command(
     pivot: pathlib.Path,
     out: pathlib.Path,
     source: str,
     config: str,
-    outputs: Mapping[str, str] | None,
-    expected_workers: int,
     *,
     mode: str = "ordinary",
     env: Mapping[str, str] | None = None,
-) -> ProbeResult:
-    """Run one fresh installed CLI and retain evidence, including on a failed assertion."""
+) -> CommandObservation:
+    """Run a fresh installed CLI and retain its inputs, logs and launch observations."""
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    result = ProbeResult(
-        kind="error",
-        observed_workers=None,
-        expected_workers=expected_workers,
-        outputs_ok=False,
-        command_returncode=None,
-    )
     try:
         assert pivot.is_absolute() and pivot.is_file(), f"not an installed executable: {pivot}"
         root = prepare_project(out, source, config)
@@ -654,7 +653,7 @@ def run_case(
                 for name in ("source.release", "ping.release", "consumer.release", "release"):
                     (out / name).touch()
                 try:
-                    result["command_returncode"] = proc.wait(timeout=GUARD_S)
+                    command_returncode = proc.wait(timeout=GUARD_S)
                 except subprocess.TimeoutExpired:
                     proc.terminate()
                     try:
@@ -664,37 +663,58 @@ def run_case(
                         proc.wait(timeout=GUARD_S)
                     raise
         output = (out / "stdout.txt").read_text() + (out / "stderr.txt").read_text()
-        assert result["command_returncode"] == 0, output
+        assert command_returncode == 0, output
         assert "Error in sitecustomize" not in output, output
         records = direct_workers(worker_log.with_suffix(".log.trace"), proc.pid)
         assert records, "no direct stage-worker observations"
+        return CommandObservation(
+            project_root=root,
+            coordinator_pid=proc.pid,
+            direct_launches=records,
+            raw_launch_count=started_workers(worker_log),
+            command_returncode=command_returncode,
+        )
+    except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        (out / "assertion.txt").write_text(f"{type(error).__name__}: {error}\n")
+        raise
+
+
+def run_case(
+    pivot: pathlib.Path,
+    out: pathlib.Path,
+    source: str,
+    config: str,
+    outputs: Mapping[str, str],
+    expected_workers: int,
+    *,
+    mode: str = "ordinary",
+    env: Mapping[str, str] | None = None,
+) -> ProbeResult:
+    """Run one fresh installed CLI and retain evidence, including on a failed assertion."""
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    result = ProbeResult(
+        kind="error",
+        observed_workers=None,
+        expected_workers=expected_workers,
+        outputs_ok=False,
+        command_returncode=None,
+    )
+    try:
+        observation = run_command(pivot, out, source, config, mode=mode, env=env)
+        root = observation["project_root"]
+        records = observation["direct_launches"]
+        result["command_returncode"] = observation["command_returncode"]
         result["observed_workers"] = len(records)
-        # The raw log also includes nested workers; retain it without reclassifying its lines.
-        raw_count = started_workers(worker_log)
-        assert raw_count == len(records) + int(outputs is None), (
+        raw_count = observation["raw_launch_count"]
+        assert raw_count == len(records), (
             f"raw and direct launches disagree: {raw_count}: {records}"
         )
         observed = dict[str, str]()
-        if outputs is not None:
-            for name in outputs:
-                observed[name] = (root / name).read_text()
-            (out / "outputs.json").write_text(json.dumps(observed, indent=2))
-            assert observed == dict(outputs), f"wrong outputs: {observed}"
-        else:
-            nested_pid = int((root / "nested.pid").read_text())
-            outer_pid = int((root / "outer.pid").read_text())
-            observed["data/nested/outer.txt"] = (root / "data/nested/outer.txt").read_text()
-            (out / "outputs.json").write_text(json.dumps(observed, indent=2))
-            assert observed == {"data/nested/outer.txt": f"nested {nested_pid}"}, observed
-            assert {row["pid"] for row in records} == {outer_pid}, records
-            nested_records = [
-                row
-                for row in process_starts(worker_log.with_suffix(".log.trace"))
-                if row["pid"] == nested_pid
-            ]
-            assert len(nested_records) == 1 and nested_records[0]["ppid"] == outer_pid
-            assert is_loky_launcher(nested_records[0]["argv"]), nested_records
-            assert nested_pid != outer_pid
+        for name in outputs:
+            observed[name] = (root / name).read_text()
+        (out / "outputs.json").write_text(json.dumps(observed, indent=2))
+        assert observed == dict(outputs), f"wrong outputs: {observed}"
         result["outputs_ok"] = True
         result["kind"] = "worker-count-mismatch"
         assert len(records) == expected_workers, (
