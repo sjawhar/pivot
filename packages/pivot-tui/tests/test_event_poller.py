@@ -12,7 +12,6 @@ from __future__ import annotations
 # pyright: reportUntypedFunctionDecorator=false
 # pyright: reportUnusedParameter=false
 # pyright: reportUnknownLambdaType=false
-import threading
 import time
 from typing import TYPE_CHECKING, cast
 
@@ -39,7 +38,7 @@ from pivot_tui_test_helpers import wait_for_socket as _wait_for_socket
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pivot_tui.client import PivotRpc
+    from pivot_tui.client import PivotClient
 
 
 @pytest.mark.anyio
@@ -592,34 +591,6 @@ async def test_poller_stop_terminates_loop(tmp_path: Path) -> None:
         await server.stop()
 
 
-@pytest.mark.anyio
-async def test_poller_stop_interrupts_blocked_poll() -> None:
-    """stop() interrupts a blocked events_since call promptly."""
-
-    class _SlowClient:
-        async def events_since(self, version: int) -> None:
-            await anyio.sleep(30)
-
-    poller = EventPoller(cast("PivotRpc", cast("object", _SlowClient())), lambda _msg: None)
-    stop_times = list[float]()
-
-    def _stopper() -> None:
-        time.sleep(0.05)
-        stop_times.append(time.perf_counter())
-        poller.stop()
-
-    thread = threading.Thread(target=_stopper, daemon=True)
-    thread.start()
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(poller.run)
-
-    thread.join(timeout=1.0)
-    assert stop_times, "stop() should have been invoked"
-    elapsed_since_stop = time.perf_counter() - stop_times[0]
-    assert elapsed_since_stop < 0.2, f"Poller should stop quickly, took {elapsed_since_stop:.3f}s"
-
-
 # =============================================================================
 # pipeline_reloaded → TuiReloadMessage
 # =============================================================================
@@ -1129,7 +1100,7 @@ async def test_poller_stops_on_rpc_protocol_error_in_watch_mode() -> None:
 
     messages = list[TuiMessage]()
     poller = EventPoller(
-        cast("PivotRpc", cast("object", _FailingClient())),
+        cast("PivotClient", cast("object", _FailingClient())),
         messages.append,
         oneshot=False,  # watch mode
     )
@@ -1159,7 +1130,7 @@ async def test_poller_stops_on_json_decode_error_in_watch_mode() -> None:
 
     messages = list[TuiMessage]()
     poller = EventPoller(
-        cast("PivotRpc", cast("object", _FailingClient())),
+        cast("PivotClient", cast("object", _FailingClient())),
         messages.append,
         oneshot=False,
     )

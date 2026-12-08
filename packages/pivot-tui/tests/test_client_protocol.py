@@ -33,6 +33,9 @@ class MockClient:
     async def disconnect(self) -> None:
         return None
 
+    def end_calls(self) -> None:
+        return None
+
     async def run(self, stages: list[str] | None = None, *, force: bool = False) -> bool:
         _ = (stages, force)
         return True
@@ -105,6 +108,10 @@ def test_mock_client_matches_protocol_shape() -> None:
         attribute = getattr(MockClient, name)
         assert inspect.iscoroutinefunction(attribute)
 
+    assert not inspect.iscoroutinefunction(MockClient.end_calls), "end_calls is synchronous"
+    assert not inspect.iscoroutinefunction(PivotClient.end_calls), (
+        "the transport protocol must expose synchronous end_calls"
+    )
     assert client is not None
 
 

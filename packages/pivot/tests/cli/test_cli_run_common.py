@@ -2,27 +2,38 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
+import dataclasses
+import functools
 import logging
 import pathlib
 import sys
 import threading
-from typing import TYPE_CHECKING, override
+import time
+from typing import TYPE_CHECKING, final, override
 
+import anyio
 import click
 import click.testing
 import networkx as nx
 import pytest
 
 if TYPE_CHECKING:
+    import contextlib
+    from collections.abc import Callable
+
     from pytest_mock import MockerFixture
 
 import pivot_tui.event_poller
 import pivot_tui.rpc_client_impl
+import pivot_tui.run
 from conftest import isolated_pivot_dir
 from pivot import cli, compose, exceptions
 from pivot.cli import _run_common
 from pivot.engine import engine as engine_mod
+from pivot.executor import core as executor_core
+from pivot_tui.testing import fake_server, socket_waits
 
 # =============================================================================
 # Module-level stage functions (required for pickling)
@@ -76,6 +87,9 @@ class _FakeRpcPivotClient:
             raise OSError("connect failed")
 
     async def disconnect(self) -> None:
+        return None
+
+    def end_calls(self) -> None:
         return None
 
 
@@ -1149,6 +1163,9 @@ def test_run_tui_with_engine_stops_poller_when_engine_finishes_before_connect(
         async def disconnect(self) -> None:
             return None
 
+        def end_calls(self) -> None:
+            return None
+
     mocker.patch.object(pivot_tui.rpc_client_impl, "RpcPivotClient", _SlowFirstConnectClient)
     mocker.patch.object(pivot_tui.event_poller, "EventPoller", _FakeEventPoller)
     threads_before = set(threading.enumerate())
@@ -1499,3 +1516,122 @@ def test_run_tui_with_engine_prints_a_warning_the_engine_was_writing_as_the_tui_
 
     assert capsys.readouterr().err.count(warning) == 1
     assert result_future.result(timeout=1) == "ok"
+
+
+@dataclasses.dataclass
+class _RealPollerRun:
+    path: pathlib.Path
+    held: threading.Event = dataclasses.field(default_factory=threading.Event)
+    disconnected: threading.Event = dataclasses.field(default_factory=threading.Event)
+    waits: socket_waits.SocketWaits | None = None
+    stopped: float = 0.0
+    ended: float = 0.0
+    failures: list[str] = dataclasses.field(default_factory=list)
+
+    async def engine_fn(self, ready: threading.Event) -> str:
+        with anyio.fail_after(10):
+            async with fake_server.FakeRpcServer() as server:
+                watchdog = asyncio.get_running_loop().call_later(8, self.rescue, server)
+                try:
+                    server.hold_reply("events_since")
+                    await server.start(self.path)
+                    ready.set()
+                    await server.wait_for_request("events_since")
+                    self.held.set()
+                    while not self.disconnected.is_set():
+                        await anyio.sleep(0.001)
+                finally:
+                    await server.stop()
+                    watchdog.cancel()
+        return "finished"
+
+    def rescue(self, server: fake_server.FakeRpcServer) -> None:
+        self.failures.append("watchdog rescued the held poller's sockets")
+        server.close_connections()
+        if server._wake is not None:
+            server._wake.set()
+        self.disconnected.set()
+
+
+@final
+class _RecordedPollerClient(pivot_tui.rpc_client_impl.RpcPivotClient):
+    def __init__(self, state: _RealPollerRun) -> None:
+        super().__init__()
+        self.state = state
+        self.recording: contextlib.AbstractContextManager[socket_waits.SocketWaits] | None = None
+
+    @override
+    async def connect(self, socket_path: pathlib.Path) -> None:
+        if self.recording is None:
+            self.recording = socket_waits.record_socket_waits()
+            self.state.waits = self.recording.__enter__()
+        await super().connect(socket_path)
+
+    @override
+    async def disconnect(self) -> None:
+        try:
+            await super().disconnect()
+        finally:
+            self.state.ended = time.monotonic()
+            if self.recording is not None:
+                self.recording.__exit__(None, None, None)
+                self.recording = None
+            self.state.disconnected.set()
+
+
+@final
+class _HeldPollerApp(_FakeApp):
+    def __init__(self, state: _RealPollerRun) -> None:
+        super().__init__()
+        self.state = state
+        self.after_stop = list[object]()
+
+    @override
+    def run(self) -> None:
+        self.ran = True
+        assert self.state.held.wait(8), "the real poller never reached its held events_since"
+        self.return_code = 0
+
+    @override
+    def post_message(self, message: object) -> bool:
+        if self.state.stopped and isinstance(message, pivot_tui.run.TuiUpdate):
+            self.after_stop.append(message)
+        return super().post_message(message)
+
+
+def _helper_record_poller_stop(
+    poller: pivot_tui.event_poller.EventPoller,
+    state: _RealPollerRun,
+    original: Callable[[pivot_tui.event_poller.EventPoller], None],
+) -> None:
+    state.stopped = time.monotonic()
+    original(poller)
+
+
+def test_run_tui_with_engine_stops_its_poller_without_a_cancelled_wait(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    state = _RealPollerRun(tmp_path / "real.sock")
+    app = _HeldPollerApp(state)
+    result: concurrent.futures.Future[str] = concurrent.futures.Future()
+    mocker.patch.object(executor_core, "start_resource_trackers", autospec=True)
+    monkeypatch.setattr(
+        pivot_tui.rpc_client_impl, "RpcPivotClient", functools.partial(_RecordedPollerClient, state)
+    )
+    original = pivot_tui.event_poller.EventPoller.stop
+    monkeypatch.setattr(
+        pivot_tui.event_poller.EventPoller,
+        "stop",
+        functools.partialmethod(_helper_record_poller_stop, state, original),
+    )
+    _run_common.run_tui_with_engine(app, state.engine_fn, state.path, result_future=result)
+    assert result.result(timeout=1) == "finished", "the command did not return the engine result"
+    assert state.stopped and time.monotonic() - state.stopped < 2, (
+        "the poller thread outlasted stop by 2 s"
+    )
+    assert not app.after_stop, "the poller posted TuiUpdate after stop returned"
+    assert not state.failures, state.failures
+    assert state.waits is not None, "the detector was not installed on the poller's own loop"
+    state.waits.assert_clean()

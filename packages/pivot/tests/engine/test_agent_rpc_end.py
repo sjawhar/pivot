@@ -1,0 +1,728 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import dataclasses
+import pathlib
+import socket
+import threading
+import time
+from typing import TYPE_CHECKING, cast, final, override
+
+import anyio
+import anyio.abc
+import pytest
+
+from pivot import compose, types, unix_socket
+from pivot.cli import _run_common
+from pivot.engine import agent_rpc, engine, stage_queries
+from pivot.executor import commit
+from pivot.show import data
+from pivot_tui.testing import socket_waits
+from tests import helpers
+from tests.integration import serve_test_support as support
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from anyio.streams.memory import MemoryObjectSendStream
+
+    from pivot.engine.types import InputEvent
+    from pivot.registry import PipelineLike
+
+
+@final
+class _ObservedSource(agent_rpc.AgentRpcSource):
+    def __init__(
+        self,
+        *,
+        socket_path: pathlib.Path,
+        handler: agent_rpc.AgentRpcHandler,
+        ready: threading.Event,
+    ) -> None:
+        super().__init__(socket_path=socket_path, handler=handler, ready=ready)
+        self.connections = list[anyio.abc.SocketStream]()
+        self.listener: anyio.abc.SocketListener | None = None
+        self.ended = 0.0
+
+    @override
+    async def _listen(self) -> anyio.abc.SocketListener:
+        self.listener = await super()._listen()
+        return self.listener
+
+    @override
+    async def _handle_connection(
+        self, conn: anyio.abc.SocketStream, send: MemoryObjectSendStream[InputEvent]
+    ) -> None:
+        # Retain references even after row 18a removes its stream from the production open set.
+        self.connections.append(conn)
+        await super()._handle_connection(conn, send)
+
+    @override
+    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
+        try:
+            await super().run(send)
+        finally:
+            self.ended = time.monotonic()
+
+
+class _BigHandler(agent_rpc.AgentRpcHandler):
+    @override
+    async def handle_query(
+        self, method: str, params: dict[str, object] | None = None
+    ) -> agent_rpc.QueryResult:
+        if method == "status":
+            return agent_rpc.QueryStatusResult(state="idle", running=["x" * 900_000], pending=[])
+        return await super().handle_query(method, params)
+
+
+@final
+class _FailureSource:
+    def __init__(self) -> None:
+        self.trigger = anyio.Event()
+
+    async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
+        await self.trigger.wait()
+        raise RuntimeError("failure beside the RPC source")
+
+
+@dataclasses.dataclass
+class _Server:
+    eng: engine.Engine
+    source: _ObservedSource
+    ready: threading.Event
+    mode: str
+    clients: list[support.Connection] = dataclasses.field(default_factory=list)
+    raw_clients: list[socket.socket] = dataclasses.field(default_factory=list)
+    releases: list[threading.Event] = dataclasses.field(default_factory=list)
+    scope: anyio.CancelScope | None = None
+    task: asyncio.Task[None] = dataclasses.field(init=False)
+    stop_engine: threading.Event = dataclasses.field(default_factory=threading.Event)
+    failures: list[str] = dataclasses.field(default_factory=list)
+    failure_source: _FailureSource | None = None
+    started: float = 0.0
+
+    async def engine_fn(self, _ready: threading.Event) -> None:
+        await self.eng.run(exit_on_completion=False)
+
+    async def run(self) -> None:
+        if self.mode == "source":
+            send = self.eng._input_send
+            assert send is not None
+            async with anyio.create_task_group() as group:
+                self.scope = group.cancel_scope
+                await self.source.run(send)
+        elif self.mode == "quit":
+            record = _run_common._EngineRecord()
+            await _run_common._run_engine(self.engine_fn, self.ready, self.stop_engine, record)
+            assert not record.errors, record.errors
+        elif self.mode == "serve":
+            async with anyio.create_task_group() as group:
+                self.scope = group.cancel_scope
+                await self.eng.run(exit_on_completion=False)
+        else:
+            await self.eng.run(exit_on_completion=self.mode == "run")
+
+    async def connect(self) -> support.Connection:
+        connection = await support.Connection.open(self.source._socket_path)
+        self.clients.append(connection)
+        return connection
+
+    async def accepted(self, count: int = 1) -> None:
+        while len(self.source.connections) < count:
+            await anyio.sleep(0.001)
+        await anyio.wait_all_tasks_blocked()
+
+    async def end(self) -> float:
+        self.started = time.monotonic()
+        if self.mode == "run":
+            trigger = await self.connect()
+            await trigger.send({"jsonrpc": "2.0", "method": "run", "id": "end"})
+            reply = await trigger.reply()
+            assert reply["result"] == "accepted", "the empty pipeline's real run did not start"
+        elif self.mode == "quit":
+            self.stop_engine.set()
+        elif self.mode in ("source", "serve"):
+            assert self.scope is not None
+            self.scope.cancel()
+        else:
+            self.task.cancel()
+        return self.started
+
+    async def joined(self, bound: float = 2.0) -> None:
+        done, _ = await asyncio.wait({self.task}, timeout=bound + 0.5)
+        assert done, f"the server did not end within {bound} s"
+        self.task.result()
+        assert self.source.ended and self.source.ended - self.started < bound, (
+            "the server exceeded its end bound"
+        )
+
+    def rescue(self) -> None:
+        self.failures.append("watchdog rescued shielded server sockets after 8 s")
+        for release in self.releases:
+            release.set()
+        # connections also holds row 18a's removed stream, independently of source._open.
+        for conn in self.source.connections:
+            unix_socket.end_waits(conn)
+        for conn in self.clients:
+            unix_socket.end_waits(conn.stream)
+        for raw in self.raw_clients:
+            if raw.fileno() != -1:
+                with contextlib.suppress(OSError):
+                    raw.shutdown(socket.SHUT_RDWR)
+        wake = getattr(self.source, "_wake", None)
+        if isinstance(wake, anyio.Event):
+            wake.set()
+        # Also wake a mutant listener that omitted the end's wake event.
+        listener = self.source.listener
+        if listener is not None:
+            raw_listener = listener.extra(anyio.abc.SocketAttribute.raw_socket)
+            if raw_listener.fileno() != -1:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.setblocking(False)
+                    with (
+                        unix_socket._address(self.source._socket_path) as address,
+                        contextlib.suppress(OSError),
+                    ):
+                        client.connect(address)
+
+
+@contextlib.asynccontextmanager
+async def _helper_server(
+    root: pathlib.Path,
+    *,
+    mode: str = "source",
+    big: bool = False,
+    pipeline: PipelineLike | None = None,
+    failing: bool = False,
+) -> AsyncIterator[_Server]:
+    # Every repetition enters this scope separately, including the 20-run guards.
+    with anyio.fail_after(10):
+        manager = (
+            support.empty_engine(root) if pipeline is None else engine.Engine(pipeline=pipeline)
+        )
+        async with manager as eng:
+            ready = threading.Event()
+            buffer = agent_rpc.EventBuffer()
+            eng.add_sink(buffer)
+            handler_type = _BigHandler if big else agent_rpc.AgentRpcHandler
+            source = _ObservedSource(
+                socket_path=root / "e.sock",
+                handler=handler_type(engine=eng, event_buffer=buffer),
+                ready=ready,
+            )
+            eng.add_source(source)
+            server = _Server(eng, source, ready, mode)
+            if failing:
+                server.failure_source = _FailureSource()
+                eng.add_source(server.failure_source)
+            watchdog = asyncio.get_running_loop().call_later(8, server.rescue)
+            server.task = asyncio.create_task(server.run())
+            try:
+                while not ready.is_set():
+                    if server.task.done():
+                        server.task.result()
+                    await anyio.sleep(0.001)
+                yield server
+            finally:
+                for release in server.releases:
+                    release.set()
+                for conn in source.connections:
+                    unix_socket.end_waits(conn)
+                if server.scope is not None:
+                    server.scope.cancel()
+                server.stop_engine.set()
+                if not server.task.done() and mode not in ("source", "quit"):
+                    server.task.cancel()
+                await asyncio.gather(server.task, return_exceptions=True)
+                for conn in server.clients:
+                    await conn.stream.aclose()
+                for raw in server.raw_clients:
+                    raw.close()
+                watchdog.cancel()
+                assert not server.failures, server.failures
+
+
+async def _helper_eof(connection: support.Connection) -> bytes:
+    received = bytearray()
+    while True:
+        try:
+            received.extend(await connection.reader.receive())
+        except anyio.EndOfStream:
+            return bytes(received)
+        except anyio.BrokenResourceError as error:
+            pytest.fail(f"the server reset its client instead of sending EOF: {error.__cause__!r}")
+
+
+async def _helper_raw_eof(raw: socket.socket) -> bytes:
+    received = bytearray()
+    while True:
+        try:
+            chunk = raw.recv(1_048_576)
+        except BlockingIOError:
+            await anyio.sleep(0.001)
+            continue
+        except ConnectionResetError as error:
+            pytest.fail(f"the queued connection was reset instead of ended by EOF: {error!r}")
+        if not chunk:
+            return bytes(received)
+        received.extend(chunk)
+
+
+def _helper_raw_connect(server: _Server, *, request: bool) -> socket.socket:
+    raw = socket.socket(socket.AF_UNIX)
+    raw.setblocking(False)
+    server.raw_clients.append(raw)
+    with unix_socket._address(server.source._socket_path) as address:
+        raw.connect(address)
+    if request:
+        raw.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+    return raw
+
+
+@pytest.mark.anyio
+async def test_a_request_in_the_loop_turn_of_the_end_meets_no_cancelled_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    for _ in range(20):
+        with socket_waits.record_socket_waits() as waits:
+            async with _helper_server(set_project_root) as server:
+                connection = await server.connect()
+                await server.accepted()
+                # Send and cancel without a checkpoint: the reproduction's ordering.
+                connection.raw_socket.sendall(
+                    b'{"jsonrpc":"2.0","method":"events_since","params":{"version":0},"id":1}\n'
+                )
+                await server.end()
+                await server.joined()
+                await _helper_eof(connection)
+        waits.assert_clean()
+
+
+async def _helper_poll(
+    connection: support.Connection, ended: anyio.Event, times: list[float]
+) -> None:
+    try:
+        while True:
+            times.append(time.monotonic())
+            try:
+                await connection.send(
+                    {"jsonrpc": "2.0", "method": "events_since", "params": {"version": 0}, "id": 1}
+                )
+            except anyio.BrokenResourceError:
+                await _helper_eof(connection)
+                return
+            try:
+                await connection.reader.receive_until(b"\n", support.ONE_MIB)
+            except anyio.EndOfStream:
+                return
+            await anyio.sleep(0.1)
+    finally:
+        ended.set()
+
+
+async def _helper_polling_end(root: pathlib.Path, mode: str, *, app_gone: bool = False) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(root, mode=mode) as server:
+            polling = await server.connect()
+            silent = await server.connect()
+            await server.accepted(2)
+            if app_gone:
+                await silent.stream.aclose()
+            ended = anyio.Event()
+            times = list[float]()
+            poll = asyncio.create_task(_helper_poll(polling, ended, times))
+            try:
+                await anyio.sleep(0.25)
+                assert len(times) >= 2, "the connected client never polled every 100 ms"
+                await server.end()
+                await server.joined()
+                await ended.wait()
+                await poll
+                if not app_gone:
+                    assert await _helper_eof(silent) == b"", "the silent client received a reply"
+            finally:
+                unix_socket.end_waits(polling.stream)
+                await asyncio.gather(poll, return_exceptions=True)
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_the_end_of_a_run_with_a_client_polling_every_100_ms_cancels_no_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    for _ in range(10):
+        await _helper_polling_end(set_project_root, "run")
+
+
+@pytest.mark.anyio
+async def test_the_end_of_a_run_with_a_silent_client_cancels_no_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode="run") as server:
+            silent = await server.connect()
+            await server.accepted()
+            await server.end()
+            await server.joined()
+            assert await _helper_eof(silent) == b"", "a silent client got a reply at the end"
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "with_request", [pytest.param(False, id="silent"), pytest.param(True, id="with_a_request")]
+)
+async def test_a_connection_in_the_loop_turn_of_the_end_reads_an_end_of_stream(
+    set_project_root: pathlib.Path, with_request: bool
+) -> None:
+    for _ in range(20):
+        with socket_waits.record_socket_waits() as waits:
+            async with _helper_server(set_project_root) as server:
+                await anyio.wait_all_tasks_blocked()
+                raw = _helper_raw_connect(server, request=with_request)
+                await server.end()
+                await server.joined()
+                assert await _helper_raw_eof(raw) == b"", (
+                    "the new connection got a reply instead of EOF"
+                )
+        waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_a_send_that_waits_at_the_end_ends_by_a_broken_pipe(
+    set_project_root: pathlib.Path,
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode="run", big=True) as server:
+            unread = await server.connect()
+            await unread.send({"jsonrpc": "2.0", "method": "status", "id": 1})
+            await server.accepted()
+            await server.end()
+            await server.joined()
+            sends = [
+                e
+                for e in waits.endings
+                if e["stream"] is server.source.connections[0] and e["op"] == "send"
+            ]
+            assert len(sends) == 1, "the real 900 KB reply never entered send"
+            assert sends[0]["started"] < server.started, "the send did not wait across the end"
+            assert sends[0]["outcome"] == socket_waits.Outcome.BROKEN_RESOURCE, (
+                f"the waiting send was cancelled instead of ended by a broken pipe: {sends!r}"
+            )
+            assert isinstance(sends[0]["cause"], BrokenPipeError), sends
+            await _helper_eof(unread)
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_a_handling_that_waits_on_the_engine_is_cancelled_at_the_end(
+    set_project_root: pathlib.Path,
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root) as server:
+            client = await server.connect()
+            await client.send(
+                {"jsonrpc": "2.0", "method": "run", "params": {"return_run_id": True}, "id": 1}
+            )
+            receive = server.eng._input_recv
+            assert receive is not None
+            request = await receive.receive()
+            assert request["type"] == "run_requested" and request["reply"] is not None
+            await server.accepted()
+            await server.end()
+            await server.joined()
+            assert await _helper_eof(client) == b"", (
+                "the engine never answered but the server replied"
+            )
+    waits.assert_clean()
+
+
+def _helper_stage_never_run() -> str:
+    raise AssertionError("no server-end test may run a stage")
+
+
+@dataclasses.dataclass
+class _HeldMethod:
+    entered: threading.Event = dataclasses.field(default_factory=threading.Event)
+    release: threading.Event = dataclasses.field(default_factory=threading.Event)
+
+    def hold(self) -> None:
+        self.entered.set()
+        assert self.release.wait(8), "test did not release the real request's worker thread"
+
+    def commit(self, _pipeline: object) -> tuple[list[str], list[str]]:
+        self.hold()
+        return [], []
+
+    def diff(
+        self, _old: object, _new: object, path: str, **_kwargs: object
+    ) -> types.DataDiffResult:
+        self.hold()
+        return types.DataDiffResult(
+            path=path,
+            change_type=types.ChangeType.MODIFIED,
+            old_rows=0,
+            new_rows=0,
+            old_cols=[],
+            new_cols=[],
+            schema_changes=[],
+            row_changes=[],
+            reorder_only=False,
+            truncated=False,
+            summary_only=False,
+        )
+
+    def explain(self, name: str, *_args: object, **_kwargs: object) -> types.StageExplanation:
+        self.hold()
+        return types.StageExplanation(
+            stage_name=name,
+            will_run=False,
+            is_forced=False,
+            reason="held",
+            code_changes=[],
+            param_changes=[],
+            dep_changes=[],
+            upstream_stale=[],
+        )
+
+
+def _helper_restore_none(_path: str, _hash: str) -> None:
+    return None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "mode"),
+    [
+        pytest.param("commit", "source", id="commit"),
+        pytest.param("diff_output", "run", id="diff_output"),
+        pytest.param("explain", "source", id="explain"),
+        pytest.param("commit", "quit", id="commit-quit"),
+        pytest.param("explain", "quit", id="explain-quit"),
+    ],
+)
+async def test_the_end_waits_for_a_worker_thread_then_ends_within_2_s(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    mode: str,
+) -> None:
+    held = _HeldMethod()
+    monkeypatch.setattr(commit, "commit_stages", held.commit)
+    monkeypatch.setattr(data, "restore_data_from_cache", _helper_restore_none)
+    monkeypatch.setattr(data, "diff_data_files", held.diff)
+    monkeypatch.setattr(stage_queries, "_explain_stage", held.explain)
+    pipeline = compose.Pipeline("test", root=set_project_root)
+    if method == "explain":
+        helpers.register_test_stage(_helper_stage_never_run, name="held", pipeline=pipeline)
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode=mode, pipeline=pipeline) as server:
+            server.releases.append(held.release)
+            client = await server.connect()
+            await client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "params": {
+                        "stage": "test/held",
+                        "path": "output.csv",
+                        "old_hash": "old",
+                        "new_hash": "new",
+                    },
+                    "id": 1,
+                }
+            )
+            while not held.entered.is_set():
+                await anyio.sleep(0.001)
+            await server.end()
+            await anyio.sleep(2.5)
+            assert not server.source.ended and not server.task.done(), (
+                "the server abandoned a live worker thread"
+            )
+            await anyio.sleep(0.5)
+            released = time.monotonic()
+            held.release.set()
+            await server.joined(5)
+            assert server.source.ended - released < 2, (
+                "the server outlasted its released worker by 2 s"
+            )
+            assert await _helper_eof(client) == b"", "the server replied after its end began"
+            connection = server.source.connections[0]
+            late = [
+                e
+                for e in waits.endings
+                if e["stream"] is connection and e["started"] >= server.started
+            ]
+            assert late == [], f"the handler began a new socket wait after the end: {late!r}"
+    waits.assert_clean()
+
+
+def _helper_threads(path: pathlib.Path) -> set[tuple[str, str]]:
+    found = set[tuple[str, str]]()
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.walk(node):
+                if (
+                    isinstance(child, ast.Call)
+                    and ast.unparse(child.func) == "anyio.to_thread.run_sync"
+                ):
+                    found.add((node.name, ast.unparse(child.args[0])))
+    return found
+
+
+def test_the_worker_threads_of_the_server_are_the_three_r4_names() -> None:
+    assert _helper_threads(pathlib.Path(agent_rpc.__file__)) == {
+        ("handle_query", "_do_commit"),
+        ("handle_query", "_compute_diff"),
+    }, "a new agent RPC worker thread needs its R4 exception and held-thread row"
+    assert _helper_threads(pathlib.Path(stage_queries.__file__)) == {
+        ("explain", "_explain_in_thread")
+    }, "a new stage-query worker thread needs its R4 exception and held-thread row"
+
+
+@pytest.mark.anyio
+async def test_a_run_mode_quit_cancels_no_wait_of_the_server(
+    set_project_root: pathlib.Path,
+) -> None:
+    await _helper_polling_end(set_project_root, "quit")
+
+
+@pytest.mark.anyio
+async def test_a_cancel_of_the_serve_task_group_cancels_no_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode="serve") as server:
+            client = await server.connect()
+            await server.accepted()
+            client.raw_socket.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+            # This is the cancel repro's stop task makes of the group holding _serve.
+            await server.end()
+            await server.joined()
+            await _helper_eof(client)
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_an_exception_beside_the_server_ends_it_without_a_cancelled_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode="exception", failing=True) as server:
+            client = await server.connect()
+            await server.accepted()
+            assert server.failure_source is not None
+            server.started = time.monotonic()
+            server.failure_source.trigger.set()
+            with pytest.raises(ExceptionGroup, match="unhandled errors") as raised:
+                await server.task
+            assert "failure beside the RPC source" in str(raised.value.exceptions), raised.value
+            assert server.source.ended - server.started < 2, "the exception left the server alive"
+            assert await _helper_eof(client) == b"", "the silent connection got a reply"
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_a_first_keyboard_interrupt_cancel_of_the_servers_task_cancels_no_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode="native") as server:
+            client = await server.connect()
+            await server.accepted()
+            started = time.monotonic()
+            server.task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await server.task
+            assert server.source.ended - started < 2, (
+                "the runner's first native cancel did not end the server"
+            )
+            assert await _helper_eof(client) == b"", "the silent connection got a reply"
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_ctrl_c_while_the_command_waits_stops_the_server_without_a_cancelled_wait(
+    set_project_root: pathlib.Path,
+) -> None:
+    await _helper_polling_end(set_project_root, "quit", app_gone=True)
+
+
+def test_every_wait_of_the_server_on_a_socket_is_shielded_and_registered() -> None:
+    tree = ast.parse(pathlib.Path(agent_rpc.__file__).read_text())
+    source = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "AgentRpcSource"
+    )
+    missing = list[tuple[str, int, str]]()
+    helpers_found = set[str]()
+    for method in source.body:
+        if not isinstance(method, (ast.AsyncFunctionDef, ast.FunctionDef)):
+            continue
+        if method.name == "_socket_wait":
+            helpers_found.add(method.name)
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Await):
+                continue
+            value = node.value
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+                receiver = ast.unparse(value.func.value)
+                is_socket = (
+                    value.func.attr in {"receive", "send"}
+                    and receiver == "conn"
+                    or value.func.attr == "accept"
+                    and receiver == "listener"
+                    or value.func.attr == "wait_for_connection"
+                )
+                if is_socket and method.name != "_socket_wait":
+                    missing.append((method.name, node.lineno, value.func.attr))
+    assert helpers_found == {"_socket_wait"} and missing == [], (
+        f"socket waits bypass the registered shield helper: {missing}; helpers: {helpers_found}"
+    )
+
+
+@pytest.mark.anyio
+async def test_with_no_end_the_server_answers_each_request(set_project_root: pathlib.Path) -> None:
+    async with _helper_server(set_project_root) as server:
+        # The end is outside this row's recording: it tests an open server, not another end.
+        with socket_waits.record_socket_waits() as waits:
+            clients = [await server.connect() for _ in range(3)]
+            for connection in clients:
+                for method in ("status", "stages", "events_since"):
+                    await connection.send(
+                        {"jsonrpc": "2.0", "method": method, "params": {"version": 0}, "id": method}
+                    )
+                    reply = await connection.reply()
+                    assert reply["id"] == method and "result" in reply, reply
+            waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_the_backstop_ends_a_wait_that_the_end_missed(set_project_root: pathlib.Path) -> None:
+    with socket_waits.record_socket_waits() as waits:
+        async with _helper_server(set_project_root, mode="run") as server:
+            silent = await server.connect()
+            await server.accepted()
+            missed = server.source.connections[0]
+            # The watchdog retains missed in source.connections even after this removal.
+            opened = cast("set[anyio.abc.SocketStream]", server.source._open)
+            opened.remove(missed)
+            await server.end()
+            await server.joined(2.5)
+            elapsed = server.source.ended - server.started
+            assert 1.9 <= elapsed <= 2.5, f"the 2 s backstop fired at {elapsed:.3f} s"
+            assert await _helper_eof(silent) == b"", "the missed connection never reached EOF"
+            cancelled = [
+                e
+                for e in waits.endings
+                if e["stream"] is missed and e["outcome"] == socket_waits.Outcome.CANCELLED
+            ]
+            assert len(cancelled) == 1, "the planted missed wait did not meet the backstop's cancel"
+    assert len(waits.reports) <= 1, waits.reports
+    assert all(
+        isinstance(report.get("exception"), asyncio.InvalidStateError) for report in waits.reports
+    ), waits.reports

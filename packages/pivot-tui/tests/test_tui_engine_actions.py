@@ -1,30 +1,31 @@
 from __future__ import annotations
 
-import collections
-import dataclasses
 import inspect
-import time
-from typing import TYPE_CHECKING, Literal, cast, final
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
 
-import pivot_tui.client
 import pivot_tui.rpc_client_impl
 from pivot.types import (
-    StageExplanation,
     StageStatus,
     TuiMessageType,
     TuiReloadMessage,
-    TuiStatusMessage,
     TuiWatchMessage,
     WatchStatus,
 )
 from pivot_tui import run as run_tui
-from pivot_tui.screens import confirm_dialog
+from pivot_tui_test_helpers import Call as _Call
+from pivot_tui_test_helpers import Hold as _Hold
+from pivot_tui_test_helpers import Outcome as _Outcome
+from pivot_tui_test_helpers import Raise as _Raise
+from pivot_tui_test_helpers import RecordingClient as _RecordingClient
+from pivot_tui_test_helpers import Reply as _Reply
+from pivot_tui_test_helpers import prompting as _helper_prompting
+from pivot_tui_test_helpers import status_update
+from pivot_tui_test_helpers import wait_until as _helper_wait_until
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Awaitable, Callable
 
     from pytest_mock import MockerFixture, MockType
@@ -34,152 +35,16 @@ if TYPE_CHECKING:
 
 
 # =============================================================================
-# The recording client
-# =============================================================================
-
-
-@dataclasses.dataclass(frozen=True)
-class _Call:
-    """One call the app made on its client: the method and its arguments by name."""
-
-    method: str
-    params: dict[str, object]
-
-
-@dataclasses.dataclass(frozen=True)
-class _Reply:
-    """The call returns ``value``."""
-
-    value: object
-
-
-@dataclasses.dataclass(frozen=True)
-class _Raise:
-    """The call raises ``error``."""
-
-    error: Exception
-
-
-@dataclasses.dataclass(frozen=True)
-class _Hold:
-    """The call waits until the test sets ``release``, then ends as ``then`` says."""
-
-    release: anyio.Event
-    then: _Reply | _Raise
-
-
-type _Outcome = _Reply | _Raise | _Hold
-
-
-@final
-class _RecordingClient:
-    """A client that follows ``PivotClient``.
-
-    Each call is appended to ``calls`` when it starts, then ends with the next outcome that
-    ``script`` queued for its method. A call with no outcome queued gets the reply of an engine
-    that accepts it and has nothing to report.
-    """
-
-    def __init__(self) -> None:
-        self.calls = list[_Call]()
-        self._outcomes = collections.defaultdict[str, collections.deque[_Outcome]](
-            collections.deque
-        )
-
-    def script(self, method: str, *outcomes: _Outcome) -> None:
-        """Queue the outcomes of the next calls of ``method``, in call order."""
-        self._outcomes[method].extend(outcomes)
-
-    async def _answer[T](self, method: str, params: dict[str, object], default: T) -> T:
-        self.calls.append(_Call(method, params))
-        queued = self._outcomes[method]
-        outcome = queued.popleft() if queued else _Reply(default)
-        if isinstance(outcome, _Hold):
-            await outcome.release.wait()
-            outcome = outcome.then
-        if isinstance(outcome, _Raise):
-            raise outcome.error
-        return cast("T", outcome.value)
-
-    async def connect(self, socket_path: pathlib.Path) -> None:
-        await self._answer("connect", {"socket_path": socket_path}, None)
-
-    async def disconnect(self) -> None:
-        await self._answer("disconnect", {}, None)
-
-    async def run(self, stages: list[str] | None = None, *, force: bool = False) -> bool:
-        return await self._answer("run", {"stages": stages, "force": force}, True)
-
-    async def cancel(self) -> bool:
-        return await self._answer("cancel", {}, True)
-
-    async def commit(self) -> pivot_tui.client.CommitResult:
-        nothing = pivot_tui.client.CommitResult(committed=list[str](), failed=list[str]())
-        return await self._answer("commit", {}, nothing)
-
-    async def status(self) -> pivot_tui.client.EngineStatus:
-        idle = pivot_tui.client.EngineStatus(state="idle", running=list[str](), pending=list[str]())
-        return await self._answer("status", {}, idle)
-
-    async def stages(self) -> pivot_tui.client.StagesResult:
-        no_templates = pivot_tui.client.StagesResult(
-            stages=list[str](), templates=dict[str, list[str]]()
-        )
-        return await self._answer("stages", {}, no_templates)
-
-    async def stage_info(self, stage: str) -> pivot_tui.client.StageInfoResult:
-        info = pivot_tui.client.StageInfoResult(name=stage, deps=[], outs=[])
-        return await self._answer("stage_info", {"stage": stage}, info)
-
-    async def explain(self, stage: str) -> StageExplanation:
-        up_to_date = StageExplanation(
-            stage_name=stage,
-            will_run=False,
-            is_forced=False,
-            reason="",
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=list[str](),
-        )
-        return await self._answer("explain", {"stage": stage}, up_to_date)
-
-    async def events_since(self, version: int) -> pivot_tui.client.EventBatch:
-        no_events = pivot_tui.client.EventBatch(version=version, events=[])
-        return await self._answer("events_since", {"version": version}, no_events)
-
-    async def set_on_error(self, mode: Literal["fail", "keep_going"]) -> bool:
-        return await self._answer("set_on_error", {"mode": mode}, True)
-
-    async def diff_output(
-        self,
-        path: str,
-        old_hash: str | None,
-        new_hash: str | None,
-        *,
-        max_rows: int = 50,
-    ) -> dict[str, object]:
-        params: dict[str, object] = {
-            "path": path,
-            "old_hash": old_hash,
-            "new_hash": new_hash,
-            "max_rows": max_rows,
-        }
-        return await self._answer("diff_output", params, dict[str, object]())
-
-
-# =============================================================================
 # Helpers
 # =============================================================================
 
 _STAGES = ["demo/a", "demo/b", "demo/c"]
-# How long a test lets the app run before it calls a wait for the app's state a failure
-_WAIT_SECONDS = 10.0
 _WATCHING = "[●] Watching for changes..."
 _KEEP_GOING_PREFIX = "[keep-going] "
 _PIPELINE_ERROR = "Stage 'demo/a': captures non-scalar variable 'FACTORS' (type: tuple)."
 
 _CANCEL = _Call("cancel", {})
+_END_CALLS = _Call("end_calls", {})
 _DISCONNECT = _Call("disconnect", {})
 _ASK_KEEP_GOING = _Call("set_on_error", {"mode": "keep_going"})
 _ASK_FAIL = _Call("set_on_error", {"mode": "fail"})
@@ -187,18 +52,7 @@ _ASK_FAIL = _Call("set_on_error", {"mode": "fail"})
 
 def _helper_status(stage: str, status: StageStatus) -> run_tui.TuiUpdate:
     """A stage's status update, as the event poller hands it to the app."""
-    return run_tui.TuiUpdate(
-        TuiStatusMessage(
-            type=TuiMessageType.STATUS,
-            stage=stage,
-            index=_STAGES.index(stage) + 1,
-            total=len(_STAGES),
-            status=status,
-            reason="",
-            elapsed=None,
-            run_id="run-1",
-        )
-    )
+    return status_update(stage, status, index=_STAGES.index(stage) + 1, total=len(_STAGES))
 
 
 def _helper_watch(status: WatchStatus, message: str) -> TuiWatchMessage:
@@ -232,16 +86,6 @@ async def _helper_mount_again(app: run_tui.PivotApp) -> None:
     await app.on_mount()
 
 
-async def _helper_wait_until(pilot: Pilot[None], done: Callable[[], bool], what: str) -> None:
-    """Let the app run until ``done()`` holds; fail, naming ``what``, if it does not hold
-    within ``_WAIT_SECONDS``."""
-    deadline = time.monotonic() + _WAIT_SECONDS
-    while not done():
-        if time.monotonic() > deadline:
-            pytest.fail(f"Timed out after {_WAIT_SECONDS} s waiting for {what}")
-        await pilot.pause(0.05)
-
-
 async def _helper_settle(app: run_tui.PivotApp, pilot: Pilot[None]) -> None:
     """Let the app finish mounting, including the ``stages`` query its mount sends."""
     await pilot.pause()
@@ -257,11 +101,6 @@ async def _helper_start_run(app: run_tui.PivotApp, pilot: Pilot[None], running: 
     for stage in running:
         app.post_message(_helper_status(stage, StageStatus.IN_PROGRESS))
     await pilot.pause()
-
-
-def _helper_prompting(app: run_tui.PivotApp) -> bool:
-    """Whether the app shows the prompt to kill the running stages."""
-    return isinstance(app.screen, confirm_dialog.ConfirmKillWorkersScreen)
 
 
 async def _helper_answer_quit_prompt(app: run_tui.PivotApp, pilot: Pilot[None], key: str) -> None:
@@ -334,7 +173,7 @@ async def test_confirming_quit_during_a_run_sends_cancel(
         sent_before = len(client.calls)
         await _helper_answer_quit_prompt(app, pilot, "y")
 
-        assert client.calls[sent_before:] == [_CANCEL, _DISCONNECT], (
+        assert client.calls[sent_before:] == [_CANCEL, _END_CALLS, _DISCONNECT], (
             "one cancel request, sent before the TUI closes its connection"
         )
         assert app.return_code == 0, "the TUI exits"
@@ -382,7 +221,7 @@ async def test_quit_with_no_running_stage_sends_nothing() -> None:
         sent_before = len(client.calls)
         await _helper_quit_with_no_stage_running(app, pilot)
 
-        assert client.calls[sent_before:] == [_DISCONNECT], (
+        assert client.calls[sent_before:] == [_END_CALLS, _DISCONNECT], (
             "no request: the TUI only closes its connection"
         )
         assert app.return_code == 0, "the TUI exits"
@@ -464,7 +303,9 @@ async def test_failed_cancel_still_exits_and_names_the_failure(
         sent_before = len(client.calls)
         await _helper_answer_quit_prompt(app, pilot, "y")
 
-        assert client.calls[sent_before:] == [_CANCEL, _DISCONNECT], "the TUI tries the cancel once"
+        assert client.calls[sent_before:] == [_CANCEL, _END_CALLS, _DISCONNECT], (
+            "the TUI tries the cancel once"
+        )
         assert app.return_code == 0, "the TUI exits although the cancel failed"
         assert app.exit_message == exit_message, "the exit message names the failure"
 

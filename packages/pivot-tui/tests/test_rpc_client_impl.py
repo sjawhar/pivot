@@ -8,19 +8,23 @@ from __future__ import annotations
 # pyright: reportAny=false
 # pyright: reportUnusedCallResult=false
 # pyright: reportUntypedFunctionDecorator=false
+import asyncio
 import contextlib
 import json
+import time
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.abc
 import pytest
 
+import pivot_tui_test_helpers as helpers
 from pivot_tui.rpc_client_impl import RpcError, RpcPivotClient, RpcProtocolError
-from pivot_tui.testing import FakeRpcServer
+from pivot_tui.testing import FakeRpcServer, socket_waits
 from pivot_tui_test_helpers import wait_for_socket as _wait_for_socket
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, AsyncIterator
     from pathlib import Path
 
     from anyio.abc import SocketListener
@@ -789,3 +793,163 @@ async def test_near_limit_message_with_early_newline_succeeds(tmp_path: Path) ->
         finally:
             await client.disconnect()
             tg.cancel_scope.cancel()
+
+
+@contextlib.asynccontextmanager
+async def _helper_ending_client(
+    path: Path,
+) -> AsyncIterator[tuple[FakeRpcServer, RpcPivotClient, socket_waits.SocketWaits]]:
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        server = FakeRpcServer()
+        client = RpcPivotClient()
+        with helpers.socket_watchdog(server, [client]):
+            await server.start(path)
+            await client.connect(path)
+            try:
+                yield server, client, waits
+            finally:
+                server.close_connections()
+                # Let a failed assertion's pending call observe EOF before closing its stream.
+                await anyio.sleep(0.01)
+                await client.disconnect()
+                await server.stop()
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_end_calls_ends_a_waiting_call_by_end_of_stream(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "end.sock") as (server, client, _waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            await anyio.wait_all_tasks_blocked()
+            client.end_calls()
+            with pytest.raises(anyio.EndOfStream):
+                await call
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_end_calls_lets_a_reply_already_on_the_socket_be_read(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "reply.sock") as (server, client, _waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            await anyio.wait_all_tasks_blocked()
+            assert server.release_held() == 1, "the reply must already be on the real socket"
+            client.end_calls()
+            assert (await call)["state"] == "idle", "end_calls discarded an already queued reply"
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_end_calls_with_half_a_reply_on_the_socket_ends_by_end_of_stream(
+    tmp_path: Path,
+) -> None:
+    async with _helper_ending_client(tmp_path / "half.sock") as (server, client, waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            held = server._held[0]
+            payload = held["payload"]
+            raw = held["connection"].extra(anyio.abc.SocketAttribute.raw_socket)
+            assert raw.send(payload[: len(payload) // 2]) > 0, (
+                "a partial real reply was not written"
+            )
+            await anyio.wait_all_tasks_blocked()
+            client.end_calls()
+            with pytest.raises(anyio.EndOfStream):
+                await call
+            assert any(e["data"] == payload[: len(payload) // 2] for e in waits.endings), (
+                "the client never consumed the half reply"
+            )
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_end_calls_makes_a_later_call_fail_at_once(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "later.sock") as (_server, client, _waits):
+        client.end_calls()
+        started = time.monotonic()
+        with pytest.raises(anyio.BrokenResourceError):
+            await client.status()
+        assert time.monotonic() - started < 0.2, "a later call waited for the RPC timeout"
+
+
+@pytest.mark.anyio
+async def test_end_calls_when_not_connected_does_nothing() -> None:
+    with anyio.fail_after(10):
+        client = RpcPivotClient()
+        client.end_calls()
+        await client.disconnect()
+        client.end_calls()
+
+
+@pytest.mark.anyio
+async def test_end_calls_twice_and_after_the_peer_closed_raises_nothing(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "twice.sock") as (server, client, _waits):
+        client.end_calls()
+        client.end_calls()
+        await client.disconnect()
+        client.end_calls()
+        await client.connect(tmp_path / "twice.sock")
+        await client.status()
+        server.close_connections()
+        client.end_calls()
+        client.end_calls()
+
+
+@pytest.mark.anyio
+async def test_disconnect_ends_a_waiting_call_by_end_of_stream_before_it_closes(
+    tmp_path: Path,
+) -> None:
+    async with _helper_ending_client(tmp_path / "disconnect.sock") as (server, client, _waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            await anyio.wait_all_tasks_blocked()
+            await client.disconnect()
+            with pytest.raises(anyio.EndOfStream):
+                await call
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_disconnect_closes_the_socket_also_when_it_is_cancelled(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "cancel-close.sock") as (_server, client, _waits):
+        conn = client._conn
+        lock = client._call_lock
+        assert conn is not None and lock is not None
+        raw = conn.extra(anyio.abc.SocketAttribute.raw_socket)
+        async with lock, anyio.create_task_group() as group:
+            group.start_soon(client.disconnect)
+            await anyio.sleep(0.05)
+            group.cancel_scope.cancel()
+        assert raw.fileno() == -1, "cancel of disconnect leaked its socket"
+
+
+@pytest.mark.anyio
+async def test_disconnect_closes_at_0_2_s_when_the_lock_is_held(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "lock-close.sock") as (_server, client, _waits):
+        conn = client._conn
+        lock = client._call_lock
+        assert conn is not None and lock is not None
+        raw = conn.extra(anyio.abc.SocketAttribute.raw_socket)
+        async with lock:
+            started = time.monotonic()
+            await client.disconnect()
+            elapsed = time.monotonic() - started
+        assert 0.19 <= elapsed < 0.5, f"disconnect's 0.2 s lock budget took {elapsed:.3f} s"
+        assert raw.fileno() == -1, "the lock budget ended without closing the socket"
