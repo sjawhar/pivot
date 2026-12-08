@@ -1150,10 +1150,7 @@ def test_an_earlier_library_on_the_start_path_imports_a_hidden_root_module(
     for args in (("repro",), ("run", _STAGE)):
         proc = helpers.run_pivot(sub, home, *args, extra_env=env)
         assert " would replace module " in proc.stderr, (
-            "expected the pre-start check's refusal; any other failure means the fixture failed "
-            + "before admission:\n"
-            + proc.stdout
-            + proc.stderr
+            "Expected a measured pre-start refusal. Command output:\n" + proc.stdout + proc.stderr
         )
         assert "argparse.py would replace module" not in proc.stderr, (
             "the earlier library argparse.py is the first argparse on the worker's startup path"
