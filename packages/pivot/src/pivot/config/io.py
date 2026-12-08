@@ -48,7 +48,8 @@ _MAPPING_FIELDS = tuple(
 
 
 class _ConfigRepresenter(ruamel.yaml.representer.RoundTripRepresenter):
-    """Write pairs as lists with aliases intact, leaving their changed kind to the read-back check."""
+    """Write pairs as lists with aliases intact, leaving their changed kind to the read-back
+    check."""
 
 
 _ConfigRepresenter.add_representer(config_files.Pairs, _ConfigRepresenter.represent_list)
@@ -369,8 +370,12 @@ def _remove_entry(mapping: dict[str, Any], key: str) -> bool:
     # ruamel's `CommentedMap.__delitem__` calls `update_key_value` on each mapping that merges
     # this one, which it lists in its private `_ref`, and `update_key_value` still indexes each
     # merge source as a tuple. Keep the delete's own bookkeeping, clear `_ref` around it, and leave
-    # those mappings to `_form_merge`.
-    referents = cast("list[ruamel.yaml.comments.CommentedMap]", mapping._ref)  # pyright: ignore[reportAttributeAccessIssue] - the stub leaves ruamel's private _ref out, as pyright reads a protected member a stub declares as public
+    # those mappings to `_form_merge`. The stub leaves ruamel's private `_ref` out, because
+    # pyright reads a protected member that a stub declares as public.
+    referents = cast(
+        "list[ruamel.yaml.comments.CommentedMap]",
+        mapping._ref,  # pyright: ignore[reportAttributeAccessIssue] - private ruamel member
+    )
     saved = referents[:]
     referents.clear()
     try:

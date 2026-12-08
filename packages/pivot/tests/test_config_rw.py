@@ -95,12 +95,18 @@ def test_parse_dotted_key_remotes() -> None:
         pytest.param(
             config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
             'duplicate key "***" at line 1',
-            id="remote-name-twice-under-remotes-of-a-mapping-a-list-of-the-top-level-s-merge-list-holds",
+            id=(
+                "remote-name-twice-under-remotes-of-a-mapping-"
+                "a-list-of-the-top-level-s-merge-list-holds"
+            ),
         ),
         pytest.param(
-            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_MERGE_LIST,
             'duplicate key "***" at line 1',
-            id="remote-name-twice-under-remotes-of-an-ordered-map-a-list-of-the-top-level-s-merge-list-holds",
+            id=(
+                "remote-name-twice-under-remotes-of-an-ordered-map-"
+                "a-list-of-the-top-level-s-merge-list-holds"
+            ),
         ),
         pytest.param(
             b"<<: [[{x: {remotes: {'a:b': 1, 'a:b': 2}}}]]\n",

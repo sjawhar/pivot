@@ -105,7 +105,7 @@ REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_A_MERGE_LIST = (
 REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST = (
     b"<<: [[{remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}]]\n"
 )
-REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST = (
+REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_MERGE_LIST = (
     b"<<: [[!!omap [{remotes: {'u:pw@h': s3://good/x, 'u:pw@h': s3://good/y}}]]]\n"
 )
 REMOTE_NAME_TWICE_MERGED_INTO_AN_ORDERED_MAP_AT_REMOTES = (

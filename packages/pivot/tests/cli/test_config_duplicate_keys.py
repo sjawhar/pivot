@@ -77,7 +77,10 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_THROUGH_A_MERGE,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-under-remotes-a-merge-key-gives-the-top-level-in-the-global-file",
+            id=(
+                "masked-remote-name-under-remotes-a-merge-key-gives-the-top-level-"
+                "in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
@@ -112,7 +115,10 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-gives-it-in-the-global-file",
+            id=(
+                "masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-gives-it-"
+                "in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
@@ -126,7 +132,10 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_REMOTES_BY_AN_ALIAS,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-names-by-an-alias-in-the-global-file",
+            id=(
+                "masked-remote-name-in-a-mapping-a-merge-key-inside-remotes-names-by-an-alias-"
+                "in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
@@ -518,7 +527,10 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_MERGED_INTO_REMOTES,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-in-an-ordered-map-a-merge-key-inside-remotes-names-in-the-global-file",
+            id=(
+                "masked-remote-name-in-an-ordered-map-a-merge-key-inside-remotes-names-"
+                "in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
@@ -546,28 +558,40 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-under-remotes-of-a-mapping-a-list-of-the-top-level-s-merge-list-holds",
+            id=(
+                "masked-remote-name-under-remotes-of-a-mapping-"
+                "a-list-of-the-top-level-s-merge-list-holds"
+            ),
         ),
         pytest.param(
             "global",
             config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-under-remotes-of-a-mapping-a-list-of-the-top-level-s-merge-list-holds-in-the-global-file",
+            id=(
+                "masked-remote-name-under-remotes-of-a-mapping-"
+                "a-list-of-the-top-level-s-merge-list-holds-in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
-            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_MERGE_LIST,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-under-remotes-of-an-ordered-map-a-list-of-the-top-level-s-merge-list-holds",
+            id=(
+                "masked-remote-name-under-remotes-of-an-ordered-map-"
+                "a-list-of-the-top-level-s-merge-list-holds"
+            ),
         ),
         pytest.param(
             "global",
-            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_LEVEL_S_MERGE_LIST,
+            config_file_cases.REMOTE_NAME_TWICE_IN_AN_ORDERED_MAP_IN_A_LIST_OF_THE_TOP_MERGE_LIST,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-under-remotes-of-an-ordered-map-a-list-of-the-top-level-s-merge-list-holds-in-the-global-file",
+            id=(
+                "masked-remote-name-under-remotes-of-an-ordered-map-"
+                "a-list-of-the-top-level-s-merge-list-holds-in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
@@ -581,7 +605,10 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_MERGED_INTO_AN_ORDERED_MAP_AT_REMOTES,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-in-a-mapping-an-entry-of-an-ordered-map-at-remotes-merges-in-the-global-file",
+            id=(
+                "masked-remote-name-in-a-mapping-an-entry-of-an-ordered-map-at-remotes-merges-"
+                "in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
@@ -595,7 +622,10 @@ _ALIAS_KEY_OF_A_KEY_OF_ITS_MAPPING = b"foo:\n  &key a: 1\n  ? *key\n  : 2\n"
             config_file_cases.REMOTE_NAME_TWICE_IN_A_LIST_OF_A_LIST_AT_REMOTES,
             'duplicate key "***" at line 1',
             ("pw",),
-            id="masked-remote-name-in-a-mapping-a-list-of-a-list-at-remotes-holds-in-the-global-file",
+            id=(
+                "masked-remote-name-in-a-mapping-a-list-of-a-list-at-remotes-holds-"
+                "in-the-global-file"
+            ),
         ),
         pytest.param(
             "local",
