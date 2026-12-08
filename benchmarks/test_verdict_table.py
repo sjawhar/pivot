@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 import pytest
 
 import compare
+import historical_interval
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -32,7 +33,6 @@ _COLD = "multi/pipeline/cold"
 _COLD_CPU = f"{_COLD} cpu_s"
 # Run 40398791765, job bench (multi): both attempts measured the same two builds. Under the rule of
 # e1d6d49, attempt 1 reported multi/pipeline/cold cpu_s and attempt 2 passed.
-_RUN = 40398791765
 _ATTEMPT_1_JOB = 121839456956
 _ATTEMPT_2_JOB = 121873437875
 # The fixture that rows 5 to 7 scale: the multi job of run 39422515292 attempt 3, which was, of the
@@ -79,13 +79,14 @@ class _Inputs(TypedDict):
 class _Verdicts(TypedDict):
     """compare.py exits `exit_code` and prints one line per scenario and metric.
 
-    The lines that `regressed` names read REGRESSION and every other line reads ok; each line that
-    `shows` names holds its text. A line is named by its scenario and metric.
+    The lines that `regressed` names read REGRESSION, those in `unresolved` read UNRESOLVED,
+    and every other line reads ok; `shows` holds text to find by scenario and metric.
     """
 
     kind: Literal["verdicts"]
     exit_code: int
     regressed: tuple[str, ...]
+    unresolved: tuple[str, ...]
     shows: dict[str, str]
 
 
@@ -109,6 +110,14 @@ class _RuleOfE1d6d49(TypedDict):
 
     kind: Literal["rule of e1d6d49"]
     limit_pct: float
+
+
+class _HistoricalVerdicts(TypedDict):
+    """The original 84372e2 rule's verdicts on the recorded pair."""
+
+    kind: Literal["historical verdicts"]
+    exit_code: int
+    regressed: tuple[str, ...]
 
 
 _CALIBRATION_PATH = _BENCHMARKS / "calibration.json"
@@ -222,6 +231,18 @@ def _helper_scale_cold_cpu(factor: float, inputs: _Inputs) -> None:
     _helper_write_rows(inputs["head"], rows)
 
 
+def _helper_localized_slowdown(metric: _Metric, inputs: _Inputs) -> None:
+    """Slow one touch metric while both edit metrics improve on the same-build control."""
+    rows = _helper_load_rows(inputs["head"])
+    for row in rows:
+        if row["scenario"] == "multi/task/touch":
+            row[metric] *= 1.03
+        elif row["scenario"] == "multi/task/edit":
+            row["wall_s"] /= 1.03
+            row["cpu_s"] /= 1.03
+    _helper_write_rows(inputs["head"], rows)
+
+
 def _helper_remove(side: _Side, inputs: _Inputs) -> None:
     inputs[side].unlink()
 
@@ -263,13 +284,52 @@ def _helper_drop_cold_limit(inputs: _Inputs) -> None:
     inputs["threshold"].write_text(json.dumps(limits))
 
 
-_ALL_OK = _Verdicts(kind="verdicts", exit_code=0, regressed=(), shows={})
-_COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_CPU,), shows={})
+_ALL_OK = _Verdicts(kind="verdicts", exit_code=0, regressed=(), unresolved=(), shows={})
+_COLD_CPU_REGRESSED = _Verdicts(
+    kind="verdicts", exit_code=1, regressed=(_COLD_CPU,), unresolved=(), shows={}
+)
 
 
 @pytest.mark.parametrize(
     ("job", "edit", "expected"),
     [
+        pytest.param(
+            _RECORDED_JOB,
+            _helper_keep,
+            _HistoricalVerdicts(
+                kind="historical verdicts",
+                exit_code=1,
+                regressed=("multi/task/touch wall_s", "multi/task/touch cpu_s"),
+            ),
+            id="historical-recorded-multi",
+        ),
+        pytest.param(
+            _RECORDED_JOB,
+            _helper_keep,
+            _Verdicts(
+                kind="verdicts",
+                exit_code=0,
+                regressed=(),
+                unresolved=("multi/task/touch wall_s", "multi/task/touch cpu_s"),
+                shows={},
+            ),
+            id="dependent-recorded-multi",
+        ),
+        *(
+            pytest.param(
+                145706663127,
+                functools.partial(_helper_localized_slowdown, metric),
+                _Verdicts(
+                    kind="verdicts",
+                    exit_code=1,
+                    regressed=(f"multi/task/touch {metric}",),
+                    unresolved=(),
+                    shows={},
+                ),
+                id=f"localized-{metric.removesuffix('_s')}-with-improvement",
+            )
+            for metric, _ in _METRICS
+        ),
         pytest.param(
             _ATTEMPT_1_JOB,
             _helper_keep,
@@ -277,6 +337,7 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
                 kind="verdicts",
                 exit_code=0,
                 regressed=(),
+                unresolved=(),
                 shows={_COLD_CPU: "median per-rep ratio +0.8%"},
             ),
             id="row-1",
@@ -306,7 +367,7 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
             id="row-5",
         ),
         # The fixture's own median per-rep ratio is +0.075%, so a head scaled by 1 + L/100 has a
-        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.66%: REGRESSION.
+        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.46%: REGRESSION.
         pytest.param(
             _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + _LIMIT_PCT / 100),
@@ -399,7 +460,7 @@ def test_verdict_table(
     capsys: pytest.CaptureFixture[str],
     job: int,
     edit: Callable[[_Inputs], None],
-    expected: _Verdicts | _Refusal | _RuleOfE1d6d49,
+    expected: _Verdicts | _Refusal | _RuleOfE1d6d49 | _HistoricalVerdicts,
 ) -> None:
     inputs = _helper_unpack(tmp_path, job)
     edit(inputs)
@@ -410,7 +471,28 @@ def test_verdict_table(
         assert statistics.median(head) > statistics.median(base) * (
             1 + expected["limit_pct"] / 100
         ), "the head's median must be above the base's by more than the limit of e1d6d49"
-        assert compare.ratio_interval(base, head)[0] > 1, "the paired interval must lie above 1"
+        assert historical_interval.ratio_interval(base, head)[0] > 1, (
+            "the historical paired interval must lie above 1"
+        )
+        return
+
+    if expected["kind"] == "historical verdicts":
+        base, head = _helper_read(inputs["base"]), _helper_read(inputs["head"])
+        limits = json.loads(inputs["threshold"].read_text())
+        verdicts = dict[str, str]()
+        for scenario in sorted(base):
+            for metric, key in _METRICS:
+                base_values, head_values = base[scenario][metric], head[scenario][metric]
+                low, _ = historical_interval.ratio_interval(base_values, head_values)
+                regressed = (
+                    compare.median_ratio(base_values, head_values) > 1 + limits[scenario][key] / 100
+                    and low > 1
+                )
+                verdicts[f"{scenario} {metric}"] = "REGRESSION" if regressed else "ok"
+        assert verdicts == dict.fromkeys(verdicts, "ok") | dict.fromkeys(
+            expected["regressed"], "REGRESSION"
+        ), verdicts
+        assert int("REGRESSION" in verdicts.values()) == expected["exit_code"], verdicts
         return
 
     exit_code = compare.main(
@@ -435,8 +517,10 @@ def test_verdict_table(
     )
     by_name = {_helper_line_name(line): line for line in lines}
     verdicts = {name: line.split()[0] for name, line in by_name.items()}
-    assert verdicts == dict.fromkeys(by_name, "ok") | dict.fromkeys(
-        expected["regressed"], "REGRESSION"
+    assert verdicts == (
+        dict.fromkeys(by_name, "ok")
+        | dict.fromkeys(expected["regressed"], "REGRESSION")
+        | dict.fromkeys(expected["unresolved"], "UNRESOLVED")
     ), out
     for name, text in expected["shows"].items():
         assert text in by_name[name], by_name[name]
@@ -536,10 +620,11 @@ def test_fixture_inventory_matches_the_readme(tmp_path: pathlib.Path) -> None:
 
 
 def test_gate_compares_the_statistic_calibration_records(tmp_path: pathlib.Path) -> None:
-    inputs = _helper_unpack(tmp_path, _ATTEMPT_1_JOB)
+    inputs = _helper_unpack(tmp_path, _SCALED_JOB)
+    _helper_scale_cold_cpu(1.03, inputs)
     recorded_path = tmp_path / "calibration.json"
-    # Not an A/A sample: --write-calibration needs a sample number, and 0 names none.
-    sample = ["0", str(_RUN), "1", str(_ATTEMPT_1_JOB), str(inputs["base"]), str(inputs["head"])]
+    # Sample 0 marks this scaled, non-A/A pair; its source is run 39422515292 attempt 3.
+    sample = ["0", "39422515292", "3", str(_SCALED_JOB), str(inputs["base"]), str(inputs["head"])]
     assert compare.main(["--write-calibration", str(recorded_path), "--sample", *sample]) == 0
     recorded: list[_CalibrationEntry] = json.loads(recorded_path.read_text())["samples"]
     limits = json.loads(_THRESHOLD.read_text())
@@ -558,13 +643,12 @@ def test_gate_compares_the_statistic_calibration_records(tmp_path: pathlib.Path)
         "the gate must test the statistic that calibration.json records for each limit"
     )
 
-    # Row 1's interval lies above 1, so the limit alone decides, and the verdict turns on the
-    # recorded change: the change between the two medians (+2.25%) would exceed both limits.
+    # The scaled cold CPU interval lies above 1, so only the limit decides.
     change = recorded[0]["changes"][_COLD]["cpu_pct"]
     cold_base, cold_head = base[_COLD]["cpu_s"], head[_COLD]["cpu_s"]
-    assert compare.judge(cold_base, cold_head, change - 1e-6)["regressed"] is True, (
-        f"a limit just under the recorded change of {change}% must report a regression"
-    )
-    assert compare.judge(cold_base, cold_head, change + 1e-6)["regressed"] is False, (
+    assert compare.judge(cold_base, cold_head, change - 1e-6)["outcome"] is (
+        compare.Outcome.REGRESSION
+    ), f"a limit just under the recorded change of {change}% must report a regression"
+    assert compare.judge(cold_base, cold_head, change + 1e-6)["outcome"] is (compare.Outcome.OK), (
         f"a limit just over the recorded change of {change}% must pass"
     )
