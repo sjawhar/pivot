@@ -1,11 +1,3 @@
-r"""``pivot_tui.markup.content`` shows each value as given in Pivot's own Textual markup.
-
-Each row of ``markup_rows`` runs at each of its places, in a template of Pivot's markup that holds
-the value as the variable ``$v``, and each test reads back the text and styles Textual draws for
-the content. Each character of the value shows, none added or dropped and none read as a tag or
-as a template variable, in the value's style, and Pivot's own parts after it show in theirs.
-"""
-
 from __future__ import annotations
 
 import dataclasses

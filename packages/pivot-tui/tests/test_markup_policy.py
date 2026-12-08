@@ -1,19 +1,3 @@
-"""No module of pivot-tui's source uses ``display.escape_markup``, and no notification reads a
-text it builds as markup.
-
-The escape writes a text for Rich's markup, and none of the TUI's three readers shows every
-escaped text as given: Rich reads a run of backslashes at the end of the text by what stands
-after it (another number of backslashes prints before a closing tag, or the tag shows as text),
-Textual's markup has a rule of its own (a ``[`` after a backslash is never a tag, and ``[A]`` is
-one), and the window title reads no markup, so the escape's backslashes show. Each text must
-reach its reader as text the reader does not parse: a ``rich.text.Text``, a Textual markup
-variable, or the text itself.
-
-A notification reads its text as Textual's markup unless it passes ``markup=False``, so a
-notification whose text is not a ``str`` constant, and holds a stage name, a count or a
-server's error text, must pass it.
-"""
-
 from __future__ import annotations
 
 import ast

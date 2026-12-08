@@ -1,13 +1,3 @@
-r"""No module of pivot's source uses ``display.escape_markup``.
-
-The escape writes a text for Rich's markup, and Rich reads the escaped text by what stands after
-it in the markup line: a run of backslashes at the end of the text prints another number of
-backslashes before a closing tag, or makes the closing tag print as text. ``\[`` loses its
-backslash, and ``:smile:`` prints an emoji. Each text must reach Rich as styled text that Rich
-does not parse,
-or as plain text in a line printed with ``markup=False``.
-"""
-
 from __future__ import annotations
 
 import ast

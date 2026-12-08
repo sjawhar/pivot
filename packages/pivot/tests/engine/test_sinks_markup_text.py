@@ -1,17 +1,3 @@
-r"""Each console path prints a stage's or a user's text as given, and the style after it applies.
-
-Each character of the text prints, none added or dropped and none read as a tag or as an emoji
-code, in the style of its line, and Pivot's own words after it print in theirs. Each path runs
-the rows of ``rich_text_rows`` at the place where it puts its text: before its line's style
-closes, or at the end of the line. The expansion and removal lines name stages, templates and
-instances: they run the empty name, ``x``, a name that holds each of ``_ @ . / -``, and two
-texts no name can hold, ``a\[b`` and ``:smile: ok``. Both lines keep Rich's highlighter, which
-prints a bracket in bold.
-
-Each case runs on both console sinks, driven by ``console_test_helpers``, and reads back
-what the console printed: its text and the SGR parameters of each run.
-"""
-
 from __future__ import annotations
 
 import dataclasses

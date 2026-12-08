@@ -1,16 +1,3 @@
-r"""The texts pivot-tui's markup tests run, and the text each reader must show for each.
-
-A row is a text a stage, a user, a server or a data file can give, the text the TUI must show
-for it, and the places it stands at: ``end`` (nothing after it), ``close`` (a style closes right
-after it), ``open`` (a styled text starts right after it) and ``inside`` (it is inside a style,
-with Pivot's words on both sides). Each character of the text shows, none added or dropped and
-none read as a tag or as an emoji code. "As given" is the text after ``display.escape_control``,
-which shows each control character as ``\xNN`` text, so rows 19, 20 and 27 show theirs that way,
-except that a notification keeps a line break (``Row.notified``).
-
-Rows 22 to 25 are limits of single surfaces: each surface test takes its own.
-"""
-
 from __future__ import annotations
 
 import dataclasses

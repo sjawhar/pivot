@@ -1,19 +1,3 @@
-"""The stage log shows a stage's line and name as given, and the style after it applies.
-
-Each character of the text shows, none added or dropped and none read as a tag or as an emoji
-code, and the log's own styles stay: the dim timestamp, the line's level or stderr colour, and a
-search's highlight. Each path that writes a line runs the rows of ``markup_rows`` at the places
-where it puts the text: at the end of a line with no level (``out <text>``), before the closing
-style of a line with a level (``WARNING: <text>``) or of a line on stderr (``err <text>``), and,
-in a search, before, as, and after the match. The message of a stage with no log yet runs the
-names of ``markup_rows.RICH_NAMES``.
-
-Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
-line that arrives (``add_log``), a stage the person selects (``set_stage``), a search
-(``apply_search``) and its next match (``next_match``), and reads back the segments of each line
-the log shows, as ``test_logs_long_lines`` does.
-"""
-
 from __future__ import annotations
 
 import dataclasses
