@@ -9,7 +9,7 @@ import click
 from click.shell_completion import CompletionItem
 
 from pivot import state_dir as state_dir_mod
-from pivot.config.models import CONFIG_KEY_DESCRIPTIONS, VALID_REMOTE_NAME
+from pivot.config import models as config_models
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def _get_config_keys() -> dict[str, str]:
     """Get all valid config keys with descriptions, including dynamic remotes."""
     from pivot import config_files
 
-    keys = dict(CONFIG_KEY_DESCRIPTIONS)
+    keys = dict(config_models.CONFIG_KEY_DESCRIPTIONS)
 
     # Add remotes from config files, each read as YAML 1.2 as `config set` writes it; a file
     # that cannot be read or used drops only its own remotes.
@@ -46,7 +46,10 @@ def _get_config_keys() -> dict[str, str]:
             remotes: object = data.get("remotes")
             if isinstance(remotes, dict):
                 for remote_name in cast("dict[str, Any]", remotes):
-                    if isinstance(remote_name, str) and VALID_REMOTE_NAME.match(remote_name):  # pyright: ignore[reportUnnecessaryIsInstance] - YAML can parse non-string keys
+                    if (
+                        isinstance(remote_name, str)  # pyright: ignore[reportUnnecessaryIsInstance] - YAML can parse non-string keys
+                        and config_models.remote_name_error(remote_name) is None
+                    ):
                         keys[f"remotes.{remote_name}"] = f"Remote '{remote_name}'"
         except Exception:
             logger.debug("Config completion: failed to load %s", path, exc_info=True)

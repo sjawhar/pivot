@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import pathlib
+import sys
+import unicodedata
 
 import pytest
 
@@ -235,3 +237,18 @@ def test_policy_structure() -> None:
     """Policies should have required fields."""
     for path_type, policy in path_policy.POLICIES.items():
         assert "allow_absolute" in policy, f"{path_type} missing allow_absolute"
+
+
+# --- has_control_character tests ---
+
+
+def test_has_control_character_is_unicode_category_cc() -> None:
+    """The lock's file-name rule warns for exactly Unicode category Cc (C0, DEL and C1), over
+    every code point: a character that reorders or breaks a line, which the display escapes, is
+    part of a file name it records without a warning."""
+    differ = [
+        code
+        for code in range(sys.maxunicode + 1)
+        if path_policy.has_control_character(chr(code)) != (unicodedata.category(chr(code)) == "Cc")
+    ]
+    assert differ == [], [f"U+{code:04X}" for code in differ]

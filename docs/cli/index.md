@@ -68,8 +68,11 @@ All commands support:
 - **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
   file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
   character as visible text (`\x1b`), tab and newline included, so one value stays on one line
-  and a crafted repository cannot drive the terminal. `--json` output is unchanged: JSON escapes
-  these characters itself.
+  and a crafted repository cannot drive the terminal. Control characters here are C0 (U+0000
+  to U+001F), DEL (U+007F), C1 (U+0080 to U+009F), and the 11 Unicode layout characters U+202A
+  to U+202E, U+2066 to U+2069, U+2028 and U+2029. A code point below 0x100 prints as `\xNN`;
+  the others print as `\uNNNN` with lower-case hexadecimal digits (`\u202e` for U+202E).
+  `--json` output is unchanged: JSON escapes these characters itself.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -1003,6 +1006,14 @@ pivot fetch [TARGETS...] [OPTIONS]
 
 Import a stage output from another Pivot repository.
 
+Import reads only the source config's default remote and `core.state_dir`, refuses a default
+remote URL that is not text by its kind, and ignores a non-null `core.state_dir` that is not
+text with a warning that names its kind.
+
+Import accepts text URLs written with YAML anchors, aliases, or block scalars that strip their
+final newline (`|-`, `>-`). It records them as plain text in the `.pvt` sidecar without changing
+their URL content.
+
 ```bash
 pivot import REPO_URL ARTIFACT --out PATH [OPTIONS]
 ```
@@ -1122,12 +1133,14 @@ value, shows only its kind, never its contents: `null`, `a boolean`, `an integer
 `a list`, `a mapping`, `a set`, `a tagged value` (a YAML scalar under a tag YAML does not define), or
 `a value of type <type>`. Only an `s3://` bucket part in S3's access point ARN form allows `:`
 (see [Remote Storage](../guides/remote-storage.md#configure-a-remote)).
+Pivot checks each remote name against its whole text, so a name with a final newline is refused.
+A remote URL holding any control character is refused as a URL Pivot cannot parse.
 A refused remote name shows as written only when it holds no `@`, `:`, `/` or control character
-(C0, DEL or C1). Any other refused name shows as `***`: in the dotted key (`remotes.***`) and the
-rule of a merged-config refusal, and as `'***'` in a `config set remotes.<name>` refusal. The
-`Unknown config key` errors from `config get` and `config unset` use the same plain `remotes.***`
-mask and still exit 1. Harmless invalid names such as `my.remote!`, `bad name` and `[key]` remain
-visible.
+(as defined under [Global Options](#global-options)). Any other refused name shows as `***`: in
+the dotted key (`remotes.***`) and the rule of a merged-config refusal, and as `'***'` in a
+`config set remotes.<name>` refusal. The `Unknown config key` errors from `config get` and
+`config unset` use the same plain `remotes.***` mask and still exit 1. Harmless invalid names
+such as `my.remote!`, `bad name` and `[key]` remain visible.
 A `cache.dir` that holds a NUL byte is a value the model refuses, since no command
 can use it. Pivot reads and writes each config file as UTF-8, whatever the
 codec of the locale. A config file that holds a byte that is not UTF-8 fails each command that
