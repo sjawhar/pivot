@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import pathlib
+from typing import TYPE_CHECKING
 
 import pytest
 
 from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
 
 
 @pytest.mark.parametrize("scope", ["local", "global"])
