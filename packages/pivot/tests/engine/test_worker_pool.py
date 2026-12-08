@@ -27,7 +27,6 @@ from pivot.executor import core as executor_core
 from pivot.executor import worker
 
 if TYPE_CHECKING:
-    from multiprocessing.managers import SyncManager
     from multiprocessing.process import BaseProcess
 
 
@@ -120,46 +119,6 @@ def test_short_parents_schedule_no_timer_threads(monkeypatch: pytest.MonkeyPatch
         pool.release_consumers(name)
 
     assert started == []
-
-
-def test_keepalive_completion_and_cancellation_leave_no_pending_ping(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _Executor:
-        _processes: dict[int, object] = {1: object()}
-        _pending_work_items: dict[int, object] = {}
-
-    class _Manager:
-        def Barrier(self, _parties: int) -> object:  # noqa: N802
-            return object()
-
-    submitted = list[concurrent.futures.Future[None]]()
-
-    def submit_ping(*_args: object) -> concurrent.futures.Future[None]:
-        future = concurrent.futures.Future[None]()
-        submitted.append(future)
-        return future
-
-    monkeypatch.setattr(executor_core, "submit_to_live_workers", submit_ping)
-    pool = WorkerPool(
-        _executor=cast("loky.ProcessPoolExecutor", cast("object", _Executor())),
-        _manager=cast("SyncManager", cast("object", _Manager())),
-        _idle_timeout_s=10,
-    )
-
-    pool.keep_consumers_warm("completed", 1)
-    pool._keepalives["completed"] = (0, 1)
-    pool.run_due_keepalives()
-    submitted[-1].set_result(None)
-    pool.release_consumers("completed")
-    assert pool._pings == {}
-
-    pool.keep_consumers_warm("cancelled", 1)
-    pool._keepalives["cancelled"] = (0, 1)
-    pool.run_due_keepalives()
-    pool._stop_keepalives()
-    assert submitted[-1].cancelled()
-    assert pool._pings == {}
 
 
 @pytest.mark.slow

@@ -416,6 +416,7 @@ def test_confirmed_tui_quit_stops_running_stages_and_waits(
     assert done.live_workers == [], f"a worker outlived the command:\n{done.text()}"
     assert done.stderr_lines().count(_EXIT_MESSAGE) == 1, done.text()
     assert [line for line in done.stdout_lines() if line in never_printed] == [], done.text()
+    assert b"Exception in callback" not in done.stderr, done.text()
 
 
 @pytest.mark.parametrize("command", _COMMANDS)
@@ -435,6 +436,7 @@ def test_confirmed_tui_quit_ends_as_ctrl_c_does(tmp_path: pathlib.Path, command:
     )
     assert done.stderr_lines().count(_EXIT_MESSAGE) == 1, done.text()
     assert ending.returncode == plain.returncode, done.text()
+    assert b"Exception in callback" not in done.stderr, done.text()
 
 
 def test_confirmed_quit_after_the_last_stage_ended_still_ends_as_ctrl_c_does(
@@ -715,6 +717,7 @@ def test_ctrl_c_while_the_command_waits_stops_the_stages_and_ends_as_ctrl_c_does
     assert ending.stdout == plain.stdout, done.text()
     assert ending.stderr.endswith(plain.stderr), f"expected {plain.stderr!r}:\n{done.text()}"
     assert ending.returncode == plain.returncode, done.text()
+    assert b"Exception in callback" not in done.stderr, done.text()
 
 
 def test_ctrl_c_while_the_command_waits_on_the_poller_stops_the_stages(

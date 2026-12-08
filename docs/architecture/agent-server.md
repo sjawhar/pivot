@@ -14,11 +14,27 @@ When running in watch mode with the TUI, Pivot starts an Agent Server that expos
 
 **Security:** Socket permissions `0o600` (owner-only read/write)
 
-**Connections:** A client can keep a connection open for as long as it needs it. The server never closes a connection because its client is silent. It closes a connection only in these three cases:
+**Connections:** A client can keep a connection open for as long as it needs it. There is no normal receive idle timeout: the server never closes a connection because its client is silent. It closes a connection only in these three cases:
 
 1. The client closes its end. A client process that dies closes its end too, because the kernel closes its socket.
 2. A message breaks the framing: 1 MiB (1,048,576 bytes) arrives with no newline. The server sends error `-32600` "Request too large" with `"id": null`, then closes the connection.
-3. The server stops.
+3. The server stops. The client reads an end of stream, possibly after bytes already sent. A request the server has not answered gets no reply. With successful cleanup, a new connection queued at the stop also reads an end of stream, not a reset. Cleanup failures and the drain's limits can leave some queued connections unaccepted, as described below.
+
+At a stop, the server ends socket waits by readiness, not cancellation. An explicit wake ends the listener's readiness wait. Shutting down each connection's socket ends a waiting receive by an end of stream. It ends a waiting send by a broken pipe. Each socket wait is shielded from the stop's cancellation. Request handling that waits on no socket remains cancellable.
+
+Before draining queued connections, the server removes its socket pathname while the listener remains open. It checks the bound socket's device and inode with `lstat`. A replacement socket or symbolic link remains untouched. Successful removal stops new clients that connect by that pathname. A hard link to the socket, or a symbolic link to the socket after a rename, still reaches the listener.
+
+While serving, the server keeps one separately opened `/dev/null` descriptor in reserve. It closes that reserve before accepting queued connections serially. For each accepted connection, it shuts down the socket, reads the queued bytes, then closes it. Queued clients read EOF after any bytes already sent. Startup failures and other exits also close the reserve.
+
+Closing the reserve releases one descriptor slot and one file-table entry. Another allocation can take that capacity before an accept. If reserve allocation fails at startup, the server preserves that error and publishes no readiness.
+
+Cleanup never raises an `OSError`. If path lookup or removal fails, cleanup logs one warning and still attempts the drain. Every drain has two limits, also after a successful removal. It accepts at most the listener's backlog plus one connection (65,537), which is the most that a queue holds when no client refills it. It checks a 0.25 s deadline between nonblocking accepts. These limits keep clients that refill the backlog through another path to the socket from extending shutdown. The deadline can also end the drain of a backlog too large to drain in 0.25 s. When a limit ends the drain while connections remain queued, cleanup logs one warning.
+
+A pathname that cleanup cannot remove can remain after the listener closes.
+
+If an accept still fails with `EMFILE`, `ENFILE` or another `OSError`, the drain stops without retrying. Cleanup logs at most one warning, even when more than one cleanup operation fails or a limit also ends the drain. A normal stop remains successful. An exception or cancellation already in progress remains unchanged. Only clients left unaccepted by a cleanup failure or a drain limit may receive a reset.
+
+The server ends within 2 s of the stop. A `commit`, `diff_output` or `explain` already running in a worker thread is the exception. The server waits for that thread, then ends within 2 s of the thread's end, without sending a reply. A 2 s backstop starts only at the stop. It cancels a socket wait only if a defect left it pending. It is not an idle timeout during normal serving.
 
 A request that the server cannot answer because of an error inside the server gets error `-32603` "Internal error" with its `id`, and the server logs the error. A line that the server cannot read as JSON gets error `-32700` "Parse error". In both cases the connection stays open (see [Error Codes](#error-codes)).
 
@@ -26,7 +42,7 @@ The server reads the lines of one connection one at a time, and it answers each 
 
 When the server cannot accept a connection (for example, the process has no free file descriptor: `EMFILE` or `ENFILE`), it waits 0.1 s and tries again. It logs the first failure as a warning. It logs each next failure at debug level, until an accept succeeds. The server does not stop, and its socket stays open, so it accepts the connections that come later once a file descriptor is free. The connection whose accept failed can be reset, depending on the kernel. So when a connection ends before its client gets a reply, the client connects again.
 
-**One server for each socket:** Each command that serves the socket first connects to it, for at most 1 s. When a server answers, or when the connect does not finish in 1 s, the command exits 1 before it starts a worker or the TUI. Its message names the socket path, relative to the project root when the path is inside the project: `A server already listens on .pivot/agent.sock. Stop it, or remove .pivot/agent.sock if no server runs.` The first server keeps its socket and its clients. When no server listens on the socket file (a stale socket, for example after a SIGKILL), the new server removes the file and starts. It also removes a regular file, a FIFO or a symbolic link at the path. A directory at the path, or a socket that refuses the connect for lack of access, also makes the command exit 1.
+**One server for each socket:** Each command that serves the socket first probes it with an owned nonblocking UNIX socket. A completed connect or one that would block because the listener's backlog is full makes the command exit 1 before it starts a worker or the TUI. The probe waits on nothing, so a stop during startup cancels no socket wait. Its message names the socket path, relative to the project root when the path is inside the project: `A server already listens on .pivot/agent.sock. Stop it, or remove .pivot/agent.sock if no server runs.` The first server keeps its socket and its clients. The probe uses the same short directory address for long paths as the listener does. When no server listens on the socket file (a stale socket, for example after a SIGKILL), the new server removes the file and starts. It also removes a regular file, a FIFO or a symbolic link at the path. A directory at the path, or a socket that refuses the connect for lack of access, also makes the command exit 1.
 
 Example request:
 

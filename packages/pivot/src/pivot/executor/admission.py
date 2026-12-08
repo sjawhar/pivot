@@ -1,16 +1,3 @@
-"""The check Pivot makes before it starts its child processes (the manager, the workers and the
-resource trackers): no top-level module or package of the project root or the working directory
-may take the place of a library module that a child imports (`refuse_hidden_dependencies`).
-
-A file or folder of either that has the name of a library module is a suspect. Each kind of child
-(`ChildModules`; Pivot's are `core.CHILD_MODULES`) is probed in a new interpreter, started with
-the flags and environment its launcher gives it, which imports what that child imports on its
-start path and later on its worker path and reports what each import selected
-(`_CHILD_PROBE_PROGRAM`). A suspect is refused when a child would import it in place of the
-library module; every suspect is refused when a probe, or the read of a child's environment,
-fails.
-"""
-
 from __future__ import annotations
 
 import ast

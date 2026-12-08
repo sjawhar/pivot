@@ -5,7 +5,9 @@ Coding conventions and patterns for Pivot development.
 ## General Rules
 
 - **Type hints everywhere** - All functions must have type hints
-- **100 character line limit** - Enforced by ruff
+- **100 character line limit** - `ruff format` wraps code at 100 characters.
+  It does not wrap strings, docstrings or comments. The linter ignores E501.
+  Keep those within 100 characters by hand.
 - **One-line docstrings** - Skip Args/Returns if type hints make it obvious
 - **Comments explain WHY** - Not WHAT the code does
 

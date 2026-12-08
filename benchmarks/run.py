@@ -3,6 +3,8 @@
 Usage: run.py --project NAME --variant NAME=PATH_TO_PIVOT [--variant ...] [--reps 6]
               --work DIR --out-dir DIR
 
+Comparison mode in compare.py needs --reps 48 or more; the default is measurement-only.
+
 A scenario is a project, a scope (gen.Scope) and a Kind: every project times `pivot repro` cold,
 warm, touch and edit; chain-100 and chain-1000 also time `pivot status`, `pivot verify` and
 `pivot repro --dry-run`.

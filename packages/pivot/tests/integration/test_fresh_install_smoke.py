@@ -331,7 +331,11 @@ def test_fresh_wheel_watch_reload_replaces_workers_within_the_cap(
         previous = _live_workers(watch)
         assert previous, "the first run left no warm worker to replace"
         for generation in (1, 2):
-            pipeline_file.write_text(_WATCH_PIPELINE.format(generation=generation, cap=_WATCH_CAP))
+            helpers.publish_file(
+                pipeline_file,
+                _WATCH_PIPELINE.format(generation=generation, cap=_WATCH_CAP),
+                staging=tmp_path,
+            )
 
             def reloaded(generation: int = generation) -> bool:
                 nonlocal peak
