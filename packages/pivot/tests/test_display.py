@@ -1,17 +1,23 @@
-"""Unit tests for pivot.display: URL redaction, control escaping, strict JSON."""
+"""Unit tests for pivot.display: URL redaction, control escaping, Rich text, strict JSON."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import pathlib
+import subprocess
 import sys
+import time
 from typing import TYPE_CHECKING
 
+import hypothesis
 import pytest
+import rich.text
+from hypothesis import strategies as st
 
 from pivot import display
-from tests import helpers
+from tests import helpers, rich_text_rows
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -267,6 +273,161 @@ def test_safe_message_escapes_then_redacts() -> None:
 
 def test_escape_markup_escapes_controls_and_markup() -> None:
     assert display.escape_markup("a\x1b[1m[bold]") == "a\\x1b[1m\\[bold]"
+
+
+# =============================================================================
+# rich_text
+# =============================================================================
+
+_SETTINGS = hypothesis.settings(max_examples=500, deadline=None, derandomize=True, database=None)
+_SECONDS = 1.0
+
+
+@dataclasses.dataclass(frozen=True)
+class _Place:
+    """A place a text stands in a line Pivot builds with ``Text.assemble``, and what the console
+    prints there.
+
+    ``before`` and ``after`` are Pivot's own parts around the text, ``style`` is the style
+    ``rich_text`` gives the text and ``line_style`` the style of the whole line. The console
+    prints the runs of ``printed_before``, then the text in the SGR parameters
+    ``printed_style``, then the runs of ``printed_after``.
+    """
+
+    before: tuple[tuple[str, str], ...]
+    style: str
+    after: tuple[tuple[str, str], ...]
+    line_style: str
+    printed_before: tuple[tuple[str, str], ...]
+    printed_style: str
+    printed_after: tuple[tuple[str, str], ...]
+
+
+_PLACES = {
+    # Nothing after the text, as an engine diagnostic's message stands
+    "end": _Place(
+        before=(("⚠ Engine diagnostic:", "yellow bold"), (" ", "")),
+        style="",
+        after=(),
+        line_style="",
+        printed_before=(("⚠ Engine diagnostic:", "1;33"), (" ", "")),
+        printed_style="",
+        printed_after=(),
+    ),
+    # The text's style closes right after it, as a streamed output line's does
+    "close": _Place(
+        before=(("[demo/s1] ", "dim"),),
+        style="dim",
+        after=((" ok", ""),),
+        line_style="",
+        printed_before=(("[demo/s1] ", "2"),),
+        printed_style="2",
+        printed_after=((" ok", ""),),
+    ),
+    # A styled text starts right after it, as a search match does
+    "open": _Place(
+        before=(("before ", ""),),
+        style="",
+        after=(("def", "bold yellow"),),
+        line_style="",
+        printed_before=(("before ", ""),),
+        printed_style="",
+        printed_after=(("def", "1;33"),),
+    ),
+    # The text is inside the line's style, with Pivot's words on both sides
+    "inside": _Place(
+        before=(("before ", ""),),
+        style="bold",
+        after=((" after", ""),),
+        line_style="yellow",
+        printed_before=(("before ", "33"),),
+        printed_style="1;33",
+        printed_after=((" after", "33"),),
+    ),
+}
+
+
+def _helper_line(text: rich.text.Text, place: _Place) -> rich.text.Text:
+    """``text`` at ``place`` in a line of Pivot's."""
+    return rich.text.Text.assemble(*place.before, text, *place.after, style=place.line_style)
+
+
+def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
+    """The runs the console must print for a text that shows as ``shown`` at ``place``."""
+    return rich_text_rows.merged(
+        [*place.printed_before, (shown, place.printed_style), *place.printed_after]
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "place"),
+    [
+        pytest.param(row.text, row.shown, _PLACES[place], id=f"{row.row}-{place}")
+        for row in rich_text_rows.ROWS
+        for place in row.places
+    ],
+)
+def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place) -> None:
+    """Each character of the text prints, none added or dropped and none read as a tag or an
+    emoji code, in the text's style, and Pivot's own parts after it print in theirs."""
+    printed = rich_text_rows.printed(_helper_line(display.rich_text(text, place.style), place))
+
+    assert rich_text_rows.runs(printed) == _helper_expected(shown, place), (
+        "the text and the styles after it, as the console printed them"
+    )
+
+
+@_SETTINGS
+@hypothesis.given(text=st.text(st.characters(exclude_characters="\\[:")))
+def test_rich_text_prints_as_the_escaped_markup_on_every_other_text(text: str) -> None:
+    """A text with no backslash, no ``[`` and no ``:`` holds no escape, no tag and no emoji code,
+    and prints as its escaped markup line prints: the same characters in the same styles."""
+    markup = rich_text_rows.printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
+
+    assert rich_text_rows.runs(
+        rich_text_rows.printed(display.rich_text(text, "dim red"))
+    ) == rich_text_rows.runs(markup), f"{text!r} prints otherwise than its escaped markup line"
+
+
+def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
+    """The run before a closing style: a run Rich's own markup parse reads in time in its
+    square."""
+    place = _PLACES["close"]
+
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        printed = rich_text_rows.printed(
+            _helper_line(display.rich_text(rich_text_rows.BACKSLASHES, place.style), place)
+        )
+        seconds = time.perf_counter() - start
+
+    assert seconds < _SECONDS, f"printing took {seconds:.2f} s"
+    assert rich_text_rows.runs(printed) == _helper_expected(rich_text_rows.BACKSLASHES, place), (
+        "the backslashes print whole, and the style after them applies"
+    )
+
+
+def test_rich_text_puts_the_linear_patterns_in_rich() -> None:
+    """A fresh interpreter that calls only ``display.rich_text`` searches with the linear forms of
+    Rich's tag and line-end patterns (``pivot.rich_patterns``).
+
+    The probe reads Rich's two patterns right after the call, before it imports ``rich_patterns``
+    itself, so its own import cannot put them in place.
+    """
+    probe = (
+        "import rich.markup, rich.text; from pivot import display; "
+        "display.rich_text('x', 'dim'); "
+        "tags, whitespace = rich.markup.RE_TAGS, rich.text._re_whitespace; "
+        "from pivot import rich_patterns; "
+        "print(tags is rich_patterns.LINEAR_TAGS, "
+        "whitespace is rich_patterns.LINEAR_TRAILING_WHITESPACE)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], stdout=subprocess.PIPE, text=True, check=True, timeout=60
+    )
+    assert result.stdout.split() == ["True", "True"], (
+        f"the tag pattern, then the line-end pattern, is the linear form: {result.stdout!r}"
+    )
 
 
 # =============================================================================

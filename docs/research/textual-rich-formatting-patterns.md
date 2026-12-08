@@ -3,6 +3,8 @@
 **Research Date:** 2026-02-15  
 **Purpose:** Inform task 9 design for displaying artifact identity (base name + variant) in Pivot TUI/CLI
 
+This dated research does not define Pivot's current rendering rules. See [Text from outside the TUI](../architecture/tui.md#text-from-outside-the-tui) for the current routes. In particular, markup escaping does not preserve all backslash and bracket sequences.
+
 ## Executive Summary
 
 This document compiles best practices and patterns from Textual/Rich documentation and real-world codebases for displaying structured information (identities, paths, multi-column data) in terminal UIs.
@@ -69,7 +71,7 @@ text.append_text(Text.from_markup(f"  [dim cyan]{code_position}[/]"))
 - Familiar BBCode-like syntax
 - Easy to read inline
 
-**Caution:** Must escape user content with `rich.markup.escape()` to prevent injection
+**Historical recommendation, now superseded:** escape user content with `rich.markup.escape()`. Current code passes literal values without a markup parse, as the linked architecture section describes.
 
 ---
 
@@ -466,5 +468,5 @@ def on_resize(self, _event: Resize) -> None:
 3. Use `Text.truncate()` for consistent ellipsis handling
 4. Use DataTable for multi-column structured data
 5. Use ListView for simple scrollable lists
-6. Always escape user content with `rich.markup.escape()`
+6. The former user-content escaping recommendation is superseded by the literal-text routes linked above.
 7. Recalculate layout on resize events

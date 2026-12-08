@@ -13,6 +13,7 @@ import anyio
 import pytest
 import rich.file_proxy
 import rich.live
+import rich.text
 from rich.console import Console
 
 if TYPE_CHECKING:
@@ -39,7 +40,7 @@ from pivot.types import DisplayCategory, StageStatus
 from tests import helpers
 
 
-def _helper_render_markup(text: str) -> str:
+def _helper_render_markup(text: str | rich.text.Text) -> str:
     output = StringIO()
     console = Console(file=output, force_terminal=False, no_color=True)
     console.print(text)
@@ -185,14 +186,14 @@ def test_format_expansion_line_counts_the_instances(stages: list[str], expected:
     line = sinks._format_expansion_line(
         StagesExpanded(type="stages_expanded", template="demo/cut", stages=stages)
     )
-    assert _helper_render_markup(line).strip() == expected
+    assert line == expected, "The expansion line should count each instance"
 
 
-def test_format_expansion_line_escapes_markup_in_the_name() -> None:
+def test_format_expansion_line_keeps_markup_in_the_name_literal() -> None:
     line = sinks._format_expansion_line(
         StagesExpanded(type="stages_expanded", template="demo/[bold]cut", stages=["x"])
     )
-    assert _helper_render_markup(line).strip() == "demo/[bold]cut: expanded into 1 stage"
+    assert line == "demo/[bold]cut: expanded into 1 stage", "The name should stay literal"
 
 
 @pytest.mark.parametrize(
@@ -219,10 +220,10 @@ def test_format_expansion_line_names_the_instances_it_removed(
             type="stages_expanded", template="demo/cut", stages=["demo/cut@a"], removed=removed
         )
     )
-    assert " ".join(_helper_render_markup(line).split()) == expected
+    assert line == expected, "The expansion line should name each removed instance"
 
 
-def test_format_removal_line_names_the_old_instances_and_escapes_markup() -> None:
+def test_format_removal_line_names_the_old_instances_and_keeps_markup_literal() -> None:
     line = sinks._format_removal_line(
         InstancesRemoved(
             type="instances_removed",
@@ -230,9 +231,9 @@ def test_format_removal_line_names_the_old_instances_and_escapes_markup() -> Non
             removed=["demo/[bold]count@a", "demo/[bold]count@b"],
         )
     )
-    assert " ".join(_helper_render_markup(line).split()) == (
+    assert line == (
         "demo/[bold]count: no longer mapped; removed demo/[bold]count@a, demo/[bold]count@b"
-    )
+    ), "The removal line should keep each name literal"
 
 
 # =============================================================================

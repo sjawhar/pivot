@@ -3,8 +3,7 @@ r"""Linear forms of two patterns Rich searches every text it prints with, put in
 rich 14.2.0 searches with two module patterns whose time grows with the square of a long run:
 
 - ``rich.markup.RE_TAGS`` finds each markup tag with the run of backslashes that escapes it.
-  ``rich.markup.render`` parses every markup string with it: each console print and each line
-  the TUI's log writes (``Text.from_markup``).
+  ``rich.markup.render`` parses markup strings with it (``Text.from_markup``).
 - ``rich.text._re_whitespace`` (``\s+$``) finds the whitespace that ends a line.
   ``Text.rstrip_end`` searches with it, and ``Text.wrap`` calls that on every line it does not
   fold: every line of the TUI's log and every console line printed with ``soft_wrap=True``.
@@ -18,9 +17,9 @@ reaches first, so every match starts where its run starts. Each linear form adds
 that tries a run only at its start, and finds the same matches.
 
 Rich reads both names at call time, so importing this module puts the linear forms in place for
-the console sinks and the TUI's log alike. ``display.escape_markup``, which every stage text
-passes before Pivot hands it to Rich, imports it and escapes with ``escape``. A pattern is
-replaced only while Rich holds it under rich 14.2.0's name and it equals rich 14.2.0's pattern,
+the console sinks and the TUI's log alike. ``display.rich_text`` imports it to build literal
+``Text``; ``display.escape_markup`` imports it to escape markup for older pivot-tui releases.
+A pattern is replaced only while Rich holds it under rich 14.2.0's name and it equals that pattern,
 its flags included: a Rich release that changed, renamed or dropped one keeps what it has, and
 this module still imports.
 """
@@ -65,3 +64,8 @@ def escape(markup: str) -> str:
     if escaped.endswith("\\") and not escaped.endswith("\\\\"):
         return escaped + "\\"
     return escaped
+
+
+def literal_text(text: str, style: str = "") -> rich.text.Text:
+    """Build literal Rich text with this module's linear patterns installed."""
+    return rich.text.Text(text, style=style)
