@@ -322,20 +322,30 @@ its first 16 characters.
   metric output, counts as `without a row`. A request for the row that fails, an object in
   neither the local cache nor the remote, or a lock, a directory listing it records or a local
   row that cannot be read fails the push (exit 1), naming the stage and why; `pivot push` names
-  every such stage. `pivot push --dry-run` names each stage whose records cannot be read the
-  same way and exits 1, and so it does for each stage with a lock, with or without a row to
-  send, one of whose objects is in neither the local cache nor the remote: it asks the remote
-  itself, as the push does, and counts a committed listing the push would store in the cache as
-  the cache's. A row at the key that no restore reads is left and counted
+  every such stage. A row at the key that no restore reads is left and counted
   `unreadable`, never `already on the remote` (see below): one this Pivot cannot read (it does
   not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's inline
   directory listing that is malformed, a directory record without its size), or one that names
   other outputs than the stage declares.
+- `pivot push --remote-run-cache --dry-run` decides each stage's row as the push does, by the
+  same rules, and writes nothing: it sends, replaces or deletes no object or row, and stores
+  nothing in the remote index or in the cache (but the inline listings of a lock an older Pivot
+  wrote, which every command that reads such a lock stores). It asks the remote itself for each
+  stage's objects, counting a committed listing the push would store in the cache as the
+  cache's, then reads the row already at the stage's key, its bytes alone, and checks it as the
+  push checks it. A directory listing that row names and the cache lacks is taken from such a
+  committed listing, else read from the remote when the remote holds it, through a temporary
+  directory that it removes; each listing is checked against the row's file count and size for
+  its directory. It names on stderr each stage the push would name, in the same words, and exits
+  1 where the push would fail; a row the push would leave `unreadable` is named and does not
+  fail it. It does not foresee an upload or a write failing later, or another writer changing
+  the row in the meantime.
 - `pivot push --remote-run-cache` and `pivot repro --push` push several stages at once and share
   one limit on requests at once between them: `pivot push`'s `--jobs`, else `remote.jobs`, and
   `remote.jobs` for `pivot repro --push`. About its square root of stages go at once, each with
   as many requests at once, so the requests in flight stay within that limit. `pivot push
-  --remote-run-cache --dry-run` asks for the stages' objects in the same way.
+  --remote-run-cache --dry-run` sends its requests for each stage's objects, row and listings in
+  the same way.
 
 ### Options and keys
 

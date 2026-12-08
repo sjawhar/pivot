@@ -16,6 +16,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The directory listings a dry run leaves out of the cache that the command it previews would
+# store there from their committed files (``blob_hashes``): their hashes, or, for a dry run that
+# reads them (a push's with rows, ``sync.push_dry_run``), the bytes the command would store, by
+# hash
+type Unstored = set[str] | dict[str, bytes]
+
 
 def blob_hashes(
     hash_info: types.HashInfo,
@@ -24,18 +30,18 @@ def blob_hashes(
     *,
     require_members: bool = False,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: Unstored | None = None,
 ) -> set[str]:
     """The cache objects that store an output: a file's object, or a directory's listing object
     and its files' objects.
 
     ``read_members`` reads a directory's listing (its committed listing file, else the cache's
     object). A listing neither the configured cache nor the legacy one holds is stored from the
-    committed file, so push sends it; with ``unstored`` (a dry run) its hash is added there
-    instead and nothing is written, for the caller to count it as the cache's. A directory whose
-    listing neither holds, or whose committed listing cannot be used and the cache lacks, gives
-    its listing object alone, and is added to ``unlisted`` by its hash: a pull fetches the
-    listing first, then names the files.
+    committed file, so push sends it; with ``unstored`` (a dry run) it is recorded there instead,
+    its hash in a set or its bytes in a dict, and nothing is written, for the caller to count it
+    as the cache's. A directory whose listing neither holds, or whose committed listing cannot be
+    used and the cache lacks, gives its listing object alone, and is added to ``unlisted`` by its
+    hash: a pull fetches the listing first, then names the files.
 
     With ``require_members`` the caller (push) needs the member objects it would transfer, so a
     directory whose listing can be read from neither the committed file nor the cache raises
@@ -63,6 +69,8 @@ def blob_hashes(
     if cache.resolve_cache_object_path(files_dir, hash_info["hash"]) is None:
         if unstored is None:
             listing.store_object(files_dir, hash_info["hash"], listing.encode(members))
+        elif isinstance(unstored, dict):
+            unstored[hash_info["hash"]] = listing.encode(members)
         else:
             unstored.add(hash_info["hash"])
     return {hash_info["hash"], *(entry["hash"] for entry in members["files"])}
@@ -77,7 +85,7 @@ def output_blobs(
     *,
     require_members: bool = False,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: Unstored | None = None,
 ) -> set[str]:
     """The cache objects of a stage output, a directory's listing read beside the lock
     ``stage_lock`` read. When that listing is missing, the other stages directory's file is
@@ -120,7 +128,7 @@ def stage_objects(
     *,
     require_members: bool = True,
     unlisted: dict[str, types.DirHash] | None = None,
-    unstored: set[str] | None = None,
+    unstored: Unstored | None = None,
 ) -> list[str]:
     """A stage's objects as its lock records them, sorted: each output but a metric (metrics are
     git-tracked), each directory's listing (its committed listing file beside ``stage_lock``,
@@ -128,11 +136,11 @@ def stage_objects(
     object the run read by hash. ``outs`` are the stage's declared outputs.
 
     A listing the cache lacks is stored in it from the committed file, so a push can send it;
-    with ``unstored`` (a dry run) its hash is added there instead. A directory whose listing
-    neither holds raises (``CorruptListingError``, ``ListingMissingError``) with
-    ``require_members``; without it, it names its listing alone and is added to ``unlisted``
-    (``blob_hashes``). A push of a stage's row sends these (``run_cache.stage_row``), and
-    ``sync.get_target_hashes`` takes a stage target's objects from them."""
+    with ``unstored`` (a dry run) it is recorded there instead. A directory whose listing neither
+    holds raises (``CorruptListingError``, ``ListingMissingError``) with ``require_members``;
+    without it, it names its listing alone and is added to ``unlisted`` (``blob_hashes``). A
+    push of a stage's row sends these (``run_cache.stage_row``), and ``sync.get_target_hashes``
+    takes a stage target's objects from them."""
     metrics = {
         types.identity_key(out.identity) for out in outs if out.tag is types.ArtifactTag.METRIC
     }

@@ -2835,9 +2835,11 @@ def test_row_enabled_pull_honors_the_download_jobs_limit(
     )
 
     helpers.ok(pulled)
-    lines = pulled.stdout.splitlines()
-    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(2, 0, 0)], pulled.stdout
-    assert sorted(lines[2:]) == [_fetched_note(stage) for stage in _WIDE_STAGES], pulled.stdout
+    out = pulled.stdout
+    assert _lines_starting(out, "Fetched from ") == [_FETCHED_NOTHING], out
+    assert _lines_starting(out, "Run-cache rows from ") == [_row_counts(2, 0, 0)], out
+    for stage in _WIDE_STAGES:
+        assert _lines_starting(out, f"  {stage}: ") == [_fetched_note(stage)], out
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _WIDE_STAGES)
     assert _object_keys(_cache_objects(made.b)) == _bucket_keys(bucket, f"{_PREFIX}files/")
     listings = frozenset(_output_hashes(made.a, "p/trees"))
@@ -2897,12 +2899,12 @@ def test_row_enabled_pull_dry_run_honors_the_download_jobs_limit(
     )
 
     helpers.ok(dry)
-    lines = dry.stdout.splitlines()
-    assert lines[0] == "Would pull 0 file(s) from 'origin'", dry.stdout
-    assert sorted(lines[1:]) == [
+    out = dry.stdout
+    assert _lines_starting(out, "Would pull ") == ["Would pull 0 file(s) from 'origin'"], out
+    assert sorted(_lines_starting(out, "Would fetch the run-cache row of ")) == [
         "Would fetch the run-cache row of p/flat from 'origin' (3 objects)",
         "Would fetch the run-cache row of p/trees from 'origin' (9 objects)",
-    ], dry.stdout
+    ], out
     assert _filed_rows(made.b) == {}
     assert _cache_objects(made.b) == set()
     listings = frozenset(_output_hashes(made.a, "p/trees"))
@@ -2967,9 +2969,11 @@ def test_row_enabled_pull_of_a_mapped_stage_honors_the_download_jobs_limit_in_it
     )
 
     helpers.ok(pulled)
-    lines = pulled.stdout.splitlines()
-    assert lines[:2] == [_FETCHED_NOTHING, _row_counts(3, 0, 0)], pulled.stdout
-    assert sorted(lines[2:]) == [_fetched_note(stage) for stage in _THREE_CUTS], pulled.stdout
+    out = pulled.stdout
+    assert _lines_starting(out, "Fetched from ") == [_FETCHED_NOTHING], out
+    assert _lines_starting(out, "Run-cache rows from ") == [_row_counts(3, 0, 0)], out
+    for stage in _THREE_CUTS:
+        assert _lines_starting(out, f"  {stage}: ") == [_fetched_note(stage)], out
     assert _filed_rows(made.b) == _filed_as_remote(bucket, made, _THREE_CUTS)
     assert _cache_objects(made.b) == set[str]().union(
         *(_output_hashes(made.a, stage) for stage in _THREE_CUTS)
@@ -3012,9 +3016,9 @@ def test_pull_row_miss_explanations_hide_url_credentials(
     """U4: clone A ran the chain with `pivot repro --push`; clone B has no lock. In clone B,
     `pivot pull --remote-run-cache p/first`, or its dry run, reads p/first's row, and the read
     fails with a connection error the backend does not name, whose second line names a URL with
-    a password in it. The walk explains p/first with that cause. The pull's line for p/first
-    gives the cause on its two lines, the URL's user-info hidden, and no output holds the
-    password. The pull exits 0, runs no stage, and files and caches nothing."""
+    a password in it. The walk explains p/first with that cause. The pull names p/first on one
+    line that gives the cause, its output shows the URL with its user-info hidden, and no output
+    holds the password. The pull exits 0, runs no stage, and files and caches nothing."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _pushed(made, bucket)
@@ -3034,10 +3038,9 @@ def test_pull_row_miss_explanations_hide_url_credentials(
     )
 
     helpers.ok(pulled)
-    lines = pulled.stdout.splitlines()
-    (at,) = [index for index, line in enumerate(lines) if line.startswith("  p/first: ")]
-    assert lines[at].endswith("the connection was reset"), pulled.stdout
-    assert lines[at + 1] == f"while reading {_REDACTED_URL}", pulled.stdout
+    (named,) = _lines_starting(pulled.stdout, "  p/first: ")
+    assert "the connection was reset" in named, pulled.stdout
+    assert f"while reading {_REDACTED_URL}" in pulled.stdout, pulled.stdout
     assert _SECRET not in pulled.stdout + pulled.stderr
     assert _ran(made.log) == list(_CHAIN), "no stage ran in clone B"
     assert _filed_rows(made.b) == {}

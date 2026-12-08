@@ -550,10 +550,12 @@ def push(
     remote lacks and the local cache does not hold fails the push, naming it. With
     --remote-run-cache, the run-cache row of each stage pushed follows its objects: each stage
     whose row cannot be pushed is named on stderr and fails the push, and each whose row on the
-    remote this pivot cannot read is named there and left as it is. With --dry-run too, a stage is
-    named the same way and fails the dry run when its records cannot be read, or when one of its
-    objects is in neither the local cache nor the remote; the dry run asks the remote itself, as
-    the push does.
+    remote this pivot cannot read is named there and left as it is. With --dry-run too, the dry
+    run asks the remote itself for each stage's objects, reads the row already at the stage's key
+    and checks it as the push does, and writes nothing: it names on stderr each stage the push
+    would name, in the same words, and fails where the push would fail: a stage's records cannot
+    be read, one of its objects is in neither the local cache nor the remote, or the row at its
+    key cannot be read or its objects checked.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -673,9 +675,8 @@ class _RowReport(NamedTuple):
 
 def _row_errors(rows: Mapping[str, run_cache.RowPush]) -> list[str]:
     """The error of each of ``rows`` (by stage) that failed or whose row on the remote this pivot
-    cannot read, with the detail ``run_cache.stage_row``, ``run_cache.stage_object_uploads`` or
-    ``run_cache.push_stage`` gave it: a push and its dry run name a stage whose records cannot be
-    read, or one of whose objects is in neither the local cache nor the remote, by the same
+    cannot read, with the detail ``run_cache.stage_row``, ``run_cache.push_stage`` or
+    ``run_cache.preview_stage`` gave it: a push and its dry run name each such stage by the same
     words."""
     return [
         f"{stage}: {row.detail}"
@@ -687,15 +688,20 @@ def _row_errors(rows: Mapping[str, run_cache.RowPush]) -> list[str]:
 def _dry_run_row_report(rows: transfer.RowsToPush, shown: str) -> _RowReport:
     """What `pivot push --remote-run-cache --dry-run` says of its rows (``transfer.RowsToPush``):
     a line naming the stages whose rows it would push to the remote shown as ``shown``, or that
-    it would push none, and the error of each stage whose row push would fail: its records
-    cannot be read, or one of its objects is in neither the local cache nor the remote."""
+    it would push none, and the error of each stage whose row push would fail or leave the row
+    on the remote unreadable, in stage order; only a failure fails the dry run, as it fails the
+    push."""
     line = (
         f"Would push run-cache rows to '{shown}': "
         + ", ".join(display.escape_control(stage) for stage in rows.stages)
         if rows.stages
         else f"Would push no run-cache rows to '{shown}'"
     )
-    return _RowReport(line, _row_errors(rows.failed), bool(rows.failed))
+    return _RowReport(
+        line,
+        _row_errors(rows.errors),
+        any(row.outcome == "failed" for row in rows.errors.values()),
+    )
 
 
 def _push_row_report(rows: dict[str, run_cache.RowPush], shown: str) -> _RowReport:
