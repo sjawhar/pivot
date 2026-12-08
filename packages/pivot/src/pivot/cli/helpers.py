@@ -274,8 +274,16 @@ def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tup
     waiting = dict.fromkeys(name for name in named if name in result["not_expanded"])
     if waiting:
         raise click.ClickException(
-            "; ".join(
-                f"'{name}' is not yet expanded: {result['not_expanded'][name]}" for name in waiting
+            display.join(
+                "; ",
+                (
+                    display.compose(
+                        "'{name}' is not yet expanded: {reason}",
+                        name=name,
+                        reason=result["not_expanded"][name],
+                    )
+                    for name in waiting
+                ),
             )
         )
     return tuple(named)

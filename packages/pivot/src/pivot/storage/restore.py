@@ -494,7 +494,11 @@ def restore_file(
         )
     except exceptions.OutputOwnershipError as error:
         return RestoreResult(
-            status=RestoreStatus.ERROR, path=str(dest_path), message=f"Error: {dest_path} - {error}"
+            status=RestoreStatus.ERROR,
+            path=str(dest_path),
+            message=display.compose(
+                "Error: {path} - {error}", path=dest_path, error=display.text_of(error)
+            ),
         )
 
 

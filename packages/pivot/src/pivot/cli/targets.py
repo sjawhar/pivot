@@ -180,7 +180,11 @@ def resolve_pipeline_file_targets(targets: list[str]) -> PipelineFileTargets:
                 )
             except discovery.DiscoveryError as exc:
                 raise TargetValidationError(
-                    f"Pipeline file '{target}' failed to load: {exc}"
+                    display.compose(
+                        "Pipeline file '{target}' failed to load: {error}",
+                        target=target,
+                        error=display.text_of(exc),
+                    )
                 ) from exc
             if pipeline is not None:
                 resolved.update(pipeline.list_stages())

@@ -4224,10 +4224,10 @@ class Engine:
                 for name in targets:
                     cause = left_out.get(registry.run_target(name, templates))
                     reason = cause.format_user_message() if cause else "no longer in the pipeline"
-                    reasons.append(f"{name}: {reason}")
+                    reasons.append(display.compose("{name}: {reason}", name=name, reason=reason))
                 _logger.info(
                     "No target of this watch session is left after the reload (%s)",
-                    "; ".join(reasons),
+                    display.join("; ", reasons),
                 )
 
         if stages:
