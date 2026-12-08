@@ -2585,33 +2585,32 @@ print("TRACKER_IMPORTS_PASSED")
 """
 
 
-def test_a_tracker_startup_alias_precedes_a_conflicting_root_on_pythonpath(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+def _helper_assert_tracker_startup_winner(
+    root: pathlib.Path,
+    home: pathlib.Path,
+    expected_origin: pathlib.Path,
+    library: pathlib.Path,
+    mocker: "MockerFixture",
 ) -> None:
-    """A cwd alias selected before PYTHONPATH's root module leaves the tracker's imports working."""
-    linked = pathlib.Path(_hidden_description("random"))
-    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""}, cwd="sub")
-    alias = _helper_link(root / "sub", "random.py", linked)
-    monkeypatch.setenv("PYTHONPATH", str(root))
-    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    """Check the ordinary tracker's winning module before requiring admission to allow it."""
     child = executor_core.TRACKER_CHILDREN["trackers"]
     control = helpers.run_cli(
         root / "sub",
-        tmp_path / "home",
+        home,
         sys.executable,
         "-c",
         _TRACKER_START_IMPORT_CONTROL,
-        str(alias),
+        str(expected_origin),
         *child.start,
     )
     assert control.returncode == 0, (
-        "fixture invalid: ordinary tracker-module imports must work through the cwd alias:\n"
+        "fixture invalid: ordinary tracker-module imports must use the expected random module:\n"
         + control.stdout
         + control.stderr
     )
-    assert f"RANDOM_ORIGIN={alias}\n" in control.stdout, control.stdout
+    assert f"RANDOM_ORIGIN={expected_origin}\n" in control.stdout, control.stdout
     assert "TRACKER_IMPORTS_PASSED" in control.stdout, control.stdout
-    assert alias.resolve() == linked.resolve()
+    assert expected_origin.resolve() == library.resolve()
     assert not (sys.flags.safe_path or sys.flags.ignore_environment), (
         "fixture invalid: the tracker launcher must inherit ordinary coordinator path flags"
     )
@@ -2624,6 +2623,31 @@ def test_a_tracker_startup_alias_precedes_a_conflicting_root_on_pythonpath(
     assert spy.call_count == 1, "the actual tracker child is probed"
     assert set(spy.call_args.args[0]) == set(executor_core.TRACKER_CHILDREN)
     assert _probe_reason(spy) is None, "the tracker probe imports successfully"
+
+
+def test_a_tracker_startup_alias_precedes_a_conflicting_root_on_pythonpath(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """A cwd alias selected before PYTHONPATH's root module leaves the tracker's imports working."""
+    linked = pathlib.Path(_hidden_description("random"))
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""}, cwd="sub")
+    alias = _helper_link(root / "sub", "random.py", linked)
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+
+    _helper_assert_tracker_startup_winner(root, tmp_path / "home", alias, linked, mocker)
+
+
+def test_a_tracker_startup_library_precedes_a_conflicting_root_on_pythonpath(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """An ordinary stdlib entry before the conflicting root keeps tracker imports working."""
+    linked = pathlib.Path(_hidden_description("random"))
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""}, cwd="sub")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(linked.parent), str(root))))
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+
+    _helper_assert_tracker_startup_winner(root, tmp_path / "home", linked, linked, mocker)
 
 
 def test_a_plain_module_alias_with_a_synthetic_dotted_module_is_allowed(
