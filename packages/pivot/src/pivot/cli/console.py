@@ -109,7 +109,7 @@ class Console:
         header = self._color("Failed stages:", "red", "bold")
         self._echo(header)
         for name in failed_names:
-            self._echo(f"  {self._color(name, 'red')}")
+            self._echo(f"  {self._color(display.escape_control(name), 'red')}")
 
     def _print_changes(
         self,
@@ -154,7 +154,7 @@ class Console:
         is_forced = explanation["is_forced"]
         reason = explanation["reason"]
 
-        self._echo(f"\nStage: {self._color(name, 'bold')}")
+        self._echo(f"\nStage: {self._color(display.escape_control(name), 'bold')}")
 
         if will_run:
             status_label = "WILL RUN (forced)" if is_forced else "WILL RUN"
@@ -179,7 +179,7 @@ class Console:
     def explain_row(self, row: ExplainRow) -> None:
         """Print ``row``: its name, its kind's status label in its kind's color, and its
         reason."""
-        self._echo(f"\nStage: {self._color(row.name, 'bold')}")
+        self._echo(f"\nStage: {self._color(display.escape_control(row.name), 'bold')}")
         self._echo(f"  Status: {self._color(row.kind.label, row.kind.color)}")
         self._echo(f"  Reason: {display.safe_message(row.reason)}")
 

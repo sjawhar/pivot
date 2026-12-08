@@ -647,7 +647,11 @@ def _restore_from_sources(
             failure = RestoreResult(
                 status=RestoreStatus.ERROR,
                 path=path_str,
-                message=f"Error: {dest_path} - failed to download from remote: {_reason(e)}",
+                message=display.compose(
+                    "Error: {path} - failed to download from remote: {reason}",
+                    path=dest_path,
+                    reason=_reason(e),
+                ),
             )
             if remote is not None and isinstance(e, exceptions.RemoteUnreachableError):
                 failure["unreachable_remote"] = remote.url
@@ -656,7 +660,12 @@ def _restore_from_sources(
             return RestoreResult(
                 status=RestoreStatus.ERROR,
                 path=path_str,
-                message=f"Error: {dest_path} - failed to restore from {source}: {_reason(e)}",
+                message=display.compose(
+                    "Error: {path} - failed to restore from {source}: {reason}",
+                    path=dest_path,
+                    source=source,
+                    reason=_reason(e),
+                ),
             )
         if success:
             if recorded is not None:

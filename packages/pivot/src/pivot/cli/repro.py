@@ -327,15 +327,18 @@ def _dry_run(
         click.echo("Would run:")
         for exp in explained.explanations:
             status = "would run" if exp["will_run"] else "would skip"
-            reason = display.safe_message(exp["reason"] or "unchanged")
+            reason = display.redact_url_credentials(
+                display.escape_control(exp["reason"] or "unchanged")
+            )
             click.echo(f"  {exp['stage_name']}: {status} ({reason})")
         for row in explained.rows:
-            reason = display.safe_message(row.reason)
+            reason = display.redact_url_credentials(display.escape_control(row.reason))
             click.echo(f"  {row.name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
         if removals:
             click.echo("Would remove:")
             for name, reason in removals.items():
-                click.echo(f"  {name}: {display.escape_control(reason, keep_newlines=True)}")
+                shown = display.redact_url_credentials(display.escape_control(reason))
+                click.echo(f"  {name}: {shown}")
     if explained.left_out_targets:
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 

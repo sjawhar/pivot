@@ -336,7 +336,7 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
         if not quiet:
             if result["warning"]:
                 click.echo(display.safe_message(result["warning"]), err=True)
-            click.echo(f"Tracked: {result['tracked_path']}")
+            click.echo(f"Tracked: {display.escape_control(result['tracked_path'])}")
     # The hashes read to track, so the next status reads none of these files. Saved where #503's
     # resolver writes state, which the save creates only when it has a hash to save.
     state.save_file_hashes(config.locate_state_dir(), read, create=True)

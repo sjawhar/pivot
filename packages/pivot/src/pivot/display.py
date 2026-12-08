@@ -114,29 +114,21 @@ def remote_value_kind(value: object) -> str:
             return f"a value of type {type(value).__name__}"
 
 
-def escape_control(text: str, *, keep_newlines: bool = False) -> str:
+def escape_control(text: str) -> str:
     r"""Write each control character in ``text`` as visible text.
 
     A code point below 0x100 is written ``\xNN`` and any other ``\uNNNN`` (``\u202e``). Covers
     every C0 control (tab and newline included, so one value stays on one line), DEL, every C1
     control and the 11 characters that reorder or break a line (``CONTROL_CHARACTER``), so a
     value read from a file cannot move the cursor, restyle the terminal or rearrange its line.
-    ``keep_newlines`` keeps each newline, for a whole message whose own line breaks are its
-    layout; every other control character, the line and paragraph separators included, is still
-    escaped.
+    A message whose own line breaks are its layout is built with ``compose`` or ``join``.
     """
-    if keep_newlines:
-        return CONTROL_CHARACTER.sub(_escape_but_newline, text)
     return CONTROL_CHARACTER.sub(_escape, text)
 
 
 def _escape(match: re.Match[str]) -> str:
     code = ord(match.group())
     return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
-
-
-def _escape_but_newline(match: re.Match[str]) -> str:
-    return "\n" if match.group() == "\n" else _escape(match)
 
 
 class _Message(str):

@@ -4,7 +4,7 @@ import pathlib
 
 import click
 
-from pivot import path_policy, project
+from pivot import display, path_policy, project
 from pivot import state_dir as state_dir_mod
 from pivot.cli import _run_common
 from pivot.cli import decorators as cli_decorators
@@ -72,7 +72,7 @@ def plots_show(targets: tuple[str, ...], output: pathlib.Path | None, open_brows
         display_path = output_path.relative_to(proj_root)
     except ValueError:
         display_path = output_path
-    click.echo(f"Rendered {len(plot_list)} plot(s) to {display_path}")
+    click.echo(f"Rendered {len(plot_list)} plot(s) to {display.escape_control(str(display_path))}")
 
     if open_browser:
         import webbrowser

@@ -68,7 +68,8 @@ def _summary_lines(
     counts = roots["counts"]
     return [
         f"Scanned {result['scanned']['objects']:,} objects "
-        + f"({gc.format_bytes(result['scanned']['bytes'])}) in {object_root}.",
+        + f"({gc.format_bytes(result['scanned']['bytes'])}) in "
+        + f"{display.escape_control(str(object_root))}.",
         f"Kept {kept['objects']:,} objects ({gc.format_bytes(kept['bytes'])}): "
         + f"{by['locks'] + by['run_cache']:,} named by {counts['locks']:,} locks and "
         + f"{counts['rows']:,} run-cache entries in {len(scopes)} projects,\n"
@@ -106,7 +107,8 @@ def _confirm(plan: Plan, object_root: pathlib.Path, *, assume_yes: bool) -> None
         )
     click.confirm(
         f"Remove {len(plan['doomed']):,} objects "
-        + f"({gc.format_bytes(plan['doomed_bytes'])}) from {object_root}?",
+        + f"({gc.format_bytes(plan['doomed_bytes'])}) from "
+        + f"{display.escape_control(str(object_root))}?",
         abort=True,
         err=True,
     )
@@ -210,8 +212,8 @@ def gc_cmd(
             return
         if not quiet:
             click.echo(
-                f"{object_root} does not exist, so this cache has stored nothing; there is "
-                + "nothing to remove."
+                f"{display.escape_control(str(object_root))} does not exist, so this cache has "
+                + "stored nothing; there is nothing to remove."
             )
         return
 
@@ -237,7 +239,7 @@ def gc_cmd(
                     "Warning: could not follow symlinked directories that leave the project, "
                     + "classify a symlink as a cache object, or follow a symlink whose target is "
                     + "missing: "
-                    + ", ".join(roots["outward_dirs"])
+                    + ", ".join(display.escape_control(d) for d in roots["outward_dirs"])
                     + ". The records under them are invisible, so this run keeps every cache "
                     + "object and removes nothing. Move the directory inside the project, point "
                     + "the link at a path inside the project, repair the link, or mount its "

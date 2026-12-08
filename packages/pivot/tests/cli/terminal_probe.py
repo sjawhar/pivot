@@ -605,7 +605,8 @@ def output_case(
             result = probe.run(root, "list", "--deps")
             assert result.status == 0, result
             _assert_safe(result.stdout, visible)
-            assert f"    resources: {visible}=1\n".encode() in result.stdout, result
+            # Registration casefolds a resource name (compose.py), so the escaped key is lower case
+            assert f"    resources: {visible.casefold()}=1\n".encode() in result.stdout, result
             assert f"      {visible}\n".encode() in result.stdout, result
         case "init":
             write_config(probe, root, {"core": {"state_dir": name}})

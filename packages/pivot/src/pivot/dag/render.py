@@ -7,6 +7,8 @@ import wcwidth
 from grandalf import graphs as grandalf_graphs
 from grandalf import layouts as grandalf_layouts
 
+from pivot import display
+
 if TYPE_CHECKING:
     from pivot.engine.graph import GraphView
 
@@ -24,30 +26,37 @@ def _display_width(s: str) -> int:
     return width if width >= 0 else len(s)
 
 
-def _escape_mermaid_label(label: str) -> str:
-    """Escape special characters for Mermaid node labels.
+# One pass, so the "#" of an entity written for another character is not escaped again
+_MERMAID_ENTITIES = str.maketrans(
+    {
+        "\\": "&#92;",
+        '"': "&quot;",
+        "[": "&#91;",
+        "]": "&#93;",
+        "(": "&#40;",
+        ")": "&#41;",
+        "<": "&lt;",
+        ">": "&gt;",
+        "{": "&#123;",
+        "}": "&#125;",
+        "#": "&#35;",
+    }
+)
 
-    Uses HTML entities for characters with special meaning in Mermaid syntax.
-    """
-    return (
-        label.replace("\\", "&#92;")
-        .replace('"', "&quot;")
-        .replace("[", "&#91;")
-        .replace("]", "&#93;")
-        .replace("(", "&#40;")
-        .replace(")", "&#41;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("{", "&#123;")
-        .replace("}", "&#125;")
-        .replace("#", "&#35;")
-        .replace("\n", " ")
-    )
+
+def _escape_mermaid_label(label: str) -> str:
+    """Escape a node label for Mermaid: its control characters made visible text first
+    (``display.escape_control``), then each character with a meaning in Mermaid syntax written
+    as an HTML entity."""
+    return display.escape_control(label).translate(_MERMAID_ENTITIES)
 
 
 def _escape_dot_label(label: str) -> str:
-    """Escape special characters for DOT node labels."""
-    return label.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("|", "\\|")
+    """Escape a node label for a DOT quoted string: its control characters made visible text
+    first (``display.escape_control``), then DOT's special characters."""
+    return (
+        display.escape_control(label).replace("\\", "\\\\").replace('"', '\\"').replace("|", "\\|")
+    )
 
 
 class _VertexView:
@@ -83,15 +92,16 @@ def render_ascii(view: GraphView, stages: bool = False) -> str:
         return "(empty graph)"
 
     if len(nodes) == 1:
-        label = nodes[0]
-        return _draw_box(label)
+        return _draw_box(display.escape_control(nodes[0]))
 
-    # Build grandalf graph
+    # Build grandalf graph, keyed by each raw label so two labels that show alike stay two
+    # vertices; each vertex holds, and is as wide as, the label it shows
     vertex_map = dict[str, grandalf_graphs.Vertex]()
     for label in nodes:
-        v = grandalf_graphs.Vertex(label)
+        shown = display.escape_control(label)
+        v = grandalf_graphs.Vertex(shown)
         # Width based on display width (handles CJK, emoji), height fixed
-        box_width = _display_width(label) + 4  # +4 for "| " and " |"
+        box_width = _display_width(shown) + 4  # +4 for "| " and " |"
         v.view = _VertexView(w=box_width, h=3)
         vertex_map[label] = v
 
@@ -333,6 +343,10 @@ def render_mermaid(view: GraphView, stages: bool = False) -> str:
 def render_dot(view: GraphView, stages: bool = False) -> str:
     """Render graph as Graphviz DOT format.
 
+    A node is named by its quoted label, control characters escaped. When two labels show
+    alike once escaped, every node is named ``node<n>`` instead and shows its label as its
+    ``label`` attribute, so the two stay two nodes.
+
     Args:
         view: GraphView from extract_graph_view().
         stages: If True, render stage nodes; if False (default), render artifact nodes.
@@ -350,6 +364,16 @@ def render_dot(view: GraphView, stages: bool = False) -> str:
         return "digraph {\n}"
 
     lines = ["digraph {"]
+    shown = {label: _escape_dot_label(label) for label in set(nodes).union(*edges)}
+
+    if len(set(shown.values())) < len(shown):
+        # Two labels show alike, so a quoted label would name one node for both: name each node
+        # by an ID of its own instead, and show its label as an attribute
+        ids = {label: f"node{i}" for i, label in enumerate(sorted(shown), 1)}
+        lines.extend(f'    {ids[label]} [label="{shown[label]}"]' for label in sorted(shown))
+        lines.extend(f"    {ids[src]} -> {ids[dst]}" for src, dst in dict.fromkeys(edges))
+        lines.append("}")
+        return "\n".join(lines)
 
     # Emit edges (DOT auto-creates nodes from edges)
     seen_edges = set[tuple[str, str]]()
@@ -359,17 +383,14 @@ def render_dot(view: GraphView, stages: bool = False) -> str:
         if (src, dst) in seen_edges:
             continue
         seen_edges.add((src, dst))
-        src_escaped = _escape_dot_label(src)
-        dst_escaped = _escape_dot_label(dst)
-        lines.append(f'    "{src_escaped}" -> "{dst_escaped}"')
+        lines.append(f'    "{shown[src]}" -> "{shown[dst]}"')
         emitted_nodes.add(src)
         emitted_nodes.add(dst)
 
     # Emit isolated nodes (no edges)
     for label in sorted(nodes):
         if label not in emitted_nodes:
-            escaped = _escape_dot_label(label)
-            lines.append(f'    "{escaped}"')
+            lines.append(f'    "{shown[label]}"')
 
     lines.append("}")
     return "\n".join(lines)

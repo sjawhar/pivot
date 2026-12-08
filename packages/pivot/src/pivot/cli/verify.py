@@ -525,7 +525,8 @@ def _output_text(passed: bool, results: list[StageVerifyInfo], quiet: bool) -> N
         status_icon = "✓" if stage["status"] == "passed" else "✗"
         click.echo(f"  {status_icon} {stage['name']}: {stage['status']}")
         if stage["reason"]:
-            click.echo(f"      {display.safe_message(stage['reason'])}")
+            shown = display.redact_url_credentials(display.escape_control(stage["reason"]))
+            click.echo(f"      {shown}")
 
 
 def _output_json(passed: bool, results: list[StageVerifyInfo]) -> None:

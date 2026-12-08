@@ -137,7 +137,5 @@ def _report_error(pvt_path: pathlib.Path, exc: BaseException) -> None:
     if not isinstance(exc, exceptions.PivotError):
         # Unexpected: --verbose shows the traceback; the message is one line naming the problem.
         logger.debug("Unexpected error updating %s", shown, exc_info=exc)
-    message = display.compose(
-        "Error updating {path}: {error}", path=shown, error=exceptions.describe_error(exc)
-    )
-    click.echo(display.safe_message(message), err=True)
+    message = f"Error updating {shown}: {exceptions.describe_error(exc)}"
+    click.echo(display.redact_url_credentials(display.escape_control(message)), err=True)

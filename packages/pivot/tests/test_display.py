@@ -178,11 +178,6 @@ def test_escape_control_writes_each_control_visibly(text: str, expected: str) ->
     assert display.escape_control(text) == expected
 
 
-def test_escape_control_keep_newlines_keeps_only_newlines() -> None:
-    """A whole message keeps its own line breaks; every other control is still escaped."""
-    assert display.escape_control("a\nb\tc\x1bd", keep_newlines=True) == "a\nb\\x09c\\x1bd"
-
-
 # The code points Pivot treats as control characters: Unicode category Cc (the C0 controls, DEL
 # and the C1 controls), and the 11 that reorder or break a line (`helpers.LAYOUT_CONTROLS`)
 _CONTROL_CODE_POINTS = frozenset(
@@ -217,15 +212,15 @@ def test_the_control_set_is_c0_del_c1_and_the_eleven_layout_characters() -> None
     ]
 
 
-@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
 @pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
-def test_escape_control_writes_each_layout_control_as_a_unicode_escape(
-    character: str, keep_newlines: bool
-) -> None:
+def test_escape_control_writes_each_layout_control_as_a_unicode_escape(character: str) -> None:
     r"""A character that reorders or breaks a line is written as a backslash, `u` and four
-    lower-case hex digits (`\u202e`), also where newlines are kept."""
-    escaped = display.escape_control(f"a{character}b", keep_newlines=keep_newlines)
-    assert escaped == f"a\\u{ord(character):04x}b", escaped
+    lower-case hex digits (`\u202e`), also in a composed message that keeps its own newlines."""
+    expected = f"a\\u{ord(character):04x}b"
+    escaped = display.escape_control(f"a{character}b")
+    assert escaped == expected, escaped
+    shown = display.safe_message(display.compose("{value}\n", value=f"a{character}b"))
+    assert shown == expected + "\n", shown
 
 
 @pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
@@ -240,7 +235,6 @@ def test_each_reader_of_the_control_set_treats_a_layout_control_as_a_control(
     assert display.redact_remote_name(text) == "***"
 
 
-@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
 @pytest.mark.parametrize(
     "text",
     [
@@ -252,12 +246,12 @@ def test_each_reader_of_the_control_set_treats_a_layout_control_as_a_control(
         pytest.param("שלום", id="hebrew-text"),
     ],
 )
-def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(
-    text: str, keep_newlines: bool
-) -> None:
-    """The format characters ordinary text holds, and right-to-left text, stay as written, and a
-    remote name holding them shows as written."""
-    assert display.escape_control(text, keep_newlines=keep_newlines) == text
+def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(text: str) -> None:
+    """The format characters ordinary text holds, and right-to-left text, stay as written, also
+    in a composed message that keeps its own newlines, and a remote name holding them shows as
+    written."""
+    assert display.escape_control(text) == text
+    assert display.safe_message(display.compose("{value}\n", value=text)) == text + "\n"
     assert display.redact_remote_name(text) == text
 
 

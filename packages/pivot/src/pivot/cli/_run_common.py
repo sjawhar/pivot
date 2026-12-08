@@ -850,12 +850,12 @@ def run_tui_with_engine(
                     with contextlib.suppress(KeyboardInterrupt):
                         thread.join()
             if exit_message is not None:
-                click.echo(exit_message, err=True)
+                click.echo(display.safe_message(exit_message), err=True)
             raise
         if app_error is not None:
             raise app_error
         if exit_message is not None:
-            click.echo(exit_message, err=True)
+            click.echo(display.safe_message(exit_message), err=True)
         # A quit ends as Ctrl+C does, after a confirmed prompt whether or not the run ended first,
         # else when the quit's cancel stopped the run; the engine's error, raised below, wins
         stopped_by_quit = exit_message is not None or (quit_requested and not engine_record.results)

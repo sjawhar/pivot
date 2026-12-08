@@ -620,6 +620,7 @@ def print_transfer_errors(errors: list[str], max_shown: int = 5) -> None:
     if not errors:
         return
     for err in errors[:max_shown]:
-        click.echo(f"  Error: {display.safe_message(err)}", err=True)
+        shown = display.redact_url_credentials(display.escape_control(err))
+        click.echo(f"  Error: {shown}", err=True)
     if len(errors) > max_shown:
         click.echo(f"  ... and {len(errors) - max_shown} more errors", err=True)

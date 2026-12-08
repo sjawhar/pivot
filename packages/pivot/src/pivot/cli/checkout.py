@@ -721,7 +721,7 @@ def _print_summary(outcomes: list[RestoreOutcome], quiet: bool) -> bool:
             click.echo("")  # Add blank line after success summary
         click.echo(f"Missing {missing} file(s) from:")
         for name in failures[:15]:
-            click.echo(f"  {name}")
+            click.echo(f"  {display.escape_control(name)}")
         if len(failures) > 15:
             click.echo(f"  ... and {len(failures) - 15} more")
         click.echo("")
