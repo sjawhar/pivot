@@ -7,18 +7,20 @@ import io
 import json
 import math
 import pathlib
+import platform
 import random
 import re
 import sys
 import tempfile
-from typing import NotRequired, TypedDict
+from typing import NotRequired, TypedDict, cast
 
 import compare
 
 _SERIES = 10_000
-_DEVELOPMENT_SERIES = 5_000
-_DEVELOPMENT_SOURCE = "dev-signrank-nu8.json"
-_DEVELOPMENT_SHA256 = "9f272050ac10bb6bc38abe8b1db25a1c9f0c694f79d878d648c3c3368c5117a8"
+_DEVELOPMENT_SERIES = 10_000
+_DEVELOPMENT_SOURCE = "interval_development.json"
+_DEVELOPMENT_SHA256 = "d337d8255d39d204fa9721f706f11c9547df83cd3a961e08b5562bcb5f636c84"
+_SELECTION_SHA256 = "94a1fba010d4f2f6b369a08bcd84fd15adef1733521519785d9a521e9bfaaedf"
 _LIMIT_PCT = 2
 _SHIFTS = (1.03, 1.08)
 
@@ -32,6 +34,7 @@ class _Generator(enum.StrEnum):
     G6 = "G6"
     G7 = "G7"
     G8 = "G8"
+    G9 = "G9"
 
 
 class _Metric(enum.StrEnum):
@@ -89,6 +92,8 @@ class _Power(TypedDict):
     development_p: float
     development_bound: _Bound
     absolute_floor: _Bound | None
+    required_detections: int
+    required_detections_passed: bool
     passed: bool
 
 
@@ -103,6 +108,43 @@ class _MetricResult(TypedDict):
     coverage: _Coverage | None
     power: list[_Power]
     passed: bool
+
+
+class _DevelopmentPower(TypedDict):
+    candidate: str
+    cell: int
+    metric: str
+    multiplier: float
+    detected: int
+
+
+class _Development(TypedDict):
+    power: list[_DevelopmentPower]
+
+
+class _PowerRequirement(TypedDict):
+    cell: int
+    metric: _Metric
+    multiplier: float
+    development_detections: int
+    development_denominator: int
+    development_p: float
+    development_bound: float
+    absolute_floor: float | None
+    required_detections: int
+
+
+type _PowerKey = tuple[int, _Metric, float]
+
+
+class _Provenance(TypedDict):
+    script_sha256: str
+    compare_sha256: str
+    development_source: str
+    development_source_sha256: str | None
+    development_source_expected_sha256: str
+    frozen_selection_sha256: str
+    python_version: str
 
 
 class _BoundaryResult(TypedDict):
@@ -137,6 +179,8 @@ class _CliMetricResult(TypedDict):
     printed_low_pct: str | None
     printed_high_pct: str | None
     qualification_present: bool
+    assumptions_unverified_statement_present: bool
+    expected_regression: bool | None
     interval_not_estimated_reason: str | None
     passed: bool
 
@@ -144,6 +188,7 @@ class _CliMetricResult(TypedDict):
 class _CliResult(TypedDict):
     cell: int
     exit_status: int
+    expected_exit_status: int | None
     stdout: str
     stderr: str
     metrics: list[_CliMetricResult]
@@ -183,6 +228,7 @@ def _cells() -> tuple[_Cell, ...]:
         _Cell(generator=_Generator.G1, parameters=_Parameters(phi=0.7, s=0.01), n=48),
         _Cell(generator=_Generator.G1, parameters=_Parameters(phi=0.7, s=0.03), n=48),
         _Cell(generator=_Generator.G1, parameters=_Parameters(phi=0.7, s=0.05), n=48),
+        _Cell(generator=_Generator.G9, parameters=_Parameters(), n=48),
     )
 
 
@@ -258,6 +304,20 @@ def _g8(rng: random.Random, n: int) -> _Pair:
     return base, head
 
 
+def _g9(rng: random.Random, n: int) -> list[float]:
+    levels = (-0.035, 0.0, 0.035)
+    states = [rng.randrange(3)]
+    for _ in range(1, n):
+        state = states[-1]
+        u = rng.random()
+        if u >= 0.85:
+            other_states = tuple(index for index in range(3) if index != state)
+            state = rng.choice(other_states)
+        states.append(state)
+    noises = [rng.gauss(0, 0.02) for _ in range(n)]
+    return [levels[state] + noise for state, noise in zip(states, noises, strict=True)]
+
+
 def _generate(cell: _Cell, rng: random.Random) -> _Pair:
     n = cell["n"]
     parameters = cell["parameters"]
@@ -285,6 +345,8 @@ def _generate(cell: _Cell, rng: random.Random) -> _Pair:
             x = _g7(rng, n)
         case _Generator.G8:
             return _g8(rng, n)
+        case _Generator.G9:
+            x = _g9(rng, n)
     return [1.0] * n, [math.exp(value) for value in x]
 
 
@@ -337,22 +399,54 @@ def _coverage(
     return result, first
 
 
-def _development_counts(cell: _Cell) -> tuple[int, int]:
-    # dev-signrank-nu8.json stores rates; these are those rates times its 5,000 series.
-    by_phi_and_s = {
-        (0.0, 0.01): (5_000, 5_000),
-        (0.0, 0.03): (4_756, 5_000),
-        (0.0, 0.05): (3_111, 4_999),
-        (0.7, 0.01): (4_988, 5_000),
-        (0.7, 0.03): (2_820, 4_997),
-        (0.7, 0.05): (1_302, 4_565),
-    }
-    parameters = cell["parameters"]
-    assert "phi" in parameters and "s" in parameters
-    return by_phi_and_s[parameters["phi"], parameters["s"]]
+def _development_counts(development: _Development) -> dict[_PowerKey, int]:
+    counts = dict[_PowerKey, int]()
+    for row in development["power"]:
+        if row["candidate"] == "IS6":
+            key = row["cell"], _Metric(row["metric"]), row["multiplier"]
+            counts[key] = row["detected"]
+    return counts
 
 
-def _power(number: int, cell: _Cell, rng: random.Random) -> list[_Power]:
+def _power_requirements(counts: dict[_PowerKey, int]) -> dict[_PowerKey, _PowerRequirement]:
+    requirements = dict[_PowerKey, _PowerRequirement]()
+    for number in range(18, 24):
+        for metric in _Metric:
+            for multiplier in _SHIFTS:
+                key = number, metric, multiplier
+                h_dev = counts[key]
+                p = (h_dev + 0.5) / (_DEVELOPMENT_SERIES + 1)
+                minimum = max(
+                    0.0,
+                    p - 3 * math.sqrt(p * (1 - p) * (1 / _DEVELOPMENT_SERIES + 1 / _SERIES)),
+                )
+                floor = None
+                if number in (18, 19) and multiplier == 1.03:
+                    floor = 0.90
+                if number == 23 and multiplier == 1.08:
+                    floor = 0.85
+                required = math.ceil(_SERIES * max(minimum, floor if floor is not None else 0.0))
+                requirements[key] = _PowerRequirement(
+                    cell=number,
+                    metric=metric,
+                    multiplier=multiplier,
+                    development_detections=h_dev,
+                    development_denominator=_DEVELOPMENT_SERIES,
+                    development_p=p,
+                    development_bound=minimum,
+                    absolute_floor=floor,
+                    required_detections=required,
+                )
+    return requirements
+
+
+def _power(
+    number: int,
+    cell: _Cell,
+    metric: _Metric,
+    rng: random.Random,
+    requirements: dict[_PowerKey, _PowerRequirement],
+) -> list[_Power]:
     detections = [0, 0]
     nonestimable = [0, 0]
     reasons = [dict[str, int](), dict[str, int]()]
@@ -370,21 +464,16 @@ def _power(number: int, cell: _Cell, rng: random.Random) -> list[_Power]:
                 continue
             detections[index] += int(verdict["outcome"] == compare.Outcome.REGRESSION)
     results = list[_Power]()
-    for index, (multiplier, h_dev) in enumerate(
-        zip(_SHIFTS, _development_counts(cell), strict=True)
-    ):
+    for index, multiplier in enumerate(_SHIFTS):
+        requirement = requirements[number, metric, multiplier]
         rate = detections[index] / _SERIES
-        p = (h_dev + 0.5) / (_DEVELOPMENT_SERIES + 1)
-        minimum = max(
-            0.0,
-            p - 3 * math.sqrt(p * (1 - p) * (1 / _DEVELOPMENT_SERIES + 1 / _SERIES)),
-        )
+        minimum = requirement["development_bound"]
         development_bound = _Bound(minimum=minimum, observed=rate, passed=rate >= minimum)
         floor = None
-        if number in (18, 19) and multiplier == 1.03:
-            floor = _Bound(minimum=0.90, observed=rate, passed=rate >= 0.90)
-        if number == 23 and multiplier == 1.08:
-            floor = _Bound(minimum=0.85, observed=rate, passed=rate >= 0.85)
+        floor_minimum = requirement["absolute_floor"]
+        if floor_minimum is not None:
+            floor = _Bound(minimum=floor_minimum, observed=rate, passed=rate >= floor_minimum)
+        required_passed = detections[index] >= requirement["required_detections"]
         results.append(
             _Power(
                 multiplier=multiplier,
@@ -394,12 +483,18 @@ def _power(number: int, cell: _Cell, rng: random.Random) -> list[_Power]:
                 power=rate,
                 nonestimable=nonestimable[index],
                 nonestimable_reasons=reasons[index],
-                development_detections=h_dev,
-                development_denominator=_DEVELOPMENT_SERIES,
-                development_p=p,
+                development_detections=requirement["development_detections"],
+                development_denominator=requirement["development_denominator"],
+                development_p=requirement["development_p"],
                 development_bound=development_bound,
                 absolute_floor=floor,
-                passed=development_bound["passed"] and (floor is None or floor["passed"]),
+                required_detections=requirement["required_detections"],
+                required_detections_passed=required_passed,
+                passed=(
+                    required_passed
+                    and development_bound["passed"]
+                    and (floor is None or floor["passed"])
+                ),
             )
         )
     return results
@@ -458,19 +553,23 @@ def _cli_metric(
     expected_low = None
     expected_high = None
     reason = None
+    expected_regression = None
     try:
-        low, high = compare.ratio_interval(base, head)
-        expected_low = f"{(low - 1) * 100:+.1f}"
-        expected_high = f"{(high - 1) * 100:+.1f}"
+        verdict = compare.judge(base, head, _LIMIT_PCT)
+        expected_low = f"{(verdict['low'] - 1) * 100:+.1f}"
+        expected_high = f"{(verdict['high'] - 1) * 100:+.1f}"
+        expected_regression = verdict["outcome"] == compare.Outcome.REGRESSION
     except compare.IntervalNotEstimatedError as error:
         reason = str(error)
     matching = [line for line in lines if f" {scenario} {metric}: " in line]
     printed_low = None
     printed_high = None
     qualified = False
+    assumptions_unverified = False
     if len(matching) == 1:
         line = matching[0]
         qualified = "model-dependent nominal 95% CI" in line
+        assumptions_unverified = "model assumptions are not verified" in line
         match = re.search(r"model-dependent nominal 95% CI ([+-]\d+\.\d)% to ([+-]\d+\.\d)%", line)
         if match is not None:
             printed_low, printed_high = match.groups()
@@ -482,10 +581,13 @@ def _cli_metric(
         printed_low_pct=printed_low,
         printed_high_pct=printed_high,
         qualification_present=qualified,
+        assumptions_unverified_statement_present=assumptions_unverified,
+        expected_regression=expected_regression,
         interval_not_estimated_reason=reason,
         passed=(
             reason is None
             and qualified
+            and assumptions_unverified
             and printed_low == expected_low
             and printed_high == expected_high
         ),
@@ -527,32 +629,61 @@ def _cli(number: int, first: dict[_Metric, _Pair]) -> _CliResult:
             )
     lines = stdout.getvalue().splitlines()
     metrics = [_cli_metric(scenario, metric, first[metric], lines) for metric in _Metric]
+    expected_status = None
+    if all(result["expected_regression"] is not None for result in metrics):
+        expected_status = int(any(result["expected_regression"] for result in metrics))
     return _CliResult(
         cell=number,
         exit_status=status,
+        expected_exit_status=expected_status,
         stdout=stdout.getvalue(),
         stderr=stderr.getvalue(),
         metrics=metrics,
-        passed=status in (0, 1) and len(lines) == 2 and all(result["passed"] for result in metrics),
+        passed=(
+            status == expected_status
+            and len(lines) == 2
+            and all(result["passed"] for result in metrics)
+        ),
     )
 
 
 def main() -> int:
-    script_sha256 = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
-    compare_path = pathlib.Path(compare.__file__)
-    compare_sha256 = hashlib.sha256(compare_path.read_bytes()).hexdigest()
+    script_path = pathlib.Path(__file__)
+    provenance = _Provenance(
+        script_sha256=hashlib.sha256(script_path.read_bytes()).hexdigest(),
+        compare_sha256=hashlib.sha256(pathlib.Path(compare.__file__).read_bytes()).hexdigest(),
+        development_source=_DEVELOPMENT_SOURCE,
+        development_source_sha256=None,
+        development_source_expected_sha256=_DEVELOPMENT_SHA256,
+        frozen_selection_sha256=_SELECTION_SHA256,
+        python_version=platform.python_version(),
+    )
+    try:
+        data = script_path.with_name(_DEVELOPMENT_SOURCE).read_bytes()
+        development_sha256 = hashlib.sha256(data).hexdigest()
+        provenance["development_source_sha256"] = development_sha256
+        if development_sha256 != _DEVELOPMENT_SHA256:
+            raise ValueError(
+                f"{_DEVELOPMENT_SOURCE}: expected sha256 {_DEVELOPMENT_SHA256}, "
+                + f"got {development_sha256}"
+            )
+        development = cast("_Development", json.loads(data))
+        requirements = _power_requirements(_development_counts(development))
+    except (OSError, ValueError) as error:
+        print(json.dumps({**provenance, "error": str(error), "passed": False}, indent=2))
+        return 1
     results = list[_MetricResult]()
     boundaries = list[_BoundaryResult]()
     cli = list[_CliResult]()
     for number, cell in enumerate(_cells(), start=1):
         first = dict[_Metric, _Pair]()
         for m, metric in enumerate(_Metric, start=1):
-            seed = 520000 + 2 * (number - 1) + m
+            seed = 620000 + 2 * (number - 1) + m
             rng = random.Random(seed)
             coverage = None
             power = list[_Power]()
-            if number <= 17:
-                claimed = number <= 10
+            if number <= 17 or number == 24:
+                claimed = number <= 10 or number == 24
                 coverage, pair = _coverage(cell, rng, claimed=claimed)
                 purpose = "claimed_coverage" if claimed else "report_only"
                 passed = coverage["passed"]
@@ -562,7 +693,7 @@ def main() -> int:
                         boundaries.append(_boundary(number, metric, pair))
             else:
                 purpose = "power"
-                power = _power(number, cell, rng)
+                power = _power(number, cell, metric, rng, requirements)
                 passed = all(result["passed"] for result in power)
             results.append(
                 _MetricResult(
@@ -578,7 +709,7 @@ def main() -> int:
                     passed=passed,
                 )
             )
-        if number <= 10:
+        if number <= 10 or number == 24:
             cli.append(_cli(number, first))
     passed = (
         all(result["passed"] for result in results)
@@ -588,15 +719,16 @@ def main() -> int:
     print(
         json.dumps(
             {
-                "script_sha256": script_sha256,
-                "compare_sha256": compare_sha256,
+                **provenance,
                 "series_per_cell_metric": _SERIES,
                 "development_series_per_cell": _DEVELOPMENT_SERIES,
-                "development_source": _DEVELOPMENT_SOURCE,
-                "development_source_sha256": _DEVELOPMENT_SHA256,
-                "coverage_interval_attempts": 17 * 2 * _SERIES,
+                "power_requirements": list(requirements.values()),
+                "coverage_interval_attempts": 18 * 2 * _SERIES,
                 "power_judgements": 6 * 2 * len(_SHIFTS) * _SERIES,
-                "simulation_interval_attempts": (17 + 6 * len(_SHIFTS)) * 2 * _SERIES,
+                "simulation_interval_attempts": (18 + 6 * len(_SHIFTS)) * 2 * _SERIES,
+                "cli_and_reference_interval_attempts": 11 * 4,
+                "full_interval_attempts": (18 + 6 * len(_SHIFTS)) * 2 * _SERIES + 11 * 4,
+                "short_refusal_calls": len(boundaries),
                 "cells": results,
                 "boundaries": boundaries,
                 "cli": cli,
