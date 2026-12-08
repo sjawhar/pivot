@@ -248,8 +248,10 @@ def unset_nested(data: dict[str, Any], keys: list[str], *extra: list[str]) -> bo
 
     Removing an own key reveals any inherited value. A key the mapping only inherits stays
     removed, so the read-back check refuses text that would restore it, unless the mapping is
-    left empty and removed itself. A parent left empty is removed only from a mapping that holds
-    it as its own entry: a mapping that only inherits it keeps it, as its merge source gives it.
+    left empty: then its merge key goes too, so the mapping, and every alias of it, holds no
+    entry, and its parent removes it where it holds it as its own entry. A parent left empty is
+    removed only from a mapping that holds it as its own entry: a mapping that only inherits it
+    keeps it, as its merge source gives it.
     """
     first = _held_path(data, keys)
     if first is None:
@@ -281,6 +283,8 @@ def unset_nested(data: dict[str, Any], keys: list[str], *extra: list[str]) -> bo
                 _remove_entry(mapping, key)
         if isinstance(mapping, ruamel.yaml.comments.CommentedMap):
             _form_merge(mapping, excluded)
+            if excluded and not mapping:
+                delattr(mapping, ruamel.yaml.comments.merge_attrib)
     return True
 
 
@@ -358,10 +362,12 @@ def _remove_entry(mapping: dict[str, Any], key: str) -> bool:
         del mapping[key]
         return False
     inherited = _inherited_only(mapping, key)
-    # ruamel 0.19.1 comments.py:937-938 calls update_key_value, which still expects tuple
-    # sources (:1018); keep its delete bookkeeping, and leave the mappings that merge this one to
-    # `_form_merge` instead of that broken update.
-    referents = mapping._ref
+    # ruamel's `CommentedMap.__delitem__` calls `update_key_value` on each mapping that merges
+    # this one, which it lists in its private `_ref`, and `update_key_value` still indexes each
+    # merge source as a tuple. Keep the delete's own bookkeeping, clear `_ref` around it, and leave
+    # those mappings to `_form_merge`. The stub leaves `_ref` out, as pyright reads a protected
+    # member a stub declares as public; `pyproject.toml` caps ruamel.yaml for it.
+    referents = cast("list[ruamel.yaml.comments.CommentedMap]", mapping._ref)  # pyright: ignore[reportAttributeAccessIssue]
     saved = referents[:]
     referents.clear()
     try:
@@ -392,8 +398,8 @@ def _form_merge(
     if not sources:
         return
     own = list(mapping.non_merged_items())
-    # ruamel 0.19.1 comments.py:1009-1012 fills inherited entries through the ordered base, not
-    # __setitem__ (:876), which would make them own keys. The base clear also leaves merge
+    # ruamel's `add_yaml_merge` fills inherited entries through the ordered base, not through
+    # `CommentedMap.__setitem__`, which would make them own keys. The base clear also leaves merge
     # positions, comments, anchors and own-key bookkeeping intact.
     _ORDERED_BASE.clear(mapping)
     for key, item in own:

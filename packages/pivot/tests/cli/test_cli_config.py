@@ -546,6 +546,13 @@ _ALIAS_KEY = b"foo: {&k a: 1}\nbar: {*k : 2}\n"
             "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\nd.dir = x ({scope})\n",
             id="unset-an-inherited-key-beside-an-own-key",
         ),
+        pytest.param(
+            b"d: &d {dir: x}\ncache: &c {<<: *d, checkout_mode: [copy]}\nother: *c\n",
+            ("unset", "cache.dir"),
+            "cache.checkout_mode = copy ({scope})\ncache.dir = x ({scope})\nd.dir = x ({scope})\n"
+            + "other.checkout_mode = copy ({scope})\nother.dir = x ({scope})\n",
+            id="unset-an-inherited-key-beside-an-own-key-of-a-shared-mapping",
+        ),
     ],
 )
 def test_config_edit_refuses_text_that_reads_back_as_another_file(
@@ -746,6 +753,30 @@ def test_config_edit_refuses_text_that_reads_back_as_another_file(
             b"base: &b\n  remotes: {}\n<<: *b\n",
             "base.remotes = {{}} ({scope})\n",
             id="unset-the-last-remote-of-remotes-a-merge-key-gives",
+        ),
+        pytest.param(
+            b"d: &d {dir: x}\ncache: &c {<<: *d, dir: z}\nother: *c\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"d: &d {dir: x}\ncache: &c {<<: *d}\nother: *c\n",
+            "cache.dir = x ({scope})\nd.dir = x ({scope})\nother.dir = x ({scope})\n",
+            id="unset-an-own-key-of-a-shared-mapping-over-its-merge-key",
+        ),
+        pytest.param(
+            b"d: &d {dir: x}\ncache: &c {<<: *d}\nother: *c\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"d: {dir: x}\nother: {}\n",
+            "d.dir = x ({scope})\n",
+            id="unset-the-only-key-a-shared-mapping-inherits",
+        ),
+        pytest.param(
+            b"d: &d {dir: x}\ncache: &c {<<: *d}\nother: [*c]\n",
+            ("unset", "cache.dir"),
+            "Removed cache.dir from {scope} config\n",
+            b"d: {dir: x}\nother: [{}]\n",
+            "d.dir = x ({scope})\nother = {{}} ({scope})\n",
+            id="unset-the-only-key-a-mapping-a-list-shares-inherits",
         ),
     ],
 )
