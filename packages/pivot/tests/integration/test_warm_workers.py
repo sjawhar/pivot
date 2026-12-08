@@ -1791,7 +1791,11 @@ async def test_watch_reload_checks_dependencies_once(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
             checks.clear()
-            (root / "pipeline.py").write_text(_CHAIN_OF_THREE_PIPELINE)
+            # Moved in whole: a write_text's truncation and write can reach the watcher as two
+            # batches, and so as two reloads
+            staged = tmp_path / "pipeline.py.next"
+            staged.write_text(_CHAIN_OF_THREE_PIPELINE)
+            os.replace(staged, root / "pipeline.py")
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
@@ -1904,7 +1908,11 @@ async def test_watch_reload_restarts_its_runs_width_of_warm_workers(
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_engine_state(EngineState.IDLE))
-            (root / "pipeline.py").write_text(_CHAIN_OF_THREE_PIPELINE)
+            # Moved in whole: a write_text's truncation and write can reach the watcher as two
+            # batches, and so as two reloads
+            staged = tmp_path / "pipeline.py.next"
+            staged.write_text(_CHAIN_OF_THREE_PIPELINE)
+            os.replace(staged, root / "pipeline.py")
             reload = await recorder.wait_for(
                 lambda event: event["type"] == "pipeline_reloaded" and event["error"] is None,
                 start=first_idle,
