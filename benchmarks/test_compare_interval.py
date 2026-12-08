@@ -51,22 +51,38 @@ def test_median_over_limit_inside_the_noise_is_not_a_regression(
     assert [line.split()[0] for line in out.splitlines()] == ["UNRESOLVED", "ok"], out
 
 
+@pytest.mark.parametrize(
+    ("metric", "head_wall", "head_cpu"),
+    [
+        pytest.param("wall_s", [1.0] * 24 + [1.5] * 24, helpers.vary(2.0), id="wall"),
+        pytest.param("cpu_s", helpers.vary(1.0), [2.0] * 24 + [3.0] * 24, id="cpu"),
+    ],
+)
 def test_interval_with_lower_bound_at_one_is_not_a_regression(
-    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    metric: str,
+    head_wall: list[float],
+    head_cpu: list[float],
 ) -> None:
-    # The median per-rep ratio is 1.25 (+25%) against a 10% limit, but half the reps did not change
-    # at all, so the interval's lower bound is exactly 1, which is not entirely above 1.
-    base_wall = [1.0] * 48
-    head_wall = [1.0] * 24 + [1.5] * 24
-    assert compare.ratio_interval(base_wall, head_wall)[0] == 1.0, "the construction needs a 1"
-    base = helpers.rows(base_wall, [2.0] * 48)
-    head = helpers.rows(head_wall, helpers.vary(2.0))
+    # The metric's median per-rep ratio is 1.25 (+25%) against a 10% limit, but half the reps did
+    # not change at all, so the interval's lower bound is exactly 1, which is not entirely above 1.
+    base_values = {"wall_s": [1.0] * 48, "cpu_s": [2.0] * 48}
+    head_values = {"wall_s": head_wall, "cpu_s": head_cpu}
+    assert compare.ratio_interval(base_values[metric], head_values[metric])[0] == 1.0, (
+        "the construction needs a 1"
+    )
+    base = helpers.rows(base_values["wall_s"], base_values["cpu_s"])
+    head = helpers.rows(head_wall, head_cpu)
 
     exit_code = helpers.run_compare(tmp_path, base, head)
 
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     assert exit_code == 0, f"an interval that reaches 1 is not entirely above 1:\n{out}"
-    assert [line.split()[0] for line in out.splitlines()] == ["UNRESOLVED", "ok"], out
+    verdicts = {line.split()[2].removesuffix(":"): line.split()[0] for line in out.splitlines()}
+    assert verdicts == {"wall_s": "ok", "cpu_s": "ok"} | {metric: "UNRESOLVED"}, out
+    assert len(out.splitlines()) == len(verdicts), out
+    assert err == "", err
 
 
 @pytest.mark.parametrize(
@@ -411,7 +427,7 @@ def test_limit_boundaries_for_each_metric(
     assert err == "", err
 
 
-# Frozen AR(1) control: seed 440001, phi 0.7, spread 0.05, series index 4.
+# Frozen ordered 48-rep log-ratio control.
 _DEPENDENCE_LOG_RATIOS = [
     -0.035607,
     0.019217,

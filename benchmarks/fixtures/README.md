@@ -24,6 +24,10 @@ row names a directory, the sha256 values are those of its files, and the Sample 
   It measured base `84372e2` against GitHub's merge `fea87598`, and the gate of `84372e2` reported
   `multi/task/touch` wall and CPU as REGRESSION. The repository keeps it as the record of that
   result, and `test_verdict_table.py` reads it by its job id.
+- Job 145706663127, the `multi` job of run 47530592404 attempt 1, is A/A sample 10 of
+  `calibration.json` and the control that the localized rows of `test_verdict_table.py` edit. The
+  tests read it by its job id, so a recalibration that drops it from `calibration.json` keeps it
+  here, with `—` in its Sample cell.
 - Every other job is an A/A sample of `calibration.json`. A job's Sample cell is its sample number
   in `calibration.json`, or `—` when `calibration.json` does not hold the job.
 

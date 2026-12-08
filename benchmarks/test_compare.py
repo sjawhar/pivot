@@ -102,7 +102,9 @@ def test_unequal_rep_counts_cannot_be_compared(
     head = helpers.rows([1.0] * 5, [2.0] * 5)
 
     assert helpers.run_compare(tmp_path, base, head) == 2
-    assert "rep counts" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert "rep counts" in err
 
 
 def test_a_few_fast_head_reps_do_not_hide_a_regression(
@@ -140,7 +142,9 @@ def test_failed_run_cannot_be_compared(
     head = helpers.rows([1.0] * 6, [2.0] * 6, exit_codes=[0, 0, 1, 0, 0, 0])
 
     assert helpers.run_compare(tmp_path, base, head) == 2
-    assert "exited with code 1" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert "exited with code 1" in err
 
 
 def test_scenario_on_one_side_only_cannot_be_compared(
@@ -152,7 +156,9 @@ def test_scenario_on_one_side_only_cannot_be_compared(
     head = helpers.rows([1.0] * 6, [2.0] * 6)
 
     assert helpers.run_compare(tmp_path, base, head) == 2
-    assert helpers.WARM in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert helpers.WARM in err
 
 
 def test_scenario_without_threshold_cannot_be_compared(
@@ -162,7 +168,9 @@ def test_scenario_without_threshold_cannot_be_compared(
     head = helpers.rows([1.0] * 6, [2.0] * 6)
 
     assert helpers.run_compare(tmp_path, base, head, limits={}) == 2
-    assert f"no threshold for {helpers.SCENARIO}" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert f"no threshold for {helpers.SCENARIO}" in err
 
 
 def test_threshold_missing_one_metric_cannot_be_compared(
@@ -174,7 +182,9 @@ def test_threshold_missing_one_metric_cannot_be_compared(
     assert (
         helpers.run_compare(tmp_path, base, head, limits={helpers.SCENARIO: {"wall_pct": 10}}) == 2
     )
-    assert f"no threshold for {helpers.SCENARIO} cpu_pct" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert f"no threshold for {helpers.SCENARIO} cpu_pct" in err
 
 
 def test_runs_on_different_core_counts_cannot_be_compared(
@@ -184,7 +194,9 @@ def test_runs_on_different_core_counts_cannot_be_compared(
     head = helpers.rows([1.0] * 6, [2.0] * 6, cpu_count=2)
 
     assert helpers.run_compare(tmp_path, base, head) == 2
-    assert "core counts" in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
+    assert "core counts" in err
 
 
 @pytest.mark.parametrize(
@@ -201,7 +213,8 @@ def test_non_string_scenario_cannot_be_compared(
     limits = {"5": {"wall_pct": 10, "cpu_pct": 10}}
 
     assert helpers.run_compare(tmp_path, rows, rows, *extra, limits=limits) == 2
-    err = capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == "", out
     assert err.startswith("cannot compare: ") and "scenario must be a string" in err, err
 
 
@@ -366,8 +379,9 @@ def test_file_that_cannot_be_read_is_named_in_one_line(
 
     exit_code = helpers.run_main(tmp_path, argv)
 
-    err = capsys.readouterr().err
+    out, err = capsys.readouterr()
     assert exit_code == 2, f"{name} that cannot be read must exit 2, not {exit_code}: {err}"
+    assert out == "", out
     assert err.startswith(f"cannot compare: {tmp_path / name}{message}"), err
     assert err.count("\n") == 1, err
 
@@ -734,8 +748,9 @@ def test_input_that_cannot_be_compared_exits_2_with_one_line(
 
     exit_code = helpers.run_main(tmp_path, argv)
 
-    err = capsys.readouterr().err
+    out, err = capsys.readouterr()
     assert exit_code == 2, f"input that cannot be compared must exit 2, not {exit_code}: {err}"
+    assert out == "", out
     assert err.startswith("cannot compare: ") and err.count("\n") == 1, err
     assert "fewer than the 48" not in err and "sign variance" not in err, (
         "existing file and data refusals must precede interval checks",

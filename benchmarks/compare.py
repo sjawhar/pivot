@@ -11,8 +11,9 @@ The threshold file gives each scenario its own limits, {"<scenario>": {"wall_pct
 alike.
 
 The gate tests one statistic, the median per-rep ratio head[i] / base[i], pairing the reps of the
-two sides by their `rep` number. run.py interleaves base and head within each rep, so a pair
-shares the machine's state, and a change of speed during the job moves both sides of a pair. The
+two sides by their `rep` number. run.py runs base and head one after the other within each rep.
+The two runs of a pair are close in time but not simultaneous, so they can encounter different
+machine states. A change of speed that lasts across both runs can affect both sides of a pair. The
 change between the two sides' medians does not pair the reps: in a job whose times fall in two
 groups, each median can sit at the edge of a group, where a difference of two reps can move it by
 2% or more.
@@ -45,16 +46,20 @@ one-based ranks lie in 1..n and can be asymmetric. There is no single symmetric 
 The prefix fsum order above fixes the floating-point arithmetic. No random generator is used.
 The same ordered input gives the same interval, and changing rep order can change it.
 
-The variance estimator adapts Yixiao Sun, Journal of Econometrics 173 (2013), 135-146,
-sections 2-4, especially the null-score construction in section 4, equation (3):
-https://econweb.ucsd.edu/~yisun/hotelling_2012.pdf. The sign-score inversion and finite-sample
+The variance estimator adapts sections 2-4 of Yixiao Sun, "Heteroscedasticity and Autocorrelation
+Robust F Test Using Orthonormal Series Variance Estimator", March 11, 2012,
+https://econweb.ucsd.edu/~yisun/hotelling_2012.pdf. It draws especially on the null-score
+construction in section 4, equation (3). The sign-score inversion and finite-sample
 hull are adaptations, not a finite-sample theorem from that paper. The critical value 3.50
 is development-calibrated, not a Student-t quantile.
 
-The locked validation in benchmarks/interval_validation.py tests stationary Gaussian and
-Student-t AR(1) sequences, lag-one correlation -0.45 to 0.7, ARMA(1,1), a noisy two-state
-Markov regime, an alternating order effect of 0.01, and a held-out three-state Markov regime,
-at the protocol's counts of 48, 49 and 96 reps. Any coverage claim is conditional on the
+The locked validation in benchmarks/interval_validation.py tests log-ratio sequences. Gaussian
+AR(1) processes use AR coefficients -0.45, 0, 0.3 and 0.7, and each starts in its stationary
+distribution. An AR(1) process with AR coefficient 0.5 is driven by Student-t innovations with
+3 degrees of freedom. A Gaussian ARMA(1,1) process has AR coefficient 0.7 and MA coefficient
+0.3. These two start at 0 and discard 200 steps before the kept reps. The validation also tests
+a noisy two-state Markov regime, an alternating order effect of 0.01 and a three-state Markov
+regime. The protocol's counts are 48, 49 and 96 reps. Any coverage claim is conditional on the
 generators and counts that pass that validation, not universal 95% coverage. The sign-score
 process needs a suitable weighted central limit approximation under short dependence; the
 paper does not prove that approximation for these 48-rep binary sign processes. Trends,

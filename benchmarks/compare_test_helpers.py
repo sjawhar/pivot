@@ -89,7 +89,7 @@ def vary(centre: float, n: int = 48) -> list[float]:
 
 
 # 48 base wall times, in rep order, from run 39531104040's fan-100/pipeline/touch: two clusters,
-# 28 reps at 2.57-2.92 s and 20 at 3.32-3.59 s.
+# 29 reps at 2.5654-2.9167 s and 19 at 3.3242-3.5885 s.
 TWO_CLUSTER_BASE = [
     3.4788, 2.803, 2.6493, 2.7654, 2.6445, 2.6971, 2.6471, 3.3751,
     3.3989, 3.4298, 3.4075, 3.4097, 3.4259, 3.5547, 3.5885, 2.6731,

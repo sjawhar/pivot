@@ -43,6 +43,8 @@ _SCALED_JOB = 118715583214
 # Pull request #617, job bench (multi) of run 47956556950 attempt 1: base 84372e2 against GitHub's
 # merge fea87598. The gate of 84372e2 reported multi/task/touch wall_s and cpu_s as REGRESSION.
 _RECORDED_JOB = 147107889680
+# Sample 10, the multi A/A job of run 47530592404 attempt 1, which the localized rows edit.
+_LOCALIZED_JOB = 145706663127
 # The cpu_pct of multi/pipeline/cold in `git show e1d6d49:benchmarks/threshold.json`.
 _E1D6D49_COLD_CPU_PCT = 2
 # L of the verdict table: the limit the committed threshold.json gives multi/pipeline/cold cpu_s.
@@ -317,7 +319,7 @@ _COLD_CPU_REGRESSED = _Verdicts(
         ),
         *(
             pytest.param(
-                145706663127,
+                _LOCALIZED_JOB,
                 functools.partial(_helper_localized_slowdown, metric),
                 _Verdicts(
                     kind="verdicts",
@@ -580,13 +582,13 @@ def test_fixture_inventory_matches_the_readme(tmp_path: pathlib.Path) -> None:
     jobs = [cells[0] for cells in rows]
     repeated = sorted({job for job in jobs if jobs.count(job) > 1})
     assert not repeated, f"jobs with more than one row in {_FIXTURES_README}: {repeated}"
-    directories = {path.parent.name for path in _FIXTURES.glob("*/*.jsonl.gz")}
+    directories = {path.name for path in _FIXTURES.iterdir() if path.is_dir()}
     unlisted = sorted(directories - set(jobs))
     assert not unlisted, f"fixture directories with no row in {_FIXTURES_README}: {unlisted}"
     missing = sorted(set(jobs) - directories)
     assert not missing, f"rows of {_FIXTURES_README} whose job has no fixture directory: {missing}"
 
-    read_by_id = [_ATTEMPT_1_JOB, _ATTEMPT_2_JOB, _SCALED_JOB, _RECORDED_JOB]
+    read_by_id = [_ATTEMPT_1_JOB, _ATTEMPT_2_JOB, _SCALED_JOB, _RECORDED_JOB, _LOCALIZED_JOB]
     absent = [job for job in read_by_id if str(job) not in directories or str(job) not in jobs]
     assert not absent, (
         f"jobs that the tests read by their ids, with no fixture directory or no row: {absent}"
