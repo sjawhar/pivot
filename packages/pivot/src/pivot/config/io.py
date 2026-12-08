@@ -48,8 +48,7 @@ _MAPPING_FIELDS = tuple(
 
 
 class _ConfigRepresenter(ruamel.yaml.representer.RoundTripRepresenter):
-    """Write pairs as lists with aliases intact, leaving their changed kind to the read-back
-    check."""
+    """Write pairs as lists with aliases intact for the read-back kind check."""
 
 
 _ConfigRepresenter.add_representer(config_files.Pairs, _ConfigRepresenter.represent_list)
