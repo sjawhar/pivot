@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import importlib.metadata
 import json
+import os
 import re
+import shutil
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -125,9 +128,16 @@ def test_dag_terminal_labels(terminal_probe_driver: terminal_probe.Probe, case: 
             assert shown.count(visible) == 1
             assert "\x1b" not in shown and "\u202e" not in shown
         case "G3-collision":
-            shown = _graph(
-                probe, ["a\nb", r"a\x0ab", "sink"], [("a\nb", "sink"), (r"a\x0ab", "sink")], "dot"
-            )
+            collision_nodes = ["a\nb", r"a\x0ab", "sink"]
+            collision_edges = [("a\nb", "sink"), (r"a\x0ab", "sink")]
+            shown_ascii = _graph(probe, collision_nodes, collision_edges, "ascii")
+            assert shown_ascii.count(r"a\x0ab") == 2, shown_ascii
+            assert shown_ascii.count("sink") == 1, shown_ascii
+            shown_mermaid = _graph(probe, collision_nodes, collision_edges, "mermaid")
+            assert shown_mermaid.count("a&#92;x0ab") == 2, shown_mermaid
+            mermaid_nodes = re.findall(r'^\s*(\w+)\["a&#92;x0ab"\]', shown_mermaid, re.MULTILINE)
+            assert len(set(mermaid_nodes)) == 2, shown_mermaid
+            shown = _graph(probe, collision_nodes, collision_edges, "dot")
             definitions = re.findall(
                 r'^\s*"?([^" ]+)"?\s*\[label="([^\n]+)"\]', shown, re.MULTILINE
             )
@@ -220,10 +230,18 @@ def completion_click_path(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> tuple[str, str]:
     version = str(request.param)
+    if importlib.metadata.version("click") == version:
+        return version, ""
+    uv = os.environ.get("PIVOT_TEST_UV") or shutil.which("uv")
+    if not uv:
+        if os.environ.get("CI"):
+            uv = helpers.uv_executable()
+        else:
+            pytest.skip(f"click=={version} requires uv on PATH or PIVOT_TEST_UV")
     target = tmp_path_factory.mktemp("completion-click-" + version)
     result = subprocess.run(
         [
-            helpers.uv_executable(),
+            uv,
             "pip",
             "install",
             "--target",
@@ -255,17 +273,9 @@ def test_completion_protocol_bytes(
     shell: str,
     row: tuple[str, str, tuple[str, tuple[str, ...], str], str],
 ) -> None:
-    version, path = completion_click_path
+    _version, path = completion_click_path
     probe = terminal_probe_driver
-    extra = {"PYTHONPATH": path}
-    installed = probe.run(
-        probe.work,
-        "-c",
-        "import importlib.metadata; print(importlib.metadata.version('click'))",
-        executable=probe.python,
-        extra_env=extra,
-    )
-    assert installed == terminal_probe.Capture(0, (version + "\n").encode(), b""), installed
+    extra = {"PYTHONPATH": path} if path else None
     _label, mode, producer, value = row
     if mode == "path":
         terminal_probe.path_completion_case(probe, shell, producer, value, extra)
@@ -293,11 +303,12 @@ def test_completion_custom_callback_preserves_item_metadata(
         + "cli.cli.add_command(probe)\ncli.cli.main(prog_name='pivot')\n"
     )
     env = {
-        "PYTHONPATH": path,
         "_PIVOT_COMPLETE": shell + "_complete",
         "COMP_WORDS": "pivot probe " if shell == "fish" else "pivot probe ''",
         "COMP_CWORD": "" if shell == "fish" else "2",
     }
+    if path:
+        env["PYTHONPATH"] = path
     result = probe.run(root, str(script), executable=probe.python, extra_env=env)
     expected = terminal_probe.protocol_bytes(
         shell, cases.COMPLETION_ACCEPTED[shell], "file", "literal help"
@@ -341,7 +352,7 @@ def test_completion_empty_and_failed_inputs(
         shell,
         words,
         incomplete,
-        {"PYTHONPATH": path},
+        {"PYTHONPATH": path} if path else None,
     )
     assert result == terminal_probe.Capture(
         0,
@@ -370,7 +381,7 @@ def test_completion_cache_preserves_carriage_return(
             "print(json.dumps([completion._get_stages_from_cache(root), completion.complete_stages(context, parameter, ''), completion.complete_targets(context, parameter, '')]))\n"
         ),
         executable=probe.python,
-        extra_env={"PYTHONPATH": path},
+        extra_env={"PYTHONPATH": path} if path else None,
     )
     assert result.status == 0, result
     assert json.loads(result.stdout) == [

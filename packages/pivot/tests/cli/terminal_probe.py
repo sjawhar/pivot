@@ -157,7 +157,13 @@ class Probe:
         self.env = environment(self.home, env)
         self.commands = list[dict[str, object]]()
         self.results = list[dict[str, object]]()
+        self._shared_path_project: pathlib.Path | None = None
         self._save()
+
+    def path_project(self) -> pathlib.Path:
+        if self._shared_path_project is None:
+            self._shared_path_project = self.project("path-completion")
+        return self._shared_path_project
 
     def _save(self) -> None:
         self.evidence.write_text(
@@ -458,8 +464,8 @@ def path_completion_case(
     value: str,
     extra_env: Mapping[str, str] | None = None,
 ) -> None:
-    label, words, kind = producer
-    root = probe.project(f"path-{shell}-{label}-{len(probe.commands)}")
+    _label, words, kind = producer
+    root = probe.path_project()
     result = completion_capture(probe, root, shell, words, value, extra_env)
     accepted = value in cases.COMPLETION_ACCEPTED[shell]
     expected = protocol_bytes(shell, (value,), kind) if accepted else b"\n"
@@ -568,6 +574,9 @@ def output_case(
     name: str = cases.HOSTILE_NAME,
     visible: str = cases.VISIBLE_NAME,
 ) -> None:
+    if row.scenario == "repro":
+        row5_repro(probe)
+        return
     root = probe.project(row.id + "-" + str(len(probe.commands)))
     match row.scenario:
         case "track" | "checkout":
@@ -591,8 +600,6 @@ def output_case(
             expected = f"  ⚠ {visible:<30} modified\n".encode()
             assert expected in result.stdout, result
             _assert_safe(result.stdout + result.stderr, visible)
-        case "repro":
-            row5_repro(probe)
         case "gc-prompt" | "gc-missing" | "gc-summary" | "gc-outward":
             gc_case(probe, root, row.scenario, name, visible)
         case "table":
