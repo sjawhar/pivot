@@ -81,6 +81,14 @@ All commands support:
   controls and markup through its own renderer).
   The invoked executable's name is escaped in usage, help and `Try '... --help'` hints too.
   Its actual name, command-line arguments and generated shell completion source stay unchanged.
+  Terminal log handlers receive escaped record copies and keep their own format and prefixes.
+  This covers every terminal stream handler and Python's `lastResort` handler.
+  Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
+  filename, function name and source text. Their raw stack text and caller metadata stay unchanged.
+  Opaque stack strings and cached exception text are escaped as outside text.
+  The console command protects logs and warnings through process exit.
+  Embedded invocations restore the caller's diagnostic hooks, log handlers and levels.
+  Nonterminal log handlers and raw stage stdout and stderr keep the original values.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -1513,9 +1521,10 @@ ESC and Unicode layout controls — is returned verbatim.
 Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
 shell code, not display lines. Their source and command identities stay unchanged.
 During completion, warnings and logs on standard error or standard output use plain-CLI escaping
-in every thread. Handlers that write elsewhere (a file, a queue or a socket) keep their own format
-and raw text. Each completion request restores the previous diagnostic formatting, handler
-registrations and logger levels, including on failure.
+in every thread. Terminal handlers receive escaped record copies and keep their own formats.
+The console command keeps this protection through process exit.
+Embedded calls restore the previous diagnostic hooks, handler registrations and logger levels,
+including on failure. Nonterminal handlers keep their own formats and raw text.
 
 ---
 

@@ -1174,7 +1174,9 @@ def test_completion_restores_diagnostic_state(
                 if logging.lastResort is not None:
                     handlers.append(logging.lastResort)
                 return (
-                    logging.Handler.format, vars(logging.StreamHandler).get("format"),
+                    logging.Handler.handle, logging.Handler.format,
+                    logging.Logger.findCaller,
+                    vars(logging.StreamHandler).get("format"),
                     warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
                     logging.root.manager.disable, logging.lastResort,
                     tuple(
@@ -1192,6 +1194,7 @@ def test_completion_restores_diagnostic_state(
                 )
 
             def _helper_diagnostic(phase):
+                assert logging.Logger.findCaller is cli._find_caller
                 events.append(phase)
                 library.debug("hidden-debug")
                 library.info("hidden-info")
@@ -1304,7 +1307,7 @@ def test_completion_restores_diagnostic_state(
                             # Each phase's accepted record, shown safely by the terminal
                             # handler, then its warning.
                             expected_stderr = (
-                                "accepted=" + VISIBLE + "\n"
+                                "terminal:accepted=" + VISIBLE + "\n"
                                 + "source\\x0aforged\\x1b.py:7: UserWarning: " + VISIBLE + "\n"
                             ).encode()
                             assert stderr.getvalue() == expected_stderr * len(phases), (
@@ -1342,7 +1345,7 @@ def test_completion_restores_diagnostic_state(
                 with click.testing.CliRunner().isolation() as (_stdout, stderr, _combined):
                     group.main(args=["diagnostic"], prog_name="ordinary", standalone_mode=False)
                     sys.stderr.flush()
-                    assert stderr.getvalue() == ("terminal:accepted=" + RAW + "\n").encode(), (
+                    assert stderr.getvalue() == ("terminal:accepted=" + VISIBLE + "\n").encode(), (
                         stderr.getvalue()
                     )
                 assert local_output.getvalue() == "local:accepted=" + RAW + "\n", (
@@ -1390,6 +1393,8 @@ def test_completion_preserves_fallback_logging_semantics(
             assert fallback is not None and fallback.level == logging.WARNING
             logging.raiseExceptions = False
             handler_format = logging.Handler.format
+            handler_handle = logging.Handler.handle
+            logger_find_caller = logging.Logger.findCaller
             stream_format = vars(logging.StreamHandler).get("format")
 
             class FallbackCompletion(shell_completion.BashComplete):
@@ -1440,6 +1445,8 @@ def test_completion_preserves_fallback_logging_semantics(
                 assert tuple(fallback.filters) == previous_filters, label
                 assert warnings.formatwarning is previous_warning_formatter, label
                 assert logging.Handler.format is handler_format, label
+                assert logging.Handler.handle is handler_handle, label
+                assert logging.Logger.findCaller is logger_find_caller, label
                 assert vars(logging.StreamHandler).get("format") is stream_format, label
                 assert os.environ == environment, (label, "environment leaked")
             print("completion fallback semantics preserved")
@@ -1483,6 +1490,8 @@ def test_completion_restores_handlers_configured_during_request(
                 fallback = logging.lastResort
                 state = {
                     "Handler.format": logging.Handler.format,
+                    "Handler.handle": logging.Handler.handle,
+                    "Logger.findCaller": logging.Logger.findCaller,
                     "StreamHandler.format": vars(logging.StreamHandler).get("format"),
                     "warnings.formatwarning": warnings.formatwarning,
                     "warnings.showwarning": warnings.showwarning,
@@ -1543,7 +1552,10 @@ def test_completion_restores_handlers_configured_during_request(
                 ("nonzero", functools.partial(_helper_exit, "configuring_bad", 1), b""),
                 ("exception", _helper_fail, b""),
             )
-            during = "accepted=" + VISIBLE + "\n"
+            during = (
+                "WARNING:root:accepted=" + VISIBLE + "\n"
+                + "WARNING:thirdparty.configured:accepted=" + VISIBLE + "\n"
+            )
             environment = os.environ.copy()
             before = _helper_state()
             for label, invoke, expected_stdout in rows:
@@ -1567,7 +1579,7 @@ def test_completion_restores_handlers_configured_during_request(
                     sys.stderr.flush()
                     assert stdout.getvalue() == expected_stdout, (label, stdout.getvalue())
                     assert stderr.getvalue() == (
-                        during * 2 + "after=" + RAW + "\n"
+                        during + "after=" + RAW + "\n"
                     ).encode(), (label, stderr.getvalue())
                 # The handlers writing elsewhere keep their raw text; the request's file closes.
                 raw = "accepted=" + RAW + "\n"
@@ -1611,6 +1623,8 @@ def test_completion_keeps_log_transports_raw(
             shown = logging.getLogger("thirdparty.shown")
             queued, sent, records = queue.Queue(), [], []
             stored = io.StringIO()
+            handler_handle = logging.Handler.handle
+            logger_find_caller = logging.Logger.findCaller
 
             class Unsent(logging.handlers.SocketHandler):
                 # What makePickle returns is what a receiver reads; nothing connects.
@@ -1658,9 +1672,11 @@ def test_completion_keeps_log_transports_raw(
                 sys.stderr.flush()
                 assert stdout.getvalue() == b"\n", stdout.getvalue()
                 assert stderr.getvalue() == (
-                    "accepted=" + VISIBLE + "\nthread=" + VISIBLE + "\n"
+                    "terminal:accepted=" + VISIBLE + "\nterminal:thread=" + VISIBLE + "\n"
                 ).encode(), stderr.getvalue()
             assert "format" not in vars(logging.StreamHandler), vars(logging.StreamHandler)
+            assert logging.Handler.handle is handler_handle
+            assert logging.Logger.findCaller is logger_find_caller
 
             (record,) = records
             assert (record.msg, record.args) == ("failed=%s", (RAW,)), record.__dict__
@@ -1728,5 +1744,5 @@ def test_completion_escapes_root_convenience_logging(
     assert result == terminal_probe.Capture(
         0,
         terminal_probe.protocol_bytes(shell, ("p/produce",)),
-        (cases.VISIBLE_FRAGMENT + "\n").encode(),
+        ("WARNING:root:" + cases.VISIBLE_FRAGMENT + "\n").encode(),
     ), result

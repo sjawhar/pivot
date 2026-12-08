@@ -1,0 +1,925 @@
+from __future__ import annotations
+
+import json
+import textwrap
+from typing import TYPE_CHECKING
+
+import pytest
+
+from tests.cli import terminal_cases as cases
+from tests.cli import terminal_probe
+
+if TYPE_CHECKING:
+    import pathlib
+
+_PIPELINE = (
+    "\nimport pivot\n"
+    "@pivot.stage\ndef produce() -> str:\n    return 'value'\n"
+    "with pivot.Pipeline('p') as pipeline:\n    produce()\n"
+)
+_FIELDS = f"RAW = {cases.FRAGMENT!r}\nVISIBLE = {cases.VISIBLE_FRAGMENT!r}\n"
+
+
+def _helper_pipeline(probe: terminal_probe.Probe, name: str, source: str) -> pathlib.Path:
+    root = probe.project(name)
+    (root / "pipeline.py").write_text(_FIELDS + textwrap.dedent(source) + _PIPELINE)
+    return root
+
+
+def _helper_invoke(
+    probe: terminal_probe.Probe, root: pathlib.Path, mode: str, click_path: str
+) -> tuple[terminal_probe.Capture, bytes]:
+    env = {"PYTHONPATH": click_path} if click_path else None
+    if mode == "ordinary":
+        return probe.run(root, "--quiet", "list", extra_env=env), b""
+    return (
+        terminal_probe.completion_capture(probe, root, mode, ("checkout",), "p/", env),
+        terminal_probe.protocol_bytes(mode, ("p/produce",)),
+    )
+
+
+def test_ordinary_root_composed_log_keeps_layout_once(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    probe = terminal_probe_driver
+    root = _helper_pipeline(
+        probe,
+        "composed-root",
+        r"""
+        import logging
+        from pivot import display
+        message = display.compose("Refused:\n  {path}\nTip: keep the layout", path=RAW)
+        logging.getLogger().warning(message)
+        """,
+    )
+
+    result = probe.run(root, "--quiet", "list")
+
+    assert result == terminal_probe.Capture(
+        0, b"", ("Refused:\n  " + cases.VISIBLE_FRAGMENT + "\nTip: keep the layout\n").encode()
+    ), result
+
+
+@pytest.mark.parametrize("propagate", (False, True), ids=("independent", "propagating"))
+def test_ordinary_terminal_handler_preserves_its_logger_layout(
+    terminal_probe_driver: terminal_probe.Probe, propagate: bool
+) -> None:
+    probe = terminal_probe_driver
+    root = _helper_pipeline(
+        probe,
+        "external-layout",
+        "import logging, sys\n"
+        + "external = logging.getLogger('ext')\n"
+        + f"external.propagate = {propagate!r}\n"
+        + "handler = logging.StreamHandler(sys.stderr)\n"
+        + "handler.setFormatter(logging.Formatter('%(levelname)s:%(name)s:%(message)s'))\n"
+        + "external.addHandler(handler)\nexternal.warning(RAW)\n",
+    )
+    root_line = (cases.VISIBLE_FRAGMENT + "\n") * int(propagate)
+
+    result = probe.run(root, "--quiet", "list")
+
+    assert result == terminal_probe.Capture(
+        0, b"", ("WARNING:ext:" + cases.VISIBLE_FRAGMENT + "\n" + root_line).encode()
+    ), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_file_handler_redirected_to_stderr_uses_terminal_stream_identity(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_pipeline(
+        probe,
+        "redirected-file-handler",
+        r"""
+        import logging, pathlib, sys
+        logger = logging.getLogger('redirected-file')
+        logger.propagate = False
+        handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
+        handler.setFormatter(logging.Formatter('file:%(levelname)s:%(message)s'))
+        logger.addHandler(handler)
+        original_stream = handler.stream
+        try:
+            logger.warning('before=%s', RAW)
+            previous_stream = handler.setStream(sys.stderr)
+            assert previous_stream is original_stream
+            logger.warning('redirected=%s', RAW)
+        finally:
+            handler.setStream(original_stream)
+            logger.removeHandler(handler)
+            handler.close()
+        assert original_stream.closed
+        assert not sys.stderr.closed
+        assert pathlib.Path('raw.log').read_bytes() == (
+            'file:WARNING:before=' + RAW + '\n'
+        ).encode()
+        """,
+    )
+
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    assert result == terminal_probe.Capture(
+        0, stdout, ("file:WARNING:redirected=" + cases.VISIBLE_FRAGMENT + "\n").encode()
+    ), result
+
+
+def test_ordinary_nonpropagating_handlerless_logger_uses_safe_last_resort(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    probe = terminal_probe_driver
+    root = _helper_pipeline(
+        probe,
+        "ordinary-last-resort",
+        """
+        import logging
+        external = logging.getLogger('handlerless')
+        external.propagate = False
+        assert not external.handlers
+        external.warning(RAW)
+        """,
+    )
+
+    result = probe.run(root, "--quiet", "list")
+
+    assert result == terminal_probe.Capture(0, b"", (cases.VISIBLE_FRAGMENT + "\n").encode()), (
+        result
+    )
+
+
+def test_terminal_handler_and_formatter_subclasses_receive_copies_after_filters(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    probe = terminal_probe_driver
+    root = _helper_pipeline(
+        probe,
+        "custom-formatters",
+        r"""
+        import logging, sys
+        original = logging.getLogger('ext').makeRecord(
+            'ext', logging.WARNING, RAW, 17, 'accepted=%s', (RAW,), None, extra={'path': RAW}
+        )
+        before = original.__dict__.copy()
+        seen = []
+
+        class Unprintable:
+            def __str__(self):
+                raise AssertionError('a rejected record was formatted')
+
+        dropped = logging.LogRecord('ext', logging.WARNING, RAW, 17, '%s', (Unprintable(),), None)
+
+        class Accept(logging.Filter):
+            def filter(self, record):
+                if record is dropped:
+                    seen.append('drop')
+                    return False
+                assert record is original
+                assert record.__dict__ == before
+                seen.append('filter')
+                return True
+
+        class Handler(logging.StreamHandler):
+            def format(self, record):
+                assert record is not original
+                assert record.msg == 'accepted=' + VISIBLE
+                assert record.args == ()
+                assert record.path == record.pathname == VISIBLE
+                assert record.lineno == 17 and isinstance(record.lineno, int)
+                seen.append('handler')
+                return 'handler<' + super().format(record) + '>'
+
+        class Formatter(logging.Formatter):
+            def format(self, record):
+                assert record is not original
+                assert record.msg == 'accepted=' + VISIBLE
+                assert record.path == VISIBLE
+                seen.append('formatter')
+                return 'formatter<' + super().format(record) + '>'
+
+        first = Handler(sys.stderr)
+        first.setFormatter(logging.Formatter('%(levelname)s:%(path)s:%(lineno)d:%(message)s'))
+        second = logging.StreamHandler(sys.stderr)
+        second.setFormatter(Formatter('%(name)s:%(path)s:%(lineno)d:%(message)s'))
+        for handler in (first, second):
+            handler.setLevel(logging.WARNING)
+            handler.addFilter(Accept())
+        logger = logging.getLogger('ext')
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        logger.handlers[:] = [first, second]
+        logger.handle(original)
+        assert seen == ['filter', 'handler', 'filter', 'formatter'], seen
+        assert original.__dict__ == before, original.__dict__
+        logger.debug('%s', Unprintable())
+        logger.handle(dropped)
+        assert seen == ['filter', 'handler', 'filter', 'formatter', 'drop', 'drop'], seen
+        """,
+    )
+
+    result = probe.run(root, "--quiet", "list")
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = (
+        f"handler<WARNING:{visible}:17:accepted={visible}>\n"
+        f"formatter<ext:{visible}:17:accepted={visible}>\n"
+    )
+    assert result == terminal_probe.Capture(0, b"", expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_traceback_copies_leave_file_queue_socket_and_memory_raw(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_pipeline(
+        probe,
+        "traceback-transports",
+        r"""
+        import io, linecache, logging, logging.handlers, pathlib, pickle, queue, sys
+        logger = logging.getLogger('transport')
+        logger.propagate = False
+        logger.setLevel(logging.WARNING)
+        queued, sent, originals = queue.Queue(), [], []
+        stored = io.StringIO()
+        filename = 'source' + RAW + '.py'
+        source = "raise ValueError(RAW)  # source\t\x1b\u202e\n"
+        linecache.cache[filename] = (len(source), None, [source], filename)
+        try:
+            exec(compile(source, filename, 'exec'))
+        except ValueError:
+            info = sys.exc_info()
+        else:
+            raise AssertionError('traceback fixture did not raise')
+        original = logging.LogRecord('transport', logging.ERROR, filename, 17,
+                                     'failed=%s', (RAW,), info)
+        original.path = RAW
+        before = original.__dict__.copy()
+
+        class Terminal(logging.StreamHandler):
+            def format(self, record):
+                assert record is not original
+                assert record.path == VISIBLE
+                assert record.pathname == 'source' + VISIBLE + '.py'
+                assert record.lineno == 17 and isinstance(record.lineno, int)
+                assert record.exc_info is None
+                assert 'Traceback (most recent call last):\n' in record.exc_text
+                return super().format(record)
+
+        class Unsent(logging.handlers.SocketHandler):
+            def send(self, data):
+                sent.append(data)
+
+        class Unchanged(logging.Handler):
+            def emit(self, record):
+                assert record is original
+                assert record.__dict__ == before, record.__dict__
+                assert record.exc_info is info
+                originals.append(record)
+
+        terminal = Terminal(sys.stderr)
+        terminal.setFormatter(logging.Formatter('%(path)s:%(lineno)d:%(message)s'))
+        file_handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
+        file_handler.setFormatter(logging.Formatter('file:%(path)s:%(lineno)d:%(message)s'))
+        queue_handler = logging.handlers.QueueHandler(queued)
+        queue_handler.setFormatter(logging.Formatter('queue:%(message)s'))
+        memory_handler = logging.StreamHandler(stored)
+        memory_handler.setFormatter(logging.Formatter('memory:%(message)s'))
+        socket_handler = Unsent('127.0.0.1', 9)
+        logger.handlers[:] = [terminal, Unchanged(), file_handler, socket_handler,
+                              queue_handler, memory_handler]
+        logger.handle(original)
+        file_handler.flush()
+        assert originals == [original]
+        assert (original.msg, original.args, original.path) == ('failed=%s', (RAW,), RAW)
+        assert original.exc_info is info and original.exc_info[1].args == (RAW,)
+        trace = original.exc_text
+        assert trace.startswith('Traceback (most recent call last):\n'), trace
+        assert filename in trace and source.strip() in trace, trace
+        assert trace.endswith('\nValueError: ' + RAW), trace
+        assert pathlib.Path('raw.log').read_bytes() == (
+            'file:' + RAW + ':17:failed=' + RAW + '\n' + trace + '\n'
+        ).encode()
+        assert stored.getvalue() == 'memory:failed=' + RAW + '\n' + trace + '\n'
+        item = queued.get_nowait()
+        assert queued.empty()
+        assert item.msg == item.message == 'queue:failed=' + RAW + '\n' + trace
+        assert (item.args, item.exc_info, item.exc_text) == (None, None, None)
+        assert item.path == RAW and item.lineno == 17
+        (payload,) = sent
+        received = logging.makeLogRecord(pickle.loads(payload[4:]))
+        assert received.msg == 'failed=' + RAW and received.args is None
+        assert (received.exc_info, received.exc_text) == (None, trace)
+        assert received.path == RAW and received.pathname == filename and received.lineno == 17
+        file_handler.close()
+        """,
+    )
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    assert result.status == 0, result
+    assert result.stdout == stdout, result
+    assert result.stderr.startswith(
+        (cases.VISIBLE_FRAGMENT + ":17:failed=" + cases.VISIBLE_FRAGMENT + "\nTraceback ").encode()
+    ), result
+    assert ("source" + cases.VISIBLE_FRAGMENT + ".py").encode() in result.stderr, result
+    assert b"# source\\x09\\x1b\\u202e" in result.stderr, result
+    assert result.stderr.endswith(("ValueError: " + cases.VISIBLE_FRAGMENT + "\n").encode()), result
+    assert b"\nb\r" not in result.stderr, result
+    assert not any(control in result.stderr for control in (b"\r", b"\t", b"\x1b")), result
+    assert "\u202e".encode() not in result.stderr, result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+@pytest.mark.parametrize("after_main", (False, True), ids=("during-main", "after-main"))
+def test_native_stack_info_keeps_layout_caller_and_raw_transports(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+    after_main: bool,
+) -> None:
+    """Run only in CI or a builds-bet Job because the late case outlives the main thread."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_pipeline(
+        probe,
+        "native-stack-transports",
+        f"AFTER_MAIN = {after_main!r}\n"
+        + textwrap.dedent(
+            r"""
+            import io, json, linecache, logging, logging.handlers, pathlib, pickle
+            import queue, sys, threading, traceback, types
+
+            logger = logging.getLogger('native-stack')
+            logger.setLevel(logging.WARNING)
+            logger.propagate = False
+            queued, sent, originals, copies, snapshots = queue.Queue(), [], [], [], []
+            stored = io.StringIO()
+            filename, function = 'source' + RAW + '.py', 'emit' + RAW
+
+            class Remember(logging.Filter):
+                def filter(self, record):
+                    originals.append(record)
+                    snapshots.append(record.__dict__.copy())
+                    return True
+
+            class Terminal(logging.StreamHandler):
+                def format(self, record):
+                    assert record is not originals[-1]
+                    assert record.__dict__.keys() == originals[-1].__dict__.keys()
+                    assert record.pathname == 'source' + VISIBLE + '.py'
+                    assert record.funcName == 'emit' + VISIBLE
+                    assert record.lineno == 3 and isinstance(record.lineno, int)
+                    copies.append(record)
+                    return super().format(record)
+
+            class Unsent(logging.handlers.SocketHandler):
+                def send(self, data):
+                    sent.append(data)
+
+            class Unchanged(logging.Handler):
+                def emit(self, record):
+                    assert record is originals[-1]
+                    assert record.__dict__ == snapshots[-1], record.__dict__
+
+            terminal = Terminal(sys.stderr)
+            terminal.setFormatter(logging.Formatter(
+                '%(levelname)s:%(pathname)s:%(lineno)d:%(funcName)s:%(message)s'
+            ))
+            written = logging.FileHandler('raw-stack.log', mode='w', encoding='utf-8')
+            written.setFormatter(logging.Formatter('file:%(message)s'))
+            queue_handler = logging.handlers.QueueHandler(queued)
+            queue_handler.setFormatter(logging.Formatter('queue:%(message)s'))
+            memory = logging.StreamHandler(stored)
+            memory.setFormatter(logging.Formatter('memory:%(message)s'))
+            logger.addFilter(Remember())
+            logger.handlers[:] = [
+                terminal, Unchanged(), written, Unsent('127.0.0.1', 9), queue_handler, memory
+            ]
+
+            def _helper_check(expected_frames):
+                (original,), (shown,), (before,) = originals, copies, snapshots
+                expected = 'Stack (most recent call last):\n' + ''.join(
+                    expected_frames
+                ).removesuffix('\n')
+                assert original.stack_info.encode() == expected.encode()
+                assert (original.pathname, original.lineno, original.funcName) == (
+                    filename, 3, function
+                ), original.__dict__
+                assert (original.msg, original.args) == ('native=%s', (RAW,))
+                assert original.__dict__ == before | {'message': 'native=' + RAW}
+                assert '\n' in expected and RAW in expected
+                lines = shown.stack_info.split('\n')
+                assert lines[0] == 'Stack (most recent call last):', lines
+                assert lines[-2] == (
+                    '  File "source' + VISIBLE + '.py", line 3, in emit' + VISIBLE
+                ), lines
+                assert lines[-1].startswith('    expected_frames = traceback.format_stack(); ')
+                assert lines[-1].endswith('# source\\x09\\x1b\\u202e'), lines
+                assert len(lines) == 3 + sum(
+                    part.count('\n') for part in expected_frames[:-1]
+                ), lines
+                assert not any(control in shown.stack_info for control in '\r\t\x1b\u202e')
+                written.flush()
+                assert pathlib.Path('raw-stack.log').read_bytes() == (
+                    'file:native=' + RAW + '\n' + expected + '\n'
+                ).encode()
+                assert stored.getvalue().encode() == (
+                    'memory:native=' + RAW + '\n' + expected + '\n'
+                ).encode()
+                item = queued.get_nowait()
+                assert queued.empty()
+                assert item.msg == item.message == 'queue:native=' + RAW + '\n' + expected
+                assert (item.args, item.exc_info, item.exc_text, item.stack_info) == (
+                    None, None, None, None
+                )
+                (payload,) = sent
+                received = logging.makeLogRecord(pickle.loads(payload[4:]))
+                assert received.msg == 'native=' + RAW and received.args is None
+                assert received.stack_info.encode() == expected.encode()
+                assert (received.pathname, received.lineno, received.funcName) == (
+                    filename, 3, function
+                )
+                assert received.__dict__.keys() == original.__dict__.keys() - {'message'}
+                pathlib.Path('shown-stack.json').write_text(json.dumps(shown.stack_info))
+                written.close()
+
+            source = (
+                "def emit():\n"
+                "    if AFTER_MAIN: threading.main_thread().join()\n"
+                "    expected_frames = traceback.format_stack(); "
+                "logger.warning('native=%s', RAW, stack_info=True)  # source\t\x1b\u202e\n"
+                "    _helper_check(expected_frames)\n"
+            )
+            linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+            namespace = dict(globals())
+            exec(compile(source, filename, 'exec'), namespace)
+            emit = types.FunctionType(
+                namespace['emit'].__code__.replace(co_name=function, co_qualname=function), namespace
+            )
+            if AFTER_MAIN:
+                threading.Thread(target=emit, daemon=False).start()
+            else:
+                emit()
+            """
+        ),
+    )
+
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    assert result.status == 0, result
+    assert result.stdout == stdout, result
+    shown = json.loads((root / "shown-stack.json").read_text())
+    prefix = (
+        "WARNING:source"
+        + cases.VISIBLE_FRAGMENT
+        + ".py:3:emit"
+        + cases.VISIBLE_FRAGMENT
+        + ":native="
+        + cases.VISIBLE_FRAGMENT
+        + "\n"
+    )
+    assert result.stderr == (prefix + shown + "\n").encode(), result
+    assert not any(control in result.stderr for control in (b"\r", b"\t", b"\x1b")), result
+    assert "\u202e".encode() not in result.stderr, result
+
+
+@pytest.mark.parametrize("stacklevel", (1, 2, 3), ids=("caller", "one-wrapper", "two-wrappers"))
+def test_native_stack_info_preserves_stacklevel_across_two_wrappers(
+    terminal_probe_driver: terminal_probe.Probe, stacklevel: int
+) -> None:
+    probe = terminal_probe_driver
+    root = _helper_pipeline(
+        probe,
+        "native-stacklevel",
+        f"STACKLEVEL = {stacklevel}\n"
+        + textwrap.dedent(
+            r"""
+            import linecache, logging, sys, traceback
+            logger = logging.getLogger('stacklevel')
+            logger.propagate = False
+            originals, references = [], []
+            filename = 'wrapper' + RAW + '.py'
+
+            class Recorded(logging.Handler):
+                def emit(self, record):
+                    originals.append(record)
+
+            terminal = logging.StreamHandler(sys.stderr)
+            terminal.setFormatter(logging.Formatter('%(funcName)s:%(lineno)d:%(message)s'))
+            logger.handlers[:] = [terminal, Recorded()]
+            source = (
+                "def inner():\n"
+                "    frame = sys._getframe(STACKLEVEL - 1)\n"
+                "    references.append((frame.f_code.co_name, frame.f_lineno, "
+                "traceback.format_stack(frame))); "
+                "logger.warning('selected', stack_info=True, stacklevel=STACKLEVEL)\n"
+                "def outer():\n"
+                "    inner()\n"
+                "def top():\n"
+                "    outer()\n"
+            )
+            linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+            namespace = dict(globals())
+            exec(compile(source, filename, 'exec'), namespace)
+            namespace['top']()
+            (record,), ((function, lineno, frames),) = originals, references
+            assert (function, lineno) == {
+                1: ('inner', 3), 2: ('outer', 5), 3: ('top', 7)
+            }[STACKLEVEL], (function, lineno)
+            assert (record.pathname, record.lineno, record.funcName) == (
+                filename, lineno, function
+            ), record.__dict__
+            assert record.stack_info.encode() == (
+                'Stack (most recent call last):\n' + ''.join(frames).removesuffix('\n')
+            ).encode()
+            assert record.__dict__.keys() == logging.LogRecord(
+                'stacklevel', logging.WARNING, filename, lineno, 'selected', (), None,
+                function, record.stack_info
+            ).__dict__.keys()
+            """
+        ),
+    )
+
+    result = probe.run(root, "--quiet", "list")
+
+    function, lineno = {1: ("inner", 3), 2: ("outer", 5), 3: ("top", 7)}[stacklevel]
+    assert result.status == 0 and result.stdout == b"", result
+    assert result.stderr.startswith(
+        f"{function}:{lineno}:selected\nStack (most recent call last):\n".encode()
+    ), result
+    assert (
+        '  File "wrapper' + cases.VISIBLE_FRAGMENT + f'.py", line {lineno}, in {function}\n'
+    ).encode() in result.stderr, result
+
+
+def test_custom_logger_opaque_stack_and_cached_exception_text_stay_outside_text(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    probe = terminal_probe_driver
+    root = _helper_pipeline(
+        probe,
+        "opaque-stack",
+        r"""
+        import io, logging, sys
+        opaque = 'Stack (most recent call last):\n  File "' + RAW + '", line 7, in fake\n    ' + RAW
+        calls, records = [], []
+        stored = io.StringIO()
+
+        class CustomLogger(logging.Logger):
+            def findCaller(self, stack_info=False, stacklevel=1):
+                calls.append((stack_info, stacklevel))
+                return RAW, 7, RAW, opaque if stack_info else None
+
+        class Recorded(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        logger = CustomLogger('custom', logging.WARNING)
+        logger.propagate = False
+        terminal = logging.StreamHandler(sys.stderr)
+        terminal.setFormatter(logging.Formatter('%(funcName)s:%(lineno)d:%(message)s'))
+        memory = logging.StreamHandler(stored)
+        logger.handlers[:] = [terminal, Recorded(), memory]
+        logger.warning('opaque', stack_info=True, stacklevel=3)
+        assert calls == [(True, 3)], calls
+        (record,) = records
+        assert (record.pathname, record.lineno, record.funcName, record.stack_info) == (
+            RAW, 7, RAW, opaque
+        )
+        assert stored.getvalue() == 'opaque\n' + opaque + '\n'
+        cached = logging.LogRecord('custom', logging.WARNING, RAW, 7, 'cached', (), None, RAW)
+        cached.exc_text = 'Traceback (most recent call last):\n' + RAW
+        before = cached.__dict__.copy()
+        logger.handle(cached)
+        assert cached.__dict__ == before | {'message': 'cached'}
+        assert stored.getvalue() == (
+            'opaque\n' + opaque + '\ncached\nTraceback (most recent call last):\n' + RAW + '\n'
+        )
+        """,
+    )
+
+    result = probe.run(root, "--quiet", "list")
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = (
+        f'{visible}:7:opaque\nStack (most recent call last):\\x0a  File "{visible}", '
+        f"line 7, in fake\\x0a    {visible}\n"
+        f"{visible}:7:cached\nTraceback (most recent call last):\\x0a{visible}\n"
+    )
+    assert result == terminal_probe.Capture(0, b"", expected.encode()), result
+
+
+@pytest.mark.parametrize("before_import", (False, True), ids=("after-import", "before-import"))
+def test_custom_base_caller_keeps_its_behavior_and_embedded_lifetime(
+    terminal_probe_driver: terminal_probe.Probe, before_import: bool
+) -> None:
+    probe = terminal_probe_driver
+    root = probe.project("custom-base-caller")
+    script = root / "custom-caller.py"
+    script.write_text(
+        "import functools, io, logging, sys, warnings\nimport click, click.testing\n"
+        + _FIELDS
+        + f"BEFORE_IMPORT = {before_import!r}\n"
+        + textwrap.dedent(
+            r"""
+            opaque = 'Stack (most recent call last):\n' + RAW
+            calls, records = [], []
+
+            def _helper_caller(self, stack_info=False, stacklevel=1):
+                calls.append((stack_info, stacklevel))
+                return RAW, 17, RAW, opaque if stack_info else None
+
+            if BEFORE_IMPORT:
+                logging.Logger.findCaller = _helper_caller
+            from pivot import cli
+            if not BEFORE_IMPORT:
+                logging.Logger.findCaller = _helper_caller
+            """
+        )
+        + terminal_probe.PROBE_GROUP
+        + textwrap.dedent(
+            r"""
+            stored = io.StringIO()
+            logger = logging.getLogger('custom-base')
+            logger.setLevel(logging.WARNING)
+            logger.propagate = False
+
+            class Recorded(logging.Handler):
+                def emit(self, record):
+                    records.append(record)
+                    assert (record.pathname, record.lineno, record.funcName) == (RAW, 17, RAW)
+                    assert record.stack_info == opaque
+
+            terminal = cli._StderrHandler()
+            terminal.setFormatter(logging.Formatter('%(funcName)s:%(lineno)d:%(message)s'))
+            logger.handlers[:] = [terminal, Recorded(), logging.StreamHandler(stored)]
+
+            def _helper_state():
+                return (
+                    logging.Logger.findCaller, logging.Handler.handle, warnings.formatwarning,
+                    id(logger.handlers), tuple(logger.handlers), logger.level
+                )
+
+            def _helper_log():
+                assert logging.Logger.findCaller is _helper_caller
+                logger.warning('custom', stack_info=True, stacklevel=3)
+
+            nested = ProbeGroup(name='nested')
+            nested.add_command(click.Command('log', callback=_helper_log))
+
+            def _helper_command(outcome):
+                _helper_log()
+                before = _helper_state()
+                nested.main(args=['log'], prog_name='nested', standalone_mode=False)
+                assert _helper_state() == before
+                if outcome == 'nonzero':
+                    raise click.exceptions.Exit(7)
+                if outcome == 'exception':
+                    raise RuntimeError('custom caller failure')
+
+            group = ProbeGroup(name='embedded')
+            for outcome in ('success', 'nonzero', 'exception'):
+                group.add_command(click.Command(
+                    outcome, callback=functools.partial(_helper_command, outcome)
+                ))
+            before = _helper_state()
+            expected = (
+                VISIBLE + ':17:custom\nStack (most recent call last):\\x0a' + VISIBLE + '\n'
+            ) * 2
+            for outcome, status in (('success', 0), ('nonzero', 7), ('exception', 1)):
+                result = click.testing.CliRunner().invoke(group, [outcome])
+                assert result.exit_code == status, result
+                assert result.stdout == '' and result.stderr == expected, result
+                assert _helper_state() == before
+            assert calls == [(True, 3)] * 6
+            assert len(records) == 6
+            assert stored.getvalue() == ('custom\n' + opaque + '\n') * 6
+            print('custom caller preserved')
+            """
+        )
+    )
+
+    result = probe.run(root, str(script), executable=probe.python)
+
+    assert result == terminal_probe.Capture(0, b"custom caller preserved\n", b""), result
+
+
+@pytest.mark.parametrize(
+    ("mode", "root_prefix"),
+    (
+        ("ordinary", ""),
+        ("bash", "WARNING:root:"),
+        ("zsh", "WARNING:root:"),
+        ("fish", "WARNING:root:"),
+    ),
+)
+def test_console_diagnostics_remain_protected_after_main_thread_exits(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+    root_prefix: str,
+) -> None:
+    """Run only in CI or a builds-bet Job because this exercises process shutdown with a thread."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_pipeline(
+        probe,
+        "late-diagnostics",
+        r"""
+        import logging, sys, threading, warnings
+        external = logging.getLogger('ext')
+        external.propagate = False
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter('%(levelname)s:%(name)s:%(message)s'))
+        external.addHandler(handler)
+        fallback = logging.getLogger('handlerless')
+        fallback.propagate = False
+        assert not fallback.handlers
+
+        def _helper_after_main():
+            # Confirmed in builds-bet on Python 3.13.18: main_thread().join() returns
+            # after the CLI main thread exits, before the process exits.
+            threading.main_thread().join()
+            assert not threading.main_thread().is_alive()
+            logging.warning('root=%s', RAW)
+            external.warning('external=%s', RAW)
+            fallback.warning('fallback=%s', RAW)
+            warnings.warn_explicit(RAW, UserWarning, 'source' + RAW + '.py', 7)
+
+        threading.Thread(target=_helper_after_main, daemon=False).start()
+        """,
+    )
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = (
+        f"{root_prefix}root={visible}\n"
+        f"WARNING:ext:external={visible}\n"
+        f"fallback={visible}\n"
+        f"source{visible}.py:7: UserWarning: {visible}\n"
+    ).encode()
+    assert result == terminal_probe.Capture(0, stdout, expected), result
+    assert not any(control in result.stderr for control in (b"\r", b"\t", b"\x1b")), result
+    assert b"\nb\r" not in result.stderr, result
+    assert "\u202e".encode() not in result.stderr, result
+
+
+def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
+    terminal_probe_driver: terminal_probe.Probe, completion_click_path: tuple[str, str]
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_pipeline(probe, "embedded-state", "")
+    script = root / "embedded-state.py"
+    script.write_text(
+        "import functools, logging, os, pathlib, sys, warnings\n"
+        + "import unittest.mock\nimport click, click.testing\nfrom pivot import cli\n"
+        + terminal_probe.PROBE_GROUP
+        + _FIELDS
+        + textwrap.dedent(
+            r"""
+            root = logging.getLogger()
+            library = logging.getLogger('embedded')
+            watchfiles = logging.getLogger('watchfiles')
+            closed = []
+
+            class Drop(logging.Filter):
+                def filter(self, record):
+                    return record.msg != 'handler-filtered'
+
+            class Held(logging.FileHandler):
+                def close(self):
+                    closed.append(self)
+                    super().close()
+
+            held = Held('embedder.log', mode='w', encoding='utf-8')
+            terminal = cli._StderrHandler()
+            terminal.setFormatter(logging.Formatter('terminal:%(message)s'))
+            terminal.setLevel(logging.WARNING)
+            terminal.addFilter(Drop())
+            root.handlers[:] = [held, terminal]
+            root.setLevel(logging.ERROR)
+            library.setLevel(logging.DEBUG)
+            library.propagate = True
+            library.addFilter(logging.Filter())
+            watchfiles.setLevel(logging.ERROR)
+            warnings.simplefilter('always')
+            previous_handle = logging.Handler.handle
+            previous_warning = warnings.formatwarning
+
+            def _helper_host_handle(self, record):
+                return previous_handle(self, record)
+
+            def _helper_host_warning(*args, **kwargs):
+                return previous_warning(*args, **kwargs)
+
+            logging.Handler.handle = _helper_host_handle
+            warnings.formatwarning = _helper_host_warning
+
+            def _helper_state():
+                loggers = (root, library, watchfiles)
+                handlers = [held, terminal, logging.lastResort]
+                return (
+                    logging.Handler.handle, logging.Handler.format,
+                    logging.Logger.findCaller,
+                    vars(logging.StreamHandler).get('format'),
+                    warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
+                    logging.root.manager.disable, logging.lastResort,
+                    tuple((logger, logger.level, logger.disabled, logger.propagate,
+                           id(logger.handlers), tuple(logger.handlers),
+                           id(logger.filters), tuple(logger.filters)) for logger in loggers),
+                    tuple((handler, handler.level, handler.formatter,
+                           id(handler.filters), tuple(handler.filters)) for handler in handlers),
+                )
+
+            def _helper_command(outcome):
+                assert logging.Logger.findCaller is cli._find_caller
+                library.debug('hidden-debug')
+                library.warning('handler-filtered')
+                library.warning('accepted=%s', RAW, stack_info=True)
+                warnings.warn_explicit(RAW, UserWarning, 'source.py', 7)
+                before = _helper_state()
+                cli.cli.main(args=['--quiet', 'list'], prog_name='pivot', standalone_mode=False)
+                assert _helper_state() == before, 'nested ordinary invocation leaked state'
+                with unittest.mock.patch.dict(os.environ, {'_PIVOT_COMPLETE': 'missing_complete'}):
+                    try:
+                        cli.cli.main(args=[], prog_name='pivot')
+                    except SystemExit as error:
+                        assert error.code == 1
+                    else:
+                        raise AssertionError('nested completion did not exit')
+                assert _helper_state() == before, 'nested completion leaked state'
+                library.warning('after-nested=%s', RAW, stack_info=True)
+                if outcome == 'nonzero':
+                    raise click.ClickException(RAW)
+                if outcome == 'exception':
+                    raise RuntimeError('unhandled failure')
+
+            group = ProbeGroup(name='embedded')
+            for outcome in ('success', 'nonzero', 'exception'):
+                group.add_command(click.Command(outcome, callback=functools.partial(
+                    _helper_command, outcome
+                )))
+            before = _helper_state()
+            environment = os.environ.copy()
+            for repeat in range(2):
+                for outcome in ('success', 'nonzero', 'exception'):
+                    result = click.testing.CliRunner().invoke(group, [outcome])
+                    assert result.exit_code == {'success': 0, 'nonzero': 1, 'exception': 1}[outcome]
+                    assert 'terminal:accepted=' + VISIBLE + '\n' in result.stderr, result
+                    assert 'terminal:after-nested=' + VISIBLE + '\n' in result.stderr, result
+                    assert 'source.py:7: UserWarning: ' + VISIBLE + '\n' in result.stderr, result
+                    assert result.stderr.count('Stack (most recent call last):\n') == 2
+                    assert 'hidden-debug' not in result.stderr, result
+                    assert 'handler-filtered' not in result.stderr, result
+                    assert '\x1b' not in result.stderr and '\u202e' not in result.stderr
+                    assert _helper_state() == before, (outcome, 'diagnostic state leaked')
+                    assert os.environ == environment
+                    assert held.stream is not None and not held.stream.closed
+                    assert not closed, closed
+                for arguments, status in ((['--quiet', 'list'], 0), (['list', '--bad'], 2)):
+                    result = click.testing.CliRunner().invoke(cli.cli, arguments)
+                    assert result.exit_code == status, result
+                    assert _helper_state() == before, (arguments, 'ordinary state leaked')
+                    assert held.stream is not None and not held.stream.closed
+                    assert not closed, closed
+                with unittest.mock.patch.object(sys, 'argv', ['pivot', '--quiet', 'list']):
+                    with click.testing.CliRunner().isolation():
+                        try:
+                            cli.main()
+                        except SystemExit as error:
+                            assert error.code == 0
+                        else:
+                            raise AssertionError('public entry point did not exit')
+                assert _helper_state() == before, 'public entry point leaked state'
+                with click.testing.CliRunner().isolation() as (stdout, stderr, _combined):
+                    library.warning('host=%s', RAW)
+                    warnings.warn_explicit(RAW, UserWarning, 'host.py', 7)
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    assert stdout.getvalue() == b''
+                    assert stderr.getvalue() == (
+                        'terminal:host=' + RAW + '\n'
+                        + 'host.py:7: UserWarning: ' + RAW + '\n'
+                    ).encode(), stderr.getvalue()
+                assert _helper_state() == before, 'host diagnostics changed restored state'
+            held.flush()
+            raw = pathlib.Path('embedder.log').read_bytes().decode()
+            assert 'accepted=' + RAW + '\n' in raw, repr(raw)
+            assert 'after-nested=' + RAW + '\n' in raw, repr(raw)
+            held.close()
+            print('ordinary diagnostic state restored')
+            """
+        )
+    )
+
+    result = probe.run(
+        root, str(script), executable=probe.python, extra_env={"PYTHONPATH": path} if path else None
+    )
+
+    assert result == terminal_probe.Capture(0, b"ordinary diagnostic state restored\n", b""), result
