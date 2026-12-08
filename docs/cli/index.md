@@ -1252,6 +1252,12 @@ the free-text URL redaction described under [Global Options](#global-options).
 (below), and every other value, such as bytes, a YAML-tagged scalar, a date, a timestamp or a
 set, as the text ordinary output shows for it.
 
+A boolean with a YAML anchor displays as a boolean without one, including in a key, set member
+or pair. For example, the scalar `&a false` shows as `False` in text and `false` in JSON, not
+`0`. A refused remote value or name of this kind shows as `a boolean`, not `an integer`.
+Only output is converted: the loaded document keeps its boolean anchors and aliases, and an
+unrelated `config set` keeps them in the file. Integers `0` and `1` remain integers.
+
 A config key that holds `://` shows its text up to its first `://`, then `***`, whatever follows
 (user-info or not), and the file keeps the key as written: a project
 `resources: {'s3://bucket/x': 1}` lists as `resources.s3://*** = 1 (local)` and `--json` writes
@@ -1358,9 +1364,10 @@ mode. A config file that `config set` creates is readable by its owner alone (mo
 whatever the umask, since a remote URL can hold credentials. A config file that is a symbolic
 link stays one: the file it names is the one rewritten. Before either writes anything, it reads
 the text it would write back as Pivot reads a config file and compares it with the edited file
-by meaning: the same keys in the same order (a mapping that holds a merge key `<<` its own keys
-first, then those it inherits), the same kind of value at each, compared as YAML reads it
-(null, a boolean, an integer, a float, text, `!!binary` bytes, a timestamp, a date, a mapping,
+by meaning: the same keys in the same order (a mapping that holds a merge key `<<` has its own
+keys first, then the keys of its merge sources in their order, skipping keys already held; the
+first source wins when several hold one key), the same kind of value at each, compared as YAML
+reads it (null, a boolean, an integer, a float, text, `!!binary` bytes, a timestamp, a date, a mapping,
 an `!!omap` ordered map, a list, a `!!pairs` value and each of its pairs, a set, or a tagged
 value with its tag and text, so `1` and `1.0` differ, and so do a timestamp and a date, and an
 empty `!!pairs []` is not an empty list `[]`), never by its comments, spacing, quoting, flow or
@@ -1370,6 +1377,11 @@ of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined alia
 `!!pairs` value, empty or not (which the writer writes as a list), the command exits 1 with
 `Error: Cannot write <file> without changing what it means; the file is unchanged` and leaves
 the file byte for byte as it was. An unset that removes nothing writes nothing.
+
+Removing a mapping's own override reveals the inherited value. Changing a merge source updates
+the mappings that merge it, including when adding or removing an entry. Removing an inherited-only
+key beside other inherited entries still refuses: the unchanged merge would bring that key back
+when the file is read again.
 
 ```bash
 pivot config set KEY VALUE [OPTIONS]

@@ -33,16 +33,16 @@ def _format_value(value: Any) -> str:
 def _plain_text(value: Any) -> str:
     """A mapping, list, tuple (a ``!!pairs`` pair) or set as ``display.config_value_repr``
     writes it (each key, set member and pair key through the config key rule); any other
-    value's ``str()``."""
+    value's ``str()``, with an anchored boolean shown as a boolean."""
     if isinstance(value, (dict, list, tuple, collections.abc.Set)):
         return display.config_value_repr(cast("object", value))
-    return str(value)
+    return str(display.config_scalar_for_display(value))
 
 
 def _json_scalar_key(key: object) -> str | None:
     """A null, boolean, integer or float key as JSON writes it as a key; None for another key."""
     if key is None or isinstance(key, (int, float)):
-        return display.to_json(key).strip('"')
+        return display.to_json(display.config_scalar_for_display(key)).strip('"')
     return None
 
 
@@ -182,6 +182,7 @@ def _json_value(value: Any) -> Any:
     mappings (keys from ``_json_entries``) as JSON; a ``!!pairs`` pair, a (key, value) tuple, as
     a two-item array of its key's ``_json_key_text``, never numbered, as pairs may repeat a key,
     and its value for JSON; any other value as the plain form's text."""
+    value = display.config_scalar_for_display(value)
     if isinstance(value, str):
         return display.redact_url_credentials(value)
     if value is None or isinstance(value, (int, float)):
@@ -277,7 +278,10 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
 def _render_key(path: tuple[Any, ...]) -> str:
     """Render a key path as the dotted key a reader sees: each segment as text, through
     ``display.redact_config_key``."""
-    return ".".join(display.redact_config_key(str(segment)) for segment in path)
+    return ".".join(
+        display.redact_config_key(str(display.config_scalar_for_display(segment)))
+        for segment in path
+    )
 
 
 def _redact_key(key: str) -> str:
@@ -388,7 +392,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                 else:
                     source = scope_source
                 name = display.redact_remote_name(
-                    str(remote_name), position=position if files is None else None
+                    str(display.config_scalar_for_display(remote_name)),
+                    position=position if files is None else None,
                 )
                 shown_value = _format_value(_redact_remote_value(remote_url))
                 rows.append(f"remotes.{name} = {shown_value} ({source})")

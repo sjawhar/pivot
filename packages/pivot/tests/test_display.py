@@ -284,6 +284,62 @@ def test_config_value_repr_of_a_value_without_a_scheme_separator_is_its_str(
     assert display.config_value_repr(value) == str(value)
 
 
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param("&a false", "False", id="false-scalar"),
+        pytest.param("&a true", "True", id="true-scalar"),
+        pytest.param("[&a false, *a, true, 0, 1]", "[False, False, True, 0, 1]", id="list"),
+        pytest.param("{&a true: &b false}", "{True: False}", id="mapping"),
+        pytest.param("!!set {&a true: null, false: null}", "{True, False}", id="set"),
+        pytest.param(
+            "!!pairs [{&a true: &b false}, {k: *a}]",
+            "[(True, False), ('k', True)]",
+            id="pairs",
+        ),
+        pytest.param("!!omap [{&a true: 1}]", "{True: 1}", id="ordered-map"),
+        pytest.param("[{&a false: *a}]", "[{False: False}]", id="mapping-inside-list"),
+    ],
+)
+def test_config_value_repr_displays_anchored_booleans_as_booleans(text: str, shown: str) -> None:
+    assert display.config_value_repr(_helper_load(text)) == shown
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "stored"),
+    [
+        pytest.param("&a false", "False", "0", id="anchored-false"),
+        pytest.param("&a true", "True", "1", id="anchored-true"),
+        pytest.param("false", "False", "False", id="plain-false"),
+        pytest.param("true", "True", "True", id="plain-true"),
+        pytest.param("0", "0", "0", id="integer-zero"),
+        pytest.param("1", "1", "1", id="integer-one"),
+    ],
+)
+def test_config_key_repr_shows_boolean_meaning_without_changing_the_scalar(
+    text: str, shown: str, stored: str
+) -> None:
+    value = _helper_load(text)
+
+    assert display.config_key_repr(value) == shown
+    assert str(value) == stored
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        pytest.param("&a false", "a boolean", id="anchored-false"),
+        pytest.param("&a true", "a boolean", id="anchored-true"),
+        pytest.param("false", "a boolean", id="plain-false"),
+        pytest.param("true", "a boolean", id="plain-true"),
+        pytest.param("0", "an integer", id="integer-zero"),
+        pytest.param("1", "an integer", id="integer-one"),
+    ],
+)
+def test_remote_value_kind_describes_anchored_booleans_as_booleans(text: str, kind: str) -> None:
+    assert display.remote_value_kind(_helper_load(text)) == kind
+
+
 # =============================================================================
 # holds_a_tagged_value
 # =============================================================================

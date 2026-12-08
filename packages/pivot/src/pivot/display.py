@@ -22,6 +22,7 @@ import re
 from typing import TYPE_CHECKING, cast
 
 import ruamel.yaml.comments
+import ruamel.yaml.scalarbool
 
 if TYPE_CHECKING:
     import rich.text
@@ -94,9 +95,17 @@ def redact_config_key(key: str) -> str:
     return key
 
 
+def config_scalar_for_display(value: object) -> object:
+    """Show an anchored YAML boolean as a bool without changing the stored scalar or its anchor."""
+    if isinstance(value, ruamel.yaml.scalarbool.ScalarBoolean):
+        return bool(value)
+    return value
+
+
 def config_value_repr(value: object) -> str:
     """A config value's ``repr()`` with each mapping key, set member and pair key, at any depth,
-    as ``config_key_repr`` shows it. Every other value inside shows as its ``repr()``.
+    as ``config_key_repr`` shows it. Anchored booleans show as booleans; every other value inside
+    shows as its ``repr()``.
 
     A set shows as ``{<member>, …}`` in its own order (the file's), an empty set as ``set()``.
     A pair of a ``!!pairs`` value, which ruamel reads as a (key, value) tuple, shows as
@@ -128,7 +137,7 @@ def config_value_repr(value: object) -> str:
         if not value:
             return "set()"
         return f"{{{', '.join([config_key_repr(member) for member in value])}}}"
-    return repr(value)
+    return repr(config_scalar_for_display(value))
 
 
 def config_key_repr(key: object) -> str:
@@ -139,7 +148,7 @@ def config_key_repr(key: object) -> str:
         key = str(key)
     if isinstance(key, str):
         return repr(redact_config_key(key))
-    return redact_config_key(repr(key))
+    return redact_config_key(repr(config_scalar_for_display(key)))
 
 
 def holds_a_container_twice(value: object) -> bool:
@@ -209,7 +218,7 @@ def redact_remote_name(name: str, *, position: int | None = None) -> str:
 
 def remote_value_kind(value: object) -> str:
     """Describe a refused remote value without showing or parsing its contents."""
-    match value:
+    match config_scalar_for_display(value):
         case None:
             return "null"
         case bool():
