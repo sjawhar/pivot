@@ -183,6 +183,14 @@ def watch_project(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pa
     return root
 
 
+@pytest.fixture
+def staging(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """A directory to stage what a test moves into ``watch_project`` (``helpers.publish_file``'s
+    files, a directory tree): outside ``watch_project``, which is ``tmp_path`` itself, and on its
+    file system, since pytest makes both in its base temporary directory."""
+    return tmp_path_factory.mktemp("staging")
+
+
 def _helper_discover(root: pathlib.Path) -> PipelineLike:
     pipeline = discovery.discover_pipeline(root)
     assert pipeline is not None, "pipeline.py should define a pipeline"
@@ -197,7 +205,7 @@ async def _helper_wait_until_watching(eng: engine_mod.Engine) -> None:
 
 @pytest.mark.anyio
 async def test_pipeline_edit_reloads_and_reruns_changed_stages_with_new_code(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """Editing pipeline.py reports the stage diff, then reruns edited and added stages."""
     pipeline_py = watch_project / "pipeline.py"
@@ -220,7 +228,9 @@ async def test_pipeline_edit_reloads_and_reruns_changed_stages_with_new_code(
             first_idle = await recorder.wait_for(_helper_is_idle)
             assert change_output.read_text() == "x-v1", "initial run writes v1 output"
 
-            pipeline_py.write_text(_helper_pipeline_source("-version2", third="added"))
+            helpers.publish_file(
+                pipeline_py, _helper_pipeline_source("-version2", third="added"), staging=staging
+            )
             reload_index = await recorder.wait_for(_helper_is_reload, start=first_idle)
             last_completion = max(
                 [
@@ -257,7 +267,7 @@ async def test_pipeline_edit_reloads_and_reruns_changed_stages_with_new_code(
 
 @pytest.mark.anyio
 async def test_pipeline_edit_before_any_run_reports_edited_stage_as_modified(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """Without an initial run (``repro --watch`` without --force), an edit is still a diff."""
     pipeline_py = watch_project / "pipeline.py"
@@ -272,7 +282,9 @@ async def test_pipeline_edit_before_any_run_reports_edited_stage_as_modified(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             await _helper_wait_until_watching(eng)
 
-            pipeline_py.write_text(_helper_pipeline_source("-v2", third="other"))
+            helpers.publish_file(
+                pipeline_py, _helper_pipeline_source("-v2", third="other"), staging=staging
+            )
             reload_index = await recorder.wait_for(_helper_is_reload)
             await recorder.wait_for(_helper_is_idle, start=reload_index)
 
@@ -288,7 +300,7 @@ async def test_pipeline_edit_before_any_run_reports_edited_stage_as_modified(
 
 @pytest.mark.anyio
 async def test_same_size_edit_within_one_second_reloads_new_code(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """An edit that keeps pipeline.py's size and whole-second mtime still reloads its new code.
 
@@ -310,8 +322,12 @@ async def test_same_size_edit_within_one_second_reloads_new_code(
 
             edited = _helper_pipeline_source("-v1", third="renamed")
             assert len(edited) == first.st_size
-            pipeline_py.write_text(edited)
-            os.utime(pipeline_py, ns=(first.st_atime_ns, first.st_mtime_ns))
+            helpers.publish_file(
+                pipeline_py,
+                edited,
+                staging=staging,
+                times_ns=(first.st_atime_ns, first.st_mtime_ns),
+            )
             reload_index = await recorder.wait_for(_helper_is_reload)
             reload_event = recorder.events[reload_index]
             assert reload_event["type"] == "pipeline_reloaded"
@@ -324,7 +340,7 @@ async def test_same_size_edit_within_one_second_reloads_new_code(
 
 @pytest.mark.anyio
 async def test_edit_with_read_only_pycache_still_reloads_new_code(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """A same-size edit within one second reloads its new code even when the bytecode cached
     for the old code cannot be replaced, because ``__pycache__`` is read-only."""
@@ -347,8 +363,12 @@ async def test_edit_with_read_only_pycache_still_reloads_new_code(
 
                 edited = _helper_pipeline_source("-v1", third="renamed")
                 assert len(edited) == first.st_size
-                pipeline_py.write_text(edited)
-                os.utime(pipeline_py, ns=(first.st_atime_ns, first.st_mtime_ns))
+                helpers.publish_file(
+                    pipeline_py,
+                    edited,
+                    staging=staging,
+                    times_ns=(first.st_atime_ns, first.st_mtime_ns),
+                )
                 reload_index = await recorder.wait_for(_helper_is_reload)
                 reload_event = recorder.events[reload_index]
                 assert reload_event["type"] == "pipeline_reloaded"
@@ -479,6 +499,7 @@ async def test_watched_startup_serves_rpc_while_fingerprinting(
 async def test_reload_fingerprints_off_the_event_loop(
     watch_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    staging: pathlib.Path,
 ) -> None:
     """While a reload imports and fingerprints slowly, the RPC server keeps answering.
 
@@ -523,7 +544,9 @@ async def test_reload_fingerprints_off_the_event_loop(
                 return compute(stage_name, info)
 
             monkeypatch.setattr(registry, "_compute_fingerprint", _slow_compute)
-            pipeline_py.write_text(_helper_pipeline_source("-v1", third="added"))
+            helpers.publish_file(
+                pipeline_py, _helper_pipeline_source("-v1", third="added"), staging=staging
+            )
             try:
                 with anyio.fail_after(10):
                     while not reload_started.is_set():
@@ -612,7 +635,7 @@ with Pipeline("nested") as pipeline:
 
 @pytest.mark.anyio
 async def test_child_input_edit_reruns_directory_and_file_consumers(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """Changing a child input runs consumers of both the file and its directory."""
     inputs = watch_project / "inputs"
@@ -638,7 +661,7 @@ async def test_child_input_edit_reruns_directory_and_file_consumers(
             first_idle = await recorder.wait_for(_helper_is_idle)
             assert (directory_output.read_text(), file_output.read_text()) == ("one", "one")
 
-            child.write_text("two")
+            helpers.publish_file(child, "two", staging=staging)
             directory_done = await recorder.wait_for(
                 _helper_completes("nested/directory"), start=first_idle, timeout=10
             )
@@ -775,7 +798,7 @@ with Pipeline("aliases") as pipeline:
 
 @pytest.mark.anyio
 async def test_input_edits_reach_consumers_through_symlinked_paths(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """Physical and symlinked edits rerun every consumer of the same input file."""
     inputs = watch_project / "inputs"
@@ -821,7 +844,7 @@ async def test_input_edits_reach_consumers_through_symlinked_paths(
                 (watch_project / "alias" / "a.txt", "three"),
             ):
                 start = len(recorder.events)
-                event_path.write_text(expected)
+                helpers.publish_file(event_path, expected, staging=staging)
                 completed = set[str]()
                 for stage in affected_stages:
                     done = await recorder.wait_for(
@@ -844,6 +867,7 @@ async def test_input_edits_reach_consumers_through_symlinked_paths(
 async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
     watch_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    staging: pathlib.Path,
 ) -> None:
     """A data edit made while a slow reload runs does not narrow the reload's re-run.
 
@@ -887,11 +911,11 @@ async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
                 return compute(stage_name, info)
 
             monkeypatch.setattr(registry, "_compute_fingerprint", _slow_compute)
-            pipeline_py.write_text(_helper_chains_source("-v2"))
+            helpers.publish_file(pipeline_py, _helper_chains_source("-v2"), staging=staging)
             with anyio.fail_after(10):
                 while not reload_started.is_set():
                     await anyio.sleep(0.01)
-            (raw_dir / "a.txt").write_text("a2")
+            helpers.publish_file(raw_dir / "a.txt", "a2", staging=staging)
 
             reload_index = await recorder.wait_for(_helper_is_reload, start=first_idle)
             await recorder.wait_for(_helper_is_idle, start=reload_index)
@@ -902,7 +926,7 @@ async def test_data_edit_during_reload_still_reruns_the_code_edited_stage(
 
 @pytest.mark.anyio
 async def test_data_edit_while_a_run_is_cancelling_waits_for_it(
-    watch_project: pathlib.Path,
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """A data edit made while a run is cancelling keeps watch alive and is picked up afterwards.
 
@@ -931,17 +955,17 @@ async def test_data_edit_while_a_run_is_cancelling_waits_for_it(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_is_idle)
 
-            (raw_dir / "a.txt").write_text("a2")
+            helpers.publish_file(raw_dir / "a.txt", "a2", staging=staging)
             await recorder.wait_for(
                 lambda e: e["type"] == "stage_started" and e["stage"] == "chains/from_a",
                 start=first_idle,
             )
-            (raw_dir / "a.txt").write_text("a3")
+            helpers.publish_file(raw_dir / "a.txt", "a3", staging=staging)
             with anyio.fail_after(5):
                 while eng._run_state != engine_mod._RunState.CANCELLING:
                     await anyio.sleep(0.01)
             b_edit = len(recorder.events)
-            (raw_dir / "b.txt").write_text("b2")
+            helpers.publish_file(raw_dir / "b.txt", "b2", staging=staging)
 
             done = await recorder.wait_for(_helper_completes("chains/from_b"), start=b_edit)
             await recorder.wait_for(_helper_is_idle, start=done)
@@ -1140,6 +1164,7 @@ async def test_broken_pipeline_edit_runs_nothing_until_fixed(
     broken_source: str,
     expected_error: str,
     caplog: pytest.LogCaptureFixture,
+    staging: pathlib.Path,
 ) -> None:
     """A broken edit reports its error and runs nothing, even on data changes, until fixed."""
     caplog.set_level(logging.DEBUG, logger="pivot.engine.engine")
@@ -1156,7 +1181,7 @@ async def test_broken_pipeline_edit_runs_nothing_until_fixed(
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             await _helper_wait_until_watching(eng)
 
-            pipeline_py.write_text(broken_source)
+            helpers.publish_file(pipeline_py, broken_source, staging=staging)
             invalid_index = await recorder.wait_for(_helper_is_invalid_pipeline)
             invalid = recorder.events[invalid_index]
             assert invalid["type"] == "pipeline_reloaded"
@@ -1169,13 +1194,15 @@ async def test_broken_pipeline_edit_runs_nothing_until_fixed(
             ], "an invalid edit keeps the last good pipeline's stages"
             assert eng.pipeline_error == invalid["error"]
 
-            (watch_project / "data" / "raw" / "input.txt").write_text("y")
+            helpers.publish_file(watch_project / "data" / "raw" / "input.txt", "y", staging=staging)
             with anyio.fail_after(30):
                 while "ignoring run request" not in caplog.text:
                     await anyio.sleep(0.05)
             assert not removed_output.exists(), "an invalid pipeline runs nothing on a data change"
 
-            pipeline_py.write_text(_helper_pipeline_source("-v1", third="added"))
+            helpers.publish_file(
+                pipeline_py, _helper_pipeline_source("-v1", third="added"), staging=staging
+            )
             reload_index = await recorder.wait_for(_helper_is_reload, start=invalid_index)
             added_done = await recorder.wait_for(
                 _helper_completes("reload/added"), start=reload_index
@@ -1200,6 +1227,7 @@ async def test_broken_pipeline_edit_runs_nothing_until_fixed(
 async def test_watch_started_on_refused_pipeline_waits_for_fix(
     watch_project: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
+    staging: pathlib.Path,
 ) -> None:
     """A stage refused by fingerprinting at startup leaves the engine watching, not crashed."""
     pipeline_py = watch_project / "pipeline.py"
@@ -1241,7 +1269,9 @@ async def test_watch_started_on_refused_pipeline_waits_for_fix(
             assert commit_response["error"]["code"] == -32003
             assert "captures non-scalar variable 'SUFFIXES'" in commit_response["error"]["message"]
 
-            pipeline_py.write_text(_helper_pipeline_source("-v2", third="other"))
+            helpers.publish_file(
+                pipeline_py, _helper_pipeline_source("-v2", third="other"), staging=staging
+            )
             reload_index = await recorder.wait_for(_helper_is_reload)
             done = await recorder.wait_for(_helper_completes("reload/change"), start=reload_index)
             await recorder.wait_for(_helper_is_idle, start=done)
@@ -1254,6 +1284,7 @@ async def test_watch_started_on_refused_pipeline_waits_for_fix(
 async def test_refusal_added_mid_session_waits_for_fix(
     watch_project: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
+    staging: pathlib.Path,
 ) -> None:
     """A refused edit mid-session is invalid like one at startup: run, commit and data refused.
 
@@ -1284,7 +1315,11 @@ async def test_refusal_added_mid_session_waits_for_fix(
             first_idle = await recorder.wait_for(_helper_is_idle)
             assert change_output.read_text() == "x-v1"
 
-            pipeline_py.write_text(_helper_pipeline_source("-v2", third="other", refused=True))
+            helpers.publish_file(
+                pipeline_py,
+                _helper_pipeline_source("-v2", third="other", refused=True),
+                staging=staging,
+            )
             invalid_index = await recorder.wait_for(_helper_is_invalid_pipeline, start=first_idle)
             invalid = recorder.events[invalid_index]
             assert invalid["type"] == "pipeline_reloaded"
@@ -1303,7 +1338,7 @@ async def test_refusal_added_mid_session_waits_for_fix(
             with pytest.raises(anyio.WouldBlock):
                 run_recv.receive_nowait()
 
-            (watch_project / "data" / "raw" / "input.txt").write_text("y")
+            helpers.publish_file(watch_project / "data" / "raw" / "input.txt", "y", staging=staging)
             with anyio.fail_after(30):
                 while "ignoring run request" not in caplog.text:
                     await anyio.sleep(0.05)
@@ -1317,7 +1352,9 @@ async def test_refusal_added_mid_session_waits_for_fix(
             assert commit_response["error"]["code"] == -32003
             assert "Pipeline invalid - waiting for fix" in commit_response["error"]["message"]
 
-            pipeline_py.write_text(_helper_pipeline_source("-v3", third="other"))
+            helpers.publish_file(
+                pipeline_py, _helper_pipeline_source("-v3", third="other"), staging=staging
+            )
             reload_index = await recorder.wait_for(_helper_is_reload, start=invalid_index)
             done = await recorder.wait_for(_helper_completes("reload/change"), start=reload_index)
             await recorder.wait_for(_helper_is_idle, start=done)
@@ -1384,6 +1421,7 @@ async def test_watch_started_on_bad_params_yaml_waits_for_fix(
     caplog: pytest.LogCaptureFixture,
     bad_params: str,
     expected_error: str,
+    staging: pathlib.Path,
 ) -> None:
     """A params.yaml error at startup is an invalid pipeline: nothing runs or commits until fixed."""
     (watch_project / "pipeline.py").write_text(_PARAMS_PIPELINE)
@@ -1430,7 +1468,7 @@ async def test_watch_started_on_bad_params_yaml_waits_for_fix(
             assert not any(event["type"] == "stage_completed" for event in recorder.events)
             assert not tag_output.exists()
 
-            params_yaml.write_text("reload/tag:\n  suffix: -fixed\n")
+            helpers.publish_file(params_yaml, "reload/tag:\n  suffix: -fixed\n", staging=staging)
             reload_index = await recorder.wait_for(_helper_is_reload, start=invalid_index)
             done = await recorder.wait_for(_helper_completes("reload/tag"), start=reload_index)
             await recorder.wait_for(_helper_is_idle, start=done)
@@ -1442,7 +1480,7 @@ async def test_watch_started_on_bad_params_yaml_waits_for_fix(
 
 @pytest.mark.anyio
 async def test_run_that_finds_params_yaml_broken_marks_the_pipeline_invalid(
-    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture
+    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture, staging: pathlib.Path
 ) -> None:
     """An edit the watcher has not reported yet is caught by the run's load: watch stays up."""
     (watch_project / "pipeline.py").write_text(_PARAMS_PIPELINE)
@@ -1466,7 +1504,7 @@ async def test_run_that_finds_params_yaml_broken_marks_the_pipeline_invalid(
             assert tag_output.read_text() == "x-default"
 
             (watch_project / "params.yaml").write_text("reload/tga:\n  suffix: -bad\n")
-            (watch_project / "data" / "raw" / "input.txt").write_text("y")
+            helpers.publish_file(watch_project / "data" / "raw" / "input.txt", "y", staging=staging)
             invalid_index = await recorder.wait_for(_helper_is_invalid_pipeline, start=first_idle)
             invalid = recorder.events[invalid_index]
             assert invalid["type"] == "pipeline_reloaded"
@@ -1481,7 +1519,7 @@ async def test_run_that_finds_params_yaml_broken_marks_the_pipeline_invalid(
 
 @pytest.mark.anyio
 async def test_reload_adding_a_stage_with_a_missing_input_waits_for_the_file(
-    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture
+    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture, staging: pathlib.Path
 ) -> None:
     """A reload whose re-run finds an input missing leaves watch up with the pipeline invalid.
 
@@ -1513,10 +1551,12 @@ async def test_reload_adding_a_stage_with_a_missing_input_waits_for_the_file(
             assert change_output.read_text() == "x-v1"
 
             # Edits `change` and adds `late`, which reads an input that does not exist yet
-            pipeline_py.write_text(
+            helpers.publish_file(
+                pipeline_py,
                 _helper_pipeline_source("-v2", third="late").replace(
                     "    late(raw)\n", '    late(pipeline.input("missing.txt"))\n'
-                )
+                ),
+                staging=staging,
             )
             invalid_index = await recorder.wait_for(_helper_is_invalid_pipeline, start=first_idle)
             invalid = recorder.events[invalid_index]
@@ -1546,7 +1586,7 @@ async def test_reload_adding_a_stage_with_a_missing_input_waits_for_the_file(
 
             event_start = len(recorder.events)
             log_start = len(caplog.records)
-            (watch_project / "data" / "raw" / "input.txt").write_text("y")
+            helpers.publish_file(watch_project / "data" / "raw" / "input.txt", "y", staging=staging)
             with anyio.fail_after(5):
                 while not any(
                     "ignoring run request" in record.getMessage()
@@ -1564,7 +1604,9 @@ async def test_reload_adding_a_stage_with_a_missing_input_waits_for_the_file(
             ), "an existing input does not re-check a missing input"
             assert eng.pipeline_error == invalid["error"], "the input is still missing"
 
-            (watch_project / "data" / "raw" / "missing.txt").write_text("m")
+            helpers.publish_file(
+                watch_project / "data" / "raw" / "missing.txt", "m", staging=staging
+            )
             valid_index = await recorder.wait_for(
                 _helper_is_reload,
                 start=invalid_index + 1,
@@ -1630,7 +1672,7 @@ async def test_stage_completed_output_identity_reaches_tui_as_artifact_identity(
 
 @pytest.mark.anyio
 async def test_missing_input_that_arrives_with_its_directory_makes_the_pipeline_valid(
-    watch_project: pathlib.Path, tmp_path_factory: pytest.TempPathFactory
+    watch_project: pathlib.Path, staging: pathlib.Path
 ) -> None:
     """A missing input whose directory does not exist yet, then arrives with the file inside it.
 
@@ -1656,11 +1698,13 @@ async def test_missing_input_that_arrives_with_its_directory_makes_the_pipeline_
             first_idle = await recorder.wait_for(_helper_is_idle)
 
             # Adds `late`, which reads newdir/sub/deep.txt; newdir does not exist yet
-            pipeline_py.write_text(
+            helpers.publish_file(
+                pipeline_py,
                 _helper_pipeline_source("-v1", third="late").replace(
                     "    late(raw)\n",
                     '    late(pipeline.input("deep.txt", path="newdir/sub/deep.txt"))\n',
-                )
+                ),
+                staging=staging,
             )
             invalid_index = await recorder.wait_for(_helper_is_invalid_pipeline, start=first_idle)
             invalid = recorder.events[invalid_index]
@@ -1670,7 +1714,6 @@ async def test_missing_input_that_arrives_with_its_directory_makes_the_pipeline_
             idle_index = await recorder.wait_for(_helper_is_idle, start=invalid_index)
 
             # The input arrives with its directory, as `mv`, `cp -r` or `tar -x` deliver it
-            staging = tmp_path_factory.mktemp("staging")
             (staging / "newdir" / "sub").mkdir(parents=True)
             (staging / "newdir" / "sub" / "deep.txt").write_text("d")
             os.rename(staging / "newdir", watch_project / "newdir")
@@ -1706,7 +1749,7 @@ class _FileSink:
 
 @pytest.mark.anyio
 async def test_output_written_inside_the_project_does_not_recheck_a_missing_input(
-    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture
+    watch_project: pathlib.Path, caplog: pytest.LogCaptureFixture, staging: pathlib.Path
 ) -> None:
     """While an input is missing, the session's own output inside the project re-checks nothing.
 
@@ -1733,10 +1776,12 @@ async def test_output_written_inside_the_project_does_not_recheck_a_missing_inpu
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             first_idle = await recorder.wait_for(_helper_is_idle)
 
-            pipeline_py.write_text(
+            helpers.publish_file(
+                pipeline_py,
                 _helper_pipeline_source("-v1", third="late").replace(
                     "    late(raw)\n", '    late(pipeline.input("missing.txt"))\n'
-                )
+                ),
+                staging=staging,
             )
             invalid_index = await recorder.wait_for(_helper_is_invalid_pipeline, start=first_idle)
             idle_index = await recorder.wait_for(_helper_is_idle, start=invalid_index)
@@ -1751,7 +1796,9 @@ async def test_output_written_inside_the_project_does_not_recheck_a_missing_inpu
             assert not rechecks, f"{len(rechecks)} re-checks fed by the session's own output"
             assert "checking again" not in caplog.text[log_offset:]
 
-            (watch_project / "data" / "raw" / "missing.txt").write_text("m")
+            helpers.publish_file(
+                watch_project / "data" / "raw" / "missing.txt", "m", staging=staging
+            )
             valid_index = await recorder.wait_for(
                 _helper_is_reload,
                 start=idle_index,
@@ -1797,6 +1844,7 @@ with Pipeline("{name}") as pipeline:
 async def test_reload_bringing_in_owning_pipeline_keeps_tracked_file_and_sidecar(
     watch_project: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
+    staging: pathlib.Path,
 ) -> None:
     """`repro --all --watch` with pipelines a and c: a reload renames c to b, whose directory
     output holds a tracked file. The run warns, fails b/tree naming the file, and leaves the file
@@ -1831,7 +1879,7 @@ async def test_reload_bringing_in_owning_pipeline_keeps_tracked_file_and_sidecar
             assert recorder.completed("c/tree", start=0, end=first_idle) == StageStatus.RAN
             assert "Warning: tracked path" not in caplog.text
 
-            other_py.write_text(_helper_tree_source("b"))
+            helpers.publish_file(other_py, _helper_tree_source("b"), staging=staging)
             reload_index = await recorder.wait_for(_helper_is_reload, start=first_idle)
             tree_done = await recorder.wait_for(_helper_completes("b/tree"), start=reload_index)
             await recorder.wait_for(_helper_is_idle, start=tree_done)
@@ -1902,7 +1950,7 @@ def _helper_leaf_errors(
 
 @pytest.mark.anyio
 async def test_reload_declaring_the_output_around_a_missing_tracked_file_keeps_its_sidecar(
-    watch_project: pathlib.Path, runner: click.testing.CliRunner
+    watch_project: pathlib.Path, runner: click.testing.CliRunner, staging: pathlib.Path
 ) -> None:
     """Audit D1, watch reload adding ownership: the re-run stops and the .pvt survives.
 
@@ -1933,7 +1981,7 @@ async def test_reload_declaring_the_output_around_a_missing_tracked_file_keeps_i
                 tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
                 await _helper_wait_until_watching(eng)
 
-                pipeline_py.write_text(_OWNERSHIP_AFTER)
+                helpers.publish_file(pipeline_py, _OWNERSHIP_AFTER, staging=staging)
                 reload_index = await recorder.wait_for(_helper_is_reload)
                 # The missing-file error ends eng.run and cancels this wait; reaching the
                 # stage's completion means the re-run ran it instead

@@ -596,7 +596,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
         state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
         socket_path = state_dir / "agent.sock"
         # Refuses, before any worker or the TUI starts, while a server answers on the socket
-        anyio.run(agent_rpc.claim_socket, socket_path)
+        agent_rpc.claim_socket(socket_path)
 
         app = tui_run.PivotApp(
             stage_names=display_order,
@@ -727,7 +727,7 @@ def _run_serve_mode(
     state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
     socket_path = state_dir / "agent.sock"
     # Refuses, before any worker starts, while a server answers on the socket
-    anyio.run(agent_rpc.claim_socket, socket_path)
+    agent_rpc.claim_socket(socket_path)
 
     # Get pipeline for Engine
     pipeline = cli_decorators.get_pipeline_from_context()
@@ -906,7 +906,7 @@ def _run_oneshot_mode(
         state_dir = config.get_state_dir()
         socket_path = state_dir / "agent.sock"
         # Refuses, before any worker or the TUI starts, while a server answers on the socket
-        anyio.run(agent_rpc.claim_socket, socket_path)
+        agent_rpc.claim_socket(socket_path)
 
         app = tui_run.PivotApp(
             stage_names=display_order,

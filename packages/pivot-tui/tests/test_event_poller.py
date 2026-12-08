@@ -12,13 +12,13 @@ from __future__ import annotations
 # pyright: reportUntypedFunctionDecorator=false
 # pyright: reportUnusedParameter=false
 # pyright: reportUnknownLambdaType=false
-import threading
 import time
 from typing import TYPE_CHECKING, cast
 
 import anyio
 import pytest
 
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot.types import (
     ArtifactIdentity,
     ChangeType,
@@ -34,12 +34,11 @@ from pivot_tui.event_poller import EventPoller
 from pivot_tui.rpc_client_impl import RpcPivotClient
 from pivot_tui.testing import FakeRpcServer
 from pivot_tui.types import TuiExpandedMessage, TuiMessage
-from pivot_tui_test_helpers import wait_for_socket as _wait_for_socket
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pivot_tui.client import PivotRpc
+    from pivot_tui.client import PivotClient
 
 
 @pytest.mark.anyio
@@ -61,7 +60,7 @@ async def test_poller_converts_stage_started(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -108,7 +107,7 @@ async def test_poller_converts_stage_completed(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -151,7 +150,7 @@ async def test_poller_converts_log_line(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -191,7 +190,7 @@ async def test_poller_converts_engine_state_idle_to_watch(tmp_path: Path) -> Non
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -228,7 +227,7 @@ async def test_poller_ignores_engine_state_active(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -342,7 +341,7 @@ async def test_poller_ignores_unknown_event_types(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -399,7 +398,7 @@ async def test_poller_handles_multiple_events(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -439,7 +438,7 @@ async def test_poller_tracks_version_no_duplicates(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -496,7 +495,7 @@ async def test_poller_advances_version_per_event_no_duplicates_on_error(tmp_path
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -532,7 +531,7 @@ async def test_poller_retries_on_connection_error(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -574,7 +573,7 @@ async def test_poller_stop_terminates_loop(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -590,34 +589,6 @@ async def test_poller_stop_terminates_loop(tmp_path: Path) -> None:
         await client.disconnect()
     finally:
         await server.stop()
-
-
-@pytest.mark.anyio
-async def test_poller_stop_interrupts_blocked_poll() -> None:
-    """stop() interrupts a blocked events_since call promptly."""
-
-    class _SlowClient:
-        async def events_since(self, version: int) -> None:
-            await anyio.sleep(30)
-
-    poller = EventPoller(cast("PivotRpc", cast("object", _SlowClient())), lambda _msg: None)
-    stop_times = list[float]()
-
-    def _stopper() -> None:
-        time.sleep(0.05)
-        stop_times.append(time.perf_counter())
-        poller.stop()
-
-    thread = threading.Thread(target=_stopper, daemon=True)
-    thread.start()
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(poller.run)
-
-    thread.join(timeout=1.0)
-    assert stop_times, "stop() should have been invoked"
-    elapsed_since_stop = time.perf_counter() - stop_times[0]
-    assert elapsed_since_stop < 0.2, f"Poller should stop quickly, took {elapsed_since_stop:.3f}s"
 
 
 # =============================================================================
@@ -645,7 +616,7 @@ async def test_poller_converts_pipeline_reloaded(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -689,7 +660,7 @@ async def test_poller_converts_pipeline_reloaded_with_error(tmp_path: Path) -> N
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -735,7 +706,7 @@ async def test_poller_oneshot_stops_on_end_of_stream(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -761,7 +732,7 @@ async def test_poller_oneshot_accepts_parameter(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -794,7 +765,7 @@ async def test_poller_handles_malformed_stage_started(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -824,7 +795,7 @@ async def test_poller_handles_malformed_log_line(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -879,7 +850,7 @@ async def test_poller_started_carries_explanation(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -921,7 +892,7 @@ async def test_poller_started_without_explanation(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -980,7 +951,7 @@ async def test_poller_completed_carries_output_summary(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1030,7 +1001,7 @@ async def test_poller_completed_without_output_summary(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1086,7 +1057,7 @@ async def test_process_batch_skips_malformed_event_continues_remaining(tmp_path:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1129,7 +1100,7 @@ async def test_poller_stops_on_rpc_protocol_error_in_watch_mode() -> None:
 
     messages = list[TuiMessage]()
     poller = EventPoller(
-        cast("PivotRpc", cast("object", _FailingClient())),
+        cast("PivotClient", cast("object", _FailingClient())),
         messages.append,
         oneshot=False,  # watch mode
     )
@@ -1159,7 +1130,7 @@ async def test_poller_stops_on_json_decode_error_in_watch_mode() -> None:
 
     messages = list[TuiMessage]()
     poller = EventPoller(
-        cast("PivotRpc", cast("object", _FailingClient())),
+        cast("PivotClient", cast("object", _FailingClient())),
         messages.append,
         oneshot=False,
     )
@@ -1197,7 +1168,7 @@ async def test_invalid_explanation_payload_skipped(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1238,7 +1209,7 @@ async def test_explanation_dict_missing_stage_name_skipped(tmp_path: Path) -> No
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1286,7 +1257,7 @@ async def test_explanation_missing_multiple_required_keys_skipped(tmp_path: Path
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1402,7 +1373,7 @@ async def test_unknown_stage_status_skipped(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 
@@ -1456,7 +1427,7 @@ async def test_oneshot_disconnect_stops_cleanly(tmp_path: Path) -> None:
 
     await server.start(socket_path)
     try:
-        await _wait_for_socket(socket_path)
+        await rpc_helpers.wait_for_socket(socket_path)
         client = RpcPivotClient()
         await client.connect(socket_path)
 

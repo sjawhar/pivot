@@ -8,22 +8,23 @@ from __future__ import annotations
 # pyright: reportAny=false
 # pyright: reportUnusedCallResult=false
 # pyright: reportUntypedFunctionDecorator=false
+import asyncio
 import contextlib
 import json
+import time
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.abc
 import pytest
 
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot_tui.rpc_client_impl import RpcError, RpcPivotClient, RpcProtocolError
-from pivot_tui.testing import FakeRpcServer
-from pivot_tui_test_helpers import wait_for_socket as _wait_for_socket
+from pivot_tui.testing import FakeRpcServer, socket_waits
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, AsyncIterator
     from pathlib import Path
-
-    from anyio.abc import SocketListener
 
 
 @contextlib.asynccontextmanager
@@ -32,7 +33,7 @@ async def _connected(
 ) -> AsyncGenerator[tuple[FakeRpcServer, RpcPivotClient]]:
     server = FakeRpcServer()
     await server.start(socket_path)
-    await _wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     client = RpcPivotClient()
     await client.connect(socket_path)
     try:
@@ -368,7 +369,7 @@ async def test_disconnect_when_not_connected() -> None:
 async def test_two_responses_in_one_tcp_segment(tmp_path: Path) -> None:
     socket_path = tmp_path / "buf.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -405,7 +406,7 @@ async def test_call_lock_serializes_requests(tmp_path: Path) -> None:
     socket_path = tmp_path / "lock.sock"
     second_request_early = anyio.Event()
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -460,7 +461,7 @@ async def test_mismatched_response_id_skipped(tmp_path: Path) -> None:
     """Client skips responses with wrong ID and returns the matching one."""
     socket_path = tmp_path / "id.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -495,7 +496,7 @@ async def test_malformed_status_state_raises_rpc_protocol_error(tmp_path: Path) 
     """status() with invalid state type raises RpcError, not AssertionError."""
     socket_path = tmp_path / "mal.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -531,7 +532,7 @@ async def test_malformed_stage_info_name_raises_rpc_protocol_error(tmp_path: Pat
     """stage_info() with non-string name raises RpcProtocolError, not AssertionError."""
     socket_path = tmp_path / "mal2.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -566,7 +567,7 @@ async def test_malformed_events_raises_rpc_protocol_error(tmp_path: Path) -> Non
     """events_since() with non-list events raises RpcProtocolError, not AssertionError."""
     socket_path = tmp_path / "mal3.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -652,7 +653,7 @@ async def test_corrupted_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
     """Corrupted JSON in response raises RpcProtocolError, not json.JSONDecodeError."""
     socket_path = tmp_path / "corrupt.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -678,7 +679,7 @@ async def test_corrupted_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
 async def test_invalid_utf8_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
     socket_path = tmp_path / "utf8.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -703,7 +704,7 @@ async def test_invalid_utf8_json_raises_rpc_protocol_error(tmp_path: Path) -> No
 async def test_non_object_json_raises_rpc_protocol_error(tmp_path: Path) -> None:
     socket_path = tmp_path / "obj.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -729,7 +730,7 @@ async def test_buffer_exceeds_1mb_raises_rpc_protocol_error(tmp_path: Path) -> N
     """Buffer exceeding 1MB raises RpcProtocolError on pre-receive check."""
     socket_path = tmp_path / "overflow.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -762,7 +763,7 @@ async def test_near_limit_message_with_early_newline_succeeds(tmp_path: Path) ->
     """Valid message near 1MB limit with early newline should NOT raise."""
     socket_path = tmp_path / "near_limit.sock"
 
-    async def _raw_server(listener: SocketListener) -> None:
+    async def _raw_server(listener: anyio.abc.SocketListener) -> None:
         conn = await listener.accept()
         async with conn:
             buf = b""
@@ -789,3 +790,141 @@ async def test_near_limit_message_with_early_newline_succeeds(tmp_path: Path) ->
         finally:
             await client.disconnect()
             tg.cancel_scope.cancel()
+
+
+@contextlib.asynccontextmanager
+async def _helper_ending_client(
+    path: Path,
+) -> AsyncIterator[tuple[FakeRpcServer, RpcPivotClient, socket_waits.SocketWaits]]:
+    with anyio.fail_after(10), socket_waits.record_socket_waits() as waits:
+        server = FakeRpcServer()
+        client = RpcPivotClient()
+        with rpc_helpers.socket_watchdog(server, [client]):
+            await server.start(path)
+            await client.connect(path)
+            try:
+                yield server, client, waits
+            finally:
+                server.close_connections()
+                # Let a failed assertion's pending call observe EOF before closing its stream.
+                await anyio.sleep(0.01)
+                await client.disconnect()
+                await server.stop()
+    waits.assert_clean()
+
+
+@pytest.mark.anyio
+async def test_end_calls_ends_a_waiting_call_by_end_of_stream(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "end.sock") as (server, client, _waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            await anyio.wait_all_tasks_blocked()
+            client.end_calls()
+            with pytest.raises(anyio.EndOfStream):
+                await call
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_end_calls_lets_a_reply_already_on_the_socket_be_read(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "reply.sock") as (server, client, _waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            await anyio.wait_all_tasks_blocked()
+            assert server.release_held() == 1, "the reply must already be on the real socket"
+            client.end_calls()
+            assert (await call)["state"] == "idle", "end_calls discarded an already queued reply"
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_end_calls_with_half_a_reply_on_the_socket_ends_by_end_of_stream(
+    tmp_path: Path,
+) -> None:
+    async with _helper_ending_client(tmp_path / "half.sock") as (server, client, waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            held = server._held[0]
+            payload = held["payload"]
+            raw = held["connection"].extra(anyio.abc.SocketAttribute.raw_socket)
+            assert raw.send(payload[: len(payload) // 2]) > 0, (
+                "a partial real reply was not written"
+            )
+            await anyio.wait_all_tasks_blocked()
+            client.end_calls()
+            with pytest.raises(anyio.EndOfStream):
+                await call
+            assert any(e["data"] == payload[: len(payload) // 2] for e in waits.endings), (
+                "the client never consumed the half reply"
+            )
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_end_calls_makes_a_later_call_fail_at_once(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "later.sock") as (_server, client, _waits):
+        client.end_calls()
+        started = time.monotonic()
+        with pytest.raises(anyio.BrokenResourceError):
+            await client.status()
+        assert time.monotonic() - started < 0.2, "a later call waited for the RPC timeout"
+
+
+@pytest.mark.anyio
+async def test_disconnect_ends_a_waiting_call_by_end_of_stream_before_it_closes(
+    tmp_path: Path,
+) -> None:
+    async with _helper_ending_client(tmp_path / "disconnect.sock") as (server, client, _waits):
+        server.hold_reply("status")
+        call = asyncio.create_task(client.status())
+        try:
+            await server.wait_for_request("status")
+            await anyio.wait_all_tasks_blocked()
+            await client.disconnect()
+            with pytest.raises(anyio.EndOfStream):
+                await call
+        finally:
+            server.close_connections()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_disconnect_closes_the_socket_also_when_it_is_cancelled(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "cancel-close.sock") as (_server, client, _waits):
+        conn = client._conn
+        lock = client._call_lock
+        assert conn is not None and lock is not None
+        raw = conn.extra(anyio.abc.SocketAttribute.raw_socket)
+        async with lock, anyio.create_task_group() as group:
+            group.start_soon(client.disconnect)
+            await anyio.sleep(0.05)
+            group.cancel_scope.cancel()
+        assert raw.fileno() == -1, "cancel of disconnect leaked its socket"
+
+
+@pytest.mark.anyio
+async def test_disconnect_closes_at_0_2_s_when_the_lock_is_held(tmp_path: Path) -> None:
+    async with _helper_ending_client(tmp_path / "lock-close.sock") as (_server, client, _waits):
+        conn = client._conn
+        lock = client._call_lock
+        assert conn is not None and lock is not None
+        raw = conn.extra(anyio.abc.SocketAttribute.raw_socket)
+        async with lock:
+            started = time.monotonic()
+            # AnyIO locks are not reentrant; the holder must be a different task.
+            await asyncio.create_task(client.disconnect())
+            elapsed = time.monotonic() - started
+        assert 0.19 <= elapsed < 0.5, f"disconnect's 0.2 s lock budget took {elapsed:.3f} s"
+        assert raw.fileno() == -1, "the lock budget ended without closing the socket"

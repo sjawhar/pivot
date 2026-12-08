@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import gzip
+import hashlib
 import json
 import pathlib
 import statistics
@@ -10,12 +11,14 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 import pytest
 
 import compare
+import historical_interval
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 _BENCHMARKS = pathlib.Path(__file__).parent
 _FIXTURES = _BENCHMARKS / "fixtures"
+_FIXTURES_README = _FIXTURES / "README.md"
 _THRESHOLD = _BENCHMARKS / "threshold.json"
 
 type _Metric = Literal["wall_s", "cpu_s"]
@@ -30,7 +33,6 @@ _COLD = "multi/pipeline/cold"
 _COLD_CPU = f"{_COLD} cpu_s"
 # Run 40398791765, job bench (multi): both attempts measured the same two builds. Under the rule of
 # e1d6d49, attempt 1 reported multi/pipeline/cold cpu_s and attempt 2 passed.
-_RUN = 40398791765
 _ATTEMPT_1_JOB = 121839456956
 _ATTEMPT_2_JOB = 121873437875
 # The fixture that rows 5 to 7 scale: the multi job of run 39422515292 attempt 3, which was, of the
@@ -38,6 +40,11 @@ _ATTEMPT_2_JOB = 121873437875
 # multi/pipeline/cold cpu_s is nearest to 1 (+0.075%, sample 3), so a scaled head moves that ratio
 # by about the scale. The tests read it by its job id, whatever calibration.json holds.
 _SCALED_JOB = 118715583214
+# job bench (multi) of run 47956556950 attempt 1: base 84372e2 against GitHub's
+# merge fea87598. The gate of 84372e2 reported multi/task/touch wall_s and cpu_s as REGRESSION.
+_RECORDED_JOB = 147107889680
+# Sample 10, the multi A/A job of run 47530592404 attempt 1, which the localized rows edit.
+_LOCALIZED_JOB = 145706663127
 # The cpu_pct of multi/pipeline/cold in `git show e1d6d49:benchmarks/threshold.json`.
 _E1D6D49_COLD_CPU_PCT = 2
 # L of the verdict table: the limit the committed threshold.json gives multi/pipeline/cold cpu_s.
@@ -74,13 +81,14 @@ class _Inputs(TypedDict):
 class _Verdicts(TypedDict):
     """compare.py exits `exit_code` and prints one line per scenario and metric.
 
-    The lines that `regressed` names read REGRESSION and every other line reads ok; each line that
-    `shows` names holds its text. A line is named by its scenario and metric.
+    The lines that `regressed` names read REGRESSION, those in `unresolved` read UNRESOLVED,
+    and every other line reads ok; `shows` holds text to find by scenario and metric.
     """
 
     kind: Literal["verdicts"]
     exit_code: int
     regressed: tuple[str, ...]
+    unresolved: tuple[str, ...]
     shows: dict[str, str]
 
 
@@ -217,6 +225,18 @@ def _helper_scale_cold_cpu(factor: float, inputs: _Inputs) -> None:
     _helper_write_rows(inputs["head"], rows)
 
 
+def _helper_localized_slowdown(metric: _Metric, inputs: _Inputs) -> None:
+    """Slow one touch metric while both edit metrics improve on the same-build control."""
+    rows = _helper_load_rows(inputs["head"])
+    for row in rows:
+        if row["scenario"] == "multi/task/touch":
+            row[metric] *= 1.03
+        elif row["scenario"] == "multi/task/edit":
+            row["wall_s"] /= 1.03
+            row["cpu_s"] /= 1.03
+    _helper_write_rows(inputs["head"], rows)
+
+
 def _helper_remove(side: _Side, inputs: _Inputs) -> None:
     inputs[side].unlink()
 
@@ -258,13 +278,42 @@ def _helper_drop_cold_limit(inputs: _Inputs) -> None:
     inputs["threshold"].write_text(json.dumps(limits))
 
 
-_ALL_OK = _Verdicts(kind="verdicts", exit_code=0, regressed=(), shows={})
-_COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_CPU,), shows={})
+_ALL_OK = _Verdicts(kind="verdicts", exit_code=0, regressed=(), unresolved=(), shows={})
+_COLD_CPU_REGRESSED = _Verdicts(
+    kind="verdicts", exit_code=1, regressed=(_COLD_CPU,), unresolved=(), shows={}
+)
 
 
 @pytest.mark.parametrize(
     ("job", "edit", "expected"),
     [
+        pytest.param(
+            _RECORDED_JOB,
+            _helper_keep,
+            _Verdicts(
+                kind="verdicts",
+                exit_code=0,
+                regressed=(),
+                unresolved=("multi/task/touch wall_s", "multi/task/touch cpu_s"),
+                shows={},
+            ),
+            id="dependent-recorded-multi",
+        ),
+        *(
+            pytest.param(
+                _LOCALIZED_JOB,
+                functools.partial(_helper_localized_slowdown, metric),
+                _Verdicts(
+                    kind="verdicts",
+                    exit_code=1,
+                    regressed=(f"multi/task/touch {metric}",),
+                    unresolved=(),
+                    shows={},
+                ),
+                id=f"localized-{metric.removesuffix('_s')}-with-improvement",
+            )
+            for metric, _ in _METRICS
+        ),
         pytest.param(
             _ATTEMPT_1_JOB,
             _helper_keep,
@@ -272,6 +321,7 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
                 kind="verdicts",
                 exit_code=0,
                 regressed=(),
+                unresolved=(),
                 shows={_COLD_CPU: "median per-rep ratio +0.8%"},
             ),
             id="row-1",
@@ -301,7 +351,7 @@ _COLD_CPU_REGRESSED = _Verdicts(kind="verdicts", exit_code=1, regressed=(_COLD_C
             id="row-5",
         ),
         # The fixture's own median per-rep ratio is +0.075%, so a head scaled by 1 + L/100 has a
-        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.66%: REGRESSION.
+        # ratio above L: at L = 2 it is +2.08%, with the interval's low end at +1.34%: REGRESSION.
         pytest.param(
             _SCALED_JOB,
             functools.partial(_helper_scale_cold_cpu, 1 + _LIMIT_PCT / 100),
@@ -405,7 +455,9 @@ def test_verdict_table(
         assert statistics.median(head) > statistics.median(base) * (
             1 + expected["limit_pct"] / 100
         ), "the head's median must be above the base's by more than the limit of e1d6d49"
-        assert compare.ratio_interval(base, head)[0] > 1, "the paired interval must lie above 1"
+        assert historical_interval.ratio_interval(base, head)[0] > 1, (
+            "the historical paired interval must lie above 1"
+        )
         return
 
     exit_code = compare.main(
@@ -430,11 +482,32 @@ def test_verdict_table(
     )
     by_name = {_helper_line_name(line): line for line in lines}
     verdicts = {name: line.split()[0] for name, line in by_name.items()}
-    assert verdicts == dict.fromkeys(by_name, "ok") | dict.fromkeys(
-        expected["regressed"], "REGRESSION"
+    assert verdicts == (
+        dict.fromkeys(by_name, "ok")
+        | dict.fromkeys(expected["regressed"], "REGRESSION")
+        | dict.fromkeys(expected["unresolved"], "UNRESOLVED")
     ), out
     for name, text in expected["shows"].items():
         assert text in by_name[name], by_name[name]
+
+
+def test_recorded_pair_reconstructs_historical_verdicts(tmp_path: pathlib.Path) -> None:
+    inputs = _helper_unpack(tmp_path, _RECORDED_JOB)
+    base, head = _helper_read(inputs["base"]), _helper_read(inputs["head"])
+    limits = json.loads(inputs["threshold"].read_text())
+    verdicts = dict[str, str]()
+    for scenario in sorted(base):
+        for metric, key in _METRICS:
+            base_values, head_values = base[scenario][metric], head[scenario][metric]
+            low, _ = historical_interval.ratio_interval(base_values, head_values)
+            regressed = (
+                compare.median_ratio(base_values, head_values) > 1 + limits[scenario][key] / 100
+                and low > 1
+            )
+            verdicts[f"{scenario} {metric}"] = "REGRESSION" if regressed else "ok"
+    assert verdicts == dict.fromkeys(verdicts, "ok") | dict.fromkeys(
+        ("multi/task/touch wall_s", "multi/task/touch cpu_s"), "REGRESSION"
+    ), verdicts
 
 
 def _helper_recorded(
@@ -474,11 +547,58 @@ def test_every_calibration_sample_is_rebuilt_from_its_fixture(tmp_path: pathlib.
     assert not differ, f"(sample, job) entries that their fixtures do not rebuild: {differ}"
 
 
+def _helper_readme_table() -> list[list[str]]:
+    """The cells of each line of the fixture README's table, its header line first."""
+    return [
+        [cell.strip() for cell in line.removeprefix("|").removesuffix("|").split("|")]
+        for line in _FIXTURES_README.read_text().splitlines()
+        if line.startswith("|")
+    ]
+
+
+def test_fixture_inventory_matches_the_readme(tmp_path: pathlib.Path) -> None:
+    header, _separator, *rows = _helper_readme_table()
+    short = [cells for cells in rows if len(cells) != len(header)]
+    assert not short, f"rows without one cell for each of the {len(header)} columns: {short}"
+
+    jobs = [cells[0] for cells in rows]
+    repeated = sorted({job for job in jobs if jobs.count(job) > 1})
+    assert not repeated, f"jobs with more than one row in {_FIXTURES_README}: {repeated}"
+    directories = {path.name for path in _FIXTURES.iterdir() if path.is_dir()}
+    unlisted = sorted(directories - set(jobs))
+    assert not unlisted, f"fixture directories with no row in {_FIXTURES_README}: {unlisted}"
+    missing = sorted(set(jobs) - directories)
+    assert not missing, f"rows of {_FIXTURES_README} whose job has no fixture directory: {missing}"
+
+    read_by_id = [_ATTEMPT_1_JOB, _ATTEMPT_2_JOB, _SCALED_JOB, _RECORDED_JOB, _LOCALIZED_JOB]
+    absent = [job for job in read_by_id if str(job) not in directories or str(job) not in jobs]
+    assert not absent, (
+        f"jobs that the tests read by their ids, with no fixture directory or no row: {absent}"
+    )
+
+    samples = {str(entry["job"]): str(entry["sample"]) for entry in _CALIBRATION}
+    wanted = dict[str, list[str]]()
+    for job in jobs:
+        inputs = _helper_unpack(tmp_path, int(job))
+        wanted[job] = [
+            samples.get(job, "—"),
+            f"`{hashlib.sha256(inputs['base'].read_bytes()).hexdigest()}`",
+            f"`{hashlib.sha256(inputs['head'].read_bytes()).hexdigest()}`",
+        ]
+    shown = {cells[0]: [cells[1], cells[5], cells[6]] for cells in rows}
+    differ = {job: (shown[job], wanted[job]) for job in jobs if shown[job] != wanted[job]}
+    assert not differ, (
+        "rows whose Sample and sha256 cells are not the job's sample in calibration.json (or —) "
+        f"and the sha256 values of its uncompressed files, as (cells, wanted): {differ}"
+    )
+
+
 def test_gate_compares_the_statistic_calibration_records(tmp_path: pathlib.Path) -> None:
-    inputs = _helper_unpack(tmp_path, _ATTEMPT_1_JOB)
+    inputs = _helper_unpack(tmp_path, _SCALED_JOB)
+    _helper_scale_cold_cpu(1.03, inputs)
     recorded_path = tmp_path / "calibration.json"
-    # Not an A/A sample: --write-calibration needs a sample number, and 0 names none.
-    sample = ["0", str(_RUN), "1", str(_ATTEMPT_1_JOB), str(inputs["base"]), str(inputs["head"])]
+    # Sample 0 marks this scaled, non-A/A pair; its source is run 39422515292 attempt 3.
+    sample = ["0", "39422515292", "3", str(_SCALED_JOB), str(inputs["base"]), str(inputs["head"])]
     assert compare.main(["--write-calibration", str(recorded_path), "--sample", *sample]) == 0
     recorded: list[_CalibrationEntry] = json.loads(recorded_path.read_text())["samples"]
     limits = json.loads(_THRESHOLD.read_text())
@@ -497,13 +617,12 @@ def test_gate_compares_the_statistic_calibration_records(tmp_path: pathlib.Path)
         "the gate must test the statistic that calibration.json records for each limit"
     )
 
-    # Row 1's interval lies above 1, so the limit alone decides, and the verdict turns on the
-    # recorded change: the change between the two medians (+2.25%) would exceed both limits.
+    # The scaled cold CPU interval lies above 1, so only the limit decides.
     change = recorded[0]["changes"][_COLD]["cpu_pct"]
     cold_base, cold_head = base[_COLD]["cpu_s"], head[_COLD]["cpu_s"]
-    assert compare.judge(cold_base, cold_head, change - 1e-6)["regressed"] is True, (
-        f"a limit just under the recorded change of {change}% must report a regression"
-    )
-    assert compare.judge(cold_base, cold_head, change + 1e-6)["regressed"] is False, (
+    assert compare.judge(cold_base, cold_head, change - 1e-6)["outcome"] is (
+        compare.Outcome.REGRESSION
+    ), f"a limit just under the recorded change of {change}% must report a regression"
+    assert compare.judge(cold_base, cold_head, change + 1e-6)["outcome"] is (compare.Outcome.OK), (
         f"a limit just over the recorded change of {change}% must pass"
     )
