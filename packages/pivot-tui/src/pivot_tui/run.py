@@ -463,7 +463,7 @@ class PivotApp(textual.app.App[None]):
                 f"Terminal too small ({event.size.width}x{event.size.height}). "
                 f"Minimum: {_MIN_TERMINAL_WIDTH}x{_MIN_TERMINAL_HEIGHT}"
             )
-            self.notify(msg, severity="warning", timeout=5)
+            self.notify(msg, severity="warning", timeout=5, markup=False)
 
     # =========================================================================
     # Message handling
@@ -791,9 +791,9 @@ class PivotApp(textual.app.App[None]):
             case WatchStatus.RESTARTING:
                 self.title = f"{prefix}[↻] Reloading code..."
             case WatchStatus.DETECTING:
-                self.title = f"{prefix}[▶] {display.escape_markup(msg['message'])}"
+                self.title = f"{prefix}[▶] {display.escape_control(msg['message'])}"
             case WatchStatus.ERROR:
-                self.title = f"{prefix}[!] {display.escape_markup(msg['message'])}"
+                self.title = f"{prefix}[!] {display.escape_control(msg['message'])}"
 
     def _show_pipeline_error(self) -> None:
         """Show why the pipeline is invalid under the header, or hide the line once it is fixed."""
@@ -803,7 +803,8 @@ class PivotApp(textual.app.App[None]):
             line.display = False
             self.title = f"{prefix}[●] Watching for changes..."
         else:
-            line.update(f"Pipeline invalid - waiting for fix\n{self._pipeline_error}")
+            error = display.safe_message(self._pipeline_error)
+            line.update(f"Pipeline invalid - waiting for fix\n{error}")
             line.display = True
             self.title = f"{prefix}[!] Pipeline invalid - waiting for fix"
 
@@ -861,7 +862,7 @@ class PivotApp(textual.app.App[None]):
             stages_modified=msg["stages_modified"],
         )
         if summary:
-            self.notify(summary)
+            self.notify(summary, markup=False)
 
     # =========================================================================
     # History tracking (watch mode only)
@@ -1359,7 +1360,11 @@ class PivotApp(textual.app.App[None]):
             if self._on_error_waiting == 0:
                 self._sent_on_error = None
         if failure is not None:
-            self.notify(f"Keep-going toggle failed: {failure}", severity="error")
+            self.notify(
+                f"Keep-going toggle failed: {display.escape_control(failure, keep_newlines=True)}",
+                severity="error",
+                markup=False,
+            )
             return
         title = self.title.removeprefix(self._get_keep_going_prefix())
         self._accepted_on_error = mode
@@ -1430,13 +1435,17 @@ class PivotApp(textual.app.App[None]):
         try:
             result = await client.commit()
         except TimeoutError:
-            self.notify(f"Commit failed: {_NO_REPLY}", severity="error")
+            self.notify(f"Commit failed: {_NO_REPLY}", severity="error", markup=False)
             return
         except _CONNECTION_ERRORS:
-            self.notify(f"Commit failed: {_CONNECTION_LOST}", severity="error")
+            self.notify(f"Commit failed: {_CONNECTION_LOST}", severity="error", markup=False)
             return
         except RpcError as exc:
-            self.notify(f"Commit failed: {exc.message}", severity="error")
+            self.notify(
+                f"Commit failed: {display.escape_control(exc.message, keep_newlines=True)}",
+                severity="error",
+                markup=False,
+            )
             return
         finally:
             self._commit_in_progress = False
@@ -1446,9 +1455,10 @@ class PivotApp(textual.app.App[None]):
             self.notify(
                 f"Committed {len(committed)}, failed {len(failed)} stage(s)",
                 severity="warning",
+                markup=False,
             )
         elif committed:
-            self.notify(f"Committed {len(committed)} stage(s)")
+            self.notify(f"Committed {len(committed)} stage(s)", markup=False)
         else:
             self.notify("Nothing to commit")
 
@@ -1467,7 +1477,7 @@ class PivotApp(textual.app.App[None]):
             return
 
         stage_name = self._selected_stage_name
-        self.notify(f"Forcing re-run of {stage_name}...")
+        self.notify(f"Forcing re-run of {stage_name}...", markup=False)
         self._send_run(self._client, [stage_name])
 
     def action_force_rerun_all(self) -> None:  # pragma: no cover
@@ -1497,13 +1507,17 @@ class PivotApp(textual.app.App[None]):
             else:
                 success = await client.run(stages=stages, force=True)
         except TimeoutError:
-            self.notify(f"Re-run failed: {_NO_REPLY}", severity="error")
+            self.notify(f"Re-run failed: {_NO_REPLY}", severity="error", markup=False)
             return
         except _CONNECTION_ERRORS:
-            self.notify(f"Re-run failed: {_CONNECTION_LOST}", severity="error")
+            self.notify(f"Re-run failed: {_CONNECTION_LOST}", severity="error", markup=False)
             return
         except RpcError as exc:
-            self.notify(exc.message, severity="error")
+            self.notify(
+                display.escape_control(exc.message, keep_newlines=True),
+                severity="error",
+                markup=False,
+            )
             return
         if not success:
             self.notify("Failed to send re-run command", severity="error")

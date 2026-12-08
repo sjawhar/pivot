@@ -1,10 +1,10 @@
 """The stage log writes a long stage line in linear time.
 
 Each long line shows whole in under a second, and the search highlight, the log-level colours and
-the dim timestamp, which come from the log's own markup, stay. The log writes with no Rich
-highlighter, whose time grows with the square of a run of word characters, and its log-level
-pattern reads a run of spaces once; ``pivot.rich_patterns`` says why the markup escape, parse and
-line wrap are linear. A stdout line that ends with a run of backslashes shows as at 0.12.8.
+the dim timestamp, which use the log's own styles, stay. The log writes literal ``Text`` with
+no Rich highlighter, whose time grows with the square of a run of word characters, and its
+log-level pattern reads a run of spaces once. ``pivot.rich_patterns`` keeps Rich's line wrap
+linear.
 
 Each test runs ``StageLogPanel`` in a headless Textual app, through the calls the app makes: a
 line that arrives (``add_log``), a stage the person selects (``set_stage``) and a search
@@ -14,13 +14,13 @@ line that arrives (``add_log``), a stage the person selects (``set_stage``) and 
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING
 
 import pytest
-import textual.app
 
+import pivot_tui_test_helpers
 from pivot_tui.types import LogEntry, StageInfo
-from pivot_tui.widgets.logs import StageLogPanel
+from pivot_tui.widgets import logs
 
 if TYPE_CHECKING:
     from textual.pilot import Pilot
@@ -40,50 +40,50 @@ _LONG_RUNS = [
     pytest.param("\\" * 100_000 + "x", id="backslashes"),
 ]
 _SECONDS = 1.0
-_TIMESTAMP = 1_700_000_000.0
-# The timestamp the log shows before a line, in local time.
-_STAMP = time.strftime("[%H:%M:%S]", time.localtime(_TIMESTAMP))
 
 
-class _LogApp(textual.app.App[None]):
-    """A headless app that holds the stage log alone."""
-
-    @override
-    def compose(self) -> textual.app.ComposeResult:
-        yield StageLogPanel()
-
-
-def _helper_segments(panel: StageLogPanel, text: str) -> list[tuple[str, str]] | None:
-    """The text and style of each segment of the line the log shows as ``text``, or None."""
-    for strip in panel.lines:
-        if strip.text == text:
-            return [(segment.text, str(segment.style)) for segment in strip]
-    return None
-
-
-async def _helper_seconds_until_shown(pilot: Pilot[None], panel: StageLogPanel, text: str) -> float:
+async def _helper_seconds_until_shown(
+    pilot: Pilot[None], panel: logs.StageLogPanel, text: str
+) -> float:
     """Seconds from now until the log shows a line whose text is ``text``.
 
     A write that holds the event loop delays the next check until it ends, so the time counts it.
     """
-    start = time.perf_counter()
-    while _helper_segments(panel, text) is None and time.perf_counter() - start < 30:
-        await pilot.pause(0.01)
-    return time.perf_counter() - start
+    with pivot_tui_test_helpers.collector_paused():
+        start = time.perf_counter()
+        while (
+            pivot_tui_test_helpers.log_segments(panel, text) is None
+            and time.perf_counter() - start < 30
+        ):
+            await pilot.pause(0.01)
+        return time.perf_counter() - start
 
 
 @pytest.mark.parametrize(
     ("line", "is_stderr", "expected"),
     [
-        pytest.param(_LONG, False, [(_STAMP, "dim"), (f" {_LONG}", "none")], id="word-stdout"),
         pytest.param(
-            _LONG, True, [(_STAMP, "dim"), (" ", "none"), (_LONG, "red")], id="word-stderr"
+            _LONG,
+            False,
+            [(pivot_tui_test_helpers.LOG_STAMP, "dim"), (f" {_LONG}", "none")],
+            id="word-stdout",
         ),
-        pytest.param(_SPACES, False, [(_STAMP, "dim"), (f" {_SPACES}", "none")], id="spaces"),
+        pytest.param(
+            _LONG,
+            True,
+            [(pivot_tui_test_helpers.LOG_STAMP, "dim"), (" ", "none"), (_LONG, "red")],
+            id="word-stderr",
+        ),
+        pytest.param(
+            _SPACES,
+            False,
+            [(pivot_tui_test_helpers.LOG_STAMP, "dim"), (f" {_SPACES}", "none")],
+            id="spaces",
+        ),
         pytest.param(
             _BACKSLASHES,
             False,
-            [(_STAMP, "dim"), (f" {_BACKSLASHES}", "none")],
+            [(pivot_tui_test_helpers.LOG_STAMP, "dim"), (f" {_BACKSLASHES}", "none")],
             id="backslashes",
         ),
     ],
@@ -92,17 +92,20 @@ async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
     line: str, is_stderr: bool, expected: list[tuple[str, str]]
 ) -> None:
     """The line shows whole with its timestamp, and in red when the stage wrote it to stderr."""
-    app = _LogApp()
+    app = pivot_tui_test_helpers.LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        panel = app.query_one(StageLogPanel)
+        panel = app.query_one(logs.StageLogPanel)
 
-        start = time.perf_counter()
-        panel.add_log(line, is_stderr, _TIMESTAMP)
-        await pilot.pause()
-        seconds = time.perf_counter() - start
+        with pivot_tui_test_helpers.collector_paused():
+            start = time.perf_counter()
+            panel.add_log(line, is_stderr, pivot_tui_test_helpers.LOG_TIMESTAMP)
+            await pilot.pause()
+            seconds = time.perf_counter() - start
 
-        shown = _helper_segments(panel, f"{_STAMP} {line}")
+        shown = pivot_tui_test_helpers.log_segments(
+            panel, f"{pivot_tui_test_helpers.LOG_STAMP} {line}"
+        )
     assert shown == expected, "the line shows whole, in its stream's style"
     assert seconds < _SECONDS, f"the line took {seconds:.2f} s"
 
@@ -117,17 +120,23 @@ async def test_a_long_line_that_arrives_shows_whole_in_under_a_second(
 )
 async def test_a_selected_stage_with_a_long_line_shows_in_under_a_second(line: str) -> None:
     stage = StageInfo("demo/s1", 1, 1)
-    stage.logs.append(LogEntry(line, False, _TIMESTAMP))
-    app = _LogApp()
+    stage.logs.append(LogEntry(line, False, pivot_tui_test_helpers.LOG_TIMESTAMP))
+    app = pivot_tui_test_helpers.LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        panel = app.query_one(StageLogPanel)
+        panel = app.query_one(logs.StageLogPanel)
 
         panel.set_stage(stage)
-        seconds = await _helper_seconds_until_shown(pilot, panel, f"{_STAMP} {line}")
+        seconds = await _helper_seconds_until_shown(
+            pilot, panel, f"{pivot_tui_test_helpers.LOG_STAMP} {line}"
+        )
 
-        shown = _helper_segments(panel, f"{_STAMP} {line}")
-    assert shown == [(_STAMP, "dim"), (f" {line}", "none")], "the stage's line shows whole"
+        shown = pivot_tui_test_helpers.log_segments(
+            panel, f"{pivot_tui_test_helpers.LOG_STAMP} {line}"
+        )
+    assert shown == [(pivot_tui_test_helpers.LOG_STAMP, "dim"), (f" {line}", "none")], (
+        "the stage's line shows whole"
+    )
     assert seconds < _SECONDS, f"the stage's log took {seconds:.2f} s"
 
 
@@ -136,34 +145,44 @@ async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_h
     half: str,
 ) -> None:
     long_line = f"{half}needle{half}"
-    app = _LogApp()
+    app = pivot_tui_test_helpers.LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        panel = app.query_one(StageLogPanel)
-        panel.add_log("x needle y", False, _TIMESTAMP)
-        panel.add_log("no match here", False, _TIMESTAMP)
-        panel.add_log(long_line, False, _TIMESTAMP)
+        panel = app.query_one(logs.StageLogPanel)
+        panel.add_log("x needle y", False, pivot_tui_test_helpers.LOG_TIMESTAMP)
+        panel.add_log("no match here", False, pivot_tui_test_helpers.LOG_TIMESTAMP)
+        panel.add_log(long_line, False, pivot_tui_test_helpers.LOG_TIMESTAMP)
         await pilot.pause()
 
-        start = time.perf_counter()
-        panel.apply_search("needle")
-        await pilot.pause()
-        seconds = time.perf_counter() - start
+        with pivot_tui_test_helpers.collector_paused():
+            start = time.perf_counter()
+            panel.apply_search("needle")
+            await pilot.pause()
+            seconds = time.perf_counter() - start
 
-        current = _helper_segments(panel, f"{_STAMP} x needle y")
-        other = _helper_segments(panel, f"{_STAMP} {long_line}")
+        current = pivot_tui_test_helpers.log_segments(
+            panel, f"{pivot_tui_test_helpers.LOG_STAMP} x needle y"
+        )
+        other = pivot_tui_test_helpers.log_segments(
+            panel, f"{pivot_tui_test_helpers.LOG_STAMP} {long_line}"
+        )
         match_count = panel.match_count
 
     assert seconds < _SECONDS, f"the search took {seconds:.2f} s"
     assert match_count == "1/2", match_count
     assert current == [
-        (_STAMP, "dim"),
+        (pivot_tui_test_helpers.LOG_STAMP, "dim"),
         (" ", "none"),
         ("x ", "on dark_blue"),
         ("needle", "bold yellow on dark_blue"),
         (" y", "on dark_blue"),
     ], current
-    expected = [(_STAMP, "dim"), (f" {half}", "none"), ("needle", "bold yellow"), (half, "none")]
+    expected = [
+        (pivot_tui_test_helpers.LOG_STAMP, "dim"),
+        (f" {half}", "none"),
+        ("needle", "bold yellow"),
+        (half, "none"),
+    ]
     assert other == expected, "the long line shows whole, its match in the search highlight"
 
 
@@ -180,39 +199,17 @@ async def test_a_search_over_a_long_line_draws_in_under_a_second_and_keeps_its_h
 async def test_a_short_line_keeps_its_timestamp_and_level_colour(line: str, colour: str) -> None:
     """The timestamp is dim and the line takes its level's colour, with no colour of its own on
     a number, a path or a timestamp in it."""
-    app = _LogApp()
+    app = pivot_tui_test_helpers.LogApp()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        panel = app.query_one(StageLogPanel)
+        panel = app.query_one(logs.StageLogPanel)
 
-        panel.add_log(line, False, _TIMESTAMP)
+        panel.add_log(line, False, pivot_tui_test_helpers.LOG_TIMESTAMP)
         await pilot.pause()
 
-        shown = _helper_segments(panel, f"{_STAMP} {line}")
-    assert shown == [(_STAMP, "dim"), (" ", "none"), (line, colour)], shown
-
-
-@pytest.mark.parametrize(
-    ("line", "expected"),
-    [
-        # 0.12.8's text, shown with Rich's own escape: no tag follows a stdout line with no log
-        # level, so the backslash the escape adds after a single trailing one shows, and a
-        # longer run shows as it is
-        pytest.param("x\\", "x\\\\", id="one-backslash"),
-        pytest.param("x\\\\", "x\\\\", id="two-backslashes"),
-        pytest.param("x\\\\\\", "x\\\\\\", id="three-backslashes"),
-    ],
-)
-async def test_a_line_that_ends_with_backslashes_shows_as_in_0_12_8(
-    line: str, expected: str
-) -> None:
-    app = _LogApp()
-    async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
-        panel = app.query_one(StageLogPanel)
-
-        panel.add_log(line, False, _TIMESTAMP)
-        await pilot.pause()
-
-        shown = [strip.text for strip in panel.lines]
-    assert f"{_STAMP} {expected}" in shown, f"{expected!r} not shown as in 0.12.8: {shown!r}"
+        shown = pivot_tui_test_helpers.log_segments(
+            panel, f"{pivot_tui_test_helpers.LOG_STAMP} {line}"
+        )
+    assert shown == [(pivot_tui_test_helpers.LOG_STAMP, "dim"), (" ", "none"), (line, colour)], (
+        shown
+    )

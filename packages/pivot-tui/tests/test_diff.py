@@ -6,6 +6,7 @@ import pytest
 import textual.app
 import textual.widgets
 
+import pivot_tui_test_helpers
 from pivot.types import ChangeType, DataDiffResult, RowChange, SchemaChange
 from pivot_tui import diff as data_tui
 
@@ -242,11 +243,48 @@ def test_data_diff_app_multiple_results() -> None:
 
 
 # =============================================================================
-# run_diff_app Tests
+# The data's own text in the two tables
 # =============================================================================
 
 
-def test_run_diff_app_callable() -> None:
-    """run_diff_app should be callable."""
-    # Just verify the function exists and has correct signature
-    assert callable(data_tui.run_diff_app)
+_TABLE_CASES = [
+    *(
+        pytest.param(*build(row), id=f"{kind}-{row.row}")
+        for kind, (rows, build) in pivot_tui_test_helpers.TABLE_KINDS.items()
+        for row in rows
+    ),
+    # A value that is None in both versions shows as nothing
+    pytest.param(
+        pivot_tui_test_helpers.table_result(
+            [],
+            [
+                RowChange(
+                    key="k",
+                    change_type=ChangeType.MODIFIED,
+                    old_values={"a": None, "b": "o"},
+                    new_values={"a": None, "b": "n"},
+                )
+            ],
+            ["a", "b"],
+        ),
+        [pivot_tui_test_helpers.TableCell(data_tui.RowChangesTable, 0, 2, "", "")],
+        id="unchanged-none",
+    ),
+]
+
+
+@pytest.mark.parametrize(("result", "cells"), _TABLE_CASES)
+async def test_a_diff_table_shows_the_data_as_given(
+    result: DataDiffResult, cells: list[pivot_tui_test_helpers.TableCell]
+) -> None:
+    """Each cell and column label shows the data's text as given, in its cell's change colour,
+    with each control character, a line break included, as ``\\xNN`` text, and no text makes a
+    table raise."""
+    app = pivot_tui_test_helpers.FileDiffApp(result)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        drawn = [pivot_tui_test_helpers.drawn_table_cell(app, cell) for cell in cells]
+
+    assert [shown for shown, _ in drawn] == [expected for _, expected in drawn], (
+        "each cell's text and styles, as the table draws them"
+    )

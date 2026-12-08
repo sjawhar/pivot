@@ -5,8 +5,14 @@ from __future__ import annotations
 import collections
 import time
 
+import textual.app
+import textual.content
+import textual.style
+import textual.widgets
+
 from pivot.types import StageStatus
 from pivot_tui import run as run_tui
+from pivot_tui.screens import history_list
 from pivot_tui.types import ExecutionHistoryEntry, LogEntry, PendingHistoryState, StageInfo
 from pivot_tui.widgets import TabbedDetailPanel
 
@@ -501,3 +507,21 @@ def test_history_bounded_eviction_order() -> None:
     for idx, entry in enumerate(info.history):
         expected_run_num = idx + 10
         assert entry.run_id == f"run_{expected_run_num:03d}"
+
+
+async def test_the_history_key_line_shows_its_keys() -> None:
+    """The history screen shows each bracketed key as written, not as a markup tag."""
+    app = textual.app.App[None]()
+    async with app.run_test() as pilot:
+        await app.push_screen(history_list.HistoryListScreen("demo/a", collections.deque(), None))
+        await pilot.pause()
+        keys = app.screen.query_one("#history-dialog").query(textual.widgets.Static).last()
+        drawn = keys.visual
+        assert isinstance(drawn, textual.content.Content), f"the key line draws {drawn!r}"
+
+    assert list(drawn.render(end="")) == [
+        (
+            "[j/k] navigate  [Enter] select  [G] live  [Esc] cancel",
+            textual.style.Style.null(),
+        )
+    ], "the history screen's keys and words show as written, with no markup styles"

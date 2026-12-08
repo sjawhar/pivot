@@ -11,6 +11,7 @@ import yaml
 
 import conftest
 from pivot import cli, config_files
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -141,6 +142,24 @@ def test_push_refuses_an_unsafe_remote_name_as_masked(
     assert result.exit_code == 1, result.output
     assert _NOT_FOUND in result.output.splitlines(), result.output
     assert [part for part in hidden if part in result.output] == [], result.output
+
+
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_push_refuses_a_remote_name_holding_a_layout_control_as_masked(
+    tmp_path: pathlib.Path, character: str
+) -> None:
+    """The installed `pivot` refuses a `--remote` name holding a character that reorders or
+    breaks a line, as one holding a C0 or C1 control: the name shows as ***, and neither its text
+    nor the character reaches the terminal."""
+    root, home = helpers.git_project(tmp_path)
+    (root / ".pivot" / "config.yaml").write_text(_ORIGIN_CONFIG)
+
+    proc = helpers.run_pivot(root, home, "push", "--dry-run", "--remote", f"badSEC{character}name")
+
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1, output
+    assert _NOT_FOUND in output.splitlines(), output
+    assert [part for part in ("SEC", character) if part in output] == [], output
 
 
 @pytest.mark.parametrize(

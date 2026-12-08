@@ -4,6 +4,8 @@ from __future__ import annotations
 import collections
 from typing import TYPE_CHECKING
 
+import rich.text
+
 from pivot_tui.types import LogEntry
 from pivot_tui.widgets.logs import StageLogPanel
 
@@ -74,14 +76,14 @@ def test_clear_resets_search() -> None:
 
 
 def test_highlight_matches_escapes_markup() -> None:
-    """Highlighting should escape Rich markup in log text."""
+    """Highlighting keeps markup-looking log text literal."""
     panel = StageLogPanel()
     panel.apply_search("test")
 
     result = panel._highlight_matches("[bold]test value[/bold]")
 
-    assert "[bold yellow]test[/]" in result, "Should highlight matching text"
-    assert "\\[bold]" in result, "Should escape Rich markup to prevent injection"
+    assert result.plain == "[bold]test value[/bold]", "Should preserve literal markup characters"
+    assert result.spans == [rich.text.Span(6, 10, "bold yellow")], "Only the match is highlighted"
 
 
 def test_navigation_cycles_through_matches() -> None:
@@ -151,8 +153,14 @@ def test_multiple_matches_on_same_line() -> None:
 
     result = panel._highlight_matches("error at start, error in middle, error at end")
 
-    assert result.count("[bold yellow]error[/]") == 3, "Should highlight all 3 occurrences"
-    assert " at start, " in result, "Should preserve text between matches"
+    assert result.plain == "error at start, error in middle, error at end", (
+        "Should preserve all text between matches"
+    )
+    assert result.spans == [
+        rich.text.Span(0, 5, "bold yellow"),
+        rich.text.Span(16, 21, "bold yellow"),
+        rich.text.Span(33, 38, "bold yellow"),
+    ], "Should highlight exactly the three matches"
 
 
 def test_navigation_after_deque_eviction() -> None:
@@ -198,14 +206,14 @@ def test_search_with_no_matches() -> None:
 
 
 def test_highlight_preserves_non_matching_text() -> None:
-    """Highlighting should escape and preserve text without matches."""
+    """Highlighting preserves literal text without matches."""
     panel = StageLogPanel()
     panel.apply_search("error")
 
     result = panel._highlight_matches("normal [markup] text")
 
-    assert "[bold yellow]" not in result, "Should not highlight non-matching text"
-    assert "\\[markup]" in result, "Should escape Rich markup characters"
+    assert result.plain == "normal [markup] text", "Should preserve literal markup characters"
+    assert result.spans == [], "Should not highlight non-matching text"
 
 
 def test_match_count_clamps_index_after_match_reduction() -> None:
@@ -266,8 +274,10 @@ def test_highlight_match_at_line_end() -> None:
 
     result = panel._highlight_matches("This line ends with error")
 
-    assert result.endswith("[bold yellow]error[/]"), "Should highlight match at end of line"
-    assert "This line ends with " in result, "Should preserve text before match"
+    assert result.plain == "This line ends with error", "Should preserve the text before the match"
+    assert result.spans == [rich.text.Span(20, 25, "bold yellow")], (
+        "Should highlight only the match at the end of the line"
+    )
 
 
 # =============================================================================
@@ -324,8 +334,10 @@ def test_search_handles_unicode() -> None:
     assert panel.match_count == "1/1", "Should find unicode match"
 
     result = panel._highlight_matches("Error: 日本語 test")
-    assert "[bold yellow]日本語[/]" in result, "Should highlight unicode text"
-    assert "Error: " in result, "Should preserve ASCII text before unicode"
+    assert result.plain == "Error: 日本語 test", "Should preserve ASCII and Unicode text"
+    assert result.spans == [rich.text.Span(7, 10, "bold yellow")], (
+        "Should highlight only the Unicode match"
+    )
 
 
 def test_search_empty_string_clears_completely() -> None:

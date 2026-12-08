@@ -1,11 +1,12 @@
-"""Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
+"""Helpers for literal terminal text, URL redaction, and strict JSON.
 
-Every URL Pivot prints goes through ``redact_url_credentials``, and a remote URL it refuses
-through ``redact_remote_url``; every value read from a file
-(``.pvt``, lock, config, remote listing) that text output prints goes through
-``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
-error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
-line and agent RPC message is encoded by ``to_json``.
+A control character is one matched by ``CONTROL_CHARACTER``.
+Pass URLs printed in text output through ``redact_url_credentials``, and refused remote URLs
+through ``redact_remote_url``. For values read from files (``.pvt``, lock, config or remote
+listings), use ``escape_control`` for plain text, ``rich_text`` for styled Rich text, or
+``pivot_tui.markup.content`` for Textual templates. Pass whole CLI log lines and error messages
+through ``safe_message``. Encode CLI JSON documents, JSONL lines and RPC messages with ``to_json``.
+``escape_markup`` keeps its output for older pivot-tui releases.
 """
 
 from __future__ import annotations
@@ -14,9 +15,12 @@ import collections.abc
 import json
 import math
 import re
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import ruamel.yaml.comments
+
+if TYPE_CHECKING:
+    import rich.text
 
 # A scheme and "://", then the authority up to its last "@": the user-info. The authority ends
 # at the first "/" or space, so an "@" in a path, or further along a message, is not user-info.
@@ -35,9 +39,14 @@ import ruamel.yaml.comments
 # "+", "." and "-", which cannot start a scheme.
 _URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
-# Unicode category Cc is exactly these code points: C0 controls, DEL and C1 controls.
-CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+# The control characters: the C0 controls, DEL and the C1 controls (Unicode category Cc), which
+# move the cursor or restyle a terminal, and the 11 characters that reorder or break a line of
+# text: the bidirectional embedding, override and isolate controls (U+202A to U+202E, U+2066 to
+# U+2069), which reverse or reorder what follows them on the line, and the line and paragraph
+# separators (U+2028, U+2029), which some terminals and editors show as a line break. The marks
+# U+200E, U+200F and U+061C, the joiner U+200D and the soft hyphen U+00AD are left as written:
+# ordinary text uses them (Hebrew and Arabic text, emoji), and an escape would change it.
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 
@@ -103,15 +112,28 @@ def remote_value_kind(value: object) -> str:
 
 
 def escape_control(text: str, *, keep_newlines: bool = False) -> str:
-    r"""Write each control character in ``text`` as visible ``\xNN`` text.
+    r"""Write each control character in ``text`` as visible text.
 
-    Covers every C0 control (tab and newline included, so one value stays on one line), DEL and
-    every C1 control, so a value read from a file cannot move the cursor or restyle the terminal.
+    A code point below 0x100 is written ``\xNN`` and any other ``\uNNNN`` (``\u202e``). Covers
+    every C0 control (tab and newline included, so one value stays on one line), DEL, every C1
+    control and the 11 characters that reorder or break a line (``CONTROL_CHARACTER``), so a
+    value read from a file cannot move the cursor, restyle the terminal or rearrange its line.
     ``keep_newlines`` keeps each newline, for a whole message whose own line breaks are its
-    layout; every other control is still escaped.
+    layout; every other control character, the line and paragraph separators included, is still
+    escaped.
     """
-    pattern = _CONTROL_CHARACTER_BUT_NEWLINE if keep_newlines else CONTROL_CHARACTER
-    return pattern.sub(lambda match: f"\\x{ord(match.group()):02x}", text)
+    if keep_newlines:
+        return CONTROL_CHARACTER.sub(_escape_but_newline, text)
+    return CONTROL_CHARACTER.sub(_escape, text)
+
+
+def _escape(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def _escape_but_newline(match: re.Match[str]) -> str:
+    return "\n" if match.group() == "\n" else _escape(match)
 
 
 def safe_message(text: str) -> str:
@@ -123,20 +145,29 @@ def safe_message(text: str) -> str:
 
 
 def escape_markup(text: str) -> str:
-    """``text`` ready for a Rich or Textual renderable: controls escaped, then markup escaped.
+    """Escape controls and Rich markup for older pivot-tui releases.
 
-    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from a renderable, so ESC, DEL and
-    the C1 controls would otherwise reach the terminal; Rich's markup escape covers only
-    markup. One value stays on one line, as in plain text output.
+    For literal styled values, use ``rich_text`` with Rich and ``pivot_tui.markup.content``
+    with Textual templates. Use plain text where markup is disabled.
+    This escape keeps its output for older pivot-tui releases that still call it.
 
-    The markup escape is ``rich_patterns.escape``. Importing ``rich_patterns`` first puts its
-    linear patterns in Rich's place (see that module). It imports Rich, so it is imported here
-    and not with this module: ``path_policy`` and every worker import this module, and need no
-    Rich.
+    Importing ``rich_patterns`` installs its linear patterns in Rich. It stays lazy because
+    every worker imports this module without needing Rich.
     """
     from pivot import rich_patterns
 
     return rich_patterns.escape(escape_control(text))
+
+
+def rich_text(text: str, style: str = "") -> rich.text.Text:
+    """Escape controls and build styled Rich text without parsing markup or emoji codes.
+
+    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from text, not ESC, DEL, C1 or line-layout
+    controls. Escape controls before building the text so those codes cannot reach the terminal.
+    """
+    from pivot import rich_patterns
+
+    return rich_patterns.literal_text(escape_control(text), style)
 
 
 def to_json(

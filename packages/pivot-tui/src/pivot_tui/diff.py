@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, override
 
+import rich.text
 import textual.app
 import textual.binding
 import textual.containers
@@ -9,6 +10,7 @@ import textual.widgets
 
 from pivot import display
 from pivot.types import ChangeType, DataDiffResult, RowChange, SchemaChange
+from pivot_tui import markup
 
 # Rich markup symbols for change types
 STATUS_SYMBOLS_RICH: dict[ChangeType, str] = {
@@ -35,12 +37,12 @@ class DiffSummaryPanel(textual.widgets.Static):
         summary_lines = list[str]()
 
         # File path and status
-        escaped_path = display.escape_markup(self._result["path"])
+        path = self._result["path"]
         if self._result["reorder_only"]:
-            summary_lines.append(f"[bold blue]{escaped_path}[/] - REORDER ONLY")
+            summary_lines.append("[bold blue]$path[/] - REORDER ONLY")
             summary_lines.append("[dim]Same content, different row order[/]")
         else:
-            summary_lines.append(f"[bold]{escaped_path}[/]")
+            summary_lines.append("[bold]$path[/]")
 
         # Row counts
         old_rows = self._result["old_rows"]
@@ -100,10 +102,10 @@ class DiffSummaryPanel(textual.widgets.Static):
                 parts.append("[dim](truncated)[/]")
             summary_lines.append(f"Changes: {', '.join(parts)}")
 
-        yield textual.widgets.Static("\n".join(summary_lines))
+        yield textual.widgets.Static(markup.content("\n".join(summary_lines), path=path))
 
 
-class SchemaChangesTable(textual.widgets.DataTable[str]):
+class SchemaChangesTable(textual.widgets.DataTable[rich.text.Text]):
     """Table showing schema (column) changes."""
 
     _changes: list[SchemaChange]
@@ -116,16 +118,16 @@ class SchemaChangesTable(textual.widgets.DataTable[str]):
     def on_mount(self) -> None:  # pragma: no cover
         self.add_columns("Status", "Column", "Old Type", "New Type")
         for change in self._changes:
-            status = STATUS_SYMBOLS_RICH.get(change["change_type"], "?")
+            status = rich.text.Text.from_markup(STATUS_SYMBOLS_RICH.get(change["change_type"], "?"))
             self.add_row(
                 status,
-                change["column"],
-                change["old_dtype"] or "-",
-                change["new_dtype"] or "-",
+                display.rich_text(change["column"]),
+                display.rich_text(change["old_dtype"] or "-"),
+                display.rich_text(change["new_dtype"] or "-"),
             )
 
 
-class RowChangesTable(textual.widgets.DataTable[str]):
+class RowChangesTable(textual.widgets.DataTable[rich.text.Text]):
     """Table showing row-level changes."""
 
     _changes: list[RowChange]
@@ -139,11 +141,11 @@ class RowChangesTable(textual.widgets.DataTable[str]):
     @override
     def on_mount(self) -> None:  # pragma: no cover
         # Add columns: Status, Key, then all data columns
-        self.add_columns("", "Key", *self._columns)
+        self.add_columns("", "Key", *(display.rich_text(column) for column in self._columns))
 
         for change in self._changes:
-            status = STATUS_SYMBOLS_RICH.get(change["change_type"], "?")
-            key = str(change["key"])
+            status = rich.text.Text.from_markup(STATUS_SYMBOLS_RICH.get(change["change_type"], "?"))
+            key = display.rich_text(str(change["key"]))
             row_data = [status, key]
 
             # Build column values with change highlighting
@@ -153,13 +155,15 @@ class RowChangesTable(textual.widgets.DataTable[str]):
 
                 match change["change_type"]:
                     case ChangeType.ADDED:
-                        row_data.append(f"[green]{new_val}[/]")
+                        row_data.append(display.rich_text(str(new_val), "green"))
                     case ChangeType.REMOVED:
-                        row_data.append(f"[red]{old_val}[/]")
+                        row_data.append(display.rich_text(str(old_val), "red"))
                     case _ if old_val != new_val:
-                        row_data.append(f"[yellow]{old_val} -> {new_val}[/]")
+                        row_data.append(display.rich_text(f"{old_val} -> {new_val}", "yellow"))
                     case _:
-                        row_data.append(str(new_val) if new_val is not None else "")
+                        row_data.append(
+                            display.rich_text(str(new_val) if new_val is not None else "")
+                        )
 
             self.add_row(*row_data)
 
