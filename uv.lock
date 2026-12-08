@@ -2241,6 +2241,7 @@ dev = [
     { name = "setuptools" },
     { name = "types-aioboto3", extra = ["all"] },
     { name = "types-psutil" },
+    { name = "wrapt" },
 ]
 docs = [
     { name = "griffe" },
@@ -2330,6 +2331,7 @@ requires-dist = [
     { name = "types-psutil", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "watchfiles", specifier = ">=1.0" },
     { name = "wcwidth", specifier = ">=0.2.0" },
+    { name = "wrapt", marker = "extra == 'dev'", specifier = ">=1.17" },
     { name = "xxhash", specifier = ">=3.0" },
 ]
 provides-extras = ["dvc", "gcs", "matplotlib", "s3", "tui", "docs", "dev"]

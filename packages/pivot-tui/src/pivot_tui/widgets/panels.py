@@ -10,7 +10,7 @@ import textual.css.query
 import textual.timer
 import textual.widgets
 
-from pivot import display
+from pivot_tui import markup
 from pivot_tui.diff_panels import InputDiffPanel, OutputDiffPanel
 from pivot_tui.widgets import status
 from pivot_tui.widgets.logs import LogSearchEscapePressed, LogSearchInput, StageLogPanel
@@ -152,7 +152,7 @@ class TabbedDetailPanel(textual.containers.Vertical):
         left_visible_len = 0
 
         # Stage name
-        left_parts.append(f"[bold]{display.escape_markup(self._stage.name)}[/]")
+        left_parts.append("[bold]$name[/]")
         left_visible_len += len(self._stage.name)
         left_parts.append("  ")
         left_visible_len += 2
@@ -200,11 +200,11 @@ class TabbedDetailPanel(textual.containers.Vertical):
             right_visible_len = len(status_text)
 
         # Get available width and calculate padding
-        left_text = "".join(left_parts)
         available_width = header.size.width if header.size.width > 0 else 80
         padding = max(1, available_width - left_visible_len - right_visible_len - 1)
 
-        header.update(f"{left_text}{' ' * padding}{right_part}")
+        template = f"{''.join(left_parts)}{' ' * padding}{right_part}"
+        header.update(markup.content(template, name=self._stage.name))
 
     def _get_current_history_entry(self) -> ExecutionHistoryEntry | None:
         """Get the currently viewed history entry."""
