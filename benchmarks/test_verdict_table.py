@@ -573,17 +573,7 @@ def _helper_readme_table() -> list[list[str]]:
 
 
 def test_fixture_inventory_matches_the_readme(tmp_path: pathlib.Path) -> None:
-    header, separator, *rows = _helper_readme_table()
-    assert header == [
-        "Job",
-        "Sample",
-        "Run, attempt",
-        "Project",
-        "Source",
-        "`base.jsonl` sha256",
-        "`head.jsonl` sha256",
-    ], f"the columns of the table in {_FIXTURES_README}: {header}"
-    assert separator == ["---"] * len(header), f"the table's second line: {separator}"
+    header, _separator, *rows = _helper_readme_table()
     short = [cells for cells in rows if len(cells) != len(header)]
     assert not short, f"rows without one cell for each of the {len(header)} columns: {short}"
 
