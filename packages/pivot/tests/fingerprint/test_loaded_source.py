@@ -9,12 +9,15 @@ import io
 import linecache
 import logging
 import marshal
+import multiprocessing.process
 import os
 import pathlib
 import py_compile
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 import uuid
@@ -34,6 +37,8 @@ from pivot.executor import core as executor_core
 from pivot.executor import worker
 
 if TYPE_CHECKING:
+    from unittest.mock import MagicMock
+
     from pytest_mock import MockerFixture
 
 
@@ -1572,6 +1577,247 @@ def test_an_edited_helper_of_main_is_probed_again(
     assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
 
 
+# Steps 3a and 3b: the manager's run of the coordinator's main, and what kept names depend on.
+# Each test that keeps names sets `_CHANGE_TIME_SLACK_NS` to 0, so the files it wrote just now can
+# be kept, and a later call probes again only because of the change it makes.
+
+_HARMLESS_SUSPECTS = {"html/__init__.py": "", "colorsys.py": "", "click/__init__.py": ""}
+
+
+def _helper_keep_new_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(loaded_source, "_CHANGE_TIME_SLACK_NS", 0)
+
+
+def _probe_reason(spy: "MagicMock") -> str | None:
+    """The failure reason the latest `_probe_children` call returned, None when it succeeded."""
+    return cast("tuple[object, str | None]", spy.spy_return)[1]
+
+
+def test_a_namespace_that_gains_an_init_is_probed_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row P1: main imports `driver_helpers`, a namespace package outside the project and every
+    library; kept names are reused until that folder gains an `__init__.py`, whose own imports
+    the manager then runs, with the same package directories."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    external = tmp_path / "external"
+    (external / "driver_helpers").mkdir(parents=True)
+    main = tmp_path / "main.py"
+    main.write_text("import driver_helpers\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, _HARMLESS_SUSPECTS)
+    monkeypatch.setenv("PYTHONPATH", str(external))
+    monkeypatch.syspath_prepend(external)
+    monkeypatch.syspath_prepend(root)
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    for _ in range(2):
+        assert (
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        )
+    assert spy.call_count == 1, "unchanged sources reuse the kept names"
+    (external / "driver_helpers" / "__init__.py").write_text("import click\nclick.echo\n")
+    # A process that lives on reads the folder again once its listing changes; the test does not
+    # wait for the folder's timestamp to move.
+    importlib.invalidate_caches()
+    _assert_hidden(root, (), [item])
+    assert spy.call_count == 2, "the namespace's new __init__.py probes the manager again"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+
+
+_RUNNER_FILES = {
+    "runner.py": "import runner_util\n",
+    "runner_util.py": 'import yaml\nVALUE = yaml.safe_load("1")\n',
+    "calendar.py": "VALUE = 1\n",
+}
+
+
+def _runner_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, files: Mapping[str, str]
+) -> pathlib.Path:
+    """A project whose coordinator runs as `python -m runner` from the root: the root's
+    `runner.py` imports the root helper `runner_util.py`, which imports PyYAML."""
+    root = _hidden_project(tmp_path, monkeypatch, {**_RUNNER_FILES, **files})
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_name": "runner"}
+    )
+    return root
+
+
+def test_a_main_module_in_the_root_runs_from_the_root(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row P2: the manager finds `runner` and its root helper where the coordinator found them,
+    so no probe fails and the unused `calendar.py` of a Text-only pipeline is not refused."""
+    root = _runner_project(tmp_path, monkeypatch, {})
+    spy = mocker.spy(loaded_source, "_probe_children")
+    assert (
+        loaded_source.refuse_hidden_dependencies(
+            root, loaders.Text.imports_on_save, executor_core.POOL_CHILDREN
+        )
+        is None
+    )
+    assert spy.call_count == 1
+    assert _probe_reason(spy) is None, "no probe may fail"
+
+
+def test_a_main_module_in_the_root_never_measures_a_project_suspect(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row P3: with `yaml/` also in the root, the run of `runner` still imports PyYAML, so the
+    one error names `yaml/` and PyYAML and no failed probe. The project's `yaml/` fails at
+    import, so a run that imported it would fail the probe and change the error."""
+    item = f"yaml/ would replace module 'yaml' ({_hidden_description('yaml')})"
+    root = _runner_project(
+        tmp_path,
+        monkeypatch,
+        {"yaml/__init__.py": 'raise RuntimeError("the project\'s yaml/ was imported")\n'},
+    )
+    _assert_hidden(root, tuple(loaders.Text.imports_on_save), [item])
+
+
+_ARGV_MAIN = """\
+import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("command", choices=("repro", "run"))
+if parser.parse_args().command == "run":
+    import click
+# A main may change its arguments; the probe keeps its own apart first.
+sys.argv[1:] = []
+"""
+
+
+def test_the_manager_probe_runs_main_with_the_coordinators_arguments(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row P4: main parses `sys.argv` at its top level. The manager's probe gets the
+    coordinator's arguments, and a second call in the same process with other arguments probes
+    the manager again, while the names of the first arguments stay kept."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    main = tmp_path / "driver.py"
+    main.write_text(_ARGV_MAIN)
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, _HARMLESS_SUSPECTS)
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    monkeypatch.setattr(sys, "argv", [str(main), "repro"])
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert _probe_reason(spy) is None, "the manager's run of main got the coordinator's arguments"
+    monkeypatch.setattr(sys, "argv", [str(main), "run"])
+    _assert_hidden(root, (), [item])
+    assert spy.call_count == 2, "other arguments probe the manager again"
+    assert set(spy.call_args.args[0]) == {"manager"}, "only the manager runs main"
+    monkeypatch.setattr(sys, "argv", [str(main), "repro"])
+    assert loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+    assert spy.call_count == 2, "the first arguments' names are still kept"
+
+
+def test_a_removed_bytecode_file_of_a_mains_helper_is_probed_again(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Step 3b: the manager's run of main uses the helper's bytecode, which CPython's own check
+    accepts though its source now imports click. Kept names are reused while that bytecode
+    stays; removing it, with the source unchanged, probes again and the source's import counts."""
+    item = f"click/ would replace module 'click' ({_hidden_description('click')})"
+    helper_dir = tmp_path / "driver"
+    helper_dir.mkdir()
+    helper = helper_dir / "driver_helper.py"
+    source = "import click\n"
+    # Bytecode of a source of the same size, with the mtime put back: CPython runs it.
+    helper.write_text("pass".ljust(len(source) - 1) + "\n")
+    py_compile.compile(str(helper), invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    stale = helper.stat()
+    helper.write_text(source)
+    os.utime(helper, ns=(stale.st_atime_ns, stale.st_mtime_ns))
+    bytecode = pathlib.Path(importlib.util.cache_from_source(str(helper)))
+    assert bytecode.is_file()
+    main = tmp_path / "main.py"
+    main.write_text("import driver_helper\n")
+    monkeypatch.setattr(
+        loaded_source, "_main_preparation", lambda: {"init_main_from_path": str(main)}
+    )
+    root = _hidden_project(tmp_path, monkeypatch, {"click/__init__.py": ""})
+    monkeypatch.setenv("PYTHONPATH", str(helper_dir))
+    monkeypatch.syspath_prepend(helper_dir)
+    monkeypatch.syspath_prepend(root)
+    _helper_keep_new_files(monkeypatch)
+    spy = mocker.spy(loaded_source, "_probe_children")
+    for _ in range(2):
+        assert (
+            loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
+        ), "the accepted bytecode imports no click"
+    assert spy.call_count == 1, "unchanged files reuse the kept names"
+    bytecode.unlink()
+    _assert_hidden(root, (), [item])
+    assert spy.call_count == 2, "the removed bytecode probes the manager again"
+    assert set(spy.call_args.args[0]) == {"manager"}, "the other children keep their names"
+
+
+# Prepended to the probe program: each probe interpreter reports at a loopback barrier, which
+# opens only once every probe has arrived, before it measures anything.
+_PROBE_BARRIER = """\
+import socket as _pivot_barrier_socket
+with _pivot_barrier_socket.create_connection(("127.0.0.1", {port}), timeout=60) as _barrier:
+    if _barrier.recv(1) != b"1":
+        raise SystemExit("the barrier closed before every probe arrived")
+del _pivot_barrier_socket, _barrier
+"""
+
+
+def _helper_open_barrier(server: socket.socket, parties: int, arrived: list[int]) -> None:
+    """Accept `parties` probe connections, then release them all. Probes that start one after
+    another never let the second arrive: the accept times out and the first probe fails."""
+    connections = list[socket.socket]()
+    try:
+        for _ in range(parties):
+            connection, _ = server.accept()
+            connections.append(connection)
+        arrived.append(len(connections))
+        for connection in connections:
+            connection.sendall(b"1")
+    except TimeoutError:
+        arrived.append(len(connections))
+    finally:
+        for connection in connections:
+            connection.close()
+        server.close()
+
+
+def test_the_child_probes_start_together(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Rows 22 and 34: one probe per kind of child, all started before any finishes. Each waits
+    at a barrier that opens only when all three have arrived."""
+    root = _hidden_project(tmp_path, monkeypatch, {"html/__init__.py": "", "colorsys.py": ""})
+    server = socket.create_server(("127.0.0.1", 0))
+    server.settimeout(60)
+    port = cast("tuple[str, int]", server.getsockname())[1]
+    monkeypatch.setattr(
+        loaded_source,
+        "_CHILD_PROBE_PROGRAM",
+        _PROBE_BARRIER.format(port=port) + loaded_source._CHILD_PROBE_PROGRAM,
+    )
+    parties = len(executor_core.POOL_CHILDREN)
+    arrived = list[int]()
+    barrier = threading.Thread(target=_helper_open_barrier, args=(server, parties, arrived))
+    barrier.start()
+    spy = mocker.spy(loaded_source, "_probe_children")
+    try:
+        result = loaded_source.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN)
+    finally:
+        barrier.join(120)
+    assert not barrier.is_alive(), "the barrier never finished"
+    assert arrived == [parties], f"probes at the barrier together: {arrived}"
+    assert result is None
+    assert _probe_reason(spy) is None, "every probe passed the barrier"
+
+
 def test_a_venv_under_the_root_is_not_removed_from_the_library_path(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1780,6 +2026,29 @@ def test_an_unguarded_program_starts_only_one_set_of_probes(
     bootstrapping = (tmp_path / "bootstrapping").read_text()
     assert "bootstrapping" in bootstrapping
     assert "if __name__ == '__main__':" in bootstrapping
+
+
+def test_a_bootstrapping_process_starts_no_tracker_check(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
+) -> None:
+    """Row 32, for the TUI's tracker-only check: a process that is still bootstrapping, as a
+    spawned child replaying its parent's main, refuses before it lists a folder or starts a
+    probe. Pivot's own guard decides here: the trackers' probe asks `multiprocessing.spawn` for
+    nothing, so no guard of `multiprocessing`'s can raise in its place."""
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(
+        multiprocessing.process.current_process(), "_inheriting", True, raising=False
+    )
+    scandir = mocker.spy(os, "scandir")
+    probe = mocker.spy(loaded_source, "_probe_children")
+    with pytest.raises(RuntimeError) as caught:
+        loaded_source.refuse_hidden_dependencies(root, (), executor_core.TRACKER_CHILDREN)
+    assert "bootstrapping" in str(caught.value)
+    assert "if __name__ == '__main__':" in str(caught.value)
+    scandir.assert_not_called()
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["gone", "unreadable", "file"])

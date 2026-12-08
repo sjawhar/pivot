@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from tests import helpers
 from tests.integration import test_state_dir_exit_flush as watch_helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 _STAGE = "test/use"
 _EXTENSION = f"copy{importlib.machinery.EXTENSION_SUFFIXES[0]}"
@@ -498,3 +499,167 @@ def test_watch_survives_a_refusal_and_runs_after_the_rename(tmp_path: pathlib.Pa
             proc.wait()
     assert proc.returncode == 0, log.read_text()
     assert output.read_text() == "third"
+
+
+# Steps 3a and 3b: guarded programs that run Pivot's command line through `pivot.api.main`. Each
+# spawn manager runs such a program again as `__mp_main__`: from where the program was found, with
+# its arguments and its interpreter flags.
+
+_RUNNER = """\
+import runner_util
+from pivot import api
+
+if __name__ == "__main__":
+    api.main()
+"""
+_RUNNER_UTIL = 'import yaml\nVALUE = yaml.safe_load("1")\n'
+_HELPER_DRIVER = """\
+import local_helper
+from pivot import api
+
+if __name__ == "__main__":
+    api.main()
+"""
+_ARGV_DRIVER = """\
+import argparse
+from pivot import api
+
+parser = argparse.ArgumentParser()
+parser.add_argument("command", choices=("repro", "run"))
+parser.parse_known_args()
+
+if __name__ == "__main__":
+    api.main()
+"""
+_OPTIMIZED_DRIVER = """\
+import sys
+
+if not sys.flags.optimize:
+    import html
+from pivot import api
+
+if __name__ == "__main__":
+    api.main()
+"""
+
+
+def _helper_module_main(root: pathlib.Path, outside: pathlib.Path) -> list[str]:
+    return ["-m", "runner"]
+
+
+def _helper_root_driver(root: pathlib.Path, outside: pathlib.Path) -> list[str]:
+    return [str(root / "driver.py")]
+
+
+def _helper_outside_driver(root: pathlib.Path, outside: pathlib.Path) -> list[str]:
+    return [str(outside / "driver.py")]
+
+
+def _helper_optimized_outside_driver(root: pathlib.Path, outside: pathlib.Path) -> list[str]:
+    return ["-O", str(outside / "driver.py")]
+
+
+@pytest.mark.parametrize(
+    ("files", "outside", "command"),
+    [
+        pytest.param(
+            {"runner.py": _RUNNER, "runner_util.py": _RUNNER_UTIL, "calendar.py": "VALUE = 1\n"},
+            {},
+            _helper_module_main,
+            id="row-P2-module-main",
+        ),
+        pytest.param(
+            {
+                "driver.py": _HELPER_DRIVER,
+                "local_helper.py": "VALUE = 1\n",
+                "calendar.py": "VALUE = 1\n",
+            },
+            {},
+            _helper_root_driver,
+            id="row-P2-path-main-with-a-root-helper",
+        ),
+        pytest.param(
+            {"calendar.py": "VALUE = 1\n"},
+            {"driver.py": _ARGV_DRIVER},
+            _helper_outside_driver,
+            id="row-P4-main-parses-its-arguments",
+        ),
+        pytest.param(
+            {"html.py": "VALUE = 1\n"},
+            {"driver.py": _OPTIMIZED_DRIVER},
+            _helper_optimized_outside_driver,
+            id="step-3b-interpreter-flags",
+        ),
+    ],
+)
+def test_a_guarded_wrapper_runs_beside_a_harmless_suspect(
+    tmp_path: pathlib.Path,
+    files: Mapping[str, str],
+    outside: Mapping[str, str],
+    command: Callable[[pathlib.Path, pathlib.Path], list[str]],
+) -> None:
+    """Rows P2 and P4, Step 3b: a guarded wrapper of `pivot.api.main`, beside a root module named
+    like a library module that its manager does not import, runs both commands. The manager's
+    probe runs main as that manager does: found where the coordinator found it, with the
+    coordinator's arguments, and with its `-O`, under which the driver skips `import html`."""
+    root, home = _project(tmp_path, files)
+    driver_dir = tmp_path / "driver"
+    driver_dir.mkdir()
+    for name, text in outside.items():
+        (driver_dir / name).write_text(text)
+    output = root / "data" / "test" / "use.txt"
+    for args in (("repro",), ("run", _STAGE, "--force")):
+        output.unlink(missing_ok=True)
+        proc = helpers.run_cli(root, home, sys.executable, *command(root, driver_dir), *args)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert output.read_text() == "ran"
+        assert " would replace module " not in proc.stderr, proc.stderr
+
+
+# The coordinator imports Pivot and PyYAML before `yaml/` exists: `python -m runner` puts the
+# root first on the coordinator's own path, so a `yaml/` there from the start would replace
+# PyYAML in this process before any check ran. The guard makes `yaml/` once the coordinator is
+# warm, so the root holds it when the pool starts, and the refusal is the check's alone.
+_COLLIDING_RUNNER = """\
+import pathlib
+
+import runner_util
+from pivot import api
+
+if __name__ == "__main__":
+    package = pathlib.Path(__file__).parent / "yaml"
+    package.mkdir()
+    (package / "__init__.py").write_text('raise RuntimeError("the project yaml/ was imported")\\n')
+    api.main()
+"""
+
+
+def test_a_guarded_module_main_still_refuses_a_root_package_its_manager_imports(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row P3: run as `python -m runner`, whose root helper imports yaml, with `yaml/` in the
+    root when the pool starts. The manager's probe runs `runner` from the root but measures
+    PyYAML: one error names `yaml/` and PyYAML, not a failed probe, and no stage runs."""
+    root, home = _project(
+        tmp_path,
+        {
+            "runner.py": _COLLIDING_RUNNER,
+            "runner_util.py": _RUNNER_UTIL,
+            "calendar.py": "VALUE = 1\n",
+        },
+    )
+    item = _items([("yaml/", "yaml")])[0]
+    for args in (("repro",), ("run", _STAGE)):
+        shutil.rmtree(root / "yaml", ignore_errors=True)
+        proc = helpers.run_cli(root, home, sys.executable, "-m", "runner", *args)
+        errors = [line for line in proc.stderr.splitlines() if line.startswith("Error: ")]
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert len(errors) == 1, proc.stderr
+        error = " ".join(errors[0].split())
+        assert error.count(" would replace module ") == 1, error
+        assert error.count(item) == 1, error
+        assert error.count("Rename each of these files or folders.") == 1, error
+        assert "could not" not in error.lower(), error
+        assert "Traceback (most recent call last)" not in proc.stderr, proc.stderr
+        assert _STAGE not in proc.stdout, proc.stdout
+        assert not (root / "data" / "test" / "use.txt").exists(), proc.stdout
