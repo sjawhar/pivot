@@ -2882,6 +2882,42 @@ def test_a_library_label_cannot_hide_a_user_class_descriptor_body(
     _helper_assert_reuse(second.manifest, reusable=False)
 
 
+@pytest.mark.parametrize("route", _ROUTES)
+def test_a_poisoned_user_class_marker_keeps_its_unreadable_witness_with_a_library_module_label(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", route)
+    module = _helper_resident(helper, monkeypatch)
+    bridge = types.ModuleType("reload_bridge")
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def reenter() -> None:
+        entered.set()
+        helper.write(b'class Overlap:\n    VALUE = "overlap"\n')
+        helper.execute(module)
+        finished.set()
+
+    vars(bridge)["reenter"] = reenter
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+    helper.write(
+        b'class Worker:\n    __module__ = "collections"\n    VALUE = "old"\n\n'
+        + b"import reload_bridge\nreload_bridge.reenter()\n"
+    )
+    helper.execute(module)
+    assert entered.is_set() and finished.is_set()
+    assert "__firstlineno__" in vars(module.Worker), "class body __module__ must keep marker"
+    assert module.Worker.__module__ == "collections"
+    assert "collections" in sys.modules
+
+    witness = loaded_source.source_witness(module.Worker)
+    assert witness is not None, "poisoned user marker must not be dropped for a library label"
+    assert witness.loaded.digest is None, witness
+    assert witness.loaded.module == helper.name, witness
+    with pytest.raises(OSError):
+        loaded_source.getsource(module.Worker)
+
+
 def test_no_fingerprint_stage_ignores_unreadable_undeclared_helper_modules(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3251,6 +3287,49 @@ def test_actual_globals_metadata_uses_raw_dictionary_reads(
     assert _helper_native_unreadable(first.manifest) == ({module.__name__} if unsafe else set())
     _helper_assert_reuse(second.manifest, reusable=not unsafe)
     assert namespace.reads == origin.reads == 0
+
+
+@pytest.mark.parametrize(
+    ("builtins_expr", "body_expr", "expected_first", "expected_second"),
+    [
+        pytest.param(
+            "types.MappingProxyType(vars(builtins))",
+            "SCALE + len(text)",
+            6,
+            7,
+            id="mapping-proxy",
+        ),
+        pytest.param("None", "SCALE", 3, 4, id="none-builtins"),
+    ],
+)
+def test_closure_vars_reads_globals_when_builtins_is_a_mapping_proxy(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    builtins_expr: str,
+    body_expr: str,
+    expected_first: int,
+    expected_second: int,
+) -> None:
+    template = (
+        "import builtins\n"
+        + "import types\n\n"
+        + "SCALE = {scale}\n"
+        + f"__builtins__ = {builtins_expr}\n\n\n"
+        + "def stage(text: str = 'abc') -> int:\n"
+        + f"    return {body_expr}\n"
+    )
+    first_stage = _helper_stage(same_stat_project, monkeypatch, template.format(scale=3).encode())
+    assert first_stage() == expected_first
+    first = _helper_fingerprint(first_stage)
+    assert not _helper_native_unreadable(first.manifest), first.manifest
+
+    second_stage = _helper_stage(same_stat_project, monkeypatch, template.format(scale=4).encode())
+    assert second_stage() == expected_second
+    second = _helper_fingerprint(second_stage)
+    assert not _helper_native_unreadable(second.manifest), second.manifest
+    assert second.manifest != first.manifest, (
+        "changing SCALE must change the complete manifest even with non-dict __builtins__"
+    )
 
 
 @pytest.mark.parametrize("keyword", [False, True], ids=["positional", "keyword"])

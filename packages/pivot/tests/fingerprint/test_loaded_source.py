@@ -2326,12 +2326,9 @@ def _run_concurrent_snapshot_reader[T](
             source_races.wait(release)
 
     def read() -> T:
-        previous = sys.getprofile()
-        sys.setprofile(observe)
         try:
-            return reader()
+            return source_races._profiled(observe, reader)
         finally:
-            sys.setprofile(previous)
             boundary.set()
 
     reading = source_races.Call(read).start()
@@ -2353,10 +2350,11 @@ def _run_concurrent_snapshot_reader[T](
 def test_worker_snapshots_describe_one_publication(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    module, replacement_path, _, _, delivered = _run_concurrent_snapshot_reader(
+    module, replacement_path, _, started_with, delivered = _run_concurrent_snapshot_reader(
         tmp_path, monkeypatch, loaded_source.digests_for_workers
     )
     current = loaded_source.digests()
+    assert delivered in (started_with, current)
     token, stage_records = loaded_source.stage_records()
     assert token == loaded_source._token_of(current)
     assert stage_records == (None if delivered == current else current)
@@ -2372,11 +2370,63 @@ def test_stage_snapshots_describe_one_publication(
     module, replacement_path, _, started_with, delivered = _run_concurrent_snapshot_reader(
         tmp_path, monkeypatch, loaded_source.stage_records
     )
+    current = loaded_source.digests()
     token, stage_records = delivered
-    assert token == loaded_source._token_of(
-        started_with if stage_records is None else stage_records
-    )
+    described = started_with if stage_records is None else stage_records
+    assert described in (started_with, current)
+    assert token == loaded_source._token_of(described)
     replacement_path.write_bytes(source_races.EDITED)
     source_races.assert_owned(
         module, b"def value():\n    return 2\n", source="def value():\n    return 2\n", value=2
+    )
+
+
+def test_repeated_reloads_without_prune_release_dead_run_bytes_and_markers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publication compacts dead runs into byte-free tombstones and drops dead class markers."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    path = tmp_path / "compacted.py"
+    padding = "#" + "x" * 4096 + "\n"
+    sources = [
+        f"def value() -> int:\n    return {version}\n\n\n"
+        + f"class Worker:\n    VERSION = {version}\n{padding}"
+        for version in range(5)
+    ]
+    digests = [xxhash.xxh64(source.encode()).hexdigest() for source in sources]
+    module = _load(path, sources[0], monkeypatch)
+    name = module.__name__
+
+    for source in sources[1:]:
+        path.write_text(source)
+        discovery._ProjectSourceLoader(name, str(path)).exec_module(module)
+        gc.collect()
+
+    assert module.value() == 4
+    assert module.Worker.VERSION == 4
+    snapshot = loaded_source._snapshot()
+    resolved = str(path.resolve())
+    runs = snapshot.runs[resolved]
+    tombstone_digests = {run.loaded.digest for run in runs if run.loaded.data is None}
+    live_digests = {run.loaded.digest for run in runs if run.loaded.data is not None}
+    assert set(digests[:3]).issubset(tombstone_digests), (
+        "earlier dead runs should become byte-free tombstones without calling prune()"
+    )
+    assert digests[-1] in live_digests, "latest run should retain its source bytes"
+    assert all(
+        not run.codes and not run.classes and not run.lines and not run.shared_lines
+        for run in runs
+        if run.loaded.data is None
+    ), "tombstones should retain no code refs, class refs, or class lines"
+    marker_digests = {
+        entry.loaded.digest for entry in snapshot.markers.values() if entry.loaded.module == name
+    }
+    assert not (set(digests[:3]) & marker_digests), (
+        "dead class markers should be compacted on publication"
+    )
+    assert digests[-1] in marker_digests, "latest class marker should remain live"
+    assert loaded_source.getsource(module.value) == "def value() -> int:\n    return 4\n"
+    assert loaded_source.getsource(module.Worker) == "class Worker:\n    VERSION = 4\n"
+    assert loaded_source.modules_without_one_run({str(path), resolved}) == {name}, (
+        "compacted tombstones must keep reporting the reloaded module"
     )

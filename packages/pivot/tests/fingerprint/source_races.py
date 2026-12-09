@@ -115,12 +115,9 @@ class ScanOrder:
         wait(self.resume)
 
     def scan(self, call: Callable[[], None] = loaded_source.record_unseen_modules) -> None:
-        previous = sys.getprofile()
-        sys.setprofile(self._observe)
         try:
-            call()
+            _profiled(self._observe, call)
         finally:
-            sys.setprofile(previous)
             # A repaired pending fast path need not reach _verified_source or a commit.
             self.boundary.set()
 

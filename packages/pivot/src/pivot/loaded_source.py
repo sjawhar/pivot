@@ -139,6 +139,8 @@ class _Owner(NamedTuple):
     verified: bool = False
     unreadable: bool = False
     completed: int = 0
+    files: frozenset[str] = frozenset()
+    modules: frozenset[str] = frozenset()
 
 
 class _Run(NamedTuple):
@@ -1159,9 +1161,11 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     request = (
         _source_request(target, follow_wrapped=False) if _python_code(target) is not None else None
     )
-    witness = source_witness(target, request=request)
+    witness, admission = _source_witness(target, request=request)
     if witness is None:
-        if request is not None and _no_source_file(request, _snapshot(), sys.modules.copy()):
+        if admission is not None or (
+            request is not None and _no_source_file(request, _snapshot(), sys.modules.copy())
+        ):
             raise OSError(_UNKNOWN_SOURCE)
         return inspect.getsource(target)
     if not _witness_valid(_snapshot(), witness) or witness.loaded.data is None:
@@ -1193,42 +1197,79 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
 
 
 def modules_from_files(paths: set[str]) -> set[str]:
-    """Return module names recorded at any of the resolved paths."""
+    """Return module names recorded at any of the spelled or resolved paths."""
     state = _snapshot()
-    names = {name for name, loaded in state.by_module.items() if loaded.path in paths}
+    resolved_paths = set(paths)
+    names = set[str]()
+    for path in paths:
+        if (alias := state.by_file.get(path)) is not None:
+            names.add(alias.module)
+            resolved_paths.add(alias.path)
+    names.update(
+        name
+        for name, loaded in state.by_module.items()
+        if loaded.path in resolved_paths or loaded.filename in paths
+    )
     if state.coordinator is not None:
         names.update(
-            name for name, text in state.coordinator[1].items() if _record_fields(text)[0] in paths
+            name
+            for name, text in state.coordinator[1].items()
+            if _record_fields(text)[0] in resolved_paths
         )
     return names
 
 
 def modules_without_one_run(paths: set[str]) -> set[str]:
-    """The modules recorded from a file at `paths`, its resolved and absolute paths, whose current
-    module object Pivot cannot show ran exactly once (`_ran_once`), so a `@no_fingerprint` stage
-    that declares the file cannot trust its record (row 23). It reads one snapshot's module
-    records and run counts, never a value a stage captures."""
+    """The modules recorded from a file at `paths` whose resident, retained run, live class
+    marker or live module owners Pivot cannot show ran exactly once (`_ran_once`), so a
+    `@no_fingerprint` stage that declares the file cannot trust its record (row 23). It reads
+    one snapshot's module records, resident owners, retained runs, live class markers and live
+    module owners at those paths, never a value a stage captures."""
     state = _snapshot()
-    records = {name: loaded for name, loaded in state.by_module.items() if loaded.path in paths}
+    file_paths = set(paths)
+    records = dict[str, _Loaded]()
     for path in paths:
-        alias = state.by_file.get(path)
-        if alias is not None:
+        if (alias := state.by_file.get(path)) is not None:
             records.setdefault(alias.module, alias)
+            file_paths.add(alias.filename)
+            file_paths.add(alias.path)
+    for name, loaded in state.by_module.items():
+        if loaded.path in file_paths or loaded.filename in file_paths:
+            records[name] = loaded
+            file_paths.add(loaded.filename)
+            file_paths.add(loaded.path)
     named = set[str]()
+    runs_by_module = dict[str, set[Identity]]()
+    for path in file_paths:
+        for run in state.runs.get(path, ()):
+            runs_by_module.setdefault(run.loaded.module, set()).add(run.owner)
+            owner = state.history.get(run.owner)
+            if owner is None or not _ran_once(owner):
+                named.add(run.loaded.module)
+    for entry in state.markers.values():
+        if entry.loaded.path in file_paths or entry.loaded.filename in file_paths:
+            runs_by_module.setdefault(entry.loaded.module, set()).add(entry.owner)
+            owner = state.history.get(entry.owner)
+            if owner is None or not _ran_once(owner):
+                named.add(entry.loaded.module)
+    for obj_id, owner in state.owners.items():
+        if (
+            (ref := state.owner_refs.get(obj_id)) is not None
+            and ref() is not None
+            and (owner.files & file_paths)
+            and not _ran_once(owner)
+        ):
+            named.update(owner.modules)
     for name, record in records.items():
+        owners = list[_Owner]()
         module = state.objects.get(name)
-        resident = None if module is None else _resident_owner(state, module)
-        if resident is not None:
-            owners = [resident]
-        else:
-            # With no resident owner, each owner of a run at the file that recorded these bytes.
-            identities = {
-                run.owner
-                for path in paths
-                for run in state.runs.get(path, ())
-                if run.loaded.digest == record.digest
-            }
-            owners = [state.history[key] for key in identities if key in state.history]
+        if module is not None and state.by_module.get(name) is record:
+            resident = _resident_owner(state, module)
+            if resident is not None:
+                owners.append(resident)
+        for identity in runs_by_module.get(name, ()):
+            if (owner := state.history.get(identity)) is not None:
+                owners.append(owner)
         if not owners or not all(_ran_once(owner) for owner in owners):
             named.add(name)
     return named
@@ -1691,6 +1732,10 @@ def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> 
         owner = _owner_for(state, module)
         if owner.executions == 0:
             owner = owner._replace(executions=1)
+        owner = owner._replace(
+            files=owner.files | {transfer.filename, transfer.path},
+            modules=owner.modules | {transfer.module},
+        )
         owners[id(module)] = owner
         history = dict(state.history)
         history[owner.identity] = owner
@@ -1755,11 +1800,17 @@ def _declarations(
         elif type(value) is _LRU_CACHE_TYPE:
             pending.append(_DICT_GET(vars(value), "__wrapped__"))
         elif type(value) in (tuple, list, set, frozenset):
-            pending.extend(cast("Iterable[object]", value))
+            pending.extend(
+                item
+                for item in cast("Iterable[object]", value)
+                if not fingerprint.is_source_free_scalar(item)
+            )
         elif type(value) is dict:
             mapping = cast("dict[object, object]", value)
-            pending.extend(mapping.keys())
-            pending.extend(mapping.values())
+            pending.extend(item for item in mapping if not fingerprint.is_source_free_scalar(item))
+            pending.extend(
+                item for item in mapping.values() if not fingerprint.is_source_free_scalar(item)
+            )
         elif issubclass(type(value), functools.partial):
             pending.append(functools.partial.__dict__["func"].__get__(value))
             pending.extend(functools.partial.__dict__["args"].__get__(value))
@@ -1808,6 +1859,58 @@ _CLAIM_POLICIES = {
 }
 
 
+def _append_run(
+    runs: dict[str, tuple[_Run, ...]],
+    key: str,
+    run: _Run,
+    *,
+    owners: Mapping[int, _Owner],
+    owner_refs: Mapping[int, weakref.ReferenceType[types.ModuleType]],
+    history: Mapping[Identity, _Owner],
+) -> None:
+    """Compact dead runs at `key` into byte-free tombstones and append `run`."""
+    group = runs.get(key, ())
+    compacted = list[_Run]()
+    alive_owners: set[Identity] | None = None
+    seen_tombstones = set[tuple[Identity, str | None, bool]]()
+    for item in group:
+        keep_bytes = any(ref() is not None for ref in item.codes.values()) or any(
+            ref() is not None for ref in item.classes.values()
+        )
+        if not keep_bytes:
+            item_owner = history.get(item.owner)
+            if item_owner is not None:
+                if alive_owners is None:
+                    alive_owners = {
+                        value.identity
+                        for obj_id, value in owners.items()
+                        if (ref := owner_refs.get(obj_id)) is not None and ref() is not None
+                    }
+                if item.owner in alive_owners and (
+                    (item.initial and item_owner.executions == 0)
+                    or (not item.initial and bool(item.shared_lines) and item_owner.executions == 1)
+                ):
+                    keep_bytes = True
+        if keep_bytes:
+            compacted.append(item)
+            continue
+        tombstone_key = (item.owner, item.loaded.digest, item.initial)
+        if tombstone_key in seen_tombstones:
+            continue
+        seen_tombstones.add(tombstone_key)
+        compacted.append(
+            item._replace(
+                loaded=item.loaded._replace(data=None),
+                codes=_empty_map(),
+                classes=_empty_map(),
+                lines=frozenset(),
+                shared_lines=frozenset(),
+            )
+        )
+    compacted.append(run)
+    runs[key] = tuple(compacted)
+
+
 def _claim(
     loaded: _Loaded,
     module: types.ModuleType | None,
@@ -1831,6 +1934,7 @@ def _claim(
         except (SyntaxError, ValueError, UnicodeDecodeError):
             pass
     claim = Identity()
+    new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
     for change in _update():
         state = change.state
         resident = sys.modules.get(name)
@@ -1854,6 +1958,10 @@ def _claim(
             module is None or resident is not module or owner.executions != 0 or owner.verified
         ):
             return False
+        owner = owner._replace(
+            files=owner.files | {loaded.filename, loaded.path},
+            modules=owner.modules | {loaded.module},
+        )
         if policy.verifies and loaded.data is not None:
             owner = owner._replace(verified=True)
         if policy.claims:
@@ -1869,29 +1977,36 @@ def _claim(
         elif owner.failed:
             verdict = loaded._replace(data=None, digest=None, reason=_FAILED_EXECUTION)
         history = dict(state.history)
-        updates: dict[str, Any] = {
-            "origins": state.origins
-            | {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
-        }
+        updates = dict[str, Any]()
+        if not new_origins.issubset(state.origins):
+            updates["origins"] = state.origins | new_origins
+        owners: Mapping[int, _Owner] = state.owners
+        owner_refs: Mapping[int, weakref.ReferenceType[types.ModuleType]] = state.owner_refs
         if module is not None:
-            owners = dict(state.owners)
+            next_owners = dict(state.owners)
             if active is None and policy.claims:
                 initial_execution = int(owner.verified and owner.executions == 0)
                 owner = owner._replace(
                     executions=owner.executions + 1 + initial_execution,
                     completed=owner.completed + 1 + initial_execution,
                 )
-            owners[id(module)] = owner
-            updates["owners"] = _mapping(owners)
-            owner_refs = dict(state.owner_refs)
-            owner_refs[id(module)] = weakref.ref(module)
-            updates["owner_refs"] = _mapping(owner_refs)
+            next_owners[id(module)] = owner
+            owners = _mapping(next_owners)
+            updates["owners"] = owners
+            next_owner_refs = dict(state.owner_refs)
+            next_owner_refs[id(module)] = weakref.ref(module)
+            owner_refs = _mapping(next_owner_refs)
+            updates["owner_refs"] = owner_refs
         history[owner.identity] = owner
         updates["history"] = _mapping(history)
         if prepared is not None:
             runs = dict(state.runs)
             updates["runs"] = _mapping(runs)
-            markers = dict(state.markers)
+            markers = {
+                key: entry
+                for key, entry in state.markers.items()
+                if sys.getrefcount(entry.marker) > 2
+            }
             updates["markers"] = _mapping(markers)
             run = _Run(
                 prepared.loaded,
@@ -1910,7 +2025,14 @@ def _claim(
                     and reference() is prepared.code
                     for item in group
                 ):
-                    runs[filename] = (*group, run)
+                    _append_run(
+                        runs,
+                        filename,
+                        run,
+                        owners=owners,
+                        owner_refs=owner_refs,
+                        history=history,
+                    )
             for constant in prepared.markers:
                 markers[id(constant.marker)] = _ClassMarker(
                     constant.marker, prepared.loaded, owner.identity, constant.original
@@ -1934,7 +2056,14 @@ def _claim(
                     and item.initial == run.initial
                     for item in group
                 ):
-                    runs[filename] = (*group, run)
+                    _append_run(
+                        runs,
+                        filename,
+                        run,
+                        owners=owners,
+                        owner_refs=owner_refs,
+                        history=history,
+                    )
         # Escaped code can outlive its module's name; never overwrite the replacement's claim.
         if policy.writes_bulk and (
             module is None or resident is module or not _is_real_module(resident)
@@ -2072,9 +2201,7 @@ def _source_request(subject: object, *, follow_wrapped: bool) -> _SourceRequest:
     raise TypeError("object has no Python code")
 
 
-def _class_witness(
-    cls: type, state: _Payload, *, return_unknown: bool = True
-) -> SourceWitness | None:
+def _class_witness(cls: type, state: _Payload) -> SourceWitness | None:
     namespace = fingerprint.class_namespace(cls)
     if "__firstlineno__" not in namespace:
         return None
@@ -2084,9 +2211,8 @@ def _class_witness(
         return _accepted(state, entry.loaded, entry.owner)._replace(
             kind=_WitnessKind.MARKER, line=entry.original
         )
-    name = namespace.get("__module__")
-    name = name if type(name) is str else "<unknown>"
-    module = sys.modules.get(name)
+    raw_name = namespace.get("__module__")
+    module = sys.modules.get(raw_name) if type(raw_name) is str else None
     if type(marker) is int and _is_real_module(module):
         owner = _resident_owner(state, module)
         if owner is not None:
@@ -2102,10 +2228,7 @@ def _class_witness(
                     kind=_WitnessKind.INITIAL_CLASS if run.initial else _WitnessKind.SHARED_CLASS,
                     line=marker,
                 )
-    if not return_unknown:
-        return None
-    filename = _module_file(module) if _is_real_module(module) else None
-    return _unknown(filename or "", name)
+    return None
 
 
 def has_module_origin(filename: str) -> bool:
@@ -2249,7 +2372,10 @@ def _source_witness(
         source_file = _module_file(module)
         if (
             source_file is not None
-            and (source_file == filename or os.path.realpath(source_file) == path)
+            and (
+                source_file == filename
+                or os.path.realpath(source_file) == os.path.realpath(filename)
+            )
             and _verify_initial_source(module, state)
         ):
             return _source_witness(obj, request=request)
@@ -2268,8 +2394,8 @@ def _class_source_witness(cls: type, state: _Payload) -> SourceWitness | None:
     namespace = fingerprint.class_namespace(cls)
     if "__firstlineno__" not in namespace:
         return None
-    witness = _class_witness(cls, state, return_unknown=False)
-    if witness is not None and witness.loaded.digest is not None:
+    witness = _class_witness(cls, state)
+    if witness is not None:
         return witness
     name = namespace.get("__module__")
     module = sys.modules.get(name) if type(name) is str else None
@@ -2277,12 +2403,11 @@ def _class_source_witness(cls: type, state: _Payload) -> SourceWitness | None:
     if module is not None and (not _is_real_module(module) or not fingerprint.is_user_code(module)):
         return None
     if _is_real_module(module) and _verify_initial_source(module, state):
-        return _class_witness(cls, _snapshot())
-    if witness is not None:
-        return witness
+        witness = _class_witness(cls, _snapshot())
+        if witness is not None:
+            return witness
     fallback_name = name if type(name) is str else "<unknown>"
-    fallback_module = module if type(name) is str else sys.modules.get(fallback_name)
-    filename = _module_file(fallback_module) if _is_real_module(fallback_module) else None
+    filename = _module_file(module) if _is_real_module(module) else None
     return _unknown(filename or "", fallback_name)
 
 
@@ -2411,7 +2536,8 @@ def checks_current(checks: Mapping[int, SourceCheck]) -> bool:
             type(obj) is not types.FunctionType or id(obj.__globals__) != check.namespace_id
         ):
             return False
-        if validation_token(obj, source_witness(obj)) != check.token:
+        witness, admission = _source_witness(obj)
+        if (validation_token(obj, witness) if admission is None else admission) != check.token:
             return False
     return True
 

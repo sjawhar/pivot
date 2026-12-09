@@ -2237,6 +2237,10 @@ def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
     builtin_namespace = _dict_get(namespace, "__builtins__", vars(builtins))
     if issubclass(type(builtin_namespace), types.ModuleType):
         builtin_namespace = _module_namespace(cast("types.ModuleType", builtin_namespace))
+    elif type(builtin_namespace) is types.MappingProxyType:
+        builtin_namespace = _proxied_mapping(builtin_namespace)
+    if not issubclass(type(builtin_namespace), dict):
+        builtin_namespace = {}
     globals_found = dict[str, Any]()
     builtins_found = dict[str, Any]()
     unbound = set[str]()
@@ -2508,6 +2512,8 @@ def _class_member_parts(name: str, raw: Any) -> list[tuple[str, Any]]:
     """Return the concrete callable values one class-dict member can execute, decided on the
     member's real type, so no `__class__` it defines is read."""
     raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
+    if raw_type is types.FunctionType:
+        return [(name, raw)]
     if issubclass(raw_type, property) or raw_type is enum.property:
         return [(name, raw.fget), (f"{name}.fset", raw.fset), (f"{name}.fdel", raw.fdel)]
     if issubclass(raw_type, functools.cached_property):

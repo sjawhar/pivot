@@ -1,0 +1,450 @@
+import gc
+import pathlib
+import sys
+import threading
+import types
+import weakref
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+import pytest
+import xxhash
+from tests.fingerprint import test_reload_source
+
+from pivot import api, compose, decorators, loaded_source, project
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    type _AfterAction = Callable[
+        [test_reload_source._Route, bytes, pytest.MonkeyPatch],
+        None,
+    ]
+
+    type _SymlinkSetup = Callable[
+        [
+            pathlib.Path,
+            test_reload_source._Route,
+            pathlib.Path,
+            pathlib.Path,
+            pytest.MonkeyPatch,
+        ],
+        tuple[compose.Pipeline, str],
+    ]
+
+# Opt out of package-wide test-module bootstrap: this regression isolates loaded-source
+# state to exercise real loaders without seeding private source payloads.
+_PIVOT_SOURCE_ISOLATION = True
+_isolated_record = test_reload_source._isolated_record
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+def test_file_hash_keeps_the_declared_files_owner_after_same_named_replacement(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    (root / "first").mkdir()
+    (root / "second").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        first = test_reload_source._Route(root / "first", "reload_helper", route)
+        first.write(test_reload_source._OLD)
+        module_a = first.load(monkeypatch)
+        original_value = module_a.value
+        pipeline_a = test_reload_source._helper_row23_pipeline(root, monkeypatch, first)
+        info_a = pipeline_a.get_stage("row23/stage")
+        stage_a = info_a["func"]
+        assert isinstance(stage_a, types.FunctionType), "stage function should be a Python function"
+        assert stage_a.__globals__["reload_helper"] is module_a, (
+            "stage globals should bind the first module object"
+        )
+        assert stage_a() == original_value() == "old"
+
+        first.write(test_reload_source._REPLACEMENT)
+        first.reload(module_a, monkeypatch)
+        assert sys.modules[first.name] is module_a, "reload should reuse the first module object"
+        assert module_a.value is original_value, "second run should retain run-1 value()"
+        assert module_a.replacement() == "new"
+        assert stage_a() == "old"
+        before = dict(pipeline_a.ensure_fingerprint(info_a["name"]))
+        test_reload_source._helper_row23_assert_unreadable(before, first, root)
+
+        second = test_reload_source._Route(root / "second", first.name, route)
+        second_source = b'def value() -> str:\n    return "other-file"\n'
+        second.write(second_source)
+        module_b = second.load(monkeypatch)
+        assert module_b is not module_a, "second load should create a fresh module object"
+        assert sys.modules[first.name] is module_b, "sys.modules should bind the replacement object"
+        assert module_b.value() == "other-file"
+        assert module_a.value is original_value, "object A should keep run-1 value()"
+        assert stage_a.__globals__["reload_helper"] is module_a, (
+            "stage globals should still retain object A"
+        )
+        assert stage_a() == original_value() == "old"
+
+        # A same-named owner from another file cannot certify A's two executions as one.
+        after = dict(pipeline_a.ensure_fingerprint(info_a["name"]))
+        test_reload_source._helper_row23_assert_unreadable(after, first, root)
+
+        declared_b = str(second.path.relative_to(root))
+        with compose.Pipeline("row23-current") as pipeline_b:
+            compose.stage(decorators.no_fingerprint(code_deps=[declared_b])(module_b.value))()
+        info_b = pipeline_b.get_stage("row23-current/value")
+        assert info_b["func"]() == "other-file"
+        clean = dict(pipeline_b.ensure_fingerprint(info_b["name"]))
+        assert clean[f"file:{declared_b}"] == xxhash.xxh64(second_source).hexdigest(), clean
+        assert not test_reload_source._helper_native_unreadable(clean), clean
+        test_reload_source._helper_assert_reuse(clean, reusable=True)
+        assert pipeline_b.ensure_fingerprint(info_b["name"]) == clean
+
+        # B's reusable manifest must not replace A's cached refusal or source evidence.
+        assert stage_a.__globals__["reload_helper"] is module_a, (
+            "stage globals should still retain object A after checking B"
+        )
+        assert module_a.value is original_value, "object A should still keep run-1 value()"
+        assert stage_a() == "old"
+        rechecked = dict(pipeline_a.ensure_fingerprint(info_a["name"]))
+        test_reload_source._helper_row23_assert_unreadable(rechecked, first, root)
+        uncached = api.stage_fingerprint(info_a["name"], info_a, use_manifest_cache=False).manifest
+        test_reload_source._helper_row23_assert_unreadable(uncached, first, root)
+        assert rechecked == uncached == before
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+def test_file_hash_keeps_unreadable_after_same_file_replacement_while_old_code_lives(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        first = test_reload_source._Route(root, "reload_helper", route)
+        first.write(test_reload_source._OLD)
+        module_a = first.load(monkeypatch)
+        original_value = module_a.value
+        pipeline_a = test_reload_source._helper_row23_pipeline(root, monkeypatch, first)
+        info_a = pipeline_a.get_stage("row23/stage")
+        assert info_a["func"]() == original_value() == "old"
+
+        first.write(test_reload_source._REPLACEMENT)
+        first.reload(module_a, monkeypatch)
+        assert sys.modules[first.name] is module_a, "reload should reuse the first module object"
+        assert module_a.value is original_value, "second run should retain run-1 value()"
+        assert module_a.replacement() == "new"
+        assert info_a["func"]() == "old"
+        before = dict(pipeline_a.ensure_fingerprint(info_a["name"]))
+        test_reload_source._helper_row23_assert_unreadable(before, first, root)
+
+        first.write(b'def value() -> str:\n    return "new"\n')
+        module_b = first.load(monkeypatch)
+        assert module_b is not module_a, "fresh load should create a new module object"
+        assert sys.modules[first.name] is module_b, "sys.modules should bind the fresh object"
+        assert module_b.value() == "new"
+        assert module_a.value is original_value, "object A should still keep run-1 value()"
+        assert info_a["func"]() == "old"
+
+        # While A's twice-run code still lives at this file, B's single load cannot certify it.
+        after_a = dict(pipeline_a.ensure_fingerprint(info_a["name"]))
+        test_reload_source._helper_row23_assert_unreadable(after_a, first, root)
+        uncached_a = api.stage_fingerprint(
+            info_a["name"], info_a, use_manifest_cache=False
+        ).manifest
+        test_reload_source._helper_row23_assert_unreadable(uncached_a, first, root)
+        assert after_a == uncached_a == before
+
+        declared = str(first.path.relative_to(root))
+        with compose.Pipeline("row23-fresh") as pipeline_b:
+            compose.stage(decorators.no_fingerprint(code_deps=[declared])(module_b.value))()
+        info_b = pipeline_b.get_stage("row23-fresh/value")
+        assert info_b["func"]() == "new"
+        fresh_b = dict(pipeline_b.ensure_fingerprint(info_b["name"]))
+        test_reload_source._helper_row23_assert_unreadable(fresh_b, first, root)
+        uncached_b = api.stage_fingerprint(
+            info_b["name"], info_b, use_manifest_cache=False
+        ).manifest
+        test_reload_source._helper_row23_assert_unreadable(uncached_b, first, root)
+        assert fresh_b == uncached_b
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+def test_file_hash_keeps_unreadable_after_twice_run_module_is_popped_and_pruned(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        helper = test_reload_source._Route(root, "reload_helper", route)
+        helper.write(test_reload_source._OLD)
+        module = helper.load(monkeypatch)
+        original_value = module.value
+        pipeline = test_reload_source._helper_row23_pipeline(root, monkeypatch, helper)
+        info = pipeline.get_stage("row23/stage")
+        assert info["func"]() == original_value() == "old"
+
+        helper.write(test_reload_source._REPLACEMENT)
+        helper.reload(module, monkeypatch)
+        assert module.value is original_value, "second run should retain run-1 value()"
+        assert info["func"]() == "old"
+        before = dict(pipeline.ensure_fingerprint(info["name"]))
+        test_reload_source._helper_row23_assert_unreadable(before, helper, root)
+
+        # helper.load already registered restoration with monkeypatch; popping directly avoids
+        # adding an extra undo entry while keeping the stage's reference to module alive.
+        sys.modules.pop(helper.name)
+        loaded_source.prune()
+        assert loaded_source.file_record(str(helper.path)) is None, (
+            "prune should drop by_file for a popped module"
+        )
+        assert info["func"]() == "old", "stage must still execute the retained run-1 function"
+
+        after = dict(pipeline.ensure_fingerprint(info["name"]))
+        test_reload_source._helper_row23_assert_unreadable(after, helper, root)
+        uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+        test_reload_source._helper_row23_assert_unreadable(uncached, helper, root)
+        assert after == uncached == before
+
+
+class _TwiceRunCase(NamedTuple):
+    run1: bytes
+    run2: bytes
+    fresh: bytes
+    import_line: bytes
+    return_expr: bytes
+    module_stays_alive: bool
+
+
+_METHODLESS_CLASS_CASE = _TwiceRunCase(
+    run1=b'class Config:\n    X = "old"\n',
+    run2=b'class Replacement:\n    Y = "new"\n',
+    fresh=b'class Config:\n    X = "new"\n',
+    import_line=b"from reload_helper import Config\n",
+    return_expr=b"Config.X",
+    module_stays_alive=False,
+)
+_DATA_ONLY_CASE = _TwiceRunCase(
+    run1=b'VALUE = "old"\n',
+    run2=b'OTHER = "new"\n',
+    fresh=b'VALUE = "new"\n',
+    import_line=b"import reload_helper\n",
+    return_expr=b"reload_helper.VALUE",
+    module_stays_alive=True,
+)
+
+
+def _helper_pop_and_prune(
+    helper: test_reload_source._Route,
+    _fresh: bytes,
+    _monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sys.modules.pop(helper.name)
+    loaded_source.prune()
+    gc.collect()
+    loaded_source.prune()
+    assert loaded_source.file_record(str(helper.path)) is None, (
+        "prune should drop by_file for a popped module"
+    )
+
+
+def _helper_replace_same_file_and_prune(
+    helper: test_reload_source._Route,
+    fresh: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pop before loading the replacement so monkeypatch does not keep the first module alive.
+    sys.modules.pop(helper.name)
+    helper.write(fresh)
+    module_b = helper.load(monkeypatch)
+    assert sys.modules[helper.name] is module_b
+    loaded_source.prune()
+    gc.collect()
+    loaded_source.prune()
+    assert loaded_source.file_record(str(helper.path)) == xxhash.xxh64(fresh).hexdigest()
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_METHODLESS_CLASS_CASE, id="methodless-class"),
+        pytest.param(_DATA_ONLY_CASE, id="data-only"),
+    ],
+)
+@pytest.mark.parametrize(
+    "after_action",
+    [
+        pytest.param(_helper_pop_and_prune, id="popped-and-pruned"),
+        pytest.param(_helper_replace_same_file_and_prune, id="same-file-replaced-and-pruned"),
+    ],
+)
+def test_file_hash_keeps_unreadable_for_live_markers_and_data_only_owners_after_prune(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    case: _TwiceRunCase,
+    after_action: "_AfterAction",
+) -> None:
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        helper = test_reload_source._Route(root, "reload_helper", route)
+        helper.write(case.run1)
+        module_a = helper.load(monkeypatch)
+        retired = weakref.ref(module_a)
+        declared = str(helper.path.relative_to(root))
+        stage_source = (
+            b"import pivot\n"
+            + case.import_line
+            + b"\n\n"
+            + f"@pivot.no_fingerprint(code_deps=[{declared!r}])\n".encode()
+            + b"def stage() -> str:\n    return "
+            + case.return_expr
+            + b"\n\n\nwith pivot.Pipeline('row23') as pipeline:\n    pivot.stage(stage)()\n"
+        )
+        stage = test_reload_source._helper_stage(root, monkeypatch, stage_source)
+        pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+        info = pipeline.get_stage("row23/stage")
+        assert info["func"]() == "old"
+
+        helper.write(case.run2)
+        helper.reload(module_a, monkeypatch)
+        del module_a
+        assert info["func"]() == "old"
+        before = dict(pipeline.ensure_fingerprint(info["name"]))
+        test_reload_source._helper_row23_assert_unreadable(before, helper, root)
+
+        after_action(helper, case.fresh, monkeypatch)
+        assert (retired() is not None) is case.module_stays_alive
+        assert info["func"]() == "old", "stage must still read run-1 state after prune"
+
+        after = dict(pipeline.ensure_fingerprint(info["name"]))
+        test_reload_source._helper_row23_assert_unreadable(after, helper, root)
+        uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+        test_reload_source._helper_row23_assert_unreadable(uncached, helper, root)
+        assert after == uncached == before
+
+
+def _helper_setup_retargeted_overlap(
+    root: pathlib.Path,
+    helper: test_reload_source._Route,
+    first_target: pathlib.Path,
+    second_target: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[compose.Pipeline, str]:
+    module = test_reload_source._helper_resident(helper, monkeypatch)
+    bridge = types.ModuleType("reload_bridge")
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def reenter() -> None:
+        entered.set()
+        first_target.write_bytes(b'def overlap_only():\n    return "overlap"\n')
+        helper.execute(module)
+        finished.set()
+
+    vars(bridge)["reenter"] = reenter
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+    first_target.write_bytes(
+        test_reload_source._OLD + b"\nimport reload_bridge\nreload_bridge.reenter()\n"
+    )
+    helper.execute(module)
+    assert entered.is_set() and finished.is_set()
+    assert loaded_source.file_record(str(helper.path)) == ""
+    pipeline = test_reload_source._helper_row23_pipeline(root, monkeypatch, helper)
+    helper.path.unlink()
+    helper.path.symlink_to(second_target)
+    return pipeline, "row23/stage"
+
+
+def _helper_setup_retargeted_twice_run(
+    root: pathlib.Path,
+    helper: test_reload_source._Route,
+    first_target: pathlib.Path,
+    second_target: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[compose.Pipeline, str]:
+    first_target.write_bytes(test_reload_source._OLD)
+    module = helper.load(monkeypatch)
+    pipeline = test_reload_source._helper_row23_pipeline(root, monkeypatch, helper)
+    first_target.write_bytes(test_reload_source._REPLACEMENT)
+    helper.reload(module, monkeypatch)
+    assert (
+        loaded_source.file_record(str(helper.path))
+        == xxhash.xxh64(test_reload_source._REPLACEMENT).hexdigest()
+    )
+    helper.path.unlink()
+    helper.path.symlink_to(second_target)
+    return pipeline, "row23/stage"
+
+
+def _helper_setup_retargeted_once_run(
+    root: pathlib.Path,
+    helper: test_reload_source._Route,
+    first_target: pathlib.Path,
+    second_target: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[compose.Pipeline, str]:
+    first_target.write_bytes(test_reload_source._OLD)
+    helper.load(monkeypatch)
+    pipeline = test_reload_source._helper_row23_pipeline(root, monkeypatch, helper)
+    helper.path.unlink()
+    helper.path.symlink_to(second_target)
+
+    other = test_reload_source._Route(root, "other_helper", "project")
+    other.path = second_target
+    other_module = other.load(monkeypatch)
+    second_target.write_bytes(test_reload_source._REPLACEMENT)
+    other.reload(other_module, monkeypatch)
+    assert loaded_source.modules_without_one_run({str(second_target)}) == {"other_helper"}
+    return pipeline, "row23/stage"
+
+
+@pytest.mark.parametrize(
+    ("setup", "expected_digest", "expected_unreadable"),
+    [
+        pytest.param(_helper_setup_retargeted_overlap, "", {"reload_helper"}, id="overlap"),
+        pytest.param(_helper_setup_retargeted_twice_run, "", {"reload_helper"}, id="twice-run"),
+        pytest.param(
+            _helper_setup_retargeted_once_run,
+            xxhash.xxh64(test_reload_source._OLD).hexdigest(),
+            set[str](),
+            id="once-run",
+        ),
+    ],
+)
+def test_file_hash_retargeted_symlink_uses_the_matched_records_module_and_runs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: "_SymlinkSetup",
+    expected_digest: str,
+    expected_unreadable: set[str],
+) -> None:
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    first_target = root / "first.py"
+    second_target = root / "second.py"
+    first_target.write_bytes(test_reload_source._OLD)
+    second_target.write_bytes(test_reload_source._NEW)
+    link = root / "reload_helper.py"
+    link.symlink_to(first_target)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        helper = test_reload_source._Route(root, "reload_helper", "project")
+        assert helper.path == link
+        pipeline, stage_name = setup(root, helper, first_target, second_target, monkeypatch)
+        info = pipeline.get_stage(stage_name)
+        assert info["func"]() == "old"
+        manifest = dict(pipeline.ensure_fingerprint(stage_name))
+        uncached = api.stage_fingerprint(stage_name, info, use_manifest_cache=False).manifest
+        assert manifest == uncached
+        assert manifest["file:reload_helper.py"] == expected_digest, manifest
+        assert test_reload_source._helper_native_unreadable(manifest) == expected_unreadable, (
+            manifest
+        )
+        test_reload_source._helper_assert_reuse(manifest, reusable=not expected_unreadable)

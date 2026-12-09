@@ -821,18 +821,30 @@ def _compute_file_fingerprint(
     """
     result = dict[str, str]()
     for code_file in code_files(func, code_deps, project.get_project_root(), stage_name):
+        spelled = str(code_file.spelled)
         resolved = code_file.spelled.resolve()
-        digest = fingerprint.source_file_record(str(code_file.spelled))
+        matched_path = spelled
+        digest = fingerprint.source_file_record(spelled)
         if digest is None:
-            digest = fingerprint.source_file_record(str(resolved))
+            matched_path = str(resolved)
+            digest = fingerprint.source_file_record(matched_path)
         if digest is None:
-            if not resolved.exists():
-                raise FileNotFoundError(f"code file not found: {code_file.declared}")
-            digest = cache.hash_file(resolved)[0]
+            if unproven := loaded_source.modules_without_one_run(
+                {spelled, os.path.abspath(spelled), str(resolved)}
+            ):
+                skip.mark_unreadable_source(result, unproven)
+                digest = ""
+            else:
+                if not resolved.exists():
+                    raise FileNotFoundError(f"code file not found: {code_file.declared}")
+                digest = cache.hash_file(resolved)[0]
         elif not digest:
-            skip.mark_unreadable_source(result, loaded_source.modules_from_files({str(resolved)}))
+            skip.mark_unreadable_source(
+                result,
+                loaded_source.modules_from_files({matched_path, os.path.abspath(matched_path)}),
+            )
         elif unproven := loaded_source.modules_without_one_run(
-            {str(resolved), os.path.abspath(code_file.spelled)}
+            {matched_path, os.path.abspath(matched_path)}
         ):
             skip.mark_unreadable_source(result, unproven)
             digest = ""
