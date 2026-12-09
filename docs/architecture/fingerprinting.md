@@ -529,9 +529,10 @@ affected origin or loaded spelling reruns until interpreter restart, even when n
 changed. This includes new stages and fresh replacement module objects after all old values and
 stages disappear. Fork without exec inherits the refusal. Small metadata remains per affected
 file origin, loaded spelling and recorded module name, not per execution. Dead source bytes,
-code, class markers and owner/run histories still reclaim independently during compaction and
-`loaded_source.prune`. A fresh interpreter can cache an ordinary once-run file again. Unrelated
-direct files, including a clean different file under the same module name, stay clean.
+code and class markers still reclaim independently: each source-authority publication checks a
+bounded number of them, the reloaded owner's own first, and `loaded_source.prune` reclaims all of
+them and owner/run histories. A fresh interpreter can cache an ordinary once-run file again.
+Unrelated direct files, including a clean different file under the same module name, stay clean.
 AST-fingerprinted stages keep code-specific reuse and fresh-object recovery when all reached
 code has valid provenance; shared-slot classes keep their one-execution rule. The cost is a
 rerun, never a stale result.

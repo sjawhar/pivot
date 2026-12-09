@@ -70,6 +70,7 @@ import weakref
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard, cast
 
 import cloudpickle
+import immutables
 import xxhash
 
 # `fingerprint` imports this module; the cycle resolves through `sys.modules`. A local import
@@ -142,6 +143,11 @@ class _Owner(NamedTuple):
     completed: int = 0
     files: frozenset[str] = frozenset()
     modules: frozenset[str] = frozenset()
+    # Retirement reads one owner's liveness through its module, never a scan of every owner.
+    module: weakref.ReferenceType[types.ModuleType] | None = None
+
+
+type _Evidence = tuple[weakref.ReferenceType[types.CodeType] | weakref.ReferenceType[type], ...]
 
 
 class _Run(NamedTuple):
@@ -153,6 +159,39 @@ class _Run(NamedTuple):
     namespace_id: int | None = None
     lines: frozenset[int] = frozenset()
     shared_lines: frozenset[int] = frozenset()
+    # The weak references of `codes` and `classes`, which retirement reads one step at a time.
+    refs: _Evidence = ()
+    # The identity of the final code a prepared run records.
+    root: int | None = None
+
+
+# A run's owner, digest and initial proof: what identifies its declaration and its tombstone.
+type _RunKey = tuple[Identity, str | None, bool]
+
+
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class _RunBucket:
+    """One filename's runs by append serial, with point indexes for duplicates and tombstones."""
+
+    runs: immutables.Map[int, _Run] = dataclasses.field(default_factory=immutables.Map[int, _Run])
+    # (owner, root code identity) -> the serial of that owner's prepared run of the code.
+    compiled: immutables.Map[tuple[Identity, int], int] = dataclasses.field(
+        default_factory=immutables.Map[tuple[Identity, int], int]
+    )
+    # Each key a run or tombstone here has -> the serial of one of them.
+    declared: immutables.Map[_RunKey, int] = dataclasses.field(
+        default_factory=immutables.Map[_RunKey, int]
+    )
+    # Each tombstone's key -> its serial.
+    tombstones: immutables.Map[_RunKey, int] = dataclasses.field(
+        default_factory=immutables.Map[_RunKey, int]
+    )
+
+    def __iter__(self) -> Iterator[_Run]:
+        return iter(self.runs.values())
+
+    def __len__(self) -> int:
+        return len(self.runs)
 
 
 class _ClassMarker(NamedTuple):
@@ -266,29 +305,89 @@ def _empty_map() -> Mapping[Any, Any]:
     return types.MappingProxyType({})
 
 
+type _PinEntry = tuple[int, None, list[str], str]
+# A scheduled item: (bucket filename, run serial) for a run, (None, address) for a marker.
+type _SlotKey = tuple[str | None, int]
+
+
+class _Slot(NamedTuple):
+    key: _SlotKey
+    # Each of a run's `refs` before this position was dead when retirement read it.
+    cursor: int = 0
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Payload:
-    by_file: Mapping[str, _Loaded] = dataclasses.field(default_factory=_empty_map)
-    by_module: Mapping[str, _Loaded] = dataclasses.field(default_factory=_empty_map)
-    objects: Mapping[str, types.ModuleType] = dataclasses.field(default_factory=_empty_map)
-    owners: Mapping[int, _Owner] = dataclasses.field(default_factory=_empty_map)
-    owner_refs: Mapping[int, weakref.ReferenceType[types.ModuleType]] = dataclasses.field(
-        default_factory=_empty_map
+    by_file: immutables.Map[str, _Loaded] = dataclasses.field(
+        default_factory=immutables.Map[str, _Loaded]
     )
-    history: Mapping[Identity, _Owner] = dataclasses.field(default_factory=_empty_map)
-    claims: Mapping[str, Identity] = dataclasses.field(default_factory=_empty_map)
-    repeated_files: Mapping[str, frozenset[str]] = dataclasses.field(default_factory=_empty_map)
-    unseen: frozenset[str] = frozenset()
-    runs: Mapping[str, tuple[_Run, ...]] = dataclasses.field(default_factory=_empty_map)
+    by_module: immutables.Map[str, _Loaded] = dataclasses.field(
+        default_factory=immutables.Map[str, _Loaded]
+    )
+    objects: immutables.Map[str, types.ModuleType] = dataclasses.field(
+        default_factory=immutables.Map[str, types.ModuleType]
+    )
+    owners: immutables.Map[int, _Owner] = dataclasses.field(
+        default_factory=immutables.Map[int, _Owner]
+    )
+    owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]] = dataclasses.field(
+        default_factory=immutables.Map[int, weakref.ReferenceType[types.ModuleType]]
+    )
+    history: immutables.Map[Identity, _Owner] = dataclasses.field(
+        default_factory=immutables.Map[Identity, _Owner]
+    )
+    claims: immutables.Map[str, Identity] = dataclasses.field(
+        default_factory=immutables.Map[str, Identity]
+    )
+    repeated_files: immutables.Map[str, frozenset[str]] = dataclasses.field(
+        default_factory=immutables.Map[str, frozenset[str]]
+    )
+    unseen: immutables.Map[str, None] = dataclasses.field(default_factory=immutables.Map[str, None])
+    runs: immutables.Map[str, _RunBucket] = dataclasses.field(
+        default_factory=immutables.Map[str, _RunBucket]
+    )
     # A superset of the code identities `runs` holds; `prune` rebuilds it exactly.
-    code_ids: frozenset[int] = frozenset()
-    # Retired filenames remain module origins after their obsolete source bytes are reclaimed.
-    origins: frozenset[str] = frozenset()
-    markers: Mapping[int, _ClassMarker] = dataclasses.field(default_factory=_empty_map)
-    active: Mapping[Identity, _Execution] = dataclasses.field(default_factory=_empty_map)
-    pins: Mapping[str, tuple[int, None, list[str], str]] = dataclasses.field(
-        default_factory=_empty_map
+    code_ids: immutables.Map[int, None] = dataclasses.field(
+        default_factory=immutables.Map[int, None]
     )
+    # Retired filenames remain module origins after their obsolete source bytes are reclaimed.
+    origins: immutables.Map[str, None] = dataclasses.field(
+        default_factory=immutables.Map[str, None]
+    )
+    markers: immutables.Map[int, _ClassMarker] = dataclasses.field(
+        default_factory=immutables.Map[int, _ClassMarker]
+    )
+    # The addresses of the markers compiled from each captured filename and resolved path, so a
+    # declared-file read probes only the markers of the files it selects.
+    marker_files: immutables.Map[str, immutables.Map[int, None]] = dataclasses.field(
+        default_factory=immutables.Map[str, immutables.Map[int, None]]
+    )
+    active: immutables.Map[Identity, _Execution] = dataclasses.field(
+        default_factory=immutables.Map[Identity, _Execution]
+    )
+    # Each module object's active real invocations; a borrowed delegation adds none.
+    active_modules: immutables.Map[int, int] = dataclasses.field(
+        default_factory=immutables.Map[int, int]
+    )
+    pins: immutables.Map[str, _PinEntry] = dataclasses.field(
+        default_factory=immutables.Map[str, _PinEntry]
+    )
+    # The retirement queue: its slots by position from `head` to `tail`, and each item's position.
+    slots: immutables.Map[int, _Slot] = dataclasses.field(
+        default_factory=immutables.Map[int, _Slot]
+    )
+    positions: immutables.Map[_SlotKey, int] = dataclasses.field(
+        default_factory=immutables.Map[_SlotKey, int]
+    )
+    head: int = 0
+    tail: int = 0
+    # The items each owner's latest two claims added, newest first. They retire ahead of the
+    # queue when that owner claims or finishes an execution again.
+    recent: immutables.Map[Identity, tuple[tuple[_SlotKey, ...], ...]] = dataclasses.field(
+        default_factory=immutables.Map[Identity, tuple[tuple[_SlotKey, ...], ...]]
+    )
+    # The serial the next recorded run takes.
+    serial: int = 0
     coordinator: tuple[str, Mapping[str, str]] | None = None
     sent_token: str | None = None
     revision: Identity = dataclasses.field(default_factory=Identity)
@@ -329,10 +428,12 @@ def _publish(base: _Publication, payload: _Payload) -> bool:
 class _Update:
     state: _Payload
     candidate: _Payload | None = None
+    # The filenames whose desired linecache pin the candidate changes.
+    pins: list[str] = dataclasses.field(default_factory=list[str])
 
 
 def _update() -> Iterator[_Update]:
-    """Rebase preparation until publication wins, then reconcile changed linecache pins."""
+    """Rebase preparation until publication wins, then reconcile the pins it changed."""
     while True:
         base = _tail()
         change = _Update(base.payload)
@@ -341,8 +442,11 @@ def _update() -> Iterator[_Update]:
         if candidate is None:
             return
         if _publish(base, candidate):
-            if candidate.pins is not base.payload.pins:
-                _reconcile_pins(base.payload.pins)
+            # Advance to the winner now, so the displaced payload's last references, such as a
+            # replaced module object, go when this operation returns rather than at a later read.
+            _tail()
+            if change.pins:
+                _reconcile_pins(base.payload.pins, change.pins)
             return
 
 
@@ -355,8 +459,24 @@ def _mapping[K, V](value: dict[K, V]) -> Mapping[K, V]:
     return types.MappingProxyType(value)
 
 
-def _authority(state: _Payload, **changes: Any) -> _Payload:
-    return dataclasses.replace(state, revision=Identity(), **changes)
+def _authority(
+    state: _Payload,
+    roots: _EvidenceRoots | None = None,
+    *,
+    priority: tuple[tuple[_SlotKey, ...], ...] = (),
+    extra: int = 0,
+    **changes: Any,
+) -> _Payload:
+    """A new source-authority revision after its bounded share of retirement work: the items
+    of `priority`, with `extra` steps beyond their fixed allowance, then the oldest slots."""
+    candidate = dataclasses.replace(state, revision=Identity(), **changes)
+    work = _evidence_roots(candidate) if roots is None else roots
+    if priority:
+        work.budget = _PRIORITY_STEPS + extra
+        _retire_recent(work, candidate, priority)
+    work.budget = _SERVICE_STEPS
+    _retire_oldest(work, candidate)
+    return _with_roots(candidate, work)
 
 
 # The unreadable modules whose reason this process has logged (`check_stage`).
@@ -441,19 +561,18 @@ def _owner_for(state: _Payload, module: types.ModuleType) -> _Owner:
     return _resident_owner(state, module) or _Owner(Identity())
 
 
-def _record_reexecuted_files(state: _Payload, owner: _Owner) -> Mapping[str, frozenset[str]]:
+def _record_reexecuted_files(state: _Payload, owner: _Owner) -> immutables.Map[str, frozenset[str]]:
     """Keep repeated-execution facts after the owner's source and runtime evidence retire."""
+    facts = state.repeated_files
     if owner.executions <= 1 or not owner.modules:
-        return state.repeated_files
-    changed: dict[str, frozenset[str]] | None = None
+        return facts
     for path in owner.files:
-        names = state.repeated_files.get(path)
-        if names is not None and owner.modules.issubset(names):
-            continue
-        if changed is None:
-            changed = dict(state.repeated_files)
-        changed[path] = owner.modules if names is None else names | owner.modules
-    return state.repeated_files if changed is None else _mapping(changed)
+        names = facts.get(path)
+        if names is None:
+            facts = facts.set(path, owner.modules)
+        elif not owner.modules.issubset(names):
+            facts = facts.set(path, names | owner.modules)
+    return facts
 
 
 def _delegates(module: types.ModuleType, code: types.CodeType | None) -> bool:
@@ -482,7 +601,8 @@ def execution(
     delegation: Identity | None = None,
 ) -> Iterator[Identity]:
     """Reserve a loader invocation before source preparation can reenter it."""
-    handle = Identity()
+    fresh = Identity()
+    handle = fresh
     borrowed = False
     for change in _update():
         state = change.state
@@ -500,17 +620,18 @@ def execution(
             and not parent.reserved
             and (delegation is not None or _delegates(module, parent.delegate_code))
         )
-        active = dict(state.active)
         if borrowed:
             assert parent is not None and parent_handle is not None
             handle = parent_handle
-            active[handle] = parent._replace(
+            delegated = parent._replace(
                 reserved=executor, loader_id=id(loader), delegate_code=delegate_code
             )
-            candidate = _authority(state, active=_mapping(active))
+            candidate = _authority(state, active=state.active.set(handle, delegated))
         else:
+            # A retry that no longer borrows records its own invocation, never its parent's.
+            handle = fresh
             owner = _owner_for(state, module)
-            overlap = any(value.module_id == id(module) for value in active.values())
+            running = state.active_modules.get(id(module), 0)
             # A run before Pivot saw this object counts once: a first run `_verified_source`
             # accepted, or one the namespace's `__builtins__` key shows. `exec` adds that key to
             # globals that lack it, and `module_from_spec` leaves it out: a probe through
@@ -520,23 +641,19 @@ def execution(
             initial_execution = int(
                 owner.executions == 0 and (owner.verified or "__builtins__" in namespace)
             )
+            reference = weakref.ref(module)
             owner = owner._replace(
                 executions=owner.executions + 1 + initial_execution,
                 completed=owner.completed + initial_execution,
-                poisoned=owner.poisoned or overlap,
+                poisoned=owner.poisoned or running > 0,
                 failed=False,
                 unreadable=False,
+                module=reference,
             )
-            owners = dict(state.owners)
-            owners[id(module)] = owner
-            owner_refs = dict(state.owner_refs)
-            owner_refs[id(module)] = weakref.ref(module)
-            history = dict(state.history)
-            history[owner.identity] = owner
-            active[handle] = _Execution(
+            invocation = _Execution(
                 owner.identity,
                 id(module),
-                weakref.ref(module),
+                reference,
                 id(vars(module).get("__spec__")),
                 threading.get_ident(),
                 os.getpid(),
@@ -546,10 +663,11 @@ def execution(
             )
             candidate = _authority(
                 state,
-                active=_mapping(active),
-                owners=_mapping(owners),
-                owner_refs=_mapping(owner_refs),
-                history=_mapping(history),
+                active=state.active.set(handle, invocation),
+                active_modules=state.active_modules.set(id(module), running + 1),
+                owners=state.owners.set(id(module), owner),
+                owner_refs=state.owner_refs.set(id(module), reference),
+                history=state.history.set(owner.identity, owner),
                 repeated_files=_record_reexecuted_files(state, owner),
             )
         change.candidate = candidate
@@ -572,23 +690,32 @@ def _finish_execution(handle: Identity, *, failed: bool, retire: bool) -> None:
         current = state.active.get(handle)
         if current is None:
             return
-        active = dict(state.active)
-        if retire:
-            del active[handle]
-        else:
-            active[handle] = current._replace(failed=current.failed or failed)
-        owners = dict(state.owners)
-        history = dict(state.history)
-        if retire:
-            owner = history[current.owner]
-            owner = owner._replace(completed=owner.completed + 1, failed=owner.failed or failed)
-            history[current.owner] = owner
-            if (
-                resident := owners.get(current.module_id)
-            ) is not None and resident.identity is owner.identity:
-                owners[current.module_id] = owner
+        if not retire:
+            change.candidate = _authority(
+                state,
+                active=state.active.set(handle, current._replace(failed=current.failed or failed)),
+            )
+            continue
+        owner = state.history[current.owner]
+        owner = owner._replace(completed=owner.completed + 1, failed=owner.failed or failed)
+        owners = state.owners
+        if (
+            resident := owners.get(current.module_id)
+        ) is not None and resident.identity is owner.identity:
+            owners = owners.set(current.module_id, owner)
+        running = state.active_modules.get(current.module_id, 0)
+        active_modules = state.active_modules
+        if running > 1:
+            active_modules = active_modules.set(current.module_id, running - 1)
+        elif running == 1:
+            active_modules = active_modules.delete(current.module_id)
         change.candidate = _authority(
-            state, active=_mapping(active), owners=_mapping(owners), history=_mapping(history)
+            state,
+            priority=state.recent.get(current.owner, ()),
+            active=state.active.delete(handle),
+            active_modules=active_modules,
+            owners=owners,
+            history=state.history.set(current.owner, owner),
         )
 
 
@@ -635,9 +762,9 @@ def take_compile_ticket(loader: object) -> bool:
             or active.thread != threading.get_ident()
         ):
             return False
-        executions = dict(state.active)
-        executions[ticket[0]] = active._replace(compilation_claimed=True)
-        change.candidate = _authority(state, active=_mapping(executions))
+        change.candidate = _authority(
+            state, active=state.active.set(ticket[0], active._replace(compilation_claimed=True))
+        )
     return True
 
 
@@ -731,40 +858,49 @@ def _note_fork() -> None:
     current = threading.get_ident()
     for change in _update():
         state = change.state
-        active = {
+        scopes = _scopes.get()
+        continued = {
             handle: value._replace(pid=os.getpid())
             for handle, value in state.active.items()
-            if value.thread == current and handle in _scopes.get()
+            if value.thread == current and handle in scopes
         }
+        running = dict[int, int]()
+        for value in continued.values():
+            running[value.module_id] = running.get(value.module_id, 0) + 1
         abandoned = {value.owner for value in state.active.values()} - {
-            value.owner for value in active.values()
+            value.owner for value in continued.values()
         }
-        history = dict(state.history)
+        history = state.history
         for identity in abandoned:
-            history[identity] = history[identity]._replace(poisoned=True)
-        owners = {
-            key: history[value.identity] if value.identity in history else value
-            for key, value in state.owners.items()
-        }
-        modules = dict(state.by_module)
+            history = history.set(identity, history[identity]._replace(poisoned=True))
+        owners = immutables.Map[int, _Owner](
+            {key: history.get(value.identity, value) for key, value in state.owners.items()}
+        )
+        modules = state.by_module
         for name, module in state.objects.items():
             owner = owners.get(id(module))
             if owner is not None and owner.identity in abandoned and name in modules:
-                modules[name] = modules[name]._replace(data=None, digest=None, reason=_OVERLAP)
-        aliases = {key: modules.get(value.module, value) for key, value in state.by_file.items()}
-        pins = {
-            key: value
-            for key, value in state.pins.items()
-            if key in aliases and aliases[key].digest is not None
-        }
+                modules = modules.set(
+                    name, modules[name]._replace(data=None, digest=None, reason=_OVERLAP)
+                )
+        aliases = immutables.Map[str, _Loaded](
+            {key: modules.get(value.module, value) for key, value in state.by_file.items()}
+        )
+        pins = state.pins
+        for key in state.pins:
+            record = aliases.get(key)
+            if record is None or record.digest is None:
+                pins = pins.delete(key)
+                change.pins.append(key)
         change.candidate = _authority(
             state,
-            active=_mapping(active),
-            history=_mapping(history),
-            owners=_mapping(owners),
-            by_module=_mapping(modules),
-            by_file=_mapping(aliases),
-            pins=_mapping(pins),
+            active=immutables.Map[Identity, _Execution](continued),
+            active_modules=immutables.Map[int, int](running),
+            history=history,
+            owners=owners,
+            by_module=modules,
+            by_file=aliases,
+            pins=pins,
         )
 
 
@@ -981,7 +1117,8 @@ def _class_lines(run: _Run, owner: _Owner) -> frozenset[int]:
 
 
 def prune() -> None:
-    """Remove stale claims, rechecking ownership on every publication retry."""
+    """Remove stale claims and dead evidence, rechecking ownership on every publication retry.
+    The kept runs and markers get their indexes and retirement queue rebuilt in one candidate."""
     for change in _update():
         state = change.state
         stale = set[str]()
@@ -995,7 +1132,15 @@ def prune() -> None:
                 else filename is None or os.path.realpath(filename) != loaded.path
             ):
                 stale.add(name)
-        modules = {name: value for name, value in state.by_module.items() if name not in stale}
+        modules = state.by_module.mutate()
+        claims = state.claims.mutate()
+        unseen = state.unseen.mutate()
+        for name in stale:
+            del modules[name]
+            if name in state.claims:
+                del claims[name]
+            if name in state.unseen:
+                del unseen[name]
         objects = {
             name: value
             for name, value in state.objects.items()
@@ -1003,52 +1148,77 @@ def prune() -> None:
         }
         aliases = {key: value for key, value in state.by_file.items() if value.module not in stale}
         pins = {key: value for key, value in state.pins.items() if key in aliases}
+        change.pins.extend(key for key in state.pins if key not in pins)
         owner_refs = {key: ref for key, ref in state.owner_refs.items() if ref() is not None}
         owners = {key: value for key, value in state.owners.items() if key in owner_refs}
         resident_ids = {id(module) for module in sys.modules.copy().values()}
         resident_owners = {
             owner.identity: owner for key, owner in owners.items() if key in resident_ids
         }
-        runs = dict[str, tuple[_Run, ...]]()
-        for path, group in state.runs.items():
-            retained = list[_Run]()
-            for run in group:
+        runs = dict[str, _RunBucket]()
+        code_ids = immutables.Map[int, None]().mutate()
+        for path, bucket in state.runs.items():
+            retained = dict[int, _Run]()
+            for serial, run in bucket.runs.items():
                 codes = {key: ref for key, ref in run.codes.items() if ref() is not None}
                 classes = {key: ref for key, ref in run.classes.items() if ref() is not None}
                 owner = resident_owners.get(run.owner)
                 if codes or classes or (owner is not None and _class_lines(run, owner)):
-                    retained.append(run._replace(codes=_mapping(codes), classes=_mapping(classes)))
+                    retained[serial] = run._replace(
+                        codes=_mapping(codes),
+                        classes=_mapping(classes),
+                        refs=(*codes.values(), *classes.values()),
+                    )
+                    for code_id in codes:
+                        code_ids[code_id] = None
             if retained:
-                runs[path] = tuple(retained)
-        code_ids = frozenset[int]().union(*(run.codes for group in runs.values() for run in group))
+                runs[path] = _indexed_bucket(retained)
         markers = {
             key: entry for key, entry in state.markers.items() if sys.getrefcount(entry.marker) > 2
         }
         used_owners = (
             {value.identity for value in owners.values()}
-            | {run.owner for group in runs.values() for run in group}
+            | {run.owner for bucket in runs.values() for run in bucket}
             | {entry.owner for entry in markers.values()}
             | {active.owner for active in state.active.values()}
         )
         history = {key: value for key, value in state.history.items() if key in used_owners}
-        candidate = _authority(
-            state,
-            by_module=_mapping(modules),
-            objects=_mapping(objects),
-            by_file=_mapping(aliases),
-            pins=_mapping(pins),
-            runs=_mapping(runs),
-            code_ids=code_ids,
-            markers=_mapping(markers),
-            unseen=state.unseen - stale,
-            owner_refs=_mapping(owner_refs),
-            owners=_mapping(owners),
-            history=_mapping(history),
-            claims=_mapping(
-                {key: value for key, value in state.claims.items() if key not in stale}
-            ),
+        work = _EvidenceRoots(
+            immutables.Map[str, _RunBucket](runs),
+            code_ids.finish(),
+            immutables.Map[int, _ClassMarker](markers),
+            immutables.Map[str, immutables.Map[int, None]](),
+            immutables.Map[int, _Slot](),
+            immutables.Map[_SlotKey, int](),
+            0,
+            0,
+            state.serial,
         )
-        change.candidate = candidate
+        for path, bucket in runs.items():
+            for serial in bucket.runs:
+                _enqueue(work, (path, serial))
+        for address, entry in markers.items():
+            _index_marker(work, address, entry.loaded)
+            _enqueue(work, (None, address))
+        change.candidate = _with_roots(
+            dataclasses.replace(
+                state,
+                revision=Identity(),
+                by_module=modules.finish(),
+                objects=immutables.Map[str, types.ModuleType](objects),
+                by_file=immutables.Map[str, _Loaded](aliases),
+                pins=immutables.Map[str, _PinEntry](pins),
+                owner_refs=immutables.Map[int, weakref.ReferenceType[types.ModuleType]](owner_refs),
+                owners=immutables.Map[int, _Owner](owners),
+                history=immutables.Map[Identity, _Owner](history),
+                claims=claims.finish(),
+                unseen=unseen.finish(),
+                recent=immutables.Map[Identity, tuple[tuple[_SlotKey, ...], ...]](
+                    {owner: groups for owner, groups in state.recent.items() if owner in history}
+                ),
+            ),
+            work,
+        )
     _worker_specs.clear()
     _confirmed.clear()
     _confirmed_held.clear()
@@ -1275,8 +1445,11 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
             owner = state.history.get(run.owner)
             if owner is None or not _ran_once(owner):
                 named.add(run.loaded.module)
-    for entry in state.markers.values():
-        if entry.loaded.path in file_paths or entry.loaded.filename in file_paths:
+        for address in state.marker_files.get(path, ()):
+            entry = state.markers.get(address)
+            # Only a live holder of the exact integer shows a run; an orphan entry shows none.
+            if entry is None or sys.getrefcount(entry.marker) <= 2:
+                continue
             runs_by_module.setdefault(entry.loaded.module, set()).add(entry.owner)
             owner = state.history.get(entry.owner)
             if owner is None or not _ran_once(owner):
@@ -1704,9 +1877,8 @@ def _claim_ignored_objects(ignored: list[tuple[str, types.ModuleType]]) -> None:
     """Remember ignored residents without granting source authority or allocating owners."""
     for change in _update():
         state = change.state
-        objects = dict(state.objects)
+        objects = state.objects
         replaced = dict[str, _Loaded]()
-        changed = False
         for name, module in ignored:
             if sys.modules.get(name) is not module or objects.get(name) is module:
                 continue
@@ -1714,34 +1886,39 @@ def _claim_ignored_objects(ignored: list[tuple[str, types.ModuleType]]) -> None:
                 continue
             if fingerprint.is_user_code(module) and _module_file(module) is not None:
                 continue
-            objects[name] = module
-            changed = True
-            if name in state.by_module:
-                replaced[name] = state.by_module[name]
-        if not changed:
+            objects = objects.set(name, module)
+            if (loaded := state.by_module.get(name)) is not None:
+                replaced[name] = loaded
+        if objects is state.objects:
             return
         if not replaced:
-            change.candidate = dataclasses.replace(state, objects=_mapping(objects))
+            change.candidate = dataclasses.replace(state, objects=objects)
             continue
-        modules = dict(state.by_module)
-        aliases = dict(state.by_file)
-        pins = dict(state.pins)
-        claims = dict(state.claims)
+        modules = state.by_module
+        aliases = state.by_file
+        pins = state.pins
+        claims = state.claims
+        unseen = state.unseen
         for name, loaded in replaced.items():
-            del modules[name]
-            claims.pop(name, None)
+            modules = modules.delete(name)
+            if name in claims:
+                claims = claims.delete(name)
+            if name in unseen:
+                unseen = unseen.delete(name)
             for key in (loaded.filename, loaded.path):
                 if aliases.get(key) is loaded:
-                    del aliases[key]
-                    pins.pop(key, None)
+                    aliases = aliases.delete(key)
+                    if key in pins:
+                        pins = pins.delete(key)
+                        change.pins.append(key)
         change.candidate = _authority(
             state,
-            objects=_mapping(objects),
-            by_module=_mapping(modules),
-            by_file=_mapping(aliases),
-            pins=_mapping(pins),
-            claims=_mapping(claims),
-            unseen=state.unseen.difference(replaced),
+            objects=objects,
+            by_module=modules,
+            by_file=aliases,
+            pins=pins,
+            claims=claims,
+            unseen=unseen,
         )
 
 
@@ -1755,29 +1932,27 @@ def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> 
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
         if filename is None or os.path.realpath(filename) != transfer.path:
             return
-        objects = dict(state.objects)
-        objects[name] = module
-        owners = dict(state.owners)
         owner = _owner_for(state, module)
         if owner.executions == 0:
             owner = owner._replace(executions=1)
+        reference = weakref.ref(module)
+        # A claim aliases a record only at its captured filename and resolved path.
+        aliases = {
+            key for key in (transfer.filename, transfer.path) if state.by_file.get(key) is transfer
+        }
         owner = owner._replace(
             files=owner.files
             | {transfer.filename, str(pathlib.Path(transfer.filename).absolute()), transfer.path}
-            | {path for path, loaded in state.by_file.items() if loaded is transfer},
+            | aliases,
             modules=owner.modules | {transfer.module},
+            module=reference,
         )
-        owners[id(module)] = owner
-        history = dict(state.history)
-        history[owner.identity] = owner
-        owner_refs = dict(state.owner_refs)
-        owner_refs[id(module)] = weakref.ref(module)
         change.candidate = _authority(
             state,
-            objects=_mapping(objects),
-            owners=_mapping(owners),
-            owner_refs=_mapping(owner_refs),
-            history=_mapping(history),
+            objects=state.objects.set(name, module),
+            owners=state.owners.set(id(module), owner),
+            owner_refs=state.owner_refs.set(id(module), reference),
+            history=state.history.set(owner.identity, owner),
             repeated_files=_record_reexecuted_files(state, owner),
         )
 
@@ -1891,56 +2066,291 @@ _CLAIM_POLICIES = {
 }
 
 
-def _append_run(
-    runs: dict[str, tuple[_Run, ...]],
-    key: str,
-    run: _Run,
-    *,
-    owners: Mapping[int, _Owner],
-    owner_refs: Mapping[int, weakref.ReferenceType[types.ModuleType]],
-    history: Mapping[Identity, _Owner],
+# Retirement steps each source-authority publication spends on the oldest scheduled items: one
+# per slot it serves, empty or not, and one per dead weak reference it crosses.
+_SERVICE_STEPS = 8
+# Steps a claim or a finished execution first spends on its owner's latest runs and markers, so
+# a module reloaded without prune releases what its new execution replaced.
+_PRIORITY_STEPS = 16
+# Further priority steps a claim earns for each weak reference and marker it records.
+_EVIDENCE_STEPS = 4
+
+
+@dataclasses.dataclass(slots=True)
+class _EvidenceRoots:
+    """The run, marker and retirement roots one attempt changes; never published itself."""
+
+    runs: immutables.Map[str, _RunBucket]
+    code_ids: immutables.Map[int, None]
+    markers: immutables.Map[int, _ClassMarker]
+    marker_files: immutables.Map[str, immutables.Map[int, None]]
+    slots: immutables.Map[int, _Slot]
+    positions: immutables.Map[_SlotKey, int]
+    head: int
+    tail: int
+    serial: int
+    budget: int = 0
+
+
+def _evidence_roots(state: _Payload) -> _EvidenceRoots:
+    return _EvidenceRoots(
+        state.runs,
+        state.code_ids,
+        state.markers,
+        state.marker_files,
+        state.slots,
+        state.positions,
+        state.head,
+        state.tail,
+        state.serial,
+    )
+
+
+def _with_roots(state: _Payload, work: _EvidenceRoots) -> _Payload:
+    return dataclasses.replace(
+        state,
+        runs=work.runs,
+        code_ids=work.code_ids,
+        markers=work.markers,
+        marker_files=work.marker_files,
+        slots=work.slots,
+        positions=work.positions,
+        head=work.head,
+        tail=work.tail,
+        serial=work.serial,
+    )
+
+
+def _enqueue(work: _EvidenceRoots, key: _SlotKey) -> None:
+    if key not in work.positions:
+        work.slots = work.slots.set(work.tail, _Slot(key))
+        work.positions = work.positions.set(key, work.tail)
+        work.tail += 1
+
+
+def _retire_recent(
+    work: _EvidenceRoots, state: _Payload, groups: tuple[tuple[_SlotKey, ...], ...]
 ) -> None:
-    """Compact dead runs at `key` into byte-free tombstones and append `run`."""
-    group = runs.get(key, ())
-    compacted = list[_Run]()
-    alive_owners: set[Identity] | None = None
-    seen_tombstones = set[tuple[Identity, str | None, bool]]()
-    for item in group:
-        keep_bytes = any(ref() is not None for ref in item.codes.values()) or any(
-            ref() is not None for ref in item.classes.values()
-        )
-        if not keep_bytes:
-            item_owner = history.get(item.owner)
-            if item_owner is not None:
-                if alive_owners is None:
-                    alive_owners = {
-                        value.identity
-                        for obj_id, value in owners.items()
-                        if (ref := owner_refs.get(obj_id)) is not None and ref() is not None
-                    }
-                if item.owner in alive_owners and (
-                    (item.initial and item_owner.executions == 0)
-                    or (not item.initial and bool(item.shared_lines) and item_owner.executions == 1)
-                ):
-                    keep_bytes = True
-        if keep_bytes:
-            compacted.append(item)
+    """Advance an owner's latest items where they wait in the queue, while budget remains."""
+    for group in groups:
+        for key in group:
+            if work.budget <= 0:
+                return
+            position = work.positions.get(key)
+            if position is None:
+                continue
+            slot = work.slots[position]
+            kept = _retire_one(work, state, slot)
+            if kept is None:
+                work.slots = work.slots.delete(position)
+                work.positions = work.positions.delete(key)
+            elif kept is not slot:
+                work.slots = work.slots.set(position, kept)
+
+
+def _retire_oldest(work: _EvidenceRoots, state: _Payload) -> None:
+    """Advance each slot from the head once while budget remains: a kept item moves to the
+    tail, and an empty slot a retired priority item left costs a step."""
+    end = work.tail
+    while work.budget > 0 and work.head < end:
+        position = work.head
+        work.head += 1
+        slot = work.slots.get(position)
+        if slot is None:
+            work.budget -= 1
             continue
-        tombstone_key = (item.owner, item.loaded.digest, item.initial)
-        if tombstone_key in seen_tombstones:
+        work.slots = work.slots.delete(position)
+        kept = _retire_one(work, state, slot)
+        if kept is None:
+            work.positions = work.positions.delete(slot.key)
             continue
-        seen_tombstones.add(tombstone_key)
-        compacted.append(
-            item._replace(
-                loaded=item.loaded._replace(data=None),
-                codes=_empty_map(),
-                classes=_empty_map(),
-                lines=frozenset(),
-                shared_lines=frozenset(),
-            )
+        work.slots = work.slots.set(work.tail, kept)
+        work.positions = work.positions.set(kept.key, work.tail)
+        work.tail += 1
+
+
+def _retire_one(work: _EvidenceRoots, state: _Payload, slot: _Slot) -> _Slot | None:
+    """Spend budget on one scheduled item: the slot that keeps it, or None once it is gone.
+
+    A live marker or weak reference keeps its item. A run whose references all died becomes a
+    byte-free tombstone unless its owner in `state` still needs its class lines.
+    """
+    work.budget -= 1
+    file, item = slot.key
+    if file is None:
+        entry = work.markers.get(item)
+        if entry is None:
+            return None
+        # The entry holds one reference and the call's argument another; any more is a holder.
+        if sys.getrefcount(entry.marker) > 2:
+            return slot
+        work.markers = work.markers.delete(item)
+        _unindex_marker(work, item, entry.loaded)
+        return None
+    bucket = work.runs.get(file)
+    run = None if bucket is None else bucket.runs.get(item)
+    if bucket is None or run is None or run.loaded.data is None:
+        return None
+    cursor = slot.cursor
+    # A dead weak reference stays dead: a later step resumes at the first one still live.
+    while cursor < len(run.refs) and run.refs[cursor]() is None and work.budget > 0:
+        work.budget -= 1
+        cursor += 1
+    if cursor == len(run.refs) and not _keeps_bytes(state, run):
+        work.runs = work.runs.set(file, _tombstoned(bucket, item, run))
+        return None
+    return slot if cursor == slot.cursor else slot._replace(cursor=cursor)
+
+
+def _keeps_bytes(state: _Payload, run: _Run) -> bool:
+    """Whether a run whose code and classes died still proves its live owner's class lines."""
+    owner = state.history.get(run.owner)
+    if owner is None or owner.module is None:
+        return False
+    proves = (
+        owner.executions == 0 if run.initial else bool(run.shared_lines) and owner.executions == 1
+    )
+    module = owner.module() if proves else None
+    resident = None if module is None else _resident_owner(state, module)
+    return resident is not None and resident.identity is run.owner
+
+
+def _tombstoned(bucket: _RunBucket, serial: int, run: _Run) -> _RunBucket:
+    """`bucket` with `run` replaced by a byte-free tombstone, or dropped beside an equal one."""
+    key = (run.owner, run.loaded.digest, run.initial)
+    compiled = bucket.compiled
+    if run.root is not None and compiled.get((run.owner, run.root)) == serial:
+        compiled = compiled.delete((run.owner, run.root))
+    equal = bucket.tombstones.get(key)
+    if equal is not None:
+        declared = bucket.declared
+        if declared.get(key) == serial:
+            declared = declared.set(key, equal)
+        return dataclasses.replace(
+            bucket, runs=bucket.runs.delete(serial), compiled=compiled, declared=declared
         )
-    compacted.append(run)
-    runs[key] = tuple(compacted)
+    tombstone = run._replace(
+        loaded=run.loaded._replace(data=None),
+        codes=_empty_map(),
+        classes=_empty_map(),
+        lines=frozenset(),
+        shared_lines=frozenset(),
+        refs=(),
+    )
+    return dataclasses.replace(
+        bucket,
+        runs=bucket.runs.set(serial, tombstone),
+        compiled=compiled,
+        tombstones=bucket.tombstones.set(key, serial),
+    )
+
+
+def _index_marker(work: _EvidenceRoots, address: int, loaded: _Loaded) -> None:
+    for name in dict.fromkeys((loaded.filename, loaded.path)):
+        addresses = work.marker_files.get(name, immutables.Map[int, None]())
+        work.marker_files = work.marker_files.set(name, addresses.set(address, None))
+
+
+def _unindex_marker(work: _EvidenceRoots, address: int, loaded: _Loaded) -> None:
+    for name in dict.fromkeys((loaded.filename, loaded.path)):
+        addresses = work.marker_files.get(name)
+        if addresses is None or address not in addresses:
+            continue
+        addresses = addresses.delete(address)
+        work.marker_files = (
+            work.marker_files.set(name, addresses) if addresses else work.marker_files.delete(name)
+        )
+
+
+def _indexed_bucket(runs: dict[int, _Run]) -> _RunBucket:
+    """A bucket of the runs `prune` kept, its point indexes rebuilt from them."""
+    compiled = dict[tuple[Identity, int], int]()
+    declared = dict[_RunKey, int]()
+    tombstones = dict[_RunKey, int]()
+    for serial, run in runs.items():
+        key = (run.owner, run.loaded.digest, run.initial)
+        declared.setdefault(key, serial)
+        if run.loaded.data is None:
+            tombstones.setdefault(key, serial)
+        elif run.root is not None and run.root in run.codes:
+            compiled[run.owner, run.root] = serial
+    return _RunBucket(
+        immutables.Map[int, _Run](runs),
+        immutables.Map[tuple[Identity, int], int](compiled),
+        immutables.Map[_RunKey, int](declared),
+        immutables.Map[_RunKey, int](tombstones),
+    )
+
+
+def _append_run(
+    work: _EvidenceRoots, run: _Run, files: tuple[str, ...], code: types.CodeType | None
+) -> tuple[_SlotKey, ...]:
+    """Append `run` to each file's bucket that lacks it, and schedule its retirement there.
+
+    A bucket holds a prepared run of `code` already when it holds the owner's run of that live
+    final code, and a declaration run when it holds a run with the same owner, digest and
+    initial proof.
+    """
+    code_ids = work.code_ids
+    for code_id in run.codes:
+        if code_id not in code_ids:
+            code_ids = code_ids.set(code_id, None)
+    work.code_ids = code_ids
+    key = (run.owner, run.loaded.digest, run.initial)
+    added = list[_SlotKey]()
+    for file in files:
+        bucket = work.runs.get(file)
+        if bucket is None:
+            bucket = _RunBucket()
+        elif code is None:
+            if key in bucket.declared:
+                continue
+        else:
+            held = bucket.compiled.get((run.owner, id(code)))
+            previous = None if held is None else bucket.runs.get(held)
+            reference = None if previous is None else previous.codes.get(id(code))
+            if reference is not None and reference() is code:
+                continue
+        compiled = bucket.compiled
+        if code is not None:
+            compiled = compiled.set((run.owner, id(code)), work.serial)
+        declared = bucket.declared
+        if key not in declared:
+            declared = declared.set(key, work.serial)
+        work.runs = work.runs.set(
+            file,
+            _RunBucket(bucket.runs.set(work.serial, run), compiled, declared, bucket.tombstones),
+        )
+        slot: _SlotKey = (file, work.serial)
+        _enqueue(work, slot)
+        added.append(slot)
+    if added:
+        work.serial += 1
+    return tuple(added)
+
+
+def _register_markers(
+    work: _EvidenceRoots, prepared: PreparedCode, owner: Identity
+) -> tuple[_SlotKey, ...]:
+    """Record one shared entry per fresh class marker, indexed by the files it was compiled from,
+    and schedule the retirement of each entry it adds."""
+    added = list[_SlotKey]()
+    for constant in prepared.markers:
+        address = id(constant.marker)
+        held = work.markers.get(address)
+        # A second claim of the same compilation keeps its entry: a copy would hold the integer.
+        if held is not None and held.loaded is prepared.loaded and held.owner is owner:
+            continue
+        if held is not None:
+            _unindex_marker(work, address, held.loaded)
+        work.markers = work.markers.set(
+            address, _ClassMarker(constant.marker, prepared.loaded, owner, constant.original)
+        )
+        _index_marker(work, address, prepared.loaded)
+        slot: _SlotKey = (None, address)
+        _enqueue(work, slot)
+        added.append(slot)
+    return tuple(added)
 
 
 def _claim(
@@ -1968,6 +2378,16 @@ def _claim(
     claim = Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
     recorded_files = {loaded.filename, str(pathlib.Path(loaded.filename).absolute()), loaded.path}
+    run_files = tuple(dict.fromkeys((loaded.filename, loaded.path)))
+    refs: _Evidence = ()
+    marker_lines = frozenset[int]()
+    if prepared is not None:
+        refs = (*prepared.codes.values(),)
+        marker_lines = frozenset(item.original for item in prepared.markers)
+    elif declarations is not None:
+        refs = (*declarations[0].values(), *declarations[1].values())
+    # The retirement work a claim may add for its owner's earlier items grows with what it records.
+    extra = _EVIDENCE_STEPS * (len(refs) + (0 if prepared is None else len(prepared.markers)))
     for change in _update():
         state = change.state
         resident = sys.modules.get(name)
@@ -2009,72 +2429,43 @@ def _claim(
             verdict = loaded._replace(data=None, digest=None, reason=_OVERLAP)
         elif owner.failed:
             verdict = loaded._replace(data=None, digest=None, reason=_FAILED_EXECUTION)
-        history = dict(state.history)
         updates = dict[str, Any]()
-        if not new_origins.issubset(state.origins):
-            updates["origins"] = state.origins | new_origins
-        owners: Mapping[int, _Owner] = state.owners
-        owner_refs: Mapping[int, weakref.ReferenceType[types.ModuleType]] = state.owner_refs
+        origins = state.origins
+        for origin in new_origins:
+            if origin not in origins:
+                origins = origins.set(origin, None)
+        if origins is not state.origins:
+            updates["origins"] = origins
         if module is not None:
-            next_owners = dict(state.owners)
             if active is None and policy.claims:
                 initial_execution = int(owner.verified and owner.executions == 0)
                 owner = owner._replace(
                     executions=owner.executions + 1 + initial_execution,
                     completed=owner.completed + 1 + initial_execution,
                 )
-            next_owners[id(module)] = owner
-            owners = _mapping(next_owners)
-            updates["owners"] = owners
-            next_owner_refs = dict(state.owner_refs)
-            next_owner_refs[id(module)] = weakref.ref(module)
-            owner_refs = _mapping(next_owner_refs)
-            updates["owner_refs"] = owner_refs
-        history[owner.identity] = owner
-        updates["history"] = _mapping(history)
+            reference = weakref.ref(module)
+            owner = owner._replace(module=reference)
+            updates["owners"] = state.owners.set(id(module), owner)
+            updates["owner_refs"] = state.owner_refs.set(id(module), reference)
+        updates["history"] = state.history.set(owner.identity, owner)
         updates["repeated_files"] = _record_reexecuted_files(state, owner)
+        roots = _evidence_roots(state)
+        added: tuple[_SlotKey, ...] = ()
         if prepared is not None:
-            runs = dict(state.runs)
-            updates["runs"] = _mapping(runs)
-            markers = {
-                key: entry
-                for key, entry in state.markers.items()
-                if sys.getrefcount(entry.marker) > 2
-            }
-            updates["markers"] = _mapping(markers)
             run = _Run(
                 prepared.loaded,
                 owner.identity,
                 prepared.codes,
                 _empty_map(),
                 namespace_id=None if module is None else id(fingerprint.module_namespace(module)),
-                lines=frozenset(item.original for item in prepared.markers),
+                lines=marker_lines,
                 shared_lines=prepared.shared_lines,
+                refs=refs,
+                root=id(prepared.code),
             )
-            updates["code_ids"] = state.code_ids.union(run.codes)
-            for filename in dict.fromkeys((loaded.filename, loaded.path)):
-                group = runs.get(filename, ())
-                if not any(
-                    item.owner is run.owner
-                    and (reference := item.codes.get(id(prepared.code))) is not None
-                    and reference() is prepared.code
-                    for item in group
-                ):
-                    _append_run(
-                        runs,
-                        filename,
-                        run,
-                        owners=owners,
-                        owner_refs=owner_refs,
-                        history=history,
-                    )
-            for constant in prepared.markers:
-                markers[id(constant.marker)] = _ClassMarker(
-                    constant.marker, prepared.loaded, owner.identity, constant.original
-                )
+            added = _append_run(roots, run, run_files, prepared.code)
+            added += _register_markers(roots, prepared, owner.identity)
         elif declarations is not None and owner.executions <= 1:
-            runs = dict(state.runs)
-            updates["runs"] = _mapping(runs)
             run = _Run(
                 loaded,
                 owner.identity,
@@ -2082,66 +2473,60 @@ def _claim(
                 initial=policy.verifies,
                 namespace_id=None if module is None else id(fingerprint.module_namespace(module)),
                 lines=class_lines,
+                refs=refs,
             )
-            updates["code_ids"] = state.code_ids.union(run.codes)
-            for filename in dict.fromkeys((loaded.filename, loaded.path)):
-                group = runs.get(filename, ())
-                if not any(
-                    item.owner is run.owner
-                    and item.loaded.digest == loaded.digest
-                    and item.initial == run.initial
-                    for item in group
-                ):
-                    _append_run(
-                        runs,
-                        filename,
-                        run,
-                        owners=owners,
-                        owner_refs=owner_refs,
-                        history=history,
-                    )
+            added = _append_run(roots, run, run_files, None)
         # Escaped code can outlive its module's name; never overwrite the replacement's claim.
         if policy.writes_bulk and (
             module is None or resident is module or not _is_real_module(resident)
         ):
-            modules = dict(state.by_module)
-            objects = dict(state.objects)
-            aliases = dict(state.by_file)
-            pins = dict(state.pins)
-            claims = dict(state.claims)
-            unseen = state.unseen
-            previous = modules.get(name)
+            aliases = state.by_file
+            pins = state.pins
+            previous = state.by_module.get(name)
             if previous is not None:
                 for key in (previous.filename, previous.path):
                     if aliases.get(key) is previous:
-                        del aliases[key]
-                        pins.pop(key, None)
-            modules[name] = verdict
-            if module is not None and resident is module:
-                objects[name] = module
-            else:
-                objects.pop(name, None)
+                        aliases = aliases.delete(key)
+                        if key in pins:
+                            pins = pins.delete(key)
+                            change.pins.append(key)
             for key in (loaded.filename, loaded.path):
-                aliases[key] = verdict
-                pins.pop(key, None)
-            unseen = unseen | {name} if policy.marks_unseen else unseen - {name}
-            if policy.claims:
-                claims[name] = claim
+                aliases = aliases.set(key, verdict)
+                if key in pins:
+                    pins = pins.delete(key)
+                    change.pins.append(key)
+            objects = state.objects
+            if module is not None and resident is module:
+                objects = objects.set(name, module)
+            elif name in objects:
+                objects = objects.delete(name)
+            unseen = state.unseen
+            if policy.marks_unseen:
+                if name not in unseen:
+                    unseen = unseen.set(name, None)
+            elif name in unseen:
+                unseen = unseen.delete(name)
             updates.update(
-                by_module=_mapping(modules),
-                objects=_mapping(objects),
-                by_file=_mapping(aliases),
-                pins=_mapping(pins),
-                claims=_mapping(claims),
+                by_module=state.by_module.set(name, verdict),
+                objects=objects,
+                by_file=aliases,
+                pins=pins,
                 unseen=unseen,
             )
+            if policy.claims:
+                updates["claims"] = state.claims.set(name, claim)
         if active is not None and handle is not None and policy.claims:
-            active_map = dict(state.active)
-            active_map[handle] = active._replace(
-                recorded=True, failed=active.failed or loaded.reason == _FAILED_EXECUTION
+            updates["active"] = state.active.set(
+                handle,
+                active._replace(
+                    recorded=True, failed=active.failed or loaded.reason == _FAILED_EXECUTION
+                ),
             )
-            updates["active"] = _mapping(active_map)
-        change.candidate = _authority(state, **updates)
+        priority = state.recent.get(owner.identity, ())
+        # Only an owner with a module object can claim or finish an execution again.
+        if added and module is not None:
+            updates["recent"] = state.recent.set(owner.identity, (added, *priority[:1]))
+        change.candidate = _authority(state, roots, priority=priority, extra=extra, **updates)
     return True
 
 
@@ -2380,18 +2765,25 @@ def _source_witness(
     # `state.code_ids` is a superset of the code identities in `state.runs`: a miss matches no run.
     if id(request.code) in state.code_ids:
         path = filename if filename in state.runs else os.path.realpath(filename)
-        for run in state.runs.get(path, ()):
-            reference = run.codes.get(id(request.code))
-            if (
-                reference is not None
-                and reference() is request.code
-                and (
-                    request.namespace is None
-                    or run.namespace_id is None
-                    or run.namespace_id == id(request.namespace)
-                )
-            ):
-                return _accepted(state, run.loaded, run.owner, initial=run.initial), None
+        # A bucket keeps no order: the lowest serial is the earliest run recorded with this code.
+        earliest: tuple[int, _Run] | None = None
+        if (bucket := state.runs.get(path)) is not None:
+            for serial, run in bucket.runs.items():
+                reference = run.codes.get(id(request.code))
+                if (
+                    reference is not None
+                    and reference() is request.code
+                    and (
+                        request.namespace is None
+                        or run.namespace_id is None
+                        or run.namespace_id == id(request.namespace)
+                    )
+                    and (earliest is None or serial < earliest[0])
+                ):
+                    earliest = serial, run
+        if earliest is not None:
+            run = earliest[1]
+            return _accepted(state, run.loaded, run.owner, initial=run.initial), None
     raw_name = None if request.namespace is None else _DICT_GET(request.namespace, "__name__")
     name = raw_name if type(raw_name) is str else "<unknown>"
     candidate = sys.modules.get(raw_name) if type(raw_name) is str else None
@@ -2624,26 +3016,28 @@ def _pin(loaded: _Loaded, lines: tuple[str, ...]) -> None:
             and len(previous[2]) == len(lines)
         ):
             if linecache.cache.get(loaded.filename) is not previous:
-                _reconcile_pins(state.pins)
+                _reconcile_pins(state.pins, (loaded.filename,))
             return
         entry = (len(loaded.data or b""), None, list(lines), loaded.filename)
-        pins = dict(state.pins)
-        pins[loaded.filename] = entry
-        change.candidate = dataclasses.replace(state, pins=_mapping(pins))
+        change.pins.append(loaded.filename)
+        change.candidate = dataclasses.replace(state, pins=state.pins.set(loaded.filename, entry))
 
 
-def _reconcile_pins(previous: Mapping[str, tuple[int, None, list[str], str]]) -> None:
-    while True:
-        state = _snapshot()
-        for filename, entry in previous.items():
-            if filename not in state.pins and linecache.cache.get(filename) is entry:
+def _reconcile_pins(previous: immutables.Map[str, _PinEntry], filenames: Iterable[str]) -> None:
+    """Give each of `filenames` its latest desired `linecache` pin, or remove the pin `previous`
+    owned there, rechecking after each write: a finalizer it runs can publish another pin."""
+    for filename in filenames:
+        owned = previous.get(filename)
+        while True:
+            desired = _snapshot().pins.get(filename)
+            if desired is not None:
+                if linecache.cache.get(filename) is not desired:
+                    linecache.cache[filename] = desired
+                owned = desired
+            elif owned is not None and linecache.cache.get(filename) is owned:
                 del linecache.cache[filename]
-        for filename, entry in state.pins.items():
-            linecache.cache[filename] = entry
-        current = _snapshot()
-        if current.pins is state.pins:
-            return
-        previous = state.pins
+            if _snapshot().pins.get(filename) is desired:
+                break
 
 
 def _hash(data: bytes) -> str:
