@@ -900,14 +900,15 @@ def record_unseen_modules() -> None:
     loaded it; `prune` forgets these records when the import session ends, so the next discovery
     judges the modules again.
     """
-    seen_objects = _snapshot().objects
+    state = _snapshot()
+    seen_objects = state.objects
     ignored = list[tuple[str, types.ModuleType]]()
     started = _process_start_ns()
     for name in list(sys.modules):
         module = sys.modules.get(name)
         if seen_objects.get(name) is module:
             continue
-        if not _is_real_module(module) or not _needs_record(name, module, _snapshot()):
+        if not _is_real_module(module) or not _needs_record(name, module, state):
             continue
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
         if filename is None:
@@ -926,6 +927,8 @@ def record_unseen_modules() -> None:
             module,
             kind=_ClaimKind.FALLBACK,
         )
+        state = _snapshot()
+        seen_objects = state.objects
     if ignored:
         _claim_ignored_objects(ignored)
 
@@ -2247,7 +2250,8 @@ def _library_code(module: types.ModuleType, name: str, code: types.CodeType) -> 
         and source_file is not None
         and _DICT_GET(metadata, "origin") == source_file
         and (
-            source_file == code.co_filename
+            code.co_filename == "<string>"
+            or source_file == code.co_filename
             or os.path.realpath(source_file) == os.path.realpath(code.co_filename)
         )
         or (

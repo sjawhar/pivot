@@ -2709,6 +2709,55 @@ def test_a_class_member_cannot_borrow_a_library_source_filename(
     _helper_assert_reuse(second.manifest, reusable=False)
 
 
+def test_replacing_a_library_class_method_reclassifies_without_a_source_revision(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert fingerprint.__file__ is not None
+    bridge = _helper_bridge(monkeypatch)
+    cls = type(
+        "Worker",
+        (),
+        {
+            "__module__": "collections",
+            "current": staticmethod(vars(collections.Counter)["total"]),
+        },
+    )
+    vars(bridge)["Worker"] = cls
+    library_method = vars(cls)["current"]
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"from reload_bridge import Worker\n\n\ndef stage():\n    return Worker().current({})\n",
+    )
+    assert loaded_source.source_witness(cls) is None
+    assert fingerprint.is_user_code(cls) is False
+    assert stage() == 0
+    before = _helper_fingerprint(stage)
+    assert not _helper_native_unreadable(before.manifest), before.manifest
+    _helper_assert_reuse(before.manifest, reusable=True)
+    revision = loaded_source.source_revision()
+    shape = tuple(len(vars(base)) for base in cls.__mro__)
+
+    _helper_replace_detached_staticmethod(bridge, "counter", "user", fingerprint.__file__)
+    assert loaded_source.source_revision() is revision
+    assert tuple(len(vars(base)) for base in cls.__mro__) == shape
+    assert stage() == "user"
+    assert fingerprint.is_user_code(cls) is True
+    after = _helper_fingerprint(stage)
+    assert after.manifest != before.manifest
+    assert _helper_native_unreadable(after.manifest) == {"<unknown>"}, after.manifest
+    _helper_assert_reuse(after.manifest, reusable=False)
+
+    monkeypatch.setattr(cls, "current", library_method)
+    assert loaded_source.source_revision() is revision
+    assert tuple(len(vars(base)) for base in cls.__mro__) == shape
+    assert stage() == 0
+    assert fingerprint.is_user_code(cls) is False
+    restored = _helper_fingerprint(stage)
+    assert restored.manifest == before.manifest
+    _helper_assert_reuse(restored.manifest, reusable=True)
+
+
 def test_library_wraps_decorated_user_helper_stays_user_and_tracks_edits(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

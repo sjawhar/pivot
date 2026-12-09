@@ -8421,8 +8421,8 @@ def is_user_source_module(module: object) -> bool:
 def _hashes_by_identity(cls: type[Any]) -> bool:
     """Whether hashing class `cls` or comparing it for equality runs no Python code: its
     metaclass keeps `type`'s identity `__hash__` and `__eq__`, read along the metaclass's real
-    MRO (`_class_mro`). Only such a class is a key of the weak caches (`is_user_code`,
-    `hash_function_ast`)."""
+    MRO (`_class_mro`). Only such a class is a key of the weak AST hash cache
+    (`hash_function_ast`)."""
     meta = type(cls)
     if meta is type:
         return True
