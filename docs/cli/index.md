@@ -81,8 +81,13 @@ All commands support:
   controls and markup through its own renderer).
   The invoked executable's name is escaped in usage, help and `Try '... --help'` hints too.
   Its actual name, command-line arguments and generated shell completion source stay unchanged.
-  Terminal log handlers receive escaped record copies and keep their own format and prefixes.
-  This covers every terminal stream handler and Python's `lastResort` handler.
+  A log line that a stream handler writes to the process's standard output or standard error is
+  escaped as it is written, and the record and its values stay unchanged. With a standard
+  `logging.Formatter` (or Pivot's own), each outside field is escaped and the handler keeps its
+  own format, prefixes and layout, on a terminal and a pipe alike. A custom formatter's text has
+  every control character escaped on a terminal, its own colours, tabs and line breaks included,
+  and prints as written on a pipe or a redirected file. This covers every stream handler on those
+  streams and Python's `lastResort` handler.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.
   Opaque stack strings and cached exception text are escaped as outside text.
@@ -1695,7 +1700,7 @@ ESC and Unicode layout controls — is returned verbatim.
 Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
 shell code, not display lines. Their source and command identities stay unchanged.
 During completion, warnings and logs on standard error or standard output use plain-CLI escaping
-in every thread. Terminal handlers receive escaped record copies and keep their own formats.
+in every thread. Terminal handlers keep their own formats, with the same escape as other commands.
 The console command keeps this protection through process exit.
 Embedded calls restore the previous diagnostic hooks, handler registrations and logger levels,
 including on failure. Nonterminal handlers keep their own formats and raw text.

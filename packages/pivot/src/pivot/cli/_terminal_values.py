@@ -1,238 +1,346 @@
 from __future__ import annotations
 
+import collections
 import collections.abc
-import contextvars
 import copy
-import functools
-import importlib.abc
-import importlib.machinery
-import itertools
+import logging
+import re
+import string
 import sys
-import threading
 import traceback
-import types
-import weakref
-from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast, override
+from typing import TYPE_CHECKING, Self, cast, override
 
 from pivot import display
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
-    from contextlib import AbstractContextManager
-    from types import ModuleType, TracebackType
-    from typing import SupportsFloat, SupportsIndex, SupportsInt
-
-    from rich.console import Group, RenderableType
-    from rich.pretty import Node
-    from rich.syntax import Syntax
-    from rich.traceback import (
-        Stack,
-        Trace,
-        Traceback,
-        _SyntaxError,  # pyright: ignore[reportPrivateUsage] - Rich's renderer input
-    )
+    from types import TracebackType
 
 
-class _TerminalKey(str):
-    """Store escaped text for serializers, but retain the original key's lookup identity."""
-
-    _raw: str
-
-    def __new__(cls, raw: str, shown: str) -> Self:
-        key = super().__new__(cls, shown)
-        key._raw = raw
-        return key
-
-    @override
-    def __hash__(self) -> int:
-        return hash(self._raw)
-
-    @override
-    def __eq__(self, other: object) -> bool:
-        return self._raw == (other._raw if isinstance(other, _TerminalKey) else other)
-
-    @override
-    def __ne__(self, other: object) -> bool:
-        # str's inherited __ne__ compares its escaped storage instead of calling __eq__.
-        return not self == other
-
-    @classmethod
-    def raw_char(cls, value: object) -> str | None:
-        return value._raw if isinstance(value, cls) and len(value._raw) == 1 else None
-
-
-class _TerminalValue:
-    """Escape conversions lazily, retaining the operations formatter metadata consumes."""
-
-    _value: object
-
-    def __init__(self, value: object) -> None:
-        self._value = value
-
-    @override
-    def __str__(self) -> str:
-        return display.safe_line(str(self._value))
-
-    @override
-    def __repr__(self) -> str:
-        return display.safe_line(repr(self._value))
-
-    @override
-    def __format__(self, spec: str) -> str:
-        return display.safe_line(format(self._value, spec))
-
-    def __getattr__(self, name: str) -> object:
-        # Serializers must use the escaped display methods, not an object's raw hooks.
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        value = getattr(self._value, name)
-        # Processors call metadata methods such as getEffectiveLevel and isEnabledFor.
-        return value if callable(value) else prepare_value(value, set())
-
-    @override
-    def __hash__(self) -> int:
-        return hash(self._value)
-
-    @override
-    def __eq__(self, other: object) -> bool:
-        return self._value == (other._value if isinstance(other, _TerminalValue) else other)
-
-    def _index(self) -> int:
-        return cast("SupportsIndex", self._value).__index__()
-
-    def _int(self) -> int:
-        return cast("SupportsInt", self._value).__int__()
-
-    def _float(self) -> float:
-        return cast("SupportsFloat", self._value).__float__()
-
-    @classmethod
-    @functools.cache
-    def for_protocols(cls, index: bool, integer: bool, floating: bool) -> type[_TerminalValue]:
-        """Expose only native numeric protocols, including Python's __index__ fallbacks."""
-        if not (index or integer or floating):
-            return cls
-        methods: dict[str, object] = {"__slots__": ()}
-        if index:
-            methods["__index__"] = cls._index
-        if integer:
-            methods["__int__"] = cls._int
-        if floating:
-            methods["__float__"] = cls._float
-        return type("_NumericTerminalValue", (cls,), methods)
+# The ``__qualname__`` that Python 3.13's ``logging/__init__.py`` gives each method spec Decision 6
+# names, as each class gives it: an inherited method keeps the defining class's name.
+_FORMATTER_METHODS = {
+    "format": "Formatter.format",
+    "formatMessage": "Formatter.formatMessage",
+    "formatTime": "Formatter.formatTime",
+    "formatException": "Formatter.formatException",
+    "formatStack": "Formatter.formatStack",
+    "usesTime": "Formatter.usesTime",
+}
+_STYLE_METHODS: dict[type[object], dict[str, str]] = {
+    logging.PercentStyle: {
+        "format": "PercentStyle.format",
+        "_format": "PercentStyle._format",
+        "usesTime": "PercentStyle.usesTime",
+    },
+    logging.StrFormatStyle: {
+        "format": "PercentStyle.format",
+        "_format": "StrFormatStyle._format",
+        "usesTime": "PercentStyle.usesTime",
+    },
+    logging.StringTemplateStyle: {
+        "format": "PercentStyle.format",
+        "_format": "StringTemplateStyle._format",
+        "usesTime": "StringTemplateStyle.usesTime",
+    },
+}
+# Pivot's _SafeFormatter defines these two itself and inherits the rest from logging.
+_SAFE_METHODS = ("format", "formatException")
+# A printf conversion of a record format: an optional field name, the flags, width, precision
+# and length modifier, and the conversion type; or ``%%``.
+_PERCENT = re.compile(
+    r"%(?:\((?P<key>[^)]*)\))?"
+    + r"(?P<spec>(?P<flags>[#0\- +]*)(?P<width>\*|\d*)"
+    + r"(?P<precision>\.(?:\*|\d*))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
+)
+# A standard format spec for a text, split at its precision: the fill, alignment, sign and
+# width that pad the escaped text, the precision that cuts the raw text, and the type.
+_TEXT_SPEC = re.compile(
+    r"(?P<before>(?:.[<>=^]|[<>=^])?[+ -]?[z]?[#]?0?\d*[,_]?)"
+    + r"(?:\.(?P<precision>\d+))?(?P<kind>[a-zA-Z%]?)\Z"
+)
+_FIELDS = string.Formatter()
 
 
-class _TerminalInt(_TerminalValue, int):
-    def __new__(cls, value: object) -> Self:
-        # JSON reads the builtin payload, not arbitrary __int__ overrides.
-        return int.__new__(cls, int.__int__(cast("int", value)))
-
-
-class _TerminalFloat(_TerminalValue, float):
-    def __new__(cls, value: object) -> Self:
-        return float.__new__(cls, float.__float__(cast("float", value)))
-
-
-def _is_exception_metadata(value: object) -> bool:
-    if isinstance(value, BaseException):
-        return True
-    if not isinstance(value, tuple):
+def is_native_formatter(
+    formatter: logging.Formatter, safe_formatter: type[logging.Formatter]
+) -> bool:
+    """Whether the native path builds ``formatter``'s line (spec Decision 6, "The formatter"):
+    its class is ``logging.Formatter`` or ``safe_formatter``, its style's class is one of
+    logging's three, no instance attribute replaces a method, and each method is logging's own
+    by its globals and its qualname (``safe_formatter``'s ``format`` and ``formatException``
+    are its own, in its own module)."""
+    kind = type(formatter)
+    if kind is not logging.Formatter and kind is not safe_formatter:
         return False
-    items = cast("tuple[object, ...]", value)
-    if len(items) != 3:
+    style: object = vars(formatter).get("_style")
+    style_methods = _STYLE_METHODS.get(type(style))
+    if style_methods is None:
         return False
-    kind, error, trace = items
-    return (
-        isinstance(kind, type)
-        and issubclass(kind, BaseException)
-        and isinstance(error, BaseException)
-        and (trace is None or isinstance(trace, types.TracebackType))
-    )
+    for instance, methods in ((formatter, _FORMATTER_METHODS), (style, style_methods)):
+        for name, qualname in methods.items():
+            if name in vars(instance):
+                return False
+            method: object = getattr(type(instance), name)
+            if kind is safe_formatter and instance is formatter and name in _SAFE_METHODS:
+                if getattr(method, "__globals__", None) is not vars(
+                    sys.modules[safe_formatter.__module__]
+                ) or getattr(method, "__qualname__", None) != (
+                    f"{safe_formatter.__qualname__}.{name}"
+                ):
+                    return False
+            elif not _is_logging_function(method, qualname):
+                return False
+    return True
 
 
-def prepare_value(
-    value: object,
-    active: set[int],
-    *,
-    key: bool = False,
-    exception_metadata: bool = False,
-    char_arg: bool = False,
-) -> object:
-    """Copy containers without inspecting unused objects or invoking repr on cycles."""
-    if exception_metadata and _is_exception_metadata(value):
-        return value
-    if value is None or type(value) in (bool, int, float):
-        return value
-    if isinstance(value, (_TerminalKey, _TerminalValue)):
-        return value
-    if isinstance(value, str):
-        shown = display.safe_line(value)
-        return (
-            _TerminalKey(value, shown)
-            if (key or (char_arg and len(value) == 1)) and shown != value
-            else shown
-        )
-    if not isinstance(value, (dict, list, tuple, set, frozenset)):
-        native = type(value)
-        view = (
-            _TerminalInt
-            if isinstance(value, int)
-            else _TerminalFloat
-            if isinstance(value, float)
-            else _TerminalValue
-        )
-        proxy = view.for_protocols(
-            hasattr(native, "__index__"), hasattr(native, "__int__"), hasattr(native, "__float__")
-        )
-        return proxy(value)
-    container = cast(
-        "dict[object, object] | list[object] | tuple[object, ...] | set[object] | frozenset[object]",
-        value,
-    )
-    identity = id(container)
-    if identity in active:
-        return "..."
-    active.add(identity)
+def is_terminal(stream: object) -> bool:
+    """Whether ``stream`` is a terminal (spec Decision 6, "The terminal"): its ``isatty()`` is
+    true. A Rich ``FileProxy``, whose own answer is always false, is asked through the file it
+    wraps, and so on through nested proxies; Rich is read from ``sys.modules``, never imported.
+    A stream with no ``isatty``, or whose ``isatty`` raises, is not a terminal; its file
+    descriptor is never asked instead."""
+    module = sys.modules.get("rich.file_proxy")
+    proxy = None if module is None else getattr(module, "FileProxy", None)
     try:
-        if isinstance(container, dict):
-            return {
-                prepare_value(name, active, key=True): prepare_value(
-                    item, active, exception_metadata=name == "exc_info", char_arg=char_arg
-                )
-                for name, item in container.items()
-            }
-        if isinstance(container, list):
-            return [prepare_value(item, active) for item in container]
-        if isinstance(container, tuple):
-            return tuple(
-                prepare_value(item, active, key=key, char_arg=char_arg) for item in container
-            )
-        members = (prepare_value(item, active, key=True) for item in container)
-        return set(members) if isinstance(container, set) else frozenset(members)
-    finally:
-        active.remove(identity)
+        seen = set[int]()
+        while proxy is not None and isinstance(stream, proxy):
+            if id(stream) in seen:
+                return False
+            seen.add(id(stream))
+            stream = getattr(stream, "rich_proxied_file")  # noqa: B009 - Rich is deliberately not imported for this runtime check
+        return bool(getattr(stream, "isatty")())  # noqa: B009 - a stream need not expose this interface
+    except Exception:  # A foreign stream's missing or failing terminal probe means no terminal.
+        return False
 
 
-def unwrap_char_args(
-    args: object,
-) -> tuple[object, ...] | collections.abc.Mapping[str, object] | None:
-    """Restore raw 1-character control strings so ``%c`` formatting succeeds before output escaping."""
-    if isinstance(args, tuple):
-        items = cast("tuple[object, ...]", args)
-        if not any(_TerminalKey.raw_char(item) is not None for item in items):
-            return None
-        return tuple(
-            raw if (raw := _TerminalKey.raw_char(item)) is not None else item for item in items
+def native_line(formatter: logging.Formatter, record: logging.LogRecord) -> str:
+    """``formatter``'s line for ``record`` in ``logging.Formatter.format``'s order, with each
+    outside text escaped where it enters the line (spec Decision 6, "A native formatter", steps
+    1 to 6). It writes no attribute of the record, and reads only the fields the format places.
+    """
+    # Step 1, once per call. logging's own getMessage is ``str(msg) % args``, which
+    # percent_message computes with each argument converted once, keeping a composed template's
+    # or argument's terminal view.
+    if "getMessage" not in vars(record) and _is_logging_function(
+        type(record).getMessage, "LogRecord.getMessage"
+    ):
+        text = display.text_of(record.msg)
+        message = display.percent_message(text, record.args) if record.args else text
+    else:
+        message = record.getMessage()
+    shown_message = display.terminal_message(message)
+    made: dict[str, object] = {"message": message}
+    if formatter.usesTime():
+        made["asctime"] = formatter.formatTime(record, formatter.datefmt)
+    style = cast("logging.PercentStyle", vars(formatter)["_style"])
+    defaults = cast("collections.abc.Mapping[str, object] | None", vars(style)["_defaults"])
+    # The style's own lookup order: the made fields, the record's own, then the defaults. Only
+    # the last layer comes from outside this call; ChainMap's stubs ask for mutable layers.
+    values = collections.ChainMap(
+        made, record.__dict__, cast("collections.abc.MutableMapping[str, object]", defaults or {})
+    )
+    try:
+        if isinstance(style, logging.StringTemplateStyle):
+            line = _template_line(style, values, shown_message)
+        elif isinstance(style, logging.StrFormatStyle):
+            line = _brace_line(vars(style)["_fmt"], values, shown_message)
+        else:
+            line = _percent_line(vars(style)["_fmt"], values, shown_message)
+    except KeyError as error:
+        # PercentStyle.format's own words, raised as it raises them
+        raise ValueError(f"Formatting field not found in record: {error}")  # noqa: B904 - logging keeps the KeyError as its context, not its cause
+    # Step 4: the live exception, not a cached exc_text that holds another formatter's text
+    if record.exc_info:
+        exception = shown_traceback(record.exc_info[1], record.exc_info[2])
+    else:
+        exception = display.safe_line(record.exc_text) if record.exc_text else ""
+    # Step 6 before each: Formatter.format's line feed, unless the text ends with one
+    if exception:
+        if not line.endswith("\n"):
+            line += "\n"
+        line += exception
+    # Step 5: the caller hook's stack keeps Python's layout; any other is outside text
+    stack = record.stack_info
+    if stack:
+        if not line.endswith("\n"):
+            line += "\n"
+        line += (
+            display.terminal_message(stack.composed)
+            if isinstance(stack, NativeStack)
+            else display.safe_line(stack)
         )
-    if isinstance(args, dict):
-        mapping = cast("dict[str, object]", args)
-        if not any(_TerminalKey.raw_char(item) is not None for item in mapping.values()):
-            return None
-        return {
-            name: (raw if (raw := _TerminalKey.raw_char(item)) is not None else item)
-            for name, item in mapping.items()
-        }
-    return None
+    return line
+
+
+def _is_logging_function(method: object, qualname: str) -> bool:
+    """Whether ``method`` is the function ``logging/__init__.py`` defines under ``qualname``."""
+    return (
+        getattr(method, "__globals__", None) is vars(logging)
+        and getattr(method, "__qualname__", None) == qualname
+    )
+
+
+def _percent_line(
+    template: str, values: collections.ChainMap[str, object], shown_message: str
+) -> str:
+    """``template % values`` as ``PercentStyle`` formats it, with step 3's rules for each field."""
+    pieces = list[str]()
+    position = 0
+    # Python's % gives a conversion with no field name the whole mapping, and only when no
+    # conversion came before it.
+    consumed = False
+    for match in _PERCENT.finditer(template):
+        literal = template[position : match.start()]
+        # Python reads the text between conversions: unchanged without a "%", and an error for
+        # a conversion this pattern does not read, as natively.
+        pieces.append(literal % {})
+        position = match.end()
+        if match.group() == "%%":
+            pieces.append("%")
+            continue
+        name = match["key"]
+        if name is None:
+            if consumed:
+                raise TypeError("not enough arguments for format string")
+            value = dict(values)
+        else:
+            value = values[name]
+        consumed = True
+        spec = match["spec"]
+        operand = {"v": value}
+        if name == "message" and spec == "s":
+            rendered = shown_message
+        elif name == "asctime" and "asctime" in values.maps[0]:
+            rendered = ("%(v)" + spec) % operand
+        elif name == "message" or match["kind"] not in "sra" or "*" in spec:
+            rendered = display.safe_line(("%(v)" + spec) % operand)
+        else:
+            precision = match["precision"] or ""
+            raw = ("%(v)" + precision + match["kind"]) % operand
+            padding = "%" + match["flags"] + match["width"] + "s"
+            rendered = padding % display.safe_line(raw)
+        pieces.append(rendered)
+    pieces.append(template[position:] % {})
+    return "".join(pieces)
+
+
+def _brace_line(
+    template: str, values: collections.ChainMap[str, object], shown_message: str
+) -> str:
+    """``template.format(**values)`` as ``StrFormatStyle`` formats it, with step 3's rules for
+    each field. An attribute or an index of a field gives the value the rules apply to."""
+    pieces = list[str]()
+    for literal, name, spec, conversion in _FIELDS.parse(template):
+        pieces.append(literal)
+        if name is None:
+            continue
+        assert spec is not None
+        value = _FIELDS.get_field(name, (), values)[0]
+        converted = _FIELDS.convert_field(value, conversion)
+        if name == "message" and conversion in (None, "s") and not spec:
+            rendered = shown_message
+        elif "{" in spec or "}" in spec:
+            # str.format's own nesting limit: a spec's fields hold no further nested field
+            expanded = _FIELDS._vformat(spec, (), values, set(), 1)[0]
+            rendered = display.safe_line(format(converted, expanded))
+        elif name == "asctime" and "asctime" in values.maps[0]:
+            rendered = format(converted, spec)
+        elif name == "message":
+            rendered = display.safe_line(format(converted, spec))
+        elif conversion in ("s", "r", "a") or (
+            isinstance(value, str) and type(value).__format__ is str.__format__
+        ):
+            rendered = _pad_text(cast("str", converted), spec)
+        else:
+            rendered = display.safe_line(format(converted, spec))
+        pieces.append(rendered)
+    return "".join(pieces)
+
+
+def _pad_text(text: str, spec: str) -> str:
+    """``format(text, spec)`` with the precision cutting the raw text before the escape, and the
+    width, fill and alignment padding the escaped text. A spec this pattern does not read is
+    applied whole, as natively, and its result escaped."""
+    parsed = _TEXT_SPEC.fullmatch(spec)
+    if parsed is None:
+        return display.safe_line(format(text, spec))
+    precision = parsed["precision"]
+    if precision is not None:
+        text = text[: int(precision)]
+    return format(display.safe_line(text), parsed["before"] + parsed["kind"])
+
+
+def _template_line(
+    style: logging.StringTemplateStyle,
+    values: collections.ChainMap[str, object],
+    shown_message: str,
+) -> str:
+    """``Template.substitute`` as ``StringTemplateStyle`` formats it: each field's text is its
+    ``str()``, escaped, but for the message's view and the formatted time."""
+    template = cast("string.Template", vars(style)["_tpl"])
+    pieces = list[str]()
+    position = 0
+    for match in template.pattern.finditer(template.template):
+        pieces.append(template.template[position : match.start()])
+        position = match.end()
+        name = match["named"] or match["braced"]
+        if name is not None:
+            value = values[name]
+            pieces.append(
+                shown_message
+                if name == "message"
+                else str(value)
+                if name == "asctime" and "asctime" in values.maps[0]
+                else display.safe_line(str(value))
+            )
+        elif match["escaped"] is not None:
+            pieces.append(template.delimiter)
+        else:
+            getattr(template, "_invalid")(match)  # noqa: B009 - typeshed omits Template's error reporter
+    pieces.append(template.template[position:])
+    return "".join(pieces)
+
+
+class NativeStack(str):
+    """The ``stack_info`` text Pivot's caller hook captures: the string is Python's own text,
+    which every raw reader sees, and ``composed`` holds its terminal view for ``native_line``.
+    A pickle (``SocketHandler``'s wire record) holds a plain ``str``, so a receiver reads it
+    without Pivot; a deep copy of a record keeps the view."""
+
+    composed: str
+
+    def __new__(cls, composed: str) -> Self:
+        stack = super().__new__(cls, composed)
+        stack.composed = composed
+        return stack
+
+    @override
+    def __reduce__(self) -> tuple[type[str], tuple[str]]:
+        return (str, (str(self),))
+
+    def __deepcopy__(self, _memo: dict[int, object]) -> Self:
+        return self
+
+
+def shown_traceback(error: BaseException | None, trace: TracebackType | None) -> str:
+    """The traceback ``logging.Formatter.formatException`` prints for ``error``, with each outside
+    text escaped before Python lays it out: each exception's message and notes, its type's name,
+    each frame's file name, function name and source lines, and a SyntaxError's file, text and
+    message, through the causes, contexts and groups. A composed message keeps its own line
+    breaks. Text with no control character prints as Python prints it.
+
+    It escapes a snapshot (``traceback.TracebackException``), never the exception. The fields it
+    replaces are Python 3.13's: ``_str`` holds the message ``format`` prints, and a frame's
+    source lines are read (``_original_lines``) by the raw file name before the frame is rebuilt
+    with the escaped name and the escaped lines.
+    """
+    if error is None:
+        return "NoneType: None"
+    snapshot = traceback.TracebackException(type(error), error, trace, compact=True)
+    escape_traceback(snapshot, error)
+    text = "".join(snapshot.format())
+    # Outside fields were escaped before Python supplied these layout separators.
+    return display.join("\n", text.removesuffix("\n").split("\n"))
 
 
 def escape_traceback(snapshot: traceback.TracebackException, error: BaseException | None) -> None:
@@ -278,8 +386,7 @@ def _escape_snapshot(node: traceback.TracebackException, error: BaseException | 
 
 
 def _shown_notes(notes: object) -> object:
-    """An exception's ``__notes__``, each note escaped as outside text (a composed note keeps its
-    line breaks). Python prints a ``__notes__`` that is not a sequence by its repr, as one note."""
+    """Escape notes separately, keeping composed layout and Python's non-sequence repr rule."""
     if notes is None:
         return None
     if isinstance(notes, collections.abc.Sequence) and not isinstance(notes, (str, bytes)):
@@ -325,390 +432,3 @@ def shown_frame(
     setattr(shown, "_lines", shown_lines)  # noqa: B010 - private native snapshot cache
     setattr(shown, "_lines_dedented", None)  # noqa: B010 - invalidate only the copied cache
     return shown
-
-
-_RICH_TRACEBACK_METHODS = ("extract", "__init__", "_render_stack", "_render_syntax_error")
-# Lock order: Python's import lock for rich.traceback (_rich_module_lock), then this lock. The
-# import system already holds the former when it calls _RichTracebackLoader.exec_module.
-_rich_traceback_lock = threading.RLock()
-_rich_traceback_originals = dict[type[object], tuple[dict[str, object], dict[str, object]]]()
-_terminal_rich_tracebacks: weakref.WeakSet[object] = weakref.WeakSet()
-
-
-class _RichTracebackState(NamedTuple):
-    hooked: bool
-    methods: tuple[type[Traceback], dict[str, object]] | None
-
-
-class _RichTracebackLoader(importlib.abc.Loader):
-    previous: importlib.abc.Loader
-    hook: _RichTracebackImportHook
-
-    def __init__(self, previous: importlib.abc.Loader, hook: _RichTracebackImportHook) -> None:
-        self.previous = previous
-        self.hook = hook
-
-    @override
-    def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType | None:
-        return self.previous.create_module(spec)
-
-    @override
-    def exec_module(self, module: ModuleType) -> None:
-        self.previous.exec_module(module)
-        with _rich_traceback_lock:
-            if self.hook in sys.meta_path:
-                _hook_rich_traceback_module(module, self.hook.terminal_snapshot)
-
-
-class _RichTracebackImportHook(importlib.abc.MetaPathFinder):
-    terminal_snapshot: contextvars.ContextVar[bool]
-    finding: contextvars.ContextVar[bool]
-
-    def __init__(self, terminal_snapshot: contextvars.ContextVar[bool]) -> None:
-        self.terminal_snapshot = terminal_snapshot
-        self.finding = contextvars.ContextVar("rich_traceback_import", default=False)
-
-    @override
-    def find_spec(
-        self, fullname: str, path: Sequence[str] | None, target: ModuleType | None = None
-    ) -> importlib.machinery.ModuleSpec | None:
-        if fullname != "rich.traceback":
-            return None
-        if self.finding.get():
-            return None
-        token = self.finding.set(True)
-        try:
-            for finder in sys.meta_path.copy():
-                if finder is self:
-                    continue
-                spec = finder.find_spec(fullname, path, target)
-                if spec is not None:
-                    if spec.loader is not None:
-                        spec.loader = _RichTracebackLoader(spec.loader, self)
-                    return spec
-            return None
-        finally:
-            self.finding.reset(token)
-
-
-def _rich_module_lock() -> AbstractContextManager[object]:
-    # Verified on Python 3.13.5 and 3.13.18 not to import rich.traceback while serializing against
-    # Python's _find_and_load("rich.traceback"), which holds it from finder selection to publishing.
-    return vars(importlib)["_bootstrap"]._ModuleLockManager("rich.traceback")
-
-
-def snapshot_rich_traceback_state() -> _RichTracebackState:
-    """Capture installed hooks without importing Rich's expensive traceback renderer."""
-    with _rich_module_lock(), _rich_traceback_lock:
-        hooked = any(isinstance(finder, _RichTracebackImportHook) for finder in sys.meta_path)
-        module = sys.modules.get("rich.traceback")
-        if module is None:
-            return _RichTracebackState(hooked, None)
-        tb_cls = cast("type[Traceback]", vars(module)["Traceback"])
-        return _RichTracebackState(
-            hooked, (tb_cls, {name: vars(tb_cls)[name] for name in _RICH_TRACEBACK_METHODS})
-        )
-
-
-def install_rich_traceback_hooks(terminal_snapshot: contextvars.ContextVar[bool]) -> None:
-    """Protect an existing renderer or intercept its first import, never loading it eagerly."""
-    # The import lock lets an import that already chose Rich's own loader publish its module
-    # first, and makes every later import consult the finder.
-    with _rich_module_lock(), _rich_traceback_lock:
-        if (module := sys.modules.get("rich.traceback")) is not None:
-            _hook_rich_traceback_module(module, terminal_snapshot)
-        elif not any(isinstance(finder, _RichTracebackImportHook) for finder in sys.meta_path):
-            sys.meta_path.insert(0, _RichTracebackImportHook(terminal_snapshot))
-
-
-def restore_rich_traceback_state(saved: _RichTracebackState) -> None:
-    """Restore only our descriptors, including a renderer first imported during this call."""
-    with _rich_module_lock(), _rich_traceback_lock:
-        if not saved.hooked:
-            sys.meta_path[:] = [
-                finder
-                for finder in sys.meta_path
-                if not isinstance(finder, _RichTracebackImportHook)
-            ]
-        module = sys.modules.get("rich.traceback")
-        methods = saved.methods
-        if methods is None:
-            if saved.hooked:
-                # The outer invocation's lazy hook also owns imports made by a nested call.
-                return
-            if module is None:
-                return
-            tb_cls = cast("type[Traceback]", vars(module)["Traceback"])
-            if tb_cls not in _rich_traceback_originals:
-                return
-            methods = (tb_cls, _rich_traceback_originals[tb_cls][0])
-        tb_cls, previous = methods
-        if tb_cls not in _rich_traceback_originals:
-            return
-        _originals, installed = _rich_traceback_originals[tb_cls]
-        for name, wrapper in installed.items():
-            if vars(tb_cls)[name] is wrapper:
-                setattr(tb_cls, name, previous[name])
-        # Nested invocations restore the outer wrappers; only their owner drops the originals.
-        if not any(vars(tb_cls)[name] is wrapper for name, wrapper in installed.items()):
-            del _rich_traceback_originals[tb_cls]
-
-
-def _hook_rich_traceback_module(
-    module: ModuleType, terminal_snapshot: contextvars.ContextVar[bool]
-) -> None:
-    with _rich_traceback_lock:
-        tb_cls = cast("type[Traceback]", vars(module)["Traceback"])
-        if tb_cls in _rich_traceback_originals:
-            return
-        originals = {name: vars(tb_cls)[name] for name in _RICH_TRACEBACK_METHODS}
-        installed = {
-            "extract": _wrap_rich_extract(
-                cast("classmethod[Any, ..., Trace]", originals["extract"]).__func__,
-                terminal_snapshot,
-            ),
-            "__init__": _wrap_rich_init(
-                cast("Callable[..., None]", originals["__init__"]), terminal_snapshot
-            ),
-            "_render_stack": _wrap_rich_render(
-                cast("Callable[[Traceback, Stack], Group]", originals["_render_stack"]),
-                terminal_snapshot,
-                _escape_rich_stack_renderables,
-            ),
-            "_render_syntax_error": _wrap_rich_render(
-                cast(
-                    "Callable[[Traceback, _SyntaxError], Group]", originals["_render_syntax_error"]
-                ),
-                terminal_snapshot,
-                _escape_rich_syntax_renderables,
-            ),
-        }
-        _rich_traceback_originals[tb_cls] = (originals, installed)
-        for name, wrapper in installed.items():
-            setattr(tb_cls, name, wrapper)
-
-
-def _wrap_rich_extract(
-    previous: Callable[..., Trace], terminal_snapshot: contextvars.ContextVar[bool]
-) -> object:
-    @functools.wraps(previous)
-    def extract(
-        cls: type[Traceback],
-        exc_type: type[BaseException],
-        exc_value: BaseException,
-        traceback: TracebackType | None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Trace:
-        enabled = terminal_snapshot.get()
-        token = terminal_snapshot.set(False)
-        try:
-            trace = previous(cls, exc_type, exc_value, traceback, *args, **kwargs)
-        finally:
-            terminal_snapshot.reset(token)
-        if enabled:
-            _escape_rich_trace(trace, exc_value)
-        return trace
-
-    return classmethod(extract)
-
-
-def _wrap_rich_init(
-    previous: Callable[..., None], terminal_snapshot: contextvars.ContextVar[bool]
-) -> Callable[..., None]:
-    @functools.wraps(previous)
-    def initialize(self: Traceback, *args: Any, **kwargs: Any) -> None:
-        if terminal_snapshot.get():
-            with _rich_traceback_lock:
-                _terminal_rich_tracebacks.add(self)
-        previous(self, *args, **kwargs)
-
-    return initialize
-
-
-def _escape_rich_trace(
-    trace: Trace, exc_value: BaseException | None, visited: set[BaseException] | None = None
-) -> None:
-    """Escape captured fields once, retaining raw filenames until Rich reads their source."""
-    if visited is None:
-        visited = set[BaseException]()
-    error = exc_value
-    for stack in trace.stacks:
-        stack.exc_type = display.safe_line(stack.exc_type)
-        composed = display._composed_text(error)  # pyright: ignore[reportPrivateUsage] - shared non-converting provenance inspection
-        if stack.exc_value:
-            stack.exc_value = (
-                display.terminal_message(composed)
-                if composed is not None
-                else display.safe_line(stack.exc_value)
-            )
-        # Rich may retain the original exception's notes list.
-        if hasattr(stack, "notes"):
-            stack.notes = [_shown_rich_note(note) for note in stack.notes]
-        if stack.syntax_error is not None:
-            syntax = stack.syntax_error
-            syntax.msg = display.safe_line(syntax.msg)
-            syntax.line = display.safe_line(syntax.line.removesuffix("\n"))
-            if hasattr(syntax, "notes"):
-                syntax.notes = [_shown_rich_note(note) for note in syntax.notes]
-        for frame in stack.frames:
-            frame.name = display.safe_line(frame.name)
-            if frame.locals:
-                frame.locals = {
-                    display.safe_line(key): _escape_pretty_node(value)
-                    for key, value in frame.locals.items()
-                }
-        children = (
-            _unique_rich_children(error.exceptions, visited)
-            if isinstance(error, BaseExceptionGroup)
-            else itertools.repeat(None)
-        )
-        exceptions = cast("Sequence[Trace]", getattr(stack, "exceptions", ()))
-        for child, exception in zip(exceptions, children, strict=False):
-            _escape_rich_trace(child, exception, visited)
-        if error is not None:
-            cause = error.__cause__
-            if cause is not None and cause is not error:
-                error = cause
-            elif error.__suppress_context__:
-                error = None
-            else:
-                error = error.__context__
-
-
-def _unique_rich_children(
-    children: Sequence[BaseException], visited: set[BaseException]
-) -> Iterator[BaseException]:
-    # Rich's shared set also skips a child equal to one already seen. Yield lazily: Rich visits a
-    # child's descendants before checking its next sibling.
-    for child in children:
-        if child not in visited:
-            visited.add(child)
-            yield child
-
-
-def _shown_rich_note(note: str) -> str:
-    return cast("str", _shown_note(note))
-
-
-def _escape_pretty_node(node: Node) -> Node:
-    shown = copy.copy(node)
-    for name in ("key_repr", "value_repr", "open_brace", "close_brace", "empty"):
-        setattr(shown, name, display.safe_line(cast("str", getattr(node, name))))
-    if node.children is not None:
-        shown.children = [_escape_pretty_node(child) for child in node.children]
-    return shown
-
-
-def _wrap_rich_render[T](
-    previous: Callable[[Traceback, T], Group],
-    terminal_snapshot: contextvars.ContextVar[bool],
-    escape: Callable[[list[RenderableType], T, Traceback], None],
-) -> Callable[[Traceback, T], Group]:
-    @functools.wraps(previous)
-    def render(self: Traceback, value: T) -> Group:
-        # Existence, suppression, source lookup and lexer selection all need raw filenames.
-        rendered = previous(self, value)
-        with _rich_traceback_lock:
-            enabled = terminal_snapshot.get() or self in _terminal_rich_tracebacks
-        if enabled:
-            escape(rendered.renderables, value, self)
-        return rendered
-
-    return render
-
-
-def _escape_rich_stack_renderables(
-    renderables: list[RenderableType], stack: Stack, tb: Traceback
-) -> None:
-    import rich.columns
-    import rich.syntax
-    import rich.text
-    import rich.traceback
-
-    path_highlighter = rich.traceback.PathHighlighter()
-    excluded = (
-        range(tb.max_frames // 2, len(stack.frames) - tb.max_frames // 2)
-        if tb.max_frames != 0
-        else None
-    )
-    frames = (
-        frame
-        for index, frame in enumerate(stack.frames)
-        if excluded is None or index not in excluded
-    )
-    for index, renderable in enumerate(renderables):
-        if isinstance(renderable, rich.columns.Columns):
-            for item in renderable.renderables:
-                if isinstance(item, rich.syntax.Syntax):
-                    _escape_rich_syntax_code(item)
-        elif isinstance(renderable, rich.syntax.Syntax):
-            _escape_rich_syntax_code(renderable)
-        elif isinstance(renderable, rich.text.Text):
-            plain = renderable.plain
-            style = renderable.style
-            # Rich styles a source error by span and its hidden-frame count whole; neither is a
-            # frame header.
-            if style == "traceback.error" or any(
-                span.style == "traceback.error" for span in renderable.spans
-            ):
-                style = "traceback.error"
-                shown = (
-                    "\n" + display.safe_line(plain[1:])
-                    if plain.startswith("\n")
-                    else display.safe_line(plain)
-                )
-            else:
-                frame = next(frames, None)
-                if frame is not None:
-                    filename = display.safe_line(frame.filename)
-                    if (
-                        filename != frame.filename
-                        and frame.filename
-                        and plain != f"in {frame.name}:{frame.lineno}"
-                    ):
-                        # Text.__init__ already stripped some C0 controls from the original name.
-                        renderables[index] = rich.text.Text.assemble(
-                            path_highlighter(rich.text.Text(filename, style="pygments.string")),
-                            (":", "pygments.text"),
-                            (str(frame.lineno), "pygments.number"),
-                            " in ",
-                            (frame.name, "pygments.function"),
-                            style="pygments.text",
-                        )
-                        continue
-                shown = display.safe_line(plain)
-            # Keep ASCII text, including its original spans and highlights, byte-for-byte.
-            if shown != plain:
-                renderables[index] = rich.text.Text(shown, style=style)
-
-
-def _escape_rich_syntax_renderables(
-    renderables: list[RenderableType], syntax: _SyntaxError, _tb: Traceback
-) -> None:
-    import rich.text
-    import rich.traceback
-
-    filename = display.safe_line(syntax.filename)
-    if len(renderables) > 1 and filename != syntax.filename:
-        # Text.__init__ already stripped some C0 controls from the original filename.
-        renderables[0] = rich.traceback.PathHighlighter()(
-            rich.text.Text.assemble(
-                (f" {filename}", "pygments.string"),
-                (":", "pygments.text"),
-                (str(syntax.lineno), "pygments.number"),
-                style="pygments.text",
-            )
-        )
-    line = renderables[-1]
-    if isinstance(line, rich.text.Text):
-        plain = line.plain
-        shown = "\n".join(display.safe_line(part) for part in plain.split("\n"))
-        if shown != plain:
-            renderables[-1] = rich.text.Text(shown, style=line.style)
-
-
-def _escape_rich_syntax_code(renderable: Syntax) -> None:
-    lines = renderable.code.split("\n")
-    if any(display.safe_line(line) != line for line in lines):
-        renderable.code = "\n".join(display.safe_line(line) for line in lines)

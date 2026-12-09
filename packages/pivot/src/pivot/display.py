@@ -429,14 +429,14 @@ def percent_message(template: str, args: object) -> str:
     """``template % args``, as a log record formats its message, keeping the text a terminal
     shows beside it.
 
-    Each value is converted as ``%`` converts it, so ``%r`` keeps its quoting, ``%.3s`` cuts the
-    raw text and a number keeps its format, and then has its control characters escaped; under
-    a bare ``%s``, a composed value, or an exception whose text is one (``text_of``), shows its
-    own terminal view. The template's own text is Pivot's layout when it is a composed message,
-    and outside text, escaped, otherwise. An argument the template does not fit raises as ``%``
+    Each value is converted once, as ``%`` converts it, so ``%r`` keeps its quoting, ``%.3s``
+    cuts the raw text and a number keeps its format; the text and the terminal view are built
+    from that one conversion, which has its control characters escaped in the view. Under a bare
+    ``%s``, a composed value, or an exception whose text is one (``text_of``), shows its own
+    terminal view. The template's own text is Pivot's layout when it is a composed message, and
+    outside text, escaped, otherwise. An argument the template does not fit raises as ``%``
     raises.
     """
-    text = template % args
     positional = cast("tuple[object, ...]", args) if isinstance(args, tuple) else (args,)
     values_to_check = (
         cast("collections.abc.Mapping[object, object]", args).values()
@@ -446,36 +446,64 @@ def percent_message(template: str, args: object) -> str:
     if not isinstance(template, _Message) and all(
         _composed_text(value) is None for value in values_to_check
     ):
+        text = template % args
         return _Message(text, escape_control(text))
-    composed = isinstance(template, _Message)
+    matches = list(_PERCENT.finditer(template))
+    position = 0
+    for match in matches:
+        if "%" in template[position : match.start()]:
+            # Let Python handle syntax this parser does not read, converting each value once.
+            text = template % args
+            return _Message(text, escape_control(text))
+        position = match.end()
+    if "%" in template[position:]:
+        text = template % args
+        return _Message(text, escape_control(text))
     source = template.terminal if isinstance(template, _Message) else template
     index = 0
+    text_parts = list[str]()
     shown = list[str]()
     position = 0
-    for match in _PERCENT.finditer(source):
-        literal = source[position : match.start()]
-        shown.append(literal if composed else escape_control(literal))
+    shown_position = 0
+    for match, shown_match in zip(matches, _PERCENT.finditer(source), strict=True):
+        literal = template[position : match.start()]
+        shown_literal = source[shown_position : shown_match.start()]
+        text_parts.append(literal)
+        shown.append(shown_literal if isinstance(template, _Message) else escape_control(literal))
         position = match.end()
+        shown_position = shown_match.end()
         spec = "%" + match["spec"]
-        if match["kind"] == "%":
+        if match.group() == "%%":
+            text_parts.append("%")
             shown.append("%")
             continue
         if match["key"] is not None:
             values: tuple[object, ...] = (
                 cast("collections.abc.Mapping[str, object]", args)[match["key"]],
             )
+            index = len(positional)
         else:
             count = 1 + match["spec"].count("*")
-            values = cast("tuple[object, ...]", positional)[index : index + count]
+            values = positional[index : index + count]
             index += count
-        if spec == "%s":
+        if spec == "%s" and len(values) == 1:
             value = text_of(values[0])
-            shown.append(value.terminal if isinstance(value, _Message) else escape_control(value))
+            text_parts.append(str(value))
+            shown.append(_terminal(value))
         else:
-            shown.append(escape_control(spec % values))
-    tail = source[position:]
-    shown.append(tail if composed else escape_control(tail))
-    return _Message(text, "".join(shown))
+            converted = spec % values
+            text_parts.append(converted)
+            shown.append(escape_control(converted))
+    if index < len(positional) and not (
+        not isinstance(args, (tuple, str)) and hasattr(type(cast("object", args)), "__getitem__")
+    ):
+        raise TypeError("not all arguments converted during string formatting")
+    tail = template[position:]
+    text_parts.append(tail)
+    shown.append(
+        source[shown_position:] if isinstance(template, _Message) else escape_control(tail)
+    )
+    return _Message("".join(text_parts), "".join(shown))
 
 
 def terminal_message(text: str) -> str:

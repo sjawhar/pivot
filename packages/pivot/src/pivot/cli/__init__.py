@@ -2,17 +2,16 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import copy
 import functools
 import importlib
+import inspect
 import linecache
 import logging
 import os
 import sys
 import traceback
-import types
 import warnings
-from typing import IO, TYPE_CHECKING, Any, Self, TextIO, TypedDict, cast, override
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, TextIO, TypedDict, cast, override
 
 import click
 
@@ -20,10 +19,8 @@ from pivot import display
 from pivot.cli import _terminal_values
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, MutableMapping
+    from collections.abc import Callable, Generator, Iterable, MutableMapping
     from types import FrameType, TracebackType
-
-    from _typeshed import SupportsWrite
 
 # Command categories for organized help output
 COMMAND_CATEGORIES = {
@@ -109,12 +106,15 @@ _standalone_invocation = contextvars.ContextVar("standalone_invocation", default
 # Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
 # nested inside that one finds it unset and restores what it found, as an embedder's call does.
 _console_call = contextvars.ContextVar("console_call", default=False)
-# The emitted copy's identity prevents a second projection and finds the raw record for
-# default error reports. Neither record nor a transport's wire payload carries provenance.
-_terminal_emission: contextvars.ContextVar[tuple[logging.LogRecord, logging.LogRecord] | None] = (
-    contextvars.ContextVar("terminal_emission", default=None)
+# The handler whose ``StreamHandler.emit`` hook runs and whose text has not yet come through the
+# ``Handler.format`` hook in that call, so that no text is treated twice.
+_unformatted_emit: contextvars.ContextVar[logging.Handler | None] = contextvars.ContextVar(
+    "unformatted_emit", default=None
 )
-_terminal_snapshot = contextvars.ContextVar("terminal_snapshot", default=False)
+# The call of a subclass's own ``emit`` that a collector stands in for (``_emit_collected``).
+_collected_emission: contextvars.ContextVar[_CollectedEmission | None] = contextvars.ContextVar(
+    "collected_emission", default=None
+)
 
 
 def is_standalone_invocation() -> bool:
@@ -245,64 +245,225 @@ def _loggers() -> list[logging.Logger]:
     ]
 
 
-def _is_terminal_stream(handler: logging.Handler) -> bool:
+def _process_stream(handler: logging.Handler) -> TextIO | None:
+    """The stream of a ``StreamHandler`` when it is the process's stdout or stderr, read once at
+    this call; None for any other handler or stream. While a collector stands in for the stream
+    of a subclass's own ``emit``, the stream that call read at its start."""
     if not isinstance(handler, logging.StreamHandler):
-        return False
-    stream = cast("logging.StreamHandler[SupportsWrite[str]]", handler).stream
+        return None
+    active = _collected_emission.get()
+    stream = (
+        active.stream
+        if active is not None and active.handler is handler
+        else cast("logging.StreamHandler[TextIO]", handler).stream
+    )
     return (
-        stream is sys.stderr
+        stream
+        if stream is sys.stderr
         or stream is sys.stdout
         or stream is sys.__stderr__
         or stream is sys.__stdout__
+        else None
     )
 
 
-def _handle_terminal_record(
-    self: logging.Handler, record: logging.LogRecord
-) -> bool | logging.LogRecord:
-    """Filter the original, then project and emit a copy only for terminal streams."""
-    # An emission inside a terminal formatter must not sanitize a nonterminal snapshot.
-    snapshot_token = _terminal_snapshot.set(False)
+def _handler_text(
+    handler: logging.Handler, record: logging.LogRecord, text: str | None = None
+) -> str:
+    """The text ``handler`` writes for ``record``, decided at this call in spec Decision 6's order:
+    a stream other than the process's stdout or stderr keeps logging's own behaviour; a native
+    formatter's line is the native path's; a custom formatter's text is escaped whole on a
+    terminal and kept as written elsewhere. ``text`` is the text a subclass's own ``format``
+    returned without ``logging.Handler.format``, which takes the custom rule. Inside a collected
+    call of a subclass's own ``emit``, the text stays as the formatter wrote it: the collector
+    escapes the whole call once."""
+    stream = _process_stream(handler)
+    active = _collected_emission.get()
+    collected = active is not None and active.handler is handler
+    if text is None:
+        # logging's own Handler.format: the handler's formatter, else logging's default one
+        formatter = handler.formatter or cast(
+            "logging.Formatter", vars(logging)["_defaultFormatter"]
+        )
+        if (
+            stream is not None
+            and not collected
+            and _terminal_values.is_native_formatter(formatter, _SafeFormatter)
+        ):
+            # _SafeFormatter's own format is the native path; logging's would write the record
+            return (
+                formatter.format(record)
+                if type(formatter) is _SafeFormatter
+                else _terminal_values.native_line(formatter, record)
+            )
+        text = formatter.format(record)
+    if stream is None or collected or not _terminal_values.is_terminal(stream):
+        return text
+    return display.escape_control(text)
+
+
+def _format_record(self: logging.Handler, record: logging.LogRecord) -> str:
+    """``logging.Handler.format`` at the output boundary (``_handler_text``). The text it
+    returns has been treated, so the ``emit`` running on this handler leaves it alone."""
+    if _unformatted_emit.get() is self:
+        _unformatted_emit.set(None)
+    return _handler_text(self, record)
+
+
+def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord) -> None:
+    """``logging.StreamHandler.emit``: one write of the text and the terminator, then a flush;
+    a RecursionError goes on and any other error goes to ``handleError``. A text that a
+    subclass's own ``format`` returned without ``logging.Handler.format`` takes the custom
+    formatter's rule; the terminator is the handler's own and is never escaped."""
+    token = _unformatted_emit.set(self)
     try:
-        accepted = self.filter(record)
-        if not accepted:
-            return accepted
-        if isinstance(accepted, logging.LogRecord):
-            record = accepted
-        original = record
+        try:
+            text = self.format(record)
+            if _unformatted_emit.get() is self:
+                text = _handler_text(self, record, text)
+            stream = self.stream
+            stream.write(text + self.terminator)
+            self.flush()
+        except RecursionError:  # StreamHandler.emit lets it propagate (issue 36272)
+            raise
+        except Exception:  # what StreamHandler.emit reports
+            self.handleError(record)
+    finally:
+        _unformatted_emit.reset(token)
+
+
+class _StreamCollector:
+    """Stands in for the terminal stream of a subclass's own ``emit`` for one call: it keeps the
+    text ``write`` and ``writelines`` receive, and forwards every other attribute to the stream.
+    ``finish`` writes the call's text to the stream once, escaped, then flushes it."""
+
+    _stream: TextIO
+    _parts: list[str]
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        self._parts = list[str]()
+
+    def write(self, text: object) -> int:
+        # A text stream refuses any other type inside emit, where the subclass can see it
+        if not isinstance(text, str):
+            raise TypeError(f"write() argument must be str, not {type(text).__name__}")
+        self._parts.append(text)
+        return len(text)
+
+    def writelines(self, lines: Iterable[object]) -> None:
+        for text in lines:
+            self.write(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def finish(self) -> None:
+        """Write everything collected through ``display.escape_control``, keeping one final line
+        feed raw, and flush the stream."""
+        text = "".join(self._parts)
+        body = text.removesuffix("\n")
+        self._stream.write(display.escape_control(body) + text[len(body) :])
+        self._stream.flush()
+
+
+class _CollectedEmission(NamedTuple):
+    handler: logging.Handler
+    stream: TextIO  # the stream the call read at its start, which the hooks decide by
+    collector: _StreamCollector
+
+
+def _runs_own_emit(handler: logging.Handler) -> bool:
+    """Whether dispatching to ``handler``, a ``StreamHandler``, runs an ``emit`` of its own
+    rather than ``StreamHandler.emit`` (Pivot's hook, when it is installed)."""
+    # The class dict, read at each call, holds the emit installed or restored at that time.
+    return "emit" in vars(handler) or type(handler).emit is not vars(logging.StreamHandler)["emit"]
+
+
+def _collector_stream(handler: logging.StreamHandler[TextIO]) -> TextIO | _StreamCollector:
+    """``stream`` of the class ``_emit_collected`` gives a handler whose stream is not shadowed
+    by ``__dict__``: the collector inside that call, and the handler class's own stream in any
+    other thread."""
+    active = _collected_emission.get()
+    if active is not None and active.handler is handler:
+        return active.collector
+    return cast("logging.StreamHandler[TextIO]", super(type(handler), handler)).stream
+
+
+def _emit_collected(
+    handler: logging.StreamHandler[TextIO], record: logging.LogRecord, stream: TextIO
+) -> None:
+    """Run the subclass's own ``emit`` with a collector in place of its terminal ``stream``, then
+    write what the call wrote to the stream once, escaped (spec Decision 6, "A subclass's own
+    emit"). An error from ``emit`` goes on after that write. The handler's ``stream``, the
+    contents of its ``__dict__`` and its class are as they were after the call."""
+    collector = _StreamCollector(stream)
+    token = _collected_emission.set(_CollectedEmission(handler, stream, collector))
+    original_class = type(handler)
+    descriptor = next(
+        (vars(base)["stream"] for base in original_class.__mro__ if "stream" in vars(base)), None
+    )
+    fields = vars(handler)
+    had_stream = "stream" in fields
+    previous_stream = fields.get("stream")
+    # A property or a slot is not shadowed by __dict__: for this call, a class that differs from
+    # the handler's own only in ``stream`` and keeps its names, which no __dict__ key changes.
+    swap_class = inspect.isdatadescriptor(descriptor)
+    try:
+        if swap_class:
+            handler.__class__ = type(
+                original_class.__name__,
+                (original_class,),
+                {
+                    "__slots__": (),
+                    "__qualname__": original_class.__qualname__,
+                    "__module__": original_class.__module__,
+                    "stream": property(_collector_stream),
+                },
+            )
+        else:
+            fields["stream"] = collector
+        try:
+            handler.emit(record)
+        finally:
+            if swap_class:
+                handler.__class__ = original_class
+            elif vars(handler).get("stream") is collector:
+                # A stream the subclass set during the call stays
+                if had_stream:
+                    vars(handler)["stream"] = previous_stream
+                else:
+                    del vars(handler)["stream"]
+    finally:
+        _collected_emission.reset(token)
+        collector.finish()
+
+
+def _handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
+    """``logging.Handler.handle``: filter the record, then emit it under the handler's lock. A
+    ``StreamHandler`` subclass whose own ``emit`` runs, on a terminal stream read at the start
+    of the call, writes into a collector (``_emit_collected``); every other emission is as
+    natively."""
+    accepted = self.filter(record)
+    if isinstance(accepted, logging.LogRecord):
+        record = accepted
+    if accepted:
         self.acquire()
         try:
-            if _is_terminal_stream(self):
-                _terminal_snapshot.set(True)
-                try:
-                    record = _terminal_record(record)
-                except RecursionError:
-                    raise
-                except Exception:  # what StreamHandler.emit reports
-                    self.handleError(record)
-                    return accepted
-            if record is original:
-                self.emit(record)
+            stream = _process_stream(self)
+            if stream is not None and _runs_own_emit(self) and _terminal_values.is_terminal(stream):
+                _emit_collected(cast("logging.StreamHandler[TextIO]", self), record, stream)
             else:
-                token = _terminal_emission.set((record, original))
-                try:
-                    self.emit(record)
-                finally:
-                    _terminal_emission.reset(token)
+                self.emit(record)
         finally:
             self.release()
-        return accepted
-    finally:
-        _terminal_snapshot.reset(snapshot_token)
+    return accepted
 
 
 def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> None:
     """Python's default error path, with safe stderr diagnostics and the record left unchanged."""
     _ = self  # Preserve handleError(self=..., record=...) keyword calls.
-    active = _terminal_emission.get()
-    if active is not None and record is active[0]:
-        record = active[1]
-    # Like Python's handleError, this is called while handling the emit/preparation failure.
+    # Like Python's handleError, this is called while handling the emit failure.
     _report_logging_error(record, cast("BaseException", sys.exception()))
 
 
@@ -310,7 +471,7 @@ def _report_logging_error(record: logging.LogRecord, error: BaseException) -> No
     """Write Python's default logging error report, escaping its outside text before layout.
 
     The report always goes to ``sys.stderr``, including a nonterminal handler's report. The
-    error uses ``_shown_traceback``, the call stack uses ``_terminal_values.shown_frame``,
+    error uses ``_terminal_values.shown_traceback``, the call stack uses ``shown_frame``,
     and the message and arguments are escaped without modifying the record. Respect
     ``logging.raiseExceptions``, RecursionError from the message's repr, and OSError from stderr.
     """
@@ -318,13 +479,22 @@ def _report_logging_error(record: logging.LogRecord, error: BaseException) -> No
     if not (logging.raiseExceptions and stderr):
         return
     trace = error.__traceback__
-    # Skip the record-dispatch adapter as well as logging's frames to find the caller for
-    # preparation failures and failures caught inside StreamHandler.emit.
+    # Skip Pivot's logging hooks and native path as well as logging's frames, so the call stack
+    # starts at the caller's logging call.
     frame = None if trace is None else trace.tb_frame
     package = os.path.dirname(logging.__file__)
     while frame is not None and (
         os.path.dirname(frame.f_code.co_filename) == package
-        or frame.f_code is _handle_terminal_record.__code__
+        or frame.f_code
+        in (
+            _handle_record.__code__,
+            _emit_record.__code__,
+            _format_record.__code__,
+            _handler_text.__code__,
+            _emit_collected.__code__,
+            _SafeFormatter.format.__code__,
+        )
+        or frame.f_code.co_filename == _terminal_values.__file__
     ):
         frame = frame.f_back
     if frame is None:
@@ -342,7 +512,7 @@ def _report_logging_error(record: logging.LogRecord, error: BaseException) -> No
     try:
         report = display.compose(
             "--- Logging error ---\n{trace}\nCall stack:\n{origin}",
-            trace=_shown_traceback(error, trace),
+            trace=_terminal_values.shown_traceback(error, trace),
             origin=origin,
         )
         stderr.write(display.terminal_message(report))
@@ -363,27 +533,6 @@ def _report_logging_error(record: logging.LogRecord, error: BaseException) -> No
             stderr.write(display.terminal_message(details))
     except OSError:  # Python's report gives up on a stream it cannot write
         pass
-
-
-class _NativeStack(str):
-    """The ``stack_info`` text ``_find_caller`` captures: the string is Python's own text, which
-    every raw reader sees, and ``composed`` holds its terminal view for ``_terminal_record``.
-    A pickle (``SocketHandler``'s wire record) holds a plain ``str``, so a receiver reads it
-    without Pivot; a deep copy of a record keeps the view."""
-
-    composed: str
-
-    def __new__(cls, composed: str) -> Self:
-        stack = super().__new__(cls, composed)
-        stack.composed = composed
-        return stack
-
-    @override
-    def __reduce__(self) -> tuple[type[str], tuple[str]]:
-        return (str, (str(self),))
-
-    def __deepcopy__(self, _memo: dict[int, object]) -> Self:
-        return self
 
 
 def _find_caller(
@@ -415,7 +564,7 @@ def _find_caller(
             if lines is not None:
                 outside.extend(lines.split("\n"))
         fields = tuple(outside)
-        stack_text = _NativeStack(
+        stack_text = _terminal_values.NativeStack(
             display.rewrite_messages(functools.partial(_format_stack, stack, fields), *fields)
         )
     return code.co_filename, frame.f_lineno, code.co_name, stack_text
@@ -435,113 +584,34 @@ def _format_stack(stack: traceback.StackSummary, outside: tuple[str, ...], *fiel
     return ("Stack (most recent call last):\n" + "".join(stack.format())).removesuffix("\n")
 
 
-def _run_dict_get_message(record: logging.LogRecord, getter: Callable[[], str]) -> str:
-    """Expose raw character arguments only while the getter computes its escaped message."""
-    if not (_terminal_snapshot.get() and isinstance(record.msg, dict)):
-        return getter()
-    unwrapped = _terminal_values.unwrap_char_args(record.args)
-    if unwrapped is None:
-        return display.terminal_message(getter())
-    saved = record.args
-    record.args = unwrapped
-    try:
-        return display.terminal_message(getter())
-    finally:
-        record.args = saved
-
-
-def _wrap_get_message(previous: Callable[..., str]) -> Callable[..., str]:
-    @functools.wraps(previous)
-    def get_message(self: logging.LogRecord) -> str:
-        return _run_dict_get_message(self, functools.partial(previous, self))
-
-    return get_message
-
-
-class _DictGetterMixin(logging.LogRecord):
-    __slots__: tuple[()] = ()
-
-    @override
-    def getMessage(self) -> str:
-        return _run_dict_get_message(self, super().getMessage)
-
-
-def _dict_getter_class(record_type: type[logging.LogRecord]) -> type[logging.LogRecord]:
-    if record_type is logging.LogRecord:
-        return _DictGetterMixin
-    if issubclass(record_type, _DictGetterMixin):
-        return record_type
-    return cast(
-        "type[logging.LogRecord]",
-        type(record_type.__name__, (_DictGetterMixin, record_type), {"__slots__": ()}),
-    )
-
-
-def _wrap_format_message(previous: Callable[..., str]) -> Callable[..., str]:
-    @functools.wraps(previous)
-    def format_message(self: logging.Formatter, record: logging.LogRecord) -> str:
-        if _terminal_snapshot.get() and isinstance(record.msg, dict):
-            record.message = display.terminal_message(record.message)
-        return previous(self, record)
-
-    return format_message
-
-
-def _wrap_traceback_init(previous: Callable[..., None]) -> Callable[..., None]:
-    # The closure retains a host's initializer across nested invocations and other threads.
-    @functools.wraps(previous)
-    def initialize(
-        self: traceback.TracebackException,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        exc_traceback: TracebackType | None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        enabled = _terminal_snapshot.get()
-        token = _terminal_snapshot.set(False)
-        try:
-            previous(self, exc_type, exc_value, exc_traceback, *args, **kwargs)
-        finally:
-            _terminal_snapshot.reset(token)
-        if enabled:
-            _terminal_values.escape_traceback(self, exc_value)
-
-    return initialize
-
-
 def _install_log_hooks() -> None:
-    """Install terminal dispatch and snapshot hooks, preserving host callers and error hooks."""
-    # Typeshed says bool; Python 3.13 also returns the filter's LogRecord.
-    logging.Handler.handle = _handle_terminal_record  # pyright: ignore[reportAttributeAccessIssue]
+    """Install output-boundary hooks, preserving host callers and error hooks."""
+    if getattr(logging.Handler.handle, "__globals__", None) is vars(logging):
+        logging.Handler.handle = _handle_record  # pyright: ignore[reportAttributeAccessIssue] - Python 3.13 filters can return a LogRecord
+    if getattr(logging.Handler.format, "__globals__", None) is vars(logging):
+        logging.Handler.format = _format_record
+    if getattr(vars(logging.StreamHandler)["emit"], "__globals__", None) is vars(logging):
+        logging.StreamHandler.emit = _emit_record
     # A custom finder owns caller selection and supplies opaque stack text.
     if getattr(logging.Logger.findCaller, "__globals__", None) is vars(logging):
         logging.Logger.findCaller = _find_caller
     # Subclass overrides remain in control, including any delegation to the base method.
     if getattr(logging.Handler.handleError, "__globals__", None) is vars(logging):
         logging.Handler.handleError = _handle_logging_error
-    get_message = logging.LogRecord.getMessage
-    if getattr(get_message, "__globals__", None) is not globals():
-        logging.LogRecord.getMessage = _wrap_get_message(get_message)
-    format_message = logging.Formatter.formatMessage
-    if getattr(format_message, "__globals__", None) is not globals():
-        logging.Formatter.formatMessage = _wrap_format_message(format_message)
-    initializer = traceback.TracebackException.__init__
-    if getattr(initializer, "__globals__", None) is not globals():
-        traceback.TracebackException.__init__ = _wrap_traceback_init(initializer)
-    _terminal_values.install_rich_traceback_hooks(_terminal_snapshot)
 
 
 @contextlib.contextmanager
 def _plain_logs() -> Generator[None]:
     """Protect terminal handlers in every thread and restore an embedder's logging state.
 
-    Handler dispatch prepares a copy after filters accept the original, before the handler's
-    own formatter runs. This includes subclasses, lastResort and handlers added during the
-    invocation. Native findCaller captures stack provenance before flattening. Other transports
-    keep the original. Python's default error reports escape outside text on stderr; explicit
-    custom error handlers keep their behavior. Only newly attached handlers are closed. A nested
-    invocation restores the outer one's hooks, handler lists and levels.
+    The ``Handler.handle``, ``Handler.format`` and ``StreamHandler.emit`` hooks escape a
+    record's text at the output boundary, for each ``StreamHandler`` on the process's stdout or
+    stderr and ``lastResort``, including
+    handlers added during the invocation; other transports keep logging's own behaviour.
+    Native findCaller captures stack provenance before flattening. Python's default error
+    reports escape outside text on stderr; custom error handlers keep their behavior. Only
+    newly attached handlers are closed. Each hook found replaced by other code stays, and a
+    nested invocation restores the outer one's hooks, handler lists and levels.
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -557,34 +627,24 @@ def _plain_logs() -> Generator[None]:
         if (handler := reference()) is not None
     }
     previous_handle = logging.Handler.handle
+    previous_format = logging.Handler.format
+    previous_emit = vars(logging.StreamHandler)["emit"]
     previous_caller = logging.Logger.findCaller
     previous_error = logging.Handler.handleError
-    previous_get_message = logging.LogRecord.getMessage
-    previous_format_message = logging.Formatter.formatMessage
-    previous_snapshot = traceback.TracebackException.__init__
-    previous_rich = _terminal_values.snapshot_rich_traceback_state()
     _install_log_hooks()
-    installed_get_message = logging.LogRecord.getMessage
-    installed_format_message = logging.Formatter.formatMessage
-    installed_snapshot = traceback.TracebackException.__init__
-    snapshot_token = _terminal_snapshot.set(False)
     try:
         yield
     finally:
-        _terminal_snapshot.reset(snapshot_token)
-        if logging.Handler.handle is _handle_terminal_record:
+        if logging.Handler.handle is _handle_record:
             logging.Handler.handle = previous_handle
+        if logging.Handler.format is _format_record:
+            logging.Handler.format = previous_format
+        if vars(logging.StreamHandler)["emit"] is _emit_record:
+            logging.StreamHandler.emit = previous_emit
         if logging.Logger.findCaller is _find_caller:
             logging.Logger.findCaller = previous_caller
         if logging.Handler.handleError is _handle_logging_error:
             logging.Handler.handleError = previous_error
-        if logging.LogRecord.getMessage is installed_get_message:
-            logging.LogRecord.getMessage = previous_get_message
-        if logging.Formatter.formatMessage is installed_format_message:
-            logging.Formatter.formatMessage = previous_format_message
-        if traceback.TracebackException.__init__ is installed_snapshot:
-            traceback.TracebackException.__init__ = previous_snapshot
-        _terminal_values.restore_rich_traceback_state(previous_rich)
         added = dict[int, logging.Handler]()
         for logger in _loggers():
             added.update(
@@ -789,78 +849,14 @@ class _StderrHandler(logging.StreamHandler[TextIO]):
         return sys.stderr
 
 
-def _terminal_record(record: logging.LogRecord) -> logging.LogRecord:
-    """Copy a record with safe display values, structured messages and Python's traceback layout."""
-    emission = _terminal_emission.get()
-    if emission is not None and record is emission[0]:
-        return record
-    shown = copy.copy(record)
-    if shown is record or type(shown) is not type(record) or shown.__dict__ is record.__dict__:
-        raise ValueError("LogRecord copy must be independent and preserve its type")
-    active = set[int]()
-    for name, value in record.__dict__.items():
-        if name not in ("msg", "args", "exc_info", "exc_text", "stack_info"):
-            shown.__dict__[name] = _terminal_values.prepare_value(value, active)
-    # Descriptors, rather than attribute names, retain shadowed and name-mangled slots.
-    for owner in type(record).__mro__:
-        for descriptor in vars(owner).values():
-            if not isinstance(descriptor, types.MemberDescriptorType):
-                continue
-            try:
-                value = descriptor.__get__(record, type(record))
-            except AttributeError:  # an uninitialized slot has no state to copy
-                continue
-            descriptor.__set__(shown, _terminal_values.prepare_value(value, active))
-    message_value: object = record.msg
-    if isinstance(record.msg, dict):
-        shown.msg = _terminal_values.prepare_value(message_value, active)
-        shown.args = cast(
-            "tuple[object, ...] | Mapping[str, object]",
-            _terminal_values.prepare_value(record.args, active, char_arg=True),
-        )
-        if (
-            type(record).getMessage is not logging.LogRecord.getMessage
-            or getattr(logging.LogRecord.getMessage, "__globals__", None) is not globals()
-        ):
-            shown.__class__ = _dict_getter_class(type(record))
-    else:
-        message = display.text_of(message_value)
-        if record.args:
-            message = display.percent_message(message, record.args)
-        shown.msg = display.terminal_message(message)
-        shown.args = ()
-    if record.exc_info:
-        # Native and foreign structured formatters need the actual exception metadata.
-        shown.exc_info = record.exc_info
-        shown.exc_text = None
-    elif record.exc_text:
-        shown.exc_text = display.terminal_message(record.exc_text)
-    stack = record.stack_info
-    if stack:
-        shown.stack_info = display.terminal_message(
-            stack.composed if isinstance(stack, _NativeStack) else stack
-        )
-    return shown
-
-
 class _SafeFormatter(logging.Formatter):
-    """Formats a record as its message (and traceback), safe to print: control characters
-    escaped, URL credentials hidden.
-
-    A native getter consumes the prepared copy's current fields. Non-dictionary messages use
-    ``display.percent_message`` to retain composed layout. Live exceptions use
-    ``_shown_traceback``, including when this formatter is called outside a CLI invocation.
-    Native stacks retain captured layout; opaque cached traceback or stack text is escaped
-    whole. The original record remains unchanged for other handlers.
-    """
+    """Pivot's own formatter: the native path's line (``_terminal_values.native_line``), inside
+    and outside a handler, with URL credentials hidden in the whole line. It changes no
+    attribute of the record."""
 
     @override
     def format(self, record: logging.LogRecord) -> str:
-        token = _terminal_snapshot.set(True)
-        try:
-            return display.redact_url_credentials(super().format(_terminal_record(record)))
-        finally:
-            _terminal_snapshot.reset(token)
+        return display.redact_url_credentials(_terminal_values.native_line(self, record))
 
     @override
     def formatException(
@@ -868,33 +864,7 @@ class _SafeFormatter(logging.Formatter):
         ei: tuple[type[BaseException], BaseException, TracebackType | None]
         | tuple[None, None, None],
     ) -> str:
-        return _shown_traceback(ei[1], ei[2])
-
-
-def _shown_traceback(error: BaseException | None, trace: TracebackType | None) -> str:
-    """The traceback ``logging.Formatter.formatException`` prints for ``error``, with each outside
-    text escaped before Python lays it out: each exception's message and notes, its type's name,
-    each frame's file name, function name and source lines, and a SyntaxError's file, text and
-    message, through the causes, contexts and groups. A composed message keeps its own line
-    breaks. Text with no control character prints as Python prints it.
-
-    It escapes a snapshot (``traceback.TracebackException``), never the exception. The fields it
-    replaces are Python 3.13's: ``_str`` holds the message ``format`` prints, and a frame's
-    source lines are read (``_original_lines``) by the raw file name before the frame is rebuilt
-    with the escaped name and the escaped lines.
-    """
-    if error is None:
-        return "NoneType: None"
-    # This renderer also works outside installed hooks. Escape the captured tree exactly once.
-    token = _terminal_snapshot.set(False)
-    try:
-        snapshot = traceback.TracebackException(type(error), error, trace, compact=True)
-    finally:
-        _terminal_snapshot.reset(token)
-    _terminal_values.escape_traceback(snapshot, error)
-    text = "".join(snapshot.format())
-    # Outside fields were escaped before Python supplied these layout separators.
-    return display.join("\n", text.removesuffix("\n").split("\n"))
+        return _terminal_values.shown_traceback(ei[1], ei[2])
 
 
 def _setup_logging(verbose: bool, quiet: bool) -> None:

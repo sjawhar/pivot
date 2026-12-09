@@ -268,43 +268,79 @@ newline. Use `display.safe_line` only for a value that must fit on one line, not
 diagnostic reason. Keep the original reason for JSON, JSONL, RPC, history and worker results;
 terminal formatting must not replace the stored text.
 
-During a CLI invocation, terminal stream handlers format a copy of each log record using their
-own formatter and layout. This includes handlers installed by pipeline code, subclasses and
-`logging.lastResort`. A terminal stream is `sys.stdout`, `sys.stderr`, `sys.__stdout__` or
-`sys.__stderr__`; a file, queue, socket or in-memory stream handler on any other stream keeps
-the original record and its raw data.
+During a CLI invocation, Pivot escapes log output where a handler writes it, not in the
+record. The rule applies to a `logging.StreamHandler` whose stream, read at that call, is the
+same object as `sys.stdout`, `sys.stderr`, `sys.__stdout__` or `sys.__stderr__`. It includes
+pipeline handlers, subclasses and `logging.lastResort`. A file, queue, socket or in-memory
+handler on any other stream keeps logging's own behavior. Handlers and formatters receive the
+original record, with its own class and typed values; Pivot does not copy it or replace its
+values.
 
-Terminal copies preserve the record's factory subtype, methods and initialized slots without
-evaluating unused properties. Exact `bool`, `int`, `float` and `None` values keep their types.
-Numeric subclasses keep numeric storage for JSON keys and values. Other objects are converted
-only when displayed, with `%s`, `%r` and brace conversions escaped separately. A custom
-`__format__` is called once with the requested spec, then its result is escaped; the custom
-formatter owns its padding and errors. Supported numeric conversions remain available.
-Dictionaries, lists, tuples, sets and frozensets are copied recursively. A recursive reference
-becomes `...`. Escaped keys and set members keep raw lookup and distinct entries, even when their
-displayed text is identical.
+A native formatter is an exact `logging.Formatter` or Pivot's `_SafeFormatter`, with an exact
+`PercentStyle`, `StrFormatStyle` or `StringTemplateStyle`. Its formatting methods and its
+style's formatting methods must still be logging's own definitions, with no instance-method
+replacement; `_SafeFormatter` supplies its own `format` and `formatException`. Every other
+formatter, including a subclass of either formatter class, is custom. `lastResort` uses the
+same classification, including when it has no formatter and uses logging's default.
 
-A dictionary message stays a dictionary, with prepared arguments, even when empty. Structured
-formatters can read it without interpolation. A standard formatter calls the copied record's
-native `getMessage()` on its current prepared `msg` and `args`. Redactions and replacements
-therefore govern the output, including formatter-owned record copies. Native dictionary
-rendering may quote backslashes in escaped leaves; ordinary ASCII output is unchanged. Literal
-percent signs remain literal without arguments. No synthetic record fields are added, and
-terminal formatting never mutates the original record or its nested values. Escape values
-before the formatter adds its layout, not the formatter's entire output.
-Dictionary interpolation results (including `%c`) escape controls, and native traceback
-snapshots also redact URL credentials.
+For a native formatter, on a terminal, a pipe or a redirected file, Pivot builds the line
+without adding or changing record attributes (`message`, `asctime` and `exc_text` included).
+The message is made once per call, even if the format does not place it. A composed message
+keeps its authored line breaks and escapes its outside fields; other messages are outside
+text as a whole. Only fields the format places are read and converted. Pivot's computed
+message and time take precedence, then the record's fields, then the formatter's defaults.
 
-Structured `exc_info` retains real exception objects and exception tuples. During terminal
-formatting, native `traceback.TracebackException` snapshots and `rich.traceback.Traceback`
-renders escape messages, source fields, locals and notes while preserving positions, chains,
-syntax details and groups. Rich protection installs lazily, without loading its renderer at CLI
-startup. Both boundaries look up source using raw filenames before escaping displayed text,
-and use captured exception text without converting the exception a second time. Nested
-nonterminal emissions keep raw snapshots and renders. Embedded invocations restore the
-snapshot methods and import hooks they found; the console entry point keeps protection through
-process shutdown. Arbitrary manual traversal of raw frames remains outside these renderer
-boundaries. Direct exception display in ordinary extra fields still uses escaped conversions.
+The format string and formatted time keep their own tabs, line breaks and colours. A plain
+message placeholder places the message's terminal view. Other message placeholders apply
+their conversion and full spec to the raw message, then escape the result. For other text
+fields, precision cuts the raw converted text, then `display.safe_line` escapes it, then width,
+fill and alignment pad that escaped text. Numeric and custom `__format__` conversions run
+once with their full spec, then their result is escaped. A brace spec with nested fields is
+built and applied natively, then the whole result is escaped, including any fill from a
+record field. A conversion that raises reaches logging's error report.
+
+A live `exc_info` is rendered from the exception, not a cached `exc_text`: Python's traceback
+layout stays, while messages, notes, type names, frame fields and syntax-error fields are
+escaped through causes, contexts and groups. An `exc_text` placeholder still reads the
+record's own value. Without `exc_info`, non-empty `exc_text` is escaped whole. Native
+`stack_info=True` keeps Python's captured layout; other stack text is escaped whole. A line
+feed is added before a traceback or stack only if the line does not already end with one.
+`_SafeFormatter` also hides URL credentials across the completed line.
+
+For a custom formatter on a terminal, `display.escape_control` escapes the whole text it
+returns, including its own colours, tabs and line breaks, even a final line break. The
+handler's `terminator` remains as written. On a pipe or a redirected file, the formatter's
+text prints unchanged. In both cases the formatter reads the record's own typed values, and
+URL credentials stay as it wrote them. This rule also covers a custom formatter that reads or
+appends a traceback itself. A handler's own `format` is treated as custom output unless it
+delegates to `logging.Handler.format` in the same emission; no text is treated twice.
+
+The terminal test asks the stream's `isatty()` at each call. A stream with no `isatty`, or
+whose `isatty` raises, is not a terminal; Pivot never asks the file descriptor instead. For an
+already-imported Rich `FileProxy`, Pivot asks its `rich_proxied_file` instead, repeatedly
+through nested proxies, without importing Rich at CLI startup.
+
+For a handler subclass whose own `emit` writes to its `stream`, Pivot collects that call's
+`write`, `writelines` and `super().emit` output on a terminal. Inside the call, the formatter's
+text is left unchanged. When `emit` returns or raises, the collected text is escaped once
+through `display.escape_control`, keeping only one final line feed raw, and written and
+flushed to the original stream. An error from `emit` then propagates. After the call, the
+handler's `stream`, the contents of its `__dict__` and its class are as they were; a stream
+the subclass set during the call stays. On a pipe or a redirected file, no collector is used:
+each write appears at once, and `logging.Handler.format` follows the native or custom rule
+above.
+
+This has costs on a terminal: even a native formatter's own tabs and colour codes show
+escaped, output appears when `emit` ends, and a tab in a terminator written by `super().emit`
+is escaped too. URL credentials stay as the formatter wrote them in that subclass's
+collected terminal output, while the native path hides them on a pipe. A write to another
+stream object, such as a direct write to `sys.__stderr__`, is outside this output rule.
+Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes
+through its own Rich console, and a claim needs the `c-richhandler` check of its actual output.
+
+The console entry point keeps the log and warning hooks installed through process exit,
+including late non-daemon threads and completion requests. An embedded invocation restores
+the hooks, handler lists and levels it found.
 
 ### JSON Output
 
