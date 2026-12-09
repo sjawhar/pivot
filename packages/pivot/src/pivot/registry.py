@@ -6,7 +6,6 @@ import functools
 import inspect
 import json
 import logging
-import os
 import pathlib
 import posixpath
 from typing import (
@@ -815,39 +814,32 @@ def _compute_file_fingerprint(
     code a worker receives, not as it is on disk now. It is looked up by the name it was loaded
     under first: a link on the way may lead elsewhere by now, and its real path with it. Its entry
     is empty, with the native unreadable-source mark, when its record holds no readable bytes or
-    Pivot cannot show that each module object recorded from it ran exactly once
-    (``loaded_source.modules_without_one_run``): a second run can leave code of the first alive.
+    Pivot cannot show that each module object recorded from it ran exactly once, including a
+    persistent repeat fact after retirement (``loaded_source.modules_without_one_run``).
     No value the stage captures is read.
     """
     result = dict[str, str]()
     for code_file in code_files(func, code_deps, project.get_project_root(), stage_name):
         spelled = str(code_file.spelled)
-        resolved = code_file.spelled.resolve()
-        matched_path = spelled
+        paths = {spelled}
+        if unproven := loaded_source.modules_without_one_run(paths):
+            skip.mark_unreadable_source(result, unproven)
+            result[f"file:{code_file.key}"] = ""
+            continue
         digest = fingerprint.source_file_record(spelled)
         if digest is None:
-            matched_path = str(resolved)
-            digest = fingerprint.source_file_record(matched_path)
+            absolute = str(code_file.spelled.absolute())
+            if absolute != spelled:
+                digest = fingerprint.source_file_record(absolute)
         if digest is None:
-            if unproven := loaded_source.modules_without_one_run(
-                {spelled, os.path.abspath(spelled), str(resolved)}
-            ):
-                skip.mark_unreadable_source(result, unproven)
-                digest = ""
-            else:
+            resolved = code_file.spelled.resolve()
+            digest = fingerprint.source_file_record(str(resolved))
+            if digest is None:
                 if not resolved.exists():
                     raise FileNotFoundError(f"code file not found: {code_file.declared}")
                 digest = cache.hash_file(resolved)[0]
-        elif not digest:
-            skip.mark_unreadable_source(
-                result,
-                loaded_source.modules_from_files({matched_path, os.path.abspath(matched_path)}),
-            )
-        elif unproven := loaded_source.modules_without_one_run(
-            {matched_path, os.path.abspath(matched_path)}
-        ):
-            skip.mark_unreadable_source(result, unproven)
-            digest = ""
+        if not digest:
+            skip.mark_unreadable_source(result, loaded_source.modules_from_files(paths))
         result[f"file:{code_file.key}"] = digest
     return result
 

@@ -106,6 +106,7 @@ def _make_stage_info(
         "incremental_inputs": {},
         "unsafe_fingerprint": False,
         "no_fingerprint": False,
+        "declared_code_files": (),
         "loaded_sources_token": "",
         "remote_run_cache": None,
     }

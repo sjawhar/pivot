@@ -563,13 +563,8 @@ def _track_stage_imports(covered: frozenset[str]) -> Generator[_StageImports]:
 def _used_modules(
     stage_info: WorkerStageInfo, manifest: dict[str, str], project_root: pathlib.Path
 ) -> tuple[dict[str, str], set[str]]:
-    used = set[str]()
     if stage_info["no_fingerprint"]:
-        files = {
-            os.path.realpath(project_root / key.removeprefix("file:"))
-            for key in manifest
-            if key.startswith("file:")
-        }
+        files = set(stage_info["declared_code_files"])
         # The body contributes only file hashes; code and owner entries belong to loaders.
         # check_stage uses manifest_entries to parse their dependency/output prefixes.
         loaders = {
@@ -577,7 +572,9 @@ def _used_modules(
             for key, value in manifest.items()
             if key.startswith(("dep:", "out:", "owner:"))
         }
+        skip.mark_unreadable_source(loaders, loaded_source.modules_without_one_run(files))
         return loaders, loaded_source.modules_from_files(files)
+    used = set[str]()
     stage_func = inspect.unwrap(stage_info["func"])
     stage_file = inspect.getsourcefile(stage_func)
     if (
@@ -955,6 +952,8 @@ class WorkerStageInfo(TypedDict):
     unsafe_fingerprint: bool
     # The stage is `@no_fingerprint`: its declared files are its code, so imports are not checked.
     no_fingerprint: bool
+    # Original absolute spellings, preserving links and `..`; AST stages declare no code files.
+    declared_code_files: tuple[str, ...]
     # `loaded_source.token()` of the user code the coordinator loaded when it sent the stage. The
     # worker got those digests once, when it started (`core._init_worker`); `loaded_sources`
     # carries them again only when the coordinator loaded code after that.

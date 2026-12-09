@@ -1870,6 +1870,19 @@ def prepare_worker_info(
         collection_params=stage_info["collection_params"],
         unsafe_fingerprint=stage_info["unsafe_fingerprint"],
         no_fingerprint=stage_info["no_fingerprint"],
+        declared_code_files=(
+            tuple(
+                str(code_file.spelled.absolute())
+                for code_file in registry.code_files(
+                    stage_info["func"],
+                    stage_info["code_deps"],
+                    project_root,
+                    stage_info["name"],
+                )
+            )
+            if stage_info["no_fingerprint"]
+            else ()
+        ),
         loaded_sources_token=sources_token,
         remote_run_cache=remote_run_cache,
     )

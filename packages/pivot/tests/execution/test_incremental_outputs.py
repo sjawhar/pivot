@@ -112,6 +112,7 @@ def _worker_info(
         incremental_inputs={"previous": output.identity},
         unsafe_fingerprint=False,
         no_fingerprint=False,
+        declared_code_files=(),
         loaded_sources_token="",
         remote_run_cache=None,
     )

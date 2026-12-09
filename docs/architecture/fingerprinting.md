@@ -486,42 +486,54 @@ by that body do not gain source-trust checks.
 A `@no_fingerprint` stage's body keeps whole-file hashing and walks no value the stage captures:
 apart from the submodule scan above, which checks the type of each global and cell its own code
 names, nothing reads its globals, cells, instances or containers, so its cost does not depend on
-what the stage reaches. Each declared file (the stage's own file and each `code_deps` entry)
-takes its current record (`fingerprint.source_file_record`, by the spelled path, then the
-resolved one), keeping the matched path. A matched record with no readable bytes takes the native
-`unreadable-source:` path with the module names from `loaded_source.modules_from_files` on that
-matched path and its absolute form, so retargeting a declared symlink after loading keeps the
-matched record's mark. A readable record also takes that path when Pivot cannot show that every
-resident, retained run, live class marker and live module owner at the matched file ran exactly
-once (`loaded_source.modules_without_one_run`): a second run into the same namespace can leave a
-function, methodless class or module value of the first alive, and the stage may read it. When no
-`by_file` record matches, the run check still inspects the spelled, absolute and resolved paths
-for retained runs, live class markers and live module owners whose owner did not run once, so a
-twice-run module popped from `sys.modules` and pruned while a stage holds its code, a methodless
-class or the module object itself stays unreadable instead of falling back to disk; only when no
-module is named does the file keep the disk hash and missing-file error. The check reads module
-records, resident owners, retained runs, live class markers and live module owners at those file
-paths from one payload with no digest filter, and names a module unless every owner found for it
-is neither poisoned nor failed and shows exactly one run.
-Publishing a new run compacts earlier dead runs at that path into byte-free tombstones (retaining
-owner history until `loaded_source.prune` drops them) and drops orphaned class markers. A run
-before Pivot saw the object counts as one: one whose bytes `_verified_source` accepted, or one
-that the namespace's `__builtins__` key shows when Pivot's loader starts on an object it has not
-seen run (`exec` adds the key, `module_from_spec` leaves it out). User code that deletes
+what the stage reaches. Each declared file is the stage's own file or a `code_deps` entry.
+Both source readers (`loaded_source.modules_from_files` and `modules_without_one_run`) select
+paths in one direction: the original spelling and its absolute spelling take precedence over
+current resolution, and a matched record adds only its captured real origin, not other aliases
+or its other filename. Absolute spelling preserves symlinks and `..` after them. Thus, if F ran
+twice through A and A is retargeted to G, declaring A or F remains refused, while declaring G
+directly stays clean even after G loads once through A.
+
+The file takes the native `unreadable-source:` path when its record has no readable bytes or
+Pivot cannot show that its recorded module objects ran exactly once. The latter check reads one
+payload's module records, resident owners, retained runs, live class markers, live module owners
+and persistent repeated-file facts, never captured values. A second execution records the fact
+for the owner's captured origins, loaded spellings and module names in the same atomic
+source-authority publication as its execution or claim, whether or not a fingerprint is
+requested. A clean replacement owner cannot erase it. Original-spelling facts are read before
+resolving a declaration, so a retargeted link retains its refusal after ordinary records vanish.
+These refusals produce an empty `file:` entry and native mark before disk fallback or a
+missing-file error. A clean once-run file keeps its recorded digest
+(`fingerprint.source_file_record`); a truly unrecorded file keeps its disk hash or missing-file
+error.
+
+A run before Pivot saw the object counts as one: one whose bytes `_verified_source` accepted, or
+one that the namespace's `__builtins__` key shows when Pivot's loader starts on an object it has
+not seen run (`exec` adds the key, `module_from_spec` leaves it out). User code that deletes
 `__builtins__` from a namespace between two runs hides the earlier run; like a forged class
 identity (below), it acts against Pivot's own analysis. User code that adds the key to a fresh
-module before its first run causes a rerun, never a stale result. The check applies only to a
-declared file's entry, and AST fingerprinting and the worker's trust checks do not read it. Its
-mark is a native mark of the current fingerprint, so the generation, lock and run-cache tiers
-refuse reuse for it, and the stage's loaders are still walked as above.
+module before its first run causes a rerun, never a stale result.
 
-The cost is reruns in a long-lived process. In `pivot repro --watch` or `--serve`, once a module
-object of a declared file has run a second time, each `@no_fingerprint` stage that declares that
-file reruns on every later run of that process, also when nothing it reads changed, while Pivot
-keeps that module object's record of more than one run. A fresh process caches the stage again,
-and so does the same process once a fresh module object replaces that object and
-`loaded_source.prune` retires its record. AST-fingerprinted stages keep reuse when all reached
-code has valid provenance, while shared-slot classes keep their one-execution rule. The cost is a
+Workers check their own declared-file source state before reuse and after execution through the
+same readers (`worker._used_modules`). The coordinator sends required transient
+`WorkerStageInfo.declared_code_files`: the original absolute spellings from `registry.code_files`,
+not paths reconstructed from normalized `file:` keys; AST stages carry `()`. Worker-local native
+refusals join the existing loader code and `owner:` trust checks. They veto generation, matching
+locks and local or remote run-cache reuse, and mark the outgoing lock, even after ordinary helper
+records disappear. The worker checks do not mutate the incoming fingerprint. The paths add no
+fingerprint content, and the repeated-file facts are neither serialized nor synchronized.
+
+The cost is reruns in a long-lived interpreter. In `pivot repro --watch` or `--serve`, once a
+module object of a declared file runs a second time, every `@no_fingerprint` stage declaring its
+affected origin or loaded spelling reruns until interpreter restart, even when nothing it reads
+changed. This includes new stages and fresh replacement module objects after all old values and
+stages disappear. Fork without exec inherits the refusal. Small metadata remains per affected
+file origin, loaded spelling and recorded module name, not per execution. Dead source bytes,
+code, class markers and owner/run histories still reclaim independently during compaction and
+`loaded_source.prune`. A fresh interpreter can cache an ordinary once-run file again. Unrelated
+direct files, including a clean different file under the same module name, stay clean.
+AST-fingerprinted stages keep code-specific reuse and fresh-object recovery when all reached
+code has valid provenance; shared-slot classes keep their one-execution rule. The cost is a
 rerun, never a stale result.
 
 Forged class identity is a documented limit of class-body attribution: copying a class body's

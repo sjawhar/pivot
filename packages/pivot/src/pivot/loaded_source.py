@@ -56,6 +56,7 @@ import logging
 import marshal
 import multiprocessing.process
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -276,6 +277,7 @@ class _Payload:
     )
     history: Mapping[Identity, _Owner] = dataclasses.field(default_factory=_empty_map)
     claims: Mapping[str, Identity] = dataclasses.field(default_factory=_empty_map)
+    repeated_files: Mapping[str, frozenset[str]] = dataclasses.field(default_factory=_empty_map)
     unseen: frozenset[str] = frozenset()
     runs: Mapping[str, tuple[_Run, ...]] = dataclasses.field(default_factory=_empty_map)
     # Retired filenames remain module origins after their obsolete source bytes are reclaimed.
@@ -437,6 +439,21 @@ def _owner_for(state: _Payload, module: types.ModuleType) -> _Owner:
     return _resident_owner(state, module) or _Owner(Identity())
 
 
+def _record_reexecuted_files(state: _Payload, owner: _Owner) -> Mapping[str, frozenset[str]]:
+    """Keep repeated-execution facts after the owner's source and runtime evidence retire."""
+    if owner.executions <= 1 or not owner.modules:
+        return state.repeated_files
+    changed: dict[str, frozenset[str]] | None = None
+    for path in owner.files:
+        names = state.repeated_files.get(path)
+        if names is not None and owner.modules.issubset(names):
+            continue
+        if changed is None:
+            changed = dict(state.repeated_files)
+        changed[path] = owner.modules if names is None else names | owner.modules
+    return state.repeated_files if changed is None else _mapping(changed)
+
+
 def _delegates(module: types.ModuleType, code: types.CodeType | None) -> bool:
     if code is None:
         return False
@@ -532,6 +549,7 @@ def execution(
                 owners=_mapping(owners),
                 owner_refs=_mapping(owner_refs),
                 history=_mapping(history),
+                repeated_files=_record_reexecuted_files(state, owner),
             )
         change.candidate = candidate
     context = _scopes.set((*_scopes.get(), handle))
@@ -1196,51 +1214,63 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     return "".join(inspect.getblock(list(lines[start:])))
 
 
-def modules_from_files(paths: set[str]) -> set[str]:
-    """Return module names recorded at any of the spelled or resolved paths."""
-    state = _snapshot()
-    resolved_paths = set(paths)
-    names = set[str]()
+def _declared_file_paths(state: _Payload, paths: set[str]) -> set[str]:
+    """Select loaded spellings and their captured origins without reverse-expanding aliases."""
+    selected = set[str]()
     for path in paths:
-        if (alias := state.by_file.get(path)) is not None:
-            names.add(alias.module)
-            resolved_paths.add(alias.path)
+        absolute = str(pathlib.Path(path).absolute())
+        selected.update((path, absolute))
+        record = state.by_file.get(path) or state.by_file.get(absolute)
+        if record is None:
+            resolved = os.path.realpath(path)
+            selected.add(resolved)
+            record = state.by_file.get(resolved)
+        if record is not None:
+            selected.add(record.path)
+    return selected
+
+
+def modules_from_files(paths: set[str]) -> set[str]:
+    """Return recorded module names selected directionally from declared file spellings."""
+    state = _snapshot()
+    file_paths = _declared_file_paths(state, paths)
+    names = {state.by_file[path].module for path in file_paths if path in state.by_file}
     names.update(
         name
         for name, loaded in state.by_module.items()
-        if loaded.path in resolved_paths or loaded.filename in paths
+        if loaded.path in file_paths or loaded.filename in file_paths
     )
     if state.coordinator is not None:
         names.update(
             name
             for name, text in state.coordinator[1].items()
-            if _record_fields(text)[0] in resolved_paths
+            if _record_fields(text)[0] in file_paths
         )
     return names
 
 
 def modules_without_one_run(paths: set[str]) -> set[str]:
-    """The modules recorded from a file at `paths` whose resident, retained run, live class
-    marker or live module owners Pivot cannot show ran exactly once (`_ran_once`), so a
-    `@no_fingerprint` stage that declares the file cannot trust its record (row 23). It reads
-    one snapshot's module records, resident owners, retained runs, live class markers and live
-    module owners at those paths, never a value a stage captures."""
+    """Return declared-file refusals from current uncertainty and persistent repeat facts."""
     state = _snapshot()
-    file_paths = set(paths)
-    records = dict[str, _Loaded]()
-    for path in paths:
-        if (alias := state.by_file.get(path)) is not None:
-            records.setdefault(alias.module, alias)
-            file_paths.add(alias.filename)
-            file_paths.add(alias.path)
-    for name, loaded in state.by_module.items():
-        if loaded.path in file_paths or loaded.filename in file_paths:
-            records[name] = loaded
-            file_paths.add(loaded.filename)
-            file_paths.add(loaded.path)
     named = set[str]()
+    # An old spelling keeps its fact even after prune and retargeting select a clean origin.
+    for path in paths:
+        named.update(state.repeated_files.get(path, ()))
+        named.update(state.repeated_files.get(str(pathlib.Path(path).absolute()), ()))
+    file_paths = _declared_file_paths(state, paths)
+    records = {
+        state.by_file[path].module: state.by_file[path]
+        for path in file_paths
+        if path in state.by_file
+    }
+    records.update(
+        (name, loaded)
+        for name, loaded in state.by_module.items()
+        if loaded.path in file_paths or loaded.filename in file_paths
+    )
     runs_by_module = dict[str, set[Identity]]()
     for path in file_paths:
+        named.update(state.repeated_files.get(path, ()))
         for run in state.runs.get(path, ()):
             runs_by_module.setdefault(run.loaded.module, set()).add(run.owner)
             owner = state.history.get(run.owner)
@@ -1733,7 +1763,9 @@ def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> 
         if owner.executions == 0:
             owner = owner._replace(executions=1)
         owner = owner._replace(
-            files=owner.files | {transfer.filename, transfer.path},
+            files=owner.files
+            | {transfer.filename, str(pathlib.Path(transfer.filename).absolute()), transfer.path}
+            | {path for path, loaded in state.by_file.items() if loaded is transfer},
             modules=owner.modules | {transfer.module},
         )
         owners[id(module)] = owner
@@ -1747,6 +1779,7 @@ def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> 
             owners=_mapping(owners),
             owner_refs=_mapping(owner_refs),
             history=_mapping(history),
+            repeated_files=_record_reexecuted_files(state, owner),
         )
 
 
@@ -1935,6 +1968,7 @@ def _claim(
             pass
     claim = Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
+    recorded_files = {loaded.filename, str(pathlib.Path(loaded.filename).absolute()), loaded.path}
     for change in _update():
         state = change.state
         resident = sys.modules.get(name)
@@ -1959,7 +1993,7 @@ def _claim(
         ):
             return False
         owner = owner._replace(
-            files=owner.files | {loaded.filename, loaded.path},
+            files=owner.files | recorded_files,
             modules=owner.modules | {loaded.module},
         )
         if policy.verifies and loaded.data is not None:
@@ -1999,6 +2033,7 @@ def _claim(
             updates["owner_refs"] = owner_refs
         history[owner.identity] = owner
         updates["history"] = _mapping(history)
+        updates["repeated_files"] = _record_reexecuted_files(state, owner)
         if prepared is not None:
             runs = dict(state.runs)
             updates["runs"] = _mapping(runs)

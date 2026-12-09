@@ -18,6 +18,7 @@ from pivot import (
     executor,
     fingerprint,
     loaders,
+    project,
     registry,
     state_dir,
 )
@@ -90,6 +91,8 @@ def _make_stage_info(
     *,
     code_fingerprint: dict[str, str],
     outs: list[ArtifactRef],
+    code_deps: tuple[str, ...] = (),
+    no_fingerprint: bool = True,
 ) -> WorkerStageInfo:
     return {
         "func": func,
@@ -121,7 +124,17 @@ def _make_stage_info(
         "collection_params": {},
         "incremental_inputs": {},
         "unsafe_fingerprint": False,
-        "no_fingerprint": True,
+        "no_fingerprint": no_fingerprint,
+        "declared_code_files": (
+            tuple(
+                str(code_file.spelled.absolute())
+                for code_file in registry.code_files(
+                    func, code_deps, project.get_project_root(), func.__name__
+                )
+            )
+            if no_fingerprint
+            else ()
+        ),
         "loaded_sources_token": "",
         "remote_run_cache": None,
     }
@@ -275,6 +288,7 @@ def test_no_fingerprint_reruns_on_code_deps_change(
         tmp_path,
         code_fingerprint=fingerprint_map,
         outs=[out],
+        code_deps=("helper.py",),
     )
 
     result1 = executor.execute_stage("no_fp_dep", stage_info, worker_env, output_queue)
@@ -288,6 +302,7 @@ def test_no_fingerprint_reruns_on_code_deps_change(
         tmp_path,
         code_fingerprint=fingerprint_changed,
         outs=[out],
+        code_deps=("helper.py",),
     )
 
     result2 = executor.execute_stage("no_fp_dep", stage_info_changed, worker_env, output_queue)
@@ -341,6 +356,7 @@ def test_no_fingerprint_mixed_pipeline(
         tmp_path,
         code_fingerprint=ast_fingerprint,
         outs=[ast_out],
+        no_fingerprint=False,
     )
     no_fp_info = _make_stage_info(
         _helper_no_fingerprint_stage,

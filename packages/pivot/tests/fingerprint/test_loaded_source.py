@@ -1225,6 +1225,7 @@ def _stage_info(func: object, coordinator: dict[str, str]) -> worker.WorkerStage
         {
             "func": func,
             "no_fingerprint": False,
+            "declared_code_files": (),
             "loaded_sources_token": loaded_source._token_of(coordinator),
         },
     )

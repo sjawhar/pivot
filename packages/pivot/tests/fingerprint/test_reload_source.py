@@ -1526,6 +1526,12 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     definition = test_api._stage_info(stage)
     definition["name"] = test_worker_contracts._STAGE
     definition["no_fingerprint"] = True
+    info["declared_code_files"] = tuple(
+        str(code_file.spelled.absolute())
+        for code_file in pivot_registry.code_files(
+            stage, definition["code_deps"], tmp_path, definition["name"]
+        )
+    )
     definition["deps"] = info["deps"]
     definition["outs"] = info["outs"]
     manifest = api.stage_fingerprint(
