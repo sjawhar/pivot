@@ -2756,7 +2756,8 @@ LOADED = probe_target
 """
 
 # The same import, then a reload of the module: Python finds the library's spec again, and
-# importlib's _exec, not the _load_unlocked fallback, calls the loader's load_module with it.
+# importlib's _exec, not _load_unlocked or its legacy fallback, calls the loader's exec_module, or
+# a legacy loader's load_module, with it.
 # LOADED stays the imported module, which the reload gives the library spec again.
 _EARLIER_LIBRARY_RELOAD_LOADER = _EARLIER_LIBRARY_LOADER + "importlib.reload(probe_target)\n"
 
@@ -2900,7 +2901,7 @@ _LEGACY_HELD_SPEC_CASE = (
     ("probe_target",),
     (),
 )
-_LEGACY_LIBRARY_RELOAD_CASE = (
+_LIBRARY_RELOAD_CASE = (
     "library-reload",
     _EARLIER_LIBRARY_RELOAD_LOADER,
     _LOADED_ORIGIN,
@@ -2956,6 +2957,7 @@ _SHARED_ENTRY_SHAPES = (
 """,
         (
             _EARLIER_LIBRARY_CASE,
+            _LIBRARY_RELOAD_CASE,
             _EXEC_CANDIDATE_CASE,
             # A real child runs the root's file here, though the clean loader shares the binding.
             _MISMATCHED_CASE,
@@ -2967,6 +2969,7 @@ _SHARED_ENTRY_SHAPES = (
         _BOUND_EXEC_MEMBER,
         (
             _EARLIER_LIBRARY_CASE,
+            _LIBRARY_RELOAD_CASE,
             _EXEC_CANDIDATE_CASE,
             # A real child runs the root's file here, though the clean loader shares the helper.
             _MISMATCHED_CASE,
@@ -2984,7 +2987,7 @@ _SHARED_ENTRY_SHAPES = (
         + _SHARED_LOAD_MODULE_BODY,
         (
             _EARLIER_LIBRARY_CASE,
-            _LEGACY_LIBRARY_RELOAD_CASE,
+            _LIBRARY_RELOAD_CASE,
             _LEGACY_CANDIDATE_RELOAD_CASE,
             _LEGACY_CANDIDATE_CASE,
             _LEGACY_HELD_SPEC_CASE,
@@ -3002,7 +3005,7 @@ _SHARED_ENTRY_SHAPES = (
         + _SHARED_LOAD_MODULE_BODY,
         (
             _EARLIER_LIBRARY_CASE,
-            _LEGACY_LIBRARY_RELOAD_CASE,
+            _LIBRARY_RELOAD_CASE,
             _LEGACY_CANDIDATE_RELOAD_CASE,
             _LEGACY_CANDIDATE_CASE,
             _LEGACY_HELD_SPEC_CASE,
