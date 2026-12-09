@@ -3992,7 +3992,7 @@ def test_row23_file_hash_of_a_native_transpose_loop_finishes_and_is_reusable(
 
 
 @pytest.mark.parametrize("route", _ROUTES)
-def test_row23_file_hash_is_reusable_after_a_fresh_module_replaces_the_pruned_owner(
+def test_row23_file_hash_stays_unreadable_after_a_fresh_module_replaces_the_pruned_owner(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     helper = _Route(same_stat_project, "reload_helper", route)
@@ -4020,9 +4020,7 @@ def test_row23_file_hash_is_reusable_after_a_fresh_module_replaces_the_pruned_ow
     info = pipeline.get_stage("row23/stage")
     assert info["func"]() == fresh.value() == "new"
     manifest = pipeline.ensure_fingerprint(info["name"])
-    assert (
-        manifest[f"file:{helper.path.relative_to(same_stat_project)}"]
-        == xxhash.xxh64(_NEW).hexdigest()
-    )
-    assert not _helper_native_unreadable(manifest), manifest
-    _helper_assert_reuse(manifest, reusable=True)
+    _helper_row23_assert_unreadable(manifest, helper, same_stat_project)
+    uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    _helper_row23_assert_unreadable(uncached, helper, same_stat_project)
+    assert uncached == manifest
