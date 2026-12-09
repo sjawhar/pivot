@@ -3472,6 +3472,11 @@ def _is_user_class(cls: type[Any]) -> bool:
     # own globals and provenance even after that assignment removes the class marker.
     for klass in _class_mro(cls):
         for label, raw in _class_namespace(klass).items():
+            # `_class_member_parts` returns a member of an exact type in the table unchanged, and
+            # none of the forms tested below takes it, so skipping it keeps every verdict.
+            raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
+            if id(raw_type) in _CODE_FREE_MEMBER_TYPE_IDS:
+                continue
             for _, member in _class_member_parts(label, raw):
                 if type(member) is types.FunctionType:
                     # The wrapper follower's first test, made without its generators. A function
@@ -4964,6 +4969,34 @@ def _partial_forms(partial_obj: Any) -> tuple[_Form, _Form]:
 # The ids of the exact types whose instances are their own form (`None`, `bool`, `int`, `float`,
 # `str`): a container whose items' types all have one of these ids is written as its items.
 _SCALAR_TYPE_IDS = frozenset(map(id, (type(None), bool, int, float, str)))
+# The ids of the exact builtin types whose class-dict members `_is_user_class` skips: the scalars
+# and the other builtin values and C descriptors that `object`, `ABC` and `Generic` fill a class
+# dict with. `_class_member_parts` returns such a member unchanged, and it is not a function,
+# method, cache wrapper or partial, so the member loop finds no user code in it. Membership is by
+# exact type identity (these types live as long as the interpreter, so an id stays theirs): a
+# subclass, a Python-level class and an instance that reports another `__class__` are never
+# skipped.
+_CODE_FREE_MEMBER_TYPE_IDS = _SCALAR_TYPE_IDS | frozenset(
+    map(
+        id,
+        (
+            bytes,
+            complex,
+            list,
+            tuple,
+            dict,
+            set,
+            frozenset,
+            types.GetSetDescriptorType,
+            types.MemberDescriptorType,
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+            types.ClassMethodDescriptorType,
+            types.MethodWrapperType,
+            types.BuiltinFunctionType,
+        ),
+    )
+)
 # The depth a cycle met nowhere points to (`_FormBuilder.low`).
 _NO_CYCLE = sys.maxsize
 # The step a set member or a dict key takes while its form is built: its step (`s:RANK`,

@@ -11,6 +11,9 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_fingerprint.py`** - Unit tests for fingerprinting functions
 - **`test_integration.py`** - End-to-end tests with real Python files on disk
 - **`test_change_detection.py`** - Comprehensive change detection behavior tests
+- **`test_deep_class_walk_cost.py`** - Shared ancestor/source reads, in-pass symlink changes,
+  and class-origin classification for executable descriptors, builtin-container subclasses and
+  member types whose bases change. The classifier has no negative per-type cache.
 - **`test_pydantic_defaults.py`** - Tests for Pydantic default data tracking
 - **`test_functools.py`** - Tests for `functools.partial` and `functools.wraps` handling
 - **`test_callback_vulnerabilities.py`** - Tests documenting callback detection edge cases
