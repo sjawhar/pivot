@@ -468,6 +468,26 @@ def fromkeys(keys):
     return dict.fromkeys(keys)
 
 
+def copy_list(x):
+    return list(x)
+
+
+def copy_dict(m):
+    return dict(m)
+
+
+def copy_set(s):
+    return set(s)
+
+
+def copy_frozenset(s):
+    return frozenset(s)
+
+
+def copy_sorted(x):
+    return sorted(x)
+
+
 def frozen(m):
     return immutables.Map(m)
 
@@ -527,10 +547,11 @@ def _helper_control_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
 def _helper_control_inputs() -> dict[str, object]:
     """Fresh arguments for the control forms, by name; each that is not empty has 1024 entries."""
     numbers = frozenset(range(1024))
+    mapping = dict.fromkeys(numbers)
     return {
         "numbers": numbers,
         "no numbers": frozenset[int](),
-        "mapping": dict.fromkeys(numbers),
+        "mapping": mapping,
         "no mapping": dict[int, None](),
         "keywords": dict.fromkeys(map(str, numbers)),
         "state": types.SimpleNamespace(origins=numbers),
@@ -538,6 +559,11 @@ def _helper_control_inputs() -> dict[str, object]:
         "list": list[int](),
         "dict": dict[int, None](),
         "map": immutables.Map[int, None](),
+        # Builtin iterators have no length and step in C, so no loop step of observed code
+        # counts the entries a copy form takes from one.
+        "numbers iterator": iter(numbers),
+        "keys iterator": iter(mapping),
+        "items iterator": iter(mapping.items()),
     }
 
 
@@ -613,5 +639,47 @@ def test_the_observer_reports_a_copy_form_whose_operand_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...], form: str
 ) -> None:
     """A copy form whose operand the observer cannot read is reported, not counted as zero."""
+    work = _helper_control_work(monkeypatch, function, arguments)
+    assert [entry.split(" ", 1)[1] for entry in work.unmeasured] == [form], work
+
+
+@pytest.mark.parametrize(
+    ("function", "arguments", "form"),
+    [
+        pytest.param(
+            "unpack_list", ("keys iterator",), "unpack_list LIST_EXTEND", id="list-unpacking"
+        ),
+        pytest.param(
+            "unpack_tuple", ("numbers iterator",), "unpack_tuple LIST_EXTEND", id="tuple-unpacking"
+        ),
+        pytest.param(
+            "unpack_set", ("numbers iterator",), "unpack_set SET_UPDATE", id="set-unpacking"
+        ),
+        pytest.param("extend", ("list", "keys iterator"), "extend CALL extend", id="list-extend"),
+        pytest.param("update", ("dict", "items iterator"), "update CALL update", id="dict-update"),
+        pytest.param("update", ("set", "numbers iterator"), "update CALL update", id="set-update"),
+        pytest.param(
+            "fromkeys", ("numbers iterator",), "fromkeys CALL fromkeys", id="dict-fromkeys"
+        ),
+        pytest.param("copy_list", ("keys iterator",), "copy_list CALL list", id="list-constructor"),
+        pytest.param(
+            "copy_dict", ("items iterator",), "copy_dict CALL dict", id="dict-constructor"
+        ),
+        pytest.param("copy_set", ("numbers iterator",), "copy_set CALL set", id="set-constructor"),
+        pytest.param(
+            "copy_frozenset",
+            ("numbers iterator",),
+            "copy_frozenset CALL frozenset",
+            id="frozenset-constructor",
+        ),
+        pytest.param("copy_sorted", ("keys iterator",), "copy_sorted CALL sorted", id="sorted"),
+        pytest.param("frozen", ("items iterator",), "frozen CALL Map", id="immutable-map"),
+    ],
+)
+def test_the_observer_reports_a_copy_form_that_consumes_a_builtin_iterator(
+    monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...], form: str
+) -> None:
+    """A copy form that takes all 1024 entries of a fresh builtin iterator, which has no length
+    and steps in no observed loop, is reported, not counted as zero."""
     work = _helper_control_work(monkeypatch, function, arguments)
     assert [entry.split(" ", 1)[1] for entry in work.unmeasured] == [form], work
