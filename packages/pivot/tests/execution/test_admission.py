@@ -2727,6 +2727,26 @@ with warnings.catch_warnings():
 LOADED = sys.modules.get("probe_target")
 """
 
+# A direct load_module must not borrow a spec its importer holds: only the legacy fallback has one.
+_LEGACY_HELD_SPEC_LOADER = """\
+import importlib
+import importlib.util
+import sys
+import warnings
+
+candidate = importlib.util.find_spec("probe_target")
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+spec = importlib.util.find_spec("probe_target")
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    try:
+        candidate.loader.load_module("probe_target")
+    except ImportError:
+        pass
+LOADED = sys.modules.get("probe_target")
+"""
+
 # The root candidate's loader runs on a module that holds the earlier library's spec, which
 # another instance of its class was selected for.
 _MISMATCHED_SPEC_LOADER = """\
@@ -2778,6 +2798,14 @@ _EXEC_CANDIDATE_CASE = (
 _LEGACY_CANDIDATE_CASE = (
     "candidate",
     _LEGACY_KEPT_LOADER,
+    _LOADED_ORIGIN,
+    "probe_target.py",
+    ("probe_target",),
+    (),
+)
+_LEGACY_HELD_SPEC_CASE = (
+    "held-library-spec",
+    _LEGACY_HELD_SPEC_LOADER,
     _LOADED_ORIGIN,
     "probe_target.py",
     ("probe_target",),
@@ -2837,7 +2865,7 @@ _SHARED_ENTRY_SHAPES = (
     def load_module(fullname):
 """
         + _SHARED_LOAD_MODULE_BODY,
-        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE),
+        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE, _LEGACY_HELD_SPEC_CASE),
     ),
     (
         "classmethod-legacy",
@@ -2849,7 +2877,7 @@ _SHARED_ENTRY_SHAPES = (
     def load_module(cls, fullname):
 """
         + _SHARED_LOAD_MODULE_BODY,
-        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE),
+        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE, _LEGACY_HELD_SPEC_CASE),
     ),
     ("instance", "", "", (_EARLIER_LIBRARY_CASE, _MISMATCHED_CASE)),
 )
