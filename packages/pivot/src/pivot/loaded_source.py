@@ -515,8 +515,7 @@ def execution(
             # accepted, or one the namespace's `__builtins__` key shows. `exec` adds that key to
             # globals that lack it, and `module_from_spec` leaves it out: a probe through
             # SourceFileLoader and zipimporter measured it absent before the first run and present
-            # after each (row 23,
-            # test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder).
+            # after each (test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder).
             namespace = fingerprint.module_namespace(module)
             initial_execution = int(
                 owner.executions == 0 and (owner.verified or "__builtins__" in namespace)
@@ -804,7 +803,6 @@ def record_loaded_module(
     prepared: PreparedCode | None = None,
 ) -> None:
     """Record this loader execution's bytes, or its reason for unreadable source.
-    `data`, or as unreadable, for `reason`, when `data` is None.
 
     A source read afterward is not a snapshot: the file can already have changed. The discovery
     and worker import recorders call this wrapper around `loader.exec_module`.
@@ -1308,7 +1306,7 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
 
 def _ran_once(owner: _Owner) -> bool:
     """Whether `owner` shows exactly one trusted run: one readable execution, or none since the
-    first run whose bytes `_verified_source` accepted (rows 7 and 9)."""
+    first run whose bytes `_verified_source` accepted."""
     return (
         not owner.poisoned
         and not owner.failed
@@ -1653,8 +1651,7 @@ def _warn_unreadable(name: str, reason: str | None) -> None:
 def _manifest_modules(
     manifest: Mapping[str, str], outputs: Collection[str], known: set[str]
 ) -> set[str]:
-    """The names in `known` whose code or values a manifest entry hashes: an entry whose kind is
-    one of `_CODE_KINDS`, with the module named first in what follows the kind (up to a `:`).
+    """The names in `known` whose code or values a manifest entry of one of `_CODE_KINDS` hashes.
     Each entry is read as its walk keyed it (`fingerprint.manifest_entries`, which the stage's
     output keys `outputs` place), so no dependency, output, field or stage named like a kind is
     read as one."""

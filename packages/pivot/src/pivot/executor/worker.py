@@ -954,9 +954,6 @@ class WorkerStageInfo(TypedDict):
     no_fingerprint: bool
     # Original absolute spellings, preserving links and `..`; AST stages declare no code files.
     declared_code_files: tuple[str, ...]
-    # `loaded_source.token()` of the user code the coordinator loaded when it sent the stage. The
-    # worker got those digests once, when it started (`core._init_worker`); `loaded_sources`
-    # carries them again only when the coordinator loaded code after that.
     loaded_sources_token: str
     loaded_sources: NotRequired[dict[str, str]]
     # The submodules the stage reads through their packages (`RegistryStageInfo.read_submodules`)

@@ -130,7 +130,6 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # which version 43 recorded by the package's name alone, records each submodule read so
 # (`submodule:<name>` entries, which a lock leaves out), and records which submodules each such
 # package holds (`us`), which a hit re-reads.
-# Version 46 validates actual code provenance and records stage source projections (`p`).
 _CACHE_SCHEMA_VERSION = 46
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
