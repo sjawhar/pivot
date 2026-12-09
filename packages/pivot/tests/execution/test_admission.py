@@ -889,8 +889,9 @@ LOADED = sys.modules.get("probe_target")
 # The custom loader and its finder and path hook, as one template. A varying part is whole
 # lines: `preamble` and `post_setup` are top-level statements before the loader class and after
 # the hook, and the others are indented code of the loader class, which may be a metaclass. The
-# finder keeps one loader for each name, or with `fresh_loaders` makes a new one at each lookup.
-# The hook serves the folders in `custom_entries`: `custom`, and any folder `post_setup` adds.
+# finder makes each loader as `loader_factory(path)` and keeps one for each name, or with
+# `fresh_loaders` makes a new one at each lookup. The hook serves the folders in
+# `custom_entries`: `custom`, and any folder `post_setup` adds.
 def _helper_custom_loader_setup(
     *,
     preamble: str = "",
@@ -901,9 +902,10 @@ def _helper_custom_loader_setup(
     members: str = "",
     post_setup: str = "",
     fresh_loaders: bool = False,
+    loader_factory: str = "CustomLoader",
 ) -> str:
     """Fill the custom loader template with the parts a test varies."""
-    store = "self.loaders[fullname] = CustomLoader(path)\n"
+    store = f"self.loaders[fullname] = {loader_factory}(path)\n"
     loader_lines = (
         f"        {store}"
         if fresh_loaders
@@ -2674,6 +2676,19 @@ earlier_lib = os.path.join(os.path.dirname(custom), "earlier_lib")
 custom_entries.add(earlier_lib)
 """
 
+# The finder gives files in `earlier_lib` a LibraryLoader, whose exec_module is CustomLoader's
+# instance-method function held as a staticmethod, with no receiver.
+_LIBRARY_LOADER_ENTRY = """
+class LibraryLoader(CustomLoader):
+    exec_module = staticmethod(CustomLoader.exec_module)
+
+
+def entry_loader(path):
+    if os.path.dirname(path) == earlier_lib:
+        return LibraryLoader(path)
+    return CustomLoader(path)
+"""
+
 # The body of a legacy load_module that every instance of the loader class runs. It gets only a
 # name, so it runs the first `<name>.custom` in a folder of sys.path that the hook serves, and
 # keeps its module in sys.modules only when that file runs.
@@ -2963,6 +2978,22 @@ _STARTUP_QUERY_CHILDREN = {
             )
             for shape, preamble, members, cases in _SHARED_ENTRY_SHAPES
             for case, caller, printed, ordinary_file, refused, reason_names in cases
+        ),
+        # An instance-bound call keeps its checks when a library loader shares the function unbound.
+        pytest.param(
+            _helper_custom_loader_setup(
+                post_setup=_EARLIER_LIBRARY_ENTRY + _LIBRARY_LOADER_ENTRY,
+                fresh_loaders=True,
+                loader_factory="entry_loader",
+            ),
+            None,
+            _MISMATCHED_SPEC_LOADER,
+            executor_core.POOL_CHILDREN,
+            "None",
+            None,
+            ("probe_target", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="instance-mismatched-shared-by-library",
         ),
         *(
             pytest.param(
