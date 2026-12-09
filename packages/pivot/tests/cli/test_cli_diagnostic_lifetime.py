@@ -602,7 +602,8 @@ def test_custom_base_caller_keeps_its_behavior_and_embedded_lifetime(
     root = probe.project("custom-base-caller")
     script = root / "custom-caller.py"
     script.write_text(
-        "import functools, io, logging, sys, warnings\nimport click, click.testing\n"
+        "import functools, io, logging, logging.handlers, sys, warnings\n"
+        + "import click, click.testing\n"
         + probe_helpers.FIELD_SOURCE
         + f"BEFORE_IMPORT = {before_import!r}\n"
         + textwrap.dedent(
@@ -643,6 +644,8 @@ def test_custom_base_caller_keeps_its_behavior_and_embedded_lifetime(
                 return (
                     logging.Logger.findCaller, logging.Handler.handle, logging.Handler.format,
                     logging.StreamHandler.emit, logging.Handler.handleError, warnings.formatwarning,
+                    logging.Logger.callHandlers, logging.handlers.QueueListener.handle,
+                    logging.handlers.MemoryHandler.flush,
                     id(logger.handlers), tuple(logger.handlers), logger.level
                 )
 
@@ -759,7 +762,7 @@ def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
     root = probe_helpers.pipeline_project(probe, "embedded-state", "")
     script = root / "embedded-state.py"
     script.write_text(
-        "import functools, logging, os, pathlib, sys, warnings\n"
+        "import functools, logging, logging.handlers, os, pathlib, sys, warnings\n"
         + "import unittest.mock\nimport click, click.testing\nfrom pivot import cli\n"
         + terminal_probe.PROBE_GROUP
         + probe_helpers.FIELD_SOURCE
@@ -809,6 +812,8 @@ def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
                 return (
                     logging.Handler.handle, logging.Handler.format, logging.StreamHandler.emit,
                     logging.Logger.findCaller, logging.Handler.handleError,
+                    logging.Logger.callHandlers, logging.handlers.QueueListener.handle,
+                    logging.handlers.MemoryHandler.flush,
                     warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
                     logging.root.manager.disable, logging.lastResort,
                     tuple((logger, logger.level, logger.disabled, logger.propagate,

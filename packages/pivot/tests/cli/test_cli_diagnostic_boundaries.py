@@ -723,7 +723,8 @@ def test_default_report_falls_back_when_its_details_write_cannot_encode_the_mess
 # logs and warns after the main thread exits. "nested" as the program name keeps a completion
 # request's environment variable from answering the nested calls.
 _NESTED = (
-    "import functools, logging, threading, warnings\nimport click\nfrom pivot import cli\n"
+    "import functools, logging, logging.handlers, threading, warnings\nimport click\n"
+    + "from pivot import cli\n"
     + terminal_probe.PROBE_GROUP
     + r"""
 root = logging.getLogger()
@@ -736,6 +737,8 @@ def _helper_state():
     return (
         cli.is_standalone_invocation(), logging.Handler.handle, logging.Handler.format,
         logging.StreamHandler.emit, logging.Logger.findCaller,
+        logging.Logger.callHandlers, logging.handlers.QueueListener.handle,
+        logging.handlers.MemoryHandler.flush,
         warnings.formatwarning, warnings.showwarning, logging.lastResort,
         tuple((logger, logger.level, logger.disabled, logger.propagate,
                id(logger.handlers), tuple(logger.handlers)) for logger in loggers),
@@ -836,7 +839,7 @@ def test_nested_quiet_call_during_console_completion_keeps_candidate_bytes(
 # =============================================================================
 
 _ERROR_HOOK_LIFETIME = r"""
-import functools, io, logging, sys, warnings
+import functools, io, logging, logging.handlers, sys, warnings
 import unittest.mock
 import click, click.testing
 custom_errors = []
@@ -885,6 +888,8 @@ def _helper_state():
     return (
         logging.Handler.handleError, logging.Handler.handle, logging.Handler.format,
         logging.StreamHandler.emit, logging.Logger.findCaller,
+        logging.Logger.callHandlers, logging.handlers.QueueListener.handle,
+        logging.handlers.MemoryHandler.flush,
         warnings.formatwarning, warnings.showwarning, logging.lastResort,
         tuple((item, id(item.handlers), tuple(item.handlers), item.level)
               for item in (root, logger, watchfiles)),

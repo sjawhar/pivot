@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import textwrap
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import rich.console
@@ -12,6 +12,9 @@ from pivot import display
 from pivot.cli import _terminal_values
 from tests.cli import probe_helpers, terminal_probe
 from tests.cli import terminal_cases as cases
+
+if TYPE_CHECKING:
+    import pathlib
 
 _VISIBLE = cases.VISIBLE_FRAGMENT
 _RAW = cases.FRAGMENT
@@ -555,51 +558,164 @@ def test_log_custom_row_h_handler_own_format_and_super_format(
     )
 
 
+# What each row i pipeline.py runs before its own case: F, the subclasses of (1) and (12), a record
+# with message M, the checks of (11), a recording process stderr for (12) and (18), and the
+# immutable-type flag of (19) to (21). A failed assertion makes `pivot list` exit non-zero.
+_ROW_I_SOURCE = r"""
+import contextlib, ctypes, inspect, io, logging, logging.handlers, queue, sys, threading
+
+REAL = sys.stderr
+TERMINAL = REAL.isatty()
+F = logging.Formatter('F\t%(message)s')
+
+
+def _record(message):
+    return logging.LogRecord('c', logging.WARNING, 'f.py', 1, message, (), None)
+
+
+@contextlib.contextmanager
+def _unchanged(handler, own=()):
+    # (11): after the call, the handler's stream is the one from before (no case here sets a stream
+    # of its own), its class is the same, each attribute named in own, which the handler set
+    # itself, stays, and every other entry of its __dict__ is the same object as before.
+    stream, cls, fields = handler.stream, type(handler), dict(vars(handler))
+    yield
+    after = dict(vars(handler))
+    assert handler.stream is stream, (handler.stream, stream)
+    assert type(handler) is cls, (type(handler), cls)
+    assert set(after) == set(fields) | set(own), (sorted(after), sorted(fields), own)
+    changed = [key for key, value in fields.items() if key not in own and after[key] is not value]
+    assert not changed, changed
+
+
+@contextlib.contextmanager
+def _classes_unchanged(*classes):
+    # (11): each class's __dict__, its keys with the identity of each value read through vars, is
+    # the same after the last call as before the first.
+    before = [(cls, dict(vars(cls))) for cls in classes]
+    yield
+    for cls, entries in before:
+        after = dict(vars(cls))
+        assert set(after) == set(entries), (cls, sorted(after), sorted(entries))
+        changed = [key for key, value in entries.items() if after[key] is not value]
+        assert not changed, (cls, changed)
+
+
+def _log_checked(handler, record, *, name='row-i', own=(), expect_error=False):
+    logger = logging.getLogger(name)
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    with _unchanged(handler, own):
+        try:
+            logger.handle(record)
+        except RuntimeError:
+            if not expect_error:
+                raise
+        else:
+            assert not expect_error, 'expected RuntimeError from emit'
+
+
+class Own(logging.StreamHandler):
+    # (1): the stream is an instance attribute; emit writes OWN, a TAB, the message and a LF in
+    # one write.
+    def emit(self, record):
+        self.stream.write('OWN\t' + record.getMessage() + '\n')
+        self.flush()
+
+
+class OwnHandle(Own):
+    # (12): its own handle filters the record and runs emit under the handler's lock; after emit
+    # returns, it notes how many writes reached the process's stderr (a Recording) during this
+    # call, then writes AFTER and a TAB to its stream.
+    def __init__(self, stream=None):
+        super().__init__(stream)
+        self.reached = []
+
+    def handle(self, record):
+        accepted = self.filter(record)
+        if accepted:
+            start = len(sys.stderr.writes)
+            with self.lock:
+                self.emit(record)
+            self.reached.append(len(sys.stderr.writes) - start)
+            self.stream.write('AFTER\t\n')
+        return accepted
+
+
+class Recording:
+    # The process's stderr for a case: it keeps each write and passes it on to the real stream.
+    def __init__(self, target):
+        self.target = target
+        self.writes = []
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        self.writes.append(text)
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+@contextlib.contextmanager
+def _recorded_stderr():
+    previous = sys.stderr
+    sink = sys.stderr = Recording(previous)
+    try:
+        yield sink
+    finally:
+        sys.stderr = previous
+
+
+_IMMUTABLE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
+
+
+def _flags_cell(cls):
+    # tp_flags of the class's type object, found by its value as the measured case finds it:
+    # Python code cannot make an immutable class; a C extension's PyType_FromSpec class can be one.
+    for offset in range(0, 400, ctypes.sizeof(ctypes.c_ulong)):
+        cell = ctypes.c_ulong.from_address(id(cls) + offset)
+        if cell.value == cls.__flags__:
+            return cell
+    raise AssertionError('tp_flags not found')
+
+
+@contextlib.contextmanager
+def _immutable(*classes):
+    cells = [_flags_cell(cls) for cls in classes]
+    for cell in cells:
+        cell.value |= _IMMUTABLE
+    try:
+        assert all(cls.__flags__ & _IMMUTABLE for cls in classes), classes
+        yield
+    finally:
+        for cell in cells:
+            cell.value &= ~_IMMUTABLE
+"""
+# The line of (1)'s emit for a record with message M: escaped on a terminal, as written on a pipe.
+_OWN_ESCAPED = f"OWN\\x09{_VISIBLE}\n"
+_OWN_RAW = f"OWN\t{_RAW}\n"
+
+
+def _row_i_project(probe: terminal_probe.Probe, name: str, source: str) -> pathlib.Path:
+    """A probe project whose ``pipeline.py`` runs the row i helpers, then ``source`` (dedented)."""
+    return probe_helpers.pipeline_project(probe, name, _ROW_I_SOURCE + textwrap.dedent(source))
+
+
 def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     """c-log-custom row i: StreamHandler subclasses with own emit, cases (1) to (11)."""
     probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(
+    root = _row_i_project(
         probe,
         "custom-row-i",
         r"""
-        import logging, sys
-
-        def _snapshot(handler):
-            return (
-                handler.stream,
-                type(handler),
-                [(key, id(value)) for key, value in sorted(vars(handler).items())],
-            )
-
-        def _log_checked(handler, record, *, expect_error=False):
-            before = _snapshot(handler)
-            logger = logging.getLogger('custom-i')
-            logger.propagate = False
-            logger.handlers[:] = [handler]
-            if expect_error:
-                try:
-                    logger.handle(record)
-                except RuntimeError:
-                    pass
-                else:
-                    raise AssertionError('expected RuntimeError from emit')
-            else:
-                logger.handle(record)
-            after = _snapshot(handler)
-            assert after == before, (after, before)
-
-        F = logging.Formatter('F\t%(message)s')
-
         # (1) Stream as instance attribute; single write.
-        class Case1(logging.StreamHandler):
-            def emit(self, record):
-                self.stream.write('OWN\t' + record.getMessage() + '\n')
-                self.flush()
-
-        h1 = Case1(sys.stderr)
-        _log_checked(h1, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        h1 = Own(sys.stderr)
+        _log_checked(h1, _record(RAW))
 
         # (2) Read-only stream property returning sys.stderr.
         class Case2(logging.StreamHandler):
@@ -615,7 +731,8 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
                 self.flush()
 
         h2 = Case2()
-        _log_checked(h2, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        with _classes_unchanged(Case2):
+            _log_checked(h2, _record(RAW))
 
         # (3) self.format(record) + '\t<END>\n' with URL credential field.
         class Case3(logging.StreamHandler):
@@ -625,7 +742,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
 
         h3 = Case3(sys.stderr)
         h3.setFormatter(logging.Formatter('F\t%(message)s|%(url)s'))
-        r3 = logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None)
+        r3 = _record(RAW)
         r3.url = 'https://user:' + 'secret' + '@host/x'
         _log_checked(h3, r3)
 
@@ -638,7 +755,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
 
         h4 = Case4(sys.stderr)
         h4.setFormatter(F)
-        _log_checked(h4, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        _log_checked(h4, _record(RAW))
 
         # (5) Formatted text split across two writes.
         class Case5(logging.StreamHandler):
@@ -650,7 +767,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
 
         h5 = Case5(sys.stderr)
         h5.setFormatter(F)
-        _log_checked(h5, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        _log_checked(h5, _record(RAW))
 
         # (6) Two writes with internal line feed.
         class Case6(logging.StreamHandler):
@@ -660,7 +777,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
                 self.flush()
 
         h6 = Case6(sys.stderr)
-        _log_checked(h6, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        _log_checked(h6, _record(RAW))
 
         # (7) Outside value equal to F's text alongside self.format(record).
         class Case7(logging.StreamHandler):
@@ -672,7 +789,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
 
         h7 = Case7(sys.stderr)
         h7.setFormatter(F)
-        _log_checked(h7, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        _log_checked(h7, _record(RAW))
 
         # (8) writelines.
         class Case8(logging.StreamHandler):
@@ -681,7 +798,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
                 self.flush()
 
         h8 = Case8(sys.stderr)
-        _log_checked(h8, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None))
+        _log_checked(h8, _record(RAW))
 
         # (9) super().emit(record) with row b's second handler formatter and terminator.
         class StyledFormatter(logging.Formatter):
@@ -695,7 +812,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
         h9 = Case9(sys.stderr)
         h9.terminator = '\t<END>\n'
         h9.setFormatter(StyledFormatter())
-        _log_checked(h9, logging.LogRecord('c', logging.WARNING, 'f.py', 1, 'hello', (), None))
+        _log_checked(h9, _record('hello'))
 
         # (10) Partial write followed by RuntimeError.
         class Case10(logging.StreamHandler):
@@ -704,10 +821,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
                 raise RuntimeError('emit failed')
 
         h10 = Case10(sys.stderr)
-        _log_checked(
-            h10, logging.LogRecord('c', logging.WARNING, 'f.py', 1, RAW, (), None),
-            expect_error=True,
-        )
+        _log_checked(h10, _record(RAW), expect_error=True)
         """,
     )
 
@@ -741,6 +855,488 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
     ).encode()
     assert pty_result.stderr == expected_pty, pty_result
     assert pipe_result.stderr == expected_pipe, pipe_result
+
+
+def test_log_custom_row_i_case_12_own_handle_collects_until_handle_returns(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (12): an own ``handle`` that writes AFTER once ``emit`` returns; on the
+    terminal the whole call is written once, escaped, when ``handle`` returns."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-12",
+        r"""
+        with _recorded_stderr() as sink:
+            handler = OwnHandle(sys.stderr)
+            _log_checked(handler, _record(RAW))
+        if TERMINAL:
+            # Nothing reached the stream while handle ran; then one write of the whole call.
+            assert handler.reached == [0], handler.reached
+            assert sink.writes == ['OWN\\x09' + VISIBLE + '\\x0aAFTER\\x09\n'], sink.writes
+        else:
+            assert handler.reached == [1], handler.reached
+            assert sink.writes == ['OWN\t' + RAW + '\n', 'AFTER\t\n'], sink.writes
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == f"OWN\\x09{_VISIBLE}\\x0aAFTER\\x09\n".encode(), pty_result
+    assert pipe_result.stderr == f"OWN\t{_RAW}\nAFTER\t\n".encode(), pipe_result
+
+
+def test_log_custom_row_i_case_13_kept_stream_stays_bound_to_the_first_stream(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (13): an ``emit`` that keeps the stream of its first call shows three
+    records; after ``setStream(B)`` the kept stream still writes to the first stream, as natively,
+    and B holds nothing."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-13",
+        r"""
+        class Keeps(logging.StreamHandler):
+            def emit(self, record):
+                if 'kept' not in vars(self):
+                    self.kept = self.stream
+                self.kept.write('KEPT\t' + record.getMessage() + '\n')
+                self.kept.flush()
+
+        handler = Keeps(sys.stderr)
+        _log_checked(handler, _record(RAW), own=('kept',))
+        _log_checked(handler, _record(RAW))
+        _log_checked(handler, _record(RAW))
+        other = io.StringIO()
+        handler.setStream(other)
+        _log_checked(handler, _record(RAW))
+        assert other.getvalue() == '', other.getvalue()
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    escaped = f"KEPT\\x09{_VISIBLE}\n"
+    raw = f"KEPT\t{_RAW}\n"
+    assert pty_result.stderr == (escaped * 3 + raw).encode(), pty_result
+    assert pipe_result.stderr == (raw * 4).encode(), pipe_result
+
+
+def test_log_custom_row_i_case_14_stream_property_setter_keeps_the_real_stream(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (14): ``self.stream = self.stream`` through a settable ``stream``
+    property raises nothing, the backing field keeps the real stream and the class keeps its
+    original descriptor."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-14",
+        r"""
+        class Settable(logging.StreamHandler):
+            @property
+            def stream(self):
+                return self._target
+
+            @stream.setter
+            def stream(self, value):
+                self._target = value
+
+            def emit(self, record):
+                self.stream = self.stream
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        original = vars(Settable)['stream']
+        handler = Settable(sys.stderr)
+        with _classes_unchanged(Settable):
+            for _ in range(2):
+                _log_checked(handler, _record(RAW))
+                assert vars(handler)['_target'] is REAL, vars(handler)['_target']
+                assert vars(Settable)['stream'] is original, vars(Settable)['stream']
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == (_OWN_ESCAPED * 2).encode(), pty_result
+    assert pipe_result.stderr == (_OWN_RAW * 2).encode(), pipe_result
+
+
+def test_log_custom_row_i_case_15_no_subclass_of_the_handler_class(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (15): classes whose ``__init_subclass__`` raises or records each
+    subclass, each with a read-only ``stream`` property: no error and no subclass is made."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-15",
+        r"""
+        refused, created = [], []
+
+        class Refuses(logging.StreamHandler):
+            def __init_subclass__(cls, **kwargs):
+                refused.append(cls)
+                raise TypeError(cls.__name__ + ': Refuses takes no subclass')
+
+            def __init__(self):
+                logging.Handler.__init__(self)
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        class Records(logging.StreamHandler):
+            def __init_subclass__(cls, **kwargs):
+                super().__init_subclass__(**kwargs)
+                created.append(cls)
+
+            def __init__(self):
+                logging.Handler.__init__(self)
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        class Recorded(Records):  # made before the calls, so the record holds one entry
+            pass
+
+        record_before = list(created)
+        assert record_before == [Recorded], record_before
+        handlers = (Refuses(), Records())
+        with _classes_unchanged(Refuses, Records):
+            for _ in range(3):
+                for handler in handlers:
+                    _log_checked(handler, _record(RAW))
+        assert refused == [], refused
+        assert created == record_before, created
+        assert Refuses.__subclasses__() == [], Refuses.__subclasses__()
+        assert Records.__subclasses__() == [Recorded], Records.__subclasses__()
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == (_OWN_ESCAPED * 6).encode(), pty_result
+    assert pipe_result.stderr == (_OWN_RAW * 6).encode(), pipe_result
+
+
+def test_log_custom_row_i_case_16_wrapper_stays_until_the_last_overlapping_call(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (16): two instances of one class with a read-only ``stream`` property
+    logged from two threads; the class shows the wrapper until the last of their calls ends."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-16",
+        r"""
+        class Shared(logging.StreamHandler):
+            def __init__(self, gate=None):
+                logging.Handler.__init__(self)
+                self.gate = gate
+                self.waiting = threading.Event()
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                if self.gate is not None:
+                    self.waiting.set()
+                    assert self.gate.wait(30), 'the event was never set'
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        class SharedChild(Shared):
+            pass
+
+        original = vars(Shared)['stream']
+        gate = threading.Event()
+        a, b, c = Shared(), Shared(gate), Shared()
+        errors = []
+
+        def _log_from_thread(handler, message, name):
+            try:
+                _log_checked(handler, _record(message), name=name)
+            except BaseException as error:
+                errors.append(error)
+
+        thread_b = threading.Thread(target=_log_from_thread, args=(b, 'B:' + RAW, 'row-i-b'))
+        thread_a = threading.Thread(target=_log_from_thread, args=(a, 'A:' + RAW, 'row-i-a'))
+        with _classes_unchanged(Shared, SharedChild):
+            try:
+                thread_b.start()
+                assert b.waiting.wait(30), ('B never reached its emit', errors)
+                thread_a.start()
+                thread_a.join(30)
+                assert not thread_a.is_alive(), 'A did not end while B waits'
+                assert errors == [], errors
+                # B waits and A's call has ended: the class, and a subclass that inherits the
+                # property, still show the wrapper.
+                held = vars(Shared)['stream']
+                if TERMINAL:
+                    assert held is not original, held
+                else:
+                    assert held is original, held
+                assert inspect.getattr_static(Shared, 'stream') is held
+                assert inspect.getattr_static(SharedChild, 'stream') is held
+                assert 'stream' not in vars(SharedChild), vars(SharedChild)
+                assert c.stream is REAL, c.stream
+            finally:
+                gate.set()
+                thread_b.join(30)
+            assert not thread_b.is_alive(), 'B did not end'
+            assert errors == [], errors
+            assert vars(Shared)['stream'] is original, vars(Shared)['stream']
+            assert inspect.getattr_static(Shared, 'stream') is original
+            assert inspect.getattr_static(SharedChild, 'stream') is original
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == f"OWN\\x09A:{_VISIBLE}\nOWN\\x09B:{_VISIBLE}\n".encode(), pty_result
+    assert pipe_result.stderr == f"OWN\tA:{_RAW}\nOWN\tB:{_RAW}\n".encode(), pipe_result
+
+
+def test_log_custom_row_i_case_17_refusing_metaclass_still_collects(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (17): a handler class whose metaclass refuses ``__setattr__`` and
+    ``__delattr__``, with a read-only ``stream`` property: covered as (1), class ``__dict__``
+    as before."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-17",
+        r"""
+        class Refusing(type):
+            def __setattr__(cls, name, value):
+                raise AttributeError(cls.__name__ + ' is frozen')
+
+            def __delattr__(cls, name):
+                raise AttributeError(cls.__name__ + ' is frozen')
+
+        class Frozen(logging.StreamHandler, metaclass=Refusing):
+            def __init__(self):
+                logging.Handler.__init__(self)
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        handler = Frozen()
+        with _classes_unchanged(Frozen):
+            _log_checked(handler, _record(RAW))
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == _OWN_ESCAPED.encode(), pty_result
+    assert pipe_result.stderr == _OWN_RAW.encode(), pipe_result
+
+
+def test_log_custom_row_i_case_18_logger_queue_listener_and_memory_handler_routes(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (18): the subclasses of (12) and (1) reached through
+    ``Logger.callHandlers``, a ``QueueListener`` and a ``MemoryHandler``'s ``flush``."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-18",
+        r"""
+        with _recorded_stderr():
+            own_handle, own = OwnHandle(sys.stderr), Own(sys.stderr)
+            handlers = (own_handle, own)
+            for handler in handlers:
+                _log_checked(handler, _record('logger:' + RAW))
+            for handler in handlers:
+                listener = logging.handlers.QueueListener(queue.SimpleQueue(), handler)
+                with _unchanged(handler):
+                    listener.start()
+                    listener.queue.put(_record('queue:' + RAW))
+                    listener.stop()
+            for handler in handlers:
+                memory = logging.handlers.MemoryHandler(
+                    10, logging.CRITICAL + 1, handler, flushOnClose=False
+                )
+                memory.handle(_record('memory:' + RAW))
+                with _unchanged(handler):
+                    memory.flush()
+                memory.close()
+        # On the terminal, nothing reached the stream while the own handle ran, on each route.
+        assert own_handle.reached == [0 if TERMINAL else 1] * 3, own_handle.reached
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    routes = ("logger", "queue", "memory")
+    expected_pty = "".join(
+        f"OWN\\x09{route}:{_VISIBLE}\\x0aAFTER\\x09\nOWN\\x09{route}:{_VISIBLE}\n"
+        for route in routes
+    )
+    expected_pipe = "".join(
+        f"OWN\t{route}:{_RAW}\nAFTER\t\nOWN\t{route}:{_RAW}\n" for route in routes
+    )
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
+
+
+def test_log_custom_row_i_case_19_immutable_property_class_runs_unchanged(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (19): an immutable handler class with a read-only ``stream`` property
+    runs its ``emit`` unchanged; a mutable class with the same property beside it is covered."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-19",
+        r"""
+        class Immutable(logging.StreamHandler):
+            def __init__(self):
+                logging.Handler.__init__(self)
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        during = []
+
+        class Mutable(logging.StreamHandler):
+            def __init__(self):
+                logging.Handler.__init__(self)
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                # What the class shows during its call, read as (16) reads it
+                during.append((vars(Mutable)['stream'], inspect.getattr_static(Mutable, 'stream')))
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        immutable_property = vars(Immutable)['stream']
+        mutable_property = vars(Mutable)['stream']
+        immutable, mutable = Immutable(), Mutable()
+        logger = logging.getLogger('row-i-19')
+        logger.propagate = False
+        logger.handlers[:] = [immutable, mutable]
+        with _immutable(Immutable), _classes_unchanged(Immutable, Mutable):
+            with _unchanged(immutable), _unchanged(mutable):
+                logger.handle(_record(RAW))
+        [(held, static)] = during
+        assert static is held, (static, held)
+        if TERMINAL:
+            assert held is not mutable_property, held
+        else:
+            assert held is mutable_property, held
+        assert vars(Immutable)['stream'] is immutable_property, vars(Immutable)['stream']
+        assert vars(Mutable)['stream'] is mutable_property, vars(Mutable)['stream']
+        assert inspect.getattr_static(Mutable, 'stream') is mutable_property
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == (_OWN_RAW + _OWN_ESCAPED).encode(), pty_result
+    assert pipe_result.stderr == (_OWN_RAW * 2).encode(), pipe_result
+
+
+def test_log_custom_row_i_case_20_immutable_class_with_stream_attribute_is_covered(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (20): an immutable handler class whose stream is an instance
+    attribute: covered as (1)."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-20",
+        r"""
+        class ImmutableAttribute(logging.StreamHandler):
+            def emit(self, record):
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        handler = ImmutableAttribute(sys.stderr)
+        with _immutable(ImmutableAttribute), _classes_unchanged(ImmutableAttribute):
+            _log_checked(handler, _record(RAW))
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == _OWN_ESCAPED.encode(), pty_result
+    assert pipe_result.stderr == _OWN_RAW.encode(), pipe_result
+
+
+def test_log_custom_row_i_case_21_mutable_subclass_of_immutable_property_class(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (21): a mutable subclass that inherits its read-only ``stream``
+    property from an immutable class: covered as (1), the wrapper on the subclass during the
+    call, both classes' ``__dict__`` as before after it."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-21",
+        r"""
+        during = []
+
+        class ImmutableBase(logging.StreamHandler):
+            def __init__(self):
+                logging.Handler.__init__(self)
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            def emit(self, record):
+                # What both classes show during the call
+                cls = type(self)
+                during.append((
+                    vars(cls).get('stream'),
+                    inspect.getattr_static(cls, 'stream'),
+                    vars(ImmutableBase)['stream'],
+                ))
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        class MutableChild(ImmutableBase):
+            pass
+
+        original = vars(ImmutableBase)['stream']
+        handler = MutableChild()
+        with _immutable(ImmutableBase), _classes_unchanged(ImmutableBase, MutableChild):
+            _log_checked(handler, _record(RAW))
+        [(shadow, static, base_entry)] = during
+        assert base_entry is original, base_entry
+        if TERMINAL:
+            assert shadow is not None and shadow is not original, shadow
+            assert static is shadow, (static, shadow)
+        else:
+            assert shadow is None, shadow
+            assert static is original, static
+        assert 'stream' not in vars(MutableChild), vars(MutableChild)
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == _OWN_ESCAPED.encode(), pty_result
+    assert pipe_result.stderr == _OWN_RAW.encode(), pipe_result
 
 
 _FAILING_SINK_SOURCE = r"""
