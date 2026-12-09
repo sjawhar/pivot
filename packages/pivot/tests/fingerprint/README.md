@@ -47,7 +47,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_source_publication_callbacks.py`** - Reentrant cyclic-GC finalizers, weakref callbacks and concurrent `getsource` extraction during real publication without hangs or stale disk reads.
 - **`test_source_publication_cost.py`** - Work-count regressions beside 0, 128 and 1024 unrelated
   modules, markers and pins. Counts copied entries, loop entries visited and marker-reference
-  probes per update attempt; these are work counts, not timing assertions.
+  probes per update attempt; these are work counts, not timing assertions. `source_work.py`
+  provides the shared observer implementation for the publication scenarios and observer controls.
   - `test_one_source_update_does_bounded_work_beside_unrelated_records`: fixed allowances
     for real loader execution, reload with a dead run, same-file object transfer, new ignored
     residents, replacement by an ignored resident, and pin publication and repair.
