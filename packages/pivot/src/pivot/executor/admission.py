@@ -668,8 +668,12 @@ def entry_argument(local, code, index, keyword=None):
                 return kwargs.get(keyword, missing)
     return missing
 
-def runs_function(local, code, cells):
-    # Functions that share one wrapper's code differ in what their free variables hold.
+def runs_binding(local, code, cells, bound, first):
+    # The one rule for "this frame runs this binding": a receiver-bound entry needs the frame's
+    # first argument to be its receiver, and functions that share one wrapper's code differ in
+    # what their free variables hold.
+    if bound is not unbound and first is not bound:
+        return False
     for variable, cell in zip(code.co_freevars, cells):
         try:
             value = cell.cell_contents
@@ -697,7 +701,7 @@ def entry_calls(frame, code):
         records = sorted((*bound_records, *unbound_records), key=lambda item: item[0])
     calls = []
     for _, entry, cells, bound, loader in records:
-        if (bound is unbound or first is bound) and runs_function(local, code, cells):
+        if runs_binding(local, code, cells, bound, first):
             index = 0 if bound is unbound else 1
             target = entry_argument(local, code, index, entry_targets[entry])
             calls.append((entry, loader, target))
@@ -722,9 +726,18 @@ def loads_ordinary_selection(frame, code, entry, spec, name):
     if function is None or function.__code__ is not code:
         return False
     local = frame.f_locals
-    return runs_function(local, code, function.__closure__ or ()) and (
-        bound is unbound or entry_argument(local, code, 0) is bound
+    return runs_binding(
+        local, code, function.__closure__ or (), bound, entry_argument(local, code, 0)
     )
+
+def legacy_fallback_spec(frame):
+    # Only the import system's legacy fallback, past any name-check wrapper, gives a spec.
+    caller = frame.f_back
+    while caller is not None and caller.f_code is check_name_code:
+        caller = caller.f_back
+    if caller is not None and caller.f_code is legacy_load_code:
+        return caller.f_locals.get("spec")
+    return None
 
 def fail_attribution(loader, entry, name, reason):
     owner = loader if issubclass(type(loader), type) else type(loader)
@@ -788,17 +801,10 @@ def attribute_entry(frame, code):
             )
             fail_attribution(loader, entry, name, reason)
         return
-    if entry == "load_module":
-        # Only the import system's legacy fallback, past any name-check wrapper, gives a spec.
-        caller = frame.f_back
-        while caller is not None and caller.f_code is check_name_code:
-            caller = caller.f_back
-        if (
-            caller is not None
-            and caller.f_code is legacy_load_code
-            and loads_ordinary_selection(frame, code, entry, caller.f_locals.get("spec"), name)
-        ):
-            return
+    if entry == "load_module" and loads_ordinary_selection(
+        frame, code, entry, legacy_fallback_spec(frame), name
+    ):
+        return
     # Only a loader that served a candidate selection of this name can start it.
     served = [
         selection

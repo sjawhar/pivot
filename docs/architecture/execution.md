@@ -368,10 +368,10 @@ parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such
 `zipimporter`, serves several names and several specs of one name, so a library spec of that name
 does not inherit an earlier candidate query. A static method, class method or bound method stored
 on the loader class runs the same code for every instance, so its call counts as the load of the
-spec it is given (for a legacy `load_module`, the spec the import system's fallback loads) when
-that spec is a library or alias selection of the same name whose own loader resolves the entry to
-the same binding. A spec query, a method lookup or a retrieved method starts no load, and another
-method of the loader, such as `get_filename`, is not a loading entry.
+spec it is given or its module's `__spec__` (for a legacy `load_module`, the spec the import
+system's fallback loads) when that spec is a library or alias selection of the same name whose own
+loader resolves the entry to the same binding. A spec query, a method lookup or a retrieved method
+starts no load, and another method of the loader, such as `get_filename`, is not a loading entry.
 Once a name's candidate has started in a phase, a later entry for that name changes nothing, such
 as one for the fresh spec Python's legacy `load_module` shim makes inside that call, except in the
 first two failing cases here. The probe fails with the loader, the entry and the reason, so the
