@@ -732,20 +732,17 @@ def _helper_assert_manual_loader_admission(
     probes: int,
     probe_count_message: str,
     reason_names: Sequence[str] = (),
+    children: Mapping[str, admission.ChildModules] = executor_core.POOL_CHILDREN,
 ) -> str | None:
     """Check manual-loader admission against the expected refusals and return its message.
 
-    With `reason_names` the probe must fail with a reason that names each of them, and every
-    suspect of `items` is refused with that reason. Without them the probe must succeed.
+    Admission checks `children`, every pool child by default. With `reason_names` the probe must
+    fail with a reason that names each of them, and every suspect of `items` is refused with that
+    reason. Without them the probe must succeed.
     """
     message: str | None = None
     try:
-        assert (
-            admission.refuse_hidden_dependencies(
-                root, ("manual_loader",), executor_core.POOL_CHILDREN
-            )
-            is None
-        )
+        assert admission.refuse_hidden_dependencies(root, ("manual_loader",), children) is None
     except exceptions.HiddenDependencyError as error:
         message = str(error)
 
@@ -889,9 +886,11 @@ LOADED = sys.modules.get("probe_target")
 """
 
 
-# The custom loader and its cached finder and path hook, as one template. A varying part is whole
+# The custom loader and its finder and path hook, as one template. A varying part is whole
 # lines: `preamble` and `post_setup` are top-level statements before the loader class and after
-# the hook, and the others are indented code of the loader class, which may be a metaclass.
+# the hook, and the others are indented code of the loader class, which may be a metaclass. The
+# finder keeps one loader for each name, or with `fresh_loaders` makes a new one at each lookup.
+# The hook serves the folders in `custom_entries`: `custom`, and any folder `post_setup` adds.
 def _helper_custom_loader_setup(
     *,
     preamble: str = "",
@@ -901,8 +900,15 @@ def _helper_custom_loader_setup(
     initializer: str = "",
     members: str = "",
     post_setup: str = "",
+    fresh_loaders: bool = False,
 ) -> str:
     """Fill the custom loader template with the parts a test varies."""
+    store = "self.loaders[fullname] = CustomLoader(path)\n"
+    loader_lines = (
+        f"        {store}"
+        if fresh_loaders
+        else f"        if fullname not in self.loaders:\n            {store}"
+    )
     return f"""\
 import importlib.abc
 import importlib.util
@@ -936,19 +942,18 @@ class CustomFinder(importlib.abc.PathEntryFinder):
         path = os.path.join(self.entry, fullname + ".custom")
         if not os.path.isfile(path):
             return None
-        if fullname not in self.loaders:
-            self.loaders[fullname] = CustomLoader(path)
-        return importlib.util.spec_from_loader(fullname, self.loaders[fullname])
+{loader_lines}        return importlib.util.spec_from_loader(fullname, self.loaders[fullname])
 
 
 custom = next(
     entry for entry in os.environ["PYTHONPATH"].split(os.pathsep)
     if os.path.basename(entry) == "custom"
 )
+custom_entries = {{custom}}
 
 
 def custom_path_hook(entry):
-    if entry != custom:
+    if entry not in custom_entries:
         raise ImportError(entry)
     return CustomFinder(entry)
 
@@ -1581,14 +1586,22 @@ def _helper_custom_loading_project(
     root_files: Mapping[str, str],
     setup: str,
     caller: str,
+    startup: str | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    """Give the worker and parent's clean lookup the same custom path hook."""
+    """Give the worker and parent's clean lookup the same custom path hook. The worker's
+    `manual_loader` runs `setup` and then `caller`; with `startup`, `probe_startup`, a module a
+    child can import at its start, runs `setup` and then `startup`, and `manual_loader` only
+    `caller`."""
     root = _hidden_project(tmp_path, monkeypatch, root_files)
     outside = tmp_path / "outside"
     outside.mkdir()
     custom = tmp_path / "custom"
     custom.mkdir()
-    (outside / "manual_loader.py").write_text(setup + caller)
+    if startup is None:
+        (outside / "manual_loader.py").write_text(setup + caller)
+    else:
+        (outside / "probe_startup.py").write_text(setup + startup)
+        (outside / "manual_loader.py").write_text(caller)
     (custom / "probe_target.custom").write_text('raise ImportError("custom clean fails")\n')
     for name in ("numpy", "joblib"):
         (outside / f"{name}.py").write_text(
@@ -1603,20 +1616,21 @@ def _helper_custom_loading_project(
     return root, outside, custom
 
 
+# The origin of the module the required caller leaves in LOADED, or None.
+_LOADED_ORIGIN = "getattr(getattr(manual_loader.LOADED, '__spec__', None), 'origin', None)"
+
+
 def _helper_assert_ordinary_manual_load(
     root: pathlib.Path,
     outside: pathlib.Path,
     custom: pathlib.Path,
     ordinary_file: str | None,
+    printed: str = _LOADED_ORIGIN,
 ) -> None:
-    """Confirm the required caller executes the root target in a fresh ordinary interpreter."""
+    """Confirm what the required caller leaves in a fresh ordinary interpreter: `printed`, by
+    default the origin of the module it loaded, is `ordinary_file` from the root, or None."""
     proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import manual_loader; "
-            + "print(getattr(getattr(manual_loader.LOADED, '__spec__', None), 'origin', None))",
-        ],
+        [sys.executable, "-c", f"import manual_loader; print({printed})"],
         cwd=root,
         env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (root, outside, custom)))},
         capture_output=True,
@@ -1973,18 +1987,22 @@ _SLOTTED_EXEC_SETUP = (
     + _INSTANCE_EXEC_OVERRIDE
 )
 
-# A bound method stored as a class attribute, which no instance dict holds.
-_CLASS_BOUND_METHOD_SETUP = _helper_custom_loader_setup(
-    preamble="""
+# A helper whose bound exec_module a loader class stores as a class attribute, so every instance
+# runs it: it reads the file from the module's spec.
+_BOUND_EXEC_HELPER = """
 class _BoundExecHelper:
     def exec_module(self, module):
         path = module.__spec__.origin
         with open(path) as source:
             exec(compile(source.read(), path, "exec"), module.__dict__)
-""",
-    members="""
+"""
+_BOUND_EXEC_MEMBER = """
     exec_module = _BoundExecHelper().exec_module
-""",
+"""
+
+# A bound method stored as a class attribute, which no instance dict holds.
+_CLASS_BOUND_METHOD_SETUP = _helper_custom_loader_setup(
+    preamble=_BOUND_EXEC_HELPER, members=_BOUND_EXEC_MEMBER
 )
 
 # A loader that is a class: the template class is its metaclass and holds its entries, and the
@@ -2574,16 +2592,25 @@ except ImportError:
     pass
 """
 
-# Starting the call name first must not conceal the other candidate's mismatched selected spec.
-_OTHER_SPEC_STARTED_LOADER = _OTHER_SPEC_UNSELECTED_LOADER.replace(
-    'module = types.ModuleType("probe_unselected")',
-    """\
+# Starting the call name first must not conceal the other candidate's mismatched selected spec:
+# the caller queries probe_target, attempts and catches `import probe_other`, and then runs
+# probe_target's selected spec on a module named probe_other.
+_OTHER_SPEC_STARTED_LOADER = """\
+import importlib.util
+import types
+
+spec_t = importlib.util.find_spec("probe_target")
 try:
     import probe_other
 except ImportError:
     pass
-module = types.ModuleType("probe_other")""",
-)
+module = types.ModuleType("probe_other")
+module.__spec__ = spec_t
+try:
+    spec_t.loader.exec_module(module)
+except ImportError:
+    pass
+"""
 
 
 @pytest.mark.parametrize(
@@ -2637,6 +2664,349 @@ def test_another_candidates_spec_is_not_hidden_by_first_winner(
         1,
         "the root suspects must trigger the child probes",
         reason_names=reason_names,
+    )
+
+
+# `earlier_lib`, a library folder beside `custom` that a caller puts first on sys.path, which the
+# custom path hook also serves.
+_EARLIER_LIBRARY_ENTRY = """
+earlier_lib = os.path.join(os.path.dirname(custom), "earlier_lib")
+custom_entries.add(earlier_lib)
+"""
+
+# The body of a legacy load_module that every instance of the loader class runs. It gets only a
+# name, so it runs the first `<name>.custom` in a folder of sys.path that the hook serves, and
+# keeps its module in sys.modules only when that file runs.
+_SHARED_LOAD_MODULE_BODY = """\
+        path = next(
+            os.path.join(entry, fullname + ".custom")
+            for entry in sys.path
+            if entry in custom_entries
+            and os.path.isfile(os.path.join(entry, fullname + ".custom"))
+        )
+        module = sys.modules[fullname] = types.ModuleType(fullname)
+        module.__file__ = path
+        try:
+            with open(path) as source:
+                exec(compile(source.read(), path, "exec"), module.__dict__)
+        except BaseException:
+            del sys.modules[fullname]
+            raise
+        return module
+"""
+
+# A required module queries the root candidate, which loads nothing, and then imports the same
+# name from `earlier_lib`, which a new instance of the candidate's loader class loads.
+_EARLIER_LIBRARY_LOADER = """\
+import importlib
+import importlib.util
+import sys
+
+assert importlib.util.find_spec("probe_target") is not None
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+import probe_target
+
+LOADED = probe_target
+"""
+
+# A legacy entry that the required module runs on the selected spec's loader while it is itself
+# being imported, keeping the module the entry leaves in sys.modules.
+_LEGACY_KEPT_LOADER = """\
+import importlib.util
+import sys
+import warnings
+
+spec = importlib.util.find_spec("probe_target")
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    try:
+        spec.loader.load_module("probe_target")
+    except ImportError:
+        pass
+LOADED = sys.modules.get("probe_target")
+"""
+
+# The root candidate's loader runs on a module that holds the earlier library's spec, which
+# another instance of its class was selected for.
+_MISMATCHED_SPEC_LOADER = """\
+import importlib
+import importlib.util
+import sys
+import types
+
+spec1 = importlib.util.find_spec("probe_target")
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+spec2 = importlib.util.find_spec("probe_target")
+module = types.ModuleType("probe_target")
+module.__spec__ = spec2
+try:
+    spec1.loader.exec_module(module)
+except ImportError:
+    pass
+"""
+
+# Each case of a shape: its id, the required module's caller, what an ordinary interpreter prints
+# once the caller has run and the file that names from the root, the modules admission refuses,
+# and the words of the probe failure, when the probe fails.
+_EARLIER_LIBRARY_CASE = (
+    "library",
+    _EARLIER_LIBRARY_LOADER,
+    _LOADED_ORIGIN,
+    "../earlier_lib/probe_target.custom",
+    (),
+    (),
+)
+# The root's own loader serves the root's file; an ordinary create_module of it loads nothing.
+_CREATE_CANDIDATE_CASE = (
+    "candidate",
+    _EDGE_CREATE_LOADER,
+    "manual_loader.spec.loader.path",
+    "probe_target.py",
+    ("probe_target",),
+    (),
+)
+_EXEC_CANDIDATE_CASE = (
+    "candidate",
+    _EDGE_EXEC_LOADER,
+    _LOADED_ORIGIN,
+    "probe_target.py",
+    ("probe_target",),
+    (),
+)
+_LEGACY_CANDIDATE_CASE = (
+    "candidate",
+    _LEGACY_KEPT_LOADER,
+    _LOADED_ORIGIN,
+    "probe_target.py",
+    ("probe_target",),
+    (),
+)
+# An ordinary interpreter runs this caller to its end, which is all it shows.
+_MISMATCHED_CASE = (
+    "mismatched",
+    _MISMATCHED_SPEC_LOADER,
+    "None",
+    None,
+    ("probe_target", "html"),
+    ("CustomLoader", "exec_module", "another loader or module name"),
+)
+
+# Each loader shape, as `preamble` and `members` of the custom loader template, and its cases. A
+# shared shape's loading entry is one function that every instance of the class runs, so it takes
+# its file from the spec, module or name it is given; its other entries stay instance methods. A
+# legacy shape's class has no exec_module, so the import system calls its load_module.
+# `instance` keeps the template's instance methods: its exec_module runs the loader's own path.
+_SHARED_ENTRY_SHAPES = (
+    (
+        "static-create",
+        "",
+        """
+    @staticmethod
+    def create_module(spec):
+        return None
+""",
+        (_EARLIER_LIBRARY_CASE, _CREATE_CANDIDATE_CASE),
+    ),
+    (
+        "classmethod-exec",
+        "",
+        """
+    @classmethod
+    def exec_module(cls, module):
+        path = module.__spec__.origin
+        with open(path) as source:
+            exec(compile(source.read(), path, "exec"), module.__dict__)
+""",
+        (_EARLIER_LIBRARY_CASE, _EXEC_CANDIDATE_CASE),
+    ),
+    (
+        "bound-helper-exec",
+        _BOUND_EXEC_HELPER,
+        _BOUND_EXEC_MEMBER,
+        (_EARLIER_LIBRARY_CASE, _EXEC_CANDIDATE_CASE),
+    ),
+    (
+        "static-legacy",
+        "",
+        """
+    del exec_module
+
+    @staticmethod
+    def load_module(fullname):
+"""
+        + _SHARED_LOAD_MODULE_BODY,
+        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE),
+    ),
+    (
+        "classmethod-legacy",
+        "",
+        """
+    del exec_module
+
+    @classmethod
+    def load_module(cls, fullname):
+"""
+        + _SHARED_LOAD_MODULE_BODY,
+        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE),
+    ),
+    ("instance", "", "", (_EARLIER_LIBRARY_CASE, _MISMATCHED_CASE)),
+)
+
+# A module a child imports at its start: the root candidate wins its query, which loads nothing.
+_STARTUP_QUERY = """\
+spec = importlib.util.find_spec("probe_target")
+assert spec is not None
+"""
+
+# Later, on the worker path, the required module imports the same name from `earlier_lib`.
+_STARTUP_EARLIER_LIBRARY_LOADER = """\
+import importlib
+import sys
+
+from probe_startup import earlier_lib
+
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+import probe_target
+
+LOADED = probe_target
+"""
+
+# Later, on the worker path, the required module runs the entry on the startup query's spec.
+_STARTUP_SPEC_EXEC_LOADER = """\
+import sys
+import types
+
+from probe_startup import spec
+
+module = types.ModuleType("probe_target")
+module.__spec__ = spec
+sys.modules["probe_target"] = module
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    sys.modules.pop("probe_target", None)
+LOADED = sys.modules.get("probe_target")
+"""
+
+# A worker child that imports `probe_startup` at its start. The probe starts it as `python -c`
+# in the root with no `-P` or PYTHONSAFEPATH, so its start path begins with the working
+# directory, the root, whose candidate wins the startup query.
+_STARTUP_QUERY_CHILDREN = {
+    "worker": admission.ChildModules(
+        start=("probe_startup",),
+        other=(),
+        environment=admission.ChildEnvironment.PYTHON,
+        loaders=True,
+    )
+}
+
+
+@pytest.mark.parametrize(
+    (
+        "setup",
+        "startup",
+        "caller",
+        "children",
+        "printed",
+        "ordinary_file",
+        "refused",
+        "reason_names",
+    ),
+    [
+        *(
+            pytest.param(
+                _helper_custom_loader_setup(
+                    preamble=preamble,
+                    members=members,
+                    post_setup=_EARLIER_LIBRARY_ENTRY,
+                    fresh_loaders=True,
+                ),
+                None,
+                caller,
+                executor_core.POOL_CHILDREN,
+                printed,
+                ordinary_file,
+                refused,
+                reason_names,
+                id=f"{shape}-{case}",
+            )
+            for shape, preamble, members, cases in _SHARED_ENTRY_SHAPES
+            for case, caller, printed, ordinary_file, refused, reason_names in cases
+        ),
+        *(
+            pytest.param(
+                _helper_custom_loader_setup(
+                    preamble=_BOUND_EXEC_HELPER,
+                    members=_BOUND_EXEC_MEMBER,
+                    post_setup=_EARLIER_LIBRARY_ENTRY,
+                    fresh_loaders=True,
+                ),
+                _STARTUP_QUERY,
+                caller,
+                _STARTUP_QUERY_CHILDREN,
+                _LOADED_ORIGIN,
+                ordinary_file,
+                refused,
+                (),
+                id=f"bound-helper-exec-startup-{case}",
+            )
+            for case, caller, ordinary_file, refused in (
+                (
+                    "library",
+                    _STARTUP_EARLIER_LIBRARY_LOADER,
+                    "../earlier_lib/probe_target.custom",
+                    (),
+                ),
+                ("candidate", _STARTUP_SPEC_EXEC_LOADER, "probe_target.py", ("probe_target",)),
+            )
+        ),
+    ],
+)
+def test_a_shared_loading_function_keeps_distinct_loader_instances_separate(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    setup: str,
+    startup: str | None,
+    caller: str,
+    children: Mapping[str, admission.ChildModules],
+    printed: str,
+    ordinary_file: str | None,
+    refused: Sequence[str],
+    reason_names: Sequence[str],
+) -> None:
+    """A loading function that every instance of a loader class runs (a staticmethod, a
+    classmethod or a helper's bound method stored on the class) starts the root's candidate only
+    when it runs on that candidate's selected spec: an earlier library that a new instance of the
+    class loads is allowed. An instance method run on another instance's spec still fails. In
+    the startup rows only a module a worker imports at its start queries the candidate."""
+    html_location = _hidden_description("html")
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path, monkeypatch, {"probe_target.py": "", "html.py": ""}, setup, caller, startup
+    )
+    earlier = tmp_path / "earlier_lib"
+    earlier.mkdir()
+    (earlier / "probe_target.custom").write_text("")
+    _helper_assert_ordinary_manual_load(root, outside, custom, ordinary_file, printed)
+    locations = {
+        "probe_target": os.path.realpath(custom / "probe_target.custom"),
+        "html": html_location,
+    }
+    items = [f"{name}.py would replace module '{name}' ({locations[name]})" for name in refused]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root,
+        spy,
+        items,
+        1,
+        "the root suspects must trigger the child probes",
+        reason_names=reason_names,
+        children=children,
     )
 
 
