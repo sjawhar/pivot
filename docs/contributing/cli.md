@@ -341,10 +341,15 @@ from it propagates, even when the call raised. An error from `emit` or `handle` 
 propagates; when the final write or flush also failed with another `Exception`, the call's
 error is the one that propagates, and any `Exception` from `handleError` is suppressed.
 
-Pivot holds the handler's lock during collection. The TUI's console deferral, which wraps a
-root handler's `handle`, takes the handler's lock before its own, as these hooks do, so
-logging and release use the same lock order. A stream instance attribute is swapped for the
-collector, then restored unless the subclass set a stream of its own; setting a collector
+Pivot holds the handler's lock through collection, including the final write and flush.
+The TUI's console deferral, which wraps a root handler's `handle`, takes the handler's lock
+before its own, as these hooks do. Release uses that same order. Before Textual takes the
+terminal, `start_holding()` takes all attached handler locks, then all deferral locks, so a
+passing collected write and its flush finish before takeover. The deferral remembers an
+accepted warning when the wrapped handler returns, which can precede the collector's final
+write; the handler's lock still excludes takeover until that write and flush end.
+A stream instance attribute is swapped for the collector, then restored unless the subclass
+set a stream of its own; setting a collector
 counts as Pivot's change. A collector that the handler keeps stays bound to the stream it
 stood for. Later writes collect into a collecting call of the same handler on that same
 stream; otherwise each write passes unchanged to the bound stream, even after `setStream`

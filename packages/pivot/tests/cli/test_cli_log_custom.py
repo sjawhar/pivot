@@ -1338,6 +1338,157 @@ def test_log_custom_row_i_case_16_console_deferral_takes_the_handler_lock_first(
     assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
 
+def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A passing own-emit record reaches the consumer before TUI takeover, including its flush.
+
+    Gate the real forwarding stream's write, then its flush, with the busy handler first and
+    last among two console handlers. Synchronize on either lock contention or takeover return;
+    premature takeover fails without a sleep or a scheduler-dependent negative wait.
+    """
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-16-takeover",
+        r"""
+        from pivot.cli import _run_common
+
+        class PassingOwn(logging.StreamHandler):
+            def emit(self, record):
+                self.stream.write('OWN\t' + record.getMessage() + '\n')
+                self.flush()
+
+        class GatedStream(Recording):
+            def __init__(self, target):
+                super().__init__(target)
+                self.writing = threading.Event()
+                self.allow_write = threading.Event()
+                self.flushing = threading.Event()
+                self.allow_flush = threading.Event()
+                self.completed = threading.Event()
+                self.order = []
+
+            def write(self, text):
+                if threading.current_thread().name == 'passing':
+                    self.writing.set()
+                    assert self.allow_write.wait(10), 'write gate was not released'
+                    result = super().write(text)
+                    self.order.append('write')
+                    return result
+                return super().write(text)
+
+            def flush(self):
+                # An own emit can flush its empty collector before the final stream write.
+                if threading.current_thread().name == 'passing' and self.writes:
+                    self.flushing.set()
+                    assert self.allow_flush.wait(10), 'flush gate was not released'
+                    super().flush()
+                    self.order.append('flush')
+                    self.completed.set()
+                else:
+                    super().flush()
+
+        class TakeoverLock(SignalingLock):
+            def __init__(self, lock, boundary):
+                super().__init__(lock, 'takeover')
+                self.boundary = boundary
+
+            def acquire(self):
+                if threading.current_thread().name == self.watch:
+                    if self.lock.acquire(blocking=False):
+                        return True
+                    self.boundary.set()
+                if not self.lock.acquire(timeout=10):
+                    raise RuntimeError('handler lock did not become available')
+                return True
+
+        logger = logging.getLogger('row-i-takeover')
+        root_logger = logging.getLogger()
+        saved = root_logger.handlers[:]
+        previous = sys.stderr
+        try:
+            for active_index in (0, 1):
+                sink = sys.stderr = GatedStream(previous)
+                boundary = threading.Event()
+                takeover_done = threading.Event()
+                errors = []
+                active = PassingOwn(sink)
+                active.lock = TakeoverLock(active.lock, boundary)
+                idle = logging.StreamHandler(sink)
+                idle.setLevel(logging.CRITICAL)
+                handlers = [idle]
+                handlers.insert(active_index, active)
+                root_logger.handlers[:] = handlers
+                passing = _record('passing-' + str(active_index) + ':' + RAW)
+                held = _record('held-' + str(active_index) + ':' + RAW)
+
+                def _pass_record():
+                    try:
+                        logger.handle(passing)
+                    except BaseException as error:
+                        errors.append(error)
+
+                def _take_over():
+                    try:
+                        console.start_holding()
+                        sink.order.append('takeover')
+                        takeover_done.set()
+                    except BaseException as error:
+                        errors.append(error)
+                    finally:
+                        # Old takeover exclusion reaches here without trying the busy lock.
+                        boundary.set()
+
+                writer = threading.Thread(target=_pass_record, name='passing')
+                starter = threading.Thread(target=_take_over, name='takeover')
+                with _run_common.defer_console_logging(hold_now=False) as console:
+                    try:
+                        writer.start()
+                        assert sink.writing.wait(10), ('write never started', errors)
+                        starter.start()
+                        assert boundary.wait(10), ('takeover made no attempt', errors)
+                        assert not takeover_done.is_set(), 'takeover preceded the stream write'
+                        assert sink.writes == [], sink.writes
+                        sink.allow_write.set()
+                        assert sink.flushing.wait(10), ('flush never started', errors)
+                        assert not takeover_done.is_set(), 'takeover preceded the stream flush'
+                        assert not sink.completed.is_set(), 'flush gate did not hold the flush'
+                    finally:
+                        sink.allow_write.set()
+                        sink.allow_flush.set()
+                        if writer.ident is not None:
+                            writer.join(15)
+                        if starter.ident is not None:
+                            starter.join(15)
+                    assert not writer.is_alive() and not starter.is_alive(), 'threads did not end'
+                    assert errors == [], errors
+                    assert takeover_done.is_set() and sink.completed.is_set(), sink.order
+                    assert sink.order == ['write', 'flush', 'takeover'], sink.order
+                    expected = (
+                        'OWN\\x09passing-' + str(active_index) + ':' + VISIBLE + '\n'
+                        if TERMINAL else 'OWN\tpassing-' + str(active_index) + ':' + RAW + '\n'
+                    )
+                    assert sink.writes == [expected], sink.writes
+                    logger.handle(passing)
+                    logger.handle(held)
+                    logger.handle(held)
+                    assert sink.writes == [expected], 'held or repeated record escaped takeover'
+                assert len(sink.writes) == 2, sink.writes
+        finally:
+            root_logger.handlers[:] = saved
+            sys.stderr = previous
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    names = ("passing-0", "held-0", "passing-1", "held-1")
+    expected_pty = "".join(f"OWN\\x09{name}:{_VISIBLE}\n" for name in names)
+    expected_pipe = "".join(f"OWN\t{name}:{_RAW}\n" for name in names)
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
+
+
 def test_log_custom_row_i_case_17_refusing_metaclass_still_collects(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
