@@ -483,35 +483,36 @@ generation, lock and run-cache reuse. An unreadable or edited loader source cann
 those checks just because the stage body uses file hashes. Undeclared helpers reached only
 by that body do not gain source-trust checks.
 
-The runtime source scan runs forward program-point control-flow dataflow over bytecode micro-ops
-(including normal jumps, loop backedges and exception-table handler edges), tracking local
-variable alias sets and a per-program-point abstract operand stack. Straight-line non-empty
-rebindings such as `value = value.T` apply a strong update at that program point instead of
-feeding fresh views back to earlier reads, while empty-top-of-stack stores apply a weak update so
-in-place augmentation such as `obj += 1` preserves the receiver alias. The abstract stack tracks
-aliases across branches, ternary expressions, short-circuit `or`/`and`, walrus (`:=`), chained
-assignments, PEP 709 inlined comprehensions, loops and exception handlers (truncating the handler
-entry stack to the exception table's recorded depth and `lasti`). Module values loaded onto the
-stack or bound in locals are emitted only when consumed whole (for example passed to a call,
-returned or stored in a container), not when resolved through attribute access or truthiness
-checks. Aliases flow into nested functions only through their lexical free variables (including
-cell parameters such as a bound method's receiver), never into shadowed arguments or fast locals.
-Each attribute read is cached by input identity and name while keeping both input and result
-alive; bound methods use their function and receiver identities, so fresh method wrappers do not
-add aliases and distinct receivers remain distinct.
+A `@no_fingerprint` stage's body keeps whole-file hashing and walks no value the stage captures:
+apart from the submodule scan above, which checks the type of each global and cell its own code
+names, nothing reads its globals, cells, instances or containers, so its cost does not depend on
+what the stage reaches. Each declared file (the stage's own file and each `code_deps` entry)
+takes its current record (`fingerprint.source_file_record`, by the spelled path, then the
+resolved one); a file with no record is hashed from disk. A record with no readable bytes takes
+the native `unreadable-source:` path, and so does a readable record when Pivot cannot show that
+each module object recorded from that file ran exactly once
+(`loaded_source.modules_without_one_run`): a second run into the same namespace can leave a
+function of the first alive, and the stage may call it. The check reads module records and run
+counts from one payload: the resident owner of the object recorded under each module name or,
+with none, the owners of the runs at that file with the record's bytes. A module is named unless
+it has such an owner and each of them is neither poisoned nor failed and shows exactly one run.
+A run before Pivot saw the object counts as one: one whose bytes `_verified_source` accepted, or
+one that the namespace's `__builtins__` key shows when Pivot's loader starts on an object it has
+not seen run (`exec` adds the key, `module_from_spec` leaves it out). User code that deletes
+`__builtins__` from a namespace between two runs hides the earlier run; like a forged class
+identity (below), it acts against Pivot's own analysis. User code that adds the key to a fresh
+module before its first run causes a rerun, never a stale result. The check applies only to a
+declared file's entry, and AST fingerprinting and the worker's trust checks do not read it. Its
+mark is a native mark of the current fingerprint, so the generation, lock and run-cache tiers
+refuse reuse for it, and the stage's loaders are still walked as above.
 
-Exact `None`, `bool`, `int`, `float`, `complex`, `str`, `bytes` and `decimal.Decimal` values are
-source-free leaves: the scan neither follows their attributes nor inserts their results into
-local alias sets. An exact `Decimal` has no per-instance Python namespace or callback state.
-Subclasses are not leaves because their classes can carry user code. Runtime containers are
-still examined in full, with no object-count or attribute-read limit, so large ordinary data
-neither refuses a fingerprint nor hides a reached callable witness. Program-point updates handle
-straight-line native view rebindings such as `ndarray.T`, and scalar leaf rules handle fresh
-scalar attributes such as `complex.real`, `complex.imag`, `float.imag` and `Decimal.imag`. A
-loop backedge over an arbitrary native getter that manufactures a fresh non-scalar object on
-every iteration does not converge: the scan does not terminate and retains the allocated views
-until stopped. **Workaround:** move the rebinding out of the loop or avoid rebinding the scanned
-global or cell alias inside the loop.
+The cost is reruns in a long-lived process. In `pivot repro --watch` or `--serve`, once a module
+object of a declared file has run a second time, each `@no_fingerprint` stage that declares that
+file reruns on every later run of that process, also when nothing it reads changed, while Pivot
+keeps that module object's record of more than one run. A fresh process caches the stage again,
+and so does the same process once a fresh module object replaces that object and
+`loaded_source.prune` retires its record. Every other stage keeps its reuse after a reload that
+redefines everything it reaches. The cost is a rerun, never a stale result.
 
 Forged class identity is a documented limit of class-body attribution: copying a class body's
 namespace (marker included) onto another class, compiling a foreign class body with the module
@@ -526,7 +527,8 @@ independent code-object provenance checks.
 `test_pending_pivot_source_is_not_judged_before_recording` and
 `test_only_an_unexecuted_exact_pivot_source_loader_is_deferred`.
 `test_reload_source.py` covers per-run function and class provenance, class markers, shared
-slots, source-free code, `owner:` contributions and native unreadability across reuse tiers.
+slots, source-free code, `owner:` contributions, native unreadability across reuse tiers and the
+`@no_fingerprint` one-run rule through both trusted routes (`test_row23_file_hash_*`).
 `test_covered_threads.py` exercises the discovery and post-stage scanner paths through the CLI;
 `test_startup_import_respects_recorder_order_in_the_initializer` covers worker startup.
 
@@ -661,9 +663,9 @@ Fingerprinting reads the recorded bytes selected by each code or class witness, 
 disk: `loaded_source.getsource` decodes lines from the witness's captured bytes and extracts
 the block with `inspect.getblock`, updating `linecache` pins only as a derived cache reconciled
 after publication; `fingerprint._source_digest` returns the recorded digest; and a
-`@no_fingerprint` stage hashes the recorded bytes of each declared code file selected by its
-relevant runtime witnesses. A file no module was recorded from (a `code_deps` entry that is not
-a module) is read from disk, as before.
+`@no_fingerprint` stage hashes each declared code file by its record's digest, or takes the
+native unreadable-source path under the one-run rule above. A file no module was recorded from (a
+`code_deps` entry that is not a module) is read from disk, as before.
 The lines are split as `linecache` splits a file (`tokenize.open`, universal newlines, a final
 newline added), so an unedited project keeps its recorded fingerprints.
 A worker imports by name each module discovery did not register by value, with the `sys.path`

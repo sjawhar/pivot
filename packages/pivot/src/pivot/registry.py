@@ -813,44 +813,29 @@ def _compute_file_fingerprint(
 
     A file this process loaded a module from is hashed as it was loaded (``loaded_source``), the
     code a worker receives, not as it is on disk now. It is looked up by the name it was loaded
-    under first: a link on the way may lead elsewhere by now, and its real path with it.
+    under first: a link on the way may lead elsewhere by now, and its real path with it. Its entry
+    is empty, with the native unreadable-source mark, when its record holds no readable bytes or
+    Pivot cannot show that each module object recorded from it ran exactly once
+    (``loaded_source.modules_without_one_run``): a second run can leave code of the first alive.
+    No value the stage captures is read.
     """
     result = dict[str, str]()
-    files = code_files(func, code_deps, project.get_project_root(), stage_name)
-    paths = {
-        path
-        for code_file in files
-        for path in (str(code_file.spelled.resolve()), os.path.abspath(code_file.spelled))
-    }
-    selection = fingerprint.runtime_source_records(func, paths)
-    for code_file in files:
+    for code_file in code_files(func, code_deps, project.get_project_root(), stage_name):
         resolved = code_file.spelled.resolve()
-        selected = [
-            witness
-            for witness in selection.values()
-            if witness.loaded.path == str(resolved)
-            or os.path.abspath(witness.loaded.filename) == os.path.abspath(code_file.spelled)
-        ]
-        if selected:
-            digests = {witness.loaded.digest for witness in selected}
-            digest = next(iter(digests)) if len(digests) == 1 else None
-            if digest is None:
-                skip.mark_unreadable_source(result, (witness.loaded.module for witness in selected))
-                digest = ""
-        else:
-            recorded = fingerprint.source_file_record(str(code_file.spelled))
-            if recorded is None:
-                recorded = fingerprint.source_file_record(str(resolved))
-            if recorded is not None:
-                digest = recorded
-                if not digest:
-                    skip.mark_unreadable_source(
-                        result, loaded_source.modules_from_files({str(resolved)})
-                    )
-            else:
-                if not resolved.exists():
-                    raise FileNotFoundError(f"code file not found: {code_file.declared}")
-                digest = cache.hash_file(resolved)[0]
+        digest = fingerprint.source_file_record(str(code_file.spelled))
+        if digest is None:
+            digest = fingerprint.source_file_record(str(resolved))
+        if digest is None:
+            if not resolved.exists():
+                raise FileNotFoundError(f"code file not found: {code_file.declared}")
+            digest = cache.hash_file(resolved)[0]
+        elif not digest:
+            skip.mark_unreadable_source(result, loaded_source.modules_from_files({str(resolved)}))
+        elif unproven := loaded_source.modules_without_one_run(
+            {str(resolved), os.path.abspath(code_file.spelled)}
+        ):
+            skip.mark_unreadable_source(result, unproven)
+            digest = ""
         result[f"file:{code_file.key}"] = digest
     return result
 

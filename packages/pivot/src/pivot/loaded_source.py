@@ -490,7 +490,16 @@ def execution(
         else:
             owner = _owner_for(state, module)
             overlap = any(value.module_id == id(module) for value in active.values())
-            initial_execution = int(owner.verified and owner.executions == 0)
+            # A run before Pivot saw this object counts once: a first run `_verified_source`
+            # accepted, or one the namespace's `__builtins__` key shows. `exec` adds that key to
+            # globals that lack it, and `module_from_spec` leaves it out: a probe through
+            # SourceFileLoader and zipimporter measured it absent before the first run and present
+            # after each (row 23,
+            # test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder).
+            namespace = fingerprint.module_namespace(module)
+            initial_execution = int(
+                owner.executions == 0 and (owner.verified or "__builtins__" in namespace)
+            )
             owner = owner._replace(
                 executions=owner.executions + 1 + initial_execution,
                 completed=owner.completed + initial_execution,
@@ -1192,6 +1201,47 @@ def modules_from_files(paths: set[str]) -> set[str]:
             name for name, text in state.coordinator[1].items() if _record_fields(text)[0] in paths
         )
     return names
+
+
+def modules_without_one_run(paths: set[str]) -> set[str]:
+    """The modules recorded from a file at `paths`, its resolved and absolute paths, whose current
+    module object Pivot cannot show ran exactly once (`_ran_once`), so a `@no_fingerprint` stage
+    that declares the file cannot trust its record (row 23). It reads one snapshot's module
+    records and run counts, never a value a stage captures."""
+    state = _snapshot()
+    records = {name: loaded for name, loaded in state.by_module.items() if loaded.path in paths}
+    for path in paths:
+        alias = state.by_file.get(path)
+        if alias is not None:
+            records.setdefault(alias.module, alias)
+    named = set[str]()
+    for name, record in records.items():
+        module = state.objects.get(name)
+        resident = None if module is None else _resident_owner(state, module)
+        if resident is not None:
+            owners = [resident]
+        else:
+            # With no resident owner, each owner of a run at the file that recorded these bytes.
+            identities = {
+                run.owner
+                for path in paths
+                for run in state.runs.get(path, ())
+                if run.loaded.digest == record.digest
+            }
+            owners = [state.history[key] for key in identities if key in state.history]
+        if not owners or not all(_ran_once(owner) for owner in owners):
+            named.add(name)
+    return named
+
+
+def _ran_once(owner: _Owner) -> bool:
+    """Whether `owner` shows exactly one run: one execution, or none since the first run whose
+    bytes `_verified_source` accepted (rows 7 and 9)."""
+    return (
+        not owner.poisoned
+        and not owner.failed
+        and (owner.executions == 1 or owner.executions == 0 and owner.verified)
+    )
 
 
 def check_stage(
@@ -2281,19 +2331,6 @@ def _verify_initial_source(module: types.ModuleType, state: _Payload) -> bool:
             else _ClaimKind.VERIFICATION
         ),
     )
-
-
-def unresolved_module_source(module: types.ModuleType) -> SourceWitness | None:
-    """Admit a relevant unresolved module only under its single-run association."""
-    state = _snapshot()
-    loaded = state.by_module.get(module.__name__)
-    if loaded is None:
-        filename = _module_file(module)
-        return None if filename is None else _unknown(filename, module.__name__)
-    owner = _resident_owner(state, module)
-    if owner is None or owner.executions > 1:
-        return _unknown(loaded.filename, loaded.module)
-    return _accepted(state, loaded, owner.identity, initial=owner.executions == 0)
 
 
 def merge_witness(selection: dict[str, SourceWitness], witness: SourceWitness) -> None:
