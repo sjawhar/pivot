@@ -2676,19 +2676,6 @@ earlier_lib = os.path.join(os.path.dirname(custom), "earlier_lib")
 custom_entries.add(earlier_lib)
 """
 
-# The finder gives files in `earlier_lib` a LibraryLoader, whose exec_module is CustomLoader's
-# instance-method function held as a staticmethod, with no receiver.
-_LIBRARY_LOADER_ENTRY = """
-class LibraryLoader(CustomLoader):
-    exec_module = staticmethod(CustomLoader.exec_module)
-
-
-def entry_loader(path):
-    if os.path.dirname(path) == earlier_lib:
-        return LibraryLoader(path)
-    return CustomLoader(path)
-"""
-
 # The finder gives files in `earlier_lib` a loader of the class a caller sets as `library_loader`,
 # a CustomLoader until the caller sets one.
 _CALLER_LIBRARY_LOADER_ENTRY = """
@@ -2699,6 +2686,16 @@ def entry_loader(path):
     if os.path.dirname(path) == earlier_lib:
         return library_loader(path)
     return CustomLoader(path)
+"""
+
+# The finder's class for `earlier_lib`: a LibraryLoader, whose exec_module is CustomLoader's
+# instance-method function held as a staticmethod, with no receiver.
+_STATICMETHOD_LIBRARY_LOADER = """
+class LibraryLoader(CustomLoader):
+    exec_module = staticmethod(CustomLoader.exec_module)
+
+
+library_loader = LibraryLoader
 """
 
 # The body of a legacy load_module that every instance of the loader class runs. It gets only a
@@ -2739,13 +2736,8 @@ LOADED = probe_target
 
 # The same import, then a reload of the module: Python finds the library's spec again, and
 # importlib's _exec, not the _load_unlocked fallback, calls the loader's load_module with it.
-_EARLIER_LIBRARY_RELOAD_LOADER = (
-    _EARLIER_LIBRARY_LOADER
-    + """\
-importlib.reload(probe_target)
-LOADED = probe_target
-"""
-)
+# LOADED stays the imported module, which the reload gives the library spec again.
+_EARLIER_LIBRARY_RELOAD_LOADER = _EARLIER_LIBRARY_LOADER + "importlib.reload(probe_target)\n"
 
 # A legacy entry that the required module runs on the selected spec's loader while it is itself
 # being imported, keeping the module the entry leaves in sys.modules.
@@ -3047,7 +3039,11 @@ _STARTUP_QUERY_CHILDREN = {
         # An instance-bound call keeps its checks when a library loader shares the function unbound.
         pytest.param(
             _helper_custom_loader_setup(
-                post_setup=_EARLIER_LIBRARY_ENTRY + _LIBRARY_LOADER_ENTRY,
+                post_setup=(
+                    _EARLIER_LIBRARY_ENTRY
+                    + _CALLER_LIBRARY_LOADER_ENTRY
+                    + _STATICMETHOD_LIBRARY_LOADER
+                ),
                 fresh_loaders=True,
                 loader_factory="entry_loader",
             ),
