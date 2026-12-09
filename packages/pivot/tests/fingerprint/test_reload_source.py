@@ -38,6 +38,7 @@ from pivot import (
     api,
     ast_utils,
     compose,
+    decorators,
     discovery,
     fingerprint,
     loaded_source,
@@ -4340,3 +4341,312 @@ def test_native_unreadable_stage_records_keep_the_recorders_loader_identity(
     assert loaded_source.check_stage(found.manifest, (), (), token, carried) == ([], [helper.name])
     assert any(identity in entry.message for entry in caplog.records)
     _helper_assert_reuse(found.manifest, reusable=False)
+
+
+_ROW23_STAGE = b"def stage() -> str:\n    return reload_helper.value()\n"
+_ROW23_VIEW_HELPER = (
+    b"import numpy\n\nDATA = numpy.array([[1, 2, 3], [4, 5, 6]])\n"
+    + b"assert DATA.T is not DATA.T\n"
+)
+_ROW23_VIEW_STAGE = (
+    b"def stage() -> list[list[int]]:\n"
+    + b"    value = reload_helper.DATA\n"
+    + b"    for _ in range(3):\n"
+    + b"        value = value.T\n"
+    + b"    return value.tolist()\n"
+)
+
+
+def _helper_row23_source(
+    root: pathlib.Path, helper: _Route, definition: bytes = _ROW23_STAGE
+) -> bytes:
+    declared = str(helper.path.relative_to(root))
+    return (
+        b"import pivot\nimport reload_helper\n\n\n"
+        + f"@pivot.no_fingerprint(code_deps=[{declared!r}])\n".encode()
+        + definition
+        + b"\n\nwith pivot.Pipeline('row23') as pipeline:\n    pivot.stage(stage)()\n"
+    )
+
+
+def _helper_row23_pipeline(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, helper: _Route
+) -> compose.Pipeline:
+    stage = _helper_stage(root, monkeypatch, _helper_row23_source(root, helper))
+    return cast("compose.Pipeline", stage.__globals__["pipeline"])
+
+
+def _helper_row23_assert_unreadable(
+    manifest: dict[str, str], helper: _Route, root: pathlib.Path
+) -> None:
+    assert _helper_native_unreadable(manifest) == {helper.name}, manifest
+    assert manifest[f"file:{helper.path.relative_to(root)}"] == ""
+    _helper_assert_reuse(manifest, reusable=False)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_row23_file_hash_rejects_a_second_run_that_retains_the_called_function(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", route)
+    helper.write(_OLD)
+    module = helper.load(monkeypatch)
+    pipeline = _helper_row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    first = dict(pipeline.ensure_fingerprint(info["name"]))
+    assert info["func"]() == "old"
+    assert (
+        first[f"file:{helper.path.relative_to(same_stat_project)}"]
+        == xxhash.xxh64(_OLD).hexdigest()
+    )
+    _helper_assert_reuse(first, reusable=True)
+
+    original = module.value
+    helper.write(_REPLACEMENT)
+    helper.reload(module, monkeypatch)
+
+    assert sys.modules[helper.name] is module
+    assert module.value is original
+    assert info["func"]() == "old"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, _REPLACEMENT)
+    second = pipeline.ensure_fingerprint(info["name"])
+    assert second == api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    _helper_row23_assert_unreadable(second, helper, same_stat_project)
+    assert pipeline.ensure_fingerprint(info["name"]) == second
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_row23_file_hash_rejects_redefined_reachable_code_with_an_unrelated_old_holder(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", route)
+    helper.write(_OLD)
+    module = helper.load(monkeypatch)
+    unrelated_holder = [module.value]
+    pipeline = _helper_row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    first = dict(pipeline.ensure_fingerprint(info["name"]))
+    assert info["func"]() == "old"
+    assert not _helper_native_unreadable(first), first
+
+    helper.write(_NEW)
+    helper.reload(module, monkeypatch)
+
+    assert sys.modules[helper.name] is module
+    assert module.value is not unrelated_holder[0]
+    assert unrelated_holder[0]() == "old"
+    assert info["func"]() == "new"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, _NEW)
+    second = pipeline.ensure_fingerprint(info["name"])
+    assert second == api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    _helper_row23_assert_unreadable(second, helper, same_stat_project)
+
+
+def _helper_row23_loaded_process(root: str, route: str) -> None:
+    directory = pathlib.Path(root)
+    with project.bound_root(directory), pytest.MonkeyPatch.context() as patch:
+        helper = _Route(directory, "reload_helper", route)
+        module = helper.load(patch)
+        assert loaded_source.digest(str(helper.path)) is not None
+        stage_module = _Route(directory, "reload_stage", "project").load(patch)
+        pipeline = cast("compose.Pipeline", stage_module.pipeline)
+        info = pipeline.get_stage("row23/stage")
+        assert sys.modules[helper.name] is module
+        output = info["func"]()
+        manifest = pipeline.ensure_fingerprint(info["name"])
+        assert not _helper_native_unreadable(manifest), manifest
+        _helper_assert_reuse(manifest, reusable=True)
+        print(json.dumps({"value": output, "manifest": manifest}))
+
+
+def _helper_row23_run_process(root: pathlib.Path, route: str) -> dict[str, Any]:
+    program = (
+        "import sys\n"
+        + f"sys.path.insert(0, {str(pathlib.Path(__file__).parents[2])!r})\n"
+        + "from tests.fingerprint import test_reload_source as cases\n"
+        + f"cases._helper_row23_loaded_process({str(root)!r}, {route!r})\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return cast("dict[str, Any]", json.loads(done.stdout))
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_row23_file_hash_of_one_recorded_run_matches_a_fresh_process(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", route)
+    helper.write(_NEW)
+    module = helper.load(monkeypatch)
+    pipeline = _helper_row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    manifest = pipeline.ensure_fingerprint(info["name"])
+    file_key = f"file:{helper.path.relative_to(same_stat_project)}"
+
+    assert info["func"]() == module.value() == "new"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, _NEW)
+    assert manifest[file_key] == xxhash.xxh64(_NEW).hexdigest()
+    assert not _helper_native_unreadable(manifest), manifest
+    _helper_assert_reuse(manifest, reusable=True)
+
+    fresh = _helper_row23_run_process(same_stat_project, route)
+    assert fresh["value"] == "new"
+    assert fresh["manifest"][file_key] == manifest[file_key]
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_row23_file_hash_of_one_import_is_cached_by_the_second_cli_run(
+    tmp_path: pathlib.Path, route: str
+) -> None:
+    root = tmp_path / "project"
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "seed.txt").write_text("seed")
+    home = tmp_path / "home"
+    helper = _Route(root, "reload_helper", route)
+    helper.write(_NEW)
+    declared = str(helper.path.relative_to(root))
+    (root / "pipeline.py").write_text(
+        "import pathlib\nimport sys\n"
+        + "from pivot import Pipeline, no_fingerprint, stage\n\n"
+        + _CLI_IMPORT_PATH[route]
+        + "import reload_helper\n\n\n"
+        + "@stage\n"
+        + f"@no_fingerprint(code_deps=[{declared!r}])\n"
+        + "def build(seed: str) -> str:\n"
+        + "    return reload_helper.value() + ':' + seed\n\n\n"
+        + "with Pipeline('reload') as pipeline:\n"
+        + "    build(pipeline.input('seed.txt', t=str))\n"
+    )
+    _helper_cli_project(root, home)
+
+    assert _helper_repro_statuses(root, home) == {"reload/build": "ran"}
+    output = root / "data" / "reload" / "build.txt"
+    assert output.read_text() == "new:seed"
+    first = _helper_lock_manifest(root, "build")
+    assert first[f"file:{declared}"] == xxhash.xxh64(_NEW).hexdigest()
+    assert not any(skip.rerun_mark_reason({key: ""}) for key in first), first
+
+    assert _helper_repro_statuses(root, home) == {"reload/build": "cached"}
+    assert output.read_text() == "new:seed"
+    assert _helper_lock_manifest(root, "build") == first
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize(
+    ("judge", "judged"),
+    [
+        pytest.param(loaded_source.digests, False, id="unjudged"),
+        pytest.param(loaded_source.record_unseen_modules, True, id="judged-unreadable"),
+    ],
+)
+def test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    judge: collections.abc.Callable[[], object],
+    judged: bool,
+) -> None:
+    first_run = _Route(same_stat_project, "reload_helper", "project")
+    first_run.write(_OLD)
+    loader = importlib.machinery.SourceFileLoader(first_run.name, str(first_run.path))
+    monkeypatch.setitem(sys.modules, first_run.name, types.ModuleType(first_run.name))
+    module = source_races.import_with(first_run.name, loader, str(first_run.path))
+    assert type(module.__loader__) is importlib.machinery.SourceFileLoader
+    assert first_run.name not in loaded_source.digests()
+    assert "__builtins__" in vars(module)
+    original = module.value
+    judge()
+    assert (first_run.name in loaded_source.digests()) is judged
+    assert loaded_source.digest(str(first_run.path)) is None
+    helper = _Route(same_stat_project, first_run.name, route)
+    pipeline = _helper_row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+
+    second_source = b'def replacement() -> str:\n    return "new"\n'
+    helper.write(second_source)
+    helper.execute(module)
+
+    assert sys.modules[helper.name] is module
+    assert module.value is original
+    assert info["func"]() == "old"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, second_source)
+    kept = pipeline.ensure_fingerprint(info["name"])
+    _helper_row23_assert_unreadable(kept, helper, same_stat_project)
+
+    # Reaching only the recorded second run must not hide the unobserved first run.
+    # This control distinguishes the run counter from retained-code provenance checks.
+    declared = str(helper.path.relative_to(same_stat_project))
+    with compose.Pipeline("row23-current") as current:
+        compose.stage(decorators.no_fingerprint(code_deps=[declared])(module.replacement))()
+    current_info = current.get_stage("row23-current/replacement")
+    assert current_info["func"]() == "new"
+    found = current.ensure_fingerprint(current_info["name"])
+    _helper_row23_assert_unreadable(found, helper, same_stat_project)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_row23_file_hash_of_a_native_transpose_loop_finishes_and_is_reusable(
+    same_stat_project: pathlib.Path, route: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", route)
+    helper.write(_ROW23_VIEW_HELPER)
+    _Route(same_stat_project, "reload_stage", "project").write(
+        _helper_row23_source(same_stat_project, helper, _ROW23_VIEW_STAGE)
+    )
+    result = _helper_row23_run_process(same_stat_project, route)
+    assert result["value"] == [[1, 4], [2, 5], [3, 6]]
+    manifest = cast("dict[str, str]", result["manifest"])
+    assert (
+        manifest["file:reload_stage.py"]
+        == xxhash.xxh64((same_stat_project / "reload_stage.py").read_bytes()).hexdigest()
+    )
+    assert (
+        manifest[f"file:{helper.path.relative_to(same_stat_project)}"]
+        == xxhash.xxh64(_ROW23_VIEW_HELPER).hexdigest()
+    )
+    assert not _helper_native_unreadable(manifest), manifest
+    _helper_assert_reuse(manifest, reusable=True)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_row23_file_hash_is_reusable_after_a_fresh_module_replaces_the_pruned_owner(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = _Route(same_stat_project, "reload_helper", route)
+    helper.write(_OLD)
+    with monkeypatch.context() as old_session:
+        module = helper.load(old_session)
+        pipeline = _helper_row23_pipeline(same_stat_project, old_session, helper)
+        info = pipeline.get_stage("row23/stage")
+        assert info["func"]() == "old"
+        helper.write(_NEW)
+        helper.reload(module, old_session)
+        assert info["func"]() == "new"
+        reloaded = pipeline.ensure_fingerprint(info["name"])
+        _helper_row23_assert_unreadable(reloaded, helper, same_stat_project)
+        retired = weakref.ref(module)
+        del module, pipeline, info
+
+    fresh = helper.load(monkeypatch)
+    assert fresh is not retired()
+    loaded_source.prune()
+    gc.collect()
+    loaded_source.prune()
+    assert retired() is None, "prune must release the replaced module object"
+    pipeline = _helper_row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    assert info["func"]() == fresh.value() == "new"
+    manifest = pipeline.ensure_fingerprint(info["name"])
+    assert (
+        manifest[f"file:{helper.path.relative_to(same_stat_project)}"]
+        == xxhash.xxh64(_NEW).hexdigest()
+    )
+    assert not _helper_native_unreadable(manifest), manifest
+    _helper_assert_reuse(manifest, reusable=True)
