@@ -3,6 +3,7 @@
 import importlib
 import importlib.machinery
 import importlib.util
+import json
 import multiprocessing.process
 import os
 import pathlib
@@ -3514,6 +3515,100 @@ def test_a_shared_binding_does_not_bypass_caller_provenance_when_library_loader_
         "the root suspects must trigger the child probes",
         reason_names=reason_names,
     )
+
+
+# A later library spec must supersede a stale candidate query on the same directory loader.
+_DIRECTORY_STALE_QUERY_LOADER = """\
+import importlib
+import importlib.util
+import sys
+
+spec1 = importlib.util.find_spec("probe_target")
+sys.path.insert(0, custom)
+importlib.invalidate_caches()
+spec = importlib.util.find_spec("probe_target")
+module = importlib.util.module_from_spec(spec)
+sys.modules["probe_target"] = module
+spec.loader.exec_module(module)
+LOADED = module
+"""
+
+# An ordinary child's exec audit distinguishes the library file from the root candidate.
+_ORDINARY_EXEC_AUDIT = """\
+import json
+import sys
+
+executed = []
+
+def record_exec(event, args):
+    if event == "exec":
+        executed.append(args[0].co_filename)
+
+sys.addaudithook(record_exec)
+import manual_loader
+print(json.dumps({
+    "executed": executed,
+    "origin": manual_loader.module.__spec__.origin,
+    "root_marker": manual_loader.module.__dict__.get("RAN"),
+    "first_loader": type(manual_loader.spec1.loader).__name__,
+    "second_loader": type(manual_loader.spec.loader).__name__,
+}))
+"""
+
+
+@pytest.mark.parametrize(
+    ("preamble", "members"),
+    [
+        pytest.param("", _CLASSMETHOD_EXEC_MEMBER, id="classmethod"),
+        pytest.param(_BOUND_EXEC_HELPER, _BOUND_EXEC_MEMBER, id="bound-helper"),
+        pytest.param("", "", id="instance"),
+    ],
+)
+def test_one_directory_loader_runs_its_own_library_spec_after_a_candidate_query(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preamble: str,
+    members: str,
+) -> None:
+    """One per-directory loader serves the root candidate's clean copy, then the same name's
+    library spec after the path changes. The required loader runs that library spec directly
+    through the same loader. A real child runs only the library file, so admission must allow
+    it whether exec_module is a class method, a helper's bound method stored on the class, or
+    an instance method."""
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    setup = _helper_directory_loader_setup(preamble=preamble, members=members)
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path,
+        monkeypatch,
+        {"probe_target.py": 'RAN = "root"\n', "html.py": ""},
+        setup,
+        _DIRECTORY_STALE_QUERY_LOADER,
+    )
+    library_file = custom / "probe_target.custom"
+    library_file.write_text("")
+    proc = subprocess.run(
+        [sys.executable, "-c", _ORDINARY_EXEC_AUDIT],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (root, outside, custom)))},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ordinary = json.loads(proc.stdout)
+    library_path = os.path.realpath(library_file)
+    root_path = os.path.realpath(root / "probe_target.py")
+    assert library_path in ordinary["executed"], ordinary
+    assert root_path not in ordinary["executed"], ordinary
+    assert ordinary["origin"] == library_path, ordinary
+    assert ordinary["root_marker"] is None, ordinary
+    message = None
+    try:
+        admission.refuse_hidden_dependencies(root, ("manual_loader",), executor_core.POOL_CHILDREN)
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+    assert message is None, message
 
 
 # A direct partial entry has no Python function to observe and no import-system load start.
