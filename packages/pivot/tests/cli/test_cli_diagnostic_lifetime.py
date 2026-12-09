@@ -1197,3 +1197,43 @@ def test_terminal_handler_collects_own_emit_of_a_subclass_with_its_own_handle(
 
     expected = f"HE:{cases.VISIBLE_FRAGMENT}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_shows_every_record_of_an_emit_that_keeps_its_stream(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A subclass's own ``emit`` that keeps the stream it saw first, as a lazy wrapper does,
+    still shows each later record on the terminal, escaped; none is lost."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "kept-stream",
+        r"""
+        import logging, sys
+
+        class KeepsStream(logging.StreamHandler):
+            kept = None
+
+            def emit(self, record):
+                if self.kept is None:
+                    self.kept = self.stream
+                self.kept.write(f'KEPT{record.levelno}:' + self.format(record) + '\n')
+                self.kept.flush()
+
+        logger = logging.getLogger('kept-stream')
+        logger.propagate = False
+        logger.handlers[:] = [KeepsStream(sys.stderr)]
+        for level in (logging.WARNING, logging.ERROR, logging.CRITICAL):
+            logger.log(level, RAW)
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = f"KEPT30:{visible}\nKEPT40:{visible}\nKEPT50:{visible}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
