@@ -215,6 +215,9 @@ _getclosurevars_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_sou
 # objects. Path resolution is expensive (~0.05ms per call).
 _is_user_code_cache: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
 
+# suppress keeps no per-entry state, so sharing one instance is reentrant.
+_SUPPRESS_TYPE_ERROR = contextlib.suppress(TypeError)
+
 # Cache for get_type_hints results. Called ~10x per stage during fingerprinting.
 _get_type_hints_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
     weakref.WeakKeyDictionary()
@@ -7899,13 +7902,13 @@ def is_user_code(obj: Any) -> bool:
             return not (_marks_made and fingerprinted_by_name(obj)) and _is_user_class(obj)
 
         # Check cache (TypeError if obj not weakly referenceable)
-        with contextlib.suppress(TypeError):
+        with _SUPPRESS_TYPE_ERROR:
             if (cached := _is_user_code_cache.get(obj)) is not None:
                 return cached
 
         result = _is_user_code_impl(obj)
 
-        with contextlib.suppress(TypeError):
+        with _SUPPRESS_TYPE_ERROR:
             _is_user_code_cache[obj] = result
 
         return result
