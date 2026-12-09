@@ -976,3 +976,53 @@ def test_terminal_handler_escapes_non_string_extra_values(
         f"DOLLAR:{visible}:{visible}:17:plain\n"
     )
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_preserves_dict_message_for_structured_formatters(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "dict-message-formatter",
+        r"""
+        import logging, pathlib, sys
+
+        class StructuredFormatter(logging.Formatter):
+            def format(self, record: logging.LogRecord) -> str:
+                assert isinstance(record.msg, dict), type(record.msg)
+                payload = record.msg.copy()
+                return (
+                    f"event={payload['event']} count={payload['count']} path={payload['path']}"
+                )
+
+        logger = logging.getLogger('structured-dict')
+        logger.propagate = False
+        terminal = logging.StreamHandler(sys.stderr)
+        terminal.setFormatter(StructuredFormatter())
+        file_handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
+        file_handler.setFormatter(StructuredFormatter())
+        logger.handlers[:] = [terminal, file_handler]
+        plain = {'event': 'hello', 'count': 1, 'path': 'plain.txt'}
+        hostile = {'event': 'hello', 'count': 2, 'path': RAW}
+        logger.warning(plain)
+        logger.warning(hostile)
+        file_handler.flush()
+        file_handler.close()
+        assert hostile == {'event': 'hello', 'count': 2, 'path': RAW}
+        assert pathlib.Path('raw.log').read_bytes() == (
+            f'event=hello count=1 path=plain.txt\nevent=hello count=2 path={RAW}\n'
+        ).encode()
+        """,
+    )
+
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    expected = (
+        f"event=hello count=1 path=plain.txt\nevent=hello count=2 path={cases.VISIBLE_FRAGMENT}\n"
+    )
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
