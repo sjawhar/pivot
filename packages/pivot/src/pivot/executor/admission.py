@@ -420,11 +420,26 @@ def names():
         result[name] = (module, getattr(module, "__spec__", spec), winner)
     return result
 
-fields = iter(sys.stdin.buffer.read().decode(sys.getfilesystemencoding(), "surrogateescape").split("\\0"))
+fields = iter(
+    sys.stdin.buffer.read()
+    .decode(sys.getfilesystemencoding(), "surrogateescape")
+    .split("\\0")
+)
 sections = []
 for _ in range(10):
     sections.append([next(fields) for _ in range(int(next(fields)))])
-path, worker_path, argv, start_modules, other_modules, optional_modules, loader_modules, candidate_names, candidate_folders, candidate_kinds = sections
+(
+    path,
+    worker_path,
+    argv,
+    start_modules,
+    other_modules,
+    optional_modules,
+    loader_modules,
+    candidate_names,
+    candidate_folders,
+    candidate_kinds,
+) = sections
 main = dict(zip(fields, fields))
 sys.path[:] = path
 external = sys.modules["_frozen_importlib_external"]
@@ -492,11 +507,15 @@ def mro_lookup(mro, name):
     for owner in mro:
         namespace = class_namespace(owner)
         if not keys_are_exact_str(namespace):
-            return opaque, None
+            return opaque, None, False, False
         value = namespace.get(name, missing)
         if value is not missing:
-            return value, owner
-    return missing, None
+            flags = descriptor_flags(value)
+            if flags is None:
+                return opaque, None, False, False
+            has_get, is_data = flags
+            return value, owner, has_get, is_data
+    return missing, None, False, False
 
 def instance_dict(loader, loader_type, owner_mro):
     # Establish the instance dict without running custom hooks or key equality. Returns None when
@@ -543,27 +562,16 @@ def entry_function(loader, entry):
     loader_type = type(loader)
     is_class = issubclass(loader_type, type)
     owner_mro = class_mro(loader_type)
-    found, found_owner = mro_lookup(owner_mro, entry)
+    found, found_owner, has_get, is_data = mro_lookup(owner_mro, entry)
     if found is opaque:
         return None, unbound
-    if found is missing:
-        has_get = is_data = False
-    else:
-        flags = descriptor_flags(found)
-        if flags is None:
-            return None, unbound
-        has_get, is_data = flags
     if is_class and not is_data:
         # A metaclass data descriptor wins; otherwise the loader class precedes its metaclass.
-        own, own_owner = mro_lookup(class_mro(loader), entry)
+        own, own_owner, own_has_get, own_is_data = mro_lookup(class_mro(loader), entry)
         if own is opaque:
             return None, unbound
         if own is not missing:
-            found, found_owner = own, own_owner
-            flags = descriptor_flags(found)
-            if flags is None:
-                return None, unbound
-            has_get, is_data = flags
+            found, found_owner, has_get, is_data = own, own_owner, own_has_get, own_is_data
     kind = type(found)
     safe_getter = (
         not has_get
@@ -984,7 +992,9 @@ def _probe_child(
                 stderr=subprocess.PIPE,
                 pass_fds=(report.fileno(),),
                 env=environment,
-                timeout=loaded_source._CONFIRM_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage] - the deadline `loaded_source._confirm` gives its interpreter, shared so a probe waits as long
+                # The deadline `loaded_source._confirm` gives its interpreter, shared so a probe
+                # waits as long.
+                timeout=loaded_source._CONFIRM_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage]
                 check=False,
             )
             if proc.returncode != 0:

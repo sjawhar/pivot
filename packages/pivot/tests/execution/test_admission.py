@@ -276,7 +276,9 @@ def _probe_reason(spy: "MagicMock") -> str | None:
     [
         pytest.param(
             {
-                "joblib.py": 'raise ModuleNotFoundError("No module named \'joblib\'", name="joblib")\n'
+                "joblib.py": (
+                    'raise ModuleNotFoundError("No module named \'joblib\'", name="joblib")\n'
+                )
             },
             (),
             False,
@@ -336,7 +338,9 @@ def _probe_reason(spy: "MagicMock") -> str | None:
         ),
         pytest.param(
             {
-                "pivot_test_required.py": 'raise ImportError("this loader module cannot be imported")\n'
+                "pivot_test_required.py": (
+                    'raise ImportError("this loader module cannot be imported")\n'
+                )
             },
             ("pivot_test_required",),
             True,
@@ -2194,7 +2198,8 @@ _UNINITIALIZED_CLASSMETHOD_SETUP = _helper_custom_loader_setup(
     members="\n    load_module = classmethod.__new__(classmethod)\n"
 )
 
-# A loader whose class exec_module is an uninitialized staticmethod shadowed by an instance override.
+# A loader whose class exec_module is an uninitialized staticmethod shadowed by an instance
+# override.
 _UNINITIALIZED_WRAPPER_OVERRIDE_SETUP = (
     _helper_custom_loader_setup(
         initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
@@ -4286,7 +4291,10 @@ def test_without_an_import_session_the_cwd_is_checked_on_its_own_path(
     ("program", "reason_text"),
     [
         pytest.param(
-            "import sys; sys.stdin.read(); print('probe deliberate failure', file=sys.stderr); sys.exit(1)",
+            (
+                "import sys; sys.stdin.read(); "
+                "print('probe deliberate failure', file=sys.stderr); sys.exit(1)"
+            ),
             "probe deliberate failure",
             id="exit",
         ),
