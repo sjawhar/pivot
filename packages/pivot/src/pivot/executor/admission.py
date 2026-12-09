@@ -359,9 +359,14 @@ report_fd = int(sys.argv[1])
 start_path = list(sys.path)
 held = {name.split(".", 1)[0] for name in sys.modules}
 # Selection metadata belongs to the returned spec, not its name: a lookup alone loads nothing.
-# Retain the spec object so a discarded query's identity cannot be reused for a later load.
+# Retain the spec object so a discarded query's identity cannot be reused for a later load. Each
+# selection also keeps the loader and name it was selected for, which a loading entry must match.
 selections = {}
 started_candidates = {}
+
+# Every candidate record goes through here, so the first record of a name stays its phase's winner.
+def start_candidate(name, spec, winner):
+    started_candidates.setdefault(name, (spec, winner))
 
 def loaded_winner(name, module):
     spec = getattr(module, "__spec__", None)
@@ -437,6 +442,221 @@ for name, folder, kind in zip(candidate_names, candidate_folders, candidate_kind
 main_top = main.get("init_main_from_name", "").partition(".")[0]
 running_main = False
 
+# A load starts only when a caller runs a loader's create_module, exec_module or legacy
+# load_module: a spec query, a method lookup or another loader method starts none. Local PY_START
+# events on the Python code of a clean substitute's own entries see each call, through saved bound
+# methods too, and leave the loader object, its class and every argument, result, cache write and
+# exception as they are in an ordinary child. The same events on the import system's load start
+# and on module creation see a selected spec before any of its loader's entries runs.
+monitoring = sys.monitoring
+missing = object()
+unbound = object()
+function_type = type(loaded_winner)
+# The type of a bound method (types.MethodType), read from a classmethod without importing types.
+method_type = type(path_finder.find_spec)
+# FileLoader.load_module is a name-check wrapper whose code get_filename and others also run.
+check_name_code = vars(external.FileLoader)["load_module"].__code__
+# Strong references keep these identities from being reused while selections name them.
+observed_loaders = {}
+# id(code) -> (code, [(entry, closure cells, the object its first parameter binds, loader)])
+entry_codes = {}
+attribution_failures = []
+# Not loader entries: each gets the spec whose load or module creation starts, from the import
+# system or any caller of module_from_spec, also when the loader's entries have no Python code.
+bootstrap = sys.modules["_frozen_importlib"]
+creation_code = bootstrap.module_from_spec.__code__
+load_starts = {
+    id(function.__code__): function.__code__
+    for function in (bootstrap._load_unlocked, bootstrap.module_from_spec)
+}
+
+def entry_function(loader, entry):
+    # What loader.<entry>(...) runs, found as attribute lookup finds it but without running a
+    # descriptor or loader code, and the object its first parameter binds. An entry with no
+    # Python code emits no PY_START of its own; only a load start sees a load through it.
+    is_class = isinstance(loader, type)
+    found = missing
+    for owner in (loader if is_class else type(loader)).__mro__:
+        found = vars(owner).get(entry, missing)
+        if found is not missing:
+            break
+    bound = unbound
+    if is_class:
+        if type(found) is classmethod:
+            found, bound = found.__func__, loader
+        elif type(found) is staticmethod:
+            found = found.__func__
+    else:
+        try:
+            own = object.__getattribute__(loader, "__dict__")
+        except AttributeError:
+            own = {}
+        kind = type(found)
+        if entry in own and not (hasattr(kind, "__set__") or hasattr(kind, "__delete__")):
+            found = own[entry]
+            if type(found) is method_type:
+                found, bound = found.__func__, found.__self__
+        elif kind is function_type:
+            bound = loader
+        elif kind is classmethod:
+            found, bound = found.__func__, type(loader)
+        elif kind is staticmethod:
+            found = found.__func__
+    if type(found) is function_type and found.__code__ is check_name_code:
+        # Observe the method it wraps, which only a load_module call reaches.
+        found = found.__closure__[check_name_code.co_freevars.index("method")].cell_contents
+    if type(found) is not function_type:
+        return None, unbound
+    return found, bound
+
+def observe_loader(loader):
+    if loader is None or observed_loaders.get(id(loader)) is loader:
+        return
+    observed_loaders[id(loader)] = loader
+    for entry in ("create_module", "exec_module", "load_module"):
+        function, bound = entry_function(loader, entry)
+        if function is None:
+            continue
+        code = function.__code__
+        known = entry_codes.get(id(code))
+        if known is None:
+            known = entry_codes[id(code)] = (code, [])
+            monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+        known[1].append((entry, function.__closure__ or (), bound, loader))
+
+def entry_argument(local, code, index):
+    # An entry's arguments by position, whatever it names its parameters; *args holds the rest.
+    if index < code.co_argcount:
+        return local.get(code.co_varnames[index], missing)
+    if code.co_flags & 4:  # CO_VARARGS
+        rest = local.get(code.co_varnames[code.co_argcount + code.co_kwonlyargcount], ())
+        if index - code.co_argcount < len(rest):
+            return rest[index - code.co_argcount]
+    return missing
+
+def runs_function(local, code, cells):
+    # Functions that share one wrapper's code differ in what their free variables hold.
+    for variable, cell in zip(code.co_freevars, cells):
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            value = missing
+        if local.get(variable, missing) is not value:
+            return False
+    return True
+
+def entry_calls(frame, code):
+    # The observed loaders whose entry this frame runs, each with the entry and its argument.
+    known = entry_codes.get(id(code))
+    if known is None or known[0] is not code:
+        return []
+    local = frame.f_locals
+    first = entry_argument(local, code, 0)
+    calls = []
+    for entry, cells, bound, loader in known[1]:
+        if (bound is unbound or first is bound) and runs_function(local, code, cells):
+            target = first if bound is unbound else entry_argument(local, code, 1)
+            calls.append((entry, loader, target))
+    return calls
+
+def attribute_entry(frame, code):
+    calls = entry_calls(frame, code)
+    if not calls:
+        return
+    entry, loader, target = calls[0]
+    loaders = [call[1] for call in calls]
+    reason = None
+    if any(call[0] != entry or call[2] is not target for call in calls):
+        name = None
+        reason = "its code runs more than one loading entry"
+    else:
+        if entry == "create_module":
+            spec = target
+            name = getattr(spec, "name", None)
+        elif entry == "exec_module":
+            name = getattr(target, "__name__", None)
+            spec = getattr(target, "__spec__", None)
+        else:
+            name = target
+            spec = None
+        if not isinstance(name, str):
+            name = None
+        if spec is not None and spec is not missing:
+            selection = selections.get(id(spec))
+            if selection is None or selection[0] is not spec:
+                reason = "its spec was not selected by an import"
+            elif selection[3] == name and any(selection[2] is known for known in loaders):
+                if selection[1][1] == "candidate":
+                    start_candidate(name, spec, selection[1])
+                return
+            else:
+                reason = "its spec was selected for another loader or module name"
+        # Only a loader that served a candidate selection of this name can start that candidate.
+        served = [
+            selection
+            for selection in list(selections.values())
+            if selection[3] == name and any(selection[2] is known for known in loaders)
+        ]
+        # A candidate that already started in this phase stays the winner of its name, so a
+        # later entry for that name, such as the spec Python's legacy load_module shim makes,
+        # changes nothing.
+        if name in started_candidates or all(
+            selection[1][1] != "candidate" for selection in served
+        ):
+            return
+        if entry == "load_module":
+            # load_module gets only a name: the loader's selections of that name must agree.
+            if len({selection[1] for selection in served}) == 1:
+                start_candidate(name, served[0][0], served[0][1])
+                return
+            reason = "its loader served specs of this name with different winners"
+        elif reason is None:
+            reason = "the module has no spec" if entry == "exec_module" else "it was given no spec"
+    owner = loader if isinstance(loader, type) else type(loader)
+    attribution_failures.append(
+        f"loading entry {owner.__qualname__}.{entry}({name!r}) cannot be attributed to a "
+        + f"selected spec: {reason}"
+    )
+
+def record_load_start(frame, code):
+    # Only the selected spec object itself counts: another spec here is another load, never an
+    # attribution failure.
+    spec = entry_argument(frame.f_locals, code, 0)
+    selection = selections.get(id(spec))
+    if selection is None or selection[0] is not spec or selection[1][1] != "candidate":
+        return
+    if code is creation_code:
+        # Module creation counts only when the loader has no Python create_module to observe:
+        # an observed create_module records its own call.
+        loader = spec.loader
+        if loader is None or entry_function(loader, "create_module")[0] is not None:
+            return
+    start_candidate(spec.name, spec, selection[1])
+
+def entry_started(code, instruction_offset):
+    frame = sys._getframe(1)
+    try:
+        if load_starts.get(id(code)) is code:
+            record_load_start(frame, code)
+        else:
+            attribute_entry(frame, code)
+    except Exception as error:
+        # A callback's exception would surface in the loader's own call: fail the probe instead.
+        attribution_failures.append(
+            f"loading entry {code.co_qualname} could not be attributed: {type(error).__name__}"
+        )
+
+tool = None
+if "candidate" in candidate_kinds:
+    # A free tool id, so a debugger, coverage tool or profiler that holds one keeps it.
+    tool = next((i for i in range(6) if monitoring.get_tool(i) is None), None)
+    if tool is None:
+        raise SystemExit("every sys.monitoring tool id is in use, so no loading entry is observed")
+    monitoring.use_tool_id(tool, "pivot admission probe")
+    monitoring.register_callback(tool, monitoring.events.PY_START, entry_started)
+    for code in load_starts.values():
+        monitoring.set_local_events(tool, code, monitoring.events.PY_START)
+
 class ProbeImports:
     @staticmethod
     def find_spec(name, target_path=None, target=None):
@@ -446,7 +666,7 @@ class ProbeImports:
             spec = path_finder.find_spec(name)
             # A later meta-path finder may supply main from an editable install.
             if spec is not None:
-                selections[id(spec)] = (spec, (spec.origin, "library", None))
+                selections[id(spec)] = (spec, (spec.origin, "library", None), spec.loader, name)
             return spec
         found = None
         folder = None
@@ -478,21 +698,11 @@ class ProbeImports:
         if kind == "candidate":
             found = path_finder.find_spec(name, path)
         if found is not None:
-            selections[id(found)] = (found, winner)
+            selections[id(found)] = (found, winner, found.loader, name)
+            if kind == "candidate":
+                observe_loader(found.loader)
         return found
 
-# CPython calls _load_unlocked only after choosing a spec for an actual load, not a finder query.
-# Record before module creation or execution can fail, without replacing the ordinary loader.
-bootstrap = sys.modules["_frozen_importlib"]
-original_load_unlocked = bootstrap._load_unlocked
-
-def load_selected(spec):
-    selection = selections.get(id(spec))
-    if selection is not None and selection[0] is spec and selection[1][1] == "candidate":
-        started_candidates.setdefault(spec.name, (spec, selection[1]))
-    return original_load_unlocked(spec)
-
-bootstrap._load_unlocked = load_selected
 sys.meta_path.insert(sys.meta_path.index(path_finder), ProbeImports)
 sys.path[:] = start_path
 for name in start_modules:
@@ -522,6 +732,18 @@ for name in optional_modules:
         pass
 for name in loader_modules:
     __import__(name)
+if tool is not None:
+    # Measurement ends here: nothing that runs while the report is written or at exit is a
+    # child's import.
+    for code in load_starts.values():
+        monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+    for code, _ in entry_codes.values():
+        monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+    monitoring.register_callback(tool, monitoring.events.PY_START, None)
+    monitoring.free_tool_id(tool)
+if attribution_failures:
+    # The parent refuses every suspect, with this reason, the last line of stderr.
+    raise SystemExit(attribution_failures[0])
 reported = {
     "start": {name: loaded[2] for name, loaded in after_start.items() if name not in held},
     "other": {},

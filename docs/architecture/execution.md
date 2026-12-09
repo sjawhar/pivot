@@ -327,11 +327,38 @@ load fails and an optional-import handler, a startup library or a required loade
 exception. A later caught retry that selects another candidate does not replace that record.
 A spec-only query, such as `importlib.util.find_spec`, starts no load and records no winner.
 
-Selection metadata is associated with the returned spec object. The probe records a candidate at
-CPython's `_load_unlocked` entry, before module creation or execution, without replacing the
-ordinary loader. A loader that bypasses the probe's finder is classified from the loaded module's
-own located origin, not from its name alone. Its physical filename distinguishes a regular module
-from a package initializer. Mutable runtime package flags do not.
+Selection metadata is associated with the returned spec object, with the loader and the name it
+was selected for. The probe records a candidate when a loading entry of its clean spec's loader
+starts: `create_module`, `exec_module` or the legacy `load_module`, called by the import system or
+by other code, in a custom loader's override as in the standard implementations. It also records
+it when CPython's `_load_unlocked` starts with that selected spec, and when `module_from_spec`
+does so for a loader whose `create_module` has no Python code. It matches the spec object's
+identity there; another spec is another load. It observes the Python code of those functions and
+methods with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other
+event. Calls through a saved bound method or a saved `module_from_spec` are observed too. The
+loader object, its class and its state stay unchanged, and each call runs with its own arguments,
+result, cache writes and exceptions. So a caught failure keeps its candidate when an extension
+module's creation fails, when a module object that already exists is executed, and when a
+required loader loads the module itself. A direct call, outside the import system and
+`module_from_spec`, of a loading entry that has no Python code, such as one written in C, is not
+observed. A namespace package's spec from the path finder has no loader: an import statement
+records it when `_load_unlocked` starts, and a direct `module_from_spec` of it records nothing.
+
+A loading entry's call counts only when its loader, module name and spec match one selection: at
+creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,
+which takes only a name, the one winner that the loader's selections of that name agree on. A
+shared loader, such as a ZIP archive's `zipimporter`, serves several names and several specs of
+one name, so a library spec of that name does not inherit an earlier candidate query. A spec
+query, a method lookup or a retrieved method starts no load, and another method of the loader,
+such as `get_filename`, is not a loading entry. Once a name's candidate has started in a phase, a
+later entry for that name changes nothing, such as one for the spec that Python's legacy
+`load_module` shim makes inside that call. Any other entry of a loader that served a candidate of
+that name, but that matches no single selection, such as `exec_module` on a module with no spec,
+fails the probe with the loader, the entry and the reason, so the check refuses every suspect.
+
+A loader that bypasses the probe's finder is classified from the loaded module's own located
+origin, not from its name alone. Its physical filename distinguishes a regular module from a
+package initializer. Mutable runtime package flags do not.
 
 The probe measures startup imports on the child's start path and later imports on the
 coordinator's worker path. A module held from the earlier phase keeps that phase's winner.
