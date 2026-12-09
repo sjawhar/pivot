@@ -15,15 +15,24 @@ import anyio
 import anyio.to_thread
 import pytest
 
+from pivot import config, registry
 from pivot.engine import engine as engine_mod
-from pivot.engine.types import CancelRequested, EngineState, InputEvent, RunRequested
+from pivot.engine.types import (
+    CancelRequested,
+    EngineState,
+    InputEvent,
+    RunRequested,
+    StageExecutionState,
+)
 from pivot.executor import admission
+from pivot.storage import artifact_lock, lock
+from pivot.storage import state as state_mod
 from pivot.types import StageStatus
 from tests.integration import test_warm_workers as warm
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
@@ -225,3 +234,139 @@ async def test_a_run_cancelled_during_its_child_probe_submits_no_stage(
             tg.cancel_scope.cancel()
     assert held.released_in_time is True, "the probe held the event loop"
     assert (root / "ran").read_text() == "ran"
+
+
+def _helper_failed_probe(
+    _children: Mapping[str, admission.ChildModules],
+    _path: list[str],
+    _loader_modules: Collection[str],
+    _environments: Mapping[str, Mapping[str, str]],
+    _context: admission._ProbeContext,
+) -> tuple[dict[str, admission.ChildImports], str | None]:
+    return {}, "probe deliberate failure"
+
+
+def _helper_acquire_then_remove_stage_lock(
+    service: artifact_lock.LocalFlockLockService,
+    requests: list[artifact_lock.LockRequest],
+    on_status: artifact_lock.StatusCallback | None = None,
+    *,
+    original: Callable[..., artifact_lock.LockHandle],
+    stage_lock: pathlib.Path,
+) -> artifact_lock.LockHandle:
+    handle = original(service, requests, on_status)
+    stage_lock.unlink()
+    return handle
+
+
+def _helper_lock_vanished(monkeypatch: pytest.MonkeyPatch, stage_lock: pathlib.Path) -> None:
+    monkeypatch.setattr(
+        artifact_lock.LocalFlockLockService,
+        "acquire_many",
+        functools.partialmethod(
+            _helper_acquire_then_remove_stage_lock,
+            original=artifact_lock.LocalFlockLockService.acquire_many,
+            stage_lock=stage_lock,
+        ),
+    )
+
+
+def _helper_raise_on_acquire(
+    _service: artifact_lock.LocalFlockLockService,
+    _requests: list[artifact_lock.LockRequest],
+    _on_status: artifact_lock.StatusCallback | None = None,
+) -> artifact_lock.LockHandle:
+    raise OSError("deliberate lock failure")
+
+
+def _helper_skip_check_raises(monkeypatch: pytest.MonkeyPatch, _stage_lock: pathlib.Path) -> None:
+    monkeypatch.setattr(
+        artifact_lock.LocalFlockLockService, "acquire_many", _helper_raise_on_acquire
+    )
+
+
+def _helper_prepared_refusal(_monkeypatch: pytest.MonkeyPatch, stage_lock: pathlib.Path) -> None:
+    stage_lock.unlink()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "prepare_refusal",
+    [
+        pytest.param(_helper_lock_vanished, id="lock-vanished"),
+        pytest.param(_helper_skip_check_raises, id="skip-check-raises"),
+        pytest.param(_helper_prepared_refusal, id="prepared-refusal"),
+    ],
+)
+async def test_a_persistent_child_refusal_completes_an_admitted_stage(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prepare_refusal: Callable[[pytest.MonkeyPatch, pathlib.Path], None],
+) -> None:
+    """A vanished lock or a raising skip check must complete a refused stage, as PREPARING does."""
+    root = tmp_path.resolve() / "project"
+    pipeline = warm._helper_project(root, monkeypatch, _PIPELINE)
+    default_state_dir = config.get_state_dir()
+    stage_state_dir = registry.get_stage_state_dir(pipeline.get_stage(_STAGE), default_state_dir)
+    stage_lock = lock.StageLock(_STAGE, lock.get_stages_dir(stage_state_dir)).path
+    original_probe = admission._probe_children
+    original_acquire = artifact_lock.LocalFlockLockService.acquire_many
+    recorder = warm._Recorder()
+    inputs = _Inputs()
+    async with engine_mod.Engine(pipeline=pipeline) as eng:
+        eng.add_sink(recorder)
+        eng.add_source(inputs)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
+            await inputs.put(eng.session_request(None, force=True, reason="test"))
+            ran = await recorder.wait_for(_helper_stage_ran)
+            await recorder.wait_for(warm._helper_engine_state(EngineState.IDLE), start=ran)
+            assert stage_lock.is_file(), "the first run must leave a lock for the skip check"
+
+            suspect = root / _HARMLESS_SUSPECT
+            suspect.write_text("VALUE = 1\n")
+            monkeypatch.setattr(admission, "_probe_children", _helper_failed_probe)
+            prepare_refusal(monkeypatch, stage_lock)
+            start = len(recorder.events)
+            await inputs.put(eng.session_request(None, force=False, reason="test"))
+            active = await recorder.wait_for(
+                warm._helper_engine_state(EngineState.ACTIVE), start=start
+            )
+            idle = await recorder.wait_for(
+                warm._helper_engine_state(EngineState.IDLE), start=active
+            )
+            completions = [
+                event
+                for event in recorder.events[active:idle]
+                if event["type"] == "stage_completed" and event["stage"] == _STAGE
+            ]
+            assert len(completions) == 1, completions
+            completion = completions[0]
+            assert completion["type"] == "stage_completed"
+            assert completion["status"] == StageStatus.FAILED, completion
+            assert "probe deliberate failure" in completion["reason"], completion
+            states = [
+                event["state"]
+                for event in recorder.events[active:idle]
+                if event["type"] == "stage_state_changed" and event["stage"] == _STAGE
+            ]
+            assert states[-1] == StageExecutionState.COMPLETED, states
+            run_id = completion.get("run_id")
+            assert run_id, completion
+            with state_mod.StateDB(default_state_dir, readonly=True) as state_db:
+                manifest = state_db.read_run(run_id)
+            assert manifest is not None, run_id
+            assert _STAGE in manifest["stages"], manifest
+            history = manifest["stages"][_STAGE]
+            assert history["status"] == StageStatus.FAILED, history
+            assert "probe deliberate failure" in history["reason"], history
+
+            suspect.unlink()
+            monkeypatch.setattr(admission, "_probe_children", original_probe)
+            monkeypatch.setattr(
+                artifact_lock.LocalFlockLockService, "acquire_many", original_acquire
+            )
+            await inputs.put(eng.session_request(None, force=True, reason="test"))
+            recovered = await recorder.wait_for(_helper_stage_ran, start=idle)
+            await recorder.wait_for(warm._helper_engine_state(EngineState.IDLE), start=recovered)
+            tg.cancel_scope.cancel()

@@ -1884,6 +1884,18 @@ _LOADED_AFTER_ENTRY = 'LOADED = sys.modules.get("probe_target")\n'
 # An entry run on an existing module that holds the selected spec.
 _EDGE_EXEC_LOADER = _EXISTING_MODULE_LOADER + _LOADED_AFTER_ENTRY
 
+# A direct create_module call bypasses both module_from_spec and the import system's load start.
+_EDGE_CREATE_LOADER = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+try:
+    spec.loader.create_module(spec)
+except ImportError:
+    pass
+LOADED = None
+"""
+
 # A module created from the selected spec, after a check that registration left __dict__ alone.
 _DICT_CHECKED_CREATE_LOADER = """\
 import importlib.util
@@ -2198,6 +2210,22 @@ _UNINITIALIZED_CLASSMETHOD_SETUP = _helper_custom_loader_setup(
     members="\n    load_module = classmethod.__new__(classmethod)\n"
 )
 
+# A modern create_module that raises ImportError as a failed clean load does.
+_FAILING_CREATE_MEMBER = """
+    def create_module(self, spec):
+        raise ImportError("custom clean create fails")
+"""
+
+# The same uninitialized staticmethod beside a modern create_module that raises ImportError.
+_UNINITIALIZED_STATICMETHOD_CREATE_SETUP = _helper_custom_loader_setup(
+    members=_FAILING_CREATE_MEMBER + "\n    load_module = staticmethod.__new__(staticmethod)\n"
+)
+
+# The same uninitialized classmethod beside a modern create_module that raises ImportError.
+_UNINITIALIZED_CLASSMETHOD_CREATE_SETUP = _helper_custom_loader_setup(
+    members=_FAILING_CREATE_MEMBER + "\n    load_module = classmethod.__new__(classmethod)\n"
+)
+
 # A loader whose class exec_module is an uninitialized staticmethod shadowed by an instance
 # override.
 _UNINITIALIZED_WRAPPER_OVERRIDE_SETUP = (
@@ -2389,6 +2417,38 @@ _HIDDEN_DICT_SLOT_EXEC_SETUP = (
             None,
             (),
             id="r6-uninitialized-classmethod",
+        ),
+        pytest.param(
+            _UNINITIALIZED_STATICMETHOD_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r6-uninitialized-staticmethod-invoked-exec",
+        ),
+        pytest.param(
+            _UNINITIALIZED_CLASSMETHOD_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r6-uninitialized-classmethod-invoked-exec",
+        ),
+        pytest.param(
+            _UNINITIALIZED_STATICMETHOD_CREATE_SETUP,
+            _EDGE_CREATE_LOADER,
+            {"probe_target.py": ""},
+            None,
+            ("probe_target.py",),
+            id="r6-uninitialized-staticmethod-invoked-create",
+        ),
+        pytest.param(
+            _UNINITIALIZED_CLASSMETHOD_CREATE_SETUP,
+            _EDGE_CREATE_LOADER,
+            {"probe_target.py": ""},
+            None,
+            ("probe_target.py",),
+            id="r6-uninitialized-classmethod-invoked-create",
         ),
         pytest.param(
             _UNINITIALIZED_WRAPPER_OVERRIDE_SETUP,
@@ -4746,6 +4806,30 @@ def test_an_unlistable_folder_gives_no_candidate(
     spy = mocker.spy(admission, "_probe_children")
     assert admission.refuse_hidden_dependencies(root, (), executor_core.POOL_CHILDREN) is None
     spy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("entry_name", "target"),
+    [
+        pytest.param("copy.py", "copy.py", id="file-symlink-loop"),
+        pytest.param("yaml", "yaml", id="dir-symlink-loop"),
+        pytest.param("copy.py", "missing.py", id="dangling-file-symlink"),
+    ],
+)
+def test_broken_symlink_entries_do_not_erase_valid_candidates(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_name: str,
+    target: str,
+) -> None:
+    """Symlink loops and dangling links must not hide or abort refusal of a valid sibling."""
+    root = _hidden_project(tmp_path, monkeypatch, {"random.py": ""})
+    (root / entry_name).symlink_to(target)
+    _assert_hidden(
+        root,
+        tuple(loaders.Text.imports_on_save),
+        [f"random.py would replace module 'random' ({_hidden_description('random')})"],
+    )
 
 
 def test_each_pool_start_probes_every_child(
