@@ -1535,7 +1535,7 @@ def _helper_send(
     ``in_worker``, as the worker loads what a pool's child sends back, with them. The records are
     restored when the test ends."""
     monkeypatch.setattr(
-        loaded_source, "_state", loaded_source._Publication(loaded_source._snapshot())
+        loaded_source, "_state", loaded_source._Publication(loaded_source.snapshot())
     )
     loaded_source.set_coordinator(records)
     data = reduction.ForkingPickler.dumps(obj)

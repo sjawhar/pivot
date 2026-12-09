@@ -14,7 +14,16 @@ import pytest
 import xxhash
 from tests.fingerprint import source_races, test_reload_source
 
-from pivot import api, compose, decorators, discovery, loaded_source, project, skip
+from pivot import (
+    api,
+    compose,
+    decorators,
+    discovery,
+    loaded_source,
+    project,
+    skip,
+    source_types,
+)
 from pivot.executor import core, worker
 from pivot.storage import cache
 from pivot.storage import store as store_mod
@@ -524,7 +533,7 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
             helper.name, _helper_wrapped_untrusted_loader(helper), str(helper.path)
         )
         alive = weakref.ref(module_a)
-        owner = loaded_source._snapshot().owners[id(module_a)]
+        owner = loaded_source.snapshot().owners[id(module_a)]
         assert (
             owner.executions,
             owner.completed,
@@ -614,7 +623,7 @@ def _helper_fail_after_class(
     with pytest.raises(RuntimeError, match="after the class statement"):
         source_races._profiled(codes, functools.partial(helper.load, monkeypatch))
     assert {"<module>", "Config"} <= codes.names, codes.names
-    owner = loaded_source._snapshot().owners[id(sys.modules[helper.name])]
+    owner = loaded_source.snapshot().owners[id(sys.modules[helper.name])]
     assert (owner.executions, owner.completed, owner.failed) == (1, 1, True), owner
     assert loaded_source.file_record(str(helper.path)) == "", "a failed run records no bytes"
 
@@ -645,14 +654,14 @@ def _helper_class_outliving_failed_run(
 
 
 def _helper_marker_entries(
-    state: loaded_source._Payload, helper: test_reload_source._Route
-) -> list[loaded_source._ClassMarker]:
+    state: source_types.Payload, helper: test_reload_source._Route
+) -> list[source_types.ClassMarker]:
     return [entry for entry in state.markers.values() if entry.loaded.module == helper.name]
 
 
-def _helper_failed_runs_marker(helper: test_reload_source._Route) -> loaded_source._ClassMarker:
+def _helper_failed_runs_marker(helper: test_reload_source._Route) -> source_types.ClassMarker:
     """The helper's one recorded class marker, whose owner failed its only execution."""
-    state = loaded_source._snapshot()
+    state = loaded_source.snapshot()
     entries = _helper_marker_entries(state, helper)
     assert len(entries) == 1, entries
     owner = state.history[entries[0].owner]
@@ -703,7 +712,7 @@ def test_file_hash_keeps_unreadable_while_a_failed_runs_class_holds_its_only_mar
         pipeline = _helper_declared_pipeline(root, monkeypatch, helper)
         entry = _helper_failed_runs_marker(helper)
         assert vars(held)["__firstlineno__"] is entry.marker, "the class must hold the marker"
-        repeated = loaded_source._snapshot().repeated_files
+        repeated = loaded_source.snapshot().repeated_files
         assert not any(helper.name in names for names in repeated.values()), repeated
 
         _helper_assert_declared_file_refused(pipeline, helper, root)
@@ -732,7 +741,7 @@ def test_file_hash_ignores_an_orphan_marker_of_a_failed_run_that_prune_has_not_r
         # No prune or other publication ran since the class died, so its entry is still recorded.
         entry = _helper_failed_runs_marker(helper)
         assert id(entry.marker) == marker_id, "the dead class's marker entry must remain"
-        repeated = loaded_source._snapshot().repeated_files
+        repeated = loaded_source.snapshot().repeated_files
         assert not any(helper.name in names for names in repeated.values()), repeated
 
         assert loaded_source.modules_without_one_run({str(helper.path)}) == set(), (
@@ -762,17 +771,17 @@ def test_file_hash_keeps_unreadable_for_a_twice_run_file_after_its_markers_and_c
         assert module.Config.X == "new"
         assert any(
             vars(module.Config)["__firstlineno__"] is entry.marker
-            for entry in _helper_marker_entries(loaded_source._snapshot(), helper)
+            for entry in _helper_marker_entries(loaded_source.snapshot(), helper)
         ), "the second run's class must hold a recorded marker"
-        assert helper.name in loaded_source._snapshot().repeated_files[str(helper.path)]
+        assert helper.name in loaded_source.snapshot().repeated_files[str(helper.path)]
 
         del module
         _helper_retire(helper, codes)
         assert first() is None and second() is None, "every class the file defined must die"
-        assert not _helper_marker_entries(loaded_source._snapshot(), helper), (
+        assert not _helper_marker_entries(loaded_source.snapshot(), helper), (
             "prune must reclaim every dead marker"
         )
-        assert helper.name in loaded_source._snapshot().repeated_files[str(helper.path)]
+        assert helper.name in loaded_source.snapshot().repeated_files[str(helper.path)]
 
         pipeline = _helper_declared_pipeline(root, monkeypatch, helper)
         _helper_assert_declared_file_refused(pipeline, helper, root)

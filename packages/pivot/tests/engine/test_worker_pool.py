@@ -71,7 +71,7 @@ def _helper_live_loky_workers() -> set[int]:
 
 def _helper_coordinator_records() -> list[str]:
     """In a worker: the names of the coordinator's loaded-source records it started with."""
-    coordinator = loaded_source._snapshot().coordinator
+    coordinator = loaded_source.snapshot().coordinator
     return sorted(coordinator[1]) if coordinator else []
 
 

@@ -24,6 +24,8 @@ from pivot.executor import core
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+    from pivot import source_compilation
+
 SOURCE = b"def value():\n    return 1\n"
 SOURCE_TEXT = SOURCE.decode()
 EDITED = b"def value():\n    return 200\n"
@@ -164,7 +166,7 @@ def assert_owned(
             None if data is None else xxhash.xxh64(data).hexdigest()
         )
         assert loaded_source.digest(str(path.resolve())) == loaded_source.digest(str(path))
-        assert name not in loaded_source._snapshot().unseen
+        assert name not in loaded_source.snapshot().unseen
         loaded_source.set_coordinator(records)
         assert (
             loaded_source.check_stage(
@@ -213,7 +215,7 @@ class ImportGate:
         module: str,
         data: bytes,
         *,
-        prepared: loaded_source.PreparedCode | None = None,
+        prepared: source_compilation.PreparedCode | None = None,
         recorder: bool = True,
     ) -> None:
         if module == self.name:
@@ -263,7 +265,7 @@ class ImportGate:
             if self.order == "O3":
                 fallback = loaded_source.digests()
                 assert self.name in fallback and not fallback[self.name].split("\0")[1]
-                assert self.name in loaded_source._snapshot().unseen
+                assert self.name in loaded_source.snapshot().unseen
             self.before = loaded_source.digests_for_workers()
             self.pending_check = loaded_source.check_stage(
                 {}, (), {self.name}, loaded_source._token_of(self.before), None
@@ -314,7 +316,7 @@ def initializer(root: str, order: str) -> None:
                 "pid": os.getpid(),
                 "parent": os.getppid(),
                 "record": records[gate.name],
-                "unseen": gate.name in loaded_source._snapshot().unseen,
+                "unseen": gate.name in loaded_source.snapshot().unseen,
                 "check": loaded_source.check_stage(
                     {}, (), {gate.name}, loaded_source._token_of(records), None
                 ),
@@ -364,7 +366,7 @@ def _cli_scan() -> None:
     records = loaded_source.digests()
     check = loaded_source.check_stage({}, (), {gate.name}, "", records)
     assert records[gate.name] == text(_cli_root / "plugin.py", SOURCE)
-    assert gate.name not in loaded_source._snapshot().unseen
+    assert gate.name not in loaded_source.snapshot().unseen
     assert check == ([], [])
     path = _cli_root / "plugin.py"
     path.write_bytes(EDITED)
@@ -378,7 +380,7 @@ def _cli_scan() -> None:
     assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
     report = {
         "record": records[gate.name],
-        "unseen": gate.name in loaded_source._snapshot().unseen,
+        "unseen": gate.name in loaded_source.snapshot().unseen,
         "check": check,
         "before": gate.before,
         "pending_check": gate.pending_check,

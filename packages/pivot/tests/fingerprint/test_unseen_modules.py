@@ -17,7 +17,7 @@ from typing import cast
 
 import pytest
 
-from pivot import loaded_source
+from pivot import loaded_source, source_types
 
 _PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 
@@ -28,9 +28,7 @@ _PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 @pytest.fixture
 def isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty record, as a new process has (as `test_loaded_source._isolated_record`)."""
-    monkeypatch.setattr(
-        loaded_source, "_state", loaded_source._Publication(loaded_source._Payload())
-    )
+    monkeypatch.setattr(loaded_source, "_state", loaded_source._Publication(source_types.Payload()))
     monkeypatch.setattr(loaded_source, "_warned", set[str]())
 
 

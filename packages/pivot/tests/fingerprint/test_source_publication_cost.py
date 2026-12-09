@@ -18,7 +18,7 @@ from typing import cast, final
 import pytest
 from tests.fingerprint import source_races
 
-from pivot import discovery, loaded_source
+from pivot import discovery, loaded_source, source_types
 
 # Opt out of the package-wide bootstrap of rewritten test modules: each sample below installs
 # its own empty source state and loads every module through Pivot's real project loader.
@@ -213,9 +213,7 @@ def _helper_measure[T](
 
 
 def _helper_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        loaded_source, "_state", loaded_source._Publication(loaded_source._Payload())
-    )
+    monkeypatch.setattr(loaded_source, "_state", loaded_source._Publication(source_types.Payload()))
 
 
 @final
@@ -265,7 +263,7 @@ class _Environment:
     def assert_fillers(self) -> None:
         """Every unrelated record, resident claim, marker and linecache pin is unchanged."""
         records = loaded_source.digests()
-        objects = loaded_source._snapshot().objects
+        objects = loaded_source.snapshot().objects
         data = _SOURCE.encode()
         lines = _SOURCE.splitlines(keepends=True)
         for module, cls in zip(self.modules, self.classes, strict=True):
@@ -313,7 +311,7 @@ def _helper_execute(environment: _Environment) -> tuple[_Work, ...]:
     before = loaded_source.source_revision()
     _, work = _helper_measure(functools.partial(loader.exec_module, module))
     assert loaded_source.source_revision() is not before
-    assert loaded_source._snapshot().objects[module.__name__] is module
+    assert loaded_source.snapshot().objects[module.__name__] is module
     published = {item.phase for item in work if item.publications}
     assert {"execution", "_claim", "_finish_execution"}.issubset(published), work
     _helper_assert_target(module)
@@ -345,7 +343,7 @@ def _helper_transfer(environment: _Environment) -> tuple[_Work, ...]:
     before = loaded_source.source_revision()
     _, work = _helper_measure(functools.partial(loaded_source.record_modules, [module.__name__]))
     assert loaded_source.source_revision() is not before
-    assert loaded_source._snapshot().objects[module.__name__] is replacement
+    assert loaded_source.snapshot().objects[module.__name__] is replacement
     _helper_assert_target(replacement)
     return work
 
@@ -354,7 +352,7 @@ def _helper_adopt_ignored(environment: _Environment) -> tuple[_Work, ...]:
     module = types.ModuleType(f"ignored_{uuid.uuid4().hex}")
     environment.monkeypatch.setitem(sys.modules, module.__name__, module)
     _, work = _helper_measure(functools.partial(loaded_source.record_modules, [module.__name__]))
-    assert loaded_source._snapshot().objects[module.__name__] is module
+    assert loaded_source.snapshot().objects[module.__name__] is module
     assert module.__name__ not in loaded_source.digests()
     return work
 
@@ -369,7 +367,7 @@ def _helper_replace_with_ignored(environment: _Environment) -> tuple[_Work, ...]
     before = loaded_source.source_revision()
     _, work = _helper_measure(functools.partial(loaded_source.record_modules, [module.__name__]))
     assert loaded_source.source_revision() is not before
-    assert loaded_source._snapshot().objects[module.__name__] is replacement
+    assert loaded_source.snapshot().objects[module.__name__] is replacement
     assert module.__name__ not in loaded_source.digests()
     assert loaded_source.digest(path) is None
     assert path not in linecache.cache, "the replaced record's pin must leave linecache"
@@ -406,9 +404,9 @@ def _helper_repair_pin(environment: _Environment) -> tuple[_Work, ...]:
 
 def _helper_rescan(environment: _Environment) -> tuple[_Work, ...]:
     module = environment.load("target")
-    before = loaded_source._snapshot()
+    before = loaded_source.snapshot()
     _, work = _helper_measure(functools.partial(loaded_source.record_modules, [module.__name__]))
-    assert loaded_source._snapshot() is before
+    assert loaded_source.snapshot() is before
     _helper_assert_target(module)
     return work
 
@@ -416,10 +414,10 @@ def _helper_rescan(environment: _Environment) -> tuple[_Work, ...]:
 def _helper_reread(environment: _Environment) -> tuple[_Work, ...]:
     module = environment.load("target")
     _helper_assert_target(module)
-    before = loaded_source._snapshot()
+    before = loaded_source.snapshot()
     source, work = _helper_measure(functools.partial(loaded_source.getsource, module.value))
     assert source == _FUNCTION
-    assert loaded_source._snapshot() is before
+    assert loaded_source.snapshot() is before
     return work
 
 

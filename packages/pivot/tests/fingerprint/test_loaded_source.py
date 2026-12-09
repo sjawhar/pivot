@@ -31,7 +31,7 @@ import xxhash
 from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import discovery, fingerprint, loaded_source, skip
+from pivot import discovery, fingerprint, loaded_source, skip, source_types
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 
@@ -39,9 +39,7 @@ from pivot.executor import worker
 @pytest.fixture(autouse=True)
 def _isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts from an empty record, as a new process does."""
-    monkeypatch.setattr(
-        loaded_source, "_state", loaded_source._Publication(loaded_source._Payload())
-    )
+    monkeypatch.setattr(loaded_source, "_state", loaded_source._Publication(source_types.Payload()))
     monkeypatch.setattr(loaded_source, "_warned", set[str]())
 
 
@@ -1398,7 +1396,7 @@ def _ownership_order(
 
     def publish() -> None:
         if check_before_publish:
-            assert module.__name__ in loaded_source._snapshot().unseen
+            assert module.__name__ in loaded_source.snapshot().unseen
             assert loaded_source.digest(str(path)) is None
         match publisher:
             case "record":
@@ -1453,8 +1451,8 @@ def test_pending_pivot_source_is_not_judged_before_recording(
                     tmp_path,
                 ) == ([], [])
             assert name not in loaded_source.digests()
-            assert name not in loaded_source._snapshot().unseen
-            assert name not in loaded_source._snapshot().objects
+            assert name not in loaded_source.snapshot().unseen
+            assert name not in loaded_source.snapshot().objects
         finally:
             gate.release.set()
             assert gate.importing is not None
@@ -1519,9 +1517,9 @@ def _paused_wrapper(
         loaded_source.record_unseen_modules()
         if provisional or shape == "exact":
             assert loaded_source.digests()[name] == before
-            assert name not in loaded_source._snapshot().unseen
+            assert name not in loaded_source.snapshot().unseen
         else:
-            assert name in loaded_source._snapshot().unseen
+            assert name in loaded_source.snapshot().unseen
             assert loaded_source.digest(str(path)) is None
             assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [name])
     finally:
@@ -1616,7 +1614,7 @@ def test_prune_does_not_delete_a_record_published_after_its_old_decision(
     monkeypatch.setattr(loaded_source, "_module_file", module_file)
     _started_now(monkeypatch)
     loaded_source.record_unseen_modules()
-    assert module.__name__ in loaded_source._snapshot().unseen
+    assert module.__name__ in loaded_source.snapshot().unseen
     assert loaded_source.getsource(module.value) == source_races.SOURCE.decode()
 
     def prune() -> None:
@@ -1693,7 +1691,7 @@ def test_source_ownership_follows_the_loaded_module_object(
             loaded_source.prune()
             assert loaded_source.digests()[name] == _text(path, b"")
             assert loaded_source.digest(str(path)) == xxhash.xxh64(b"").hexdigest()
-            assert name not in loaded_source._snapshot().unseen
+            assert name not in loaded_source.snapshot().unseen
             assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
             return
         case "absent":
@@ -1712,7 +1710,7 @@ def test_source_ownership_follows_the_loaded_module_object(
     assert name not in loaded_source.digests()
     assert loaded_source.digest(str(path)) is None
     assert str(path) not in linecache.cache
-    assert name not in loaded_source._snapshot().unseen
+    assert name not in loaded_source.snapshot().unseen
     if resident == "no-source-file":
         loaded_source.record_modules([name])
         loaded_source.record_unseen_modules()
@@ -1753,7 +1751,7 @@ def test_an_admitted_scan_cannot_claim_a_replaced_module(
     if replacement in ("absent", "not-module"):
         assert old.__name__ not in loaded_source.digests()
         assert loaded_source.digest(str(path)) is None
-        assert old.__name__ not in loaded_source._snapshot().unseen
+        assert old.__name__ not in loaded_source.snapshot().unseen
         loaded_source.prune()
         assert old.__name__ not in loaded_source.digests()
         assert loaded_source.check_stage({}, (), {old.__name__}, "", None) == ([], [])
@@ -1831,7 +1829,7 @@ def test_only_an_unexecuted_exact_pivot_source_loader_is_deferred(
         loaded_source.record_unseen_modules()
     if state == "pending":
         assert name not in loaded_source.digests()
-        assert name not in loaded_source._snapshot().objects
+        assert name not in loaded_source.snapshot().objects
         code = loader.get_code(name)
         assert code is not None
         assert "__builtins__" not in vars(module), sys.version
@@ -1845,11 +1843,11 @@ def test_only_an_unexecuted_exact_pivot_source_loader_is_deferred(
     elif scanner == "record_unseen_modules":
         assert loaded_source.digest(str(path)) is None
         assert loaded_source.digests()[name].split("\0")[1] == ""
-        assert name in loaded_source._snapshot().unseen
+        assert name in loaded_source.snapshot().unseen
         assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [name])
     else:
         assert name not in loaded_source.digests()
-        assert name not in loaded_source._snapshot().objects
+        assert name not in loaded_source.snapshot().objects
 
 
 @pytest.mark.parametrize("failure", ["compile", "read"])
@@ -1877,8 +1875,8 @@ def test_failed_pending_import_can_be_retried_without_source_state_leaks(
     assert name not in sys.modules
     loaded_source.prune()
     assert name not in loaded_source.digests()
-    assert name not in loaded_source._snapshot().unseen
-    assert name not in loaded_source._snapshot().objects
+    assert name not in loaded_source.snapshot().unseen
+    assert name not in loaded_source.snapshot().objects
     assert loaded_source.digest(str(path)) is None
     assert str(path) not in linecache.cache
     path.write_bytes(source_races.SOURCE)
@@ -2298,11 +2296,11 @@ def test_empty_source_is_a_readable_fallback_until_a_recorder_claims_it(
     loaded_source.record_unseen_modules()
     assert loaded_source.digests()[name] == _text(path, b"")
     assert loaded_source.digest(str(path)) == xxhash.xxh64(b"").hexdigest()
-    assert name in loaded_source._snapshot().unseen
+    assert name in loaded_source.snapshot().unseen
     loaded_source.record_loaded_module(module, b"")
     loaded_source.prune()
     assert loaded_source.digests()[name] == _text(path, b"")
-    assert name not in loaded_source._snapshot().unseen
+    assert name not in loaded_source.snapshot().unseen
     assert loaded_source.check_stage({}, (), {name}, "", None) == ([], [])
 
 
@@ -2405,7 +2403,7 @@ def test_repeated_reloads_without_prune_release_dead_run_bytes_and_markers(
 
     assert module.value() == 4
     assert module.Worker.VERSION == 4
-    snapshot = loaded_source._snapshot()
+    snapshot = loaded_source.snapshot()
     resolved = str(path.resolve())
     runs = snapshot.runs[resolved]
     tombstone_digests = {run.loaded.digest for run in runs if run.loaded.data is None}

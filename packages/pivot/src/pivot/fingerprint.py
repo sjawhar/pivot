@@ -54,11 +54,13 @@ from pivot import (
     loaders,
     metrics,
     skip,
+    source_provenance,
 )
 
 if TYPE_CHECKING:
     import pydantic.json_schema
 
+    from pivot import source_types
     from pivot.storage.state import StateDB
 
 _logger = logging.getLogger(__name__)
@@ -321,9 +323,9 @@ class SourceEvidence:
     and sets `invalid` once a stale child or a conflicting same-subject observation makes it
     unusable."""
 
-    revision: "loaded_source.Identity"
-    records: "dict[str, loaded_source.SourceWitness]"
-    checks: "dict[int, loaded_source.SourceCheck]"
+    revision: "source_types.Identity"
+    records: "dict[str, source_provenance.SourceWitness]"
+    checks: "dict[int, source_provenance.SourceCheck]"
     contributions: CodeContributions
     files: dict[str, str | None]
     sources: dict[str, str]
@@ -362,7 +364,9 @@ def _active_evidence_invalid() -> bool:
     return (evidence := _active_evidence.get()) is not None and evidence.invalid
 
 
-def _checks_match(first: "loaded_source.SourceCheck", second: "loaded_source.SourceCheck") -> bool:
+def _checks_match(
+    first: "source_provenance.SourceCheck", second: "source_provenance.SourceCheck"
+) -> bool:
     """Compare two source checks by subject and code identity without invoking user `__eq__`."""
     subject = first.subject()
     if subject is None or subject is not second.subject():
@@ -379,7 +383,7 @@ def _checks_match(first: "loaded_source.SourceCheck", second: "loaded_source.Sou
     )
 
 
-def _record_check(evidence: SourceEvidence, check: "loaded_source.SourceCheck") -> None:
+def _record_check(evidence: SourceEvidence, check: "source_provenance.SourceCheck") -> None:
     subject = check.subject()
     if subject is None:
         evidence.invalid = True
@@ -429,7 +433,7 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
 def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
     if (outer := _active_evidence.get()) is not None:
         for witness in evidence.records.values():
-            loaded_source.merge_witness(outer.records, witness)
+            source_provenance.merge_witness(outer.records, witness)
         for check in evidence.checks.values():
             _record_check(outer, check)
         _merge_contributions(outer.contributions, evidence.contributions, prefix)
@@ -470,21 +474,23 @@ def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
     sources[path] = digest if previous is None or previous == digest else ""
 
 
-def _note_source(obj: object) -> "loaded_source.SourceObservation":
+def _note_source(obj: object) -> "source_provenance.SourceObservation":
     observation = loaded_source.observe_source(obj)
     if (evidence := _active_evidence.get()) is not None:
         if observation.check is not None:
             _record_check(evidence, observation.check)
         if observation.witness is not None:
-            loaded_source.merge_witness(evidence.records, observation.witness)
+            source_provenance.merge_witness(evidence.records, observation.witness)
     return observation
 
 
 def mark_source_trust(
-    manifest: dict[str, str], selection: "Mapping[str, loaded_source.SourceWitness]"
+    manifest: dict[str, str], selection: "Mapping[str, source_provenance.SourceWitness]"
 ) -> None:
     """Merge the current projected unreadability into a stage's native manifest."""
-    skip.mark_unreadable_source(manifest, loaded_source.unreadable_modules(selection))
+    skip.mark_unreadable_source(
+        manifest, source_provenance.unreadable_modules(loaded_source.snapshot(), selection)
+    )
 
 
 # Stage name used for error reporting during fingerprinting.
@@ -866,7 +872,7 @@ def _source_digest(file: str) -> str:
 
 
 def _get_func_source_info(
-    func: Callable[..., Any], *, observation: "loaded_source.SourceObservation | None" = None
+    func: Callable[..., Any], *, observation: "source_provenance.SourceObservation | None" = None
 ) -> tuple[str, str] | None:
     """Get (rel_path, content digest) for function source file.
 
@@ -1071,7 +1077,11 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     if _by_name_origins(manifest) != origins_raw:
         return None
     active = _active_evidence.get()
-    if active is None or loaded_source.source_descriptions(active.records) != projection_raw:
+    if (
+        active is None
+        or source_provenance.source_descriptions(loaded_source.snapshot(), active.records)
+        != projection_raw
+    ):
         return None
     if any(witness.loaded.digest is None for witness in active.records.values()):
         return None
@@ -2033,8 +2043,8 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
                         "s": source_map,
                         "r": [[list(path), read_token] for path, read_token in reads],
                         "o": _by_name_origins(manifest),
-                        "p": loaded_source.source_descriptions(
-                            {} if active is None else active.records
+                        "p": source_provenance.source_descriptions(
+                            loaded_source.snapshot(), {} if active is None else active.records
                         ),
                         "w": _serialized_contributions(
                             {} if active is None else active.contributions
@@ -7124,7 +7134,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
     stages using lambdas. Mitigation: Use named functions instead of lambdas in
     pipeline stages for stable fingerprinting.
     """
-    observation: loaded_source.SourceObservation | None = None
+    observation: source_provenance.SourceObservation | None = None
     if (active_sources := _active_source_map.get()) is not None:
         observation = _note_source(func)
         info = _get_func_source_info(func, observation=observation)
@@ -7233,15 +7243,19 @@ _PORTABLE_CO_FILENAME = "<pivot>"
 
 def _hash_code_object(code: types.CodeType) -> str:
     """Hash code while excluding absolute source paths."""
-    return xxhash.xxh64(marshal.dumps(_replace_code_filenames(code))).hexdigest()
+    markers = loaded_source.snapshot().markers
+    return xxhash.xxh64(marshal.dumps(_replace_code_filenames(code, markers))).hexdigest()
 
 
-def _replace_code_filenames(code: types.CodeType) -> types.CodeType:
-    """Replace the source filename in `code` and nested code constants."""
+def _replace_code_filenames(
+    code: types.CodeType, markers: "Mapping[int, source_types.ClassMarker]"
+) -> types.CodeType:
+    """Replace the source filename in `code` and nested code constants, and each class marker
+    constant with its original value, read from one captured marker root (`markers`)."""
     constants = tuple(
-        _replace_code_filenames(value)
+        _replace_code_filenames(value, markers)
         if isinstance(value, types.CodeType)
-        else loaded_source.original_constant(value)
+        else source_provenance.original_constant(markers, value)
         for value in code.co_consts
     )
     return code.replace(co_filename=_PORTABLE_CO_FILENAME, co_consts=constants)

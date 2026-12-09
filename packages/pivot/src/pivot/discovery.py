@@ -19,7 +19,17 @@ from typing import TYPE_CHECKING, Final, NamedTuple, cast, override
 
 import cloudpickle
 
-from pivot import config, exceptions, fingerprint, hooks, loaded_source, metrics, project, types
+from pivot import (
+    config,
+    exceptions,
+    fingerprint,
+    hooks,
+    loaded_source,
+    metrics,
+    project,
+    source_compilation,
+    types,
+)
 from pivot import state_dir as state_dir_mod
 from pivot.registry import PipelineLike, RegistryStageInfo
 from pivot.storage import ownership
@@ -28,6 +38,8 @@ from pivot.storage import store as store_mod
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from importlib.abc import PathEntryFinder
+
+    from pivot import source_types
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +112,7 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
         self.execute(module, None)
 
     def execute(
-        self, module: _stdlib_types.ModuleType, delegation: loaded_source.Identity | None
+        self, module: _stdlib_types.ModuleType, delegation: source_types.Identity | None
     ) -> None:
         """Run `module` as one execution scope, delegated from a wrapper's scope when given."""
         with loaded_source.execution(module, self, executor=True, delegation=delegation) as handle:
@@ -126,7 +138,7 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
             code = reader.source_to_code(data, source)
         if code is None:
             return None
-        prepared = loaded_source.prepare_code(code, source, fullname, data)
+        prepared = source_compilation.prepare_code(code, source, fullname, data)
         loaded_source.record(source, fullname, data, prepared=prepared, recorder=recorder)
         return prepared.code
 
@@ -204,7 +216,7 @@ class _RecordingLoader(importlib.abc.Loader):
                 # instead so an archive rewrite cannot separate the record from the code.
                 source = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
                 code = compile(source, origin, "exec", dont_inherit=True)
-                prepared = loaded_source.prepare_code(code, origin, module.__name__, data)
+                prepared = source_compilation.prepare_code(code, origin, module.__name__, data)
                 loaded_source.record(
                     origin, module.__name__, data, prepared=prepared, recorder=False
                 )

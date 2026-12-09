@@ -34,6 +34,11 @@ its recorder runs. Complete immutable payloads are published through a forward l
 operations take no lock. Code identities and class markers select their compilation's bytes.
 A worker gets the coordinator's records once, when it starts (`digests_for_workers`,
 `set_coordinator`). Each stage gets a coherent token and source projection (`stage_records`).
+
+This module is the only owner of the current payload and its publication. `source_types` defines
+the records it publishes, `source_compilation` prepares a compilation's final code and class
+markers before they are recorded, and `source_provenance` answers witness queries over one
+payload captured here (`snapshot`).
 """
 
 from __future__ import annotations
@@ -43,7 +48,6 @@ import ast
 import contextlib
 import contextvars
 import dataclasses
-import dis
 import enum
 import functools
 import importlib.machinery
@@ -67,15 +71,21 @@ import tokenize
 import types
 import warnings
 import weakref
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 import cloudpickle
 import immutables
-import xxhash
 
 # `fingerprint` imports this module; the cycle resolves through `sys.modules`. A local import
 # would run inside the worker's import hook, which calls `record_modules`, and recurse.
-from pivot import fingerprint, import_origin, skip
+from pivot import (
+    fingerprint,
+    import_origin,
+    skip,
+    source_compilation,
+    source_provenance,
+    source_types,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
@@ -92,26 +102,6 @@ _DICT_VALUES = cast("Callable[[Any], Iterable[object]]", dict.values)
 _TUPLE_ITER = cast("Callable[[Any], Iterator[object]]", tuple.__iter__)
 
 
-def _is_real_module(obj: object) -> TypeGuard[types.ModuleType]:
-    """Exclude proxies, such as `_cffi_backend.Lib`, that fake a module's `__class__`."""
-    return issubclass(type(obj), types.ModuleType)
-
-
-class _Loaded(NamedTuple):
-    """One user module's source when this process loaded it.
-
-    `data` and `digest` are None for an unreadable module: Pivot cannot show which code it holds.
-    `reason` says why Pivot cannot trust an unreadable module's code, and what to do.
-    """
-
-    filename: str  # the name the compiled code carries (`co_filename`, the module's `__file__`)
-    path: str  # `filename` resolved
-    module: str
-    data: bytes | None
-    digest: str | None
-    reason: str | None = None
-
-
 class WorkerSpec(NamedTuple):
     """What a worker would import for a module name, predicted in this process without importing
     it (`worker_spec`): where it comes from (`origin`, `import_origin.of_spec`, which resolves a
@@ -121,126 +111,6 @@ class WorkerSpec(NamedTuple):
 
     origin: import_origin.Origin | None
     file: str | None
-
-
-class Identity:
-    """An opaque process-local identity that survives registry copies."""
-
-    def __copy__(self) -> Identity:
-        return self
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> Identity:
-        return self
-
-
-class _Owner(NamedTuple):
-    identity: Identity
-    executions: int = 0
-    poisoned: bool = False
-    failed: bool = False
-    verified: bool = False
-    unreadable: bool = False
-    completed: int = 0
-    files: frozenset[str] = frozenset()
-    modules: frozenset[str] = frozenset()
-    # Retirement reads one owner's liveness through its module, never a scan of every owner.
-    module: weakref.ReferenceType[types.ModuleType] | None = None
-
-
-type _Evidence = tuple[weakref.ReferenceType[types.CodeType] | weakref.ReferenceType[type], ...]
-
-
-class _Run(NamedTuple):
-    loaded: _Loaded
-    owner: Identity
-    codes: Mapping[int, weakref.ReferenceType[types.CodeType]]
-    classes: Mapping[int, weakref.ReferenceType[type]]
-    initial: bool = False
-    namespace_id: int | None = None
-    lines: frozenset[int] = frozenset()
-    shared_lines: frozenset[int] = frozenset()
-    # The weak references of `codes` and `classes`, which retirement reads one step at a time.
-    refs: _Evidence = ()
-    # The identity of the final code a prepared run records.
-    root: int | None = None
-
-
-# A run's owner, digest and initial proof: what identifies its declaration and its tombstone.
-type _RunKey = tuple[Identity, str | None, bool]
-
-
-@dataclasses.dataclass(frozen=True, slots=True, eq=False)
-class _RunBucket:
-    """One filename's runs by append serial, with point indexes for duplicates and tombstones."""
-
-    runs: immutables.Map[int, _Run] = dataclasses.field(default_factory=immutables.Map[int, _Run])
-    # (owner, root code identity) -> the serial of that owner's prepared run of the code.
-    compiled: immutables.Map[tuple[Identity, int], int] = dataclasses.field(
-        default_factory=immutables.Map[tuple[Identity, int], int]
-    )
-    # Each key a run or tombstone here has -> the serial of one of them.
-    declared: immutables.Map[_RunKey, int] = dataclasses.field(
-        default_factory=immutables.Map[_RunKey, int]
-    )
-    # Each tombstone's key -> its serial.
-    tombstones: immutables.Map[_RunKey, int] = dataclasses.field(
-        default_factory=immutables.Map[_RunKey, int]
-    )
-
-    def __iter__(self) -> Iterator[_Run]:
-        return iter(self.runs.values())
-
-    def __len__(self) -> int:
-        return len(self.runs)
-
-
-class _ClassMarker(NamedTuple):
-    marker: int
-    loaded: _Loaded
-    owner: Identity
-    original: int
-
-
-class _Execution(NamedTuple):
-    owner: Identity
-    module_id: int
-    module: weakref.ReferenceType[types.ModuleType]
-    spec_id: int
-    thread: int
-    pid: int
-    loader_id: int
-    delegate_code: types.CodeType | None
-    reserved: bool
-    recorded: bool = False
-    failed: bool = False
-    compilation_claimed: bool = False
-
-
-class _WitnessKind(enum.StrEnum):
-    CODE = "code"
-    MARKER = "marker"
-    INITIAL_CLASS = "initial-class"
-    SHARED_CLASS = "shared-class"
-    STRUCTURAL = "structural"
-    NON_CODE = "non-code"
-    NO_FILE = "no-file"
-    LIBRARY = "library"
-    INVALID = "invalid"
-
-
-class SourceWitness(NamedTuple):
-    """Captured source and its runtime authority, without a module or a frame."""
-
-    loaded: _Loaded
-    owner: Identity | None
-    initial: bool = False
-    kind: _WitnessKind = _WitnessKind.CODE
-    line: int | None = None
-
-
-class _SourceRequest(NamedTuple):
-    code: types.CodeType
-    namespace: dict[str, Any] | None
 
 
 class KnownPath(NamedTuple):
@@ -258,30 +128,19 @@ class UnknownOrigin(NamedTuple):
 type OriginRead = KnownPath | KnownAbsent | UnknownOrigin
 
 
-class SourceCheck(NamedTuple):
-    """Weak runtime admission evidence; never owns a globals dictionary."""
-
-    subject: weakref.ReferenceType[Any]
-    code: weakref.ReferenceType[types.CodeType] | None
-    namespace_id: int | None
-    token: str
-
-
-class SourceObservation(NamedTuple):
-    witness: SourceWitness | None
-    check: SourceCheck | None
-    token: str
-
-
 class CacheEntry[T](NamedTuple):
-    revision: Identity
+    revision: source_types.Identity
     code: weakref.ReferenceType[types.CodeType] | None
     admission: str | None
     value: T
 
 
 def cache_entry[T](
-    obj: object, value: T, admission: str | None = None, *, revision: Identity | None = None
+    obj: object,
+    value: T,
+    admission: str | None = None,
+    *,
+    revision: source_types.Identity | None = None,
 ) -> CacheEntry[T]:
     code = _python_code(obj)
     return CacheEntry(
@@ -305,102 +164,14 @@ def _empty_map() -> Mapping[Any, Any]:
     return types.MappingProxyType({})
 
 
-type _PinEntry = tuple[int, None, list[str], str]
-# A scheduled item: (bucket filename, run serial) for a run, (None, address) for a marker.
-type _SlotKey = tuple[str | None, int]
-
-
-class _Slot(NamedTuple):
-    key: _SlotKey
-    # Each of a run's `refs` before this position was dead when retirement read it.
-    cursor: int = 0
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _Payload:
-    by_file: immutables.Map[str, _Loaded] = dataclasses.field(
-        default_factory=immutables.Map[str, _Loaded]
-    )
-    by_module: immutables.Map[str, _Loaded] = dataclasses.field(
-        default_factory=immutables.Map[str, _Loaded]
-    )
-    objects: immutables.Map[str, types.ModuleType] = dataclasses.field(
-        default_factory=immutables.Map[str, types.ModuleType]
-    )
-    owners: immutables.Map[int, _Owner] = dataclasses.field(
-        default_factory=immutables.Map[int, _Owner]
-    )
-    owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]] = dataclasses.field(
-        default_factory=immutables.Map[int, weakref.ReferenceType[types.ModuleType]]
-    )
-    history: immutables.Map[Identity, _Owner] = dataclasses.field(
-        default_factory=immutables.Map[Identity, _Owner]
-    )
-    claims: immutables.Map[str, Identity] = dataclasses.field(
-        default_factory=immutables.Map[str, Identity]
-    )
-    repeated_files: immutables.Map[str, frozenset[str]] = dataclasses.field(
-        default_factory=immutables.Map[str, frozenset[str]]
-    )
-    unseen: immutables.Map[str, None] = dataclasses.field(default_factory=immutables.Map[str, None])
-    runs: immutables.Map[str, _RunBucket] = dataclasses.field(
-        default_factory=immutables.Map[str, _RunBucket]
-    )
-    # A superset of the code identities `runs` holds; `prune` rebuilds it exactly.
-    code_ids: immutables.Map[int, None] = dataclasses.field(
-        default_factory=immutables.Map[int, None]
-    )
-    # Retired filenames remain module origins after their obsolete source bytes are reclaimed.
-    origins: immutables.Map[str, None] = dataclasses.field(
-        default_factory=immutables.Map[str, None]
-    )
-    markers: immutables.Map[int, _ClassMarker] = dataclasses.field(
-        default_factory=immutables.Map[int, _ClassMarker]
-    )
-    # The addresses of the markers compiled from each captured filename and resolved path, so a
-    # declared-file read probes only the markers of the files it selects.
-    marker_files: immutables.Map[str, immutables.Map[int, None]] = dataclasses.field(
-        default_factory=immutables.Map[str, immutables.Map[int, None]]
-    )
-    active: immutables.Map[Identity, _Execution] = dataclasses.field(
-        default_factory=immutables.Map[Identity, _Execution]
-    )
-    # Each module object's active real invocations; a borrowed delegation adds none.
-    active_modules: immutables.Map[int, int] = dataclasses.field(
-        default_factory=immutables.Map[int, int]
-    )
-    pins: immutables.Map[str, _PinEntry] = dataclasses.field(
-        default_factory=immutables.Map[str, _PinEntry]
-    )
-    # The retirement queue: its slots by position from `head` to `tail`, and each item's position.
-    slots: immutables.Map[int, _Slot] = dataclasses.field(
-        default_factory=immutables.Map[int, _Slot]
-    )
-    positions: immutables.Map[_SlotKey, int] = dataclasses.field(
-        default_factory=immutables.Map[_SlotKey, int]
-    )
-    head: int = 0
-    tail: int = 0
-    # The items each owner's latest two claims added, newest first. They retire ahead of the
-    # queue when that owner claims or finishes an execution again.
-    recent: immutables.Map[Identity, tuple[tuple[_SlotKey, ...], ...]] = dataclasses.field(
-        default_factory=immutables.Map[Identity, tuple[tuple[_SlotKey, ...], ...]]
-    )
-    # The serial the next recorded run takes.
-    serial: int = 0
-    coordinator: tuple[str, Mapping[str, str]] | None = None
-    sent_token: str | None = None
-    revision: Identity = dataclasses.field(default_factory=Identity)
-
-
 @dataclasses.dataclass(slots=True, eq=False)
 class _Publication:
-    payload: _Payload
+    payload: source_types.Payload
     following: dict[None, _Publication] = dataclasses.field(default_factory=dict)
 
 
-_state = _Publication(_Payload())
-_scopes: contextvars.ContextVar[tuple[Identity, ...]] = contextvars.ContextVar(
+_state = _Publication(source_types.Payload())
+_scopes: contextvars.ContextVar[tuple[source_types.Identity, ...]] = contextvars.ContextVar(
     "loaded_source_scopes", default=()
 )
 
@@ -415,19 +186,20 @@ def _tail() -> _Publication:
         _state = following
 
 
-def _snapshot() -> _Payload:
+def snapshot() -> source_types.Payload:
+    """The current payload, captured once for every read of one complete decision."""
     return _tail().payload
 
 
-def _publish(base: _Publication, payload: _Payload) -> bool:
+def _publish(base: _Publication, payload: source_types.Payload) -> bool:
     candidate = _Publication(payload)
     return base.following.setdefault(None, candidate) is candidate
 
 
 @dataclasses.dataclass(slots=True)
 class _Update:
-    state: _Payload
-    candidate: _Payload | None = None
+    state: source_types.Payload
+    candidate: source_types.Payload | None = None
     # The filenames whose desired linecache pin the candidate changes.
     pins: list[str] = dataclasses.field(default_factory=list[str])
 
@@ -450,9 +222,9 @@ def _update() -> Iterator[_Update]:
             return
 
 
-def source_revision() -> Identity:
+def source_revision() -> source_types.Identity:
     """The revision of source authority, excluding pin and transport bookkeeping."""
-    return _snapshot().revision
+    return snapshot().revision
 
 
 def _mapping[K, V](value: dict[K, V]) -> Mapping[K, V]:
@@ -460,16 +232,16 @@ def _mapping[K, V](value: dict[K, V]) -> Mapping[K, V]:
 
 
 def _authority(
-    state: _Payload,
+    state: source_types.Payload,
     roots: _EvidenceRoots | None = None,
     *,
-    priority: tuple[tuple[_SlotKey, ...], ...] = (),
+    priority: tuple[tuple[source_types.SlotKey, ...], ...] = (),
     extra: int = 0,
     **changes: Any,
-) -> _Payload:
+) -> source_types.Payload:
     """A new source-authority revision after its bounded share of retirement work: the items
     of `priority`, with `extra` steps beyond their fixed allowance, then the oldest slots."""
-    candidate = dataclasses.replace(state, revision=Identity(), **changes)
+    candidate = dataclasses.replace(state, revision=source_types.Identity(), **changes)
     work = _evidence_roots(candidate) if roots is None else roots
     if priority:
         work.budget = _PRIORITY_STEPS + extra
@@ -532,13 +304,14 @@ _WALL_AT_BOOT_ON_IMPORT_NS = (
 
 
 _OVERLAP = "the same module object ran overlapping executions"
-_UNKNOWN_SOURCE = "pivot did not record the bytes that compiled this code"
 _FAILED_EXECUTION = "the module's loader execution failed"
 # The C type of `functools.lru_cache` wrappers, read from an instance: it has no public name.
 _LRU_CACHE_TYPE: type = type(functools.cache(len))
 
 
-def _execution(state: _Payload, name: str) -> tuple[Identity, _Execution] | None:
+def _execution(
+    state: source_types.Payload, name: str
+) -> tuple[source_types.Identity, source_types.Execution] | None:
     for handle in reversed(_scopes.get()):
         active = state.active.get(handle)
         if (
@@ -552,16 +325,15 @@ def _execution(state: _Payload, name: str) -> tuple[Identity, _Execution] | None
     return None
 
 
-def _resident_owner(state: _Payload, module: types.ModuleType) -> _Owner | None:
-    reference = state.owner_refs.get(id(module))
-    return state.owners.get(id(module)) if reference is not None and reference() is module else None
+def _owner_for(state: source_types.Payload, module: types.ModuleType) -> source_types.Owner:
+    return source_provenance.resident_owner(state, module) or source_types.Owner(
+        source_types.Identity()
+    )
 
 
-def _owner_for(state: _Payload, module: types.ModuleType) -> _Owner:
-    return _resident_owner(state, module) or _Owner(Identity())
-
-
-def _record_reexecuted_files(state: _Payload, owner: _Owner) -> immutables.Map[str, frozenset[str]]:
+def _record_reexecuted_files(
+    state: source_types.Payload, owner: source_types.Owner
+) -> immutables.Map[str, frozenset[str]]:
     """Keep repeated-execution facts after the owner's source and runtime evidence retire."""
     facts = state.repeated_files
     if owner.executions <= 1 or not owner.modules:
@@ -598,10 +370,10 @@ def execution(
     *,
     executor: bool,
     delegate_code: types.CodeType | None = None,
-    delegation: Identity | None = None,
-) -> Iterator[Identity]:
+    delegation: source_types.Identity | None = None,
+) -> Iterator[source_types.Identity]:
     """Reserve a loader invocation before source preparation can reenter it."""
-    fresh = Identity()
+    fresh = source_types.Identity()
     handle = fresh
     borrowed = False
     for change in _update():
@@ -650,7 +422,7 @@ def execution(
                 unreadable=False,
                 module=reference,
             )
-            invocation = _Execution(
+            invocation = source_types.Execution(
                 owner.identity,
                 id(module),
                 reference,
@@ -684,7 +456,7 @@ def execution(
         _scopes.reset(context)
 
 
-def _finish_execution(handle: Identity, *, failed: bool, retire: bool) -> None:
+def _finish_execution(handle: source_types.Identity, *, failed: bool, retire: bool) -> None:
     for change in _update():
         state = change.state
         current = state.active.get(handle)
@@ -719,26 +491,13 @@ def _finish_execution(handle: Identity, *, failed: bool, retire: bool) -> None:
         )
 
 
-class _MarkerConstant(NamedTuple):
-    marker: int
-    original: int
-
-
-class PreparedCode(NamedTuple):
-    code: types.CodeType
-    loaded: _Loaded
-    codes: Mapping[int, weakref.ReferenceType[types.CodeType]]
-    markers: tuple[_MarkerConstant, ...]
-    shared_lines: frozenset[int]
-
-
-_compiler: contextvars.ContextVar[tuple[Identity, int] | None] = contextvars.ContextVar(
-    "loaded_source_compiler", default=None
+_compiler: contextvars.ContextVar[tuple[source_types.Identity, int] | None] = (
+    contextvars.ContextVar("loaded_source_compiler", default=None)
 )
 
 
 @contextlib.contextmanager
-def compiler(handle: Identity, loader: object) -> Iterator[None]:
+def compiler(handle: source_types.Identity, loader: object) -> Iterator[None]:
     """Give the reserved executor one compilation ticket on this thread."""
     token = _compiler.set((handle, id(loader)))
     try:
@@ -768,90 +527,6 @@ def take_compile_ticket(loader: object) -> bool:
     return True
 
 
-def _fresh_int(value: int) -> int:
-    # Marshal's signed long uses base-2**15 digits. Its decoder makes an exact fresh int,
-    # bypassing CPython's small-int cache without changing the metadata's numerical value.
-    digits = bytearray()
-    remaining = value
-    while remaining:
-        digits.extend((remaining & 0x7FFF).to_bytes(2, "little"))
-        remaining >>= 15
-    return cast("int", marshal.loads(b"l" + (len(digits) // 2).to_bytes(4, "little") + digits))
-
-
-def _mark_classes(
-    code: types.CodeType, markers: list[_MarkerConstant], shared: set[int]
-) -> types.CodeType:
-    constants = list(code.co_consts)
-    changed = False
-    for index, value in enumerate(constants):
-        if isinstance(value, types.CodeType):
-            constants[index] = _mark_classes(value, markers, shared)
-            changed |= constants[index] is not value
-    if code.co_name == "<module>" or "__firstlineno__" not in code.co_names:
-        return code.replace(co_consts=tuple(constants)) if changed else code
-    instructions = tuple(dis.get_instructions(code))
-    for index, instruction in enumerate(instructions):
-        if instruction.opname != "STORE_NAME" or instruction.argval != "__firstlineno__":
-            continue
-        if index < 5:
-            break
-        metadata = instructions[index - 5 : index - 1]
-        if (
-            # Match CPython 3.13's class prologue; never tag a user metadata assignment.
-            tuple(item.opname for item in metadata)
-            != ("LOAD_NAME", "STORE_NAME", "LOAD_CONST", "STORE_NAME")
-            or metadata[0].argval != "__name__"
-            or metadata[1].argval != "__module__"
-            or metadata[2].argval != code.co_qualname
-            or metadata[3].argval != "__qualname__"
-        ):
-            break
-        load = instructions[index - 1]
-        if load.opname != "LOAD_CONST" or load.arg is None:
-            break
-        value = constants[load.arg]
-        if type(value) is not int or value <= 0:
-            break
-        # A shared compiler slot is also a user scalar. Never replace its identity.
-        uses = [
-            item for item in instructions if item.opcode in dis.hasconst and item.arg == load.arg
-        ]
-        if len(uses) == 1:
-            marker = _fresh_int(value)
-            constants[load.arg] = marker
-            markers.append(_MarkerConstant(marker, value))
-            changed = True
-        else:
-            shared.add(value)
-        break
-    return code.replace(co_consts=tuple(constants)) if changed else code
-
-
-def _code_refs(code: types.CodeType) -> Mapping[int, weakref.ReferenceType[types.CodeType]]:
-    refs = dict[int, weakref.ReferenceType[types.CodeType]]()
-    pending = [code]
-    while pending:
-        current = pending.pop()
-        refs[id(current)] = weakref.ref(current)
-        pending.extend(value for value in current.co_consts if isinstance(value, types.CodeType))
-    return _mapping(refs)
-
-
-def prepare_code(code: types.CodeType, filename: str, name: str, data: bytes) -> PreparedCode:
-    """Prepare the final code tree once, outside publication and its retries."""
-    markers = list[_MarkerConstant]()
-    shared = set[int]()
-    code = _mark_classes(code, markers, shared)
-    return PreparedCode(
-        code,
-        _Loaded(filename, os.path.realpath(filename), name, data, _hash(data)),
-        _code_refs(code),
-        tuple(markers),
-        frozenset(shared),
-    )
-
-
 def _note_fork() -> None:
     global _forked
     _forked = True
@@ -873,7 +548,7 @@ def _note_fork() -> None:
         history = state.history
         for identity in abandoned:
             history = history.set(identity, history[identity]._replace(poisoned=True))
-        owners = immutables.Map[int, _Owner](
+        owners = immutables.Map[int, source_types.Owner](
             {key: history.get(value.identity, value) for key, value in state.owners.items()}
         )
         modules = state.by_module
@@ -883,7 +558,7 @@ def _note_fork() -> None:
                 modules = modules.set(
                     name, modules[name]._replace(data=None, digest=None, reason=_OVERLAP)
                 )
-        aliases = immutables.Map[str, _Loaded](
+        aliases = immutables.Map[str, source_types.Loaded](
             {key: modules.get(value.module, value) for key, value in state.by_file.items()}
         )
         pins = state.pins
@@ -894,7 +569,7 @@ def _note_fork() -> None:
                 change.pins.append(key)
         change.candidate = _authority(
             state,
-            active=immutables.Map[Identity, _Execution](continued),
+            active=immutables.Map[source_types.Identity, source_types.Execution](continued),
             active_modules=immutables.Map[int, int](running),
             history=history,
             owners=owners,
@@ -912,20 +587,26 @@ def record(
     module: str,
     data: bytes,
     *,
-    prepared: PreparedCode | None = None,
+    prepared: source_compilation.PreparedCode | None = None,
     recorder: bool = True,
 ) -> None:
     """Record this invocation's bytes and, when supplied, its final compiled code."""
     loaded = (
         prepared.loaded
         if prepared is not None
-        else _Loaded(filename, os.path.realpath(filename), module, data, _hash(data))
+        else source_types.Loaded(
+            filename,
+            os.path.realpath(filename),
+            module,
+            data,
+            source_compilation.digest_of(data),
+        )
     )
-    active = _execution(_snapshot(), module)
+    active = _execution(snapshot(), module)
     resident = active[1].module() if active is not None else sys.modules.get(module)
     _claim(
         loaded,
-        resident if _is_real_module(resident) else None,
+        resident if source_provenance.is_real_module(resident) else None,
         kind=_ClaimKind.RECORDER if recorder else _ClaimKind.COMPILATION,
         prepared=prepared,
     )
@@ -936,7 +617,7 @@ def record_loaded_module(
     data: bytes | None,
     reason: str | None = None,
     *,
-    prepared: PreparedCode | None = None,
+    prepared: source_compilation.PreparedCode | None = None,
 ) -> None:
     """Record this loader execution's bytes, or its reason for unreadable source.
 
@@ -952,12 +633,12 @@ def record_loaded_module(
     loaded = (
         prepared.loaded
         if prepared is not None
-        else _Loaded(
+        else source_types.Loaded(
             filename,
             os.path.realpath(filename),
             name,
             data,
-            None if data is None else _hash(data),
+            None if data is None else source_compilation.digest_of(data),
             reason if data is None else None,
         )
     )
@@ -970,20 +651,20 @@ _NO_SOURCE_RECORDED = "pivot's recorder loaded it but recorded no source for the
 
 
 class RecordMarker(NamedTuple):
-    invocation: Identity | None
-    claim: Identity | None
+    invocation: source_types.Identity | None
+    claim: source_types.Identity | None
 
 
 def record_marker(name: str) -> RecordMarker:
     """Capture this invocation's recorder boundary."""
-    state = _snapshot()
+    state = snapshot()
     invocation = _execution(state, name)
     return RecordMarker(None if invocation is None else invocation[0], state.claims.get(name))
 
 
 def recorded_since(name: str, marker: RecordMarker) -> bool:
     """Whether a non-provisional recorder published since the marker."""
-    state = _snapshot()
+    state = snapshot()
     handle, previous = marker
     invocation = _execution(state, name)
     return (
@@ -1009,14 +690,14 @@ def record_modules(names: Iterable[str]) -> None:
     An exact Pivot source loader's unexecuted module is left unclaimed until its recorder runs.
     A module any other loader loaded is left to `record_unseen_modules`.
     """
-    state = _snapshot()
+    state = snapshot()
     seen_objects = state.objects
     ignored = list[tuple[str, types.ModuleType]]()
     for name in names:
         module = sys.modules.get(name)
         if seen_objects.get(name) is module:
             continue
-        if not _is_real_module(module) or not _needs_record(name, module, state):
+        if not source_provenance.is_real_module(module) or not _needs_record(name, module, state):
             continue
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
         if filename is None:
@@ -1026,21 +707,21 @@ def record_modules(names: Iterable[str]) -> None:
         existing = state.by_module.get(name)
         if existing is not None and existing.path == path:
             _claim_object(name, module, transfer=existing)
-            state = _snapshot()
+            state = snapshot()
             seen_objects = state.objects
             continue
         discovery = sys.modules.get("pivot.discovery")
         loader = getattr(fingerprint.module_namespace(module).get("__spec__"), "loader", None)
-        if not _is_real_module(discovery) or (
+        if not source_provenance.is_real_module(discovery) or (
             type(loader) is not fingerprint.module_namespace(discovery).get("_RecordingLoader")
         ):
             continue
         _claim(
-            _Loaded(filename, path, name, None, None, _NO_SOURCE_RECORDED),
+            source_types.Loaded(filename, path, name, None, None, _NO_SOURCE_RECORDED),
             module,
             kind=_ClaimKind.PROVISIONAL,
         )
-        state = _snapshot()
+        state = snapshot()
         seen_objects = state.objects
     if ignored:
         _claim_ignored_objects(ignored)
@@ -1065,7 +746,7 @@ def record_unseen_modules() -> None:
     loaded it; `prune` forgets these records when the import session ends, so the next discovery
     judges the modules again.
     """
-    state = _snapshot()
+    state = snapshot()
     seen_objects = state.objects
     ignored = list[tuple[str, types.ModuleType]]()
     started = _process_start_ns()
@@ -1073,7 +754,7 @@ def record_unseen_modules() -> None:
         module = sys.modules.get(name)
         if seen_objects.get(name) is module:
             continue
-        if not _is_real_module(module) or not _needs_record(name, module, state):
+        if not source_provenance.is_real_module(module) or not _needs_record(name, module, state):
             continue
         filename = _module_file(module) if fingerprint.is_user_code(module) else None
         if filename is None:
@@ -1081,18 +762,18 @@ def record_unseen_modules() -> None:
             continue
         data, why = _verified_source(module, filename, started)
         _claim(
-            _Loaded(
+            source_types.Loaded(
                 filename,
                 os.path.realpath(filename),
                 name,
                 data,
-                None if data is None else _hash(data),
+                None if data is None else source_compilation.digest_of(data),
                 None if why is None else _unseen_reason(why),
             ),
             module,
             kind=_ClaimKind.FALLBACK,
         )
-        state = _snapshot()
+        state = snapshot()
         seen_objects = state.objects
     if ignored:
         _claim_ignored_objects(ignored)
@@ -1109,13 +790,6 @@ def _unseen_reason(why: str) -> str:
     )
 
 
-def _class_lines(run: _Run, owner: _Owner) -> frozenset[int]:
-    """The class lines this owner's execution history can still prove."""
-    if run.initial:
-        return run.lines if owner.executions == 0 else frozenset()
-    return run.shared_lines if owner.executions == owner.completed == 1 else frozenset()
-
-
 def prune() -> None:
     """Remove stale claims and dead evidence, rechecking ownership on every publication retry.
     The kept runs and markers get their indexes and retirement queue rebuilt in one candidate."""
@@ -1125,7 +799,9 @@ def prune() -> None:
         for name, loaded in state.by_module.items():
             owner = state.objects.get(name)
             resident = sys.modules.get(name)
-            filename = _module_file(resident) if _is_real_module(resident) else None
+            filename = (
+                _module_file(resident) if source_provenance.is_real_module(resident) else None
+            )
             if name in state.unseen or (
                 resident is not owner
                 if owner is not None
@@ -1155,15 +831,19 @@ def prune() -> None:
         resident_owners = {
             owner.identity: owner for key, owner in owners.items() if key in resident_ids
         }
-        runs = dict[str, _RunBucket]()
+        runs = dict[str, source_types.RunBucket]()
         code_ids = immutables.Map[int, None]().mutate()
         for path, bucket in state.runs.items():
-            retained = dict[int, _Run]()
+            retained = dict[int, source_types.Run]()
             for serial, run in bucket.runs.items():
                 codes = {key: ref for key, ref in run.codes.items() if ref() is not None}
                 classes = {key: ref for key, ref in run.classes.items() if ref() is not None}
                 owner = resident_owners.get(run.owner)
-                if codes or classes or (owner is not None and _class_lines(run, owner)):
+                if (
+                    codes
+                    or classes
+                    or (owner is not None and source_provenance.class_lines(run, owner))
+                ):
                     retained[serial] = run._replace(
                         codes=_mapping(codes),
                         classes=_mapping(classes),
@@ -1184,12 +864,12 @@ def prune() -> None:
         )
         history = {key: value for key, value in state.history.items() if key in used_owners}
         work = _EvidenceRoots(
-            immutables.Map[str, _RunBucket](runs),
+            immutables.Map[str, source_types.RunBucket](runs),
             code_ids.finish(),
-            immutables.Map[int, _ClassMarker](markers),
+            immutables.Map[int, source_types.ClassMarker](markers),
             immutables.Map[str, immutables.Map[int, None]](),
-            immutables.Map[int, _Slot](),
-            immutables.Map[_SlotKey, int](),
+            immutables.Map[int, source_types.Slot](),
+            immutables.Map[source_types.SlotKey, int](),
             0,
             0,
             state.serial,
@@ -1203,19 +883,19 @@ def prune() -> None:
         change.candidate = _with_roots(
             dataclasses.replace(
                 state,
-                revision=Identity(),
+                revision=source_types.Identity(),
                 by_module=modules.finish(),
                 objects=immutables.Map[str, types.ModuleType](objects),
-                by_file=immutables.Map[str, _Loaded](aliases),
-                pins=immutables.Map[str, _PinEntry](pins),
+                by_file=immutables.Map[str, source_types.Loaded](aliases),
+                pins=immutables.Map[str, source_types.PinEntry](pins),
                 owner_refs=immutables.Map[int, weakref.ReferenceType[types.ModuleType]](owner_refs),
-                owners=immutables.Map[int, _Owner](owners),
-                history=immutables.Map[Identity, _Owner](history),
+                owners=immutables.Map[int, source_types.Owner](owners),
+                history=immutables.Map[source_types.Identity, source_types.Owner](history),
                 claims=claims.finish(),
                 unseen=unseen.finish(),
-                recent=immutables.Map[Identity, tuple[tuple[_SlotKey, ...], ...]](
-                    {owner: groups for owner, groups in state.recent.items() if owner in history}
-                ),
+                recent=immutables.Map[
+                    source_types.Identity, tuple[tuple[source_types.SlotKey, ...], ...]
+                ]({owner: groups for owner, groups in state.recent.items() if owner in history}),
             ),
             work,
         )
@@ -1227,26 +907,26 @@ def prune() -> None:
 def note_held_modules(modules: Iterable[tuple[str, object]]) -> None:
     """Keep the modules `sys.modules` holds as an import session starts (`check_worker_imports`)."""
     global _held
-    _held = {name: module for name, module in modules if _is_real_module(module)}
+    _held = {name: module for name, module in modules if source_provenance.is_real_module(module)}
 
 
 def digest(file: str) -> str | None:
     """The xxhash64 digest of the content `file` had when this process loaded a module from it,
     or None if it recorded no source for it. `file` is a module's `__file__` or its resolved
     path."""
-    loaded = _snapshot().by_file.get(file)
+    loaded = snapshot().by_file.get(file)
     return None if loaded is None else loaded.digest
 
 
 def file_record(file: str) -> str | None:
     """The bulk digest, empty for unreadable source, or None when no record exists."""
-    loaded = _snapshot().by_file.get(file)
+    loaded = snapshot().by_file.get(file)
     return None if loaded is None else loaded.digest or ""
 
 
 def snapshot_files(module_names: Iterable[str]) -> frozenset[tuple[str, str]]:
     """Keep the trusted source identities of one pipeline's import session."""
-    state = _snapshot()
+    state = snapshot()
     return frozenset(
         (record.filename, record.digest)
         for name in module_names
@@ -1264,7 +944,7 @@ def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
             if current_digest is None:
                 try:
                     with open(filename, "rb") as source:
-                        current_digest = _hash(source.read())
+                        current_digest = source_compilation.digest_of(source.read())
                 except OSError:
                     pass
         if current_digest != original_digest:
@@ -1274,28 +954,30 @@ def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
 
 def digests() -> dict[str, str]:
     """Serialize one complete bulk source payload."""
-    return dict(_digests(_snapshot()))
+    return dict(_digests(snapshot()))
 
 
 def token() -> str:
     """The digest of one complete bulk source payload."""
-    return _token_of(_digests(_snapshot()))
+    return _token_of(_digests(snapshot()))
 
 
 def digests_for_workers() -> dict[str, str]:
     """Return records and remember the token of those exact initializer arguments."""
-    records = _digests(_snapshot())
+    records = _digests(snapshot())
     sent = _token_of(records)
     for change in _update():
         change.candidate = dataclasses.replace(change.state, sent_token=sent)
     return dict(records)
 
 
-def _projected(state: _Payload, selection: Mapping[str, SourceWitness]) -> Mapping[str, str]:
+def _projected(
+    state: source_types.Payload, selection: Mapping[str, source_provenance.SourceWitness]
+) -> Mapping[str, str]:
     records = _digests(state)
     changed: dict[str, str] | None = None
     for name, witness in selection.items():
-        text = _witness_text(state, witness)
+        text = source_provenance.witness_text(state, witness)
         if records.get(name) != text:
             if changed is None:
                 changed = dict(records)
@@ -1305,10 +987,10 @@ def _projected(state: _Payload, selection: Mapping[str, SourceWitness]) -> Mappi
 
 def stage_records(
     manifest: Mapping[str, str] | None = None,
-    selection: Mapping[str, SourceWitness] | None = None,
+    selection: Mapping[str, source_provenance.SourceWitness] | None = None,
 ) -> tuple[str, dict[str, str] | None]:
     """Return the token of exactly the projected records a stage carries."""
-    state = _snapshot()
+    state = snapshot()
     records = _projected(state, {} if selection is None else selection)
     if manifest is not None and (unreadable := skip.unreadable_source_modules(manifest)):
         records = dict(records)
@@ -1317,11 +999,15 @@ def stage_records(
             if text is not None:
                 path, digest, reason = _record_fields(text)
                 if digest or not reason:
-                    records[name] = _record_text(
-                        _Loaded(path, path, name, None, None, _UNKNOWN_SOURCE)
+                    records[name] = source_provenance.record_text(
+                        source_types.Loaded(
+                            path, path, name, None, None, source_provenance.UNKNOWN_SOURCE
+                        )
                     )
             else:
-                records[name] = _record_text(_Loaded("", "", name, None, None, _UNKNOWN_SOURCE))
+                records[name] = source_provenance.record_text(
+                    source_types.Loaded("", "", name, None, None, source_provenance.UNKNOWN_SOURCE)
+                )
     current = _token_of(records)
     return current, None if current == state.sent_token else dict(records)
 
@@ -1336,12 +1022,12 @@ def set_coordinator(coordinator_digests: Mapping[str, str] | None) -> None:
 
 def is_worker() -> bool:
     """Whether this process holds a coordinator snapshot."""
-    return _snapshot().coordinator is not None
+    return snapshot().coordinator is not None
 
 
 def coordinator_record(module_name: str) -> str | None:
     """Return a module's record in the worker's starting snapshot."""
-    coordinator = _snapshot().coordinator
+    coordinator = snapshot().coordinator
     return None if coordinator is None else coordinator[1].get(module_name)
 
 
@@ -1354,17 +1040,17 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     witness, admission = _source_witness(target, request=request)
     if witness is None:
         if admission is not None or (
-            request is not None and _no_source_file(request, _snapshot(), None)
+            request is not None and _no_source_file(request, snapshot(), None)
         ):
-            raise OSError(_UNKNOWN_SOURCE)
+            raise OSError(source_provenance.UNKNOWN_SOURCE)
         return inspect.getsource(target)
-    if not _witness_valid(_snapshot(), witness) or witness.loaded.data is None:
-        raise OSError(witness.loaded.reason or _UNKNOWN_SOURCE)
+    if not source_provenance.witness_valid(snapshot(), witness) or witness.loaded.data is None:
+        raise OSError(witness.loaded.reason or source_provenance.UNKNOWN_SOURCE)
     lines = _decoded_source_lines(witness.loaded.data)
     if lines is None:
         raise OSError("could not decode recorded source")
     _pin(witness.loaded, lines)
-    if _is_real_module(target):
+    if source_provenance.is_real_module(target):
         return "".join(lines)
     if isinstance(target, type):
         first = witness.line
@@ -1386,7 +1072,7 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     return "".join(inspect.getblock(list(lines[start:])))
 
 
-def _declared_file_paths(state: _Payload, paths: set[str]) -> set[str]:
+def _declared_file_paths(state: source_types.Payload, paths: set[str]) -> set[str]:
     """Select loaded spellings and their captured origins without reverse-expanding aliases."""
     selected = set[str]()
     for path in paths:
@@ -1404,7 +1090,7 @@ def _declared_file_paths(state: _Payload, paths: set[str]) -> set[str]:
 
 def modules_from_files(paths: set[str]) -> set[str]:
     """Return recorded module names selected directionally from declared file spellings."""
-    state = _snapshot()
+    state = snapshot()
     file_paths = _declared_file_paths(state, paths)
     names = {state.by_file[path].module for path in file_paths if path in state.by_file}
     names.update(
@@ -1423,7 +1109,7 @@ def modules_from_files(paths: set[str]) -> set[str]:
 
 def modules_without_one_run(paths: set[str]) -> set[str]:
     """Return declared-file refusals from current uncertainty and persistent repeat facts."""
-    state = _snapshot()
+    state = snapshot()
     named = set[str]()
     file_paths = _declared_file_paths(state, paths)
     records = {
@@ -1436,7 +1122,7 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
         for name, loaded in state.by_module.items()
         if loaded.path in file_paths or loaded.filename in file_paths
     )
-    runs_by_module = dict[str, set[Identity]]()
+    runs_by_module = dict[str, set[source_types.Identity]]()
     # An old spelling keeps its fact even after prune and retargeting select a clean origin.
     for path in file_paths:
         named.update(state.repeated_files.get(path, ()))
@@ -1463,10 +1149,10 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
         ):
             named.update(owner.modules)
     for name, record in records.items():
-        owners = list[_Owner]()
+        owners = list[source_types.Owner]()
         module = state.objects.get(name)
         if module is not None and state.by_module.get(name) is record:
-            resident = _resident_owner(state, module)
+            resident = source_provenance.resident_owner(state, module)
             if resident is not None:
                 owners.append(resident)
         for identity in runs_by_module.get(name, ()):
@@ -1477,7 +1163,7 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
     return named
 
 
-def _ran_once(owner: _Owner) -> bool:
+def _ran_once(owner: source_types.Owner) -> bool:
     """Whether `owner` shows exactly one trusted run: one readable execution, or none since the
     first run whose bytes `_verified_source` accepted."""
     return (
@@ -1515,7 +1201,7 @@ def check_stage(
     coordinator's records is the coordinator itself, which has no other process's record to
     compare against: only unreadable modules count there.
     """
-    state = _snapshot()
+    state = snapshot()
     own_records = state.by_module
     coordinator = state.coordinator
     known = set(own_records)
@@ -1553,7 +1239,7 @@ def check_stage(
             reason = own.reason if own is not None and own.digest is None else None
             if not reason and expected is not None and name in expected:
                 reason = _record_fields(expected[name])[2]
-            _warn_unreadable(name, reason or _UNKNOWN_SOURCE)
+            _warn_unreadable(name, reason or source_provenance.UNKNOWN_SOURCE)
             continue
         if expected is None:
             if own is not None and own.digest is None:
@@ -1580,7 +1266,7 @@ def check_stage(
         elif _record_is_unreadable(wanted):
             unreadable.append(name)
             _warn_unreadable(name, _record_fields(wanted)[2])
-        elif own is not None and _record_text(own) != wanted:
+        elif own is not None and source_provenance.record_text(own) != wanted:
             edited.append(name)
     return edited, unreadable
 
@@ -1660,7 +1346,7 @@ def _suspect_origin(
     module = sys.modules.get(name)
     if (
         name == "__main__"
-        or not _is_real_module(module)
+        or not source_provenance.is_real_module(module)
         or held_modules.get(name) is not module
         or pickled_by_value(name, by_value)
     ):
@@ -1857,8 +1543,8 @@ def _manifest_modules(
     return used
 
 
-def _needs_record(name: str, module: types.ModuleType, state: _Payload) -> bool:
-    if not _is_real_module(module) or state.objects.get(name) is module:
+def _needs_record(name: str, module: types.ModuleType, state: source_types.Payload) -> bool:
+    if not source_provenance.is_real_module(module) or state.objects.get(name) is module:
         return False
     discovery = sys.modules.get("pivot.discovery")
     namespace = fingerprint.module_namespace(module)
@@ -1867,7 +1553,7 @@ def _needs_record(name: str, module: types.ModuleType, state: _Payload) -> bool:
     # exec installs __builtins__ before the body runs (module_from_spec lacks it on Python
     # 3.13.5); see test_only_an_unexecuted_exact_pivot_source_loader_is_deferred.
     return not (
-        _is_real_module(discovery)
+        source_provenance.is_real_module(discovery)
         and type(loader) is fingerprint.module_namespace(discovery).get("_ProjectSourceLoader")
         and "__builtins__" not in namespace
     )
@@ -1878,7 +1564,7 @@ def _claim_ignored_objects(ignored: list[tuple[str, types.ModuleType]]) -> None:
     for change in _update():
         state = change.state
         objects = state.objects
-        replaced = dict[str, _Loaded]()
+        replaced = dict[str, source_types.Loaded]()
         for name, module in ignored:
             if sys.modules.get(name) is not module or objects.get(name) is module:
                 continue
@@ -1922,7 +1608,7 @@ def _claim_ignored_objects(ignored: list[tuple[str, types.ModuleType]]) -> None:
         )
 
 
-def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> None:
+def _claim_object(name: str, module: types.ModuleType, *, transfer: source_types.Loaded) -> None:
     for change in _update():
         state = change.state
         if sys.modules.get(name) is not module or state.objects.get(name) is module:
@@ -1957,12 +1643,14 @@ def _claim_object(name: str, module: types.ModuleType, *, transfer: _Loaded) -> 
         )
 
 
-def _declarations(
-    module: types.ModuleType | None,
-) -> tuple[
+# The code objects and classes one run records, each by identity.
+type _CodesAndClasses = tuple[
     Mapping[int, weakref.ReferenceType[types.CodeType]],
     Mapping[int, weakref.ReferenceType[type]],
-]:
+]
+
+
+def _declarations(module: types.ModuleType | None) -> _CodesAndClasses:
     codes = dict[int, weakref.ReferenceType[types.CodeType]]()
     classes = dict[int, weakref.ReferenceType[type]]()
     if module is None:
@@ -1978,7 +1666,7 @@ def _declarations(
         seen.add(id(value))
         if type(value) is types.FunctionType:
             if value.__globals__ is namespace:
-                codes.update(_code_refs(value.__code__))
+                codes.update(source_compilation.code_refs(value.__code__))
             # Library wraps-decorators keep the user's function in metadata or a closure.
             pending.append(_DICT_GET(vars(value), "__wrapped__"))
             for cell in value.__closure__ or ():
@@ -2003,7 +1691,7 @@ def _declarations(
                     classes[id(value)] = weakref.ref(cast("type", value))
                 pending.extend(own.values())
         elif type(value) is types.CodeType:
-            codes.update(_code_refs(value))
+            codes.update(source_compilation.code_refs(value))
         elif type(value) is _LRU_CACHE_TYPE:
             pending.append(_DICT_GET(vars(value), "__wrapped__"))
         elif type(value) in (tuple, list, set, frozenset):
@@ -2080,19 +1768,19 @@ _EVIDENCE_STEPS = 4
 class _EvidenceRoots:
     """The run, marker and retirement roots one attempt changes; never published itself."""
 
-    runs: immutables.Map[str, _RunBucket]
+    runs: immutables.Map[str, source_types.RunBucket]
     code_ids: immutables.Map[int, None]
-    markers: immutables.Map[int, _ClassMarker]
+    markers: immutables.Map[int, source_types.ClassMarker]
     marker_files: immutables.Map[str, immutables.Map[int, None]]
-    slots: immutables.Map[int, _Slot]
-    positions: immutables.Map[_SlotKey, int]
+    slots: immutables.Map[int, source_types.Slot]
+    positions: immutables.Map[source_types.SlotKey, int]
     head: int
     tail: int
     serial: int
     budget: int = 0
 
 
-def _evidence_roots(state: _Payload) -> _EvidenceRoots:
+def _evidence_roots(state: source_types.Payload) -> _EvidenceRoots:
     return _EvidenceRoots(
         state.runs,
         state.code_ids,
@@ -2106,7 +1794,7 @@ def _evidence_roots(state: _Payload) -> _EvidenceRoots:
     )
 
 
-def _with_roots(state: _Payload, work: _EvidenceRoots) -> _Payload:
+def _with_roots(state: source_types.Payload, work: _EvidenceRoots) -> source_types.Payload:
     return dataclasses.replace(
         state,
         runs=work.runs,
@@ -2121,15 +1809,17 @@ def _with_roots(state: _Payload, work: _EvidenceRoots) -> _Payload:
     )
 
 
-def _enqueue(work: _EvidenceRoots, key: _SlotKey) -> None:
+def _enqueue(work: _EvidenceRoots, key: source_types.SlotKey) -> None:
     if key not in work.positions:
-        work.slots = work.slots.set(work.tail, _Slot(key))
+        work.slots = work.slots.set(work.tail, source_types.Slot(key))
         work.positions = work.positions.set(key, work.tail)
         work.tail += 1
 
 
 def _retire_recent(
-    work: _EvidenceRoots, state: _Payload, groups: tuple[tuple[_SlotKey, ...], ...]
+    work: _EvidenceRoots,
+    state: source_types.Payload,
+    groups: tuple[tuple[source_types.SlotKey, ...], ...],
 ) -> None:
     """Advance an owner's latest items where they wait in the queue, while budget remains."""
     for group in groups:
@@ -2148,7 +1838,7 @@ def _retire_recent(
                 work.slots = work.slots.set(position, kept)
 
 
-def _retire_oldest(work: _EvidenceRoots, state: _Payload) -> None:
+def _retire_oldest(work: _EvidenceRoots, state: source_types.Payload) -> None:
     """Advance each slot from the head once while budget remains: a kept item moves to the
     tail, and an empty slot a retired priority item left costs a step."""
     end = work.tail
@@ -2169,7 +1859,9 @@ def _retire_oldest(work: _EvidenceRoots, state: _Payload) -> None:
         work.tail += 1
 
 
-def _retire_one(work: _EvidenceRoots, state: _Payload, slot: _Slot) -> _Slot | None:
+def _retire_one(
+    work: _EvidenceRoots, state: source_types.Payload, slot: source_types.Slot
+) -> source_types.Slot | None:
     """Spend budget on one scheduled item: the slot that keeps it, or None once it is gone.
 
     A live marker or weak reference keeps its item. A run whose references all died becomes a
@@ -2202,7 +1894,7 @@ def _retire_one(work: _EvidenceRoots, state: _Payload, slot: _Slot) -> _Slot | N
     return slot if cursor == slot.cursor else slot._replace(cursor=cursor)
 
 
-def _keeps_bytes(state: _Payload, run: _Run) -> bool:
+def _keeps_bytes(state: source_types.Payload, run: source_types.Run) -> bool:
     """Whether a run whose code and classes died still proves its live owner's class lines."""
     owner = state.history.get(run.owner)
     if owner is None or owner.module is None:
@@ -2211,11 +1903,13 @@ def _keeps_bytes(state: _Payload, run: _Run) -> bool:
         owner.executions == 0 if run.initial else bool(run.shared_lines) and owner.executions == 1
     )
     module = owner.module() if proves else None
-    resident = None if module is None else _resident_owner(state, module)
+    resident = None if module is None else source_provenance.resident_owner(state, module)
     return resident is not None and resident.identity is run.owner
 
 
-def _tombstoned(bucket: _RunBucket, serial: int, run: _Run) -> _RunBucket:
+def _tombstoned(
+    bucket: source_types.RunBucket, serial: int, run: source_types.Run
+) -> source_types.RunBucket:
     """`bucket` with `run` replaced by a byte-free tombstone, or dropped beside an equal one."""
     key = (run.owner, run.loaded.digest, run.initial)
     compiled = bucket.compiled
@@ -2245,13 +1939,13 @@ def _tombstoned(bucket: _RunBucket, serial: int, run: _Run) -> _RunBucket:
     )
 
 
-def _index_marker(work: _EvidenceRoots, address: int, loaded: _Loaded) -> None:
+def _index_marker(work: _EvidenceRoots, address: int, loaded: source_types.Loaded) -> None:
     for name in dict.fromkeys((loaded.filename, loaded.path)):
         addresses = work.marker_files.get(name, immutables.Map[int, None]())
         work.marker_files = work.marker_files.set(name, addresses.set(address, None))
 
 
-def _unindex_marker(work: _EvidenceRoots, address: int, loaded: _Loaded) -> None:
+def _unindex_marker(work: _EvidenceRoots, address: int, loaded: source_types.Loaded) -> None:
     for name in dict.fromkeys((loaded.filename, loaded.path)):
         addresses = work.marker_files.get(name)
         if addresses is None or address not in addresses:
@@ -2262,11 +1956,11 @@ def _unindex_marker(work: _EvidenceRoots, address: int, loaded: _Loaded) -> None
         )
 
 
-def _indexed_bucket(runs: dict[int, _Run]) -> _RunBucket:
+def _indexed_bucket(runs: dict[int, source_types.Run]) -> source_types.RunBucket:
     """A bucket of the runs `prune` kept, its point indexes rebuilt from them."""
-    compiled = dict[tuple[Identity, int], int]()
-    declared = dict[_RunKey, int]()
-    tombstones = dict[_RunKey, int]()
+    compiled = dict[tuple[source_types.Identity, int], int]()
+    declared = dict[source_types.RunKey, int]()
+    tombstones = dict[source_types.RunKey, int]()
     for serial, run in runs.items():
         key = (run.owner, run.loaded.digest, run.initial)
         declared.setdefault(key, serial)
@@ -2274,17 +1968,20 @@ def _indexed_bucket(runs: dict[int, _Run]) -> _RunBucket:
             tombstones.setdefault(key, serial)
         elif run.root is not None and run.root in run.codes:
             compiled[run.owner, run.root] = serial
-    return _RunBucket(
-        immutables.Map[int, _Run](runs),
-        immutables.Map[tuple[Identity, int], int](compiled),
-        immutables.Map[_RunKey, int](declared),
-        immutables.Map[_RunKey, int](tombstones),
+    return source_types.RunBucket(
+        immutables.Map[int, source_types.Run](runs),
+        immutables.Map[tuple[source_types.Identity, int], int](compiled),
+        immutables.Map[source_types.RunKey, int](declared),
+        immutables.Map[source_types.RunKey, int](tombstones),
     )
 
 
 def _append_run(
-    work: _EvidenceRoots, run: _Run, files: tuple[str, ...], code: types.CodeType | None
-) -> tuple[_SlotKey, ...]:
+    work: _EvidenceRoots,
+    run: source_types.Run,
+    files: tuple[str, ...],
+    code: types.CodeType | None,
+) -> tuple[source_types.SlotKey, ...]:
     """Append `run` to each file's bucket that lacks it, and schedule its retirement there.
 
     A bucket holds a prepared run of `code` already when it holds the owner's run of that live
@@ -2297,11 +1994,11 @@ def _append_run(
             code_ids = code_ids.set(code_id, None)
     work.code_ids = code_ids
     key = (run.owner, run.loaded.digest, run.initial)
-    added = list[_SlotKey]()
+    added = list[source_types.SlotKey]()
     for file in files:
         bucket = work.runs.get(file)
         if bucket is None:
-            bucket = _RunBucket()
+            bucket = source_types.RunBucket()
         elif code is None:
             if key in bucket.declared:
                 continue
@@ -2319,9 +2016,11 @@ def _append_run(
             declared = declared.set(key, work.serial)
         work.runs = work.runs.set(
             file,
-            _RunBucket(bucket.runs.set(work.serial, run), compiled, declared, bucket.tombstones),
+            source_types.RunBucket(
+                bucket.runs.set(work.serial, run), compiled, declared, bucket.tombstones
+            ),
         )
-        slot: _SlotKey = (file, work.serial)
+        slot: source_types.SlotKey = (file, work.serial)
         _enqueue(work, slot)
         added.append(slot)
     if added:
@@ -2330,11 +2029,11 @@ def _append_run(
 
 
 def _register_markers(
-    work: _EvidenceRoots, prepared: PreparedCode, owner: Identity
-) -> tuple[_SlotKey, ...]:
+    work: _EvidenceRoots, prepared: source_compilation.PreparedCode, owner: source_types.Identity
+) -> tuple[source_types.SlotKey, ...]:
     """Record one shared entry per fresh class marker, indexed by the files it was compiled from,
     and schedule the retirement of each entry it adds."""
-    added = list[_SlotKey]()
+    added = list[source_types.SlotKey]()
     for constant in prepared.markers:
         address = id(constant.marker)
         held = work.markers.get(address)
@@ -2344,21 +2043,22 @@ def _register_markers(
         if held is not None:
             _unindex_marker(work, address, held.loaded)
         work.markers = work.markers.set(
-            address, _ClassMarker(constant.marker, prepared.loaded, owner, constant.original)
+            address,
+            source_types.ClassMarker(constant.marker, prepared.loaded, owner, constant.original),
         )
         _index_marker(work, address, prepared.loaded)
-        slot: _SlotKey = (None, address)
+        slot: source_types.SlotKey = (None, address)
         _enqueue(work, slot)
         added.append(slot)
     return tuple(added)
 
 
 def _claim(
-    loaded: _Loaded,
+    loaded: source_types.Loaded,
     module: types.ModuleType | None,
     *,
     kind: _ClaimKind,
-    prepared: PreparedCode | None = None,
+    prepared: source_compilation.PreparedCode | None = None,
 ) -> bool:
     """Prepare and publish a complete claim, rebasing after callbacks or another writer."""
     name = loaded.module
@@ -2375,17 +2075,30 @@ def _claim(
             )
         except (SyntaxError, ValueError, UnicodeDecodeError):
             pass
-    claim = Identity()
+    claim = source_types.Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
     recorded_files = {loaded.filename, str(pathlib.Path(loaded.filename).absolute()), loaded.path}
     run_files = tuple(dict.fromkeys((loaded.filename, loaded.path)))
-    refs: _Evidence = ()
-    marker_lines = frozenset[int]()
+    # One run records a prepared compilation's final code and class markers, or the declarations
+    # of the module's namespace. It is built once the retry selects its owner.
+    evidence: _CodesAndClasses | None = declarations
+    run_loaded = loaded
+    run_lines = class_lines
+    shared_lines = frozenset[int]()
+    initial = policy.verifies
+    code: types.CodeType | None = None
     if prepared is not None:
-        refs = (*prepared.codes.values(),)
-        marker_lines = frozenset(item.original for item in prepared.markers)
-    elif declarations is not None:
-        refs = (*declarations[0].values(), *declarations[1].values())
+        evidence = (prepared.codes, _mapping(dict[int, weakref.ReferenceType[type]]()))
+        run_loaded = prepared.loaded
+        run_lines = frozenset(item.original for item in prepared.markers)
+        shared_lines = prepared.shared_lines
+        initial = False
+        code = prepared.code
+    run_codes: Mapping[int, weakref.ReferenceType[types.CodeType]] = _empty_map()
+    run_classes: Mapping[int, weakref.ReferenceType[type]] = _empty_map()
+    if evidence is not None:
+        run_codes, run_classes = evidence
+    refs: source_types.Evidence = (*run_codes.values(), *run_classes.values())
     # The retirement work a claim may add for its owner's earlier items grows with what it records.
     extra = _EVIDENCE_STEPS * (len(refs) + (0 if prepared is None else len(prepared.markers)))
     for change in _update():
@@ -2406,7 +2119,11 @@ def _claim(
             module = active.module()
         else:
             handle, active = None, None
-            owner = _owner_for(state, module) if module is not None else _Owner(Identity())
+            owner = (
+                _owner_for(state, module)
+                if module is not None
+                else source_types.Owner(source_types.Identity())
+            )
         if kind is _ClaimKind.VERIFICATION and (
             module is None or resident is not module or owner.executions != 0 or owner.verified
         ):
@@ -2450,35 +2167,27 @@ def _claim(
         updates["history"] = state.history.set(owner.identity, owner)
         updates["repeated_files"] = _record_reexecuted_files(state, owner)
         roots = _evidence_roots(state)
-        added: tuple[_SlotKey, ...] = ()
-        if prepared is not None:
-            run = _Run(
-                prepared.loaded,
+        added: tuple[source_types.SlotKey, ...] = ()
+        # Declarations are recorded for an owner's first execution only; prepared code, always.
+        if evidence is not None and (prepared is not None or owner.executions <= 1):
+            run = source_types.Run(
+                run_loaded,
                 owner.identity,
-                prepared.codes,
-                _empty_map(),
+                run_codes,
+                run_classes,
+                initial=initial,
                 namespace_id=None if module is None else id(fingerprint.module_namespace(module)),
-                lines=marker_lines,
-                shared_lines=prepared.shared_lines,
+                lines=run_lines,
+                shared_lines=shared_lines,
                 refs=refs,
-                root=id(prepared.code),
+                root=None if code is None else id(code),
             )
-            added = _append_run(roots, run, run_files, prepared.code)
-            added += _register_markers(roots, prepared, owner.identity)
-        elif declarations is not None and owner.executions <= 1:
-            run = _Run(
-                loaded,
-                owner.identity,
-                *declarations,
-                initial=policy.verifies,
-                namespace_id=None if module is None else id(fingerprint.module_namespace(module)),
-                lines=class_lines,
-                refs=refs,
-            )
-            added = _append_run(roots, run, run_files, None)
+            added = _append_run(roots, run, run_files, code)
+            if prepared is not None:
+                added += _register_markers(roots, prepared, owner.identity)
         # Escaped code can outlive its module's name; never overwrite the replacement's claim.
         if policy.writes_bulk and (
-            module is None or resident is module or not _is_real_module(resident)
+            module is None or resident is module or not source_provenance.is_real_module(resident)
         ):
             aliases = state.by_file
             pins = state.pins
@@ -2530,64 +2239,20 @@ def _claim(
     return True
 
 
-_bulk_cache: tuple[Mapping[str, _Loaded], Mapping[str, str]] | None = None
+_bulk_cache: tuple[Mapping[str, source_types.Loaded], Mapping[str, str]] | None = None
 _bulk_token_cache: tuple[Mapping[str, str], str] | None = None
 
 
-def _digests(state: _Payload) -> Mapping[str, str]:
+def _digests(state: source_types.Payload) -> Mapping[str, str]:
     global _bulk_cache
     cached = _bulk_cache
     if cached is not None and cached[0] is state.by_module:
         return cached[1]
-    records = _mapping({name: _record_text(loaded) for name, loaded in state.by_module.items()})
+    records = _mapping(
+        {name: source_provenance.record_text(loaded) for name, loaded in state.by_module.items()}
+    )
     _bulk_cache = state.by_module, records
     return records
-
-
-def _witness_valid(state: _Payload, witness: SourceWitness) -> bool:
-    if witness.loaded.digest is None:
-        return False
-    if witness.owner is None:
-        return True
-    owner = state.history.get(witness.owner)
-    return (
-        owner is not None
-        and not owner.poisoned
-        and not owner.failed
-        and not owner.unreadable
-        and (not witness.initial or owner.executions == 0)
-    )
-
-
-def _unknown(filename: str, name: str) -> SourceWitness:
-    return SourceWitness(
-        _Loaded(filename, os.path.realpath(filename), name, None, None, _UNKNOWN_SOURCE), None
-    )
-
-
-def _accepted(
-    state: _Payload,
-    loaded: _Loaded,
-    owner: Identity,
-    *,
-    initial: bool = False,
-) -> SourceWitness:
-    witness = SourceWitness(loaded, owner, initial)
-    if _witness_valid(state, witness):
-        return witness
-    current = state.by_module.get(loaded.module)
-    reason = current.reason if current is not None and current.digest is None else None
-    return SourceWitness(
-        loaded._replace(data=None, digest=None, reason=reason or _UNKNOWN_SOURCE), owner, initial
-    )
-
-
-def original_constant(value: object) -> object:
-    """Remove source markers from the constant graph used by the existing code hash."""
-    if type(value) is not int:
-        return value
-    entry = _snapshot().markers.get(id(value))
-    return entry.original if entry is not None and entry.marker is value else value
 
 
 def _unbound(subject: object) -> object:
@@ -2613,52 +2278,22 @@ def source_target(subject: Any, *, follow_wrapped: bool = True) -> Any:
     return _unbound(subject)
 
 
-def _source_request(subject: object, *, follow_wrapped: bool) -> _SourceRequest:
+def _source_request(subject: object, *, follow_wrapped: bool) -> source_provenance.SourceRequest:
     subject = source_target(subject, follow_wrapped=follow_wrapped)
     if type(subject) is types.FunctionType:
-        return _SourceRequest(subject.__code__, subject.__globals__)
+        return source_provenance.SourceRequest(subject.__code__, subject.__globals__)
     if type(subject) is types.CodeType:
-        return _SourceRequest(subject, None)
+        return source_provenance.SourceRequest(subject, None)
     raise TypeError("object has no Python code")
-
-
-def _class_witness(cls: type, state: _Payload) -> SourceWitness | None:
-    namespace = fingerprint.class_namespace(cls)
-    if "__firstlineno__" not in namespace:
-        return None
-    marker = namespace["__firstlineno__"]
-    entry = state.markers.get(id(marker))
-    if type(marker) is int and entry is not None and entry.marker is marker:
-        return _accepted(state, entry.loaded, entry.owner)._replace(
-            kind=_WitnessKind.MARKER, line=entry.original
-        )
-    raw_name = namespace.get("__module__")
-    module = sys.modules.get(raw_name) if type(raw_name) is str else None
-    if type(marker) is int and _is_real_module(module):
-        owner = _resident_owner(state, module)
-        if owner is not None:
-            candidates = {
-                (run.owner, run.loaded.digest): run
-                for group in state.runs.values()
-                for run in group
-                if run.owner is owner.identity and marker in _class_lines(run, owner)
-            }
-            if len(candidates) == 1:
-                run = next(iter(candidates.values()))
-                return _accepted(state, run.loaded, run.owner, initial=run.initial)._replace(
-                    kind=_WitnessKind.INITIAL_CLASS if run.initial else _WitnessKind.SHARED_CLASS,
-                    line=marker,
-                )
-    return None
 
 
 def has_module_origin(filename: str) -> bool:
     """Whether a recorded or resident module names this locator, without authorizing its text."""
-    return _has_module_origin(filename, _snapshot(), None)
+    return _has_module_origin(filename, snapshot(), None)
 
 
 def _has_module_origin(
-    filename: str, state: _Payload, modules: Mapping[str, object] | None
+    filename: str, state: source_types.Payload, modules: Mapping[str, object] | None
 ) -> bool:
     abs_filename = os.path.abspath(filename)
     if filename in state.origins or abs_filename in state.origins:
@@ -2699,8 +2334,8 @@ def _has_module_origin(
 
 
 def _no_source_file(
-    request: _SourceRequest,
-    state: _Payload,
+    request: source_provenance.SourceRequest,
+    state: source_types.Payload,
     modules: Mapping[str, object] | None,
     *,
     origin: OriginRead | None = None,
@@ -2723,12 +2358,14 @@ def _no_source_file(
     return not _has_module_origin(filename, state, modules)
 
 
-def source_witness(obj: object, *, request: _SourceRequest | None = None) -> SourceWitness | None:
+def source_witness(
+    obj: object, *, request: source_provenance.SourceRequest | None = None
+) -> source_provenance.SourceWitness | None:
     """Select code identity and actual globals before considering a source locator."""
     return _source_witness(obj, request=request)[0]
 
 
-def observe_source(obj: object) -> SourceObservation:
+def observe_source(obj: object) -> source_provenance.SourceObservation:
     """Read one source decision and its weak check without repeating source-free admission."""
     witness, admission = _source_witness(obj)
     check = source_check(obj, witness, admission=admission)
@@ -2737,12 +2374,12 @@ def observe_source(obj: object) -> SourceObservation:
         if check is not None
         else (validation_token(obj, witness) if admission is None else admission)
     )
-    return SourceObservation(witness, check, token)
+    return source_provenance.SourceObservation(witness, check, token)
 
 
 def _source_witness(
-    obj: object, *, request: _SourceRequest | None = None
-) -> tuple[SourceWitness | None, str | None]:
+    obj: object, *, request: source_provenance.SourceRequest | None = None
+) -> tuple[source_provenance.SourceWitness | None, str | None]:
     obj = _unbound(obj)
     if not issubclass(type(obj), (type, types.ModuleType)) and _python_code(obj) is None:
         seen = set[int]()
@@ -2753,42 +2390,26 @@ def _source_witness(
             obj = _unbound(inspect.getattr_static(obj, "__wrapped__", None))
             if obj is None:
                 return None, None
-    state = _snapshot()
+    state = snapshot()
     if issubclass(type(obj), type):
         return _class_source_witness(cast("type", obj), state), None
-    if _is_real_module(obj):
+    if source_provenance.is_real_module(obj):
         module_name = _DICT_GET(fingerprint.module_namespace(obj), "__name__")
         loaded = state.by_module.get(module_name) if type(module_name) is str else None
-        return (None if loaded is None else SourceWitness(loaded, None)), None
+        return (None if loaded is None else source_provenance.SourceWitness(loaded, None)), None
     request = request if request is not None else _source_request(obj, follow_wrapped=False)
+    witness = source_provenance.code_witness(state, request)
+    if witness is not None:
+        return witness, None
     filename = request.code.co_filename
-    # `state.code_ids` is a superset of the code identities in `state.runs`: a miss matches no run.
-    if id(request.code) in state.code_ids:
-        path = filename if filename in state.runs else os.path.realpath(filename)
-        # A bucket keeps no order: the lowest serial is the earliest run recorded with this code.
-        earliest: tuple[int, _Run] | None = None
-        if (bucket := state.runs.get(path)) is not None:
-            for serial, run in bucket.runs.items():
-                reference = run.codes.get(id(request.code))
-                if (
-                    reference is not None
-                    and reference() is request.code
-                    and (
-                        request.namespace is None
-                        or run.namespace_id is None
-                        or run.namespace_id == id(request.namespace)
-                    )
-                    and (earliest is None or serial < earliest[0])
-                ):
-                    earliest = serial, run
-        if earliest is not None:
-            run = earliest[1]
-            return _accepted(state, run.loaded, run.owner, initial=run.initial), None
     raw_name = None if request.namespace is None else _DICT_GET(request.namespace, "__name__")
     name = raw_name if type(raw_name) is str else "<unknown>"
     candidate = sys.modules.get(raw_name) if type(raw_name) is str else None
     modules: dict[str, object] | None = None
-    if _is_real_module(candidate) and fingerprint.module_namespace(candidate) is request.namespace:
+    if (
+        source_provenance.is_real_module(candidate)
+        and fingerprint.module_namespace(candidate) is request.namespace
+    ):
         module = candidate
     else:
         modules = cast("dict[str, object]", sys.modules.copy())
@@ -2796,7 +2417,7 @@ def _source_witness(
             (
                 value
                 for value in modules.values()
-                if _is_real_module(value)
+                if source_provenance.is_real_module(value)
                 and fingerprint.module_namespace(value) is request.namespace
             ),
             None,
@@ -2816,33 +2437,38 @@ def _source_witness(
             return _source_witness(obj, request=request)
         current = state.by_module.get(name)
         if current is not None and current.digest is None:
-            return SourceWitness(current, None), None
+            return source_provenance.SourceWitness(current, None), None
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
     if _no_source_file(request, state, modules, origin=origin):
         tag, value = _origin_token(origin)
-        return None, f"N\x00{_WitnessKind.NO_FILE}\x00{tag}\x00{'' if value is None else value}"
-    return _unknown(filename, name), None
+        no_file = source_provenance.WitnessKind.NO_FILE
+        return None, f"N\x00{no_file}\x00{tag}\x00{'' if value is None else value}"
+    return source_provenance.unknown(filename, name), None
 
 
-def _class_source_witness(cls: type, state: _Payload) -> SourceWitness | None:
+def _class_source_witness(
+    cls: type, state: source_types.Payload
+) -> source_provenance.SourceWitness | None:
     namespace = fingerprint.class_namespace(cls)
     if "__firstlineno__" not in namespace:
         return None
-    witness = _class_witness(cls, state)
+    witness = source_provenance.class_witness(cls, state, sys.modules)
     if witness is not None:
         return witness
     name = namespace.get("__module__")
     module = sys.modules.get(name) if type(name) is str else None
     # A real user marker wins over metadata copied or changed to name a library.
-    if module is not None and (not _is_real_module(module) or not fingerprint.is_user_code(module)):
+    if module is not None and (
+        not source_provenance.is_real_module(module) or not fingerprint.is_user_code(module)
+    ):
         return None
-    if _is_real_module(module) and _verify_initial_source(module, state):
-        witness = _class_witness(cls, _snapshot())
+    if source_provenance.is_real_module(module) and _verify_initial_source(module, state):
+        witness = source_provenance.class_witness(cls, snapshot(), sys.modules)
         if witness is not None:
             return witness
     fallback_name = name if type(name) is str else "<unknown>"
-    filename = _module_file(module) if _is_real_module(module) else None
-    return _unknown(filename or "", fallback_name)
+    filename = _module_file(module) if source_provenance.is_real_module(module) else None
+    return source_provenance.unknown(filename or "", fallback_name)
 
 
 def _library_code(module: types.ModuleType, name: str, code: types.CodeType) -> bool:
@@ -2871,8 +2497,8 @@ def _library_code(module: types.ModuleType, name: str, code: types.CodeType) -> 
     )
 
 
-def _verify_initial_source(module: types.ModuleType, state: _Payload) -> bool:
-    owner = _resident_owner(state, module)
+def _verify_initial_source(module: types.ModuleType, state: source_types.Payload) -> bool:
+    owner = source_provenance.resident_owner(state, module)
     source_file = _module_file(module)
     if owner is not None and (owner.executions != 0 or owner.verified) or not source_file:
         return False
@@ -2892,17 +2518,7 @@ def _verify_initial_source(module: types.ModuleType, state: _Payload) -> bool:
     )
 
 
-def merge_witness(selection: dict[str, SourceWitness], witness: SourceWitness) -> None:
-    """Preserve mixed-source conflicts instead of accepting the first source."""
-    name = witness.loaded.module
-    previous = selection.get(name)
-    if previous is None:
-        selection[name] = witness
-    elif _record_text(previous.loaded) != _record_text(witness.loaded):
-        selection[name] = _unknown(witness.loaded.filename, name)
-
-
-def validation_token(obj: object, witness: SourceWitness | None) -> str:
+def validation_token(obj: object, witness: source_provenance.SourceWitness | None) -> str:
     """Portable source-admission outcome, separate from the semantic code hash."""
     if witness is not None:
         location = (
@@ -2910,20 +2526,24 @@ def validation_token(obj: object, witness: SourceWitness | None) -> str:
             if isinstance(obj, type)
             else None
         )
-        line = location if type(location) in (str, int, type(None)) else _WitnessKind.INVALID
-        text = _witness_text(_snapshot(), witness)
+        line = (
+            location
+            if type(location) in (str, int, type(None))
+            else source_provenance.WitnessKind.INVALID
+        )
+        text = source_provenance.witness_text(snapshot(), witness)
         line_token = "none" if line is None else f"{type(line).__name__}:{line}"
         return f"W\x00{witness.kind}\x00{len(text)}:{text}\x00{line_token}"
     if isinstance(obj, type):
-        return _WitnessKind.STRUCTURAL
+        return source_provenance.WitnessKind.STRUCTURAL
     if _python_code(obj) is None:
-        return _WitnessKind.NON_CODE
+        return source_provenance.WitnessKind.NON_CODE
     request = _source_request(obj, follow_wrapped=False)
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
     kind = (
-        _WitnessKind.NO_FILE
-        if _no_source_file(request, _snapshot(), None, origin=origin)
-        else _WitnessKind.LIBRARY
+        source_provenance.WitnessKind.NO_FILE
+        if _no_source_file(request, snapshot(), None, origin=origin)
+        else source_provenance.WitnessKind.LIBRARY
     )
     tag, value = _origin_token(origin)
     return f"N\x00{kind}\x00{tag}\x00{'' if value is None else value}"
@@ -2942,15 +2562,15 @@ def _origin_token(origin: OriginRead | None) -> tuple[str, str | None]:
 
 
 def source_check(
-    obj: object, witness: SourceWitness | None, *, admission: str | None = None
-) -> SourceCheck | None:
+    obj: object, witness: source_provenance.SourceWitness | None, *, admission: str | None = None
+) -> source_provenance.SourceCheck | None:
     obj = _unbound(obj)
     if not isinstance(obj, type) and type(obj) not in (types.FunctionType, types.CodeType):
         return None
     if isinstance(obj, type) and "__firstlineno__" not in fingerprint.class_namespace(obj):
         return None
     code = _python_code(obj)
-    return SourceCheck(
+    return source_provenance.SourceCheck(
         weakref.ref(obj),
         None if code is None else weakref.ref(code),
         id(obj.__globals__) if type(obj) is types.FunctionType else None,
@@ -2958,7 +2578,7 @@ def source_check(
     )
 
 
-def checks_current(checks: Mapping[int, SourceCheck]) -> bool:
+def checks_current(checks: Mapping[int, source_provenance.SourceCheck]) -> bool:
     """Recheck live code, actual globals and raw metadata without keeping their owners alive."""
     for check in checks.values():
         obj = check.subject()
@@ -2977,30 +2597,7 @@ def checks_current(checks: Mapping[int, SourceCheck]) -> bool:
     return True
 
 
-def source_descriptions(selection: Mapping[str, SourceWitness]) -> dict[str, str]:
-    """Serialize selection metadata without process-local identities."""
-    state = _snapshot()
-    return {name: _witness_text(state, witness) for name, witness in selection.items()}
-
-
-def unreadable_modules(selection: Mapping[str, SourceWitness]) -> set[str]:
-    """The selected modules whose current authority cannot certify their source."""
-    state = _snapshot()
-    return {name for name, witness in selection.items() if not _witness_valid(state, witness)}
-
-
-def _witness_text(state: _Payload, witness: SourceWitness) -> str:
-    loaded = witness.loaded
-    if not _witness_valid(state, witness):
-        current = state.by_module.get(loaded.module)
-        reason = loaded.reason
-        if reason in (None, _UNKNOWN_SOURCE) and current is not None and current.digest is None:
-            reason = current.reason
-        loaded = loaded._replace(data=None, digest=None, reason=reason or _UNKNOWN_SOURCE)
-    return _record_text(loaded)
-
-
-def _pin(loaded: _Loaded, lines: tuple[str, ...]) -> None:
+def _pin(loaded: source_types.Loaded, lines: tuple[str, ...]) -> None:
     for change in _update():
         state = change.state
         if state.by_file.get(loaded.filename) is not loaded:
@@ -3023,30 +2620,23 @@ def _pin(loaded: _Loaded, lines: tuple[str, ...]) -> None:
         change.candidate = dataclasses.replace(state, pins=state.pins.set(loaded.filename, entry))
 
 
-def _reconcile_pins(previous: immutables.Map[str, _PinEntry], filenames: Iterable[str]) -> None:
+def _reconcile_pins(
+    previous: immutables.Map[str, source_types.PinEntry], filenames: Iterable[str]
+) -> None:
     """Give each of `filenames` its latest desired `linecache` pin, or remove the pin `previous`
     owned there, rechecking after each write: a finalizer it runs can publish another pin."""
     for filename in filenames:
         owned = previous.get(filename)
         while True:
-            desired = _snapshot().pins.get(filename)
+            desired = snapshot().pins.get(filename)
             if desired is not None:
                 if linecache.cache.get(filename) is not desired:
                     linecache.cache[filename] = desired
                 owned = desired
             elif owned is not None and linecache.cache.get(filename) is owned:
                 del linecache.cache[filename]
-            if _snapshot().pins.get(filename) is desired:
+            if snapshot().pins.get(filename) is desired:
                 break
-
-
-def _hash(data: bytes) -> str:
-    return xxhash.xxh64(data).hexdigest()
-
-
-def _record_text(loaded: _Loaded) -> str:
-    text = f"{loaded.path}\0{loaded.digest or ''}"
-    return text if loaded.reason is None else f"{text}\0{loaded.reason}"
 
 
 def _record_fields(text: str) -> tuple[str, str, str]:
@@ -3122,16 +2712,16 @@ def _record_initial_source(
     kind: _ClaimKind = _ClaimKind.VERIFICATION,
 ) -> bool:
     """Publish accepted initial bytes, never authorizing a later execution."""
-    owner = _resident_owner(_snapshot(), module)
+    owner = source_provenance.resident_owner(snapshot(), module)
     if owner is not None and (owner.verified or owner.executions > 0):
         return False
     return _claim(
-        _Loaded(
+        source_types.Loaded(
             filename,
             os.path.realpath(filename),
             fingerprint.module_namespace(module)["__name__"],
             data,
-            _hash(data),
+            source_compilation.digest_of(data),
         ),
         module,
         kind=kind,
@@ -3256,7 +2846,7 @@ def _token_of(records: Mapping[str, str]) -> str:
     cached = _bulk_token_cache
     if cached is not None and cached[0] is records:
         return cached[1]
-    token = _hash(json.dumps(sorted(records.items())).encode())
+    token = source_compilation.digest_of(json.dumps(sorted(records.items())).encode())
     bulk = _bulk_cache
     if bulk is not None and records is bulk[1]:
         _bulk_token_cache = records, token

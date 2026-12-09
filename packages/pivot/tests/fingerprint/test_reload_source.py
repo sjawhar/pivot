@@ -55,6 +55,8 @@ from pivot.types import LockData, OutputMessage, StageResult, StageStatus
 if TYPE_CHECKING:
     import multiprocessing as mp
 
+    from pivot import source_provenance
+
 # Opt out of package-wide test-module bootstrap: these regressions build fresh projects and
 # isolate loaded-source state to exercise real loaders and unknown-code failure paths.
 _PIVOT_SOURCE_ISOLATION = True
@@ -2963,7 +2965,7 @@ def test_repeated_import_sessions_over_preimported_module_keep_row9_class_readab
 
     assert loaded_source.getsource(module.Worker) == source.decode()
     # The required bound: repeated sessions add no duplicate initial run for one owner.
-    runs = loaded_source._snapshot().runs[str(path.resolve())]
+    runs = loaded_source.snapshot().runs[str(path.resolve())]
     assert len(runs) == 1
     stage = _helper_stage(
         same_stat_project,
@@ -3463,7 +3465,7 @@ class _ReloadAfterSourceChecks:
     def __init__(
         self,
         check: collections.abc.Callable[
-            [collections.abc.Mapping[int, loaded_source.SourceCheck]], bool
+            [collections.abc.Mapping[int, source_provenance.SourceCheck]], bool
         ],
         helper: _Route,
         module: types.ModuleType,
@@ -3473,7 +3475,7 @@ class _ReloadAfterSourceChecks:
         self.module = module
         self.published = False
 
-    def __call__(self, checks: collections.abc.Mapping[int, loaded_source.SourceCheck]) -> bool:
+    def __call__(self, checks: collections.abc.Mapping[int, source_provenance.SourceCheck]) -> bool:
         current = self.check(checks)
         if current and not self.published:
             self.published = True
@@ -3536,7 +3538,7 @@ def test_prune_reclaims_dead_reloaded_class_sources_without_forgetting_their_ori
         helper.reload(module, monkeypatch)
         gc.collect()
         loaded_source.prune()
-        runs = loaded_source._snapshot().runs[str(helper.path.resolve())]
+        runs = loaded_source.snapshot().runs[str(helper.path.resolve())]
         assert {run.loaded.data for run in runs} == {initial, current}
         assert sum(len(run.loaded.data or b"") for run in runs) == len(initial) + len(current)
         assert loaded_source.getsource(kept_code) == "def value():\n    return 100\n"
@@ -3545,7 +3547,7 @@ def test_prune_reclaims_dead_reloaded_class_sources_without_forgetting_their_ori
     del kept_code
     gc.collect()
     loaded_source.prune()
-    runs = loaded_source._snapshot().runs[str(helper.path.resolve())]
+    runs = loaded_source.snapshot().runs[str(helper.path.resolve())]
     assert {run.loaded.data for run in runs} == {current}
     assert loaded_source.getsource(kept_class) == "class Worker:\n    MARK = 100\n"
     released = (
@@ -3565,11 +3567,11 @@ def test_prune_reclaims_dead_reloaded_class_sources_without_forgetting_their_ori
     # Publish removal of the payload's strong module ownership before collecting its classes
     # and function/globals cycles. A collection while that ownership exists proves no death.
     loaded_source.prune()
-    assert helper.name not in loaded_source._snapshot().objects
+    assert helper.name not in loaded_source.snapshot().objects
     gc.collect()
     assert all(reference() is None for reference in released)
     loaded_source.prune()
-    assert str(helper.path.resolve()) not in loaded_source._snapshot().runs
+    assert str(helper.path.resolve()) not in loaded_source.snapshot().runs
     unknown: dict[str, Any] = {"__name__": helper.name}
     exec(compile(_OLD, str(helper.path), "exec"), unknown)
     witness = loaded_source.source_witness(unknown["value"])
@@ -3599,7 +3601,7 @@ def test_prune_bounds_source_bytes_when_only_the_latest_class_remains_alive(
         loaded_source.prune()
     assert module.Worker.VALUE == "version-24"
     assert all(reference() is None for reference in retired)
-    runs = loaded_source._snapshot().runs.get(str(helper.path.resolve()), ())
+    runs = loaded_source.snapshot().runs.get(str(helper.path.resolve()), ())
     assert sum(len(run.loaded.data or b"") for run in runs) <= len(current)
     assert loaded_source.getsource(module.Worker) == "class Worker:\n    VALUE = 'version-24'\n"
 
@@ -3613,7 +3615,7 @@ def test_prune_reclaims_dead_fresh_modules_shared_slot_sources(
     helper.write(current)
     module = helper.load(monkeypatch)
     retired = list[tuple[weakref.ReferenceType[types.ModuleType], weakref.ReferenceType[type]]]()
-    runs = loaded_source._snapshot().runs[str(helper.path.resolve())]
+    runs = loaded_source.snapshot().runs[str(helper.path.resolve())]
     for version in range(1, 25):
         assert vars(module.Worker)["__firstlineno__"] is int("1")
         assert loaded_source.getsource(module.Worker) == current.decode().split("#")[0]
@@ -3628,18 +3630,18 @@ def test_prune_reclaims_dead_fresh_modules_shared_slot_sources(
         gc.collect()
         assert all(owner() is None and cls() is None for owner, cls in retired)
         loaded_source.prune()
-        runs = loaded_source._snapshot().runs[str(helper.path.resolve())]
+        runs = loaded_source.snapshot().runs[str(helper.path.resolve())]
         assert {run.loaded.data for run in runs} == {current}
         assert sum(len(run.loaded.data or b"") for run in runs) == len(current)
     released = weakref.ref(module), weakref.ref(module.Worker)
     sys.modules.pop(helper.name)
     del module, runs
     loaded_source.prune()
-    assert helper.name not in loaded_source._snapshot().objects
+    assert helper.name not in loaded_source.snapshot().objects
     gc.collect()
     assert all(reference() is None for reference in released)
     loaded_source.prune()
-    snapshot = loaded_source._snapshot()
+    snapshot = loaded_source.snapshot()
     assert str(helper.path.resolve()) not in snapshot.runs
     assert str(helper.path.resolve()) in snapshot.origins
     assert not snapshot.history
