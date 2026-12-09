@@ -425,7 +425,13 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
         _active_source_map.reset(sources_token)
     if not merge:
         return
-    if evidence.current():
+    # The enclosing until_current checks revision, all merged checks, files and invalid before
+    # returning or caching. Revision changes and merge conflicts invalidate its attempt now.
+    if (
+        not evidence.invalid
+        and loaded_source.source_revision() is evidence.revision
+        and (_source_checks.get() is not None or evidence.current())
+    ):
         _merge_evidence(evidence, prefix=prefix)
         return
     # A stale nested attempt still invalidates the enclosing retry owner's attempt.
@@ -998,7 +1004,13 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     """Validate replay locally; a failed candidate cannot affect the uncached walk."""
     with source_evidence(merge=False) as evidence:
         result = _read_manifest_cache(stage_name, func)
-    if result is None or not evidence.current():
+    if result is None:
+        return None
+    # The enclosing retry owner validates merged checks and files before returning or caching.
+    if _source_checks.get() is not None:
+        if evidence.invalid or loaded_source.source_revision() is not evidence.revision:
+            return None
+    elif not evidence.current():
         return None
     _merge_evidence(evidence)
     return result
@@ -3537,6 +3549,8 @@ def _is_user_class(cls: type[Any]) -> bool:
     # Assigning __module__ removes __firstlineno__ in CPython. Its real functions retain their
     # own globals and provenance even after that assignment removes the class marker.
     for klass in _class_mro(cls):
+        if klass is object:
+            continue
         for label, raw in _class_namespace(klass).items():
             # `_class_member_parts` returns a member of an exact type in the table unchanged, and
             # none of the forms tested below takes it, so skipping it keeps every verdict.
@@ -3544,7 +3558,10 @@ def _is_user_class(cls: type[Any]) -> bool:
             if id(raw_type) in _CODE_FREE_MEMBER_TYPE_IDS:
                 continue
             if raw_type is types.FunctionType:
-                if is_user_code(raw) or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
+                cached = _is_user_code_cache.get(raw)
+                if cached is None:
+                    cached = is_user_code(raw)
+                if cached or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
                     return True
                 continue
             for _, member in _class_member_parts(label, raw):

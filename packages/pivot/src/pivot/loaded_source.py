@@ -2430,7 +2430,8 @@ def _source_witness(
             return SourceWitness(current, None), None
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
     if _no_source_file(request, state, modules, origin=origin):
-        return None, json.dumps([_WitnessKind.NO_FILE, _origin_token(origin)])
+        tag, value = _origin_token(origin)
+        return None, f"N\x00{_WitnessKind.NO_FILE}\x00{tag}\x00{'' if value is None else value}"
     return _unknown(filename, name), None
 
 
@@ -2521,21 +2522,22 @@ def validation_token(obj: object, witness: SourceWitness | None) -> str:
             else None
         )
         line = location if type(location) in (str, int, type(None)) else _WitnessKind.INVALID
-        return json.dumps([witness.kind, _witness_text(_snapshot(), witness), line])
+        text = _witness_text(_snapshot(), witness)
+        line_token = "none" if line is None else f"{type(line).__name__}:{line}"
+        return f"W\x00{witness.kind}\x00{len(text)}:{text}\x00{line_token}"
     if isinstance(obj, type):
         return _WitnessKind.STRUCTURAL
     if _python_code(obj) is None:
         return _WitnessKind.NON_CODE
     request = _source_request(obj, follow_wrapped=False)
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
-    return json.dumps(
-        [
-            _WitnessKind.NO_FILE
-            if _no_source_file(request, _snapshot(), None, origin=origin)
-            else _WitnessKind.LIBRARY,
-            _origin_token(origin),
-        ]
+    kind = (
+        _WitnessKind.NO_FILE
+        if _no_source_file(request, _snapshot(), None, origin=origin)
+        else _WitnessKind.LIBRARY
     )
+    tag, value = _origin_token(origin)
+    return f"N\x00{kind}\x00{tag}\x00{'' if value is None else value}"
 
 
 def _origin_token(origin: OriginRead | None) -> tuple[str, str | None]:
