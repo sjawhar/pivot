@@ -2203,7 +2203,6 @@ def _claim(
         updates["repeated_files"] = _record_reexecuted_files(state, owner)
         roots = _evidence_roots(state)
         added: tuple[source_types.SlotKey, ...] = ()
-        # Declarations are recorded for an owner's first execution only; prepared code, always.
         if evidence is not None and (prepared is not None or owner.executions <= 1):
             run = source_types.Run(
                 run_loaded,
@@ -2638,6 +2637,8 @@ def _pin(loaded: source_types.Loaded, lines: tuple[str, ...]) -> None:
         if state.by_file.get(loaded.filename) is not loaded:
             return
         previous = state.pins.get(loaded.filename)
+        # The pinned list is the one `linecache` holds, so another thread can extend it while
+        # `all` compares the common prefix: its length is read again after the comparison.
         if (
             previous is not None
             and len(previous[2]) == len(lines)

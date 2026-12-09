@@ -197,7 +197,7 @@ _NO_FINGERPRINT_PIPELINE = (
 def test_a_no_fingerprint_stage_whose_declared_module_ran_twice_runs_on_every_repro(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 23's cost: `pipeline.py` runs `reload_helper`'s module object twice in every process,
+    """`pipeline.py` runs `reload_helper`'s module object twice in every process,
     so Pivot cannot show that the code of `reload_helper.py` the stage runs is its record's. Each
     repro takes the native unreadable-source path for that file and runs the stage, also with
     nothing changed, and its lock records the same marked manifest."""

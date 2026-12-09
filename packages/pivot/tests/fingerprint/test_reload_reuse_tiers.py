@@ -135,7 +135,7 @@ def _helper_run_cache_process(
 def test_fully_redefined_reload_matches_a_fresh_process_and_remains_reusable(
     tmp_path: pathlib.Path, route: str, case: str
 ) -> None:
-    """Row 12: new bytes redefine every function, class and method the stage reaches."""
+    """New bytes redefine every function, class and method the stage reaches."""
     reloaded = _helper_run_cache_process(tmp_path, route, "redefined", case)
     fresh = _helper_run_cache_process(tmp_path, route, "fresh", case)
 
@@ -460,14 +460,6 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     else:
         assert result["status"] == StageStatus.RAN, result["reason"]
     assert test_worker_contracts._output_path(tmp_path).read_text() == "V1"
-
-
-# Row 18 keeps the existing worker guards:
-# test_code_edited_during_run.py::test_out_of_root_helper_imported_after_its_edit_is_not_reused
-# test_loaded_source.py::test_check_stage_uses_digests_a_stage_carries
-# test_loaded_source.py::test_check_stage_compares_by_module_name_and_file
-# integration/test_warm_workers.py::
-# test_server_runs_do_not_rerun_a_stage_that_never_used_an_edited_helper
 
 
 def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery() -> None:
