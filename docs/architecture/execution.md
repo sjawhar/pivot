@@ -337,22 +337,28 @@ match the spec object's identity and keep its name from selection, even if `spec
 another spec is another load. The probe observes the Python code of those functions and methods
 with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other event.
 Calls through a saved bound method or a saved `module_from_spec` are observed too.
-Registration reads class namespaces and MROs through built-in descriptors. After ruling out an
-unknown getter at the selected entry, a built-in attribute lookup reads its actual instance value
-and preserves native binding, including Python methods held in slots or on a metaclass. It runs
-no custom attribute hook, `__dict__` property or metaclass property. An opaque non-data getter can
-be bypassed only when a built-in dictionary descriptor exposes an instance override; an
-inaccessible dictionary is not treated as empty. The loader object, its class and its state stay
-unchanged, and each call runs with its own arguments, result, cache writes and exceptions. So a
-caught failure keeps its candidate when an extension module's creation fails, when a module object
-that already exists is executed, and when a required loader loads the module itself. The probe sees
-`_load_unlocked`, `module_from_spec` for a loader with no statically observable Python
-`create_module`, and loading entries implemented as Python functions; a direct call that bypasses
-all three to another kind of entry (such as a `functools.partial`, callable object, or C method),
-a C-to-C call, an opaque C getter or a change of a loader attribute after selection is outside it.
-Such a load behaves as it would without the check. A namespace package's spec from the path finder
-has no loader: an import statement records it when `_load_unlocked` starts, and a direct
-`module_from_spec` of it records nothing.
+Registration reads class namespaces and MROs through built-in descriptors and inspects each
+namespace's keys by native iteration before any keyed lookup. It runs no custom attribute hook,
+`__dict__` property, metaclass property, dictionary-subclass hook or key equality. A binding whose
+resolution needs a namespace with a key that is not an exact `str`, or an instance dictionary that
+no built-in descriptor reads, is outside observation, even when the entry is an ordinary Python
+function. After ruling out an unknown getter and checking every needed namespace, a built-in
+attribute lookup binds the entry, preserving Python methods held in data slots or on a metaclass.
+A data slot read through its built-in descriptor does not read the instance dictionary and stays
+observed. An opaque non-data getter is bypassed only when a built-in dictionary descriptor exposes
+a readable instance override; an inaccessible dictionary is not treated as empty.
+`module_from_spec` still records a selected spec whose loader has no observable `create_module`.
+The loader object, its class and its state stay unchanged, and each call runs with its own
+arguments, result, cache writes and exceptions. So a caught failure keeps its candidate when an
+extension module's creation fails, when a module object that already exists is executed, and when
+a required loader loads the module itself. The probe sees `_load_unlocked`, `module_from_spec` for
+a loader with no observable Python `create_module`, and Python-function loading entries whose
+bindings resolve within that storage rule. A direct call that bypasses all three to another kind
+of entry (such as a `functools.partial`, callable object, or C method), a C-to-C call, an opaque
+getter, an entry whose binding needs unsafe or inaccessible dictionary storage, or a change of a
+loader attribute after selection is outside it. Such a load behaves as it would without the check.
+A namespace package's spec from the path finder has no loader: an import statement records it when
+`_load_unlocked` starts, and a direct `module_from_spec` of it records nothing.
 
 A loading entry's call counts only when its loader, module name and spec match one selection: at
 creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,

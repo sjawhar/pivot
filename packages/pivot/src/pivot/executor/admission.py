@@ -450,6 +450,7 @@ running_main = False
 # and on module creation see a selected spec before any of its loader's entries runs.
 monitoring = sys.monitoring
 missing = object()
+opaque = object()
 unbound = object()
 function_type = type(loaded_winner)
 # The type of a bound method (types.MethodType), read from a classmethod without importing types.
@@ -457,6 +458,7 @@ method_type = type(path_finder.find_spec)
 # Read class metadata through type's own descriptors so no metaclass or __dict__ property runs.
 class_mro = type.__dict__["__mro__"].__get__
 class_namespace = type.__dict__["__dict__"].__get__
+class_dictoffset = type.__dict__["__dictoffset__"].__get__
 class_qualname = type.__dict__["__qualname__"].__get__
 getset_descriptor = type(type.__dict__["__dict__"])
 member_descriptor = type(type.__dict__["__dictoffset__"])
@@ -481,72 +483,120 @@ load_starts = {
     for function in (bootstrap._load_unlocked, bootstrap.module_from_spec)
 }
 
+def keys_are_exact_str(keys):
+    # Native iteration runs no key __eq__; any non-exact-str key could run Python code on lookup.
+    return all(type(key) is str for key in keys)
+
+def mro_lookup(mro, name):
+    # Walk namespaces in native lookup order, stopping at the first hit or any unsafe namespace.
+    for owner in mro:
+        namespace = class_namespace(owner)
+        if not keys_are_exact_str(namespace):
+            return opaque, None
+        value = namespace.get(name, missing)
+        if value is not missing:
+            return value, owner
+    return missing, None
+
+def instance_dict(loader, loader_type, owner_mro):
+    # Establish the instance dict without running custom hooks or key equality. Returns None when
+    # the type has no instance dict, the dict when readable with exact-str keys, or opaque.
+    if class_dictoffset(loader_type) == 0:
+        return None
+    for owner in owner_mro:
+        namespace = class_namespace(owner)
+        if not keys_are_exact_str(namespace):
+            return opaque
+        descriptor = namespace.get("__dict__")
+        if (
+            type(descriptor) is getset_descriptor or type(descriptor) is member_descriptor
+        ) and descriptor.__objclass__ is owner:
+            try:
+                own = descriptor.__get__(loader, loader_type)
+            except AttributeError:
+                return opaque
+            if not issubclass(type(own), dict):
+                return opaque
+            if not keys_are_exact_str(dict.__iter__(own)):
+                return opaque
+            return own
+    return opaque
+
 def descriptor_flags(value):
     has_get = False
     has_data = False
     for owner in class_mro(type(value)):
         namespace = class_namespace(owner)
-        has_get = has_get or "__get__" in namespace
-        has_data = has_data or "__set__" in namespace or "__delete__" in namespace
+        if not keys_are_exact_str(namespace):
+            return None
+        if not has_get and "__get__" in namespace:
+            has_get = True
+        if not has_data and ("__set__" in namespace or "__delete__" in namespace):
+            has_data = True
+        if has_get and has_data:
+            break
     return has_get, has_get and has_data
 
 def entry_function(loader, entry):
     # Resolve precedence statically before letting a built-in lookup bind a known-safe entry.
-    # Unknown getters stay outside observation, even when they would return Python code.
+    # Unknown getters and bindings needing unsafe or inaccessible storage stay outside observation.
     loader_type = type(loader)
     is_class = issubclass(loader_type, type)
     owner_mro = class_mro(loader_type)
-    found = missing
-    found_owner = None
-    for owner in owner_mro:
-        found = class_namespace(owner).get(entry, missing)
-        if found is not missing:
-            found_owner = owner
-            break
-    has_get, is_data = descriptor_flags(found)
+    found, found_owner = mro_lookup(owner_mro, entry)
+    if found is opaque:
+        return None, unbound
+    if found is missing:
+        has_get = is_data = False
+    else:
+        flags = descriptor_flags(found)
+        if flags is None:
+            return None, unbound
+        has_get, is_data = flags
     if is_class and not is_data:
         # A metaclass data descriptor wins; otherwise the loader class precedes its metaclass.
-        for owner in class_mro(loader):
-            own = class_namespace(owner).get(entry, missing)
-            if own is not missing:
-                found, found_owner = own, owner
-                has_get, is_data = descriptor_flags(found)
-                break
+        own, own_owner = mro_lookup(class_mro(loader), entry)
+        if own is opaque:
+            return None, unbound
+        if own is not missing:
+            found, found_owner = own, own_owner
+            flags = descriptor_flags(found)
+            if flags is None:
+                return None, unbound
+            has_get, is_data = flags
     kind = type(found)
-    if (
+    safe_getter = (
         not has_get
         or kind is function_type
         or kind is classmethod
         or kind is staticmethod
         or kind is method_type
         or (kind is member_descriptor and found.__objclass__ is found_owner)
-    ):
-        # This bypasses user attribute hooks and reads the actual instance override, including
-        # a managed dict hidden by a __dict__ property. Native binding also preserves slots,
-        # already-bound methods, and classmethod receivers on classes and metaclasses.
+    )
+    if not safe_getter and (is_class or is_data):
+        return None, unbound
+    own = None
+    if not is_class and not is_data:
+        # Native object.__getattribute__ checks the instance dict before any non-data class entry.
+        own = instance_dict(loader, loader_type, owner_mro)
+        if own is opaque:
+            return None, unbound
+    if safe_getter:
+        # Native lookup bypasses user attribute hooks and preserves slots, bound methods, and
+        # classmethod receivers. Wait until binding to catch uninitialized wrappers so an instance
+        # override still wins first.
         getter = type.__getattribute__ if is_class else object.__getattribute__
         try:
             found = getter(loader, entry)
         except AttributeError:  # a missing entry or unset native slot
             return None, unbound
+        except RuntimeError:
+            if (kind is classmethod or kind is staticmethod) and found.__func__ is None:
+                return None, unbound
+            raise
     else:
-        if is_class or is_data:
-            return None, unbound
-        # An opaque non-data getter can still be shadowed by an instance entry. An unavailable
-        # real dict is not an empty one: neither it nor the getter can expose a binding here.
-        found = missing
-        for owner in owner_mro:
-            descriptor = class_namespace(owner).get("__dict__")
-            if (
-                type(descriptor) is getset_descriptor or type(descriptor) is member_descriptor
-            ) and descriptor.__objclass__ is owner:
-                try:
-                    own = descriptor.__get__(loader, loader_type)
-                except AttributeError:
-                    break
-                if issubclass(type(own), dict):
-                    found = dict.get(own, entry, missing)
-                break
+        # An opaque non-data getter can still be shadowed by a readable instance override.
+        found = missing if own is None else dict.get(own, entry, missing)
     bound = unbound
     if type(found) is method_type:
         found, bound = found.__func__, found.__self__
