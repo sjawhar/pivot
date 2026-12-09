@@ -93,13 +93,31 @@ All commands support:
   tabs and line breaks included, and prints as written on a pipe or a redirected file.
   The handler's terminator stays as written.
   For a `StreamHandler` subclass with its own `emit`, Pivot collects writes to the handler's
-  `stream` on a terminal and emits the combined text when `emit` returns or raises. Every control
-  character is escaped except one final line feed. This escapes even a native formatter's own
-  tabs and colours, delays output until the call ends, and escapes a terminator tab written by
-  `super().emit`. URL credentials in this collected terminal output stay as written; on a pipe,
-  the native formatter hides them. On a pipe or a redirected file, writes appear immediately
-  and formatting follows the native or custom rule above. Writes to another stream object,
-  such as directly to `sys.__stderr__`, are outside this rule.
+  `stream` on a terminal. The four routes are `logging.Logger.callHandlers`, Pivot's
+  `logging.Handler.handle` hook, `logging.handlers.QueueListener.handle` and
+  `logging.handlers.MemoryHandler.flush`. Collection is set up once per call and lasts for
+  the whole call of a subclass's own `handle`, including writes after `emit`. The combined
+  text appears when `emit`, or an own `handle`, returns or raises. Every control character
+  is escaped except one final line feed. This escapes even a native formatter's own tabs and
+  colours and a terminator tab written by `super().emit`. URL credentials in this collected
+  terminal output stay as written; on a pipe, the native formatter hides them.
+  A collector the handler keeps stays bound to its original stream: later writes collect
+  into a collecting call of that same handler on that stream, and otherwise pass unchanged
+  to that stream, even after `setStream`.
+  Pivot swaps a stream instance attribute for the call under the handler's lock. For a
+  `stream` data descriptor, it installs a call-scoped wrapper on the defining class, or on
+  the handler's own class when only the defining class is immutable. Installation and
+  restoration use `type.__setattr__`; removing an inherited descriptor's shadow uses
+  `type.__delattr__`. A module lock and call count keep the wrapper until the last call ends.
+  Its setter gets the real stream, not a collector. The handler's class never changes and
+  each class's original entries are restored. While a collecting call of the class's
+  instances runs, `vars(cls)` and `inspect.getattr_static` show its `stream` property wrapper,
+  also on a subclass that inherits the property.
+  On a pipe or a redirected file, writes appear immediately and formatting follows the
+  native or custom rule above. Three cases are outside R1: writes to another stream object,
+  such as directly to `sys.__stderr__`; a direct call of a subclass's own `handle` by other
+  code outside the four routes; and a call whose stream descriptor's defining class and
+  handler class are both immutable. That last call runs unchanged.
   `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.

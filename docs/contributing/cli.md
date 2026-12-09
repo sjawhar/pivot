@@ -325,23 +325,53 @@ already-imported Rich `FileProxy`, Pivot asks its `rich_proxied_file` instead, r
 through nested proxies, without importing Rich at CLI startup.
 
 For a handler subclass whose own `emit` writes to its `stream`, Pivot collects that call's
-`write`, `writelines` and `super().emit` output on a terminal. Inside the call, the formatter's
-text is left unchanged. When `emit` returns or raises, the collected text is escaped once
-through `display.escape_control`, keeping only one final line feed raw, and written and
-flushed to the original stream; when nothing was collected, nothing is written or flushed. A
-failed final write or flush goes to the handler's `handleError`, except that a `RecursionError`
-from it propagates, even when `emit` raised. An error from `emit` then propagates; when the
-final write or flush also failed with another `Exception`, `emit`'s error is the one that
-propagates, and any `Exception` from `handleError` is suppressed. After the call, the handler's
-`stream`, the contents of its `__dict__` and its class are as they were; a stream the subclass
-set during the call stays. On a pipe or a redirected file, no collector is used: each write
-appears at once, and `logging.Handler.format` follows the native or custom rule above.
+`write`, `writelines` and `super().emit` output on a terminal. Collection is set up once per
+call through four routes: `logging.Logger.callHandlers`, Pivot's `logging.Handler.handle`
+hook, `logging.handlers.QueueListener.handle` and `logging.handlers.MemoryHandler.flush`.
+For a subclass with its own `handle`, collection lasts for the whole `handle` call, including
+writes after `emit` returns. Inside a collecting call, the formatter's text is left unchanged.
+When `emit`, or an own `handle`, returns or raises, the collected text is escaped once through
+`display.escape_control`, keeping only one final line feed raw, then written and flushed to
+the original stream. When nothing was collected, nothing is written or flushed. A failed
+final write or flush goes to the handler's `handleError`, except that a `RecursionError`
+from it propagates, even when the call raised. An error from `emit` or `handle` then
+propagates; when the final write or flush also failed with another `Exception`, the call's
+error is the one that propagates, and any `Exception` from `handleError` is suppressed.
 
-This has costs on a terminal: even a native formatter's own tabs and colour codes show
-escaped, output appears when `emit` ends, and a tab in a terminator written by `super().emit`
+Pivot holds the handler's lock during collection. A stream instance attribute is swapped
+for the collector, then restored unless the subclass set a stream of its own; setting a
+collector counts as Pivot's change. A collector that the handler keeps stays bound to the
+stream it stood for. Later writes collect into a collecting call of the same handler on that
+same stream; otherwise each write passes unchanged to the bound stream, even after
+`setStream` changes the handler's stream.
+
+For a `stream` data descriptor, such as a property or slot, Pivot creates no handler class.
+It installs a call-scoped data-descriptor wrapper on the defining class through
+`type.__setattr__`, bypassing a metaclass's attribute hooks. If the defining class is
+immutable but the handler's own class is mutable, the wrapper instead shadows the inherited
+descriptor on the handler's class. Pivot reads both classes' immutable-type flags before
+installation. The wrapper returns the collector only for an instance in a collecting call;
+other gets, sets and deletes go to the original descriptor. Its setter receives the real
+stream, not a collector. A module lock protects installation and a count of calls using the
+wrapper. When the last call ends, Pivot restores an original entry through `type.__setattr__`
+or removes an inherited descriptor's shadow through `type.__delattr__`. The class's
+`__dict__` then has the same keys and value identities as before. The handler's class never
+changes, and the handler's own attribute changes stay.
+
+On a pipe or a redirected file, no collector is used: each write appears at once, and
+`logging.Handler.format` follows the native or custom rule above. Collection has costs on a
+terminal: even a native formatter's own tabs and colour codes show escaped; output appears
+when `emit`, or an own `handle`, returns; and a tab in a terminator written by `super().emit`
 is escaped too. URL credentials stay as the formatter wrote them in that subclass's
-collected terminal output, while the native path hides them on a pipe. A write to another
-stream object, such as a direct write to `sys.__stderr__`, is outside this output rule.
+collected terminal output, while the native path hides them on a pipe. While any collecting
+call of the class's instances runs, `vars(cls)` and `inspect.getattr_static` show the wrapper
+of its `stream` property, also on a subclass that inherits the property.
+
+Three cases are outside R1: a write to another stream object, such as a direct write to
+`sys.__stderr__`; a direct call of a subclass's own `handle` by other code outside the four
+routes; and a call whose stream descriptor's defining class and handler class are both
+immutable. That last call runs unchanged. An immutable handler class with a stream instance
+attribute is still collected.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes
 through its own Rich console, and a claim needs the `c-richhandler` check of its actual output.
 

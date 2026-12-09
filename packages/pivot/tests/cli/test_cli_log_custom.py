@@ -1105,6 +1105,82 @@ def test_log_custom_row_i_case_16_wrapper_stays_until_the_last_overlapping_call(
     assert pipe_result.stderr == f"OWN\tA:{_RAW}\nOWN\tB:{_RAW}\n".encode(), pipe_result
 
 
+def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_calls(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i, beside (16): one handler with its own ``handle`` logged from two
+    threads. B calls the handler's ``acquire`` while A's call waits inside ``emit``; on the
+    terminal both lines show escaped, and B's never as written."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-16-same-handler",
+        r"""
+        class Racing(Own):
+            # The emit of (1) and an own handle that takes the lock through acquire. A's emit
+            # waits on the gate; B's acquire signals before it takes the lock.
+            def __init__(self, stream):
+                super().__init__(stream)
+                self.inside = threading.Event()
+                self.attempted = threading.Event()
+                self.gate = threading.Event()
+
+            def acquire(self):
+                if threading.current_thread().name == 'race-b':
+                    self.attempted.set()
+                super().acquire()
+
+            def handle(self, record):
+                accepted = self.filter(record)
+                if accepted:
+                    self.acquire()
+                    try:
+                        self.emit(record)
+                    finally:
+                        self.release()
+                return accepted
+
+            def emit(self, record):
+                if record.getMessage().startswith('A:'):
+                    self.inside.set()
+                    assert self.gate.wait(30), 'the gate was never opened'
+                super().emit(record)
+
+        handler = Racing(sys.stderr)
+        logger = logging.getLogger('row-i-race')
+        logger.propagate = False
+        logger.handlers[:] = [handler]
+        errors = []
+
+        def _log_from_thread(message):
+            try:
+                logger.handle(_record(message))
+            except BaseException as error:
+                errors.append(error)
+
+        thread_a = threading.Thread(target=_log_from_thread, args=('A:' + RAW,), name='race-a')
+        thread_b = threading.Thread(target=_log_from_thread, args=('B:' + RAW,), name='race-b')
+        with _unchanged(handler):
+            try:
+                thread_a.start()
+                assert handler.inside.wait(30), ('A never reached its emit', errors)
+                thread_b.start()
+                assert handler.attempted.wait(30), ('B never called acquire', errors)
+            finally:
+                handler.gate.set()
+                for thread in (thread_a, thread_b):
+                    if thread.ident is not None:
+                        thread.join(30)
+            assert not thread_a.is_alive() and not thread_b.is_alive(), 'a thread did not end'
+            assert errors == [], errors
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    assert pty_result.stderr == f"OWN\\x09A:{_VISIBLE}\nOWN\\x09B:{_VISIBLE}\n".encode(), pty_result
+    assert pipe_result.stderr == f"OWN\tA:{_RAW}\nOWN\tB:{_RAW}\n".encode(), pipe_result
+
+
 def test_log_custom_row_i_case_17_refusing_metaclass_still_collects(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
