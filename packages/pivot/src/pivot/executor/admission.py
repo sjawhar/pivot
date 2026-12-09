@@ -454,11 +454,22 @@ unbound = object()
 function_type = type(loaded_winner)
 # The type of a bound method (types.MethodType), read from a classmethod without importing types.
 method_type = type(path_finder.find_spec)
+# Read class metadata through type's own descriptors so no metaclass or __dict__ property runs.
+class_mro = type.__dict__["__mro__"].__get__
+class_namespace = type.__dict__["__dict__"].__get__
+class_qualname = type.__dict__["__qualname__"].__get__
+getset_descriptor = type(type.__dict__["__dict__"])
+member_descriptor = type(type.__dict__["__dictoffset__"])
 # FileLoader.load_module is a name-check wrapper whose code get_filename and others also run.
-check_name_code = vars(external.FileLoader)["load_module"].__code__
+check_name_code = class_namespace(external.FileLoader)["load_module"].__code__
+entry_targets = {
+    "create_module": "spec",
+    "exec_module": "module",
+    "load_module": "fullname",
+}
 # Strong references keep these identities from being reused while selections name them.
 observed_loaders = {}
-# id(code) -> (code, [(entry, closure cells, the object its first parameter binds, loader)])
+# id(code) -> [code, {id(bound): [(order, entry, cells, bound, loader)]}, [unbound...], next_order]
 entry_codes = {}
 attribution_failures = []
 # Not loader entries: each gets the spec whose load or module creation starts, from the import
@@ -474,10 +485,12 @@ def entry_function(loader, entry):
     # What loader.<entry>(...) runs, found as attribute lookup finds it but without running a
     # descriptor or loader code, and the object its first parameter binds. An entry with no
     # Python code emits no PY_START of its own; only a load start sees a load through it.
-    is_class = isinstance(loader, type)
+    loader_type = type(loader)
+    is_class = issubclass(loader_type, type)
+    owner_mro = class_mro(loader if is_class else loader_type)
     found = missing
-    for owner in (loader if is_class else type(loader)).__mro__:
-        found = vars(owner).get(entry, missing)
+    for owner in owner_mro:
+        found = class_namespace(owner).get(entry, missing)
         if found is not missing:
             break
     bound = unbound
@@ -487,19 +500,30 @@ def entry_function(loader, entry):
         elif type(found) is staticmethod:
             found = found.__func__
     else:
-        try:
-            own = object.__getattribute__(loader, "__dict__")
-        except AttributeError:
-            own = {}
+        own = {}
+        # Read the real instance dict through a built-in descriptor on the MRO, never a property.
+        for owner in owner_mro:
+            descriptor = class_namespace(owner).get("__dict__")
+            if (
+                type(descriptor) is getset_descriptor or type(descriptor) is member_descriptor
+            ) and descriptor.__objclass__ is owner:
+                found_dict = descriptor.__get__(loader, loader_type)
+                if issubclass(type(found_dict), dict):
+                    own = found_dict
+                break
         kind = type(found)
-        if entry in own and not (hasattr(kind, "__set__") or hasattr(kind, "__delete__")):
+        is_data = any(
+            "__set__" in ns or "__delete__" in ns
+            for ns in (class_namespace(owner) for owner in class_mro(kind))
+        )
+        if entry in own and not is_data:
             found = own[entry]
             if type(found) is method_type:
                 found, bound = found.__func__, found.__self__
         elif kind is function_type:
             bound = loader
         elif kind is classmethod:
-            found, bound = found.__func__, type(loader)
+            found, bound = found.__func__, loader_type
         elif kind is staticmethod:
             found = found.__func__
     if type(found) is function_type and found.__code__ is check_name_code:
@@ -520,18 +544,33 @@ def observe_loader(loader):
         code = function.__code__
         known = entry_codes.get(id(code))
         if known is None:
-            known = entry_codes[id(code)] = (code, [])
+            known = entry_codes[id(code)] = [code, {}, [], 0]
             monitoring.set_local_events(tool, code, monitoring.events.PY_START)
-        known[1].append((entry, function.__closure__ or (), bound, loader))
+        order = known[3]
+        known[3] = order + 1
+        record = (order, entry, function.__closure__ or (), bound, loader)
+        if bound is unbound:
+            known[2].append(record)
+        else:
+            known[1].setdefault(id(bound), []).append(record)
 
-def entry_argument(local, code, index):
-    # An entry's arguments by position, whatever it names its parameters; *args holds the rest.
+def entry_argument(local, code, index, keyword=None):
+    # Recover by position, *args, then protocol-named keyword-only parameter or **kwargs entry.
     if index < code.co_argcount:
         return local.get(code.co_varnames[index], missing)
     if code.co_flags & 4:  # CO_VARARGS
         rest = local.get(code.co_varnames[code.co_argcount + code.co_kwonlyargcount], ())
         if index - code.co_argcount < len(rest):
             return rest[index - code.co_argcount]
+    if keyword is not None:
+        kw_end = code.co_argcount + code.co_kwonlyargcount
+        if keyword in code.co_varnames[code.co_argcount:kw_end]:
+            return local.get(keyword, missing)
+        if code.co_flags & 8:  # CO_VARKEYWORDS
+            kw_index = kw_end + (1 if code.co_flags & 4 else 0)
+            kwargs = local.get(code.co_varnames[kw_index])
+            if issubclass(type(kwargs), dict):
+                return kwargs.get(keyword, missing)
     return missing
 
 def runs_function(local, code, cells):
@@ -552,10 +591,20 @@ def entry_calls(frame, code):
         return []
     local = frame.f_locals
     first = entry_argument(local, code, 0)
+    bound_records = () if first is missing else known[1].get(id(first), ())
+    unbound_records = known[2]
+    if not unbound_records:
+        records = bound_records
+    elif not bound_records:
+        records = unbound_records
+    else:
+        # Preserve original registration order across receiver-indexed and unbound entries.
+        records = sorted((*bound_records, *unbound_records), key=lambda item: item[0])
     calls = []
-    for entry, cells, bound, loader in known[1]:
+    for _, entry, cells, bound, loader in records:
         if (bound is unbound or first is bound) and runs_function(local, code, cells):
-            target = first if bound is unbound else entry_argument(local, code, 1)
+            index = 0 if bound is unbound else 1
+            target = entry_argument(local, code, index, entry_targets[entry])
             calls.append((entry, loader, target))
     return calls
 
@@ -570,7 +619,10 @@ def attribute_entry(frame, code):
         name = None
         reason = "its code runs more than one loading entry"
     else:
-        if entry == "create_module":
+        if target is missing:
+            name = None
+            spec = None
+        elif entry == "create_module":
             spec = target
             name = getattr(spec, "name", None)
         elif entry == "exec_module":
@@ -581,6 +633,7 @@ def attribute_entry(frame, code):
             spec = None
         if not isinstance(name, str):
             name = None
+        mismatched_candidate = False
         if spec is not None and spec is not missing:
             selection = selections.get(id(spec))
             if selection is None or selection[0] is not spec:
@@ -591,30 +644,53 @@ def attribute_entry(frame, code):
                 return
             else:
                 reason = "its spec was selected for another loader or module name"
-        # Only a loader that served a candidate selection of this name can start that candidate.
-        served = [
-            selection
-            for selection in list(selections.values())
-            if selection[3] == name and any(selection[2] is known for known in loaders)
-        ]
-        # A candidate that already started in this phase stays the winner of its name, so a
-        # later entry for that name, such as the spec Python's legacy load_module shim makes,
-        # changes nothing.
-        if name in started_candidates or all(
-            selection[1][1] != "candidate" for selection in served
-        ):
-            return
-        if entry == "load_module":
-            # load_module gets only a name: the loader's selections of that name must agree.
-            if len({selection[1] for selection in served}) == 1:
-                start_candidate(name, served[0][0], served[0][1])
-                return
-            reason = "its loader served specs of this name with different winners"
-        elif reason is None:
-            reason = "the module has no spec" if entry == "exec_module" else "it was given no spec"
-    owner = loader if isinstance(loader, type) else type(loader)
+                # Fail immediately when an unstarted candidate's selected spec is misused.
+                mismatched_candidate = (
+                    selection[1][1] == "candidate" and selection[3] not in started_candidates
+                )
+        if not mismatched_candidate:
+            if target is missing or name is None:
+                if not any(
+                    selection[1][1] == "candidate"
+                    and selection[3] not in started_candidates
+                    and any(selection[2] is known for known in loaders)
+                    for selection in list(selections.values())
+                ):
+                    return
+                reason = (
+                    "its target argument could not be recovered"
+                    if target is missing
+                    else "its target has no module name"
+                )
+            else:
+                # Only a loader that served a candidate selection of this name can start it.
+                served = [
+                    selection
+                    for selection in list(selections.values())
+                    if selection[3] == name and any(selection[2] is known for known in loaders)
+                ]
+                # A candidate that already started in this phase stays the winner of its name, so a
+                # later entry for that name, such as the spec Python's legacy load_module shim
+                # makes, changes nothing.
+                if name in started_candidates or all(
+                    selection[1][1] != "candidate" for selection in served
+                ):
+                    return
+                if entry == "load_module":
+                    # load_module gets only a name: the loader's selections of that name must agree.
+                    if len({selection[1] for selection in served}) == 1:
+                        start_candidate(name, served[0][0], served[0][1])
+                        return
+                    reason = "its loader served specs of this name with different winners"
+                elif reason is None:
+                    reason = (
+                        "the module has no spec"
+                        if entry == "exec_module"
+                        else "it was given no spec"
+                    )
+    owner = loader if issubclass(type(loader), type) else type(loader)
     attribution_failures.append(
-        f"loading entry {owner.__qualname__}.{entry}({name!r}) cannot be attributed to a "
+        f"loading entry {class_qualname(owner)}.{entry}({name!r}) cannot be attributed to a "
         + f"selected spec: {reason}"
     )
 
@@ -737,8 +813,8 @@ if tool is not None:
     # child's import.
     for code in load_starts.values():
         monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
-    for code, _ in entry_codes.values():
-        monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
+    for known in entry_codes.values():
+        monitoring.set_local_events(tool, known[0], monitoring.events.NO_EVENTS)
     monitoring.register_callback(tool, monitoring.events.PY_START, None)
     monitoring.free_tool_id(tool)
 if attribution_failures:

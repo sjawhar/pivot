@@ -335,26 +335,36 @@ it when CPython's `_load_unlocked` starts with that selected spec, and when `mod
 does so for a loader whose `create_module` has no Python code. It matches the spec object's
 identity there; another spec is another load. It observes the Python code of those functions and
 methods with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other
-event. Calls through a saved bound method or a saved `module_from_spec` are observed too. The
-loader object, its class and its state stay unchanged, and each call runs with its own arguments,
-result, cache writes and exceptions. So a caught failure keeps its candidate when an extension
-module's creation fails, when a module object that already exists is executed, and when a
-required loader loads the module itself. A direct call, outside the import system and
-`module_from_spec`, of a loading entry that has no Python code, such as one written in C, is not
-observed. A namespace package's spec from the path finder has no loader: an import statement
-records it when `_load_unlocked` starts, and a direct `module_from_spec` of it records nothing.
+event. Calls through a saved bound method or a saved `module_from_spec` are observed too.
+Registration reads class namespaces, MROs and instance dictionaries through built-in descriptors
+and runs no `__dict__` or metaclass descriptor. The loader object, its class and its state stay
+unchanged, and each call runs with its own arguments, result, cache writes and exceptions. So a
+caught failure keeps its candidate when an extension module's creation fails, when a module object
+that already exists is executed, and when a required loader loads the module itself. The probe sees
+`_load_unlocked`, `module_from_spec` for a loader whose `create_module` has no Python code, and
+loading entries implemented as Python functions; a direct call that bypasses all three to another
+kind of entry (such as a `functools.partial`, callable object, or C method), a C-to-C call, an
+opaque C getter or a change of a loader attribute after selection is outside it, and such a load
+behaves as it would without the check. A namespace package's spec from the path finder has no
+loader: an import statement records it when `_load_unlocked` starts, and a direct `module_from_spec`
+of it records nothing.
 
 A loading entry's call counts only when its loader, module name and spec match one selection: at
 creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,
-which takes only a name, the one winner that the loader's selections of that name agree on. A
-shared loader, such as a ZIP archive's `zipimporter`, serves several names and several specs of
-one name, so a library spec of that name does not inherit an earlier candidate query. A spec
-query, a method lookup or a retrieved method starts no load, and another method of the loader,
-such as `get_filename`, is not a loading entry. Once a name's candidate has started in a phase, a
-later entry for that name changes nothing, such as one for the spec that Python's legacy
-`load_module` shim makes inside that call. Any other entry of a loader that served a candidate of
-that name, but that matches no single selection, such as `exec_module` on a module with no spec,
-fails the probe with the loader, the entry and the reason, so the check refuses every suspect.
+which takes only a name, the one winner that the loader's selections of that name agree on. Target
+arguments are recovered from positional parameters, `*args`, and protocol-named keyword-only
+parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such as a ZIP archive's
+`zipimporter`, serves several names and several specs of one name, so a library spec of that name
+does not inherit an earlier candidate query. A spec query, a method lookup or a retrieved method
+starts no load, and another method of the loader, such as `get_filename`, is not a loading entry.
+Once a name's candidate has started in a phase, a later entry for that name changes nothing, such
+as one for the fresh spec Python's legacy `load_module` shim makes inside that call, except in the
+first two failing cases here. The probe fails with the loader, the entry and the reason, so the
+check refuses every suspect, for an observed call with no recoverable target or non-string module
+name on a loader that served an unstarted candidate, for an observed call given another unstarted
+candidate's selected spec with a mismatched loader or module name, and for any other entry of a
+loader that served a candidate of that name that matches no single selection (such as
+`exec_module` on a module with no spec).
 
 A loader that bypasses the probe's finder is classified from the loaded module's own located
 origin, not from its name alone. Its physical filename distinguishes a regular module from a
