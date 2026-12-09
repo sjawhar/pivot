@@ -3480,6 +3480,11 @@ def _is_user_class(cls: type[Any]) -> bool:
             raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
             if id(raw_type) in _CODE_FREE_MEMBER_TYPE_IDS:
                 continue
+            if raw_type is types.FunctionType:
+                if is_user_code(raw):
+                    return True
+                if not hasattr(raw, "__wrapped__"):
+                    continue
             for _, member in _class_member_parts(label, raw):
                 if type(member) is types.FunctionType:
                     # The wrapper follower's first test, made without its generators. A function
