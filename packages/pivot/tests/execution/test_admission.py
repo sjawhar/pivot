@@ -11,11 +11,13 @@ import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import tomllib
 import types
 import uuid
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast, final
 
@@ -806,6 +808,760 @@ def test_a_direct_loader_keeps_a_candidate_after_caught_clean_load_failure(
     assert (message is not None) is bool(items), message
     if message is not None:
         _assert_hidden_details(message, items)
+
+
+# Extension creation can fail before the target gets a module object.
+_EXTENSION_CREATE_LOADER = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+try:
+    importlib.util.module_from_spec(spec)
+except ImportError:
+    pass
+LOADED = None
+"""
+
+# An existing module can enter execution without passing through module_from_spec.
+_EXISTING_MODULE_LOADER = """\
+import importlib.util
+import sys
+import types
+
+spec = importlib.util.find_spec("probe_target")
+module = types.ModuleType("probe_target")
+module.__spec__ = spec
+sys.modules["probe_target"] = module
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    sys.modules.pop("probe_target", None)
+"""
+
+# A loader type check must make the same decision in the worker and its probe.
+_TYPE_GATED_LOADER = """\
+import importlib.machinery
+import importlib.util
+import sys
+
+spec = importlib.util.find_spec("probe_target")
+if type(spec.loader) is importlib.machinery.SourceFileLoader and isinstance(
+    spec.loader, importlib.machinery.SourceFileLoader
+):
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["probe_target"] = module
+    try:
+        spec.loader.exec_module(module)
+    except ImportError:
+        sys.modules.pop("probe_target", None)
+LOADED = sys.modules.get("probe_target")
+"""
+
+# A cached custom loader bypasses the standard loader implementations.
+_CUSTOM_LOADER_SETUP = """\
+import importlib.abc
+import importlib.util
+import os
+import sys
+
+
+class CustomLoader(importlib.abc.Loader):
+    def __init__(self, path):
+        self.path = path
+
+    def get_filename(self, fullname):
+        return self.path
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        with open(self.path) as source:
+            code = compile(source.read(), self.path, "exec")
+        exec(code, module.__dict__)
+
+
+class CustomFinder(importlib.abc.PathEntryFinder):
+    def __init__(self, entry):
+        self.entry = entry
+        self.loaders = {}
+
+    def find_spec(self, fullname, target=None):
+        path = os.path.join(self.entry, fullname + ".custom")
+        if not os.path.isfile(path):
+            return None
+        if fullname not in self.loaders:
+            self.loaders[fullname] = CustomLoader(path)
+        return importlib.util.spec_from_loader(fullname, self.loaders[fullname])
+
+
+custom = next(
+    entry for entry in os.environ["PYTHONPATH"].split(os.pathsep)
+    if os.path.basename(entry) == "custom"
+)
+
+
+def custom_path_hook(entry):
+    if entry != custom:
+        raise ImportError(entry)
+    return CustomFinder(entry)
+
+
+sys.path_hooks.insert(0, custom_path_hook)
+sys.path_importer_cache.pop(custom, None)
+"""
+
+# Invoking the custom override must retain a candidate after its caught failure.
+_CUSTOM_DIRECT_LOADER = _CUSTOM_LOADER_SETUP + _DIRECT_LOADER
+
+# Retrieving a custom loading method without calling it starts no load.
+_CUSTOM_CALLABLE_QUERY_LOADER = (
+    _CUSTOM_LOADER_SETUP
+    + """\
+spec = importlib.util.find_spec("probe_target")
+getattr(spec.loader, "exec_module")
+LOADED = None
+"""
+)
+
+# A supported legacy entry still starts a load when its ImportError is caught.
+_LEGACY_LOADER = """\
+import importlib.util
+import sys
+import warnings
+
+spec = importlib.util.find_spec("probe_target")
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    try:
+        spec.loader.load_module("probe_target")
+    except ImportError:
+        pass
+sys.modules.pop("probe_target", None)
+LOADED = None
+"""
+
+# Retrieving the legacy loading method without calling it starts no load.
+_LEGACY_CALLABLE_QUERY_LOADER = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+getattr(spec.loader, "load_module")
+LOADED = None
+"""
+
+
+@pytest.mark.parametrize(
+    (
+        "root_files",
+        "outside_files",
+        "custom_files",
+        "loader",
+        "probes",
+        "ordinary_code",
+        "ordinary_file",
+        "refused",
+    ),
+    [
+        pytest.param(
+            {"probe_target.py": ""},
+            {f"probe_target{importlib.machinery.EXTENSION_SUFFIXES[0]}": None},
+            {},
+            _EXTENSION_CREATE_LOADER,
+            1,
+            "import probe_target; print(probe_target.__file__)",
+            "project/probe_target.py",
+            [
+                (
+                    "probe_target.py",
+                    "probe_target",
+                    f"probe_target{importlib.machinery.EXTENSION_SUFFIXES[0]}",
+                )
+            ],
+            id="row-62-extension-create-failure",
+        ),
+        pytest.param(
+            {},
+            {f"probe_target{importlib.machinery.EXTENSION_SUFFIXES[0]}": None},
+            {},
+            _EXTENSION_CREATE_LOADER,
+            0,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-62-no-target",
+        ),
+        pytest.param(
+            {"html.py": ""},
+            {f"probe_target{importlib.machinery.EXTENSION_SUFFIXES[0]}": None},
+            {},
+            _EXTENSION_CREATE_LOADER,
+            1,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-62-unused-html",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _EXISTING_MODULE_LOADER,
+            1,
+            "import probe_target; print(probe_target.__file__)",
+            "project/probe_target.py",
+            [("probe_target.py", "probe_target", "probe_target.py")],
+            id="row-63-existing-module",
+        ),
+        pytest.param(
+            {},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _EXISTING_MODULE_LOADER,
+            0,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-63-no-target",
+        ),
+        pytest.param(
+            {"html.py": ""},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _EXISTING_MODULE_LOADER,
+            1,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-63-unused-html",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _TYPE_GATED_LOADER,
+            1,
+            "import manual_loader; print(getattr(manual_loader.LOADED, '__file__', None))",
+            "project/probe_target.py",
+            [("probe_target.py", "probe_target", "probe_target.py")],
+            id="row-64-type-gated",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {},
+            {"probe_target.custom": 'raise ImportError("custom clean fails")\n'},
+            _CUSTOM_DIRECT_LOADER,
+            1,
+            "import manual_loader; print(manual_loader.LOADED.__file__)",
+            "project/probe_target.py",
+            [("probe_target.py", "probe_target", "../custom/probe_target.custom")],
+            id="row-66-custom-override",
+        ),
+        pytest.param(
+            {},
+            {},
+            {"probe_target.custom": 'raise ImportError("custom clean fails")\n'},
+            _CUSTOM_DIRECT_LOADER,
+            0,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-66-no-target",
+        ),
+        pytest.param(
+            {"html.py": ""},
+            {},
+            {"probe_target.custom": 'raise ImportError("custom clean fails")\n'},
+            _CUSTOM_DIRECT_LOADER,
+            1,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-66-unused-html",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {},
+            {"probe_target.custom": 'raise ImportError("custom clean fails")\n'},
+            _CUSTOM_CALLABLE_QUERY_LOADER,
+            1,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-66-callable-retrieval",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _LEGACY_LOADER,
+            1,
+            "import probe_target; print(probe_target.__file__)",
+            "project/probe_target.py",
+            [("probe_target.py", "probe_target", "probe_target.py")],
+            id="row-68-legacy-load-module",
+        ),
+        pytest.param(
+            {},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _LEGACY_LOADER,
+            0,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-68-no-target",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {"probe_target.py": 'raise ImportError("this probe_target cannot be imported")\n'},
+            {},
+            _LEGACY_CALLABLE_QUERY_LOADER,
+            1,
+            "import manual_loader; print(None)",
+            None,
+            [],
+            id="row-68-callable-retrieval",
+        ),
+    ],
+)
+def test_a_direct_loading_entry_keeps_its_selected_candidate(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    root_files: Mapping[str, str],
+    outside_files: Mapping[str, str | None],
+    custom_files: Mapping[str, str],
+    loader: str,
+    probes: int,
+    ordinary_code: str,
+    ordinary_file: str | None,
+    refused: Sequence[tuple[str, str, str]],
+) -> None:
+    """Rows 62-64, 66 and 68: direct loading entries retain only invoked selected candidates."""
+    root = _hidden_project(tmp_path, monkeypatch, root_files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (outside / "manual_loader.py").write_text(loader)
+    for name, text in outside_files.items():
+        match text:
+            case None:
+                extension = next(
+                    path
+                    for path in (
+                        pathlib.Path(sysconfig.get_path("stdlib")) / "lib-dynload"
+                    ).iterdir()
+                    if path.is_file()
+                    and path.name.endswith(importlib.machinery.EXTENSION_SUFFIXES[0])
+                )
+                shutil.copyfile(extension, outside / name)
+            case str():
+                (outside / name).write_text(text)
+    for name, text in custom_files.items():
+        (custom / name).write_text(text)
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(outside), str(custom))))
+    monkeypatch.syspath_prepend(str(custom))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    items = [
+        f"{shown} would replace module '{name}' ({os.path.realpath(outside / clean)})"
+        for shown, name, clean in refused
+    ]
+    proc = subprocess.run(
+        [sys.executable, "-c", ordinary_code],
+        cwd=root,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(str(path) for path in (root, outside, custom)),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = "None" if ordinary_file is None else os.path.realpath(tmp_path / ordinary_file)
+    loaded = proc.stdout.strip()
+    assert (loaded if loaded == "None" else os.path.realpath(loaded)) == expected, (
+        proc.stdout + proc.stderr
+    )
+    # The parent needs the same hook for clean lookup; restore_import_machinery undoes it.
+    setup = types.ModuleType("probe_custom_setup")
+    exec(_CUSTOM_LOADER_SETUP, setup.__dict__)
+    spy = mocker.spy(admission, "_probe_children")
+
+    message: str | None = None
+    try:
+        assert (
+            admission.refuse_hidden_dependencies(
+                root, ("manual_loader",), executor_core.POOL_CHILDREN
+            )
+            is None
+        )
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == probes, "only a root suspect must trigger the child probes"
+    assert spy.call_count == 0 or _probe_reason(spy) is None, _probe_reason(spy)
+    assert (message is not None) is bool(items), message
+    if message is not None:
+        _assert_hidden_details(message, items)
+
+
+# Loading another ZIP member must not turn a candidate query into a load.
+_ZIP_OTHER_MEMBER_LOADER = """\
+import importlib.util
+import sys
+
+assert importlib.util.find_spec("probe_a") is not None
+spec = importlib.util.find_spec("zip_ok")
+module = importlib.util.module_from_spec(spec)
+sys.modules["zip_ok"] = module
+spec.loader.exec_module(module)
+"""
+
+# A shared ZIP loader must attribute only the candidate whose entry is invoked.
+_ZIP_FIRST_CANDIDATE_LOADER = """\
+import importlib.util
+import sys
+
+assert importlib.util.find_spec("probe_a") is not None
+assert importlib.util.find_spec("probe_b") is not None
+spec = importlib.util.find_spec("probe_a")
+module = importlib.util.module_from_spec(spec)
+sys.modules["probe_a"] = module
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    sys.modules.pop("probe_a", None)
+"""
+
+# A later library spec must supersede a stale candidate query on the same ZIP loader.
+_ZIP_STALE_QUERY_LOADER = """\
+import importlib
+import importlib.util
+import os
+import sys
+
+assert importlib.util.find_spec("probe_target") is not None
+archive = next(
+    entry for entry in os.environ["PYTHONPATH"].split(os.pathsep)
+    if entry.endswith("members.zip")
+)
+sys.path.insert(0, archive)
+importlib.invalidate_caches()
+spec = importlib.util.find_spec("probe_target")
+module = importlib.util.module_from_spec(spec)
+sys.modules["probe_target"] = module
+spec.loader.exec_module(module)
+"""
+
+
+@pytest.mark.parametrize(
+    (
+        "root_files",
+        "archive_files",
+        "loader",
+        "ordinary_code",
+        "ordinary_file",
+        "refused",
+        "not_refused",
+    ),
+    [
+        pytest.param(
+            {"probe_a.py": "", "probe_b.py": ""},
+            {
+                "probe_a.py": 'raise ImportError("clean probe_a fails")\n',
+                "probe_b.py": 'raise ImportError("clean probe_b fails")\n',
+                "zip_ok.py": "VALUE = 2\n",
+            },
+            _ZIP_OTHER_MEMBER_LOADER,
+            "import manual_loader; import zip_ok; print(zip_ok.__file__)",
+            "members.zip/zip_ok.py",
+            [],
+            ("probe_a.py", "probe_b.py"),
+            id="row-65-other-member-loaded",
+        ),
+        pytest.param(
+            {"probe_a.py": "", "probe_b.py": ""},
+            {
+                "probe_a.py": 'raise ImportError("clean probe_a fails")\n',
+                "probe_b.py": 'raise ImportError("clean probe_b fails")\n',
+                "zip_ok.py": "VALUE = 2\n",
+            },
+            _ZIP_FIRST_CANDIDATE_LOADER,
+            "import manual_loader; import probe_a; print(probe_a.__file__)",
+            "project/probe_a.py",
+            [("probe_a.py", "probe_a", "probe_a.py")],
+            ("probe_b.py",),
+            id="row-65-first-of-two-loaded",
+        ),
+        pytest.param(
+            {"probe_target.py": ""},
+            {"probe_target.py": "VALUE = 3\n"},
+            _ZIP_STALE_QUERY_LOADER,
+            "import manual_loader; import probe_target; print(probe_target.__file__)",
+            "members.zip/probe_target.py",
+            [],
+            ("probe_target.py",),
+            id="row-70-stale-query-then-library",
+        ),
+    ],
+)
+def test_a_shared_zip_loader_attributes_by_name_and_selected_spec(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    root_files: Mapping[str, str],
+    archive_files: Mapping[str, str],
+    loader: str,
+    ordinary_code: str,
+    ordinary_file: str,
+    refused: Sequence[tuple[str, str, str]],
+    not_refused: Sequence[str],
+) -> None:
+    """Rows 65 and 70: sharing a ZIP loader does not share a candidate's selected-spec identity."""
+    root = _hidden_project(tmp_path, monkeypatch, root_files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manual_loader.py").write_text(loader)
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    archive = tmp_path / "members.zip"
+    with zipfile.ZipFile(archive, "w") as members:
+        for name, text in archive_files.items():
+            members.writestr(name, text)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(outside), str(archive))))
+    monkeypatch.syspath_prepend(str(archive))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    items = [
+        f"{shown} would replace module '{name}' ({os.path.join(os.path.realpath(archive), clean)})"
+        for shown, name, clean in refused
+    ]
+    proc = subprocess.run(
+        [sys.executable, "-c", ordinary_code],
+        cwd=root,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(str(path) for path in (root, outside, archive)),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert os.path.realpath(proc.stdout.strip()) == os.path.realpath(tmp_path / ordinary_file), (
+        proc.stdout + proc.stderr
+    )
+    spy = mocker.spy(admission, "_probe_children")
+
+    message: str | None = None
+    try:
+        assert (
+            admission.refuse_hidden_dependencies(
+                root, ("manual_loader",), executor_core.POOL_CHILDREN
+            )
+            is None
+        )
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == 1, "the root suspects must trigger the child probes"
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+    assert (message is not None) is bool(items), message
+    if message is not None:
+        _assert_hidden_details(message, items)
+    for name in not_refused:
+        assert name not in (message or ""), message
+
+
+# Ordinary aliases and earlier libraries must observe the original SourceFileLoader object.
+_ORDINARY_LOADER_CHECK = """\
+import importlib.machinery
+import sys
+
+assert type(__loader__) is importlib.machinery.SourceFileLoader
+assert __spec__.loader is __loader__
+assert sys.modules[__name__].__loader__ is __loader__
+"""
+
+# A queried candidate must not alter an ordinary module served by the same loader class.
+_ORDINARY_TARGET_LOADER = """\
+import importlib.util
+
+assert importlib.util.find_spec("probe_other") is not None
+import probe_target
+"""
+
+
+@pytest.mark.parametrize(
+    ("root_files", "links", "worker_head"),
+    [
+        pytest.param(
+            {"probe_other.py": ""},
+            ("probe_target.py",),
+            _ROOT_FIRST,
+            id="row-67-canonical-alias",
+        ),
+        pytest.param(
+            {
+                "probe_other.py": "",
+                "probe_target.py": 'raise RuntimeError("root must not run")\n',
+            },
+            (),
+            ("outside", "project"),
+            id="row-67-earlier-library",
+        ),
+    ],
+)
+def test_an_alias_or_earlier_library_keeps_its_ordinary_loader(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    root_files: Mapping[str, str],
+    links: Sequence[str],
+    worker_head: tuple[str, ...],
+) -> None:
+    """Row 67: aliases and earlier libraries retain their ordinary loader object and type."""
+    root = _hidden_project(tmp_path, monkeypatch, root_files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manual_loader.py").write_text(_ORDINARY_TARGET_LOADER)
+    (outside / "probe_target.py").write_text(_ORDINARY_LOADER_CHECK)
+    (outside / "probe_other.py").write_text('raise ImportError("clean probe_other fails")\n')
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    for name in links:
+        (root / name).symlink_to(outside / name)
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(worker_head):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    spy = mocker.spy(admission, "_probe_children")
+
+    assert (
+        admission.refuse_hidden_dependencies(root, ("manual_loader",), executor_core.POOL_CHILDREN)
+        is None
+    )
+
+    assert spy.call_count == 1, "the root suspect must trigger the child probes"
+    assert _probe_reason(spy) is None, _probe_reason(spy)
+
+
+# An invoked entry with no selected module spec must fail attribution instead of guessing.
+_UNATTRIBUTABLE_ENTRY_LOADER = """\
+import importlib.util
+import sys
+import types
+
+spec = importlib.util.find_spec("probe_target")
+module = types.ModuleType("probe_target")
+sys.modules["probe_target"] = module
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    sys.modules.pop("probe_target", None)
+"""
+
+# Retrieving that same entry needs no module provenance until the callable is invoked.
+_EXEC_CALLABLE_QUERY_LOADER = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+getattr(spec.loader, "exec_module")
+"""
+
+# get_filename shares legacy wrapper code but is not itself a loading entry.
+_UNRELATED_LOADER_ENTRY = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+spec.loader.get_filename("probe_target")
+"""
+
+
+@pytest.mark.parametrize(
+    ("loader", "reason_names"),
+    [
+        pytest.param(
+            _UNATTRIBUTABLE_ENTRY_LOADER,
+            ("SourceFileLoader", "exec_module", "spec"),
+            id="row-69-invoked-without-spec",
+        ),
+        pytest.param(
+            _EXEC_CALLABLE_QUERY_LOADER,
+            (),
+            id="row-69-callable-retrieval",
+        ),
+        pytest.param(
+            _UNRELATED_LOADER_ENTRY,
+            (),
+            id="row-69-unrelated-get-filename",
+        ),
+    ],
+)
+def test_an_invoked_selected_entry_without_a_spec_fails_with_a_named_reason(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    loader: str,
+    reason_names: Sequence[str],
+) -> None:
+    """Row 69: unattributable loading fails, but retrieval and unrelated loader entries do not."""
+    html_location = _hidden_description("html")
+    root = _hidden_project(tmp_path, monkeypatch, {"probe_target.py": "", "html.py": ""})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manual_loader.py").write_text(loader)
+    (outside / "probe_target.py").write_text(
+        'raise ImportError("this probe_target cannot be imported")\n'
+    )
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    items = [
+        "probe_target.py would replace module 'probe_target' "
+        + f"({os.path.realpath(outside / 'probe_target.py')})",
+        f"html.py would replace module 'html' ({html_location})",
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    message: str | None = None
+    try:
+        assert (
+            admission.refuse_hidden_dependencies(
+                root, ("manual_loader",), executor_core.POOL_CHILDREN
+            )
+            is None
+        )
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == 1, "the root suspects must trigger the child probes"
+    reason = _probe_reason(spy)
+    assert (reason is not None) is bool(reason_names), reason
+    if reason is not None:
+        assert reason.strip(), reason
+        for name in reason_names:
+            assert name.lower() in reason.lower(), reason
+    assert (message is not None) is bool(reason_names), message
+    if message is not None:
+        _assert_hidden_details(message, items, reason)
 
 
 def test_a_namespace_that_gains_an_init_is_probed_again(
