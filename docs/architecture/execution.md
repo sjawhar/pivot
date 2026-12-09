@@ -398,6 +398,8 @@ So a shared entry copied from the candidate spec's loader onto a library loader 
 selection is an allowed limit outside the check, although a real child runs the root's file
 through that copied entry: inside the probe it is the same state as a loader whose `__init__`
 sets a shared function on each instance, which must be allowed.
+By contrast, a copy of the candidate loader's own bound method onto a library loader instance
+stays refused by the binding check, since it is bound to the candidate loader itself, not shared.
 A limit: a library loader class that stores in its own namespace the same binding another observed
 loader takes from another class (such as `exec_module = Base.exec_module`) is refused, although an
 ordinary run loads only the library file. Inside the probe it is the same state as a copy of the

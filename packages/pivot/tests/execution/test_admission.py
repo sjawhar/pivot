@@ -2876,6 +2876,32 @@ LOADED = sys.modules.get("probe_target")
 # bound method runs the clean file, which fails.
 _CANDIDATE_BOUND_LIBRARY_LOADER = _helper_candidate_bound_library_loader("spec1.loader.exec_module")
 
+# The same caller, but each library loader's __init__ stores the candidate loader's bound
+# exec_module in the instance's own dict, and the library loader class defines no exec_module.
+_INSTANCE_STORED_CANDIDATE_BOUND_LIBRARY_LOADER = """\
+import importlib
+import importlib.util
+import sys
+
+spec1 = importlib.util.find_spec("probe_target")
+
+
+class CandidateBoundLoader(CustomLoader):
+    def __init__(self, path):
+        super().__init__(path)
+        self.exec_module = spec1.loader.exec_module
+
+
+library_loader = CandidateBoundLoader
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+try:
+    import probe_target
+except ImportError:
+    pass
+LOADED = sys.modules.get("probe_target")
+"""
+
 # Each case of a shape: its id, the required module's caller, what an ordinary interpreter prints
 # once the caller has run and the file that names from the root, the modules admission refuses,
 # and the words of the probe failure, when the probe fails.
@@ -3177,6 +3203,24 @@ def _exec_from_spec(module):
             ("probe_target", "html"),
             ("CustomLoader", "exec_module", "another loader or module name"),
             id="instance-library-holds-candidate-bound-method",
+        ),
+        # A candidate loader's own bound method keeps its refusal even when a library loader
+        # instance holds it, where the binding-source comparison does not run.
+        pytest.param(
+            _helper_custom_loader_setup(
+                post_setup=_EARLIER_LIBRARY_ENTRY + _CALLER_LIBRARY_LOADER_ENTRY,
+                fresh_loaders=True,
+                loader_factory="entry_loader",
+            ),
+            None,
+            _INSTANCE_STORED_CANDIDATE_BOUND_LIBRARY_LOADER,
+            executor_core.POOL_CHILDREN,
+            "manual_loader.spec1.loader.path"
+            + " if manual_loader.LOADED.__dict__.get('RAN') == 'root' else None",
+            "probe_target.py",
+            ("probe_target", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="instance-library-instance-holds-candidate-bound-method",
         ),
         # A library loader class that stores, in its own namespace, a shared entry read from the
         # candidate's loader runs the root's file in an ordinary run, which reads that entry from
