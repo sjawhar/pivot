@@ -76,6 +76,11 @@ class Run(NamedTuple):
     root: int | None = None
 
 
+def empty_map() -> Mapping[Any, Any]:
+    """An empty read-only mapping: the `codes` or `classes` of a run that records none."""
+    return types.MappingProxyType({})
+
+
 # A run's owner, digest and initial proof: what identifies its declaration and its tombstone.
 type RunKey = tuple[Identity, str | None, bool]
 

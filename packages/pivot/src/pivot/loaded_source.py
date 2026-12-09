@@ -37,8 +37,9 @@ A worker gets the coordinator's records once, when it starts (`digests_for_worke
 
 This module is the only owner of the current payload and its publication. `source_types` defines
 the records it publishes, `source_compilation` prepares a compilation's final code and class
-markers before they are recorded, and `source_provenance` answers witness queries over one
-payload captured here (`snapshot`).
+markers before they are recorded, `source_retirement` schedules and retires the runs and markers
+in one attempt's roots, and `source_provenance` answers witness queries over one payload captured
+here (`snapshot`).
 """
 
 from __future__ import annotations
@@ -84,6 +85,7 @@ from pivot import (
     skip,
     source_compilation,
     source_provenance,
+    source_retirement,
     source_types,
 )
 
@@ -160,10 +162,6 @@ def entry_current(entry: CacheEntry[Any], obj: object, admission: str | None = N
     )
 
 
-def _empty_map() -> Mapping[Any, Any]:
-    return types.MappingProxyType({})
-
-
 @dataclasses.dataclass(slots=True, eq=False)
 class _Publication:
     payload: source_types.Payload
@@ -233,7 +231,7 @@ def _mapping[K, V](value: dict[K, V]) -> Mapping[K, V]:
 
 def _authority(
     state: source_types.Payload,
-    roots: _EvidenceRoots | None = None,
+    roots: source_retirement.EvidenceRoots | None = None,
     *,
     priority: tuple[tuple[source_types.SlotKey, ...], ...] = (),
     extra: int = 0,
@@ -247,18 +245,14 @@ def _authority(
 
     Retirement reads the owner records this revision publishes, so the payload is built once,
     after it, from those records, `changes` and the roots retirement left."""
-    ownership = _Ownership(
+    ownership = source_retirement.Ownership(
         state.history if history is None else history,
         state.owners if owners is None else owners,
         state.owner_refs if owner_refs is None else owner_refs,
     )
-    work = _evidence_roots(state) if roots is None else roots
-    if priority:
-        work.budget = _PRIORITY_STEPS + extra
-        _retire_recent(work, ownership, priority)
-    work.budget = _SERVICE_STEPS
-    _retire_oldest(work, ownership)
-    return _with_roots(
+    work = source_retirement.evidence_roots(state) if roots is None else roots
+    source_retirement.retire(work, ownership, priority, extra)
+    return source_retirement.with_roots(
         state,
         work,
         revision=source_types.Identity(),
@@ -870,7 +864,7 @@ def prune() -> None:
                     for code_id in codes:
                         code_ids[code_id] = None
             if retained:
-                runs[path] = _indexed_bucket(retained)
+                runs[path] = source_retirement.indexed_bucket(retained)
         markers = {
             key: entry for key, entry in state.markers.items() if sys.getrefcount(entry.marker) > 2
         }
@@ -881,7 +875,7 @@ def prune() -> None:
             | {active.owner for active in state.active.values()}
         )
         history = {key: value for key, value in state.history.items() if key in used_owners}
-        work = _EvidenceRoots(
+        work = source_retirement.EvidenceRoots(
             immutables.Map[str, source_types.RunBucket](runs),
             code_ids.finish(),
             immutables.Map[int, source_types.ClassMarker](markers),
@@ -894,11 +888,11 @@ def prune() -> None:
         )
         for path, bucket in runs.items():
             for serial in bucket.runs:
-                _enqueue(work, (path, serial))
+                source_retirement.enqueue(work, (path, serial))
         for address, entry in markers.items():
-            _index_marker(work, address, entry.loaded)
-            _enqueue(work, (None, address))
-        change.candidate = _with_roots(
+            source_retirement.index_marker(work, address, entry.loaded)
+            source_retirement.enqueue(work, (None, address))
+        change.candidate = source_retirement.with_roots(
             dataclasses.replace(
                 state,
                 revision=source_types.Identity(),
@@ -1768,326 +1762,6 @@ _CLAIM_POLICIES = {
 }
 
 
-# Retirement steps each source-authority publication spends on the oldest scheduled items: one
-# per slot it serves, empty or not, and one per dead weak reference it crosses beyond the first
-# a visit always crosses. One step serves one slot; a larger share only rotates live items to the
-# tail while every module stays alive.
-_SERVICE_STEPS = 1
-# Steps a claim or a finished execution first spends on its owner's latest runs and markers.
-# The newest group goes first, so many classes may defer a replaced generation's release until
-# a later claim, ordinary retirement or prune.
-_PRIORITY_STEPS = 16
-# Further priority steps a claim earns for each weak reference and marker it records.
-_EVIDENCE_STEPS = 4
-
-
-@dataclasses.dataclass(slots=True)
-class _EvidenceRoots:
-    """The run, marker and retirement roots one attempt changes; never published itself."""
-
-    runs: immutables.Map[str, source_types.RunBucket]
-    code_ids: immutables.Map[int, None]
-    markers: immutables.Map[int, source_types.ClassMarker]
-    marker_files: immutables.Map[str, immutables.Map[int, None]]
-    slots: immutables.Map[int, source_types.Slot]
-    positions: immutables.Map[source_types.SlotKey, int]
-    head: int
-    tail: int
-    serial: int
-    budget: int = 0
-
-
-def _evidence_roots(state: source_types.Payload) -> _EvidenceRoots:
-    return _EvidenceRoots(
-        state.runs,
-        state.code_ids,
-        state.markers,
-        state.marker_files,
-        state.slots,
-        state.positions,
-        state.head,
-        state.tail,
-        state.serial,
-    )
-
-
-class _Ownership(NamedTuple):
-    """The owner records a revision publishes, which its retirement reads before it is built."""
-
-    history: immutables.Map[source_types.Identity, source_types.Owner]
-    owners: immutables.Map[int, source_types.Owner]
-    owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]]
-
-
-def _with_roots(
-    state: source_types.Payload, work: _EvidenceRoots, **changes: Any
-) -> source_types.Payload:
-    """`state` with `changes` and the roots of `work`, in one copy."""
-    return dataclasses.replace(
-        state,
-        runs=work.runs,
-        code_ids=work.code_ids,
-        markers=work.markers,
-        marker_files=work.marker_files,
-        slots=work.slots,
-        positions=work.positions,
-        head=work.head,
-        tail=work.tail,
-        serial=work.serial,
-        **changes,
-    )
-
-
-def _enqueue(work: _EvidenceRoots, key: source_types.SlotKey) -> None:
-    if key not in work.positions:
-        work.slots = work.slots.set(work.tail, source_types.Slot(key))
-        work.positions = work.positions.set(key, work.tail)
-        work.tail += 1
-
-
-def _retire_recent(
-    work: _EvidenceRoots,
-    ownership: _Ownership,
-    groups: tuple[tuple[source_types.SlotKey, ...], ...],
-) -> None:
-    """Advance an owner's latest items where they wait in the queue, while budget remains."""
-    for group in groups:
-        for key in group:
-            if work.budget <= 0:
-                return
-            position = work.positions.get(key)
-            if position is None:
-                continue
-            slot = work.slots[position]
-            kept = _retire_one(work, ownership, slot)
-            if kept is None:
-                work.slots = work.slots.delete(position)
-                work.positions = work.positions.delete(key)
-            elif kept is not slot:
-                work.slots = work.slots.set(position, kept)
-
-
-def _retire_oldest(work: _EvidenceRoots, ownership: _Ownership) -> None:
-    """Advance each slot from the head once while budget remains: a kept item moves to the
-    tail, and an empty slot a retired priority item left costs a step."""
-    end = work.tail
-    while work.budget > 0 and work.head < end:
-        position = work.head
-        work.head += 1
-        slot = work.slots.get(position)
-        if slot is None:
-            work.budget -= 1
-            continue
-        work.slots = work.slots.delete(position)
-        kept = _retire_one(work, ownership, slot)
-        if kept is None:
-            work.positions = work.positions.delete(slot.key)
-            continue
-        work.slots = work.slots.set(work.tail, kept)
-        work.positions = work.positions.set(kept.key, work.tail)
-        work.tail += 1
-
-
-def _retire_one(
-    work: _EvidenceRoots, ownership: _Ownership, slot: source_types.Slot
-) -> source_types.Slot | None:
-    """Spend budget on one scheduled item: the slot that keeps it, or None once it is gone.
-
-    A live marker or weak reference keeps its item. A run whose references all died becomes a
-    byte-free tombstone unless its owner in `ownership` still needs its class lines.
-    """
-    work.budget -= 1
-    file, item = slot.key
-    if file is None:
-        entry = work.markers.get(item)
-        if entry is None:
-            return None
-        # The entry holds one reference and the call's argument another; any more is a holder.
-        if sys.getrefcount(entry.marker) > 2:
-            return slot
-        work.markers = work.markers.delete(item)
-        _unindex_marker(work, item, entry.loaded)
-        return None
-    bucket = work.runs.get(file)
-    run = None if bucket is None else bucket.runs.get(item)
-    if bucket is None or run is None or run.loaded.data is None:
-        return None
-    cursor = slot.cursor
-    # A dead weak reference stays dead: a later step resumes at the first one still live. Each
-    # visit crosses at least one dead reference, so a visit made with the last step of a budget
-    # still advances the run, and no rotation can starve it.
-    while (
-        cursor < len(run.refs)
-        and run.refs[cursor]() is None
-        and (work.budget > 0 or cursor == slot.cursor)
-    ):
-        work.budget -= 1
-        cursor += 1
-    if cursor == len(run.refs) and not _keeps_bytes(ownership, run):
-        work.runs = work.runs.set(file, _tombstoned(bucket, item, run))
-        return None
-    return slot if cursor == slot.cursor else slot._replace(cursor=cursor)
-
-
-def _keeps_bytes(ownership: _Ownership, run: source_types.Run) -> bool:
-    """Whether a run whose code and classes died still proves its live owner's class lines."""
-    owner = ownership.history.get(run.owner)
-    if owner is None or owner.module is None:
-        return False
-    proves = (
-        owner.executions == 0 if run.initial else bool(run.shared_lines) and owner.executions == 1
-    )
-    module = owner.module() if proves else None
-    resident = None if module is None else source_provenance.resident_owner(ownership, module)
-    return resident is not None and resident.identity is run.owner
-
-
-def _tombstoned(
-    bucket: source_types.RunBucket, serial: int, run: source_types.Run
-) -> source_types.RunBucket:
-    """`bucket` with `run` replaced by a byte-free tombstone, or dropped beside an equal one."""
-    key = (run.owner, run.loaded.digest, run.initial)
-    compiled = bucket.compiled
-    if run.root is not None and compiled.get((run.owner, run.root)) == serial:
-        compiled = compiled.delete((run.owner, run.root))
-    equal = bucket.tombstones.get(key)
-    if equal is not None:
-        declared = bucket.declared
-        if declared.get(key) == serial:
-            declared = declared.set(key, equal)
-        return dataclasses.replace(
-            bucket, runs=bucket.runs.delete(serial), compiled=compiled, declared=declared
-        )
-    tombstone = run._replace(
-        loaded=run.loaded._replace(data=None),
-        codes=_empty_map(),
-        classes=_empty_map(),
-        lines=frozenset(),
-        shared_lines=frozenset(),
-        refs=(),
-    )
-    return dataclasses.replace(
-        bucket,
-        runs=bucket.runs.set(serial, tombstone),
-        compiled=compiled,
-        tombstones=bucket.tombstones.set(key, serial),
-    )
-
-
-def _index_marker(work: _EvidenceRoots, address: int, loaded: source_types.Loaded) -> None:
-    for name in dict.fromkeys((loaded.filename, loaded.path)):
-        addresses = work.marker_files.get(name, immutables.Map[int, None]())
-        work.marker_files = work.marker_files.set(name, addresses.set(address, None))
-
-
-def _unindex_marker(work: _EvidenceRoots, address: int, loaded: source_types.Loaded) -> None:
-    for name in dict.fromkeys((loaded.filename, loaded.path)):
-        addresses = work.marker_files.get(name)
-        if addresses is None or address not in addresses:
-            continue
-        addresses = addresses.delete(address)
-        work.marker_files = (
-            work.marker_files.set(name, addresses) if addresses else work.marker_files.delete(name)
-        )
-
-
-def _indexed_bucket(runs: dict[int, source_types.Run]) -> source_types.RunBucket:
-    """A bucket of the runs `prune` kept, its point indexes rebuilt from them."""
-    compiled = dict[tuple[source_types.Identity, int], int]()
-    declared = dict[source_types.RunKey, int]()
-    tombstones = dict[source_types.RunKey, int]()
-    for serial, run in runs.items():
-        key = (run.owner, run.loaded.digest, run.initial)
-        declared.setdefault(key, serial)
-        if run.loaded.data is None:
-            tombstones.setdefault(key, serial)
-        elif run.root is not None and run.root in run.codes:
-            compiled[run.owner, run.root] = serial
-    return source_types.RunBucket(
-        immutables.Map[int, source_types.Run](runs),
-        immutables.Map[tuple[source_types.Identity, int], int](compiled),
-        immutables.Map[source_types.RunKey, int](declared),
-        immutables.Map[source_types.RunKey, int](tombstones),
-    )
-
-
-def _append_run(
-    work: _EvidenceRoots,
-    run: source_types.Run,
-    files: tuple[str, ...],
-    code: types.CodeType | None,
-) -> tuple[source_types.SlotKey, ...]:
-    """Append `run` to each file's bucket that lacks it, and schedule its retirement there.
-
-    A bucket holds a prepared run of `code` already when it holds the owner's run of that live
-    final code, and a declaration run when it holds a run with the same owner, digest and
-    initial proof.
-    """
-    code_ids = work.code_ids
-    for code_id in run.codes:
-        if code_id not in code_ids:
-            code_ids = code_ids.set(code_id, None)
-    work.code_ids = code_ids
-    key = (run.owner, run.loaded.digest, run.initial)
-    added = list[source_types.SlotKey]()
-    for file in files:
-        bucket = work.runs.get(file)
-        if bucket is None:
-            bucket = source_types.RunBucket()
-        elif code is None:
-            if key in bucket.declared:
-                continue
-        else:
-            held = bucket.compiled.get((run.owner, id(code)))
-            previous = None if held is None else bucket.runs.get(held)
-            reference = None if previous is None else previous.codes.get(id(code))
-            if reference is not None and reference() is code:
-                continue
-        compiled = bucket.compiled
-        if code is not None:
-            compiled = compiled.set((run.owner, id(code)), work.serial)
-        declared = bucket.declared
-        if key not in declared:
-            declared = declared.set(key, work.serial)
-        work.runs = work.runs.set(
-            file,
-            source_types.RunBucket(
-                bucket.runs.set(work.serial, run), compiled, declared, bucket.tombstones
-            ),
-        )
-        slot: source_types.SlotKey = (file, work.serial)
-        _enqueue(work, slot)
-        added.append(slot)
-    if added:
-        work.serial += 1
-    return tuple(added)
-
-
-def _register_markers(
-    work: _EvidenceRoots, prepared: source_compilation.PreparedCode, owner: source_types.Identity
-) -> tuple[source_types.SlotKey, ...]:
-    """Record one shared entry per fresh class marker, indexed by the files it was compiled from,
-    and schedule the retirement of each entry it adds."""
-    added = list[source_types.SlotKey]()
-    for constant in prepared.markers:
-        address = id(constant.marker)
-        held = work.markers.get(address)
-        # A second claim of the same compilation keeps its entry: a copy would hold the integer.
-        if held is not None and held.loaded is prepared.loaded and held.owner is owner:
-            continue
-        if held is not None:
-            _unindex_marker(work, address, held.loaded)
-        work.markers = work.markers.set(
-            address,
-            source_types.ClassMarker(constant.marker, prepared.loaded, owner, constant.original),
-        )
-        _index_marker(work, address, prepared.loaded)
-        slot: source_types.SlotKey = (None, address)
-        _enqueue(work, slot)
-        added.append(slot)
-    return tuple(added)
-
-
 def _claim(
     loaded: source_types.Loaded,
     module: types.ModuleType | None,
@@ -2129,13 +1803,15 @@ def _claim(
         shared_lines = prepared.shared_lines
         initial = False
         code = prepared.code
-    run_codes: Mapping[int, weakref.ReferenceType[types.CodeType]] = _empty_map()
-    run_classes: Mapping[int, weakref.ReferenceType[type]] = _empty_map()
+    run_codes: Mapping[int, weakref.ReferenceType[types.CodeType]] = source_types.empty_map()
+    run_classes: Mapping[int, weakref.ReferenceType[type]] = source_types.empty_map()
     if evidence is not None:
         run_codes, run_classes = evidence
     refs: source_types.Evidence = (*run_codes.values(), *run_classes.values())
     # The retirement work a claim may add for its owner's earlier items grows with what it records.
-    extra = _EVIDENCE_STEPS * (len(refs) + (0 if prepared is None else len(prepared.markers)))
+    extra = source_retirement.EVIDENCE_STEPS * (
+        len(refs) + (0 if prepared is None else len(prepared.markers))
+    )
     for change in _update():
         state = change.state
         resident = sys.modules.get(name)
@@ -2201,7 +1877,7 @@ def _claim(
             updates["owner_refs"] = state.owner_refs.set(id(module), reference)
         updates["history"] = state.history.set(owner.identity, owner)
         updates["repeated_files"] = _record_reexecuted_files(state, owner)
-        roots = _evidence_roots(state)
+        roots = source_retirement.evidence_roots(state)
         added: tuple[source_types.SlotKey, ...] = ()
         if evidence is not None and (prepared is not None or owner.executions <= 1):
             run = source_types.Run(
@@ -2216,9 +1892,9 @@ def _claim(
                 refs=refs,
                 root=None if code is None else id(code),
             )
-            added = _append_run(roots, run, run_files, code)
+            added = source_retirement.append_run(roots, run, run_files, code)
             if prepared is not None:
-                added += _register_markers(roots, prepared, owner.identity)
+                added += source_retirement.register_markers(roots, prepared, owner.identity)
         # Escaped code can outlive its module's name; never overwrite the replacement's claim.
         if policy.writes_bulk and (
             module is None or resident is module or not source_provenance.is_real_module(resident)
