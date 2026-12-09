@@ -704,15 +704,13 @@ def entry_calls(frame, code):
         if runs_binding(local, code, cells, bound, first):
             index = 0 if bound is unbound else 1
             target = entry_argument(local, code, index, entry_targets[entry])
-            calls.append((entry, loader, target))
+            calls.append((entry, loader, target, bound))
     return calls
 
-def loads_ordinary_selection(frame, code, entry, spec, name):
-    # A staticmethod, a classmethod or a bound method stored on a loader class runs one binding
-    # for every instance, so entry_calls matches a call through any instance to the candidate's
-    # loader. When the spec's own library or alias loader resolves the entry to that same binding,
-    # the call is that loader's load. An instance method never passes: the spec's loader binds it
-    # to itself, and the frame's receiver is the candidate's loader.
+def loads_ordinary_selection(frame, code, entry, spec, name, calls):
+    # Only a call whose matched records all hold a shared binding, with the receiver the spec's
+    # own loader lookup gives, counts as that loader's load. No record may be bound to its own
+    # loader: a call that matched an instance-bound record keeps every check.
     selection = selections.get(id(spec))
     if not (
         selection is not None
@@ -724,6 +722,11 @@ def loads_ordinary_selection(frame, code, entry, spec, name):
         return False
     function, bound = entry_function(selection[2], entry)
     if function is None or function.__code__ is not code:
+        return False
+    if any(
+        call_bound is not bound or call_bound is call_loader
+        for _, call_loader, _, call_bound in calls
+    ):
         return False
     local = frame.f_locals
     return runs_binding(
@@ -750,9 +753,12 @@ def attribute_entry(frame, code):
     calls = entry_calls(frame, code)
     if not calls:
         return
-    entry, loader, target = calls[0]
-    loaders = [call[1] for call in calls]
-    if any(call[0] != entry or call[2] is not target for call in calls):
+    entry, loader, target, _ = calls[0]
+    loaders = [call_loader for _, call_loader, _, _ in calls]
+    if any(
+        call_entry != entry or call_target is not target
+        for call_entry, _, call_target, _ in calls
+    ):
         fail_attribution(loader, entry, None, "its code runs more than one loading entry")
         return
     if target is missing:
@@ -778,7 +784,7 @@ def attribute_entry(frame, code):
             if selection[1][1] == "candidate":
                 start_candidate(name, spec, selection[1])
             return
-        elif loads_ordinary_selection(frame, code, entry, spec, name):
+        elif loads_ordinary_selection(frame, code, entry, spec, name, calls):
             # Another loader runs the binding its class shares on its own library or alias spec.
             return
         else:
@@ -802,7 +808,7 @@ def attribute_entry(frame, code):
             fail_attribution(loader, entry, name, reason)
         return
     if entry == "load_module" and loads_ordinary_selection(
-        frame, code, entry, legacy_fallback_spec(frame), name
+        frame, code, entry, legacy_fallback_spec(frame), name, calls
     ):
         return
     # Only a loader that served a candidate selection of this name can start it.
