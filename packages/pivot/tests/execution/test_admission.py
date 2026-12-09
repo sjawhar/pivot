@@ -721,6 +721,33 @@ def test_a_later_caught_load_keeps_the_first_candidate_winner(
     assert "sub/repeat_target.py" not in message, message
 
 
+def _helper_assert_manual_loader_admission(
+    root: pathlib.Path,
+    spy: "MagicMock",
+    items: Sequence[str],
+    probes: int,
+    probe_count_message: str,
+) -> str | None:
+    """Check manual-loader admission against the expected refusals and return its message."""
+    message: str | None = None
+    try:
+        assert (
+            admission.refuse_hidden_dependencies(
+                root, ("manual_loader",), executor_core.POOL_CHILDREN
+            )
+            is None
+        )
+    except exceptions.HiddenDependencyError as error:
+        message = str(error)
+
+    assert spy.call_count == probes, probe_count_message
+    assert spy.call_count == 0 or _probe_reason(spy) is None, _probe_reason(spy)
+    assert (message is not None) is bool(items), message
+    if message is not None:
+        _assert_hidden_details(message, items)
+    return message
+
+
 @pytest.mark.parametrize(
     ("root_files", "loader", "probes", "ordinary_file", "refused"),
     [
@@ -792,22 +819,9 @@ def test_a_direct_loader_keeps_a_candidate_after_caught_clean_load_failure(
     )
     spy = mocker.spy(admission, "_probe_children")
 
-    message: str | None = None
-    try:
-        assert (
-            admission.refuse_hidden_dependencies(
-                root, ("manual_loader",), executor_core.POOL_CHILDREN
-            )
-            is None
-        )
-    except exceptions.HiddenDependencyError as error:
-        message = str(error)
-
-    assert spy.call_count == probes, "only a root suspect must trigger the child probes"
-    assert spy.call_count == 0 or _probe_reason(spy) is None, _probe_reason(spy)
-    assert (message is not None) is bool(items), message
-    if message is not None:
-        _assert_hidden_details(message, items)
+    _helper_assert_manual_loader_admission(
+        root, spy, items, probes, "only a root suspect must trigger the child probes"
+    )
 
 
 # Extension creation can fail before the target gets a module object.
@@ -1196,22 +1210,9 @@ def test_a_direct_loading_entry_keeps_its_selected_candidate(
     exec(_CUSTOM_LOADER_SETUP, setup.__dict__)
     spy = mocker.spy(admission, "_probe_children")
 
-    message: str | None = None
-    try:
-        assert (
-            admission.refuse_hidden_dependencies(
-                root, ("manual_loader",), executor_core.POOL_CHILDREN
-            )
-            is None
-        )
-    except exceptions.HiddenDependencyError as error:
-        message = str(error)
-
-    assert spy.call_count == probes, "only a root suspect must trigger the child probes"
-    assert spy.call_count == 0 or _probe_reason(spy) is None, _probe_reason(spy)
-    assert (message is not None) is bool(items), message
-    if message is not None:
-        _assert_hidden_details(message, items)
+    _helper_assert_manual_loader_admission(
+        root, spy, items, probes, "only a root suspect must trigger the child probes"
+    )
 
 
 # Loading another ZIP member must not turn a candidate query into a load.
@@ -1365,22 +1366,9 @@ def test_a_shared_zip_loader_attributes_by_name_and_selected_spec(
     )
     spy = mocker.spy(admission, "_probe_children")
 
-    message: str | None = None
-    try:
-        assert (
-            admission.refuse_hidden_dependencies(
-                root, ("manual_loader",), executor_core.POOL_CHILDREN
-            )
-            is None
-        )
-    except exceptions.HiddenDependencyError as error:
-        message = str(error)
-
-    assert spy.call_count == 1, "the root suspects must trigger the child probes"
-    assert _probe_reason(spy) is None, _probe_reason(spy)
-    assert (message is not None) is bool(items), message
-    if message is not None:
-        _assert_hidden_details(message, items)
+    message = _helper_assert_manual_loader_admission(
+        root, spy, items, 1, "the root suspects must trigger the child probes"
+    )
     for name in not_refused:
         assert name not in (message or ""), message
 
