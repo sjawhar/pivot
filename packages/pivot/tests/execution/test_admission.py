@@ -1916,7 +1916,8 @@ LOADED = None
 """
 
 # A loader with no inherited __dict__ descriptor and a raising __dict__ property holds its
-# override on the instance; the class methods are decoys.
+# override on the instance; the class methods are decoys. No built-in descriptor reads that
+# dict, so the override is outside observation and its direct execution runs as at main.
 _DIRECT_DICT_EXEC_SETUP = (
     _helper_custom_loader_setup(
         class_header="class CustomLoader:",
@@ -1926,7 +1927,8 @@ _DIRECT_DICT_EXEC_SETUP = (
     + _INSTANCE_EXEC_OVERRIDE
 )
 
-# The same loader, whose create_module override fails as a clean load does.
+# The same loader, whose create_module override fails as a clean load does. module_from_spec
+# records the selected spec whatever entry the hidden dict holds.
 _DIRECT_DICT_CREATE_SETUP = (
     _helper_custom_loader_setup(
         class_header="class CustomLoader:",
@@ -2220,6 +2222,24 @@ _HIDDEN_DICT_KEY_QUERY_LOADER = (
     _DICT_CHECKED_QUERY_LOADER + "assert spec is not None\nLOADED = None\n"
 )
 
+# A slot holds the override while a __dict__ property hides the instance dict that a base gives.
+_HIDDEN_DICT_SLOT_EXEC_SETUP = (
+    _helper_custom_loader_setup(
+        preamble="""
+class _DictBase:
+    pass
+""",
+        class_header="class CustomLoader(_DictBase):",
+        initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
+        members="""
+    __slots__ = ("path", "exec_module")
+    del exec_module
+"""
+        + _RAISING_LOADER_DICT,
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
 
 @pytest.mark.parametrize(
     ("setup", "caller", "root_files", "ordinary_file", "refused"),
@@ -2229,7 +2249,7 @@ _HIDDEN_DICT_KEY_QUERY_LOADER = (
             _DICT_CHECKED_EXEC_LOADER + _LOADED_AFTER_ENTRY,
             {"probe_target.py": ""},
             "probe_target.py",
-            ("probe_target.py",),
+            (),
             id="r5-direct-object-dict-exec-override",
         ),
         pytest.param(
@@ -2383,6 +2403,14 @@ _HIDDEN_DICT_KEY_QUERY_LOADER = (
             None,
             (),
             id="r6-hidden-dict-key",
+        ),
+        pytest.param(
+            _HIDDEN_DICT_SLOT_EXEC_SETUP,
+            _DICT_CHECKED_EXEC_LOADER + _LOADED_AFTER_ENTRY,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r6-hidden-dict-transparent-data-slot",
         ),
     ],
 )
