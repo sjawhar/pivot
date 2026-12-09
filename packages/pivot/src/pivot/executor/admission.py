@@ -796,12 +796,12 @@ def attribute_entry(frame, code):
             return
         # A record not bound to its own loader (a static method, a class method of an instance
         # loader, or a bound method of another object) does not show which loader object the
-        # caller used. A record bound to its own loader shows the receiver, but not whose
-        # attribute the caller read when another observed loader's record matched the same call.
-        # So the call is the selection's loader's own when every matched record belongs to that
-        # loader (one loader object, whatever the binding), or when that loader's own-bound
+        # caller used, and a record bound to its own loader shows the receiver but not whose
+        # attribute the caller read; either matters only when another observed loader's record
+        # matched the same call. So the call is the selection's loader's own when every matched
+        # record belongs to that loader, whatever the binding, or when that loader's own-bound
         # record matched and the import system called the entry for this spec; otherwise the
-        # import-system exemption and the strict rules decide.
+        # shared-binding import-system exemption below and the strict rules decide.
         elif selection[3] == name and (
             all(known is selection[2] for known in loaders)
             or (

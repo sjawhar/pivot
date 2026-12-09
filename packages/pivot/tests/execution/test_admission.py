@@ -3530,7 +3530,6 @@ spec = importlib.util.find_spec("probe_target")
 module = importlib.util.module_from_spec(spec)
 sys.modules["probe_target"] = module
 spec.loader.exec_module(module)
-LOADED = module
 """
 
 # An ordinary child's exec audit distinguishes the library file from the root candidate.
@@ -3567,6 +3566,7 @@ print(json.dumps({
 def test_one_directory_loader_runs_its_own_library_spec_after_a_candidate_query(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
     preamble: str,
     members: str,
 ) -> None:
@@ -3603,12 +3603,16 @@ def test_one_directory_loader_runs_its_own_library_spec_after_a_candidate_query(
     assert root_path not in ordinary["executed"], ordinary
     assert ordinary["origin"] == library_path, ordinary
     assert ordinary["root_marker"] is None, ordinary
-    message = None
-    try:
-        admission.refuse_hidden_dependencies(root, ("manual_loader",), executor_core.POOL_CHILDREN)
-    except exceptions.HiddenDependencyError as error:
-        message = str(error)
-    assert message is None, message
+    assert ordinary["first_loader"] == "SourceFileLoader", ordinary
+    assert ordinary["second_loader"] == "CustomLoader", ordinary
+
+    _helper_assert_manual_loader_admission(
+        root,
+        mocker.spy(admission, "_probe_children"),
+        (),
+        1,
+        "the root suspects must trigger the child probes",
+    )
 
 
 # A direct partial entry has no Python function to observe and no import-system load start.
