@@ -1,3 +1,4 @@
+import functools
 import gc
 import importlib.abc
 import importlib.machinery
@@ -7,7 +8,7 @@ import threading
 import types
 import weakref
 import zipimport
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast, final
 
 import pytest
 import xxhash
@@ -582,3 +583,196 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
         assert edited == []
         assert refused == [helper.name]
         assert worker_info["fingerprint"] == clean_manifest
+
+
+_FAILS_AFTER_CLASS = (
+    b'class Config:\n    X = "old"\n\n\nraise RuntimeError("after the class statement")\n'
+)
+_RUNS_AGAIN = b'class Config:\n    X = "new"\n'
+
+
+@final
+class _FileCodes:
+    """A profile function that keeps a weak reference to each code object run from one file."""
+
+    def __init__(self, path: pathlib.Path) -> None:
+        self.filename = str(path)
+        self.names = set[str]()
+        self.refs = list[weakref.ReferenceType[types.CodeType]]()
+
+    def __call__(self, frame: types.FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code.co_filename == self.filename:
+            self.names.add(frame.f_code.co_name)
+            self.refs.append(weakref.ref(frame.f_code))
+
+
+def _helper_fail_after_class(
+    helper: test_reload_source._Route, monkeypatch: pytest.MonkeyPatch, codes: _FileCodes
+) -> None:
+    """Run a fresh module object once through the real loader; its body raises after its class."""
+    helper.write(_FAILS_AFTER_CLASS)
+    with pytest.raises(RuntimeError, match="after the class statement"):
+        source_races._profiled(codes, functools.partial(helper.load, monkeypatch))
+    assert {"<module>", "Config"} <= codes.names, codes.names
+    owner = loaded_source._snapshot().owners[id(sys.modules[helper.name])]
+    assert (owner.executions, owner.completed, owner.failed) == (1, 1, True), owner
+    assert loaded_source.file_record(str(helper.path)) == "", "a failed run records no bytes"
+
+
+def _helper_retire(helper: test_reload_source._Route, codes: _FileCodes) -> None:
+    """Pop the helper's module object and prune until it, its record and its code are gone."""
+    retired = weakref.ref(sys.modules.pop(helper.name))
+    # Each round frees the next holder: the failed run's traceback, then the payload that holds
+    # the popped module, then its classes' reference cycles, whose markers the last prune sees.
+    for _ in range(3):
+        gc.collect()
+        loaded_source.prune()
+    assert retired() is None, "the helper's module object must die, not merely leave sys.modules"
+    assert all(ref() is None for ref in codes.refs), "every code object run from the file must die"
+    assert loaded_source.file_record(str(helper.path)) is None
+    assert helper.name not in loaded_source.digests()
+
+
+def _helper_class_outliving_failed_run(
+    helper: test_reload_source._Route, monkeypatch: pytest.MonkeyPatch
+) -> type:
+    """The class a failed run defined, returned after that run's module, code and record die."""
+    codes = _FileCodes(helper.path)
+    _helper_fail_after_class(helper, monkeypatch, codes)
+    held = cast("type", vars(sys.modules[helper.name])["Config"])
+    _helper_retire(helper, codes)
+    return held
+
+
+def _helper_marker_entries(
+    state: loaded_source._Payload, helper: test_reload_source._Route
+) -> list[loaded_source._ClassMarker]:
+    return [entry for entry in state.markers.values() if entry.loaded.module == helper.name]
+
+
+def _helper_failed_runs_marker(helper: test_reload_source._Route) -> loaded_source._ClassMarker:
+    """The helper's one recorded class marker, whose owner failed its only execution."""
+    state = loaded_source._snapshot()
+    entries = _helper_marker_entries(state, helper)
+    assert len(entries) == 1, entries
+    owner = state.history[entries[0].owner]
+    assert (owner.executions, owner.failed) == (1, True), owner
+    return entries[0]
+
+
+def _helper_declared_pipeline(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, helper: test_reload_source._Route
+) -> compose.Pipeline:
+    """A file-hash stage that declares the helper's file and holds nothing the helper defined."""
+    declared = str(helper.path.relative_to(root))
+    source = (
+        b"import pivot\n\n\n"
+        + f"@pivot.no_fingerprint(code_deps=[{declared!r}])\n".encode()
+        + b'def stage() -> str:\n    return "declared"\n'
+        + b"\n\nwith pivot.Pipeline('declared') as pipeline:\n    pivot.stage(stage)()\n"
+    )
+    stage = test_reload_source._helper_stage(root, monkeypatch, source)
+    return cast("compose.Pipeline", stage.__globals__["pipeline"])
+
+
+def _helper_assert_declared_file_refused(
+    pipeline: compose.Pipeline, helper: test_reload_source._Route, root: pathlib.Path
+) -> None:
+    assert loaded_source.modules_without_one_run({str(helper.path)}) == {helper.name}
+    info = pipeline.get_stage("declared/stage")
+    assert info["func"]() == "declared"
+    cached = dict(pipeline.ensure_fingerprint(info["name"]))
+    test_reload_source._helper_row23_assert_unreadable(cached, helper, root)
+    uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    assert uncached == cached
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+def test_file_hash_keeps_unreadable_while_a_failed_runs_class_holds_its_only_marker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A class that outlives its module's failed run keeps the declared file refused through its
+    live marker alone: no repeated-file fact, record, module object or code remains."""
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        helper = test_reload_source._Route(root, "reload_helper", route)
+        held = _helper_class_outliving_failed_run(helper, monkeypatch)
+        pipeline = _helper_declared_pipeline(root, monkeypatch, helper)
+        entry = _helper_failed_runs_marker(helper)
+        assert vars(held)["__firstlineno__"] is entry.marker, "the class must hold the marker"
+        repeated = loaded_source._snapshot().repeated_files
+        assert not any(helper.name in names for names in repeated.values()), repeated
+
+        _helper_assert_declared_file_refused(pipeline, helper, root)
+        assert vars(held)["X"] == "old", "the class must stay alive through the reads"
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+def test_file_hash_ignores_an_orphan_marker_of_a_failed_run_that_prune_has_not_reclaimed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Once nothing holds a failed run's class marker, its still-recorded entry supplies no
+    refusal for the declared file, which has no repeated-file fact."""
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        helper = test_reload_source._Route(root, "reload_helper", route)
+        held = _helper_class_outliving_failed_run(helper, monkeypatch)
+        marker_id = id(vars(held)["__firstlineno__"])
+        retired = weakref.ref(held)
+        del held
+        gc.collect()
+        assert retired() is None, "no holder may keep the failed run's class alive"
+
+        # No prune or other publication ran since the class died, so its entry is still recorded.
+        entry = _helper_failed_runs_marker(helper)
+        assert id(entry.marker) == marker_id, "the dead class's marker entry must remain"
+        repeated = loaded_source._snapshot().repeated_files
+        assert not any(helper.name in names for names in repeated.values()), repeated
+
+        assert loaded_source.modules_without_one_run({str(helper.path)}) == set(), (
+            "an orphan marker must not refuse its declared file"
+        )
+
+
+@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+def test_file_hash_keeps_unreadable_for_a_twice_run_file_after_its_markers_and_code_die(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A module object that ran twice keeps its declared file refused through the repeated-file
+    fact after its classes, markers, code and module object die and prune reclaims them."""
+    root = tmp_path.resolve()
+    (root / ".pivot").mkdir()
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    with project.bound_root(root):
+        helper = test_reload_source._Route(root, "reload_helper", route)
+        codes = _FileCodes(helper.path)
+        _helper_fail_after_class(helper, monkeypatch, codes)
+        module = sys.modules[helper.name]
+        first = weakref.ref(vars(module)["Config"])
+        helper.write(_RUNS_AGAIN)
+        source_races._profiled(codes, functools.partial(helper.reload, module, monkeypatch))
+        second = weakref.ref(vars(module)["Config"])
+        assert module.Config.X == "new"
+        assert any(
+            vars(module.Config)["__firstlineno__"] is entry.marker
+            for entry in _helper_marker_entries(loaded_source._snapshot(), helper)
+        ), "the second run's class must hold a recorded marker"
+        assert helper.name in loaded_source._snapshot().repeated_files[str(helper.path)]
+
+        del module
+        _helper_retire(helper, codes)
+        assert first() is None and second() is None, "every class the file defined must die"
+        assert not _helper_marker_entries(loaded_source._snapshot(), helper), (
+            "prune must reclaim every dead marker"
+        )
+        assert helper.name in loaded_source._snapshot().repeated_files[str(helper.path)]
+
+        pipeline = _helper_declared_pipeline(root, monkeypatch, helper)
+        _helper_assert_declared_file_refused(pipeline, helper, root)
