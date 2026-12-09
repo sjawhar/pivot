@@ -2739,6 +2739,20 @@ LOADED = probe_target
 # LOADED stays the imported module, which the reload gives the library spec again.
 _EARLIER_LIBRARY_RELOAD_LOADER = _EARLIER_LIBRARY_LOADER + "importlib.reload(probe_target)\n"
 
+# The same import, then a reload into the root's candidate, whose spec _exec holds.
+_LEGACY_CANDIDATE_RELOAD_LOADER = (
+    _EARLIER_LIBRARY_LOADER
+    + """\
+sys.path.remove(earlier_lib)
+importlib.invalidate_caches()
+try:
+    importlib.reload(probe_target)
+except KeyError:
+    # The probe's clean load fails and removes the module, so _exec's final sys.modules.pop raises.
+    pass
+"""
+)
+
 # A legacy entry that the required module runs on the selected spec's loader while it is itself
 # being imported, keeping the module the entry leaves in sys.modules.
 _LEGACY_KEPT_LOADER = """\
@@ -2873,12 +2887,22 @@ _LEGACY_LIBRARY_RELOAD_CASE = (
     (),
     (),
 )
-# An ordinary interpreter runs this caller to its end, which is all it shows.
+# The control for the library-only exemption on the _exec route: the reload starts the candidate.
+_LEGACY_CANDIDATE_RELOAD_CASE = (
+    "candidate-reload",
+    _LEGACY_CANDIDATE_RELOAD_LOADER,
+    _LOADED_ORIGIN,
+    "probe_target.py",
+    ("probe_target",),
+    (),
+)
+# An ordinary interpreter's root loader runs the root's file, so the module holds its marker.
 _MISMATCHED_CASE = (
     "mismatched",
     _MISMATCHED_SPEC_LOADER,
-    "None",
-    None,
+    "manual_loader.spec1.loader.path"
+    + " if manual_loader.module.__dict__.get('RAN') == 'root' else None",
+    "probe_target.py",
     ("probe_target", "html"),
     ("CustomLoader", "exec_module", "another loader or module name"),
 )
@@ -2909,13 +2933,23 @@ _SHARED_ENTRY_SHAPES = (
         with open(path) as source:
             exec(compile(source.read(), path, "exec"), module.__dict__)
 """,
-        (_EARLIER_LIBRARY_CASE, _EXEC_CANDIDATE_CASE),
+        (
+            _EARLIER_LIBRARY_CASE,
+            _EXEC_CANDIDATE_CASE,
+            # A real child runs the root's file here, though the clean loader shares the binding.
+            _MISMATCHED_CASE,
+        ),
     ),
     (
         "bound-helper-exec",
         _BOUND_EXEC_HELPER,
         _BOUND_EXEC_MEMBER,
-        (_EARLIER_LIBRARY_CASE, _EXEC_CANDIDATE_CASE),
+        (
+            _EARLIER_LIBRARY_CASE,
+            _EXEC_CANDIDATE_CASE,
+            # A real child runs the root's file here, though the clean loader shares the helper.
+            _MISMATCHED_CASE,
+        ),
     ),
     (
         "static-legacy",
@@ -2930,6 +2964,7 @@ _SHARED_ENTRY_SHAPES = (
         (
             _EARLIER_LIBRARY_CASE,
             _LEGACY_LIBRARY_RELOAD_CASE,
+            _LEGACY_CANDIDATE_RELOAD_CASE,
             _LEGACY_CANDIDATE_CASE,
             _LEGACY_HELD_SPEC_CASE,
         ),
@@ -2947,6 +2982,7 @@ _SHARED_ENTRY_SHAPES = (
         (
             _EARLIER_LIBRARY_CASE,
             _LEGACY_LIBRARY_RELOAD_CASE,
+            _LEGACY_CANDIDATE_RELOAD_CASE,
             _LEGACY_CANDIDATE_CASE,
             _LEGACY_HELD_SPEC_CASE,
         ),
@@ -3118,12 +3154,19 @@ def test_a_shared_loading_function_keeps_distinct_loader_instances_separate(
     """A loading function that every instance of a loader class runs (a staticmethod, a
     classmethod or a helper's bound method stored on the class) starts the root's candidate only
     when it runs on that candidate's selected spec: an earlier library that a new instance of the
-    class loads is allowed. An instance method run on another instance's spec still fails. In
-    the startup rows only a module a worker imports at its start queries the candidate."""
+    class loads is allowed. The candidate's own loader run on another instance's spec still fails,
+    through an instance method or a shared function. In the startup rows only a module a worker
+    imports at its start queries the candidate."""
     html_location = _hidden_description("html")
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     root, outside, custom = _helper_custom_loading_project(
-        tmp_path, monkeypatch, {"probe_target.py": "", "html.py": ""}, setup, caller, startup
+        tmp_path,
+        monkeypatch,
+        # The root's file marks the module it runs, so an ordinary run can show that it ran.
+        {"probe_target.py": 'RAN = "root"\n', "html.py": ""},
+        setup,
+        caller,
+        startup,
     )
     earlier = tmp_path / "earlier_lib"
     earlier.mkdir()
