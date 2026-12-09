@@ -41,7 +41,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 import xxhash
 
@@ -252,17 +252,7 @@ _active_source_map: contextvars.ContextVar[dict[str, str] | None] = contextvars.
     "_active_source_map", default=None
 )
 
-_source_selection: "contextvars.ContextVar[dict[str, loaded_source.SourceWitness] | None]" = (
-    contextvars.ContextVar("fingerprint_source_selection", default=None)
-)
-
-_source_checks: "contextvars.ContextVar[dict[int, loaded_source.SourceCheck] | None]" = (
-    contextvars.ContextVar("fingerprint_source_checks", default=None)
-)
 type CodeContributions = dict[str, dict[str | None, set[str]]]
-_code_contributions: contextvars.ContextVar[CodeContributions | None] = contextvars.ContextVar(
-    "fingerprint_code_contributions", default=None
-)
 
 
 def _merge_contributions(
@@ -325,14 +315,19 @@ def render_code_owners(
             )
 
 
-class SourceEvidence(NamedTuple):
+@dataclasses.dataclass(slots=True, eq=False)
+class SourceEvidence:
+    """The source evidence of one attempt (`source_evidence`). The attempt fills its dicts in place
+    and sets `invalid` once a stale child or a conflicting same-subject observation makes it
+    unusable."""
+
     revision: "loaded_source.Identity"
     records: "dict[str, loaded_source.SourceWitness]"
     checks: "dict[int, loaded_source.SourceCheck]"
     contributions: CodeContributions
     files: dict[str, str | None]
     sources: dict[str, str]
-    invalid: list[bool]
+    invalid: bool = False
 
     def current(self) -> bool:
         # Old subjects can stay alive after their module bindings change on reexecution.
@@ -347,11 +342,10 @@ class SourceEvidence(NamedTuple):
         )
 
 
-_source_files: contextvars.ContextVar[dict[str, str | None] | None] = contextvars.ContextVar(
-    "fingerprint_source_files", default=None
-)
-_source_invalid: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
-    "fingerprint_source_invalid", default=None
+# The evidence of the innermost active attempt (`source_evidence`), None outside every attempt.
+# `_active_source_map` stays separate: its node-local lifetime differs from the attempt's.
+_active_evidence: contextvars.ContextVar[SourceEvidence | None] = contextvars.ContextVar(
+    "fingerprint_active_evidence", default=None
 )
 _retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fingerprint_retrying", default=False
@@ -359,8 +353,13 @@ _retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 def _invalidate_source_evidence() -> None:
-    if (invalid := _source_invalid.get()) is not None and not invalid:
-        invalid.append(True)
+    if (evidence := _active_evidence.get()) is not None:
+        evidence.invalid = True
+
+
+def _active_evidence_invalid() -> bool:
+    """Whether the active attempt is invalid; False outside every attempt."""
+    return (evidence := _active_evidence.get()) is not None and evidence.invalid
 
 
 def _checks_match(first: "loaded_source.SourceCheck", second: "loaded_source.SourceCheck") -> bool:
@@ -380,47 +379,37 @@ def _checks_match(first: "loaded_source.SourceCheck", second: "loaded_source.Sou
     )
 
 
-def _record_check(
-    checks: "dict[int, loaded_source.SourceCheck]", check: "loaded_source.SourceCheck"
-) -> None:
+def _record_check(evidence: SourceEvidence, check: "loaded_source.SourceCheck") -> None:
     subject = check.subject()
     if subject is None:
-        _invalidate_source_evidence()
+        evidence.invalid = True
         return
     identity = id(subject)
-    previous = checks.get(identity)
+    previous = evidence.checks.get(identity)
     if previous is None:
-        checks[identity] = check
+        evidence.checks[identity] = check
     elif not _checks_match(previous, check):
-        _invalidate_source_evidence()
+        evidence.invalid = True
 
 
-def _record_file(files: dict[str, str | None], path: str, digest: str | None) -> None:
-    if path not in files:
-        files[path] = digest
-    elif files[path] != digest:
-        _invalidate_source_evidence()
+def _record_file(evidence: SourceEvidence, path: str, digest: str | None) -> None:
+    if path not in evidence.files:
+        evidence.files[path] = digest
+    elif evidence.files[path] != digest:
+        evidence.invalid = True
 
 
 @contextlib.contextmanager
 def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
-    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}, list[bool]())
-    selection_token = _source_selection.set(evidence.records)
-    checks_token = _source_checks.set(evidence.checks)
-    contributions_token = _code_contributions.set(evidence.contributions)
-    files_token = _source_files.set(evidence.files)
-    invalid_token = _source_invalid.set(evidence.invalid)
+    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
+    evidence_token = _active_evidence.set(evidence)
     sources_token = _active_source_map.set(
         None if _active_source_map.get() is None else evidence.sources
     )
     try:
         yield evidence
     finally:
-        _source_selection.reset(selection_token)
-        _source_checks.reset(checks_token)
-        _code_contributions.reset(contributions_token)
-        _source_files.reset(files_token)
-        _source_invalid.reset(invalid_token)
+        _active_evidence.reset(evidence_token)
         _active_source_map.reset(sources_token)
     if not merge:
         return
@@ -429,7 +418,7 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
     if (
         not evidence.invalid
         and loaded_source.source_revision() is evidence.revision
-        and (_source_checks.get() is not None or evidence.current())
+        and (_active_evidence.get() is not None or evidence.current())
     ):
         _merge_evidence(evidence, prefix=prefix)
         return
@@ -438,13 +427,14 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
 
 
 def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
-    _merge_selection(evidence.records)
-    _merge_checks(evidence.checks)
-    if (outer := _code_contributions.get()) is not None:
-        _merge_contributions(outer, evidence.contributions, prefix)
-    if (outer_files := _source_files.get()) is not None:
+    if (outer := _active_evidence.get()) is not None:
+        for witness in evidence.records.values():
+            loaded_source.merge_witness(outer.records, witness)
+        for check in evidence.checks.values():
+            _record_check(outer, check)
+        _merge_contributions(outer.contributions, evidence.contributions, prefix)
         for path, digest in evidence.files.items():
-            _record_file(outer_files, path, digest)
+            _record_file(outer, path, digest)
     if (sources := _active_source_map.get()) is not None:
         for path, digest in evidence.sources.items():
             _merge_source(sources, path, digest)
@@ -470,15 +460,9 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
 def source_file_record(path: str) -> str | None:
     """Read and retain the bulk file evidence used by a file-hash stage."""
     digest = loaded_source.file_record(path)
-    if (files := _source_files.get()) is not None:
-        _record_file(files, path, digest)
+    if (evidence := _active_evidence.get()) is not None:
+        _record_file(evidence, path, digest)
     return digest
-
-
-def _merge_checks(checks: "Mapping[int, loaded_source.SourceCheck]") -> None:
-    if (current := _source_checks.get()) is not None:
-        for check in checks.values():
-            _record_check(current, check)
 
 
 def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
@@ -488,20 +472,12 @@ def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
 
 def _note_source(obj: object) -> "loaded_source.SourceObservation":
     observation = loaded_source.observe_source(obj)
-    if (checks := _source_checks.get()) is not None and observation.check is not None:
-        _record_check(checks, observation.check)
-    if observation.witness is not None:
-        selection = _source_selection.get()
-        if selection is not None:
-            loaded_source.merge_witness(selection, observation.witness)
+    if (evidence := _active_evidence.get()) is not None:
+        if observation.check is not None:
+            _record_check(evidence, observation.check)
+        if observation.witness is not None:
+            loaded_source.merge_witness(evidence.records, observation.witness)
     return observation
-
-
-def _merge_selection(selection: "Mapping[str, loaded_source.SourceWitness]") -> None:
-    current = _source_selection.get()
-    if current is not None:
-        for witness in selection.values():
-            loaded_source.merge_witness(current, witness)
 
 
 def mark_source_trust(
@@ -1006,7 +982,7 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     if result is None:
         return None
     # The enclosing retry owner validates merged checks and files before returning or caching.
-    if _source_checks.get() is not None:
+    if _active_evidence.get() is not None:
         if evidence.invalid or loaded_source.source_revision() is not evidence.revision:
             return None
     elif not evidence.current():
@@ -1094,14 +1070,13 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
         return None
     if _by_name_origins(manifest) != origins_raw:
         return None
-    selected = _source_selection.get()
-    if selected is None or loaded_source.source_descriptions(selected) != projection_raw:
+    active = _active_evidence.get()
+    if active is None or loaded_source.source_descriptions(active.records) != projection_raw:
         return None
-    if any(witness.loaded.digest is None for witness in selected.values()):
+    if any(witness.loaded.digest is None for witness in active.records.values()):
         return None
-    if (outer := _code_contributions.get()) is not None:
-        assert contributions is not None
-        _merge_contributions(outer, contributions)
+    assert contributions is not None
+    _merge_contributions(active.contributions, contributions)
     return manifest
 
 
@@ -1787,8 +1762,8 @@ def _project(
             _note_source(node.obj)
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
-        if (contributions := _code_contributions.get()) is not None:
-            _merge_contributions(contributions, node.contributions)
+        if (evidence := _active_evidence.get()) is not None:
+            _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
             for rel_path, digest in node.sources.items():
                 _merge_source(active_sources, rel_path, digest)
@@ -1987,9 +1962,7 @@ def stage_fingerprint_scope(stage_name: str) -> Iterator[StageFingerprintScope]:
     """
     scope = StageFingerprintScope(
         unsafe=False,
-        source_evidence=SourceEvidence(
-            loaded_source.source_revision(), {}, {}, {}, {}, {}, list[bool]()
-        ),
+        source_evidence=SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}),
     )
     token = _current_stage_name.set(stage_name)
     scope_token = _stage_scope.set(scope)
@@ -2047,24 +2020,29 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
             refused = errors is not None and len(errors) > errors_before
             state_dir = (
                 None
-                if _unsafe_capture_warning.get() or refused or _source_invalid.get()
+                if _unsafe_capture_warning.get() or refused or _active_evidence_invalid()
                 else _producing_state_dir()
             )
             if state_dir is not None:
                 _record_project_modules(source_map)
                 key = _make_manifest_cache_key(stage_name, func)
+                active = _active_evidence.get()
                 value = json.dumps(
                     {
                         "m": manifest,
                         "s": source_map,
                         "r": [[list(path), read_token] for path, read_token in reads],
                         "o": _by_name_origins(manifest),
-                        "p": loaded_source.source_descriptions(_source_selection.get() or {}),
-                        "w": _serialized_contributions(_code_contributions.get() or {}),
+                        "p": loaded_source.source_descriptions(
+                            {} if active is None else active.records
+                        ),
+                        "w": _serialized_contributions(
+                            {} if active is None else active.contributions
+                        ),
                     },
                     separators=(",", ":"),
                 ).encode()
-                if not _source_invalid.get() and loaded_source.source_revision() is revision:
+                if not _active_evidence_invalid() and loaded_source.source_revision() is revision:
                     _pending_manifest_writes.setdefault(
                         state_dir, list[tuple[bytes, bytes]]()
                     ).append((key, value))
@@ -7222,7 +7200,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # reads is refused by its node's `ns:` edges (`_process_sourceless_namespace`).
         result = _compute_function_hash(func)
         current = (
-            not _source_invalid.get()
+            not _active_evidence_invalid()
             and loaded_source.source_revision() is revision
             and (check is None or loaded_source.checks_current({id(func): check}))
             and loaded_source.source_revision() is revision
