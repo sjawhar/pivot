@@ -7129,10 +7129,11 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
     (file_path, source content digest, qualname, py_version, schema_version)
     for automatic invalidation on file changes or Python upgrades.
 
-    Limitation: Lambdas and functions without source code fall back to id(func),
-    which is non-deterministic across runs. This causes unnecessary re-runs for
-    stages using lambdas. Mitigation: Use named functions instead of lambdas in
-    pipeline stages for stable fingerprinting.
+    Python code shown to have no source file of its own (`exec`, `eval`) is hashed by its code
+    object (`_hash_code_object`), the same in every session. When Pivot cannot certify the source
+    of user code it reaches, the stage gets the native `unreadable-source:` mark
+    (`mark_source_trust`) and reruns on every run. Only a non-class callable with neither
+    readable source nor `__code__` falls back to `id(func)`, which differs between sessions.
     """
     observation: source_provenance.SourceObservation | None = None
     if (active_sources := _active_source_map.get()) is not None:
@@ -7334,8 +7335,6 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
                 return _hash_code_object(func.__code__)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType] - hasattr guards access
             if isinstance(func, type):
                 return _sourceless_class_hash(func)
-            # KNOWN ISSUE: Using id(func) is non-deterministic across runs
-            # This affects lambdas without source code, causing unnecessary re-runs
             if is_user_code(func):
                 message = (
                     "Cannot get source for '%s'. Using non-deterministic fallback — "

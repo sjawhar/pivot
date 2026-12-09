@@ -802,12 +802,14 @@ code or values its manifest hashes (`func:`, `class:`, `const:`, `default:`, `sc
 entry; an entry's kind is its first segment once its loader prefixes are stripped, as above, so
 no
 dependency, output, field or stage named like a kind is read as one), the module that defines
-the stage, and the modules it imported while it ran. For a `@no_fingerprint`
-stage, the modules recorded from its `file:` paths count instead of its imports. A module another
-stage on the worker used is not this stage's concern. Records compare by module name, path and
-digest, so a new package that shadows a module mid-run differs too. A stage sent with a token
-other than the one its worker started with, and without the records, cannot be compared, so
-every module it used that the worker loaded counts.
+the stage, and the modules it imported while it ran. For a `@no_fingerprint` stage, the modules
+recorded from its declared code files count instead of its imports: the worker reads the original
+absolute spellings in the transient `WorkerStageInfo.declared_code_files`, symlinks and `..` kept,
+not paths rebuilt from its portable `file:` keys. Its loaders' code and `owner:` entries are still
+checked. A module another stage on the worker used is not this stage's concern. Records compare
+by module name, path and digest, so a new package that shadows a module mid-run differs too. A
+stage sent with a token other than the one its worker started with, and without the records,
+cannot be compared, so every module it used that the worker loaded counts.
 A pipeline a program builds and passes to `executor.run(pipeline=...)` skips discovery.
 Fingerprinting can still establish verified initial-source records or report native
 unreadability. It carries its source evidence through the same stage projection and worker

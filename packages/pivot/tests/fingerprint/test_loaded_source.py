@@ -427,8 +427,9 @@ def test_check_stage_counts_every_used_module_when_the_coordinator_moved_on(
 def test_a_stage_carries_digests_only_after_the_record_changed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Workers get the records once, in their initializer arguments; a stage carries only the
-    token until the coordinator loads more user code."""
+    """The initializer arguments carry the bulk records and remember their token: a stage with no
+    manifest or source selection then carries only that token, and carries the records once a
+    later publication (here, loading another module) changes them."""
     _load(tmp_path / "one.py", "VALUE = 1\n", monkeypatch)
 
     kwargs = executor_core._requested_reusable_executor_kwargs(None, None)

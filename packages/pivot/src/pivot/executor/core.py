@@ -1886,7 +1886,9 @@ def prepare_worker_info(
         loaded_sources_token=sources_token,
         remote_run_cache=remote_run_cache,
     )
-    # The workers started with other digests: the coordinator loaded user code since then.
+    # The stage carries its records whenever their token differs from the one the workers'
+    # initializer was sent (`loaded_source.digests_for_workers`): a record published since then,
+    # or a source selection that projects an older compilation's record or an unreadable one.
     if sources is not None:
         info["loaded_sources"] = sources
     if "instance_of" in stage_info:

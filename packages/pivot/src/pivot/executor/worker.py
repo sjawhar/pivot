@@ -950,7 +950,9 @@ class WorkerStageInfo(TypedDict):
     incremental_inputs: dict[str, types.ArtifactIdentity]
     # The fingerprint downgraded a refusal to a warning: the run cache is neither read nor written.
     unsafe_fingerprint: bool
-    # The stage is `@no_fingerprint`: its declared files are its code, so imports are not checked.
+    # The stage is `@no_fingerprint`: its declared files are its code, so the imports its body
+    # makes get no coverage check; the source-trust check still reads its declared files and its
+    # loaders' code and `owner:` entries (`_used_modules`).
     no_fingerprint: bool
     # Original absolute spellings, preserving links and `..`; AST stages declare no code files.
     declared_code_files: tuple[str, ...]
@@ -1492,7 +1494,8 @@ def _execute_stage(
                 read_hashes = recorded.hashes()
                 fetched = recorded.fetched()
                 # A @no_fingerprint stage declares its code as files (`code_deps`); that
-                # declaration is its contract, so its imports are not checked.
+                # declaration is its contract, so its body's imports get no coverage check.
+                # `_untrusted_modules` below still checks its declared files' and loaders' source.
                 uncovered = (
                     set[str]() if stage_info["no_fingerprint"] else stage_imports.uncovered()
                 )
