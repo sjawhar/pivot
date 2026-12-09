@@ -1026,3 +1026,108 @@ def test_terminal_handler_preserves_dict_message_for_structured_formatters(
         f"event=hello count=1 path=plain.txt\nevent=hello count=2 path={cases.VISIBLE_FRAGMENT}\n"
     )
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_keeps_typed_values_for_structured_encoders(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A JSON formatter that picks a value's form by its type, as python-json-logger's
+    ``JsonEncoder`` does, prints plain-ASCII datetime, enum, dataclass, UUID and Decimal values
+    in extra fields and in a dict message as it prints them on a file handler."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "typed-structured-values",
+        r"""
+        import dataclasses, datetime, decimal, enum, json, logging, pathlib, sys, uuid
+
+        class Color(enum.Enum):
+            RED = 'red'
+
+        @dataclasses.dataclass
+        class Point:
+            x: int
+            y: int
+
+        class TypedEncoder(json.JSONEncoder):
+            def default(self, o):
+                if isinstance(o, (datetime.date, datetime.time)):
+                    return o.isoformat()
+                if isinstance(o, enum.Enum):
+                    return o.value
+                if dataclasses.is_dataclass(o) and not isinstance(o, type):
+                    return dataclasses.asdict(o)
+                return str(o)
+
+        names = ('when', 'day', 'color', 'point', 'ident', 'amount')
+
+        class StructuredJson(logging.Formatter):
+            def format(self, record: logging.LogRecord) -> str:
+                if isinstance(record.msg, dict):
+                    payload = dict(record.msg)
+                else:
+                    payload = {'message': record.getMessage()}
+                payload.update(
+                    (name, record.__dict__[name]) for name in names if name in record.__dict__
+                )
+                return json.dumps(payload, cls=TypedEncoder, sort_keys=True)
+
+        values = {
+            'when': datetime.datetime(2026, 1, 2, 3, 4, 5),
+            'day': datetime.date(2026, 1, 2),
+            'color': Color.RED,
+            'point': Point(1, 2),
+            'ident': uuid.UUID('12345678-1234-5678-1234-567812345678'),
+            'amount': decimal.Decimal('1.50'),
+        }
+        logger = logging.getLogger('typed-structured')
+        logger.propagate = False
+        terminal = logging.StreamHandler(sys.stderr)
+        terminal.setFormatter(StructuredJson())
+        file_handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
+        file_handler.setFormatter(StructuredJson())
+        logger.handlers[:] = [terminal, file_handler]
+        logger.warning('plain', extra=values)
+        logger.warning({'event': 'hello', **values})
+        file_handler.flush()
+        file_handler.close()
+        typed = (
+            '"amount": "1.50", "color": "red", "day": "2026-01-02", '
+            '"ident": "12345678-1234-5678-1234-567812345678", '
+            '"point": {"x": 1, "y": 2}, "when": "2026-01-02T03:04:05"'
+        )
+        assert pathlib.Path('raw.log').read_text() == (
+            '{' + typed[: typed.index('"point"')] + '"message": "plain", '
+            + typed[typed.index('"point"') :] + '}\n'
+            '{' + typed[: typed.index('"ident"')] + '"event": "hello", '
+            + typed[typed.index('"ident"') :] + '}\n'
+        )
+        """,
+    )
+
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    typed = (
+        '"amount": "1.50", "color": "red", "day": "2026-01-02", '
+        '"ident": "12345678-1234-5678-1234-567812345678", '
+        '"point": {"x": 1, "y": 2}, "when": "2026-01-02T03:04:05"'
+    )
+    extra_line = (
+        "{"
+        + typed[: typed.index('"point"')]
+        + '"message": "plain", '
+        + typed[typed.index('"point"') :]
+        + "}\n"
+    )
+    dict_line = (
+        "{"
+        + typed[: typed.index('"ident"')]
+        + '"event": "hello", '
+        + typed[typed.index('"ident"') :]
+        + "}\n"
+    )
+    assert result == terminal_probe.Capture(0, stdout, (extra_line + dict_line).encode()), result
