@@ -445,9 +445,10 @@ def _emit_collected(
     """Run the subclass's own ``emit`` with a collector in place of its terminal ``stream``, then
     write what the call wrote to the stream once, escaped, and flush it (spec Decision 6, "A
     subclass's own emit"); an empty collection writes and flushes nothing. A failed final write
-    or flush goes to the handler's ``handleError`` (a RecursionError goes on). An error from
-    ``emit`` goes on after that write; when the write or flush also failed, ``emit``'s error is
-    the one that propagates, and any error from ``handleError`` is suppressed. The handler's
+    or flush goes to the handler's ``handleError``, except that a ``RecursionError`` from it
+    propagates, even when ``emit`` raised. An error from ``emit`` goes on after that write; when
+    the write or flush also failed with another ``Exception``, ``emit``'s error is the one that
+    propagates, and any ``Exception`` from ``handleError`` is suppressed. The handler's
     ``stream``, the contents of its ``__dict__`` and its class are as they were after the call."""
     collector = _StreamCollector(stream)
     token = _collected_emission.set(_CollectedEmission(handler, stream, collector))

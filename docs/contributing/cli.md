@@ -329,9 +329,10 @@ For a handler subclass whose own `emit` writes to its `stream`, Pivot collects t
 text is left unchanged. When `emit` returns or raises, the collected text is escaped once
 through `display.escape_control`, keeping only one final line feed raw, and written and
 flushed to the original stream; when nothing was collected, nothing is written or flushed. A
-failed final write or flush goes to the handler's `handleError`. An error from `emit` then
-propagates; when the final write or flush also failed, `emit`'s error is the one that
-propagates, and any error from `handleError` is suppressed. After the call, the handler's
+failed final write or flush goes to the handler's `handleError`, except that a `RecursionError`
+from it propagates, even when `emit` raised. An error from `emit` then propagates; when the
+final write or flush also failed with another `Exception`, `emit`'s error is the one that
+propagates, and any `Exception` from `handleError` is suppressed. After the call, the handler's
 `stream`, the contents of its `__dict__` and its class are as they were; a stream the subclass
 set during the call stays. On a pipe or a redirected file, no collector is used: each write
 appears at once, and `logging.Handler.format` follows the native or custom rule above.
