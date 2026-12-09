@@ -333,11 +333,13 @@ class SourceEvidence(NamedTuple):
     contributions: CodeContributions
     files: dict[str, str | None]
     sources: dict[str, str]
+    invalid: list[bool]
 
     def current(self) -> bool:
         # Old subjects can stay alive after their module bindings change on reexecution.
         return (
-            loaded_source.source_revision() is self.revision
+            not self.invalid
+            and loaded_source.source_revision() is self.revision
             and loaded_source.checks_current(self.checks)
             and all(
                 loaded_source.file_record(path) == digest for path, digest in self.files.items()
@@ -349,18 +351,66 @@ class SourceEvidence(NamedTuple):
 _source_files: contextvars.ContextVar[dict[str, str | None] | None] = contextvars.ContextVar(
     "fingerprint_source_files", default=None
 )
+_source_invalid: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "fingerprint_source_invalid", default=None
+)
 _retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fingerprint_retrying", default=False
 )
 
 
+def _invalidate_source_evidence() -> None:
+    if (invalid := _source_invalid.get()) is not None and not invalid:
+        invalid.append(True)
+
+
+def _checks_match(first: "loaded_source.SourceCheck", second: "loaded_source.SourceCheck") -> bool:
+    """Compare two source checks by subject and code identity without invoking user `__eq__`."""
+    subject = first.subject()
+    if subject is None or subject is not second.subject():
+        return False
+    if first.code is None and second.code is None:
+        code_matches = True
+    elif first.code is None or second.code is None:
+        code_matches = False
+    else:
+        code = first.code()
+        code_matches = code is not None and code is second.code()
+    return (
+        code_matches and first.namespace_id == second.namespace_id and first.token == second.token
+    )
+
+
+def _record_check(
+    checks: "dict[int, loaded_source.SourceCheck]", check: "loaded_source.SourceCheck"
+) -> None:
+    subject = check.subject()
+    if subject is None:
+        _invalidate_source_evidence()
+        return
+    identity = id(subject)
+    previous = checks.get(identity)
+    if previous is None:
+        checks[identity] = check
+    elif not _checks_match(previous, check):
+        _invalidate_source_evidence()
+
+
+def _record_file(files: dict[str, str | None], path: str, digest: str | None) -> None:
+    if path not in files:
+        files[path] = digest
+    elif files[path] != digest:
+        _invalidate_source_evidence()
+
+
 @contextlib.contextmanager
 def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
-    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
+    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}, list[bool]())
     selection_token = _source_selection.set(evidence.records)
     checks_token = _source_checks.set(evidence.checks)
     contributions_token = _code_contributions.set(evidence.contributions)
     files_token = _source_files.set(evidence.files)
+    invalid_token = _source_invalid.set(evidence.invalid)
     sources_token = _active_source_map.set(
         None if _active_source_map.get() is None else evidence.sources
     )
@@ -371,25 +421,31 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
         _source_checks.reset(checks_token)
         _code_contributions.reset(contributions_token)
         _source_files.reset(files_token)
+        _source_invalid.reset(invalid_token)
         _active_source_map.reset(sources_token)
     if not merge:
         return
-    if loaded_source.source_revision() is evidence.revision and evidence.current():
+    if evidence.current():
         _merge_evidence(evidence, prefix=prefix)
         return
     # A stale nested attempt still invalidates the enclosing retry owner's attempt.
+    _invalidate_source_evidence()
     _merge_checks(evidence.checks)
     if (outer_files := _source_files.get()) is not None:
-        outer_files.update(evidence.files)
+        for path, digest in evidence.files.items():
+            _record_file(outer_files, path, digest)
 
 
 def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
+    if evidence.invalid:
+        _invalidate_source_evidence()
     _merge_selection(evidence.records)
     _merge_checks(evidence.checks)
     if (outer := _code_contributions.get()) is not None:
         _merge_contributions(outer, evidence.contributions, prefix)
     if (outer_files := _source_files.get()) is not None:
-        outer_files.update(evidence.files)
+        for path, digest in evidence.files.items():
+            _record_file(outer_files, path, digest)
     if (sources := _active_source_map.get()) is not None:
         for path, digest in evidence.sources.items():
             _merge_source(sources, path, digest)
@@ -405,7 +461,7 @@ def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, 
         while True:
             with source_evidence(merge=False) as evidence:
                 result = compute()
-            if loaded_source.source_revision() is evidence.revision and evidence.current():
+            if evidence.current():
                 _merge_evidence(evidence, prefix=prefix)
                 return result, evidence
     finally:
@@ -416,14 +472,14 @@ def source_file_record(path: str) -> str | None:
     """Read and retain the bulk file evidence used by a file-hash stage."""
     digest = loaded_source.file_record(path)
     if (files := _source_files.get()) is not None:
-        files[path] = digest
+        _record_file(files, path, digest)
     return digest
 
 
 def _merge_checks(checks: "Mapping[int, loaded_source.SourceCheck]") -> None:
     if (current := _source_checks.get()) is not None:
-        for identity, check in checks.items():
-            current.setdefault(identity, check)
+        for check in checks.values():
+            _record_check(current, check)
 
 
 def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
@@ -434,7 +490,7 @@ def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
 def _note_source(obj: object) -> "loaded_source.SourceObservation":
     observation = loaded_source.observe_source(obj)
     if (checks := _source_checks.get()) is not None and observation.check is not None:
-        checks.setdefault(id(observation.check.subject()), observation.check)
+        _record_check(checks, observation.check)
     if observation.witness is not None:
         selection = _source_selection.get()
         if selection is not None:
@@ -948,11 +1004,7 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     """Validate replay locally; a failed candidate cannot affect the uncached walk."""
     with source_evidence(merge=False) as evidence:
         result = _read_manifest_cache(stage_name, func)
-    if (
-        result is None
-        or loaded_source.source_revision() is not evidence.revision
-        or not evidence.current()
-    ):
+    if result is None or not evidence.current():
         return None
     _merge_evidence(evidence)
     return result
@@ -1930,7 +1982,9 @@ def stage_fingerprint_scope(stage_name: str) -> Iterator[StageFingerprintScope]:
     """
     scope = StageFingerprintScope(
         unsafe=False,
-        source_evidence=SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}),
+        source_evidence=SourceEvidence(
+            loaded_source.source_revision(), {}, {}, {}, {}, {}, list[bool]()
+        ),
     )
     token = _current_stage_name.set(stage_name)
     scope_token = _stage_scope.set(scope)
@@ -1986,7 +2040,11 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
 
             # Inside a stage_fingerprint_scope, refusals are raised later; never cache them.
             refused = errors is not None and len(errors) > errors_before
-            state_dir = None if _unsafe_capture_warning.get() or refused else _producing_state_dir()
+            state_dir = (
+                None
+                if _unsafe_capture_warning.get() or refused or _source_invalid.get()
+                else _producing_state_dir()
+            )
             if state_dir is not None:
                 _record_project_modules(source_map)
                 key = _make_manifest_cache_key(stage_name, func)
@@ -2001,7 +2059,7 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
                     },
                     separators=(",", ":"),
                 ).encode()
-                if loaded_source.source_revision() is revision:
+                if not _source_invalid.get() and loaded_source.source_revision() is revision:
                     _pending_manifest_writes.setdefault(
                         state_dir, list[tuple[bytes, bytes]]()
                     ).append((key, value))
@@ -3567,11 +3625,12 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
     def collect() -> list[tuple[str, Any]]:
         mro = _class_mro(loader_type)
         fields = _dataclass_field_names(loader_type)
+        user_classes = dict[int, bool]()
         found = list[tuple[str, Any]]()
         seen = set[tuple[int, str]]()
         work = list[tuple[Any, type, bool]]()  # a function, its class, whether it takes self
         for name in _LOADER_METHODS:
-            resolved = _loader_member(mro, name, 0, fields)
+            resolved = _loader_member(mro, name, 0, fields, user_classes)
             if resolved is None:
                 continue
             owner, raw = resolved
@@ -3586,10 +3645,10 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
                 continue
             reads, dynamic = _member_reads(tree, takes_self)
             if dynamic:
-                return _all_loader_members(loader_type, fields)
+                return _all_loader_members(loader_type, fields, user_classes)
             for via_super, name in reads:
                 start = _mro_index(mro, defined_in) + 1 if via_super else 0
-                resolved = _loader_member(mro, name, start, fields)
+                resolved = _loader_member(mro, name, start, fields, user_classes)
                 if resolved is None:
                     continue
                 owner, raw = resolved
@@ -3661,7 +3720,18 @@ def _mro_index(mro: tuple[type, ...], cls: type) -> int:
     return next(index for index, klass in enumerate(mro) if klass is cls)
 
 
-def _all_loader_members(loader_type: type, fields: set[str]) -> list[tuple[str, Any]]:
+def _is_user_loader_class(klass: type, user_classes: dict[int, bool] | None) -> bool:
+    if user_classes is None:
+        return is_user_code(klass)
+    key = id(klass)
+    if key not in user_classes:
+        user_classes[key] = is_user_code(klass)
+    return user_classes[key]
+
+
+def _all_loader_members(
+    loader_type: type, fields: set[str], user_classes: dict[int, bool] | None = None
+) -> list[tuple[str, Any]]:
     """Every user member of a loader class but `load`, `save` and `empty` (which the loader's
     walk hashes itself) and its dataclass fields: each callable part user code owns and each
     plain value (`_member_values`) that a user class on the MRO defines and no earlier class
@@ -3673,7 +3743,7 @@ def _all_loader_members(loader_type: type, fields: set[str]) -> list[tuple[str, 
     for klass in loader_type.__mro__:
         names = [name for name in vars(klass) if name not in seen]
         seen.update(names)
-        if not is_user_code(klass):
+        if not _is_user_loader_class(klass, user_classes):
             continue
         owner_ref = _definition_ref(klass)
         for name in names:
@@ -3687,7 +3757,11 @@ def _all_loader_members(loader_type: type, fields: set[str]) -> list[tuple[str, 
 
 
 def _loader_member(
-    mro: tuple[type, ...], name: str, start: int, fields: set[str]
+    mro: tuple[type, ...],
+    name: str,
+    start: int,
+    fields: set[str],
+    user_classes: dict[int, bool] | None = None,
 ) -> tuple[type, Any] | None:
     """The user class on `mro[start:]` that holds `name` and the raw member it holds, as an
     attribute lookup finds it; None for a dataclass field, an absent name, or a name a library
@@ -3696,7 +3770,9 @@ def _loader_member(
         return None
     for klass in mro[start:]:
         if name in vars(klass):
-            return (klass, vars(klass)[name]) if is_user_code(klass) else None
+            return (
+                (klass, vars(klass)[name]) if _is_user_loader_class(klass, user_classes) else None
+            )
     return None
 
 
@@ -7136,7 +7212,8 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # reads is refused by its node's `ns:` edges (`_process_sourceless_namespace`).
         result = _compute_function_hash(func)
         current = (
-            loaded_source.source_revision() is revision
+            not _source_invalid.get()
+            and loaded_source.source_revision() is revision
             and (check is None or loaded_source.checks_current({id(func): check}))
             and loaded_source.source_revision() is revision
         )

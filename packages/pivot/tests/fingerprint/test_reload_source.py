@@ -4030,3 +4030,232 @@ def test_row23_file_hash_stays_unreadable_after_a_fresh_module_replaces_the_prun
     uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
     _helper_row23_assert_unreadable(uncached, helper, same_stat_project)
     assert uncached == manifest
+
+
+_ABA_CALLBACK_LOADER = (
+    b"from collections.abc import Callable\n"
+    b"import dataclasses\n"
+    b"from pivot import loaders\n\n"
+    b"@dataclasses.dataclass(frozen=True)\n"
+    b"class CallbackWithExtra(loaders.Loader[str]):\n"
+    b"    callback: Callable[[], object]\n"
+    b"    extra: Callable[[], object]\n"
+    b"    def load(self, path):\n"
+    b"        return f'{self.callback()}:{self.extra()}'\n"
+    b"    def save(self, value, path):\n"
+    b"        path.write_text(value)\n"
+)
+
+
+def _helper_run_aba[T](
+    call: collections.abc.Callable[[], T],
+    *,
+    should_mutate: collections.abc.Callable[[types.FrameType, str], bool],
+    mutate: collections.abc.Callable[[], object],
+    should_restore: collections.abc.Callable[[types.FrameType, str], bool],
+    restore: collections.abc.Callable[[], object],
+) -> tuple[T, int]:
+    """Run `call` while flipping state A -> B -> A once; return `(result, compute_attempts)`."""
+    attempts = 0
+    mutated = False
+    restored = False
+
+    def observe(frame: types.FrameType, event: str, _arg: object) -> None:
+        nonlocal attempts, mutated, restored
+        if event == "call" and frame.f_code is pivot_registry._compute_fingerprint.__code__:
+            attempts += 1
+        if not mutated and should_mutate(frame, event):
+            mutate()
+            mutated = True
+        elif mutated and not restored and should_restore(frame, event):
+            restore()
+            restored = True
+
+    try:
+        result = source_races._profiled(observe, call)
+    finally:
+        if mutated and not restored:
+            restore()
+            restored = True
+    assert mutated and restored, "ABA hook did not observe both mutation and restoration"
+    return result, attempts
+
+
+def test_stale_child_loader_aba_retries_and_preserves_unreadable_source_mark(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper_route = _Route(same_stat_project, "aba_helper", "project")
+    helper_route.write(b'def helper():\n    return "A"\n\n\ndef alt():\n    return "B"\n')
+    helper_mod = helper_route.load(monkeypatch)
+
+    loader_route = _Route(same_stat_project, "aba_loader", "project")
+    loader_route.write(_ABA_CALLBACK_LOADER)
+    loader_mod = loader_route.load(monkeypatch)
+
+    unreadable_path = same_stat_project / "aba_unreadable.py"
+    unreadable_source = b"def extra():\n    return 99\n"
+    unreadable_path.write_bytes(unreadable_source)
+    monkeypatch.setitem(sys.modules, "aba_unreadable", types.ModuleType("aba_unreadable"))
+    unreadable_mod = source_races.import_with(
+        "aba_unreadable",
+        discovery._RecordingLoader(_UnrecordedLoader(str(unreadable_path), unreadable_source)),
+        str(unreadable_path),
+    )
+
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"from aba_helper import helper\n\n\ndef stage():\n    return helper()\n",
+    )
+    helper_fn = cast("types.FunctionType", helper_mod.helper)
+    code_a = helper_fn.__code__
+    code_b = cast("types.FunctionType", helper_mod.alt).__code__
+    loader_format = loader_mod.CallbackWithExtra(callback=helper_fn, extra=unreadable_mod.extra)
+
+    def make_info() -> pivot_registry.RegistryStageInfo:
+        info = test_api._stage_info(stage)
+        info["name"] = "aba/stale_child"
+        info["deps"]["data"].format = loader_format
+        return info
+
+    revision_before = loaded_source.source_revision()
+    computed, api_attempts = _helper_run_aba(
+        lambda: api.stage_fingerprint("aba/stale_child", make_info(), use_manifest_cache=False),
+        should_mutate=lambda frame, event: (
+            event == "call" and frame.f_code is fingerprint._loader_manifest.__code__
+        ),
+        mutate=lambda: setattr(helper_fn, "__code__", code_b),
+        should_restore=lambda frame, event: (
+            event == "return" and frame.f_code is fingerprint._loader_manifest.__code__
+        ),
+        restore=lambda: setattr(helper_fn, "__code__", code_a),
+    )
+
+    fresh = api.stage_fingerprint("aba/stale_child", make_info(), use_manifest_cache=False).manifest
+    assert loaded_source.source_revision() is revision_before
+    assert api_attempts >= 2
+    assert computed.manifest == fresh
+    assert _helper_native_unreadable(computed.manifest) == {"aba_unreadable"}
+    _helper_assert_reuse(computed.manifest, reusable=False)
+
+    registry = pivot_registry.StageRegistry()
+    registry.add_existing(make_info())
+    registry_manifest, reg_attempts = _helper_run_aba(
+        lambda: registry.ensure_fingerprint("aba/stale_child"),
+        should_mutate=lambda frame, event: (
+            event == "call" and frame.f_code is fingerprint._loader_manifest.__code__
+        ),
+        mutate=lambda: setattr(helper_fn, "__code__", code_b),
+        should_restore=lambda frame, event: (
+            event == "return" and frame.f_code is fingerprint._loader_manifest.__code__
+        ),
+        restore=lambda: setattr(helper_fn, "__code__", code_a),
+    )
+    assert reg_attempts >= 2
+    assert registry_manifest == fresh
+    assert registry.ensure_fingerprint("aba/stale_child") == fresh
+    assert _helper_native_unreadable(registry_manifest) == {"aba_unreadable"}
+    _helper_assert_reuse(registry_manifest, reusable=False)
+
+
+def test_within_scope_function_code_aba_retries_and_never_poisons_manifest_cache(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage_route = _Route(same_stat_project, "aba_stage_code", "project")
+    stage_route.write(b'def stage():\n    return "A"\n\n\ndef stage_b():\n    return "B"\n')
+    stage_mod = stage_route.load(monkeypatch)
+    stage_fn = cast("types.FunctionType", stage_mod.stage)
+    code_a = stage_fn.__code__
+    code_b = cast("types.FunctionType", stage_mod.stage_b).__code__
+    hash_a = fingerprint.hash_function_ast(stage_fn)
+    hash_b = fingerprint.hash_function_ast(stage_mod.stage_b)
+    assert hash_a != hash_b
+    fingerprint._hash_function_ast_cache.clear()
+    fingerprint._pending_ast_writes.clear()
+
+    def is_walk_self_hash(frame: types.FrameType) -> bool:
+        return (
+            frame.f_code is fingerprint.hash_function_ast.__code__
+            and frame.f_locals.get("func") is stage_fn
+            and frame.f_back is not None
+            and frame.f_back.f_code is fingerprint._walk_stage_manifest.__code__
+        )
+
+    def make_info() -> pivot_registry.RegistryStageInfo:
+        info = test_api._stage_info(stage_fn)
+        info["name"] = "aba/within_code"
+        return info
+
+    revision_before = loaded_source.source_revision()
+    computed, attempts = _helper_run_aba(
+        lambda: api.stage_fingerprint("aba/within_code", make_info(), use_manifest_cache=True),
+        should_mutate=lambda frame, event: event == "call" and is_walk_self_hash(frame),
+        mutate=lambda: setattr(stage_fn, "__code__", code_b),
+        should_restore=lambda frame, event: event == "return" and is_walk_self_hash(frame),
+        restore=lambda: setattr(stage_fn, "__code__", code_a),
+    )
+
+    assert loaded_source.source_revision() is revision_before
+    assert attempts >= 2
+    assert computed.manifest["self:stage"] == hash_a
+    assert computed.manifest["self:stage"] != hash_b
+
+    fingerprint.flush_manifest_cache()
+    fingerprint._close_state_db()
+    walk_calls = 0
+
+    def count_walks(frame: types.FrameType, event: str, _arg: object) -> None:
+        nonlocal walk_calls
+        if event == "call" and frame.f_code is fingerprint._walk_stage_manifest.__code__:
+            walk_calls += 1
+
+    replayed = source_races._profiled(
+        count_walks,
+        lambda: api.stage_fingerprint("aba/within_code", make_info(), use_manifest_cache=True),
+    )
+    fresh = api.stage_fingerprint("aba/within_code", make_info(), use_manifest_cache=False).manifest
+    assert walk_calls == 0
+    assert replayed.manifest == computed.manifest == fresh
+    assert replayed.manifest["self:stage"] == hash_a
+
+
+def test_within_scope_raw_origin_metadata_aba_retries_and_stays_reusable(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sf_mod, unsafe = _helper_source_free(same_stat_project, monkeypatch, "A1")
+    stage = _helper_stage(
+        same_stat_project,
+        monkeypatch,
+        b"from source_free import value\n\n\ndef stage():\n    return value()\n",
+    )
+    target_value = sf_mod.value
+
+    def is_value_expand(frame: types.FrameType) -> bool:
+        return (
+            frame.f_code is fingerprint._expand.__code__
+            and getattr(frame.f_locals.get("node"), "obj", None) is target_value
+        )
+
+    def make_info() -> pivot_registry.RegistryStageInfo:
+        info = test_api._stage_info(stage)
+        info["name"] = "aba/within_origin"
+        return info
+
+    revision_before = loaded_source.source_revision()
+    computed, attempts = _helper_run_aba(
+        lambda: api.stage_fingerprint("aba/within_origin", make_info(), use_manifest_cache=False),
+        should_mutate=lambda frame, event: event == "call" and is_value_expand(frame),
+        mutate=lambda: vars(sf_mod).__setitem__("__spec__", unsafe),
+        should_restore=lambda frame, event: event == "return" and is_value_expand(frame),
+        restore=lambda: vars(sf_mod).pop("__spec__", None),
+    )
+
+    fresh = api.stage_fingerprint(
+        "aba/within_origin", make_info(), use_manifest_cache=False
+    ).manifest
+    assert loaded_source.source_revision() is revision_before
+    assert attempts >= 2
+    assert computed.manifest == fresh
+    assert not _helper_native_unreadable(computed.manifest), computed.manifest
+    _helper_assert_reuse(computed.manifest, reusable=True)
+    assert unsafe.reads == 0
