@@ -1237,3 +1237,50 @@ def test_terminal_handler_shows_every_record_of_an_emit_that_keeps_its_stream(
     visible = cases.VISIBLE_FRAGMENT
     expected = f"KEPT30:{visible}\nKEPT40:{visible}\nKEPT50:{visible}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_keeps_the_setter_of_a_stream_property(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A subclass's own ``emit`` that sets its settable ``stream`` property after it writes:
+    the set works, the log call does not raise, the line shows escaped, and the stream it set
+    stays."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "stream-setter",
+        r"""
+        import logging, sys
+
+        class SettableStream(logging.StreamHandler):
+            @property
+            def stream(self):
+                return self.__dict__.get('_target', sys.stderr)
+
+            @stream.setter
+            def stream(self, value):
+                self.__dict__['_target'] = value
+
+            def emit(self, record):
+                self.stream.write('SET:' + record.getMessage() + '\n')
+                self.flush()
+                self.stream = sys.stderr
+
+        handler = SettableStream(sys.stderr)
+        logger = logging.getLogger('stream-setter')
+        logger.propagate = False
+        logger.handlers[:] = [handler]
+        logger.warning(RAW)
+        assert handler.stream is sys.stderr
+        assert type(handler) is SettableStream
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    expected = f"SET:{cases.VISIBLE_FRAGMENT}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
