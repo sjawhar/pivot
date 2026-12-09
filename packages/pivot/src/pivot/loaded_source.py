@@ -280,6 +280,8 @@ class _Payload:
     repeated_files: Mapping[str, frozenset[str]] = dataclasses.field(default_factory=_empty_map)
     unseen: frozenset[str] = frozenset()
     runs: Mapping[str, tuple[_Run, ...]] = dataclasses.field(default_factory=_empty_map)
+    # A superset of the code identities `runs` holds; `prune` rebuilds it exactly.
+    code_ids: frozenset[int] = frozenset()
     # Retired filenames remain module origins after their obsolete source bytes are reclaimed.
     origins: frozenset[str] = frozenset()
     markers: Mapping[int, _ClassMarker] = dataclasses.field(default_factory=_empty_map)
@@ -1020,6 +1022,7 @@ def prune() -> None:
                     retained.append(run._replace(codes=_mapping(codes), classes=_mapping(classes)))
             if retained:
                 runs[path] = tuple(retained)
+        code_ids = frozenset[int]().union(*(run.codes for group in runs.values() for run in group))
         markers = {
             key: entry for key, entry in state.markers.items() if sys.getrefcount(entry.marker) > 2
         }
@@ -1037,6 +1040,7 @@ def prune() -> None:
             by_file=_mapping(aliases),
             pins=_mapping(pins),
             runs=_mapping(runs),
+            code_ids=code_ids,
             markers=_mapping(markers),
             unseen=state.unseen - stale,
             owner_refs=_mapping(owner_refs),
@@ -1182,7 +1186,7 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     witness, admission = _source_witness(target, request=request)
     if witness is None:
         if admission is not None or (
-            request is not None and _no_source_file(request, _snapshot(), sys.modules.copy())
+            request is not None and _no_source_file(request, _snapshot(), None)
         ):
             raise OSError(_UNKNOWN_SOURCE)
         return inspect.getsource(target)
@@ -2052,6 +2056,7 @@ def _claim(
                 lines=frozenset(item.original for item in prepared.markers),
                 shared_lines=prepared.shared_lines,
             )
+            updates["code_ids"] = state.code_ids.union(run.codes)
             for filename in dict.fromkeys((loaded.filename, loaded.path)):
                 group = runs.get(filename, ())
                 if not any(
@@ -2083,6 +2088,7 @@ def _claim(
                 namespace_id=None if module is None else id(fingerprint.module_namespace(module)),
                 lines=class_lines,
             )
+            updates["code_ids"] = state.code_ids.union(run.codes)
             for filename in dict.fromkeys((loaded.filename, loaded.path)):
                 group = runs.get(filename, ())
                 if not any(
@@ -2268,13 +2274,18 @@ def _class_witness(cls: type, state: _Payload) -> SourceWitness | None:
 
 def has_module_origin(filename: str) -> bool:
     """Whether a recorded or resident module names this locator, without authorizing its text."""
-    return _has_module_origin(filename, _snapshot(), sys.modules.copy())
+    return _has_module_origin(filename, _snapshot(), None)
 
 
-def _has_module_origin(filename: str, state: _Payload, modules: Mapping[str, object]) -> bool:
+def _has_module_origin(
+    filename: str, state: _Payload, modules: Mapping[str, object] | None
+) -> bool:
     abs_filename = os.path.abspath(filename)
     if filename in state.origins or abs_filename in state.origins:
         return True
+    if modules is None:
+        # Only an absent table reads the resident modules; an empty one names no module.
+        modules = sys.modules.copy()
     filenames = (filename, abs_filename)
     module_type = types.ModuleType
     dict_get = _DICT_GET
@@ -2310,7 +2321,7 @@ def _has_module_origin(filename: str, state: _Payload, modules: Mapping[str, obj
 def _no_source_file(
     request: _SourceRequest,
     state: _Payload,
-    modules: Mapping[str, object],
+    modules: Mapping[str, object] | None,
     *,
     origin: OriginRead | None = None,
 ) -> bool:
@@ -2371,19 +2382,21 @@ def _source_witness(
         return (None if loaded is None else SourceWitness(loaded, None)), None
     request = request if request is not None else _source_request(obj, follow_wrapped=False)
     filename = request.code.co_filename
-    path = filename if filename in state.runs else os.path.realpath(filename)
-    for run in state.runs.get(path, ()):
-        reference = run.codes.get(id(request.code))
-        if (
-            reference is not None
-            and reference() is request.code
-            and (
-                request.namespace is None
-                or run.namespace_id is None
-                or run.namespace_id == id(request.namespace)
-            )
-        ):
-            return _accepted(state, run.loaded, run.owner, initial=run.initial), None
+    # `state.code_ids` is a superset of the code identities in `state.runs`: a miss matches no run.
+    if id(request.code) in state.code_ids:
+        path = filename if filename in state.runs else os.path.realpath(filename)
+        for run in state.runs.get(path, ()):
+            reference = run.codes.get(id(request.code))
+            if (
+                reference is not None
+                and reference() is request.code
+                and (
+                    request.namespace is None
+                    or run.namespace_id is None
+                    or run.namespace_id == id(request.namespace)
+                )
+            ):
+                return _accepted(state, run.loaded, run.owner, initial=run.initial), None
     raw_name = None if request.namespace is None else _DICT_GET(request.namespace, "__name__")
     name = raw_name if type(raw_name) is str else "<unknown>"
     candidate = sys.modules.get(raw_name) if type(raw_name) is str else None
@@ -2418,8 +2431,6 @@ def _source_witness(
         if current is not None and current.digest is None:
             return SourceWitness(current, None), None
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
-    if modules is None:
-        modules = cast("dict[str, object]", sys.modules.copy())
     if _no_source_file(request, state, modules, origin=origin):
         return None, json.dumps([_WitnessKind.NO_FILE, _origin_token(origin)])
     return _unknown(filename, name), None
@@ -2522,7 +2533,7 @@ def validation_token(obj: object, witness: SourceWitness | None) -> str:
     return json.dumps(
         [
             _WitnessKind.NO_FILE
-            if _no_source_file(request, _snapshot(), sys.modules.copy(), origin=origin)
+            if _no_source_file(request, _snapshot(), None, origin=origin)
             else _WitnessKind.LIBRARY,
             _origin_token(origin),
         ]
