@@ -474,6 +474,8 @@ monitoring = sys.monitoring
 missing = object()
 opaque = object()
 unbound = object()
+# The source of an entry the loader instance holds, in its instance dict or a data slot.
+held_by_instance = object()
 function_type = type(loaded_winner)
 # The type of a bound method (types.MethodType), read from a classmethod without importing types.
 method_type = type(path_finder.find_spec)
@@ -494,7 +496,7 @@ entry_targets = {
 # Strong references keep these identities from being reused while selections name them.
 observed_loaders = {}
 # id(code) -> {"code": code, "bound": {id(bound): [record]}, "unbound": [record], "next_order": n}
-# with each record (order, entry, cells, bound, loader); order counts across both record lists.
+# with each record (order, entry, cells, bound, loader, source); order spans both record lists.
 entry_codes = {}
 attribution_failures = []
 # Not loader entries: each gets the spec whose load or module creation starts, from the import
@@ -576,17 +578,19 @@ def descriptor_flags(value):
 def entry_function(loader, entry):
     # Resolve precedence statically before letting a built-in lookup bind a known-safe entry.
     # Unknown getters and bindings needing unsafe or inaccessible storage stay outside observation.
+    # The third value is the entry's source: (owner class, the raw value its namespace stores), or
+    # held_by_instance when the instance holds the entry; None when there is no function.
     loader_type = type(loader)
     is_class = issubclass(loader_type, type)
     owner_mro = class_mro(loader_type)
     found, found_owner, has_get, is_data = mro_lookup(owner_mro, entry)
     if found is opaque:
-        return None, unbound
+        return None, unbound, None
     if is_class and not is_data:
         # A metaclass data descriptor wins; otherwise the loader class precedes its metaclass.
         own, own_owner, own_has_get, own_is_data = mro_lookup(class_mro(loader), entry)
         if own is opaque:
-            return None, unbound
+            return None, unbound, None
         if own is not missing:
             found, found_owner, has_get, is_data = own, own_owner, own_has_get, own_is_data
     kind = type(found)
@@ -599,13 +603,19 @@ def entry_function(loader, entry):
         or (kind is member_descriptor and found.__objclass__ is found_owner)
     )
     if not safe_getter and (is_class or is_data):
-        return None, unbound
+        return None, unbound, None
     own = None
     if not is_class and not is_data:
         # Native object.__getattribute__ checks the instance dict before any non-data class entry.
         own = instance_dict(loader, loader_type, owner_mro)
         if own is opaque:
-            return None, unbound
+            return None, unbound, None
+    # The instance holds the entry in a slot, or in its instance dict, which native lookup takes
+    # before a non-data class entry: own is that readable dict only for such an instance loader.
+    if kind is member_descriptor or (own is not None and dict.__contains__(own, entry)):
+        source = held_by_instance
+    else:
+        source = (found_owner, found)
     if safe_getter:
         # Native lookup bypasses user attribute hooks and preserves slots, bound methods, and
         # classmethod receivers. Wait until binding to catch uninitialized wrappers so an instance
@@ -614,10 +624,10 @@ def entry_function(loader, entry):
         try:
             found = getter(loader, entry)
         except AttributeError:  # a missing entry or unset native slot
-            return None, unbound
+            return None, unbound, None
         except RuntimeError:
             if (kind is classmethod or kind is staticmethod) and found.__func__ is None:
-                return None, unbound
+                return None, unbound, None
             raise
     else:
         # An opaque non-data getter can still be shadowed by a readable instance override.
@@ -629,15 +639,15 @@ def entry_function(loader, entry):
         # Observe the method it wraps, which only a load_module call reaches.
         found = found.__closure__[check_name_code.co_freevars.index("method")].cell_contents
     if type(found) is not function_type:
-        return None, unbound
-    return found, bound
+        return None, unbound, None
+    return found, bound, source
 
 def observe_loader(loader):
     if loader is None or observed_loaders.get(id(loader)) is loader:
         return
     observed_loaders[id(loader)] = loader
     for entry in ("create_module", "exec_module", "load_module"):
-        function, bound = entry_function(loader, entry)
+        function, bound, source = entry_function(loader, entry)
         if function is None:
             continue
         code = function.__code__
@@ -649,7 +659,7 @@ def observe_loader(loader):
             monitoring.set_local_events(tool, code, monitoring.events.PY_START)
         order = known["next_order"]
         known["next_order"] = order + 1
-        record = (order, entry, function.__closure__ or (), bound, loader)
+        record = (order, entry, function.__closure__ or (), bound, loader, source)
         if bound is unbound:
             known["unbound"].append(record)
         else:
@@ -690,7 +700,8 @@ def runs_binding(local, code, cells, bound, first):
     return True
 
 def entry_calls(frame, code):
-    # The observed loaders whose entry this frame runs, each with the entry and its argument.
+    # The observed loaders whose entry this frame runs, each with the entry, its argument, its
+    # receiver and the source its lookup took the entry from.
     known = entry_codes.get(id(code))
     if known is None or known["code"] is not code:
         return []
@@ -706,17 +717,17 @@ def entry_calls(frame, code):
         # Preserve original registration order across receiver-indexed and unbound entries.
         records = sorted((*bound_records, *unbound_records), key=lambda item: item[0])
     calls = []
-    for _, entry, cells, bound, loader in records:
+    for _, entry, cells, bound, loader, source in records:
         if runs_binding(local, code, cells, bound, first):
             index = 0 if bound is unbound else 1
             target = entry_argument(local, code, index, entry_targets[entry])
-            calls.append((entry, loader, target, bound))
+            calls.append((entry, loader, target, bound, source))
     return calls
 
 def loads_ordinary_selection(frame, code, entry, spec, name, calls):
-    # Only a call whose matched records all hold a shared binding, with the receiver the spec's
-    # own loader lookup gives, counts as that loader's load. No record may be bound to its own
-    # loader: a call that matched an instance-bound record keeps every check.
+    # The call is the spec's own loader's load only if every matched record holds a shared binding
+    # with the receiver that loader's lookup gives, none bound to its own loader, and, unless an
+    # instance holds the entry, the same class namespace and stored object (binding-source rule).
     selection = selections.get(id(spec))
     if not (
         selection is not None
@@ -726,12 +737,22 @@ def loads_ordinary_selection(frame, code, entry, spec, name, calls):
         and selection[2] is not None
     ):
         return False
-    function, bound = entry_function(selection[2], entry)
+    function, bound, source = entry_function(selection[2], entry)
     if function is None or function.__code__ is not code:
         return False
     if any(
         call_bound is not bound or call_bound is call_loader
-        for _, call_loader, _, call_bound in calls
+        for _, call_loader, _, call_bound, _ in calls
+    ):
+        return False
+    # The binding-source rule; compared by identity, so no user __eq__ runs.
+    if (
+        source is not held_by_instance
+        and all(call_source is not held_by_instance for _, _, _, _, call_source in calls)
+        and any(
+            call_source[0] is not source[0] or call_source[1] is not source[1]
+            for _, _, _, _, call_source in calls
+        )
     ):
         return False
     local = frame.f_locals
@@ -760,11 +781,11 @@ def attribute_entry(frame, code):
     calls = entry_calls(frame, code)
     if not calls:
         return
-    entry, loader, target, _ = calls[0]
-    loaders = [call_loader for _, call_loader, _, _ in calls]
+    entry, loader, target, _, _ = calls[0]
+    loaders = [call_loader for _, call_loader, _, _, _ in calls]
     if any(
         call_entry != entry or call_target is not target
-        for call_entry, _, call_target, _ in calls
+        for call_entry, _, call_target, _, _ in calls
     ):
         fail_attribution(loader, entry, None, "its code runs more than one loading entry")
         return
@@ -807,7 +828,7 @@ def attribute_entry(frame, code):
             or (
                 any(
                     call_loader is selection[2] and call_bound is call_loader
-                    for _, call_loader, _, call_bound in calls
+                    for _, call_loader, _, call_bound, _ in calls
                 )
                 and import_system_spec(frame, entry) is spec
             )
