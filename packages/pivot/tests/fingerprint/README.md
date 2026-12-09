@@ -62,10 +62,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
     collection methods, operators and unpacking, including copies inside class methods.
   - `test_the_observer_counts_each_loop_step_a_source_module_takes`: a control for loop events.
   - `test_the_observer_reports_a_copy_form_whose_operand_it_cannot_read`: unknown operand sizes
-    are reported rather than silently counted as zero.
-  - `test_the_observer_reports_a_copy_form_that_consumes_a_builtin_iterator` and
-    `test_the_observer_reports_each_other_form_that_consumes_a_builtin_iterator`: consuming an
-    unsized C iterator is reported when no observed Python loop accounts for its entries.
+    are reported rather than silently counted as zero, and so is a copy form that consumes an
+    unsized C iterator when no observed Python loop accounts for its entries.
   - `test_the_observer_counts_the_positional_arguments_a_call_unpacks`: argument unpacking
     counts the tuple copy without counting an existing tuple twice.
 - **`source_races.py`** - Event-controlled observers of real recorder and scanner boundaries, and the loader test helpers the modules above share: project and zip helper routes, stage loading and fingerprinting, reuse and native-unreadable checks, source-free modules and declared-file pipelines. Used by the loaded-source, covered-thread, file-hash, reload and source-origin tests.

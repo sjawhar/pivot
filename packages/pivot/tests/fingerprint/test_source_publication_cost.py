@@ -650,19 +650,6 @@ def test_the_observer_counts_each_loop_step_a_source_module_takes(
         pytest.param(
             "opaque_update", ("set",), "opaque_update CALL update", id="update-from-a-call-result"
         ),
-    ],
-)
-def test_the_observer_reports_a_copy_form_whose_operand_it_cannot_read(
-    monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...], form: str
-) -> None:
-    """A copy form whose operand the observer cannot read is reported, not counted as zero."""
-    work = _helper_control_work(monkeypatch, function, arguments)
-    assert [entry.split(" ", 1)[1] for entry in work.unmeasured] == [form], work
-
-
-@pytest.mark.parametrize(
-    ("function", "arguments", "form"),
-    [
         pytest.param(
             "unpack_list", ("keys iterator",), "unpack_list LIST_EXTEND", id="list-unpacking"
         ),
@@ -691,36 +678,6 @@ def test_the_observer_reports_a_copy_form_whose_operand_it_cannot_read(
         ),
         pytest.param("copy_sorted", ("keys iterator",), "copy_sorted CALL sorted", id="sorted"),
         pytest.param("frozen", ("items iterator",), "frozen CALL Map", id="immutable-map"),
-    ],
-)
-def test_the_observer_reports_a_copy_form_that_consumes_a_builtin_iterator(
-    monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...], form: str
-) -> None:
-    """A copy form that takes all 1024 entries of a fresh builtin iterator, which has no length
-    and steps in no observed loop, is reported, not counted as zero."""
-    work = _helper_control_work(monkeypatch, function, arguments)
-    assert [entry.split(" ", 1)[1] for entry in work.unmeasured] == [form], work
-
-
-@pytest.mark.parametrize(
-    ("function", "arguments"),
-    [
-        pytest.param("unpack_arguments", ("numbers",), id="call-unpacking"),
-        pytest.param("unpack_tuple_arguments", ("numbers",), id="call-unpacking-a-tuple"),
-    ],
-)
-def test_the_observer_counts_the_positional_arguments_a_call_unpacks(
-    monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...]
-) -> None:
-    """A call that unpacks 1024 positional arguments copies them into a tuple, unless they are a
-    tuple already, which it takes as it is: there only the tuple constructor before it copies."""
-    work = _helper_control_work(monkeypatch, function, arguments)
-    assert (work.copied, work.unmeasured) == (1024, []), work
-
-
-@pytest.mark.parametrize(
-    ("function", "arguments", "form"),
-    [
         pytest.param(
             "unpack_arguments",
             ("numbers iterator",),
@@ -744,11 +701,27 @@ def test_the_observer_counts_the_positional_arguments_a_call_unpacks(
         ),
     ],
 )
-def test_the_observer_reports_each_other_form_that_consumes_a_builtin_iterator(
+def test_the_observer_reports_a_copy_form_whose_operand_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...], form: str
 ) -> None:
-    """A call that unpacks a fresh builtin iterator's 1024 entries is reported, not counted as
-    zero, and so is each form that shares a branch with the forms above: the tuple constructor,
-    a combining method, and the immutable map's alias and update."""
+    """A copy form is reported, not counted as zero, when the observer cannot read its operand,
+    or when it takes all 1024 entries of a fresh builtin iterator, which has no length and steps
+    in no observed loop."""
     work = _helper_control_work(monkeypatch, function, arguments)
     assert [entry.split(" ", 1)[1] for entry in work.unmeasured] == [form], work
+
+
+@pytest.mark.parametrize(
+    ("function", "arguments"),
+    [
+        pytest.param("unpack_arguments", ("numbers",), id="call-unpacking"),
+        pytest.param("unpack_tuple_arguments", ("numbers",), id="call-unpacking-a-tuple"),
+    ],
+)
+def test_the_observer_counts_the_positional_arguments_a_call_unpacks(
+    monkeypatch: pytest.MonkeyPatch, function: str, arguments: tuple[str, ...]
+) -> None:
+    """A call that unpacks 1024 positional arguments copies them into a tuple, unless they are a
+    tuple already, which it takes as it is: there only the tuple constructor before it copies."""
+    work = _helper_control_work(monkeypatch, function, arguments)
+    assert (work.copied, work.unmeasured) == (1024, []), work
