@@ -1257,10 +1257,6 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
     """Return declared-file refusals from current uncertainty and persistent repeat facts."""
     state = _snapshot()
     named = set[str]()
-    # An old spelling keeps its fact even after prune and retargeting select a clean origin.
-    for path in paths:
-        named.update(state.repeated_files.get(path, ()))
-        named.update(state.repeated_files.get(str(pathlib.Path(path).absolute()), ()))
     file_paths = _declared_file_paths(state, paths)
     records = {
         state.by_file[path].module: state.by_file[path]
@@ -1273,6 +1269,7 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
         if loaded.path in file_paths or loaded.filename in file_paths
     )
     runs_by_module = dict[str, set[Identity]]()
+    # An old spelling keeps its fact even after prune and retargeting select a clean origin.
     for path in file_paths:
         named.update(state.repeated_files.get(path, ()))
         for run in state.runs.get(path, ()):
@@ -1310,11 +1307,12 @@ def modules_without_one_run(paths: set[str]) -> set[str]:
 
 
 def _ran_once(owner: _Owner) -> bool:
-    """Whether `owner` shows exactly one run: one execution, or none since the first run whose
-    bytes `_verified_source` accepted (rows 7 and 9)."""
+    """Whether `owner` shows exactly one trusted run: one readable execution, or none since the
+    first run whose bytes `_verified_source` accepted (rows 7 and 9)."""
     return (
         not owner.poisoned
         and not owner.failed
+        and not owner.unreadable
         and (owner.executions == 1 or owner.executions == 0 and owner.verified)
     )
 

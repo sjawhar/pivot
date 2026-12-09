@@ -430,15 +430,9 @@ def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceE
         return
     # A stale nested attempt still invalidates the enclosing retry owner's attempt.
     _invalidate_source_evidence()
-    _merge_checks(evidence.checks)
-    if (outer_files := _source_files.get()) is not None:
-        for path, digest in evidence.files.items():
-            _record_file(outer_files, path, digest)
 
 
 def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
-    if evidence.invalid:
-        _invalidate_source_evidence()
     _merge_selection(evidence.records)
     _merge_checks(evidence.checks)
     if (outer := _code_contributions.get()) is not None:
@@ -3520,6 +3514,17 @@ def _is_pivot_loader_class(cls: type[Any]) -> bool:
     return any(klass is loaders.Reader or klass is loaders.Writer for klass in _class_mro(cls))
 
 
+def _wraps_user_function(member: Any) -> bool:
+    """Whether `member`'s wrapper chain reaches a user function, or fails chain validation."""
+    try:
+        return any(
+            type(function) is types.FunctionType and is_user_code(function)
+            for function in wrapper_chain(member, stop=fingerprinted_by_name, follow_partials=True)
+        )
+    except _WrapperChainError:
+        return True
+
+
 def _is_user_class(cls: type[Any]) -> bool:
     """Whether the module label or actual source and methods establish user-class origin."""
     name = _class_module(cls)
@@ -3539,10 +3544,9 @@ def _is_user_class(cls: type[Any]) -> bool:
             if id(raw_type) in _CODE_FREE_MEMBER_TYPE_IDS:
                 continue
             if raw_type is types.FunctionType:
-                if is_user_code(raw):
+                if is_user_code(raw) or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
                     return True
-                if not hasattr(raw, "__wrapped__"):
-                    continue
+                continue
             for _, member in _class_member_parts(label, raw):
                 if type(member) is types.FunctionType:
                     # The wrapper follower's first test, made without its generators. A function
@@ -3557,15 +3561,7 @@ def _is_user_class(cls: type[Any]) -> bool:
                     not issubclass(type(member), functools.partial)
                 ):
                     continue
-                try:
-                    if any(
-                        type(function) is types.FunctionType and is_user_code(function)
-                        for function in wrapper_chain(
-                            member, stop=fingerprinted_by_name, follow_partials=True
-                        )
-                    ):
-                        return True
-                except _WrapperChainError:
+                if _wraps_user_function(member):
                     return True
     return False
 
@@ -3720,9 +3716,7 @@ def _mro_index(mro: tuple[type, ...], cls: type) -> int:
     return next(index for index, klass in enumerate(mro) if klass is cls)
 
 
-def _is_user_loader_class(klass: type, user_classes: dict[int, bool] | None) -> bool:
-    if user_classes is None:
-        return is_user_code(klass)
+def _is_user_loader_class(klass: type, user_classes: dict[int, bool]) -> bool:
     key = id(klass)
     if key not in user_classes:
         user_classes[key] = is_user_code(klass)
@@ -3730,7 +3724,7 @@ def _is_user_loader_class(klass: type, user_classes: dict[int, bool] | None) -> 
 
 
 def _all_loader_members(
-    loader_type: type, fields: set[str], user_classes: dict[int, bool] | None = None
+    loader_type: type, fields: set[str], user_classes: dict[int, bool]
 ) -> list[tuple[str, Any]]:
     """Every user member of a loader class but `load`, `save` and `empty` (which the loader's
     walk hashes itself) and its dataclass fields: each callable part user code owns and each
@@ -3761,7 +3755,7 @@ def _loader_member(
     name: str,
     start: int,
     fields: set[str],
-    user_classes: dict[int, bool] | None = None,
+    user_classes: dict[int, bool],
 ) -> tuple[type, Any] | None:
     """The user class on `mro[start:]` that holds `name` and the raw member it holds, as an
     attribute lookup finds it; None for a dataclass field, an absent name, or a name a library
