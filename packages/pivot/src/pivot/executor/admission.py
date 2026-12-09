@@ -493,7 +493,8 @@ entry_targets = {
 }
 # Strong references keep these identities from being reused while selections name them.
 observed_loaders = {}
-# id(code) -> [code, {id(bound): [(order, entry, cells, bound, loader)]}, [unbound...], next_order]
+# id(code) -> {"code": code, "bound": {id(bound): [record]}, "unbound": [record], "next_order": n}
+# with each record (order, entry, cells, bound, loader); order counts across both record lists.
 entry_codes = {}
 attribution_failures = []
 # Not loader entries: each gets the spec whose load or module creation starts, from the import
@@ -504,6 +505,9 @@ load_starts = {
     id(function.__code__): function.__code__
     for function in (bootstrap._load_unlocked, bootstrap.module_from_spec)
 }
+# Not observed: when the import system's legacy fallback calls load_module, which gets only a
+# name, the fallback's frame still holds the spec it loads.
+legacy_load_code = bootstrap._load_backward_compatible.__code__
 
 def keys_are_exact_str(keys):
     # Native iteration runs no key __eq__; any non-exact-str key could run Python code on lookup.
@@ -633,15 +637,17 @@ def observe_loader(loader):
         code = function.__code__
         known = entry_codes.get(id(code))
         if known is None:
-            known = entry_codes[id(code)] = [code, {}, [], 0]
+            known = entry_codes[id(code)] = {
+                "code": code, "bound": {}, "unbound": [], "next_order": 0
+            }
             monitoring.set_local_events(tool, code, monitoring.events.PY_START)
-        order = known[3]
-        known[3] = order + 1
+        order = known["next_order"]
+        known["next_order"] = order + 1
         record = (order, entry, function.__closure__ or (), bound, loader)
         if bound is unbound:
-            known[2].append(record)
+            known["unbound"].append(record)
         else:
-            known[1].setdefault(id(bound), []).append(record)
+            known["bound"].setdefault(id(bound), []).append(record)
 
 def entry_argument(local, code, index, keyword=None):
     # Recover by position, *args, then protocol-named keyword-only parameter or **kwargs entry.
@@ -676,12 +682,12 @@ def runs_function(local, code, cells):
 def entry_calls(frame, code):
     # The observed loaders whose entry this frame runs, each with the entry and its argument.
     known = entry_codes.get(id(code))
-    if known is None or known[0] is not code:
+    if known is None or known["code"] is not code:
         return []
     local = frame.f_locals
     first = entry_argument(local, code, 0)
-    bound_records = () if first is missing else known[1].get(id(first), ())
-    unbound_records = known[2]
+    bound_records = () if first is missing else known["bound"].get(id(first), ())
+    unbound_records = known["unbound"]
     if not unbound_records:
         records = bound_records
     elif not bound_records:
@@ -696,6 +702,29 @@ def entry_calls(frame, code):
             target = entry_argument(local, code, index, entry_targets[entry])
             calls.append((entry, loader, target))
     return calls
+
+def loads_ordinary_selection(frame, code, entry, spec, name):
+    # A staticmethod, a classmethod or a bound method stored on a loader class runs one binding
+    # for every instance, so entry_calls matches a call through any instance to the candidate's
+    # loader. When the spec's own library or alias loader resolves the entry to that same binding,
+    # the call is that loader's load. An instance method never passes: the spec's loader binds it
+    # to itself, and the frame's receiver is the candidate's loader.
+    selection = selections.get(id(spec))
+    if not (
+        selection is not None
+        and selection[0] is spec
+        and selection[3] == name
+        and selection[1][1] != "candidate"
+        and selection[2] is not None
+    ):
+        return False
+    function, bound = entry_function(selection[2], entry)
+    if function is None or function.__code__ is not code:
+        return False
+    local = frame.f_locals
+    return runs_function(local, code, function.__closure__ or ()) and (
+        bound is unbound or entry_argument(local, code, 0) is bound
+    )
 
 def fail_attribution(loader, entry, name, reason):
     owner = loader if issubclass(type(loader), type) else type(loader)
@@ -736,6 +765,9 @@ def attribute_entry(frame, code):
             if selection[1][1] == "candidate":
                 start_candidate(name, spec, selection[1])
             return
+        elif loads_ordinary_selection(frame, code, entry, spec, name):
+            # Another loader runs the binding its class shares on its own library or alias spec.
+            return
         else:
             reason = "its spec was selected for another loader or module name"
             # Fail before first-winner handling can hide misuse of another unstarted candidate.
@@ -756,6 +788,17 @@ def attribute_entry(frame, code):
             )
             fail_attribution(loader, entry, name, reason)
         return
+    if entry == "load_module":
+        # Only the import system's legacy fallback, past any name-check wrapper, gives a spec.
+        caller = frame.f_back
+        while caller is not None and caller.f_code is check_name_code:
+            caller = caller.f_back
+        if (
+            caller is not None
+            and caller.f_code is legacy_load_code
+            and loads_ordinary_selection(frame, code, entry, caller.f_locals.get("spec"), name)
+        ):
+            return
     # Only a loader that served a candidate selection of this name can start it.
     served = [
         selection
@@ -898,7 +941,7 @@ if tool is not None:
     for code in load_starts.values():
         monitoring.set_local_events(tool, code, monitoring.events.NO_EVENTS)
     for known in entry_codes.values():
-        monitoring.set_local_events(tool, known[0], monitoring.events.NO_EVENTS)
+        monitoring.set_local_events(tool, known["code"], monitoring.events.NO_EVENTS)
     monitoring.register_callback(tool, monitoring.events.PY_START, None)
     monitoring.free_tool_id(tool)
 if attribution_failures:
