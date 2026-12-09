@@ -18,7 +18,8 @@ from pivot import loaded_source
 
 # Constructors and builtins that copy every entry of a sized positional argument. The observer
 # also counts the copying methods and instructions below, and reports each copy form whose size it
-# cannot read (`Work.unmeasured`) rather than counting it as zero.
+# cannot read (`Work.unmeasured`), such as one that takes a builtin iterator's entries, rather
+# than counting it as zero.
 _COPYING_BUILTINS = (dict, list, tuple, set, frozenset, sorted, immutables.Map)
 # Builtin methods of these collections that copy or visit every entry of each sized positional
 # argument: the updating ones into their receiver, the combining ones into a new collection that
@@ -37,7 +38,8 @@ _UPDATING_METHODS = frozenset(
 _COMBINING_METHODS = frozenset(("union", "difference", "intersection", "symmetric_difference"))
 # Instructions that visit every entry of their sized operands and raise no call event: the set
 # and dict operators, and unpacking into a call (`f(**m)`), a dict (`{**m}`), a set (`{*s}`), a
-# list or a tuple (`[*x]`, `(*x,)`).
+# list or a tuple (`[*x]`, `(*x,)`). A call that unpacks its positional arguments (`f(*x)`) also
+# copies them, into a tuple, before its call event.
 _OPERATORS = frozenset(("|", "-", "&", "^", "|=", "-=", "&=", "^="))
 _UNPACKING = frozenset(("DICT_MERGE", "DICT_UPDATE", "SET_UPDATE", "LIST_EXTEND"))
 # A mapping view is as long as its mapping, so the observer sizes one without making the call.
@@ -111,9 +113,18 @@ type _Loaded = _Name | _Constant | _Attribute | _Subscript | _Slice
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Display:
-    """A list, set, tuple or dict display, as long as its items, which the observer never reads."""
+    """A list, set or dict display, as long as its items, which the observer never reads."""
 
     size: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Tuple:
+    """A tuple the running frame builds: a display of `size` items, or the positional arguments
+    of a call that unpacks some beside others (`f(a, *x)`), whose length the model does not know
+    (None)."""
+
+    size: int | None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -132,11 +143,12 @@ class _ContextValue:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Unsized:
-    """A value with no length: a test's bool, or a generator object, whose steps the observer
-    counts as loop steps of its own code."""
+    """A value with no length whose entries no copy takes uncounted: a test's bool, or a
+    generator expression's generator, whose entries are steps of its own loop, which the observer
+    counts."""
 
 
-type _Operand = _Loaded | _Display | _View | _ContextValue | _Unsized
+type _Operand = _Loaded | _Display | _Tuple | _View | _ContextValue | _Unsized
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -166,12 +178,15 @@ type _Entry = _Operand | _Null | _Method | _Function | None
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Form:
-    """A copy instruction that raises no call event, with the operands its block computes."""
+    """A copy instruction whose copy no call event shows, with the operands its block computes."""
 
     name: str
     operands: tuple[_Operand | None, ...]
     # An in-place operator adds only its right operand's entries to its left one.
     inplace: bool
+    # The type whose exact instance the form takes as it is, without a copy: a tuple, for a call
+    # that unpacks its positional arguments (`f(*x)`).
+    kept: type | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -202,10 +217,16 @@ def _helper_operand(entry: _Entry) -> _Operand | None:
     return None if isinstance(entry, (_Null, _Method, _Function)) else entry
 
 
+def _helper_counted(code: types.CodeType) -> bool:
+    """Whether a generator of `code` yields each entry in a step of a loop of `code`: true of a
+    generator expression, not of a generator function, which may yield from a builtin iterator."""
+    return code.co_name == "<genexpr>"
+
+
 def _helper_result(function: _Entry, arguments: list[_Entry]) -> _Entry:
     """What a call pushes, where the observer can size it without making the call."""
     if isinstance(function, _Function):
-        return _Unsized() if function.code.co_flags & inspect.CO_GENERATOR else None
+        return _Unsized() if _helper_counted(function.code) else None
     if not isinstance(function, _Method) or function.base is None or arguments:
         return None
     if function.name in _VIEWS:
@@ -260,9 +281,15 @@ def _helper_copies(
                     stack.append(None)
                 else:
                     stack.append(_Slice(base, start, stop))
-            case "BUILD_LIST" | "BUILD_SET" | "BUILD_TUPLE":
+            case "BUILD_LIST" | "BUILD_SET":
                 _helper_take(stack, arg)
                 stack.append(_Display(arg))
+            case "BUILD_TUPLE":
+                _helper_take(stack, arg)
+                stack.append(_Tuple(arg))
+            case "CALL_INTRINSIC_1" if instruction.argrepr == "INTRINSIC_LIST_TO_TUPLE":
+                _helper_take(stack, 1)
+                stack.append(_Tuple(None))
             case "BUILD_MAP":
                 _helper_take(stack, 2 * arg)
                 stack.append(_Display(arg))
@@ -311,6 +338,14 @@ def _helper_copies(
                 if isinstance(keywords, collections.abc.Sized):
                     operands = tuple(map(_helper_operand, arguments[: arg - len(keywords)]))
                     sites[instruction.offset] = _Site(function, isinstance(null, _Null), operands)
+                stack.append(None)
+            case "CALL_FUNCTION_EX":
+                unpacked = _helper_take(stack, 4 if arg & 1 else 3)[2]
+                # The call copies its positional arguments into a tuple unless they are one, and
+                # its call event, which comes after, carries only the first of them.
+                if not isinstance(unpacked, _Tuple):
+                    operands = (_helper_operand(unpacked),)
+                    forms[instruction.offset] = _Form(opname, operands, inplace=False, kept=tuple)
                 stack.append(None)
             case "BINARY_OP":
                 operands = tuple(map(_helper_operand, _helper_take(stack, 2)))
@@ -367,17 +402,40 @@ def _helper_evaluate(value: _Loaded, frame: types.FrameType) -> Any:
             ]
 
 
-def _helper_length(value: object) -> int | None:
-    """The length of a sized collection; None for any other value, strings and bytes included."""
-    if isinstance(value, collections.abc.Sized) and not isinstance(value, (str, bytes, bytearray)):
+def _helper_length(value: object, codes: collections.abc.Container[int]) -> int | None:
+    """The length of a sized collection; None for a value whose entries no copy takes (a string,
+    bytes, a value that is not iterable) or that `visited` counts (a generator expression of a
+    code in `codes`). Any other iterable raises TypeError: its length is unknown, and the observer
+    never takes its entries to count them."""
+    if isinstance(value, (str, bytes, bytearray)):
+        return None
+    if isinstance(value, collections.abc.Sized):
         return len(value)
+    if (
+        isinstance(value, types.GeneratorType)
+        and id(value.gi_code) in codes
+        and _helper_counted(value.gi_code)
+    ):
+        return None
+    if isinstance(value, collections.abc.Iterable) or hasattr(type(value), "__getitem__"):
+        raise TypeError("iterable has entries but no length")
     return None
 
 
-def _helper_size(operand: _Operand, frame: types.FrameType) -> int | None:
-    """How many entries a copy of `operand` takes in `frame`; None for a value with no length."""
+def _helper_size(
+    operand: _Operand,
+    frame: types.FrameType,
+    codes: collections.abc.Container[int],
+    kept: type | None,
+) -> int | None:
+    """How many entries a copy of `operand` takes in `frame`: none from an exact `kept`, which
+    the copy takes as it is, and otherwise as `_helper_length` says."""
     match operand:
         case _Display(size=size):
+            return size
+        case _Tuple(size=size):
+            if size is None:
+                raise TypeError("the model does not know the length of this tuple")
             return size
         case _Unsized():
             return None
@@ -390,16 +448,20 @@ def _helper_size(operand: _Operand, frame: types.FrameType) -> int | None:
             target = _helper_evaluate(variable, frame)
             if not isinstance(target, contextvars.ContextVar):
                 raise TypeError(f"{type(target).__name__} is not a context variable")
-            return _helper_length(cast("contextvars.ContextVar[object]", target).get())
+            value = cast("contextvars.ContextVar[object]", target).get()
         case _:
-            return _helper_length(_helper_evaluate(operand, frame))
+            value = _helper_evaluate(operand, frame)
+    return 0 if type(value) is kept else _helper_length(value, codes)
 
 
 def _helper_sizes(
-    operands: collections.abc.Iterable[_Operand | None], frame: types.FrameType
+    operands: collections.abc.Iterable[_Operand | None],
+    frame: types.FrameType,
+    codes: collections.abc.Container[int],
+    kept: type | None = None,
 ) -> tuple[list[int | None], bool]:
-    """The size in `frame` of each operand the model names and reads (None for a value with no
-    length), and whether any operand is unnamed or fails to read."""
+    """The size in `frame` of each operand the model names and reads (`_helper_size`), and
+    whether any operand is unnamed, fails to read, or has entries but no length."""
     sizes = list[int | None]()
     unknown = False
     for operand in operands:
@@ -407,7 +469,7 @@ def _helper_sizes(
             unknown = True
             continue
         try:
-            sizes.append(_helper_size(operand, frame))
+            sizes.append(_helper_size(operand, frame, codes, kept))
         # The program read this value already, so a read that fails here leaves the form
         # unmeasured and changes nothing the program does.
         except Exception:
@@ -491,12 +553,14 @@ class _Observer:
     reconciliation after it.
 
     `copied` adds the length of each sized argument that a copying constructor or builtin method
-    copies or visits, and of each sized operand of a set or dict operator or of an unpacking,
-    which raise no call event: the observer models those operands from the instructions before
-    them in their block and reads them again in the running frame. `visited` adds one per loop
-    step. A copy form whose operand the model does not name, or whose read fails, goes to
-    `unmeasured`, never into a count as zero. The hooks replace no call, argument or result, and
-    hold no frame once they return.
+    copies or visits, and of each sized operand of a set or dict operator, of an unpacking or of
+    a call that unpacks its positional arguments, whose copies no call event shows: the observer
+    models those operands from the instructions before them in their block and reads them again
+    in the running frame. `visited` adds one per loop step, so it counts each entry a generator
+    expression yields. A copy form whose operand the model does not name, whose read fails, or
+    that takes the entries of any other iterable with no length, such as a builtin iterator, goes
+    to `unmeasured`, never into a count as zero: the observer takes no entries to count them. The
+    hooks replace no call, argument or result, and hold no frame once they return.
     """
 
     def __init__(self) -> None:
@@ -551,6 +615,16 @@ class _Observer:
         self.update = None
         self.owner = None
 
+    def _copy(
+        self, work: Work, code: types.CodeType, offset: int, form: str, value: object
+    ) -> None:
+        """Count the entries `form` copies from `value`, or report `form` where `value` has
+        entries but no length."""
+        try:
+            work.copied += _helper_length(value, self.codes) or 0
+        except TypeError:
+            work.unmeasured.append(_helper_label(code, offset, form))
+
     def call(self, code: types.CodeType, offset: int, function: object, argument: object) -> None:
         if threading.get_ident() != self.thread:
             return
@@ -558,10 +632,15 @@ class _Observer:
         work = self.outside if self.current is None else self.current
         if isinstance(function, types.GenericAlias):
             function = function.__origin__
-        if any(function is builtin for builtin in _COPYING_BUILTINS):
-            # CPython returns an exact tuple or frozenset passed to its own type unchanged.
-            if not (type(argument) is function and function in (tuple, frozenset)):
-                work.copied += _helper_length(argument) or 0
+        builtin = next((item.__name__ for item in _COPYING_BUILTINS if function is item), None)
+        if builtin is not None:
+            site = self.sites[id(code)].get(offset)
+            # A call event carries the first argument, which is a keyword's value where the call
+            # passes none by position. CPython returns an exact tuple or frozenset passed to its
+            # own type unchanged.
+            unchanged = type(argument) is function and function in (tuple, frozenset)
+            if (site is None or site.arguments) and not unchanged:
+                self._copy(work, code, offset, f"CALL {builtin}", argument)
             return
         if not isinstance(function, (types.BuiltinFunctionType, types.MethodDescriptorType)):
             return
@@ -571,7 +650,7 @@ class _Observer:
         if name == "copy" and isinstance(receiver, (dict, list, set)):
             work.copied += len(cast("collections.abc.Sized", receiver))
         elif name == "fromkeys" and receiver is dict:
-            work.copied += _helper_length(argument) or 0
+            self._copy(work, code, offset, "CALL fromkeys", argument)
         elif name in _UPDATING_METHODS or name in _COMBINING_METHODS:
             if not isinstance(receiver, _COLLECTIONS):
                 return
@@ -579,7 +658,7 @@ class _Observer:
             frame = sys._getframe(1)
             site = self.sites[id(code)].get(offset)
             operands = _helper_merged(site, argument, receiver is bound, frame)
-            sizes, unknown = _helper_sizes(operands or (), frame)
+            sizes, unknown = _helper_sizes(operands or (), frame, self.codes)
             if operands is None or unknown:
                 work.unmeasured.append(_helper_label(code, offset, f"CALL {name}"))
                 return
@@ -598,8 +677,9 @@ class _Observer:
         if form is None:
             return
         # The event fires before the instruction runs, so its operands are still in the frame.
-        sizes, unknown = _helper_sizes(form.operands, sys._getframe(1))
-        # An operand with no length makes no copy: ints and bools use these operators too.
+        sizes, unknown = _helper_sizes(form.operands, sys._getframe(1), self.codes, form.kept)
+        # An operand whose entries no copy takes makes no copy: ints and bools use these
+        # operators too. A generator expression's entries are loop steps, which `visited` counts.
         if None in sizes:
             return
         if unknown:
