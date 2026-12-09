@@ -727,8 +727,13 @@ def _helper_assert_manual_loader_admission(
     items: Sequence[str],
     probes: int,
     probe_count_message: str,
+    reason_names: Sequence[str] = (),
 ) -> str | None:
-    """Check manual-loader admission against the expected refusals and return its message."""
+    """Check manual-loader admission against the expected refusals and return its message.
+
+    With `reason_names` the probe must fail with a reason that names each of them, and every
+    suspect of `items` is refused with that reason. Without them the probe must succeed.
+    """
     message: str | None = None
     try:
         assert (
@@ -741,6 +746,14 @@ def _helper_assert_manual_loader_admission(
         message = str(error)
 
     assert spy.call_count == probes, probe_count_message
+    if reason_names:
+        assert message is not None, "the observed entry must fail attribution"
+        reason = _probe_reason(spy)
+        assert reason is not None and reason.strip(), "the observed entry must fail attribution"
+        for name in reason_names:
+            assert name.lower() in reason.lower(), reason
+        _assert_hidden_details(message, items, reason)
+        return message
     assert spy.call_count == 0 or _probe_reason(spy) is None, _probe_reason(spy)
     assert (message is not None) is bool(items), message
     if message is not None:
@@ -871,34 +884,49 @@ if type(spec.loader) is importlib.machinery.SourceFileLoader and isinstance(
 LOADED = sys.modules.get("probe_target")
 """
 
-# A cached custom loader bypasses the standard loader implementations.
-_CUSTOM_LOADER_SETUP = """\
+
+# The custom loader and its cached finder and path hook, as one template. A varying part is whole
+# lines: `preamble` and `post_setup` are top-level statements before the loader class and after
+# the hook, and the others are indented code of the loader class, which may be a metaclass.
+def _helper_custom_loader_setup(
+    *,
+    preamble: str = "",
+    class_header: str = "class CustomLoader(importlib.abc.Loader):",
+    signature: str = "self, module",
+    binding: str = "",
+    initializer: str = "",
+    members: str = "",
+    post_setup: str = "",
+) -> str:
+    """Fill the custom loader template with the parts a test varies."""
+    return f"""\
 import importlib.abc
 import importlib.util
 import os
 import sys
+import types
+{preamble}
 
-
-class CustomLoader(importlib.abc.Loader):
+{class_header}
     def __init__(self, path):
         self.path = path
-
+{initializer}
     def get_filename(self, fullname):
         return self.path
 
     def create_module(self, spec):
         return None
 
-    def exec_module(self, module):
-        with open(self.path) as source:
+    def exec_module({signature}):
+{binding}        with open(self.path) as source:
             code = compile(source.read(), self.path, "exec")
         exec(code, module.__dict__)
-
+{members}
 
 class CustomFinder(importlib.abc.PathEntryFinder):
     def __init__(self, entry):
         self.entry = entry
-        self.loaders = {}
+        self.loaders = {{}}
 
     def find_spec(self, fullname, target=None):
         path = os.path.join(self.entry, fullname + ".custom")
@@ -923,7 +951,11 @@ def custom_path_hook(entry):
 
 sys.path_hooks.insert(0, custom_path_hook)
 sys.path_importer_cache.pop(custom, None)
-"""
+{post_setup}"""
+
+
+# A cached custom loader bypasses the standard loader implementations.
+_CUSTOM_LOADER_SETUP = _helper_custom_loader_setup()
 
 # Invoking the custom override must retain a candidate after its caught failure.
 _CUSTOM_DIRECT_LOADER = _CUSTOM_LOADER_SETUP + _DIRECT_LOADER
@@ -1529,42 +1561,13 @@ def test_an_invoked_selected_entry_without_a_spec_fails_with_a_named_reason(
     ]
     spy = mocker.spy(admission, "_probe_children")
 
-    message: str | None = None
-    try:
-        assert (
-            admission.refuse_hidden_dependencies(
-                root, ("manual_loader",), executor_core.POOL_CHILDREN
-            )
-            is None
-        )
-    except exceptions.HiddenDependencyError as error:
-        message = str(error)
-
-    assert spy.call_count == 1, "the root suspects must trigger the child probes"
-    reason = _probe_reason(spy)
-    assert (reason is not None) is bool(reason_names), reason
-    if reason is not None:
-        assert reason.strip(), reason
-        for name in reason_names:
-            assert name.lower() in reason.lower(), reason
-    assert (message is not None) is bool(reason_names), message
-    if message is not None:
-        _assert_hidden_details(message, items, reason)
-
-
-def _helper_custom_loader_setup(
-    *,
-    signature: str = "self, module",
-    binding: str = "",
-    initializer: str = "",
-    members: str = "",
-) -> str:
-    """Vary the custom loader without duplicating its cached finder and path hook."""
-    return "import types\n" + _CUSTOM_LOADER_SETUP.replace(
-        "    def exec_module(self, module):\n",
-        f"    def exec_module({signature}):\n" + binding,
-    ).replace("        self.path = path\n", "        self.path = path\n" + initializer).replace(
-        "\n\nclass CustomFinder(", members + "\n\nclass CustomFinder("
+    _helper_assert_manual_loader_admission(
+        root,
+        spy,
+        items if reason_names else (),
+        1,
+        "the root suspects must trigger the child probes",
+        reason_names=reason_names,
     )
 
 
@@ -1623,27 +1626,6 @@ def _helper_assert_ordinary_manual_load(
     assert (loaded if loaded == "None" else os.path.realpath(loaded)) == expected, (
         proc.stdout + proc.stderr
     )
-
-
-def _helper_assert_ordinary_custom_query(
-    outside: pathlib.Path, custom: pathlib.Path, required: bool
-) -> None:
-    """Prove the armed metaclass permits an ordinary clean-loader query before admission."""
-    if not required:
-        return
-    proc = subprocess.run(
-        [sys.executable, "-c", "import manual_loader; print(manual_loader.spec.origin)"],
-        cwd=outside,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (outside, custom)))},
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert os.path.realpath(proc.stdout.strip()) == os.path.realpath(
-        custom / "probe_target.custom"
-    ), proc.stdout + proc.stderr
 
 
 # Keyword-only and module-keyed kwargs entries execute an existing selected-spec module.
@@ -1761,10 +1743,8 @@ _DICT_CHECKED_EXEC_LOADER = _EXISTING_MODULE_LOADER.replace(
 )
 
 # Metaclass descriptors are armed only after class creation and permit ordinary loader lookup.
-_METACLASS_LOADER_SETUP = (
-    _helper_custom_loader_setup().replace(
-        "class CustomLoader(importlib.abc.Loader):",
-        """\
+_METACLASS_LOADER_SETUP = _helper_custom_loader_setup(
+    preamble="""
 metaclass_trap_armed = False
 metaclass_accesses = list[str]()
 
@@ -1783,11 +1763,9 @@ class GuardedLoaderMeta(type(importlib.abc.Loader)):
             metaclass_accesses.append("__mro__")
             raise RuntimeError("loader metaclass __mro__ descriptor ran")
         return type.__dict__["__mro__"].__get__(cls)
-
-
-class CustomLoader(importlib.abc.Loader, metaclass=GuardedLoaderMeta):""",
-    )
-    + "\nmetaclass_trap_armed = True\n"
+""",
+    class_header="class CustomLoader(importlib.abc.Loader, metaclass=GuardedLoaderMeta):",
+    post_setup="\nmetaclass_trap_armed = True\n",
 )
 
 # A query must reach the custom loader without touching either armed metaclass descriptor.
@@ -1800,7 +1778,7 @@ LOADED = None
 
 
 @pytest.mark.parametrize(
-    ("setup", "root_files", "caller", "probes", "refused", "ordinary_query"),
+    ("setup", "root_files", "caller", "probes", "refused"),
     [
         pytest.param(
             _helper_custom_loader_setup(initializer=initializer, members=members)
@@ -1809,7 +1787,6 @@ LOADED = None
             caller,
             probes,
             refused,
-            False,
             id=f"row-67a-{property_kind}-{case}",
         )
         for property_kind, members in (
@@ -1837,17 +1814,6 @@ LOADED = None
             ("no-target", {}, _DICT_CHECKED_EXEC_LOADER, "", 0, ()),
             ("unused-html", {"html.py": ""}, _DICT_CHECKED_EXEC_LOADER, "", 1, ()),
         )
-    ]
-    + [
-        pytest.param(
-            _METACLASS_LOADER_SETUP,
-            {"probe_target.py": ""},
-            _METACLASS_QUERY_LOADER,
-            1,
-            (),
-            True,
-            id="row-67a-metaclass-query-only",
-        )
     ],
 )
 def test_loader_registration_does_not_execute_dict_descriptors(
@@ -1859,13 +1825,11 @@ def test_loader_registration_does_not_execute_dict_descriptors(
     caller: str,
     probes: int,
     refused: Sequence[str],
-    ordinary_query: bool,
 ) -> None:
     """Row 67a: registration reads loader metadata without running Python descriptors."""
-    root, outside, custom = _helper_custom_loading_project(
+    root, _, custom = _helper_custom_loading_project(
         tmp_path, monkeypatch, root_files, setup, caller
     )
-    _helper_assert_ordinary_custom_query(outside, custom, ordinary_query)
     items = [
         f"{shown} would replace module 'probe_target' "
         + f"({os.path.realpath(custom / 'probe_target.custom')})"
@@ -1878,26 +1842,345 @@ def test_loader_registration_does_not_execute_dict_descriptors(
     )
 
 
-def _helper_assert_named_manual_loader_admission(
-    root: pathlib.Path,
-    spy: "MagicMock",
-    items: Sequence[str],
-    reason_names: Sequence[str],
+def test_loader_registration_does_not_execute_metaclass_descriptors(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
-    """Require a named attribution failure, or the ordinary no-probe-failure control."""
-    if not reason_names:
-        _helper_assert_manual_loader_admission(
-            root, spy, items, 1, "the root suspects must trigger the child probes"
-        )
-        return
-    with pytest.raises(exceptions.HiddenDependencyError) as caught:
-        admission.refuse_hidden_dependencies(root, ("manual_loader",), executor_core.POOL_CHILDREN)
-    assert spy.call_count == 1, "the root suspects must trigger the child probes"
-    reason = _probe_reason(spy)
-    assert reason is not None, "the observed entry must fail attribution"
-    for name in reason_names:
-        assert name.lower() in reason.lower(), reason
-    _assert_hidden_details(str(caught.value), items, reason)
+    """Row 67a: registration reads a class's metadata without running its metaclass descriptors."""
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path,
+        monkeypatch,
+        {"probe_target.py": ""},
+        _METACLASS_LOADER_SETUP,
+        _METACLASS_QUERY_LOADER,
+    )
+    # The armed metaclass permits an ordinary query of the clean loader before admission.
+    proc = subprocess.run(
+        [sys.executable, "-c", "import manual_loader; print(manual_loader.spec.origin)"],
+        cwd=outside,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (outside, custom)))},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert os.path.realpath(proc.stdout.strip()) == os.path.realpath(
+        custom / "probe_target.custom"
+    ), proc.stdout + proc.stderr
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root, spy, (), 1, "only a root suspect must trigger the child probes"
+    )
+
+
+# A caller records what an ordinary interpreter loads once the entry has run.
+_LOADED_AFTER_ENTRY = 'LOADED = sys.modules.get("probe_target")\n'
+
+# An entry run on an existing module that holds the selected spec.
+_EDGE_EXEC_LOADER = _EXISTING_MODULE_LOADER + _LOADED_AFTER_ENTRY
+
+# A module created from the selected spec, after a check that registration left __dict__ alone.
+_DICT_CHECKED_CREATE_LOADER = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+assert CustomLoader.dict_calls == 0, CustomLoader.dict_calls
+try:
+    importlib.util.module_from_spec(spec)
+except ImportError:
+    pass
+LOADED = None
+"""
+
+# A module created from a spec whose name changed after its selection.
+_RENAMED_SPEC_CREATE_LOADER = """\
+import importlib.util
+
+spec = importlib.util.find_spec("probe_target")
+spec.name = "probe_other"
+try:
+    importlib.util.module_from_spec(spec)
+except ImportError:
+    pass
+LOADED = None
+"""
+
+# A query alone must leave the metaclass create_module property unevaluated.
+_CREATE_PROPERTY_QUERY_LOADER = """\
+import importlib.util
+
+assert importlib.util.find_spec("probe_target") is not None
+assert CustomLoader.create_property_calls == 0, CustomLoader.create_property_calls
+LOADED = None
+"""
+
+# A loader with no inherited __dict__ descriptor and a raising __dict__ property holds its
+# override on the instance; the class methods are decoys.
+_DIRECT_DICT_EXEC_SETUP = (
+    _helper_custom_loader_setup(
+        class_header="class CustomLoader:",
+        initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
+        members=_RAISING_LOADER_DICT,
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# The same loader, whose create_module override fails as a clean load does.
+_DIRECT_DICT_CREATE_SETUP = (
+    _helper_custom_loader_setup(
+        class_header="class CustomLoader:",
+        initializer="""\
+        self.create_module = types.MethodType(_override_create_module, self)
+""",
+        members=_RAISING_LOADER_DICT,
+    )
+    + """
+def _override_create_module(loader: CustomLoader, spec: object) -> None:
+    raise ImportError("instance create fails")
+"""
+)
+
+# A slotted loader holds its override in a slot and has no instance __dict__.
+_SLOTTED_EXEC_SETUP = (
+    _helper_custom_loader_setup(
+        class_header="class CustomLoader:",
+        initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
+        # A slot cannot share its name with a class attribute, so the template's method goes.
+        members="""
+    __slots__ = ("path", "exec_module")
+    del exec_module
+""",
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# A bound method stored as a class attribute, which no instance dict holds.
+_CLASS_BOUND_METHOD_SETUP = _helper_custom_loader_setup(
+    preamble="""
+class _BoundExecHelper:
+    def exec_module(self, module):
+        path = module.__spec__.origin
+        with open(path) as source:
+            exec(compile(source.read(), path, "exec"), module.__dict__)
+""",
+    members="""
+    exec_module = _BoundExecHelper().exec_module
+""",
+)
+
+# A loader that is a class: the template class is its metaclass and holds its entries, and the
+# finder's CustomLoader(path) builds the loader class that holds the path.
+_CLASS_LOADER_EXEC_SETUP = _helper_custom_loader_setup(
+    class_header="class CustomLoader(type):",
+    members="""
+    def __new__(mcls, path):
+        return super().__new__(mcls, "PathLoader", (), {})
+""",
+)
+
+# The same loader class, whose class-body create_module a metaclass property shadows.
+_CLASS_LOADER_CREATE_SETUP = _helper_custom_loader_setup(
+    preamble="""
+def _decoy_create_module(spec):
+    return None
+
+
+def _raising_create(spec):
+    raise ImportError("metaclass create fails")
+""",
+    class_header="class CustomLoader(type):",
+    members="""
+    create_property_calls = 0
+
+    @property
+    def create_module(cls):
+        type(cls).create_property_calls += 1
+        return _raising_create
+
+    def __new__(mcls, path):
+        return super().__new__(mcls, "PathLoader", (), {"create_module": _decoy_create_module})
+""",
+)
+
+# A partial create_module has no Python code to observe, so module creation starts the load.
+_PARTIAL_CREATE_SETUP = _helper_custom_loader_setup(
+    preamble="""
+import functools
+
+
+def _raising_create(path, spec):
+    raise ImportError("partial create fails")
+""",
+    initializer="""\
+        self.create_module = functools.partial(_raising_create, self.path)
+""",
+)
+
+# A dict subclass as the instance __dict__, whose lookup methods must never run.
+_TRACKING_DICT = """
+class TrackingDict(dict):
+    def __contains__(self, key):
+        raise RuntimeError("dict subclass __contains__ ran")
+
+    def __getitem__(self, key):
+        raise RuntimeError("dict subclass __getitem__ ran")
+"""
+
+_DICT_SUBCLASS_QUERY_SETUP = _helper_custom_loader_setup(
+    preamble=_TRACKING_DICT,
+    initializer='        self.__dict__ = TrackingDict({"path": path})\n',
+)
+
+# The same dict also holds the override.
+_DICT_SUBCLASS_EXEC_SETUP = (
+    _helper_custom_loader_setup(
+        preamble=_TRACKING_DICT,
+        initializer="""\
+        override = types.MethodType(_override_exec_module, self)
+        self.__dict__ = TrackingDict({"path": path, "exec_module": override})
+""",
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# A class attribute with __set__ and no __get__ stores the entry in the instance dict.
+_SET_ONLY_SETUP = (
+    _helper_custom_loader_setup(
+        preamble="""
+class SetOnly:
+    def __set__(self, instance, value):
+        dict.__setitem__(instance.__dict__, "exec_module", value)
+""",
+        initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
+        members="""
+    exec_module = SetOnly()
+""",
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+
+@pytest.mark.parametrize(
+    ("setup", "caller", "root_files", "ordinary_file", "refused"),
+    [
+        pytest.param(
+            _DIRECT_DICT_EXEC_SETUP,
+            _DICT_CHECKED_EXEC_LOADER + _LOADED_AFTER_ENTRY,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r5-direct-object-dict-exec-override",
+        ),
+        pytest.param(
+            _DIRECT_DICT_CREATE_SETUP,
+            _DICT_CHECKED_CREATE_LOADER,
+            {"probe_target.py": ""},
+            None,
+            ("probe_target.py",),
+            id="r5-direct-object-dict-create-override",
+        ),
+        pytest.param(
+            _SLOTTED_EXEC_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r5-slotted-exec-module",
+        ),
+        pytest.param(
+            _CLASS_BOUND_METHOD_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r5-class-bound-method-attr",
+        ),
+        pytest.param(
+            _CLASS_LOADER_EXEC_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r5-class-loader-metaclass-exec",
+        ),
+        pytest.param(
+            _CLASS_LOADER_CREATE_SETUP,
+            _EXTENSION_CREATE_LOADER,
+            {"probe_target.py": ""},
+            None,
+            ("probe_target.py",),
+            id="r5-class-loader-metaclass-create-shadow",
+        ),
+        pytest.param(
+            _CLASS_LOADER_CREATE_SETUP,
+            _CREATE_PROPERTY_QUERY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r5-class-loader-metaclass-create-query",
+        ),
+        pytest.param(
+            _PARTIAL_CREATE_SETUP,
+            _RENAMED_SPEC_CREATE_LOADER,
+            {"probe_target.py": "", "probe_other.py": ""},
+            None,
+            ("probe_target.py",),
+            id="r5-mutated-spec-name-load-start",
+        ),
+        pytest.param(
+            _DICT_SUBCLASS_QUERY_SETUP,
+            _QUERY_ONLY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r5-dict-subclass-query-only",
+        ),
+        pytest.param(
+            _DICT_SUBCLASS_EXEC_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r5-dict-subclass-invoked",
+        ),
+        pytest.param(
+            _SET_ONLY_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r5-set-only-descriptor-override",
+        ),
+    ],
+)
+def test_loader_entry_edge_shapes_are_observed_without_side_effects(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    setup: str,
+    caller: str,
+    root_files: Mapping[str, str],
+    ordinary_file: str | None,
+    refused: Sequence[str],
+) -> None:
+    """An entry held in an unusual place still starts its candidate, with no loader code run."""
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path, monkeypatch, root_files, setup, caller
+    )
+    # A clean probe_other makes a root probe_other.py a suspect too.
+    (custom / "probe_other.custom").write_text('raise ImportError("custom clean fails")\n')
+    _helper_assert_ordinary_manual_load(root, outside, custom, ordinary_file)
+    items = [
+        f"{shown} would replace module 'probe_target' "
+        + f"({os.path.realpath(custom / 'probe_target.custom')})"
+        for shown in refused
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root, spy, items, 1, "only a root suspect must trigger the child probes"
+    )
 
 
 # An opaque keyword leaves the observed entry with no supported module target to recover.
@@ -1945,7 +2228,14 @@ def test_an_observed_entry_with_no_recoverable_target_fails(
     ]
     spy = mocker.spy(admission, "_probe_children")
 
-    _helper_assert_named_manual_loader_admission(root, spy, items, reason_names)
+    _helper_assert_manual_loader_admission(
+        root,
+        spy,
+        items,
+        1,
+        "the root suspects must trigger the child probes",
+        reason_names=reason_names,
+    )
 
 
 # Another candidate's selected spec does not belong to an unselected call name.
@@ -2018,7 +2308,14 @@ def test_another_candidates_spec_is_not_hidden_by_first_winner(
     ]
     spy = mocker.spy(admission, "_probe_children")
 
-    _helper_assert_named_manual_loader_admission(root, spy, items, reason_names)
+    _helper_assert_manual_loader_admission(
+        root,
+        spy,
+        items,
+        1,
+        "the root suspects must trigger the child probes",
+        reason_names=reason_names,
+    )
 
 
 # A direct partial entry has no Python function to observe and no import-system load start.
