@@ -3112,6 +3112,12 @@ class Engine:
                     skipped = False
                 if skipped:
                     continue
+                # The skip check leaves the stage WAITING_ON_LOCK when the lock vanished under its
+                # artifact locks or the check raised. Unsubmitted, it is PREPARING: the state whose
+                # stages a refused pool start completes as failed (_orchestrate_execution). Only
+                # that state is restored, so no other state the check left is rewound.
+                if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:
+                    await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
                 # A watch event may cancel this run while its coordinator skip check awaited.
                 if await self._cancel_unsubmitted(stage_name, results, run_id):
                     continue
