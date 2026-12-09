@@ -505,9 +505,11 @@ load_starts = {
     id(function.__code__): function.__code__
     for function in (bootstrap._load_unlocked, bootstrap.module_from_spec)
 }
-# Not observed: when the import system's legacy fallback calls load_module, which gets only a
-# name, the fallback's frame still holds the spec it loads.
+# Not observed: when either import-system legacy caller, the _load_unlocked fallback or _exec
+# (used by importlib.reload), calls load_module, which gets only a name, the caller's frame still
+# holds the spec it loads.
 legacy_load_code = bootstrap._load_backward_compatible.__code__
+exec_code = bootstrap._exec.__code__
 
 def keys_are_exact_str(keys):
     # Native iteration runs no key __eq__; any non-exact-str key could run Python code on lookup.
@@ -734,11 +736,14 @@ def loads_ordinary_selection(frame, code, entry, spec, name, calls):
     )
 
 def legacy_fallback_spec(frame):
-    # Only the import system's legacy fallback, past any name-check wrapper, gives a spec.
+    # Only the import system's legacy callers, the _load_unlocked fallback and _exec (used by
+    # importlib.reload), past any name-check wrapper, give a spec.
     caller = frame.f_back
     while caller is not None and caller.f_code is check_name_code:
         caller = caller.f_back
-    if caller is not None and caller.f_code is legacy_load_code:
+    if caller is not None and (
+        caller.f_code is legacy_load_code or caller.f_code is exec_code
+    ):
         return caller.f_locals.get("spec")
     return None
 

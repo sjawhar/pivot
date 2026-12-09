@@ -2737,8 +2737,8 @@ import probe_target
 LOADED = probe_target
 """
 
-# The same import, then a reload of the module: Python finds the library's spec again and calls
-# its loader's load_module itself, with no legacy fallback frame that holds the spec.
+# The same import, then a reload of the module: Python finds the library's spec again, and
+# importlib's _exec, not the _load_unlocked fallback, calls the loader's load_module with it.
 _EARLIER_LIBRARY_RELOAD_LOADER = (
     _EARLIER_LIBRARY_LOADER
     + """\
