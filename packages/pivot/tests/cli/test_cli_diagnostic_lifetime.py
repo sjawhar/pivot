@@ -911,3 +911,68 @@ def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
     )
 
     assert result == terminal_probe.Capture(0, b"ordinary diagnostic state restored\n", b""), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_escapes_non_string_extra_values(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "non-string-extra",
+        r"""
+        import logging, pathlib, sys
+
+        class Outside:
+            def __str__(self) -> str:
+                return RAW
+
+        seen = []
+
+        class RawRecorder(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                assert isinstance(record.path, pathlib.Path), type(record.path)
+                assert str(record.path) == RAW, repr(record.path)
+                assert isinstance(record.obj, Outside), type(record.obj)
+                assert record.count == 17 and type(record.count) is int
+                seen.append(record)
+
+        logger = logging.getLogger('non-string-extra')
+        logger.propagate = False
+        for style, fmt in (
+            ('%', 'PCT:%(path)s:%(obj)s:%(count)d:%(message)s'),
+            ('{', 'BRACE:{path}:{obj}:{count:d}:{message}'),
+            ('$', 'DOLLAR:$path:$obj:$count:$message'),
+        ):
+            handler = logging.StreamHandler(sys.stderr)
+            handler.setFormatter(logging.Formatter(fmt, style=style))
+            logger.addHandler(handler)
+        file_handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
+        file_handler.setFormatter(
+            logging.Formatter('FILE:%(path)s:%(obj)s:%(count)d:%(message)s')
+        )
+        logger.addHandler(file_handler)
+        logger.addHandler(RawRecorder())
+        logger.warning('plain', extra={'path': pathlib.Path(RAW), 'obj': Outside(), 'count': 17})
+        file_handler.flush()
+        file_handler.close()
+        assert len(seen) == 1
+        assert pathlib.Path('raw.log').read_bytes() == (
+            f'FILE:{RAW}:{RAW}:17:plain\n'
+        ).encode()
+        """,
+    )
+
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = (
+        f"PCT:{visible}:{visible}:17:plain\n"
+        f"BRACE:{visible}:{visible}:17:plain\n"
+        f"DOLLAR:{visible}:{visible}:17:plain\n"
+    )
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
