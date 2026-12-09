@@ -373,14 +373,15 @@ parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such
 `zipimporter`, serves several names and several specs of one name, so a library spec of that name
 does not inherit an earlier candidate query. A call that matches a candidate selection's loader,
 name and spec starts that candidate whoever makes it. A call that matches a library or alias
-selection's loader, name and spec, with that loader's entry bound to the loader itself, counts only
-when no other observed loader's entry matched the call or the import system called it for that
-spec: a bound entry shows its receiver, not whose attribute the caller read. A shared binding, an
+selection's loader, name and spec counts when every matched entry belongs to that loader, whatever
+its binding, or when that loader's entry bound to the loader itself matched and the import system
+called it for that spec.
+A bound entry shows its receiver, not whose attribute the caller read, and a shared binding, an
 entry not bound to the loader itself (a static method, a class method of an instance loader, or a
-bound method of another object), does not show which loader object the caller used, so its loader
-is known only through the import system: a call whose matched entries are all shared bindings
-counts as that library or alias selection's own load only when the import system calls it for
-that spec, the name matches, and the spec's own loader resolves the entry to the same binding.
+bound method of another object), does not show which loader object the caller used.
+So when another observed loader's entry also matched, a call whose matched entries are all shared
+bindings counts as that library or alias selection's own load only when the import system calls it
+for that spec, the name matches, and the spec's own loader resolves the entry to the same binding.
 Those callers are `module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by
 `importlib.reload`) for `exec_module`, and `_load_backward_compatible` (the legacy fallback) or
 `_exec` for `load_module`.
