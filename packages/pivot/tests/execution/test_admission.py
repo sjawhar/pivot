@@ -2222,17 +2222,14 @@ _HIDDEN_DICT_KEY_QUERY_LOADER = (
     _DICT_CHECKED_QUERY_LOADER + "assert spec is not None\nLOADED = None\n"
 )
 
-# A slot holds the override while a __dict__ property hides the instance dict that a base gives.
+# A slot holds the override on a direct-from-object class whose __dict__ property hides its
+# managed dict, leaving no built-in __dict__ descriptor anywhere on the MRO.
 _HIDDEN_DICT_SLOT_EXEC_SETUP = (
     _helper_custom_loader_setup(
-        preamble="""
-class _DictBase:
-    pass
-""",
-        class_header="class CustomLoader(_DictBase):",
+        class_header="class CustomLoader:",
         initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
         members="""
-    __slots__ = ("path", "exec_module")
+    __slots__ = ("path", "exec_module", "__dict__")
     del exec_module
 """
         + _RAISING_LOADER_DICT,
