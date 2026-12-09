@@ -237,18 +237,36 @@ def _authority(
     *,
     priority: tuple[tuple[source_types.SlotKey, ...], ...] = (),
     extra: int = 0,
+    history: immutables.Map[source_types.Identity, source_types.Owner] | None = None,
+    owners: immutables.Map[int, source_types.Owner] | None = None,
+    owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]] | None = None,
     **changes: Any,
 ) -> source_types.Payload:
     """A new source-authority revision after its bounded share of retirement work: the items
-    of `priority`, with `extra` steps beyond their fixed allowance, then the oldest slots."""
-    candidate = dataclasses.replace(state, revision=source_types.Identity(), **changes)
-    work = _evidence_roots(candidate) if roots is None else roots
+    of `priority`, with `extra` steps beyond their fixed allowance, then the oldest slots.
+
+    Retirement reads the owner records this revision publishes, so the payload is built once,
+    after it, from those records, `changes` and the roots retirement left."""
+    ownership = _Ownership(
+        state.history if history is None else history,
+        state.owners if owners is None else owners,
+        state.owner_refs if owner_refs is None else owner_refs,
+    )
+    work = _evidence_roots(state) if roots is None else roots
     if priority:
         work.budget = _PRIORITY_STEPS + extra
-        _retire_recent(work, candidate, priority)
+        _retire_recent(work, ownership, priority)
     work.budget = _SERVICE_STEPS
-    _retire_oldest(work, candidate)
-    return _with_roots(candidate, work)
+    _retire_oldest(work, ownership)
+    return _with_roots(
+        state,
+        work,
+        revision=source_types.Identity(),
+        history=ownership.history,
+        owners=ownership.owners,
+        owner_refs=ownership.owner_refs,
+        **changes,
+    )
 
 
 # The unreadable modules whose reason this process has logged (`check_stage`).
@@ -1755,8 +1773,10 @@ _CLAIM_POLICIES = {
 
 
 # Retirement steps each source-authority publication spends on the oldest scheduled items: one
-# per slot it serves, empty or not, and one per dead weak reference it crosses.
-_SERVICE_STEPS = 8
+# per slot it serves, empty or not, and one per dead weak reference it crosses beyond the first
+# a visit always crosses. One step serves one slot; a larger share only rotates live items to the
+# tail while every module stays alive.
+_SERVICE_STEPS = 1
 # Steps a claim or a finished execution first spends on its owner's latest runs and markers, so
 # a module reloaded without prune releases what its new execution replaced.
 _PRIORITY_STEPS = 16
@@ -1794,7 +1814,18 @@ def _evidence_roots(state: source_types.Payload) -> _EvidenceRoots:
     )
 
 
-def _with_roots(state: source_types.Payload, work: _EvidenceRoots) -> source_types.Payload:
+class _Ownership(NamedTuple):
+    """The owner records a revision publishes, which its retirement reads before it is built."""
+
+    history: immutables.Map[source_types.Identity, source_types.Owner]
+    owners: immutables.Map[int, source_types.Owner]
+    owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]]
+
+
+def _with_roots(
+    state: source_types.Payload, work: _EvidenceRoots, **changes: Any
+) -> source_types.Payload:
+    """`state` with `changes` and the roots of `work`, in one copy."""
     return dataclasses.replace(
         state,
         runs=work.runs,
@@ -1806,6 +1837,7 @@ def _with_roots(state: source_types.Payload, work: _EvidenceRoots) -> source_typ
         head=work.head,
         tail=work.tail,
         serial=work.serial,
+        **changes,
     )
 
 
@@ -1818,7 +1850,7 @@ def _enqueue(work: _EvidenceRoots, key: source_types.SlotKey) -> None:
 
 def _retire_recent(
     work: _EvidenceRoots,
-    state: source_types.Payload,
+    ownership: _Ownership,
     groups: tuple[tuple[source_types.SlotKey, ...], ...],
 ) -> None:
     """Advance an owner's latest items where they wait in the queue, while budget remains."""
@@ -1830,7 +1862,7 @@ def _retire_recent(
             if position is None:
                 continue
             slot = work.slots[position]
-            kept = _retire_one(work, state, slot)
+            kept = _retire_one(work, ownership, slot)
             if kept is None:
                 work.slots = work.slots.delete(position)
                 work.positions = work.positions.delete(key)
@@ -1838,7 +1870,7 @@ def _retire_recent(
                 work.slots = work.slots.set(position, kept)
 
 
-def _retire_oldest(work: _EvidenceRoots, state: source_types.Payload) -> None:
+def _retire_oldest(work: _EvidenceRoots, ownership: _Ownership) -> None:
     """Advance each slot from the head once while budget remains: a kept item moves to the
     tail, and an empty slot a retired priority item left costs a step."""
     end = work.tail
@@ -1850,7 +1882,7 @@ def _retire_oldest(work: _EvidenceRoots, state: source_types.Payload) -> None:
             work.budget -= 1
             continue
         work.slots = work.slots.delete(position)
-        kept = _retire_one(work, state, slot)
+        kept = _retire_one(work, ownership, slot)
         if kept is None:
             work.positions = work.positions.delete(slot.key)
             continue
@@ -1860,12 +1892,12 @@ def _retire_oldest(work: _EvidenceRoots, state: source_types.Payload) -> None:
 
 
 def _retire_one(
-    work: _EvidenceRoots, state: source_types.Payload, slot: source_types.Slot
+    work: _EvidenceRoots, ownership: _Ownership, slot: source_types.Slot
 ) -> source_types.Slot | None:
     """Spend budget on one scheduled item: the slot that keeps it, or None once it is gone.
 
     A live marker or weak reference keeps its item. A run whose references all died becomes a
-    byte-free tombstone unless its owner in `state` still needs its class lines.
+    byte-free tombstone unless its owner in `ownership` still needs its class lines.
     """
     work.budget -= 1
     file, item = slot.key
@@ -1884,26 +1916,32 @@ def _retire_one(
     if bucket is None or run is None or run.loaded.data is None:
         return None
     cursor = slot.cursor
-    # A dead weak reference stays dead: a later step resumes at the first one still live.
-    while cursor < len(run.refs) and run.refs[cursor]() is None and work.budget > 0:
+    # A dead weak reference stays dead: a later step resumes at the first one still live. Each
+    # visit crosses at least one dead reference, so a visit made with the last step of a budget
+    # still advances the run, and no rotation can starve it.
+    while (
+        cursor < len(run.refs)
+        and run.refs[cursor]() is None
+        and (work.budget > 0 or cursor == slot.cursor)
+    ):
         work.budget -= 1
         cursor += 1
-    if cursor == len(run.refs) and not _keeps_bytes(state, run):
+    if cursor == len(run.refs) and not _keeps_bytes(ownership, run):
         work.runs = work.runs.set(file, _tombstoned(bucket, item, run))
         return None
     return slot if cursor == slot.cursor else slot._replace(cursor=cursor)
 
 
-def _keeps_bytes(state: source_types.Payload, run: source_types.Run) -> bool:
+def _keeps_bytes(ownership: _Ownership, run: source_types.Run) -> bool:
     """Whether a run whose code and classes died still proves its live owner's class lines."""
-    owner = state.history.get(run.owner)
+    owner = ownership.history.get(run.owner)
     if owner is None or owner.module is None:
         return False
     proves = (
         owner.executions == 0 if run.initial else bool(run.shared_lines) and owner.executions == 1
     )
     module = owner.module() if proves else None
-    resident = None if module is None else source_provenance.resident_owner(state, module)
+    resident = None if module is None else source_provenance.resident_owner(ownership, module)
     return resident is not None and resident.identity is run.owner
 
 

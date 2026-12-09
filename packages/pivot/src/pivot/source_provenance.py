@@ -12,7 +12,7 @@ from __future__ import annotations
 import enum
 import os
 import types
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard, cast
 
 from pivot import source_types
 
@@ -78,11 +78,21 @@ def record_text(loaded: source_types.Loaded) -> str:
     return text if loaded.reason is None else f"{text}\0{loaded.reason}"
 
 
-def resident_owner(
-    state: source_types.Payload, module: types.ModuleType
-) -> source_types.Owner | None:
-    reference = state.owner_refs.get(id(module))
-    return state.owners.get(id(module)) if reference is not None and reference() is module else None
+class OwnerTables(Protocol):
+    """The owner records of a payload, or of a revision being prepared before its payload."""
+
+    @property
+    def owners(self) -> Mapping[int, source_types.Owner]: ...
+
+    @property
+    def owner_refs(self) -> Mapping[int, weakref.ReferenceType[types.ModuleType]]: ...
+
+
+def resident_owner(tables: OwnerTables, module: types.ModuleType) -> source_types.Owner | None:
+    reference = tables.owner_refs.get(id(module))
+    return (
+        tables.owners.get(id(module)) if reference is not None and reference() is module else None
+    )
 
 
 def class_lines(run: source_types.Run, owner: source_types.Owner) -> frozenset[int]:
