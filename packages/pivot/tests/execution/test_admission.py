@@ -2844,11 +2844,12 @@ except ImportError:
 
 
 # A required module queries the root candidate and, before it imports the same name from
-# `earlier_lib`, has the finder give that folder a subclass of CustomLoader whose class attribute
-# exec_module is `stored`, an expression that reads the candidate loader's exec_module. No
-# selected loader changes. LOADED is the module the import leaves in sys.modules, or None.
-def _helper_candidate_bound_library_loader(stored: str) -> str:
-    """Build the caller whose library loader class stores `stored` as its exec_module."""
+# `earlier_lib`, has the finder give that folder a subclass of CustomLoader whose class body is
+# `body`: whole indented lines, ending in a newline, that store the candidate loader's exec_module
+# in the class or in each instance. No selected loader changes. LOADED is the module the import
+# leaves in sys.modules, or None.
+def _helper_candidate_bound_library_loader(body: str) -> str:
+    """Build the caller whose library loader class has `body` as its class body."""
     return f"""\
 import importlib
 import importlib.util
@@ -2858,8 +2859,7 @@ spec1 = importlib.util.find_spec("probe_target")
 
 
 class CandidateBoundLoader(CustomLoader):
-    exec_module = {stored}
-
+{body}
 
 library_loader = CandidateBoundLoader
 sys.path.insert(0, earlier_lib)
@@ -2874,33 +2874,17 @@ LOADED = sys.modules.get("probe_target")
 
 # The library loader class stores the candidate loader's bound exec_module. In the probe that
 # bound method runs the clean file, which fails.
-_CANDIDATE_BOUND_LIBRARY_LOADER = _helper_candidate_bound_library_loader("spec1.loader.exec_module")
+_CANDIDATE_BOUND_LIBRARY_LOADER = _helper_candidate_bound_library_loader(
+    "    exec_module = spec1.loader.exec_module\n"
+)
 
 # The same caller, but each library loader's __init__ stores the candidate loader's bound
 # exec_module in the instance's own dict, and the library loader class defines no exec_module.
-_INSTANCE_STORED_CANDIDATE_BOUND_LIBRARY_LOADER = """\
-import importlib
-import importlib.util
-import sys
-
-spec1 = importlib.util.find_spec("probe_target")
-
-
-class CandidateBoundLoader(CustomLoader):
+_INSTANCE_STORED_CANDIDATE_BOUND_LIBRARY_LOADER = _helper_candidate_bound_library_loader("""\
     def __init__(self, path):
         super().__init__(path)
         self.exec_module = spec1.loader.exec_module
-
-
-library_loader = CandidateBoundLoader
-sys.path.insert(0, earlier_lib)
-importlib.invalidate_caches()
-try:
-    import probe_target
-except ImportError:
-    pass
-LOADED = sys.modules.get("probe_target")
-"""
+""")
 
 # Each case of a shape: its id, the required module's caller, what an ordinary interpreter prints
 # once the caller has run and the file that names from the root, the modules admission refuses,
@@ -3257,7 +3241,7 @@ def _exec_from_spec(module):
                     "",
                     _STATICMETHOD_EXEC_MEMBER,
                     _helper_candidate_bound_library_loader(
-                        "staticmethod(spec1.loader.exec_module)"
+                        "    exec_module = staticmethod(spec1.loader.exec_module)\n"
                     ),
                 ),
             )
