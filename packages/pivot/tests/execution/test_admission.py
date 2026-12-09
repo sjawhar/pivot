@@ -3214,6 +3214,226 @@ def test_a_shared_loading_function_keeps_distinct_loader_instances_separate(
     )
 
 
+def _helper_directory_loader_setup(*, preamble: str = "", members: str = "") -> str:
+    """Build a per-directory custom loader (like zipimporter) serving `custom` and `earlier_lib`."""
+    return f"""\
+import importlib.abc
+import importlib.util
+import os
+import sys
+import types
+{preamble}
+
+class CustomLoader(importlib.abc.Loader):
+    def __init__(self, directory):
+        self.directory = directory
+
+    def get_filename(self, fullname):
+        return os.path.join(self.directory, fullname + ".custom")
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        path = self.get_filename(module.__name__)
+        with open(path) as source:
+            code = compile(source.read(), path, "exec")
+        exec(code, module.__dict__)
+{members}
+
+class CustomFinder(importlib.abc.PathEntryFinder):
+    def __init__(self, entry):
+        self.directory = entry
+        self.loader = CustomLoader(entry)
+
+    def find_spec(self, fullname, target=None):
+        path = os.path.join(self.directory, fullname + ".custom")
+        if not os.path.isfile(path):
+            return None
+        return importlib.util.spec_from_loader(fullname, self.loader)
+
+
+custom = next(
+    entry for entry in os.environ["PYTHONPATH"].split(os.pathsep)
+    if os.path.basename(entry) == "custom"
+)
+earlier_lib = os.path.join(os.path.dirname(custom), "earlier_lib")
+custom_entries = {{custom, earlier_lib}}
+
+
+def custom_path_hook(entry):
+    if entry not in custom_entries:
+        raise ImportError(entry)
+    return CustomFinder(entry)
+
+
+sys.path_hooks.insert(0, custom_path_hook)
+for _entry in custom_entries:
+    sys.path_importer_cache.pop(_entry, None)
+"""
+
+
+# Queries two root candidates served by distinct directory loaders L1 (`custom`) and L2
+# (`earlier_lib`), then runs L1.exec_module on a module carrying L2's earlier-library spec.
+_TWO_OBSERVED_MISMATCHED_LOADER = """\
+import importlib
+import importlib.util
+import sys
+import types
+
+spec1 = importlib.util.find_spec("probe_target")
+spec_other = importlib.util.find_spec("probe_other")
+assert spec1 is not None and spec_other is not None
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+spec2 = importlib.util.find_spec("probe_target")
+assert spec2 is not None
+module = types.ModuleType("probe_target")
+module.__spec__ = spec2
+try:
+    spec1.loader.exec_module(module)
+except ImportError:
+    pass
+"""
+
+# Same two candidate queries, followed by an ordinary import-system load of the earlier library.
+_TWO_OBSERVED_LIBRARY_LOADER = """\
+import importlib
+import importlib.util
+import sys
+
+assert importlib.util.find_spec("probe_target") is not None
+assert importlib.util.find_spec("probe_other") is not None
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+import probe_target
+
+LOADED = probe_target
+"""
+
+_CLASSMETHOD_EXEC_MEMBER = """
+    @classmethod
+    def exec_module(cls, module):
+        path = module.__spec__.origin
+        with open(path) as source:
+            exec(compile(source.read(), path, "exec"), module.__dict__)
+"""
+
+
+@pytest.mark.parametrize(
+    ("preamble", "members", "caller", "printed", "ordinary_file", "refused", "reason_names"),
+    [
+        pytest.param(
+            "",
+            _CLASSMETHOD_EXEC_MEMBER,
+            _TWO_OBSERVED_MISMATCHED_LOADER,
+            "manual_loader.spec1.loader.path"
+            + " if manual_loader.module.__dict__.get('RAN') == 'root' else None",
+            "probe_target.py",
+            ("probe_target", "probe_other", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="classmethod-exec-mismatched",
+        ),
+        pytest.param(
+            _BOUND_EXEC_HELPER,
+            _BOUND_EXEC_MEMBER,
+            _TWO_OBSERVED_MISMATCHED_LOADER,
+            "manual_loader.spec1.loader.path"
+            + " if manual_loader.module.__dict__.get('RAN') == 'root' else None",
+            "probe_target.py",
+            ("probe_target", "probe_other", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="bound-helper-exec-mismatched",
+        ),
+        pytest.param(
+            "",
+            "",
+            _TWO_OBSERVED_MISMATCHED_LOADER,
+            "manual_loader.spec1.loader.path"
+            + " if manual_loader.module.__dict__.get('RAN') == 'root' else None",
+            "probe_target.py",
+            ("probe_target", "probe_other", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="instance-mismatched",
+        ),
+        pytest.param(
+            "",
+            _CLASSMETHOD_EXEC_MEMBER,
+            _TWO_OBSERVED_LIBRARY_LOADER,
+            _LOADED_ORIGIN,
+            "../earlier_lib/probe_target.custom",
+            (),
+            (),
+            id="classmethod-exec-library",
+        ),
+        pytest.param(
+            _BOUND_EXEC_HELPER,
+            _BOUND_EXEC_MEMBER,
+            _TWO_OBSERVED_LIBRARY_LOADER,
+            _LOADED_ORIGIN,
+            "../earlier_lib/probe_target.custom",
+            (),
+            (),
+            id="bound-helper-exec-library",
+        ),
+    ],
+)
+def test_a_shared_binding_does_not_bypass_caller_provenance_when_library_loader_is_observed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    preamble: str,
+    members: str,
+    caller: str,
+    printed: str,
+    ordinary_file: str | None,
+    refused: Sequence[str],
+    reason_names: Sequence[str],
+) -> None:
+    """When two observed loader instances share a classmethod or class-stored bound helper
+    `exec_module`, a direct call on candidate loader L1 with a module carrying L2's library spec
+    must not be treated as L2's own load outside the import system. In a real child L1 is the
+    root's SourceFileLoader and executes the root file, while an ordinary import-system load
+    through L2 stays allowed."""
+    html_location = _hidden_description("html")
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    earlier = tmp_path / "earlier_lib"
+    earlier.mkdir()
+    (earlier / "probe_target.custom").write_text("")
+    (earlier / "probe_other.custom").write_text('raise ImportError("clean other fails")\n')
+    setup = _helper_directory_loader_setup(preamble=preamble, members=members)
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path,
+        monkeypatch,
+        {"probe_target.py": 'RAN = "root"\n', "probe_other.py": 'RAN = "other"\n', "html.py": ""},
+        setup,
+        caller,
+    )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(outside), str(custom), str(earlier))))
+    sys_path = list(sys.path)
+    sys_path.insert(sys_path.index(str(custom)) + 1, str(earlier))
+    monkeypatch.setattr(sys, "path", sys_path)
+    monkeypatch.delitem(sys.path_importer_cache, str(earlier), raising=False)
+
+    _helper_assert_ordinary_manual_load(root, outside, custom, ordinary_file, printed)
+    locations = {
+        "probe_target": os.path.realpath(custom / "probe_target.custom"),
+        "probe_other": os.path.realpath(earlier / "probe_other.custom"),
+        "html": html_location,
+    }
+    items = [f"{name}.py would replace module '{name}' ({locations[name]})" for name in refused]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root,
+        spy,
+        items,
+        1,
+        "the root suspects must trigger the child probes",
+        reason_names=reason_names,
+    )
+
+
 # A direct partial entry has no Python function to observe and no import-system load start.
 _PARTIAL_CUSTOM_LOADER_SETUP = (
     _helper_custom_loader_setup(
