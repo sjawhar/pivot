@@ -282,19 +282,26 @@ def _child_candidates(folder: pathlib.Path) -> list[_ChildCandidate]:
             for entry in listing:
                 name = entry.name
                 module = inspect.getmodulename(name)
-                if module and "." not in module and os.path.isfile(entry.path):
-                    candidates.append(
-                        _ChildCandidate(folder, pathlib.Path(entry.path), module, False)
-                    )
-                elif (
-                    "." not in name
-                    and os.path.isdir(entry.path)
-                    and any(
-                        os.path.isfile(os.path.join(entry.path, f"__init__{suffix}"))
-                        for suffix in suffixes
-                    )
-                ):
-                    candidates.append(_ChildCandidate(folder, pathlib.Path(entry.path), name, True))
+                # An entry that cannot be read, such as a symlink loop, is neither a file nor a
+                # folder, as for os.path.isfile and os.path.isdir; it hides no sibling.
+                try:
+                    if module and "." not in module and entry.is_file():
+                        candidates.append(
+                            _ChildCandidate(folder, pathlib.Path(entry.path), module, False)
+                        )
+                    elif (
+                        "." not in name
+                        and entry.is_dir()
+                        and any(
+                            os.path.isfile(os.path.join(entry.path, f"__init__{suffix}"))
+                            for suffix in suffixes
+                        )
+                    ):
+                        candidates.append(
+                            _ChildCandidate(folder, pathlib.Path(entry.path), name, True)
+                        )
+                except OSError:
+                    continue
     except (FileNotFoundError, PermissionError, NotADirectoryError):
         return []
     return candidates
