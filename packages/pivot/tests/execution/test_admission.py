@@ -3329,8 +3329,7 @@ if finder is None:
     finder = custom_path_hook(earlier_lib)
     sys.path_importer_cache[earlier_lib] = finder
 finder.loader = LibraryDirectoryLoader(earlier_lib)
-spec_other = importlib.util.find_spec("probe_other")
-assert spec1 is not None and spec_other is not None
+assert importlib.util.find_spec("probe_other") is not None
 sys.path.insert(0, earlier_lib)
 importlib.invalidate_caches()
 try:
@@ -3340,26 +3339,22 @@ except ImportError:
 LOADED = sys.modules.get("probe_target")
 """
 
-# The mismatched direct call through a candidate L1 whose class stores L2's own bound exec_module.
-_CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_LOADER = (
-    """\
-library_finder = sys.path_importer_cache.get(earlier_lib)
-if library_finder is None:
-    library_finder = custom_path_hook(earlier_lib)
-    sys.path_importer_cache[earlier_lib] = library_finder
+# A candidate L1 whose class stores the observed library loader L2's own bound exec_module.
+_CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_SETUP = """\
+library_finder = sys.path_importer_cache[earlier_lib] = custom_path_hook(earlier_lib)
 
 
 class CandidateDirectoryLoader(CustomLoader):
     exec_module = library_finder.loader.exec_module
 
 
-candidate_finder = sys.path_importer_cache.get(custom)
-if candidate_finder is None:
-    candidate_finder = custom_path_hook(custom)
-    sys.path_importer_cache[custom] = candidate_finder
+candidate_finder = sys.path_importer_cache[custom] = custom_path_hook(custom)
 candidate_finder.loader = CandidateDirectoryLoader(custom)
 """
-    + _TWO_OBSERVED_MISMATCHED_LOADER
+
+# The mismatched direct call through a candidate L1 whose class stores L2's own bound exec_module.
+_CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_LOADER = (
+    _CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_SETUP + _TWO_OBSERVED_MISMATCHED_LOADER
 )
 
 _CLASSMETHOD_EXEC_MEMBER = """
@@ -3449,6 +3444,16 @@ _CLASSMETHOD_EXEC_MEMBER = """
             ("CandidateDirectoryLoader", "exec_module", "another loader or module name"),
             id="observed-library-bound-method-held-by-candidate-loader",
         ),
+        pytest.param(
+            "",
+            "",
+            _CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_SETUP + _TWO_OBSERVED_LIBRARY_LOADER,
+            _LOADED_ORIGIN,
+            "../earlier_lib/probe_target.custom",
+            (),
+            (),
+            id="candidate-holds-observed-library-bound-method-import",
+        ),
     ],
 )
 def test_a_shared_binding_does_not_bypass_caller_provenance_when_library_loader_is_observed(
@@ -3466,8 +3471,12 @@ def test_a_shared_binding_does_not_bypass_caller_provenance_when_library_loader_
     """When two observed loader instances share a classmethod or class-stored bound helper
     `exec_module`, a direct call on candidate loader L1 with a module carrying L2's library spec
     must not be treated as L2's own load outside the import system. In a real child L1 is the
-    root's SourceFileLoader and executes the root file, while an ordinary import-system load
-    through L2 stays allowed."""
+    root's SourceFileLoader and executes the root file. When a loader's class stores the other
+    observed loader's bound `exec_module`, both directions are refused: a load through L2 whose
+    class stores L1's method runs the candidate loader's code and is refused even from the import
+    system, and a direct call on L1 whose class stores L2's method is refused. An ordinary
+    import-system load through L2 that runs L2's own code stays allowed: its shared classmethod
+    or bound helper, or its own bound method even when L1's class stores it."""
     html_location = _hidden_description("html")
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     earlier = tmp_path / "earlier_lib"
