@@ -2689,6 +2689,18 @@ def entry_loader(path):
     return CustomLoader(path)
 """
 
+# The finder gives files in `earlier_lib` a loader of the class a caller sets as `library_loader`,
+# a CustomLoader until the caller sets one.
+_CALLER_LIBRARY_LOADER_ENTRY = """
+library_loader = CustomLoader
+
+
+def entry_loader(path):
+    if os.path.dirname(path) == earlier_lib:
+        return library_loader(path)
+    return CustomLoader(path)
+"""
+
 # The body of a legacy load_module that every instance of the loader class runs. It gets only a
 # name, so it runs the first `<name>.custom` in a folder of sys.path that the hook serves, and
 # keeps its module in sys.modules only when that file runs.
@@ -2724,6 +2736,16 @@ import probe_target
 
 LOADED = probe_target
 """
+
+# The same import, then a reload of the module: Python finds the library's spec again and calls
+# its loader's load_module itself, with no legacy fallback frame that holds the spec.
+_EARLIER_LIBRARY_RELOAD_LOADER = (
+    _EARLIER_LIBRARY_LOADER
+    + """\
+importlib.reload(probe_target)
+LOADED = probe_target
+"""
+)
 
 # A legacy entry that the required module runs on the selected spec's loader while it is itself
 # being imported, keeping the module the entry leaves in sys.modules.
@@ -2782,6 +2804,31 @@ except ImportError:
     pass
 """
 
+# A required module queries the root candidate and, before it imports the same name from
+# `earlier_lib`, has the finder give that folder a subclass of CustomLoader whose class attribute
+# exec_module is the candidate loader's bound exec_module. No selected loader changes. In the probe
+# that bound method runs the clean file, which fails.
+_CANDIDATE_BOUND_LIBRARY_LOADER = """\
+import importlib
+import importlib.util
+import sys
+
+spec1 = importlib.util.find_spec("probe_target")
+
+
+class CandidateBoundLoader(CustomLoader):
+    exec_module = spec1.loader.exec_module
+
+
+library_loader = CandidateBoundLoader
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+try:
+    import probe_target
+except ImportError:
+    pass
+"""
+
 # Each case of a shape: its id, the required module's caller, what an ordinary interpreter prints
 # once the caller has run and the file that names from the root, the modules admission refuses,
 # and the words of the probe failure, when the probe fails.
@@ -2824,6 +2871,14 @@ _LEGACY_HELD_SPEC_CASE = (
     _LOADED_ORIGIN,
     "probe_target.py",
     ("probe_target",),
+    (),
+)
+_LEGACY_LIBRARY_RELOAD_CASE = (
+    "library-reload",
+    _EARLIER_LIBRARY_RELOAD_LOADER,
+    _LOADED_ORIGIN,
+    "../earlier_lib/probe_target.custom",
+    (),
     (),
 )
 # An ordinary interpreter runs this caller to its end, which is all it shows.
@@ -2880,7 +2935,12 @@ _SHARED_ENTRY_SHAPES = (
     def load_module(fullname):
 """
         + _SHARED_LOAD_MODULE_BODY,
-        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE, _LEGACY_HELD_SPEC_CASE),
+        (
+            _EARLIER_LIBRARY_CASE,
+            _LEGACY_LIBRARY_RELOAD_CASE,
+            _LEGACY_CANDIDATE_CASE,
+            _LEGACY_HELD_SPEC_CASE,
+        ),
     ),
     (
         "classmethod-legacy",
@@ -2892,7 +2952,12 @@ _SHARED_ENTRY_SHAPES = (
     def load_module(cls, fullname):
 """
         + _SHARED_LOAD_MODULE_BODY,
-        (_EARLIER_LIBRARY_CASE, _LEGACY_CANDIDATE_CASE, _LEGACY_HELD_SPEC_CASE),
+        (
+            _EARLIER_LIBRARY_CASE,
+            _LEGACY_LIBRARY_RELOAD_CASE,
+            _LEGACY_CANDIDATE_CASE,
+            _LEGACY_HELD_SPEC_CASE,
+        ),
     ),
     ("instance", "", "", (_EARLIER_LIBRARY_CASE, _MISMATCHED_CASE)),
 )
@@ -2994,6 +3059,23 @@ _STARTUP_QUERY_CHILDREN = {
             ("probe_target", "html"),
             ("CustomLoader", "exec_module", "another loader or module name"),
             id="instance-mismatched-shared-by-library",
+        ),
+        # One loader's bound method keeps every check even when a library loader's class stores it.
+        pytest.param(
+            _helper_custom_loader_setup(
+                post_setup=_EARLIER_LIBRARY_ENTRY + _CALLER_LIBRARY_LOADER_ENTRY,
+                fresh_loaders=True,
+                loader_factory="entry_loader",
+            ),
+            None,
+            _CANDIDATE_BOUND_LIBRARY_LOADER,
+            executor_core.POOL_CHILDREN,
+            # An ordinary library import runs the root's file through the stored bound method.
+            "manual_loader.CandidateBoundLoader.exec_module.__self__.path",
+            "probe_target.py",
+            ("probe_target", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="instance-library-holds-candidate-bound-method",
         ),
         *(
             pytest.param(
