@@ -3311,6 +3311,57 @@ import probe_target
 LOADED = probe_target
 """
 
+# The same library import through an observed L2 whose class stores L1's bound exec_module.
+_TWO_OBSERVED_BOUND_LIBRARY_LOADER = """\
+import importlib
+import importlib.util
+import sys
+
+spec1 = importlib.util.find_spec("probe_target")
+
+
+class LibraryDirectoryLoader(CustomLoader):
+    exec_module = spec1.loader.exec_module
+
+
+finder = sys.path_importer_cache.get(earlier_lib)
+if finder is None:
+    finder = custom_path_hook(earlier_lib)
+    sys.path_importer_cache[earlier_lib] = finder
+finder.loader = LibraryDirectoryLoader(earlier_lib)
+spec_other = importlib.util.find_spec("probe_other")
+assert spec1 is not None and spec_other is not None
+sys.path.insert(0, earlier_lib)
+importlib.invalidate_caches()
+try:
+    import probe_target
+except ImportError:
+    pass
+LOADED = sys.modules.get("probe_target")
+"""
+
+# The mismatched direct call through a candidate L1 whose class stores L2's own bound exec_module.
+_CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_LOADER = (
+    """\
+library_finder = sys.path_importer_cache.get(earlier_lib)
+if library_finder is None:
+    library_finder = custom_path_hook(earlier_lib)
+    sys.path_importer_cache[earlier_lib] = library_finder
+
+
+class CandidateDirectoryLoader(CustomLoader):
+    exec_module = library_finder.loader.exec_module
+
+
+candidate_finder = sys.path_importer_cache.get(custom)
+if candidate_finder is None:
+    candidate_finder = custom_path_hook(custom)
+    sys.path_importer_cache[custom] = candidate_finder
+candidate_finder.loader = CandidateDirectoryLoader(custom)
+"""
+    + _TWO_OBSERVED_MISMATCHED_LOADER
+)
+
 _CLASSMETHOD_EXEC_MEMBER = """
     @classmethod
     def exec_module(cls, module):
@@ -3375,6 +3426,28 @@ _CLASSMETHOD_EXEC_MEMBER = """
             (),
             (),
             id="bound-helper-exec-library",
+        ),
+        pytest.param(
+            "",
+            "",
+            _TWO_OBSERVED_BOUND_LIBRARY_LOADER,
+            "manual_loader.spec1.loader.path"
+            + " if manual_loader.LOADED.__dict__.get('RAN') == 'root' else None",
+            "probe_target.py",
+            ("probe_target", "probe_other", "html"),
+            ("CustomLoader", "exec_module", "another loader or module name"),
+            id="observed-library-holds-candidate-bound-method",
+        ),
+        pytest.param(
+            "",
+            "",
+            _CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_LOADER,
+            "manual_loader.spec1.loader.path"
+            + " if manual_loader.module.__dict__.get('RAN') == 'root' else None",
+            "probe_target.py",
+            ("probe_target", "probe_other", "html"),
+            ("CandidateDirectoryLoader", "exec_module", "another loader or module name"),
+            id="observed-library-bound-method-held-by-candidate-loader",
         ),
     ],
 )
