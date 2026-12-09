@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import collections.abc
 import contextlib
 import contextvars
 import copy
@@ -11,15 +10,17 @@ import logging
 import os
 import sys
 import traceback
+import types
 import warnings
 from typing import IO, TYPE_CHECKING, Any, Self, TextIO, TypedDict, cast, override
 
 import click
 
 from pivot import display
+from pivot.cli import _terminal_values
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator, Mapping, MutableMapping
     from types import FrameType, TracebackType
 
     from _typeshed import SupportsWrite
@@ -108,11 +109,12 @@ _standalone_invocation = contextvars.ContextVar("standalone_invocation", default
 # Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
 # nested inside that one finds it unset and restores what it found, as an embedder's call does.
 _console_call = contextvars.ContextVar("console_call", default=False)
-# Only the default error reporter uses this pair. Custom handlers still receive the emitted
-# copy, and no provenance is attached to either the record or a transport's wire payload.
+# The emitted copy's identity prevents a second projection and finds the raw record for
+# default error reports. Neither record nor a transport's wire payload carries provenance.
 _terminal_emission: contextvars.ContextVar[tuple[logging.LogRecord, logging.LogRecord] | None] = (
     contextvars.ContextVar("terminal_emission", default=None)
 )
+_terminal_snapshot = contextvars.ContextVar("terminal_snapshot", default=False)
 
 
 def is_standalone_invocation() -> bool:
@@ -243,37 +245,42 @@ def _loggers() -> list[logging.Logger]:
     ]
 
 
+def _is_terminal_stream(handler: logging.Handler) -> bool:
+    if not isinstance(handler, logging.StreamHandler):
+        return False
+    stream = cast("logging.StreamHandler[SupportsWrite[str]]", handler).stream
+    return (
+        stream is sys.stderr
+        or stream is sys.stdout
+        or stream is sys.__stderr__
+        or stream is sys.__stdout__
+    )
+
+
 def _handle_terminal_record(
     self: logging.Handler, record: logging.LogRecord
 ) -> bool | logging.LogRecord:
-    """Apply handler filters to the original, then emit a prepared copy only to a terminal.
-
-    A copy that cannot be prepared (arguments the message cannot take, a ``__str__`` that
-    raises) goes through the handler's ``handleError``, as a failure inside its own ``emit``
-    does. RecursionError propagates in both cases.
-    """
-    accepted = self.filter(record)
-    if isinstance(accepted, logging.LogRecord):
-        record = accepted
-    original = record
-    if accepted:
+    """Filter the original, then project and emit a copy only for terminal streams."""
+    # An emission inside a terminal formatter must not sanitize a nonterminal snapshot.
+    snapshot_token = _terminal_snapshot.set(False)
+    try:
+        accepted = self.filter(record)
+        if not accepted:
+            return accepted
+        if isinstance(accepted, logging.LogRecord):
+            record = accepted
+        original = record
         self.acquire()
         try:
-            if isinstance(self, logging.StreamHandler):
-                stream = cast("logging.StreamHandler[SupportsWrite[str]]", self).stream
-                if (
-                    stream is sys.stderr
-                    or stream is sys.stdout
-                    or stream is sys.__stderr__
-                    or stream is sys.__stdout__
-                ):
-                    try:
-                        record = _terminal_record(record)
-                    except RecursionError:
-                        raise
-                    except Exception:  # what StreamHandler.emit reports
-                        self.handleError(record)
-                        return accepted
+            if _is_terminal_stream(self):
+                _terminal_snapshot.set(True)
+                try:
+                    record = _terminal_record(record)
+                except RecursionError:
+                    raise
+                except Exception:  # what StreamHandler.emit reports
+                    self.handleError(record)
+                    return accepted
             if record is original:
                 self.emit(record)
             else:
@@ -284,7 +291,9 @@ def _handle_terminal_record(
                     _terminal_emission.reset(token)
         finally:
             self.release()
-    return accepted
+        return accepted
+    finally:
+        _terminal_snapshot.reset(snapshot_token)
 
 
 def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> None:
@@ -301,9 +310,9 @@ def _report_logging_error(record: logging.LogRecord, error: BaseException) -> No
     """Write Python's default logging error report, escaping its outside text before layout.
 
     The report always goes to ``sys.stderr``, including a nonterminal handler's report. The
-    error uses ``_shown_traceback``, the call stack uses ``_shown_frame``, and the message and
-    arguments are escaped without modifying the record. Respect ``logging.raiseExceptions``,
-    RecursionError from the message's repr, and OSError from stderr as Python does.
+    error uses ``_shown_traceback``, the call stack uses ``_terminal_values.shown_frame``,
+    and the message and arguments are escaped without modifying the record. Respect
+    ``logging.raiseExceptions``, RecursionError from the message's repr, and OSError from stderr.
     """
     stderr = sys.stderr
     if not (logging.raiseExceptions and stderr):
@@ -326,7 +335,7 @@ def _report_logging_error(record: logging.LogRecord, error: BaseException) -> No
         )
     else:
         stack = traceback.StackSummary.from_list(
-            [_shown_frame(item) for item in traceback.extract_stack(frame)]
+            [_terminal_values.shown_frame(item) for item in traceback.extract_stack(frame)]
         )
         # Outside fields were escaped before Python supplied these layout separators.
         origin = display.join("\n", "".join(stack.format()).split("\n"))
@@ -386,9 +395,7 @@ def _find_caller(
     frame = cast("FrameType | None", logging.currentframe())
     if frame is None:
         return "(unknown file)", 0, "(unknown function)", None
-    is_internal = cast(
-        "collections.abc.Callable[[FrameType], bool]", vars(logging)["_is_internal_frame"]
-    )
+    is_internal = cast("Callable[[FrameType], bool]", vars(logging)["_is_internal_frame"])
     # This replaces findCaller rather than wrapping it, so stacklevel counts the same frames.
     while stacklevel > 0:
         parent = frame.f_back
@@ -419,14 +426,92 @@ def _format_stack(stack: traceback.StackSummary, outside: tuple[str, ...], *fiel
     if fields != outside:
         replacements = dict(zip(outside, fields, strict=True))
         stack = traceback.StackSummary.from_list(
-            [_shown_frame(frame, rewrite=replacements.__getitem__) for frame in stack]
+            [
+                _terminal_values.shown_frame(frame, rewrite=replacements.__getitem__)
+                for frame in stack
+            ]
         )
     # Native findCaller writes this header, calls print_stack, then removes one final LF.
     return ("Stack (most recent call last):\n" + "".join(stack.format())).removesuffix("\n")
 
 
+def _run_dict_get_message(record: logging.LogRecord, getter: Callable[[], str]) -> str:
+    """Expose raw character arguments only while the getter computes its escaped message."""
+    if not (_terminal_snapshot.get() and isinstance(record.msg, dict)):
+        return getter()
+    unwrapped = _terminal_values.unwrap_char_args(record.args)
+    if unwrapped is None:
+        return display.terminal_message(getter())
+    saved = record.args
+    record.args = unwrapped
+    try:
+        return display.terminal_message(getter())
+    finally:
+        record.args = saved
+
+
+def _wrap_get_message(previous: Callable[..., str]) -> Callable[..., str]:
+    @functools.wraps(previous)
+    def get_message(self: logging.LogRecord) -> str:
+        return _run_dict_get_message(self, functools.partial(previous, self))
+
+    return get_message
+
+
+class _DictGetterMixin(logging.LogRecord):
+    __slots__: tuple[()] = ()
+
+    @override
+    def getMessage(self) -> str:
+        return _run_dict_get_message(self, super().getMessage)
+
+
+def _dict_getter_class(record_type: type[logging.LogRecord]) -> type[logging.LogRecord]:
+    if record_type is logging.LogRecord:
+        return _DictGetterMixin
+    if issubclass(record_type, _DictGetterMixin):
+        return record_type
+    return cast(
+        "type[logging.LogRecord]",
+        type(record_type.__name__, (_DictGetterMixin, record_type), {"__slots__": ()}),
+    )
+
+
+def _wrap_format_message(previous: Callable[..., str]) -> Callable[..., str]:
+    @functools.wraps(previous)
+    def format_message(self: logging.Formatter, record: logging.LogRecord) -> str:
+        if _terminal_snapshot.get() and isinstance(record.msg, dict):
+            record.message = display.terminal_message(record.message)
+        return previous(self, record)
+
+    return format_message
+
+
+def _wrap_traceback_init(previous: Callable[..., None]) -> Callable[..., None]:
+    # The closure retains a host's initializer across nested invocations and other threads.
+    @functools.wraps(previous)
+    def initialize(
+        self: traceback.TracebackException,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        exc_traceback: TracebackType | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        enabled = _terminal_snapshot.get()
+        token = _terminal_snapshot.set(False)
+        try:
+            previous(self, exc_type, exc_value, exc_traceback, *args, **kwargs)
+        finally:
+            _terminal_snapshot.reset(token)
+        if enabled:
+            _terminal_values.escape_traceback(self, exc_value)
+
+    return initialize
+
+
 def _install_log_hooks() -> None:
-    """Always replace Handler.handle; preserve custom caller finders and error hooks."""
+    """Install terminal dispatch and snapshot hooks, preserving host callers and error hooks."""
     # Typeshed says bool; Python 3.13 also returns the filter's LogRecord.
     logging.Handler.handle = _handle_terminal_record  # pyright: ignore[reportAttributeAccessIssue]
     # A custom finder owns caller selection and supplies opaque stack text.
@@ -435,6 +520,15 @@ def _install_log_hooks() -> None:
     # Subclass overrides remain in control, including any delegation to the base method.
     if getattr(logging.Handler.handleError, "__globals__", None) is vars(logging):
         logging.Handler.handleError = _handle_logging_error
+    get_message = logging.LogRecord.getMessage
+    if getattr(get_message, "__globals__", None) is not globals():
+        logging.LogRecord.getMessage = _wrap_get_message(get_message)
+    format_message = logging.Formatter.formatMessage
+    if getattr(format_message, "__globals__", None) is not globals():
+        logging.Formatter.formatMessage = _wrap_format_message(format_message)
+    initializer = traceback.TracebackException.__init__
+    if getattr(initializer, "__globals__", None) is not globals():
+        traceback.TracebackException.__init__ = _wrap_traceback_init(initializer)
 
 
 @contextlib.contextmanager
@@ -453,7 +547,7 @@ def _plain_logs() -> Generator[None]:
     previous_levels = {logger: logger.level for logger in loggers}
     # Python 3.13 registers unattached handlers here too; the runtime probe confirms that shape.
     references = cast(
-        "list[collections.abc.Callable[[], logging.Handler | None]]",
+        "list[Callable[[], logging.Handler | None]]",
         vars(logging)["_handlerList"],
     )
     held = {
@@ -464,16 +558,30 @@ def _plain_logs() -> Generator[None]:
     previous_handle = logging.Handler.handle
     previous_caller = logging.Logger.findCaller
     previous_error = logging.Handler.handleError
+    previous_get_message = logging.LogRecord.getMessage
+    previous_format_message = logging.Formatter.formatMessage
+    previous_snapshot = traceback.TracebackException.__init__
     _install_log_hooks()
+    installed_get_message = logging.LogRecord.getMessage
+    installed_format_message = logging.Formatter.formatMessage
+    installed_snapshot = traceback.TracebackException.__init__
+    snapshot_token = _terminal_snapshot.set(False)
     try:
         yield
     finally:
+        _terminal_snapshot.reset(snapshot_token)
         if logging.Handler.handle is _handle_terminal_record:
             logging.Handler.handle = previous_handle
         if logging.Logger.findCaller is _find_caller:
             logging.Logger.findCaller = previous_caller
         if logging.Handler.handleError is _handle_logging_error:
             logging.Handler.handleError = previous_error
+        if logging.LogRecord.getMessage is installed_get_message:
+            logging.LogRecord.getMessage = previous_get_message
+        if logging.Formatter.formatMessage is installed_format_message:
+            logging.Formatter.formatMessage = previous_format_message
+        if traceback.TracebackException.__init__ is installed_snapshot:
+            traceback.TracebackException.__init__ = previous_snapshot
         added = dict[int, logging.Handler]()
         for logger in _loggers():
             added.update(
@@ -545,7 +653,7 @@ class PivotGroup(click.Group):
     @override
     def _main_shell_completion(
         self,
-        ctx_args: collections.abc.MutableMapping[str, Any],
+        ctx_args: MutableMapping[str, Any],
         prog_name: str,
         complete_var: str | None = None,
     ) -> None:
@@ -679,21 +787,49 @@ class _StderrHandler(logging.StreamHandler[TextIO]):
 
 
 def _terminal_record(record: logging.LogRecord) -> logging.LogRecord:
-    """Copy a record with escaped string fields and a traceback that keeps Python's layout."""
+    """Copy a record with safe display values, structured messages and Python's traceback layout."""
+    emission = _terminal_emission.get()
+    if emission is not None and record is emission[0]:
+        return record
     shown = copy.copy(record)
+    if shown is record or type(shown) is not type(record) or shown.__dict__ is record.__dict__:
+        raise ValueError("LogRecord copy must be independent and preserve its type")
+    active = set[int]()
     for name, value in record.__dict__.items():
-        if isinstance(value, str) and name not in ("msg", "exc_text", "stack_info"):
-            shown.__dict__[name] = display.safe_line(value)
-    message = display.text_of(record.msg)
-    if record.args:
-        message = display.percent_message(message, record.args)
-    shown.msg = display.terminal_message(message)
-    shown.args = ()
-    shown.exc_info = None
-    if record.exc_info:
-        shown.exc_text = display.terminal_message(
-            _shown_traceback(record.exc_info[1], record.exc_info[2])
+        if name not in ("msg", "args", "exc_info", "exc_text", "stack_info"):
+            shown.__dict__[name] = _terminal_values.prepare_value(value, active)
+    # Descriptors, rather than attribute names, retain shadowed and name-mangled slots.
+    for owner in type(record).__mro__:
+        for descriptor in vars(owner).values():
+            if not isinstance(descriptor, types.MemberDescriptorType):
+                continue
+            try:
+                value = descriptor.__get__(record, type(record))
+            except AttributeError:  # an uninitialized slot has no state to copy
+                continue
+            descriptor.__set__(shown, _terminal_values.prepare_value(value, active))
+    message_value: object = record.msg
+    if isinstance(record.msg, dict):
+        shown.msg = _terminal_values.prepare_value(message_value, active)
+        shown.args = cast(
+            "tuple[object, ...] | Mapping[str, object]",
+            _terminal_values.prepare_value(record.args, active, char_arg=True),
         )
+        if (
+            type(record).getMessage is not logging.LogRecord.getMessage
+            or getattr(logging.LogRecord.getMessage, "__globals__", None) is not globals()
+        ):
+            shown.__class__ = _dict_getter_class(type(record))
+    else:
+        message = display.text_of(message_value)
+        if record.args:
+            message = display.percent_message(message, record.args)
+        shown.msg = display.terminal_message(message)
+        shown.args = ()
+    if record.exc_info:
+        # Native and foreign structured formatters need the actual exception metadata.
+        shown.exc_info = record.exc_info
+        shown.exc_text = None
     elif record.exc_text:
         shown.exc_text = display.terminal_message(record.exc_text)
     stack = record.stack_info
@@ -708,18 +844,28 @@ class _SafeFormatter(logging.Formatter):
     """Formats a record as its message (and traceback), safe to print: control characters
     escaped, URL credentials hidden.
 
-    The message is ``display.percent_message`` of the record's ``msg`` and ``args``: a composed
-    message keeps its own line breaks, and every other text, a library's whole message included,
-    is escaped. A traceback is formatted from the exception (``_shown_traceback``), never from a
-    cached ``exc_text``. Native stacks carry their captured layout. Opaque cached exception
-    or stack text is escaped whole.
-    The record is shared with every other handler, so the formatter changes none of it: it
-    formats a copy.
+    A native getter consumes the prepared copy's current fields. Non-dictionary messages use
+    ``display.percent_message`` to retain composed layout. Live exceptions use
+    ``_shown_traceback``, including when this formatter is called outside a CLI invocation.
+    Native stacks retain captured layout; opaque cached traceback or stack text is escaped
+    whole. The original record remains unchanged for other handlers.
     """
 
     @override
     def format(self, record: logging.LogRecord) -> str:
-        return display.redact_url_credentials(super().format(_terminal_record(record)))
+        token = _terminal_snapshot.set(True)
+        try:
+            return display.redact_url_credentials(super().format(_terminal_record(record)))
+        finally:
+            _terminal_snapshot.reset(token)
+
+    @override
+    def formatException(
+        self,
+        ei: tuple[type[BaseException], BaseException, TracebackType | None]
+        | tuple[None, None, None],
+    ) -> str:
+        return _shown_traceback(ei[1], ei[2])
 
 
 def _shown_traceback(error: BaseException | None, trace: TracebackType | None) -> str:
@@ -736,109 +882,16 @@ def _shown_traceback(error: BaseException | None, trace: TracebackType | None) -
     """
     if error is None:
         return "NoneType: None"
-    snapshot = traceback.TracebackException(type(error), error, trace, compact=True)
-    pending: list[tuple[traceback.TracebackException, BaseException | None]] = [(snapshot, error)]
-    while pending:
-        node, exc = pending.pop()
-        _escape_snapshot(node, exc)
-        if node.__cause__ is not None and exc is not None:
-            pending.append((node.__cause__, exc.__cause__))
-        if node.__context__ is not None and exc is not None:
-            pending.append((node.__context__, exc.__context__))
-        if node.exceptions and isinstance(exc, BaseExceptionGroup):
-            pending.extend(zip(node.exceptions, exc.exceptions, strict=False))
+    # This renderer also works outside installed hooks. Escape the captured tree exactly once.
+    token = _terminal_snapshot.set(False)
+    try:
+        snapshot = traceback.TracebackException(type(error), error, trace, compact=True)
+    finally:
+        _terminal_snapshot.reset(token)
+    _terminal_values.escape_traceback(snapshot, error)
     text = "".join(snapshot.format())
     # Outside fields were escaped before Python supplied these layout separators.
     return display.join("\n", text.removesuffix("\n").split("\n"))
-
-
-def _escape_snapshot(node: traceback.TracebackException, error: BaseException | None) -> None:
-    """Escape the outside text of one exception's snapshot in place (``_shown_traceback``)."""
-    fields = vars(node)
-    printed = str(node)
-    message = _composed_text(error)
-    if message is not None and printed.startswith(message):
-        # The message, and any suggestion Python added after it ("Did you mean ...")
-        printed = display.terminal_message(message) + display.escape_control(
-            printed[len(message) :]
-        )
-    else:
-        printed = display.escape_control(printed)
-    fields["_str"] = printed
-    fields["__notes__"] = _shown_notes(fields["__notes__"])
-    for name in ("exc_type_qualname", "exc_type_module"):
-        value: object = fields[name]
-        if isinstance(value, str):
-            fields[name] = display.escape_control(value)
-    if isinstance(error, SyntaxError):
-        for name in ("filename", "msg"):
-            value = fields[name]
-            if isinstance(value, str):
-                fields[name] = display.escape_control(value)
-        source_text: object = fields["text"]
-        if isinstance(source_text, str):
-            source = source_text.rstrip("\n")
-            fields["text"] = display.escape_control(source) + source_text[len(source) :]
-    node.stack = traceback.StackSummary.from_list([_shown_frame(frame) for frame in node.stack])
-
-
-def _composed_text(error: BaseException | None) -> str | None:
-    """``display.text_of(error)``; None for no exception, or one whose ``str()`` fails (Python
-    prints its own placeholder for it)."""
-    if error is None:
-        return None
-    try:
-        return display.text_of(error)
-    except Exception:  # an exception's own __str__ may raise anything
-        return None
-
-
-def _shown_notes(notes: object) -> object:
-    """An exception's ``__notes__``, each note escaped as outside text (a composed note keeps its
-    line breaks). Python prints a ``__notes__`` that is not a sequence by its repr, as one note."""
-    if notes is None:
-        return None
-    if isinstance(notes, collections.abc.Sequence) and not isinstance(notes, (str, bytes)):
-        items = list[object](notes)
-    else:
-        items = [_repr_or_self(notes)]
-    return [_shown_note(note) for note in items]
-
-
-def _repr_or_self(value: object) -> object:
-    try:
-        return repr(value)
-    except Exception:  # Python prints its own placeholder for a repr that raises
-        return value
-
-
-def _shown_note(note: object) -> object:
-    if isinstance(note, str):
-        return display.terminal_message(note)
-    try:
-        return display.escape_control(str(note))
-    except Exception:  # Python prints its own placeholder for a note whose str() raises
-        return note
-
-
-def _shown_frame(
-    frame: traceback.FrameSummary,
-    *,
-    rewrite: collections.abc.Callable[[str], str] = display.escape_control,
-) -> traceback.FrameSummary:
-    """Rebuild ``frame`` with rewritten outside fields, escaping them by default."""
-    lines = cast("str | None", getattr(frame, "_original_lines"))  # noqa: B009 - Python 3.13's property is absent from typeshed
-    shown_lines = None if lines is None else "\n".join(map(rewrite, lines.split("\n")))
-    return traceback.FrameSummary(
-        rewrite(frame.filename),
-        frame.lineno,
-        rewrite(frame.name),
-        lookup_line=False,
-        line=shown_lines,
-        end_lineno=frame.end_lineno,
-        colno=frame.colno,
-        end_colno=frame.end_colno,
-    )
 
 
 def _setup_logging(verbose: bool, quiet: bool) -> None:

@@ -254,9 +254,9 @@ def test_terminal_traceback_copies_leave_file_queue_socket_and_memory_raw(
                 assert record.path == VISIBLE
                 assert record.pathname == 'source' + VISIBLE + '.py'
                 assert record.lineno == 17 and isinstance(record.lineno, int)
-                assert record.exc_info is None
-                assert 'Traceback (most recent call last):\n' in record.exc_text
-                return super().format(record)
+                rendered = super().format(record)
+                assert 'Traceback (most recent call last):\n' in rendered
+                return rendered
 
         class Unsent(logging.handlers.SocketHandler):
             def send(self, data):

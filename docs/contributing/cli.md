@@ -268,6 +268,41 @@ newline. Use `display.safe_line` only for a value that must fit on one line, not
 diagnostic reason. Keep the original reason for JSON, JSONL, RPC, history and worker results;
 terminal formatting must not replace the stored text.
 
+During a CLI invocation, terminal stream handlers format a copy of each log record using their
+own formatter and layout. This includes handlers installed by pipeline code, subclasses and
+`logging.lastResort`. A terminal stream is `sys.stdout`, `sys.stderr`, `sys.__stdout__` or
+`sys.__stderr__`; a file, queue, socket or in-memory stream handler on any other stream keeps
+the original record and its raw data.
+
+Terminal copies preserve the record's factory subtype, methods and initialized slots without
+evaluating unused properties. Exact `bool`, `int`, `float` and `None` values keep their types.
+Numeric subclasses keep numeric storage for JSON keys and values. Other objects are converted
+only when displayed, with `%s`, `%r` and brace conversions escaped separately. A custom
+`__format__` is called once with the requested spec, then its result is escaped; the custom
+formatter owns its padding and errors. Supported numeric conversions remain available.
+Dictionaries, lists, tuples, sets and frozensets are copied recursively. A recursive reference
+becomes `...`. Escaped keys and set members keep raw lookup and distinct entries, even when their
+displayed text is identical.
+
+A dictionary message stays a dictionary, with prepared arguments, even when empty. Structured
+formatters can read it without interpolation. A standard formatter calls the copied record's
+native `getMessage()` on its current prepared `msg` and `args`. Redactions and replacements
+therefore govern the output, including formatter-owned record copies. Native dictionary
+rendering may quote backslashes in escaped leaves; ordinary ASCII output is unchanged. Literal
+percent signs remain literal without arguments. No synthetic record fields are added, and
+terminal formatting never mutates the original record or its nested values. Escape values
+before the formatter adds its layout, not the formatter's entire output.
+Dictionary interpolation results (including `%c`) escape controls, and native traceback
+snapshots also redact URL credentials.
+
+Structured `exc_info` retains real exception objects and exception tuples. Newly captured native
+`traceback.TracebackException` snapshots escape messages, source fields, locals and notes while
+preserving positions, chains, syntax details and groups. This boundary covers native traceback
+renderers, not arbitrary manual traversal of traceback frames. Direct exception display in
+ordinary extra fields still uses escaped conversions. Nested nonterminal emissions capture raw
+snapshots. The snapshot hook is restored after embedded invocations; the console entry point
+keeps it installed through process shutdown.
+
 ### JSON Output
 
 JSON output must include all requested keys (empty arrays, not omitted):
