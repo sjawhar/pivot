@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from pivot import loaders, run_history, skip, types
+from pivot import run_history, skip, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, ownership, state
 from pivot.storage import store as store_mod
@@ -28,24 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from pivot.types import HashInfo, OutputMessage
-
-_STAGE = "skip/consume"
-_FINGERPRINT = {"self:consume": "0123456789abcdef"}
-_OUTPUT_HASH = FileHash(hash="feedfacefeedface")
-
-
-def _ref(
-    producer: str,
-    key: str | None = None,
-    *,
-    tag: types.ArtifactTag = types.ArtifactTag.DATA,
-) -> types.ArtifactRef:
-    return types.ArtifactRef(
-        identity=types.ArtifactIdentity(producer=producer, key=key),
-        format=loaders.Text(),
-        python_type=str,
-        tag=tag,
-    )
 
 
 @pytest.fixture
@@ -60,85 +42,29 @@ def state_db(project: pathlib.Path) -> Generator[state.StateDB]:
         yield db
 
 
-def _workspace(project: pathlib.Path, bindings: dict[str, str]) -> store_mod.WorkspaceStore:
-    return store_mod.WorkspaceStore(
-        project_root=project,
-        pipeline_name="skip",
-        input_bindings=bindings,
-        cache_dir=project / ".pivot" / "cache" / "files",
-    )
-
-
 # =============================================================================
 # Generation tier
 # =============================================================================
 
 
-class _GenerationCase:
-    """A stage that ran once on ``raw.txt``: lock written, generations recorded, stat cached."""
-
-    store: store_mod.WorkspaceStore
-    state_db: state.StateDB
-    raw: pathlib.Path
-    dep: types.ArtifactRef
-    out: types.ArtifactRef
-    lock_data: LockData
-
-    def __init__(self, project: pathlib.Path, state_db: state.StateDB) -> None:
-        self.store = _workspace(project, {"raw": "raw.txt"})
-        self.state_db = state_db
-        self.raw = project / "raw.txt"
-        self.raw.write_text("input-v1")
-        self.dep = _ref("raw", tag=types.ArtifactTag.INPUT)
-        self.out = _ref(_STAGE)
-        dep_hash, _ = cache.hash_file(self.raw, state_db)
-        generation = state_db.increment_generation("raw")
-        state_db.record_dep_generations(_STAGE, {"raw": generation})
-        self.lock_data = LockData(
-            code_manifest=dict(_FINGERPRINT),
-            params={},
-            dep_hashes={self.dep.identity: FileHash(hash=dep_hash)},
-            output_hashes={self.out.identity: _OUTPUT_HASH},
-        )
-
-    def can_skip(
-        self,
-        *,
-        fingerprint: dict[str, str] = _FINGERPRINT,
-        params: dict[str, object] | None = None,
-        outs: list[str] | None = None,
-        deps: dict[str, types.ArtifactRef] | None = None,
-    ) -> bool:
-        return worker.can_skip_via_generation(
-            _STAGE,
-            fingerprint,
-            {"data": self.dep} if deps is None else deps,
-            [_STAGE] if outs is None else outs,
-            {} if params is None else params,
-            self.lock_data,
-            self.state_db,
-            self.store,
-        )
-
-
 @pytest.fixture
-def generation_case(project: pathlib.Path, state_db: state.StateDB) -> _GenerationCase:
-    return _GenerationCase(project, state_db)
+def generation_case(project: pathlib.Path, state_db: state.StateDB) -> helpers.GenerationCase:
+    return helpers.GenerationCase(project, state_db)
 
 
-def test_generation_tier_skips_unchanged_stage(generation_case: _GenerationCase) -> None:
+def test_generation_tier_skips_unchanged_stage(generation_case: helpers.GenerationCase) -> None:
     assert generation_case.can_skip() is True
 
 
 def test_generation_tier_skips_unchanged_stage_without_dependencies(
-    generation_case: _GenerationCase,
+    generation_case: helpers.GenerationCase,
 ) -> None:
     generation_case.lock_data["dep_hashes"] = {}
     assert generation_case.can_skip(deps={}) is True
 
 
 def test_generation_tier_catches_rewrite_the_stat_cache_cannot_see(
-    generation_case: _GenerationCase,
+    generation_case: helpers.GenerationCase,
 ) -> None:
     """Same size, inode and mtime: only the bumped generation shows the producer rewrote it."""
     before = generation_case.raw.stat()
@@ -164,7 +90,7 @@ def test_generation_tier_catches_rewrite_the_stat_cache_cannot_see(
     ],
 )
 def test_generation_tier_defers_to_full_check_when_anything_changed(
-    generation_case: _GenerationCase, change: str
+    generation_case: helpers.GenerationCase, change: str
 ) -> None:
     case = generation_case
     match change:
@@ -173,7 +99,9 @@ def test_generation_tier_defers_to_full_check_when_anything_changed(
         case "params":
             assert case.can_skip(params={"rate": 0.1}) is False
         case "outputs":
-            assert case.can_skip(outs=[_STAGE, f"{_STAGE}:extra"]) is False
+            assert (
+                case.can_skip(outs=[helpers.WORKER_STAGE, f"{helpers.WORKER_STAGE}:extra"]) is False
+            )
         case "dep-missing-from-lock":
             case.lock_data["dep_hashes"] = {}
             assert case.can_skip() is False
@@ -192,9 +120,9 @@ def test_generation_tier_defers_to_full_check_when_anything_changed(
             assert (
                 worker.can_skip_via_generation(
                     "skip/never-ran",
-                    _FINGERPRINT,
+                    helpers.WORKER_FINGERPRINT,
                     {"data": case.dep},
-                    [_STAGE],
+                    [helpers.WORKER_STAGE],
                     {},
                     case.lock_data,
                     case.state_db,
@@ -252,8 +180,8 @@ def _cached_output(
 def test_restore_reports_matching_outputs_available_without_writing(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    store = _workspace(project, {})
-    ref = _ref(_STAGE)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
     _, file_hash = _cached_output(project, store, ref, "out")
 
     result = _restore(store, [ref], {ref.identity: file_hash}, state_db)
@@ -268,8 +196,8 @@ def test_restore_reports_matching_outputs_available_without_writing(
 
 
 def test_restore_verifies_directory_output(project: pathlib.Path, state_db: state.StateDB) -> None:
-    store = _workspace(project, {})
-    ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
     output_hash = cache.hash_directory(directory, None)["record"]
@@ -288,8 +216,8 @@ def test_restore_verifies_directory_output(project: pathlib.Path, state_db: stat
 def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    store = _workspace(project, {})
-    ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     member = directory / "a.txt"
     member.write_text("a")
@@ -299,7 +227,7 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
     cache.copy_to_cache(
         member, cache.get_cache_path(files_dir, hashed["listing"]["files"][0]["hash"])
     )
-    stage_lock = lock.StageLock(_STAGE, project / ".pivot" / "stages")
+    stage_lock = lock.StageLock(helpers.WORKER_STAGE, project / ".pivot" / "stages")
     stage_lock.write(
         LockData(
             code_manifest={},
@@ -334,8 +262,8 @@ def test_restore_uses_committed_listing_when_its_cache_object_is_missing(
 def test_restore_brings_back_deleted_output_from_cache(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    store = _workspace(project, {})
-    ref = _ref(_STAGE)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
     path, file_hash = _cached_output(project, store, ref, "cached out")
     path.unlink()
 
@@ -354,9 +282,9 @@ def test_restore_brings_back_deleted_output_from_cache(
 def test_restore_reports_output_without_recorded_hash_unavailable(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    store = _workspace(project, {})
-    recorded = _ref(_STAGE, "recorded")
-    unrecorded = _ref(_STAGE, "unrecorded")
+    store = helpers.workspace_store(project, {})
+    recorded = helpers.artifact_ref(helpers.WORKER_STAGE, "recorded")
+    unrecorded = helpers.artifact_ref(helpers.WORKER_STAGE, "unrecorded")
     _, file_hash = _cached_output(project, store, recorded, "out")
 
     result = _restore(store, [unrecorded, recorded], {recorded.identity: file_hash}, state_db)
@@ -373,8 +301,8 @@ def test_restore_reports_output_without_recorded_hash_unavailable(
 def test_restore_reports_output_missing_from_cache_unavailable(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    store = _workspace(project, {})
-    ref = _ref(_STAGE)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
     path = store.prepare_output(ref)
     path.write_text("never cached")
     file_hash, _ = cache.hash_file(path, None)
@@ -401,7 +329,7 @@ def test_restore_reports_failed_restore_unavailable(
         input_bindings={},
         cache_dir=project / ".pivot" / "cache" / "files",
     )
-    ref = _ref(_STAGE)
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
     path, file_hash = _cached_output(project, store, ref, "out")
     path.unlink()
 
@@ -424,10 +352,10 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
     A cached output counts as available without being restored, and the check names it as one
     a restore would write; a restore stops at the first unavailable output instead.
     """
-    store = _workspace(project, {})
-    restorable = _ref(_STAGE, "restorable")
-    unrecorded = _ref(_STAGE, "unrecorded")
-    uncached = _ref(_STAGE, "uncached")
+    store = helpers.workspace_store(project, {})
+    restorable = helpers.artifact_ref(helpers.WORKER_STAGE, "restorable")
+    unrecorded = helpers.artifact_ref(helpers.WORKER_STAGE, "unrecorded")
+    uncached = helpers.artifact_ref(helpers.WORKER_STAGE, "uncached")
     restorable_path, restorable_hash = _cached_output(project, store, restorable, "cached")
     restorable_path.unlink()
     uncached_path = store.prepare_output(uncached)
@@ -463,9 +391,9 @@ def test_restore_keeps_checking_outputs_after_restoring_one(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
     """A restored first output must not hide a later output that cannot be restored."""
-    store = _workspace(project, {})
-    restorable = _ref(_STAGE, "restorable")
-    uncached = _ref(_STAGE, "uncached")
+    store = helpers.workspace_store(project, {})
+    restorable = helpers.artifact_ref(helpers.WORKER_STAGE, "restorable")
+    uncached = helpers.artifact_ref(helpers.WORKER_STAGE, "uncached")
     restorable_path, restorable_hash = _cached_output(project, store, restorable, "cached")
     restorable_path.unlink()
     uncached_path = store.prepare_output(uncached)
@@ -518,8 +446,8 @@ def test_old_lock_without_empty_dirs_makes_the_stage_run_instead_of_stripping_th
     """An output holding every file its lock lists plus an empty directory that a lock written
     before pivot 0.3.4 cannot record is not restored to that lock: the restore would delete the
     directory. The output is reported unusable, so the stage runs and records it."""
-    store = _workspace(project, {})
-    ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory, old_record = _old_lock_tree(project, store, ref)
     members = store.cached_listing(old_record)
     assert members is not None and store.cache_contains(ref, old_record, members), (
@@ -544,8 +472,8 @@ def test_old_lock_still_restores_a_directory_whose_files_changed(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
     """An output whose files differ from its old lock's is restored from the cache as before."""
-    store = _workspace(project, {})
-    ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory, old_record = _old_lock_tree(project, store, ref)
     (directory / "a.txt").unlink()
     (directory / "a.txt").write_text("edited")
@@ -585,13 +513,13 @@ def test_unrecorded_empty_dirs_only_needs_matching_files_and_no_recorded_empty_d
 def test_hash_dependencies_reports_unreadable_dependency(
     project: pathlib.Path, state_db: state.StateDB
 ) -> None:
-    store = _workspace(project, {"raw": "raw.txt"})
+    store = helpers.workspace_store(project, {"raw": "raw.txt"})
     raw = project / "raw.txt"
     raw.write_text("secret")
     raw.chmod(0)
     try:
         hashes, missing, unreadable, entries = worker.hash_dependencies(
-            {"data": _ref("raw", tag=types.ArtifactTag.INPUT)}, store, state_db
+            {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)}, store, state_db
         )
     finally:
         raw.chmod(0o644)
@@ -609,13 +537,13 @@ def test_hash_dependencies_reports_a_dependency_that_is_not_a_regular_file_by_it
     """A FIFO or a socket where a dependency file belongs is unreadable, named with its kind,
     as a directory there is: it is never opened, so the hash returns at once instead of waiting
     on the FIFO for a writer, within the hard timeout of ``helpers.call_without_waiting``."""
-    store = _workspace(project, {"raw": "raw.txt"})
+    store = helpers.workspace_store(project, {"raw": "raw.txt"})
     raw = project / "raw.txt"
     helpers.occupy(raw, kind)
 
     hashed = helpers.call_without_waiting(
         lambda: worker.hash_dependencies(
-            {"data": _ref("raw", tag=types.ArtifactTag.INPUT)}, store, state_db
+            {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)}, store, state_db
         ),
         lambda: helpers.free_fifo(raw),
         timeout=10,
@@ -630,7 +558,7 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
     """A read-only check hands back an entry for each file it read, the files of a directory
     dependency included, so the next check reads none of them; never one for a directory.
     Workers hash with a read-only StateDB, as here."""
-    store = _workspace(project, {"raw": "raw.txt", "tree": "tree"})
+    store = helpers.workspace_store(project, {"raw": "raw.txt", "tree": "tree"})
     (project / "raw.txt").write_text("file")
     (project / "tree").mkdir()
     (project / "tree" / "a.txt").write_text("a")
@@ -638,8 +566,8 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
     with state.StateDB(project / ".pivot", readonly=True) as readonly_db:
         hashes, missing, unreadable, entries = worker.hash_dependencies(
             {
-                "data": _ref("raw", tag=types.ArtifactTag.INPUT),
-                "tree": _ref("tree", tag=types.ArtifactTag.INPUT),
+                "data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT),
+                "tree": helpers.artifact_ref("tree", tag=types.ArtifactTag.INPUT),
             },
             store,
             readonly_db,
@@ -658,82 +586,32 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
 # =============================================================================
 
 
-def _stage_info(
-    func: types.StageFunc,
-    project: pathlib.Path,
-    worker_env: pathlib.Path,
-    *,
-    deps: dict[str, types.ArtifactRef],
-    outs: list[types.ArtifactRef],
-    no_commit: bool,
-) -> worker.WorkerStageInfo:
-    return worker.WorkerStageInfo(
-        func=func,
-        fingerprint=dict(_FINGERPRINT),
-        deps=deps,
-        outs=outs,
-        store_spec=cast(
-            "store_mod.StoreSpec",
-            cast(
-                "object",
-                {
-                    "cache_dir": str(worker_env / "files"),
-                    "project_root": str(project),
-                    "pipeline_name": "skip",
-                    "input_bindings": {"raw": "raw.txt"},
-                    "checkout_modes": cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
-                },
-            ),
-        ),
-        signature=None,
-        params=None,
-        variant=None,
-        overrides={},
-        run_id="test_run",
-        force=False,
-        no_commit=no_commit,
-        params_arg_name=None,
-        project_root=project,
-        state_dir=project / ".pivot",
-        state_dir_resolution=project / ".pivot",
-        collection_params={},
-        incremental_inputs={},
-        unsafe_fingerprint=False,
-        no_fingerprint=False,
-        declared_code_files=(),
-        loaded_sources_token="",
-        remote_run_cache=None,
-    )
-
-
-def _upper(data: str) -> str:
-    return data.upper()
-
-
 def test_run_cache_key_marks_metric_outputs_uncacheable(
     project: pathlib.Path, worker_env: pathlib.Path
 ) -> None:
     """The worker's key equals the one the coordinator (engine.py:1614) and commit build."""
-    data_out = _ref(_STAGE, "table")
-    metric_out = _ref(_STAGE, "score", tag=types.ArtifactTag.METRIC)
-    info = _stage_info(
-        _upper,
+    data_out = helpers.artifact_ref(helpers.WORKER_STAGE, "table")
+    metric_out = helpers.artifact_ref(helpers.WORKER_STAGE, "score", tag=types.ArtifactTag.METRIC)
+    info = helpers.worker_stage_info(
+        helpers.upper,
         project,
         worker_env,
-        deps={"data": _ref("raw", tag=types.ArtifactTag.INPUT)},
+        deps={"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)},
         outs=[data_out, metric_out],
         no_commit=True,
     )
     dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef")}
 
-    _, _, input_hash = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
+    _, _, input_hash = worker._check_skip_or_run(
+        info, None, dict(helpers.WORKER_FINGERPRINT), {}, dep_hashes
+    )
 
     assert input_hash == run_history.local_run_cache_key(
         run_history.compute_run_key(
-            dict(_FINGERPRINT),
+            dict(helpers.WORKER_FINGERPRINT),
             {},
             [DepEntry(producer="raw", key=None, hash="0123456789abcdef")],
-            [(f"{_STAGE}:table", True), (f"{_STAGE}:score", False)],
+            [(f"{helpers.WORKER_STAGE}:table", True), (f"{helpers.WORKER_STAGE}:score", False)],
         )
     )
 
@@ -743,8 +621,8 @@ def test_run_cache_reads_an_older_pivots_entry_under_its_unmarked_key(
 ) -> None:
     """An entry an older pivot filed lists a directory's files inline, under the key without
     the directory marker; it is read in memory, so an upgrade reruns nothing it restored."""
-    store = _workspace(project, {})
-    ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
+    store = helpers.workspace_store(project, {})
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
     directory = store.prepare_output(ref)
     (directory / "a.txt").write_text("a")
     output_hash = helpers.commit_output(store, ref, directory)
@@ -773,12 +651,14 @@ def test_run_cache_reads_an_older_pivots_entry_under_its_unmarked_key(
     }
     legacy_entry = cast("run_history.RunCacheEntry", cast("object", legacy_document))
     state_db.apply_deferred_writes(
-        _STAGE,
+        helpers.WORKER_STAGE,
         [],
         types.DeferredWrites(run_cache_input_hash="legacy-manifest", run_cache_entry=legacy_entry),
     )
 
-    entry = worker._run_cache_row(state_db, _STAGE, "marked-key-miss", "legacy-manifest")
+    entry = worker._run_cache_row(
+        state_db, helpers.WORKER_STAGE, "marked-key-miss", "legacy-manifest"
+    )
     assert entry is not None, "the row is found at the older pivot's key"
     result = worker._try_skip_via_run_cache_with_store(
         entry, [ref], store, state_db, state_dir=project / ".pivot"
@@ -793,13 +673,15 @@ def test_run_cache_keys_differ_from_an_older_pivots_so_it_never_misreads_one() -
     """Pivot 0.5.10 and earlier read a run-cache directory entry that lists no files inline as
     one file; every entry this pivot files is under a key they never compute."""
     deps = [DepEntry(producer="raw", key=None, hash="0123456789abcdef")]
-    out_specs = [(f"{_STAGE}:table", True)]
+    out_specs = [(f"{helpers.WORKER_STAGE}:table", True)]
 
     marked = run_history.local_run_cache_key(
-        run_history.compute_run_key(dict(_FINGERPRINT), {}, deps, out_specs)
+        run_history.compute_run_key(dict(helpers.WORKER_FINGERPRINT), {}, deps, out_specs)
     )
     unmarked = run_history.local_run_cache_key(
-        run_history.compute_run_key(dict(_FINGERPRINT), {}, deps, out_specs, marked=False)
+        run_history.compute_run_key(
+            dict(helpers.WORKER_FINGERPRINT), {}, deps, out_specs, marked=False
+        )
     )
 
     assert marked != unmarked
@@ -813,19 +695,19 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
     output the cache holds restores a stage whose lock no longer matches (its code changed), and
     never one whose lock carries a rerun mark (its run executed code its fingerprint does not
     describe, so a row at its key was filed by a run the check never saw)."""
-    store = _workspace(project, {"raw": "raw.txt"})
-    dep = _ref("raw", tag=types.ArtifactTag.INPUT)
-    out = _ref(_STAGE)
+    store = helpers.workspace_store(project, {"raw": "raw.txt"})
+    dep = helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)
+    out = helpers.artifact_ref(helpers.WORKER_STAGE)
     path = store.prepare_output(out)
     path.write_text("OUT")
     output_hash = helpers.commit_output(store, out, path)
     path.unlink()
     dep_hash = FileHash(hash="0123456789abcdef")
     key = run_history.stage_input_hash(
-        dict(_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
+        dict(helpers.WORKER_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
     )
     state_db.apply_deferred_writes(
-        _STAGE,
+        helpers.WORKER_STAGE,
         [],
         types.DeferredWrites(
             run_cache_input_hash=key,
@@ -838,7 +720,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
         ),
     )
     manifest = (
-        {**_FINGERPRINT, f"{skip.EDITED_SOURCE_KEY_PREFIX}helpers": ""}
+        {**helpers.WORKER_FINGERPRINT, f"{skip.EDITED_SOURCE_KEY_PREFIX}helpers": ""}
         if marked
         else {"self:consume": "fedcba9876543210"}
     )
@@ -856,13 +738,13 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
 
     taken = worker.take_run_cache_row(
         worker.RunCacheStage(
-            name=_STAGE,
+            name=helpers.WORKER_STAGE,
             deps={"data": dep},
             outs=[out],
             incremental=False,
             unsafe_fingerprint=False,
             force=False,
-            code_manifest=dict(_FINGERPRINT),
+            code_manifest=dict(helpers.WORKER_FINGERPRINT),
             params={},
             dep_hashes={"raw": dep_hash},
             hashed_dirs={},
@@ -897,16 +779,16 @@ def test_completed_run_asks_coordinator_to_bump_output_generations(
 ) -> None:
     """Downstream generation checks depend on every committed run bumping its outputs."""
     (project / "raw.txt").write_text("hello")
-    info = _stage_info(
-        _upper,
+    info = helpers.worker_stage_info(
+        helpers.upper,
         project,
         worker_env,
-        deps={"data": _ref("raw", tag=types.ArtifactTag.INPUT)},
-        outs=[_ref(_STAGE)],
+        deps={"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)},
+        outs=[helpers.artifact_ref(helpers.WORKER_STAGE)],
         no_commit=False,
     )
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == types.StageStatus.RAN, result["reason"]
     assert "deferred_writes" in result
@@ -928,18 +810,18 @@ def test_worker_skipping_by_lock_hands_back_what_it_read_to_decide(
     generations and no entries, as after a concurrent run or a coordinator that handed off."""
     raw = project.resolve() / "raw.txt"
     raw.write_text("hello")
-    info = _stage_info(
-        _upper,
+    info = helpers.worker_stage_info(
+        helpers.upper,
         project,
         worker_env,
-        deps={"data": _ref("raw", tag=types.ArtifactTag.INPUT)},
-        outs=[_ref(_STAGE)],
+        deps={"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)},
+        outs=[helpers.artifact_ref(helpers.WORKER_STAGE)],
         no_commit=False,
     )
-    first = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    first = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
     assert first["status"] == types.StageStatus.RAN, first["reason"]
 
-    second = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    second = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert (second["status"], second["reason"]) == (types.StageStatus.CACHED, "unchanged")
     assert "deferred_writes" in second
@@ -954,8 +836,8 @@ def test_worker_skipping_by_lock_hands_back_what_it_read_to_decide(
 def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> None:
     """Checking an output that matches its lock reads it (no entry yet) and hands its entry
     back, so the coordinator records it."""
-    store = _workspace(project, {})
-    out = _ref(_STAGE)
+    store = helpers.workspace_store(project, {})
+    out = helpers.artifact_ref(helpers.WORKER_STAGE)
     path = store.resolve_display_path(out)
     path.parent.mkdir(parents=True)
     path.write_text("OUT")

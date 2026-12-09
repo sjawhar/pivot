@@ -8,7 +8,7 @@ import types
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from tests import test_api
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, fingerprint, loaded_source
@@ -259,7 +259,7 @@ def test_frozen_library_classes_receive_no_unreadable_source_mark(
         + b"    return mapping and not isinstance('', os.PathLike)\n",
     )
     assert stage() is True
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     info["no_fingerprint"] = no_fingerprint
     computed = api.stage_fingerprint(info["name"], info)
     assert not source_races.native_unreadable(computed.manifest), computed.manifest
@@ -565,7 +565,7 @@ def test_a_file_hash_stage_never_reads_a_captured_proxys_class(
         monkeypatch,
         _PROXY_SOURCE + b"def stage():\n    return proxy\n",
     )
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     info["no_fingerprint"] = True
     found = api.stage_fingerprint(info["name"], info).manifest
     assert not source_races.native_unreadable(found), found

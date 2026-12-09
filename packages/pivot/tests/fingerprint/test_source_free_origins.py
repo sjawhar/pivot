@@ -9,7 +9,7 @@ import types
 from typing import TYPE_CHECKING, Any, cast, override
 
 import pytest
-from tests import test_api
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, ast_utils, fingerprint, loaded_source, project
@@ -131,7 +131,7 @@ def test_live_origin_metadata_invalidates_registry_and_manifest_replay_without_a
         monkeypatch,
         b"from source_free import value\n\n\ndef stage():\n    return value()\n",
     )
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     registry = pivot_registry.StageRegistry()
     registry.add_existing(info)
     first = registry.ensure_fingerprint(info["name"])
@@ -144,7 +144,9 @@ def test_live_origin_metadata_invalidates_registry_and_manifest_replay_without_a
     second = registry.ensure_fingerprint(info["name"])
     assert source_races.native_unreadable(second) == {"source_free"}
     source_races.assert_reuse(second, reusable=False)
-    assert api.stage_fingerprint(info["name"], test_api._stage_info(stage)).manifest == second
+    assert (
+        api.stage_fingerprint(info["name"], helpers.registry_stage_info(stage)).manifest == second
+    )
     assert unsafe.reads == 0
 
 
@@ -161,7 +163,7 @@ def test_registry_recomputes_rebound_helper_while_an_unrelated_holder_keeps_old_
         monkeypatch,
         b"import reload_helper\n\n\ndef stage():\n    return reload_helper.value()\n",
     )
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     registry = pivot_registry.StageRegistry()
     registry.add_existing(info)
     first = dict(registry.ensure_fingerprint(info["name"]))
@@ -193,7 +195,7 @@ def test_registry_recomputes_same_byte_reexecution_that_changes_a_tracked_global
         monkeypatch,
         b"import reload_helper\n\n\ndef stage():\n    return reload_helper.value()\n",
     )
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     registry = pivot_registry.StageRegistry()
     registry.add_existing(info)
     first = dict(registry.ensure_fingerprint(info["name"]))
@@ -344,7 +346,7 @@ def test_nonmodule_sys_modules_entries_do_not_change_source_free_admission(
         monkeypatch,
         b"from source_free import value\n\n" + b"def stage():\n    return value()\n",
     )
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     info["no_fingerprint"] = no_fingerprint
     first = api.stage_fingerprint(info["name"], info).manifest
     second = api.stage_fingerprint(info["name"], info).manifest

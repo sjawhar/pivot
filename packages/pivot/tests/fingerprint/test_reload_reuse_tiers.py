@@ -10,8 +10,7 @@ import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from tests import test_api
-from tests.execution import test_worker_contracts, test_worker_skip_tiers
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, discovery, fingerprint, loaded_source, project, skip
@@ -239,7 +238,7 @@ def test_the_generation_tier_never_reuses_an_identical_native_unreadable_fingerp
     unchanged: only the mark itself can refuse reuse."""
     (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
     with state.StateDB(tmp_path / ".pivot") as database:
-        case = test_worker_skip_tiers._GenerationCase(tmp_path, database)
+        case = helpers.GenerationCase(tmp_path, database)
         case.lock_data["code_manifest"] = dict(current)
 
         assert case.can_skip(fingerprint=dict(current)) is reusable
@@ -276,9 +275,7 @@ def _helper_late_info(
 ) -> worker.WorkerStageInfo:
     """The worker contract tests' stage, whose unmarked fingerprint uses `late_helper`, sent with
     `records` as the source the stage carries."""
-    info = test_worker_contracts._stage_info(
-        test_worker_contracts._upper, root, worker_env, no_commit=False
-    )
+    info = helpers.worker_stage_info(helpers.upper, root, worker_env, no_commit=False)
     info["fingerprint"] = {**info["fingerprint"], f"func:{_LATE_MODULE}.value": "fedcba9876543210"}
     info["loaded_sources_token"] = loaded_source._token_of(records)
     info["loaded_sources"] = records
@@ -300,16 +297,16 @@ def _helper_reuse_after(
     raw.write_text("v1")
     clean = _helper_late_records(root, readable=True)
     loaded_source.set_coordinator(clean)
-    first = test_worker_contracts._run_and_apply(
+    first = helpers.run_and_apply(
         _helper_late_info(root, worker_env, clean), worker_env, output_queue
     )
     assert first["status"] == StageStatus.RAN, first["reason"]
     match tier:
         case "generation":
-            test_worker_contracts._record_dep_generation(root)
+            helpers.record_dep_generation(root)
         case "run-cache":
             raw.write_text("v2")
-            other = test_worker_contracts._run_and_apply(
+            other = helpers.run_and_apply(
                 _helper_late_info(root, worker_env, clean), worker_env, output_queue
             )
             assert other["status"] == StageStatus.RAN, other["reason"]
@@ -317,7 +314,7 @@ def _helper_reuse_after(
         case _:
             assert tier == "lock", tier
     sent = _helper_late_records(root, readable=readable)
-    return test_worker_contracts._run_and_apply(
+    return helpers.run_and_apply(
         _helper_late_info(root, worker_env, sent), worker_env, output_queue
     )
 
@@ -377,15 +374,15 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     stage = source_races.load_stage(
         tmp_path, monkeypatch, b"def stage(data: str) -> str:\n    return data.upper()\n"
     )
-    dependency = test_worker_contracts._ref(
+    dependency = helpers.artifact_ref(
         "raw", tag=pivot_types.ArtifactTag.INPUT, loader=loader_module.Text()
     )
-    info = test_worker_contracts._stage_info(
+    info = helpers.worker_stage_info(
         stage, tmp_path, worker_env, deps={"data": dependency}, no_commit=False
     )
     info["no_fingerprint"] = True
-    definition = test_api._stage_info(stage)
-    definition["name"] = test_worker_contracts._STAGE
+    definition = helpers.registry_stage_info(stage)
+    definition["name"] = helpers.WORKER_STAGE
     definition["no_fingerprint"] = True
     info["declared_code_files"] = tuple(
         str(code_file.spelled.absolute())
@@ -408,14 +405,14 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     info["loaded_sources"] = clean
     raw = tmp_path / "raw.txt"
     raw.write_text("v1")
-    first = test_worker_contracts._run_and_apply(info, worker_env, output_queue)
+    first = helpers.run_and_apply(info, worker_env, output_queue)
     assert first["status"] == StageStatus.RAN, first["reason"]
     match tier:
         case "generation":
-            test_worker_contracts._record_dep_generation(tmp_path)
+            helpers.record_dep_generation(tmp_path)
         case "run-cache":
             raw.write_text("v2")
-            other = test_worker_contracts._run_and_apply(info, worker_env, output_queue)
+            other = helpers.run_and_apply(info, worker_env, output_queue)
             assert other["status"] == StageStatus.RAN, other["reason"]
             raw.write_text("v1")
         case _:
@@ -451,7 +448,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
             assert source_races.native_unreadable(effective) == {route.name}
         else:
             assert skip.edited_source_modules(effective) == {route.name}
-    result = test_worker_contracts._run_and_apply(info, worker_env, output_queue)
+    result = helpers.run_and_apply(info, worker_env, output_queue)
     if trust == "clean":
         assert (result["status"], result["reason"]) == (
             StageStatus.CACHED,
@@ -459,7 +456,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
         )
     else:
         assert result["status"] == StageStatus.RAN, result["reason"]
-    assert test_worker_contracts._output_path(tmp_path).read_text() == "V1"
+    assert helpers.worker_output_path(tmp_path).read_text() == "V1"
 
 
 def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery() -> None:

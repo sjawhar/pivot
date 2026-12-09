@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import xxhash
-from tests import test_api
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, compose, decorators, loaded_source, project
@@ -42,7 +42,7 @@ def test_no_fingerprint_stage_ignores_unreadable_undeclared_helper_modules(
         + b"def stage():\n"
         + b"    return undeclared_helper.value()\n",
     )
-    info = test_api._stage_info(stage)
+    info = helpers.registry_stage_info(stage)
     info["no_fingerprint"] = True
     computed = api.stage_fingerprint(info["name"], info)
     assert not source_races.native_unreadable(computed.manifest), computed.manifest

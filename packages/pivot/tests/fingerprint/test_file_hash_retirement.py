@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 
 import pytest
 import xxhash
-from tests.execution import test_worker_skip_tiers
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, compose, exceptions, loaded_source, project
@@ -645,7 +645,7 @@ def _helper_lifetime_worker_tiers(
 ) -> None:
     source_races.assert_reuse(manifest, reusable=reusable)
     with state.StateDB(root / ".pivot") as db:
-        generation = test_worker_skip_tiers._GenerationCase(root, db)
+        generation = helpers.GenerationCase(root, db)
         generation.lock_data["code_manifest"] = dict(manifest)
         assert generation.can_skip(fingerprint=manifest) is reusable
         reads = _RunCacheReads()

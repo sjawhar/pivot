@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast, final
 import cloudpickle
 import pytest
 import xxhash
-from tests import test_api
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, compose, discovery, fingerprint, loaded_source
@@ -333,7 +333,7 @@ def test_stale_child_loader_aba_retries_and_preserves_unreadable_source_mark(
     loader_format = loader_mod.CallbackWithExtra(callback=helper_fn, extra=unreadable_mod.extra)
 
     def make_info() -> pivot_registry.RegistryStageInfo:
-        info = test_api._stage_info(stage)
+        info = helpers.registry_stage_info(stage)
         info["name"] = "aba/stale_child"
         info["deps"]["data"].format = loader_format
         return info
@@ -402,7 +402,7 @@ def test_within_scope_function_code_aba_retries_and_never_poisons_manifest_cache
         )
 
     def make_info() -> pivot_registry.RegistryStageInfo:
-        info = test_api._stage_info(stage_fn)
+        info = helpers.registry_stage_info(stage_fn)
         info["name"] = "aba/within_code"
         return info
 
@@ -457,7 +457,7 @@ def test_within_scope_raw_origin_metadata_aba_retries_and_stays_reusable(
         )
 
     def make_info() -> pivot_registry.RegistryStageInfo:
-        info = test_api._stage_info(stage)
+        info = helpers.registry_stage_info(stage)
         info["name"] = "aba/within_origin"
         return info
 
