@@ -1284,3 +1284,55 @@ def test_terminal_handler_keeps_the_setter_of_a_stream_property(
 
     expected = f"SET:{cases.VISIBLE_FRAGMENT}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_runs_no_subclass_hook_of_the_handler_class(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A handler class with a ``stream`` property whose ``__init_subclass__`` refuses any
+    subclass: each log call shows its line escaped, and Pivot makes no subclass of it."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "final-handler",
+        r"""
+        import logging, sys
+
+        subclassed = []
+
+        class Final(logging.StreamHandler):
+            def __init_subclass__(cls, **kwargs):
+                super().__init_subclass__(**kwargs)
+                subclassed.append(cls.__name__)
+                raise TypeError(f'{cls.__name__}: Final takes no subclass')
+
+            @property
+            def stream(self):
+                return sys.stderr
+
+            @stream.setter
+            def stream(self, value):
+                pass
+
+            def emit(self, record):
+                self.stream.write('FINAL:' + record.getMessage() + '\n')
+                self.flush()
+
+        logger = logging.getLogger('final-handler')
+        logger.propagate = False
+        logger.handlers[:] = [Final()]
+        logger.warning(RAW)
+        logger.warning(RAW)
+        assert subclassed == [], subclassed
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = f"FINAL:{visible}\nFINAL:{visible}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
