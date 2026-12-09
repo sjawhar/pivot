@@ -416,8 +416,10 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
 def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An edit whose timestamps do not move, as on a coarse or lagging filesystem clock, still
-    replaces the worker that imported the previous code."""
+    """An edit that leaves the coordinator's stat result unchanged, as on a coarse or lagging
+    filesystem clock, still replaces the worker that imported the previous code.
+
+    The test freezes the stat result the coordinator sees, not the file's physical timestamps."""
     module_name = f"warm_frozen_{uuid.uuid4().hex}"
     helper_dir = tmp_path / "helpers"
     helper_dir.mkdir()
@@ -445,6 +447,9 @@ def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
 
         monkeypatch.setattr(os, "stat", stat_with_frozen_timestamps)
         helper.write_text('def value() -> str:\n    return "bravo"\n')
+        # The physical mtime moves so a fresh worker's timestamp .pyc check sees the edit; the
+        # coordinator's stat stays frozen, so only the content digest can detect it.
+        os.utime(helper, ns=(frozen.st_atime_ns, frozen.st_mtime_ns + 2_000_000_000))
         assert os.stat(target) == frozen, "the edit must be invisible to stat"
 
         pool.end_run()
