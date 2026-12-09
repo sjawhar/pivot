@@ -505,11 +505,15 @@ load_starts = {
     id(function.__code__): function.__code__
     for function in (bootstrap._load_unlocked, bootstrap.module_from_spec)
 }
-# Not observed: when either import-system legacy caller, the _load_unlocked fallback or _exec
-# (used by importlib.reload), calls load_module, which gets only a name, the caller's frame still
-# holds the spec it loads.
 legacy_load_code = bootstrap._load_backward_compatible.__code__
 exec_code = bootstrap._exec.__code__
+# These callers use spec.loader, so their own spec names the loader a shared binding runs for.
+# Only FileLoader's name-check wrapper frames may sit between the entry and that caller.
+entry_callers = {
+    "create_module": (creation_code,),
+    "exec_module": (bootstrap._load_unlocked.__code__, exec_code),
+    "load_module": (legacy_load_code, exec_code),
+}
 
 def keys_are_exact_str(keys):
     # Native iteration runs no key __eq__; any non-exact-str key could run Python code on lookup.
@@ -720,6 +724,7 @@ def loads_ordinary_selection(frame, code, entry, spec, name, calls):
         and selection[3] == name
         and selection[1][1] != "candidate"
         and selection[2] is not None
+        and (entry == "load_module" or import_system_spec(frame, entry) is spec)
     ):
         return False
     function, bound = entry_function(selection[2], entry)
@@ -735,14 +740,12 @@ def loads_ordinary_selection(frame, code, entry, spec, name, calls):
         local, code, function.__closure__ or (), bound, entry_argument(local, code, 0)
     )
 
-def legacy_fallback_spec(frame):
-    # Only the import system's legacy callers, the _load_unlocked fallback and _exec (used by
-    # importlib.reload), past any name-check wrapper, give a spec.
+def import_system_spec(frame, entry):
     caller = frame.f_back
     while caller is not None and caller.f_code is check_name_code:
         caller = caller.f_back
-    if caller is not None and (
-        caller.f_code is legacy_load_code or caller.f_code is exec_code
+    if caller is not None and any(
+        caller.f_code is caller_code for caller_code in entry_callers[entry]
     ):
         return caller.f_locals.get("spec")
     return None
@@ -813,7 +816,7 @@ def attribute_entry(frame, code):
             fail_attribution(loader, entry, name, reason)
         return
     if entry == "load_module" and loads_ordinary_selection(
-        frame, code, entry, legacy_fallback_spec(frame), name, calls
+        frame, code, entry, import_system_spec(frame, entry), name, calls
     ):
         return
     # Only a loader that served a candidate selection of this name can start it.

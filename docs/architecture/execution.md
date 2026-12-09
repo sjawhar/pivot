@@ -366,12 +366,16 @@ which takes only a name, the one winner that the loader's selections of that nam
 arguments are recovered from positional parameters, `*args`, and protocol-named keyword-only
 parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such as a ZIP archive's
 `zipimporter`, serves several names and several specs of one name, so a library spec of that name
-does not inherit an earlier candidate query. A static method, class method or bound method stored
-on the loader class runs the same code for every instance, so its call counts as the load of the
-spec it is given or its module's `__spec__` (for a legacy `load_module`, the spec the import
-system's fallback loads) when that spec is a library or alias selection of the same name whose own
-loader resolves the entry to the same binding. A spec query, a method lookup or a retrieved method
-starts no load, and another method of the loader, such as `get_filename`, is not a loading entry.
+does not inherit an earlier candidate query. A shared binding (a static method, class method or
+bound method stored on the class, with no matched record bound to its own loader) counts as a
+library or alias selection's own load only when the import system calls it for that spec, the
+name matches, and the spec's own loader resolves the entry to the same binding. Those callers are
+`module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by `importlib.reload`) for
+`exec_module`, and `_load_backward_compatible` (the legacy fallback) or `_exec` for `load_module`.
+Any other call of a shared binding on another selection's spec keeps the strict rules below: the
+named attribution failures and no change once that name's candidate has started.
+A spec query, a method lookup or a retrieved method starts no load, and another method of the
+loader, such as `get_filename`, is not a loading entry.
 Once a name's candidate has started in a phase, a later entry for that name changes nothing, such
 as one for the fresh spec Python's legacy `load_module` shim makes inside that call, except in the
 first two failing cases here. The probe fails with the loader, the entry and the reason, so the

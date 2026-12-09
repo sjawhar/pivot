@@ -1649,10 +1649,21 @@ def _helper_assert_ordinary_manual_load(
 
 
 # Keyword-only and module-keyed kwargs entries execute an existing selected-spec module.
-_KEYWORD_MODULE_LOADER = (
-    _EXISTING_MODULE_LOADER.replace("exec_module(module)", "exec_module(module=module)")
-    + 'LOADED = sys.modules.get("probe_target")\n'
-)
+_KEYWORD_MODULE_LOADER = """\
+import importlib.util
+import sys
+import types
+
+spec = importlib.util.find_spec("probe_target")
+module = types.ModuleType("probe_target")
+module.__spec__ = spec
+sys.modules["probe_target"] = module
+try:
+    spec.loader.exec_module(module=module)
+except ImportError:
+    sys.modules.pop("probe_target", None)
+LOADED = sys.modules.get("probe_target")
+"""
 
 
 @pytest.mark.parametrize(
@@ -1756,11 +1767,21 @@ assert CustomLoader.dict_calls == 0, CustomLoader.dict_calls
 """
 
 # An actual entry checks descriptor safety before invoking its existing selected-spec module.
-_DICT_CHECKED_EXEC_LOADER = _EXISTING_MODULE_LOADER.replace(
-    'module = types.ModuleType("probe_target")',
-    "assert CustomLoader.dict_calls == 0, CustomLoader.dict_calls\n"
-    + 'module = types.ModuleType("probe_target")',
-)
+_DICT_CHECKED_EXEC_LOADER = """\
+import importlib.util
+import sys
+import types
+
+spec = importlib.util.find_spec("probe_target")
+assert CustomLoader.dict_calls == 0, CustomLoader.dict_calls
+module = types.ModuleType("probe_target")
+module.__spec__ = spec
+sys.modules["probe_target"] = module
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    sys.modules.pop("probe_target", None)
+"""
 
 # Metaclass descriptors are armed only after class creation and permit ordinary loader lookup.
 _METACLASS_LOADER_SETUP = _helper_custom_loader_setup(
