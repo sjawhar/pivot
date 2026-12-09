@@ -1552,6 +1552,552 @@ def test_an_invoked_selected_entry_without_a_spec_fails_with_a_named_reason(
         _assert_hidden_details(message, items, reason)
 
 
+def _helper_custom_loader_setup(
+    *,
+    signature: str = "self, module",
+    binding: str = "",
+    initializer: str = "",
+    members: str = "",
+) -> str:
+    """Vary the custom loader without duplicating its cached finder and path hook."""
+    return "import types\n" + _CUSTOM_LOADER_SETUP.replace(
+        "    def exec_module(self, module):\n",
+        f"    def exec_module({signature}):\n" + binding,
+    ).replace("        self.path = path\n", "        self.path = path\n" + initializer).replace(
+        "\n\nclass CustomFinder(", members + "\n\nclass CustomFinder("
+    )
+
+
+def _helper_custom_loading_project(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    root_files: Mapping[str, str],
+    setup: str,
+    caller: str,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Give the worker and parent's clean lookup the same custom path hook."""
+    root = _hidden_project(tmp_path, monkeypatch, root_files)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (outside / "manual_loader.py").write_text(setup + caller)
+    (custom / "probe_target.custom").write_text('raise ImportError("custom clean fails")\n')
+    for name in ("numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(outside), str(custom))))
+    monkeypatch.syspath_prepend(str(custom))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    parent_setup = types.ModuleType("probe_custom_setup")
+    exec(setup, parent_setup.__dict__)
+    return root, outside, custom
+
+
+def _helper_assert_ordinary_manual_load(
+    root: pathlib.Path,
+    outside: pathlib.Path,
+    custom: pathlib.Path,
+    ordinary_file: str | None,
+) -> None:
+    """Confirm the required caller executes the root target in a fresh ordinary interpreter."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import manual_loader; "
+            + "print(getattr(getattr(manual_loader.LOADED, '__spec__', None), 'origin', None))",
+        ],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (root, outside, custom)))},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = "None" if ordinary_file is None else os.path.realpath(root / ordinary_file)
+    loaded = proc.stdout.strip()
+    assert (loaded if loaded == "None" else os.path.realpath(loaded)) == expected, (
+        proc.stdout + proc.stderr
+    )
+
+
+def _helper_assert_ordinary_custom_query(
+    outside: pathlib.Path, custom: pathlib.Path, required: bool
+) -> None:
+    """Prove the armed metaclass permits an ordinary clean-loader query before admission."""
+    if not required:
+        return
+    proc = subprocess.run(
+        [sys.executable, "-c", "import manual_loader; print(manual_loader.spec.origin)"],
+        cwd=outside,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (outside, custom)))},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert os.path.realpath(proc.stdout.strip()) == os.path.realpath(
+        custom / "probe_target.custom"
+    ), proc.stdout + proc.stderr
+
+
+# Keyword-only and module-keyed kwargs entries execute an existing selected-spec module.
+_KEYWORD_MODULE_LOADER = (
+    _EXISTING_MODULE_LOADER.replace("exec_module(module)", "exec_module(module=module)")
+    + 'LOADED = sys.modules.get("probe_target")\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("setup", "root_files", "caller", "probes", "ordinary_file", "refused"),
+    [
+        pytest.param(
+            _helper_custom_loader_setup(signature=signature, binding=binding),
+            root_files,
+            caller,
+            probes,
+            ordinary_file,
+            refused,
+            id=f"row-66a-{entry}-{case}",
+        )
+        for entry, signature, binding in (
+            ("keyword-only", "self, *, module", ""),
+            ("kwargs", "self, **kwargs", '        module = kwargs["module"]\n'),
+        )
+        for case, root_files, caller, probes, ordinary_file, refused in (
+            (
+                "invoked",
+                {"probe_target.py": ""},
+                _KEYWORD_MODULE_LOADER,
+                1,
+                "probe_target.py",
+                ("probe_target.py",),
+            ),
+            ("no-target", {}, _KEYWORD_MODULE_LOADER, 0, None, ()),
+            ("unused-html", {"html.py": ""}, _KEYWORD_MODULE_LOADER, 1, None, ()),
+            (
+                "callable-retrieval",
+                {"probe_target.py": ""},
+                _EXEC_CALLABLE_QUERY_LOADER + "LOADED = None\n",
+                1,
+                None,
+                (),
+            ),
+        )
+    ],
+)
+def test_a_python_loading_entry_recovers_keyword_targets(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    setup: str,
+    root_files: Mapping[str, str],
+    caller: str,
+    probes: int,
+    ordinary_file: str | None,
+    refused: Sequence[str],
+) -> None:
+    """Row 66a: recover keyword targets, but do not count queries or unrelated suspects."""
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path, monkeypatch, root_files, setup, caller
+    )
+    _helper_assert_ordinary_manual_load(root, outside, custom, ordinary_file)
+    items = [
+        f"{shown} would replace module 'probe_target' "
+        + f"({os.path.realpath(custom / 'probe_target.custom')})"
+        for shown in refused
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root, spy, items, probes, "only a root suspect must trigger the child probes"
+    )
+
+
+# A raising instance-dict property must never run during loading-entry registration.
+_RAISING_LOADER_DICT = """
+    dict_calls = 0
+
+    @property
+    def __dict__(self) -> dict[str, object]:
+        type(self).dict_calls += 1
+        raise RuntimeError("loader __dict__ property ran")
+"""
+
+# A stateful instance-dict property must remain untouched even when it would return a dict.
+_STATEFUL_LOADER_DICT = """
+    dict_calls = 0
+
+    @property
+    def __dict__(self) -> dict[str, object]:
+        type(self).dict_calls += 1
+        return {}
+"""
+
+# An override stored in the real inherited instance dict is the only invoked Python entry.
+_INSTANCE_EXEC_OVERRIDE = """
+def _override_exec_module(loader: CustomLoader, module: types.ModuleType) -> None:
+    with open(loader.path) as source:
+        code = compile(source.read(), loader.path, "exec")
+    exec(code, module.__dict__)
+"""
+
+# A selected-spec query checks immediately that registration did not evaluate the property.
+_DICT_CHECKED_QUERY_LOADER = """\
+spec = importlib.util.find_spec("probe_target")
+assert CustomLoader.dict_calls == 0, CustomLoader.dict_calls
+"""
+
+# An actual entry checks descriptor safety before invoking its existing selected-spec module.
+_DICT_CHECKED_EXEC_LOADER = _EXISTING_MODULE_LOADER.replace(
+    'module = types.ModuleType("probe_target")',
+    "assert CustomLoader.dict_calls == 0, CustomLoader.dict_calls\n"
+    + 'module = types.ModuleType("probe_target")',
+)
+
+# Metaclass descriptors are armed only after class creation and permit ordinary loader lookup.
+_METACLASS_LOADER_SETUP = (
+    _helper_custom_loader_setup().replace(
+        "class CustomLoader(importlib.abc.Loader):",
+        """\
+metaclass_trap_armed = False
+metaclass_accesses = list[str]()
+
+
+class GuardedLoaderMeta(type(importlib.abc.Loader)):
+    @property
+    def __dict__(cls) -> types.MappingProxyType[str, object]:
+        if metaclass_trap_armed:
+            metaclass_accesses.append("__dict__")
+            raise RuntimeError("loader metaclass __dict__ descriptor ran")
+        return type.__dict__["__dict__"].__get__(cls)
+
+    @property
+    def __mro__(cls) -> tuple[type, ...]:
+        if metaclass_trap_armed:
+            metaclass_accesses.append("__mro__")
+            raise RuntimeError("loader metaclass __mro__ descriptor ran")
+        return type.__dict__["__mro__"].__get__(cls)
+
+
+class CustomLoader(importlib.abc.Loader, metaclass=GuardedLoaderMeta):""",
+    )
+    + "\nmetaclass_trap_armed = True\n"
+)
+
+# A query must reach the custom loader without touching either armed metaclass descriptor.
+_METACLASS_QUERY_LOADER = """\
+spec = importlib.util.find_spec("probe_target")
+assert spec is not None
+assert not metaclass_accesses, metaclass_accesses
+LOADED = None
+"""
+
+
+@pytest.mark.parametrize(
+    ("setup", "root_files", "caller", "probes", "refused", "ordinary_query"),
+    [
+        pytest.param(
+            _helper_custom_loader_setup(initializer=initializer, members=members)
+            + _INSTANCE_EXEC_OVERRIDE,
+            root_files,
+            caller,
+            probes,
+            refused,
+            False,
+            id=f"row-67a-{property_kind}-{case}",
+        )
+        for property_kind, members in (
+            ("raising", _RAISING_LOADER_DICT),
+            ("stateful", _STATEFUL_LOADER_DICT),
+        )
+        for case, root_files, caller, initializer, probes, refused in (
+            ("query-only", {"probe_target.py": ""}, _DICT_CHECKED_QUERY_LOADER, "", 1, ()),
+            (
+                "class-entry",
+                {"probe_target.py": ""},
+                _DICT_CHECKED_EXEC_LOADER,
+                "",
+                1,
+                ("probe_target.py",),
+            ),
+            (
+                "instance-override",
+                {"probe_target.py": ""},
+                _DICT_CHECKED_EXEC_LOADER,
+                "        self.exec_module = types.MethodType(_override_exec_module, self)\n",
+                1,
+                ("probe_target.py",),
+            ),
+            ("no-target", {}, _DICT_CHECKED_EXEC_LOADER, "", 0, ()),
+            ("unused-html", {"html.py": ""}, _DICT_CHECKED_EXEC_LOADER, "", 1, ()),
+        )
+    ]
+    + [
+        pytest.param(
+            _METACLASS_LOADER_SETUP,
+            {"probe_target.py": ""},
+            _METACLASS_QUERY_LOADER,
+            1,
+            (),
+            True,
+            id="row-67a-metaclass-query-only",
+        )
+    ],
+)
+def test_loader_registration_does_not_execute_dict_descriptors(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    setup: str,
+    root_files: Mapping[str, str],
+    caller: str,
+    probes: int,
+    refused: Sequence[str],
+    ordinary_query: bool,
+) -> None:
+    """Row 67a: registration reads loader metadata without running Python descriptors."""
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path, monkeypatch, root_files, setup, caller
+    )
+    _helper_assert_ordinary_custom_query(outside, custom, ordinary_query)
+    items = [
+        f"{shown} would replace module 'probe_target' "
+        + f"({os.path.realpath(custom / 'probe_target.custom')})"
+        for shown in refused
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root, spy, items, probes, "only a root suspect must trigger the child probes"
+    )
+
+
+def _helper_assert_named_manual_loader_admission(
+    root: pathlib.Path,
+    spy: "MagicMock",
+    items: Sequence[str],
+    reason_names: Sequence[str],
+) -> None:
+    """Require a named attribution failure, or the ordinary no-probe-failure control."""
+    if not reason_names:
+        _helper_assert_manual_loader_admission(
+            root, spy, items, 1, "the root suspects must trigger the child probes"
+        )
+        return
+    with pytest.raises(exceptions.HiddenDependencyError) as caught:
+        admission.refuse_hidden_dependencies(root, ("manual_loader",), executor_core.POOL_CHILDREN)
+    assert spy.call_count == 1, "the root suspects must trigger the child probes"
+    reason = _probe_reason(spy)
+    assert reason is not None, "the observed entry must fail attribution"
+    for name in reason_names:
+        assert name.lower() in reason.lower(), reason
+    _assert_hidden_details(str(caught.value), items, reason)
+
+
+# An opaque keyword leaves the observed entry with no supported module target to recover.
+_OPAQUE_KEYWORD_MODULE_LOADER = _EXISTING_MODULE_LOADER.replace(
+    "exec_module(module)", "exec_module(target=module)"
+).replace("except ImportError:", "except (ImportError, TypeError):")
+
+
+@pytest.mark.parametrize(
+    ("caller", "reason_names", "refused"),
+    [
+        pytest.param(
+            _OPAQUE_KEYWORD_MODULE_LOADER,
+            ("CustomLoader", "exec_module", "target"),
+            (("probe_target.py", "probe_target"), ("html.py", "html")),
+            id="row-69a-opaque-target",
+        ),
+        pytest.param(_QUERY_ONLY_LOADER, (), (), id="row-69a-query-only"),
+        pytest.param(_EXEC_CALLABLE_QUERY_LOADER, (), (), id="row-69a-callable-retrieval"),
+        pytest.param(_UNRELATED_LOADER_ENTRY, (), (), id="row-69a-unrelated-get-filename"),
+    ],
+)
+def test_an_observed_entry_with_no_recoverable_target_fails(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    caller: str,
+    reason_names: Sequence[str],
+    refused: Sequence[tuple[str, str]],
+) -> None:
+    """Row 69a: an empty name-filtered served list cannot excuse an observed opaque target."""
+    html_location = _hidden_description("html")
+    setup = _helper_custom_loader_setup(
+        signature="self, **kwargs", binding='        module = kwargs["target"]\n'
+    )
+    root, _, custom = _helper_custom_loading_project(
+        tmp_path, monkeypatch, {"probe_target.py": "", "html.py": ""}, setup, caller
+    )
+    locations = {
+        "probe_target": os.path.realpath(custom / "probe_target.custom"),
+        "html": html_location,
+    }
+    items = [
+        f"{shown} would replace module '{name}' ({locations[name]})" for shown, name in refused
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_named_manual_loader_admission(root, spy, items, reason_names)
+
+
+# Another candidate's selected spec does not belong to an unselected call name.
+_OTHER_SPEC_UNSELECTED_LOADER = """\
+import importlib.util
+import types
+
+spec_t = importlib.util.find_spec("probe_target")
+module = types.ModuleType("probe_unselected")
+module.__spec__ = spec_t
+try:
+    spec_t.loader.exec_module(module)
+except ImportError:
+    pass
+"""
+
+# Starting the call name first must not conceal the other candidate's mismatched selected spec.
+_OTHER_SPEC_STARTED_LOADER = _OTHER_SPEC_UNSELECTED_LOADER.replace(
+    'module = types.ModuleType("probe_unselected")',
+    """\
+try:
+    import probe_other
+except ImportError:
+    pass
+module = types.ModuleType("probe_other")""",
+)
+
+
+@pytest.mark.parametrize(
+    ("loader", "reason_names", "refused"),
+    [
+        pytest.param(
+            _OTHER_SPEC_UNSELECTED_LOADER,
+            ("SourceFileLoader", "exec_module", "spec"),
+            ("probe_target", "probe_other"),
+            id="row-69b-unselected-call-name",
+        ),
+        pytest.param(
+            _OTHER_SPEC_STARTED_LOADER,
+            ("SourceFileLoader", "exec_module", "spec"),
+            ("probe_target", "probe_other"),
+            id="row-69b-started-call-name",
+        ),
+        pytest.param(_LEGACY_LOADER, (), ("probe_target",), id="row-69b-same-name-legacy-shim"),
+    ],
+)
+def test_another_candidates_spec_is_not_hidden_by_first_winner(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    loader: str,
+    reason_names: Sequence[str],
+    refused: Sequence[str],
+) -> None:
+    """Row 69b: mismatched selected specs fail even with no selections of the call's name."""
+    root = _hidden_project(tmp_path, monkeypatch, {"probe_target.py": "", "probe_other.py": ""})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manual_loader.py").write_text(loader)
+    for name in ("probe_target", "probe_other", "numpy", "joblib"):
+        (outside / f"{name}.py").write_text(
+            f'raise ImportError("this {name} cannot be imported")\n'
+        )
+    monkeypatch.setenv("PYTHONPATH", str(outside))
+    for folder in reversed(_ROOT_FIRST):
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    items = [
+        f"{name}.py would replace module '{name}' ({os.path.realpath(outside / f'{name}.py')})"
+        for name in refused
+    ]
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_named_manual_loader_admission(root, spy, items, reason_names)
+
+
+# A direct partial entry has no Python function to observe and no import-system load start.
+_PARTIAL_CUSTOM_LOADER_SETUP = (
+    _helper_custom_loader_setup(
+        initializer="        self.exec_module = functools.partial(_exec_custom_path, self.path)\n"
+    )
+    + """
+import functools
+
+
+def _exec_custom_path(path: str, module: types.ModuleType) -> None:
+    with open(path) as source:
+        code = compile(source.read(), path, "exec")
+    exec(code, module.__dict__)
+"""
+)
+
+# The partial caller records its caught clean failure and module removal outside the project.
+_PARTIAL_EXISTING_MODULE_LOADER = """\
+import os
+import sys
+import types
+
+spec = importlib.util.find_spec("probe_target")
+module = types.ModuleType("probe_target")
+module.__spec__ = spec
+sys.modules["probe_target"] = module
+caught_clean_failure = False
+try:
+    spec.loader.exec_module(module)
+except ImportError:
+    caught_clean_failure = True
+    sys.modules.pop("probe_target", None)
+with open(os.path.join(os.path.dirname(__file__), "partial-entry.log"), "a") as marker:
+    marker.write(f"{caught_clean_failure}:{'probe_target' not in sys.modules}\\n")
+LOADED = sys.modules.get("probe_target")
+"""
+
+
+@pytest.mark.parametrize(
+    ("caller", "ordinary_file", "ordinary_marker", "probe_marker"),
+    [
+        pytest.param(
+            _PARTIAL_EXISTING_MODULE_LOADER,
+            "probe_target.py",
+            ["False:False"],
+            ["True:True"],
+            id="row-71-direct-partial",
+        ),
+        pytest.param(_QUERY_ONLY_LOADER, None, [], [], id="row-71-query-only"),
+    ],
+)
+def test_a_direct_partial_entry_is_not_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: "MockerFixture",
+    caller: str,
+    ordinary_file: str | None,
+    ordinary_marker: Sequence[str],
+    probe_marker: Sequence[str],
+) -> None:
+    """Row 71, head only: direct partial execution is outside the Python-entry observer."""
+    root, outside, custom = _helper_custom_loading_project(
+        tmp_path, monkeypatch, {"probe_target.py": ""}, _PARTIAL_CUSTOM_LOADER_SETUP, caller
+    )
+    marker = outside / "partial-entry.log"
+    marker.write_text("")
+    _helper_assert_ordinary_manual_load(root, outside, custom, ordinary_file)
+    assert marker.read_text().splitlines() == ordinary_marker
+    marker.write_text("")
+    spy = mocker.spy(admission, "_probe_children")
+
+    _helper_assert_manual_loader_admission(
+        root, spy, (), 1, "the root suspect must trigger the child probes"
+    )
+    assert marker.read_text().splitlines() == probe_marker
+
+
 def test_a_namespace_that_gains_an_init_is_probed_again(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: "MockerFixture"
 ) -> None:
