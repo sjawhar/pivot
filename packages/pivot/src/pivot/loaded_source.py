@@ -1640,14 +1640,10 @@ def _claim_object(name: str, module: types.ModuleType, *, transfer: source_types
         if owner.executions == 0:
             owner = owner._replace(executions=1)
         reference = weakref.ref(module)
-        # A claim aliases a record only at its captured filename and resolved path.
-        aliases = {
-            key for key in (transfer.filename, transfer.path) if state.by_file.get(key) is transfer
-        }
+        # Repeated-run refusals need the captured filename, its absolute spelling and resolved path.
         owner = owner._replace(
             files=owner.files
-            | {transfer.filename, str(pathlib.Path(transfer.filename).absolute()), transfer.path}
-            | aliases,
+            | {transfer.filename, str(pathlib.Path(transfer.filename).absolute()), transfer.path},
             modules=owner.modules | {transfer.module},
             module=reference,
         )
@@ -1777,8 +1773,9 @@ _CLAIM_POLICIES = {
 # a visit always crosses. One step serves one slot; a larger share only rotates live items to the
 # tail while every module stays alive.
 _SERVICE_STEPS = 1
-# Steps a claim or a finished execution first spends on its owner's latest runs and markers, so
-# a module reloaded without prune releases what its new execution replaced.
+# Steps a claim or a finished execution first spends on its owner's latest runs and markers.
+# The newest group goes first, so many classes may defer a replaced generation's release until
+# a later claim, ordinary retirement or prune.
 _PRIORITY_STEPS = 16
 # Further priority steps a claim earns for each weak reference and marker it records.
 _EVIDENCE_STEPS = 4
