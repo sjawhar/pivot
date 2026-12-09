@@ -1,12 +1,122 @@
 from __future__ import annotations
 
+import contextvars
+import functools
+import importlib.abc
+import importlib.machinery
 import json
+import linecache
+import logging
+import sys
 import textwrap
+import threading
+import types
+from typing import TYPE_CHECKING, cast, override
 
 import pytest
+import rich.console
+import rich.pretty
+import rich.traceback
 
+from pivot import cli, display
+from pivot.cli import _terminal_values
 from tests.cli import probe_helpers, terminal_probe
 from tests.cli import test_cli_diagnostic_lifetime as diagnostic_lifetime
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Callable, Iterator, Sequence
+
+
+class _InterleavedRichFinders(list[object]):
+    on_iterate: Callable[[], None] | None = None
+
+    @override
+    def __iter__(self) -> Iterator[object]:
+        callback, self.on_iterate = self.on_iterate, None
+        if callback is not None:
+            callback()
+        return super().__iter__()
+
+
+class _PublishingRichLoader(importlib.abc.Loader):
+    @override
+    def exec_module(self, module: types.ModuleType) -> None:
+        sys.modules["rich.traceback"] = module
+
+
+class _HeldRichLoader(importlib.abc.Loader):
+    """Rich's own loader, chosen before installation and paused around publishing its module."""
+
+    def __init__(self, module: types.ModuleType, handler: logging.Handler) -> None:
+        self.module: types.ModuleType = module
+        self.handler: logging.Handler = handler
+        self.selected: threading.Event = threading.Event()
+        self.publish: threading.Event = threading.Event()
+        self.executing: threading.Event = threading.Event()
+        self.emitted: threading.Event = threading.Event()
+
+    @override
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType | None:
+        # Python holds rich.traceback's import lock here, before it publishes the module.
+        self.selected.set()
+        self.publish.wait(10)
+        return self.module
+
+    @override
+    def exec_module(self, module: types.ModuleType) -> None:
+        self.executing.set()
+        # Loader instrumentation that logs mid-import needs the terminal handler's lock.
+        if self.emitted.wait(10):
+            record = logging.makeLogRecord({"msg": "importer record"})
+            cli._handle_terminal_record(self.handler, record)
+
+
+class _HeldRichFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, loader: _HeldRichLoader) -> None:
+        self.loader: _HeldRichLoader = loader
+
+    @override
+    def find_spec(
+        self, fullname: str, path: Sequence[str] | None, target: types.ModuleType | None = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if fullname != "rich.traceback":
+            return None
+        return importlib.machinery.ModuleSpec(fullname, self.loader)
+
+
+class _EqualError(Exception):
+    @override
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _EqualError)
+
+    @override
+    def __hash__(self) -> int:
+        return hash(_EqualError)
+
+
+def _helper_rich_import_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_InterleavedRichFinders, types.ModuleType, type[rich.traceback.Traceback]]:
+    # Import machinery is the boundary: publish at exact finder updates, without thread timing.
+    finders = _InterleavedRichFinders(
+        finder
+        for finder in sys.meta_path
+        if not isinstance(finder, _terminal_values._RichTracebackImportHook)
+    )
+    monkeypatch.setattr(sys, "meta_path", finders)
+    monkeypatch.delitem(sys.modules, "rich.traceback")
+    tb_cls = type(
+        "InterleavedTraceback",
+        (rich.traceback.Traceback,),
+        {
+            name: vars(rich.traceback.Traceback)[name]
+            for name in _terminal_values._RICH_TRACEBACK_METHODS
+        },
+    )
+    module = types.ModuleType("rich.traceback")
+    setattr(module, "Traceback", tb_cls)  # noqa: B010 - construct an isolated imported module
+    return finders, module, tb_cls
 
 
 @pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
@@ -713,19 +823,22 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
 
         _run_mutations()
 
-        credential_logger = logging.getLogger('traceback-credentials')
-        credential_logger.propagate = False
-        credential_terminal = logging.StreamHandler(sys.stderr)
-        credential_file = logging.FileHandler('credential-raw.log', mode='w', encoding='utf-8')
-        for handler in (credential_terminal, credential_file):
-            handler.setFormatter(logging.Formatter('%(message)s'))
-        credential_logger.handlers[:] = [credential_terminal, credential_file]
-        credential_token = 'secret-url-token'
-        credential_url = 'https://user:' + credential_token + '@host/repo'
-        credential_logger.error('cred', exc_info=(ValueError, ValueError(credential_url), None))
-        credential_file.flush()
-        credential_file.close()
-        expected.append('cred\nValueError: https://***@host/repo\n')
+        def _run_credential():
+            credential_logger = logging.getLogger('traceback-credentials')
+            credential_logger.propagate = False
+            credential_terminal = logging.StreamHandler(sys.stderr)
+            credential_file = logging.FileHandler('credential-raw.log', mode='w', encoding='utf-8')
+            for handler in (credential_terminal, credential_file):
+                handler.setFormatter(logging.Formatter('%(message)s'))
+            credential_logger.handlers[:] = [credential_terminal, credential_file]
+            credential_token = 'secret-url-token'
+            credential_url = 'https://user:' + credential_token + '@host/repo'
+            credential_logger.error('cred', exc_info=(ValueError, ValueError(credential_url), None))
+            credential_file.flush()
+            credential_file.close()
+            expected.append('cred\nValueError: https://***@host/repo\n')
+
+        _run_credential()
 
         def _run_factory():
             class FactoryBase(logging.LogRecord):
@@ -991,10 +1104,17 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
                 )
                 if error is saved or error is group:
                     assert saved.calls == before_calls + 1
+                if (error is saved and trace is not None) or error is group:
+                    assert any(frame.name == 'function' + RAW
+                               for node in _helper_nodes(snapshot) for frame in node.stack), (
+                        'NESTED_RAW_SNAPSHOT_FRAME'
+                    )
                 for node in _helper_nodes(snapshot):
                     if any(frame.name == 'function' + RAW for frame in node.stack):
                         frame = next(f for f in node.stack if f.name == 'function' + RAW)
-                        assert frame.filename == filename and frame.locals['local'] == RAW
+                        assert frame.filename == filename and frame.locals['local'] == RAW, (
+                            'NESTED_RAW_SNAPSHOT_FRAME'
+                        )
                         assert (frame.lineno, frame.end_lineno, frame.colno, frame.end_colno) == positions
                 return ''.join(snapshot.format())
 
@@ -1142,8 +1262,10 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
         assert function.__code__.co_filename == filename and function.__code__.co_name == 'function' + RAW
         assert pathlib.Path(filename).read_text() == source
         assert ''.join(linecache.getlines(filename)) == source
-        assert filename in nested_text.getvalue() and 'note:' + RAW in nested_text.getvalue()
-        assert 'source\t\x1b\u202e' in nested_text.getvalue()
+        assert filename in nested_text.getvalue() and 'note:' + RAW in nested_text.getvalue(), (
+            'NESTED_RAW_SNAPSHOT_OUTPUT'
+        )
+        assert 'source\t\x1b\u202e' in nested_text.getvalue(), 'NESTED_RAW_SNAPSHOT_SOURCE'
         pathlib.Path('nested-raw.log').write_text(nested_text.getvalue())
         pathlib.Path('snapshots.json').write_text(json.dumps([
             'Traceback (most recent call last):\n',
@@ -1375,3 +1497,577 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
     assert embedded == terminal_probe.Capture(0, b"embedded snapshot state restored\n", b""), (
         embedded
     )
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_escapes_rich_traceback_renderers(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "rich-traceback-renderers",
+        r"""
+        import functools, io, json, linecache, logging, pathlib, sys
+        import rich.console, rich.traceback
+        from pivot import display
+
+        def _fixture_url():
+            secret_token = 'rich-secret-token'
+            return 'https://user:' + secret_token + '@host/repo'
+
+        hostile = RAW + ' ' + _fixture_url()
+        visible = display.safe_line(hostile)
+        controls = ('\r', '\t', '\x1b', '\u202e')
+
+        class CountedError(Exception):
+            def __init__(self, text):
+                super().__init__(text)
+                self.calls = 0
+
+            def __str__(self):
+                self.calls += 1
+                return self.args[0]
+
+        class Outside:
+            def __repr__(self):
+                return 'local:' + hostile
+
+        def _capture(function):
+            _rich_traceback_omit = True
+            try:
+                function()
+            except CountedError as error:
+                return error
+            raise AssertionError('Rich fixture did not raise')
+
+        files, functions = [], []
+
+        def _fixture(label, filename, name='fail', comment=''):
+            error = CountedError(label)
+            source = "def fail():\n    local = 'plain'\n    raise fixture_error" + comment + '\n'
+            target = pathlib.Path(filename).resolve()
+            target.write_text(source)
+            namespace = {'fixture_error': error}
+            exec(compile(source, str(target), 'exec'), namespace)
+            function = namespace['fail']
+            function.__code__ = function.__code__.replace(co_name=name)
+            captured = _capture(function)
+            files.append((target, source, linecache.getlines(str(target))))
+            functions.append((function, function.__code__))
+            return captured
+
+        def _module_fixture(label, filename, namespace):
+            # PEP 667 drops a write to a function's locals(); a module frame's locals are its namespace.
+            source = 'raise CountedError(' + repr(label) + ')\n'
+            target = pathlib.Path(filename).resolve()
+            target.write_text(source)
+            code = compile(source, str(target), 'exec')
+            captured = _capture(functools.partial(exec, code, namespace))
+            files.append((target, source, linecache.getlines(str(target))))
+            return captured
+
+        plain = _fixture('plain message', 'plain.py')
+        filename = str(pathlib.Path('existing-' + RAW + '\a\b\v\f.py').resolve())
+        syntax = SyntaxError('syntax-msg:' + hostile, (
+            filename, 1, 2, 'syntax-line:' + hostile + '\n'
+        ))
+        noted = CountedError('noted')
+        noted.add_note('note:' + hostile)
+        caused = CountedError('outer')
+        caused.__cause__ = CountedError('cause:' + hostile)
+        contextual = CountedError('context outer')
+        contextual.__context__ = CountedError('context:' + hostile)
+        grouped = ExceptionGroup('group:' + hostile, [
+            CountedError('child:' + hostile),
+            ExceptionGroup('nested group', [syntax]),
+        ])
+        composed = ValueError(display.compose('authored\nfield={field}', field=hostile))
+        composed.add_note(display.compose('authored note\nfield={field}', field=hostile))
+        cases = [
+            ('plain', plain, 'plain message'),
+            ('plain-syntax', SyntaxError('plain syntax', (
+                str(pathlib.Path('plain.py').resolve()), 1, 2, 'x = 1\n'
+            )), 'plain syntax'),
+            ('message', CountedError('message:' + hostile), 'message:' + visible),
+            ('filename', _fixture('filename', filename), display.safe_line(filename)),
+            ('function', _fixture('function', 'function.py', 'function' + RAW),
+             'function' + VISIBLE),
+            ('source', _fixture('source', 'source.py',
+                               comment='  # source\t\x1b\u202e ' + _fixture_url()),
+             '# source\\x09\\x1b\\u202e https://***@host/repo'),
+            ('locals', _module_fixture('locals', 'locals.py', {
+                'local': {'nested': [Outside()]}, 'local-key' + RAW: Outside(),
+                'CountedError': CountedError,
+            }), 'local:' + visible),
+            ('note', noted, 'note:' + visible),
+            ('cause', caused, 'cause:' + visible),
+            ('context', contextual, 'context:' + visible),
+            ('group', grouped, 'child:' + visible),
+            ('syntax', syntax, 'syntax-line:' + visible),
+            ('tuple', CountedError('tuple:' + hostile), 'tuple:' + visible),
+            ('composed', composed, 'authored\nfield=' + visible),
+        ]
+
+        def _errors(error):
+            yield error
+            if isinstance(error, BaseExceptionGroup):
+                for child in error.exceptions:
+                    yield from _errors(child)
+            if error.__cause__ is not None:
+                yield from _errors(error.__cause__)
+            elif error.__context__ is not None and not error.__suppress_context__:
+                yield from _errors(error.__context__)
+
+        def _stacks(trace):
+            for stack in trace.stacks:
+                yield stack
+                for child in stack.exceptions:
+                    yield from _stacks(child)
+
+        def _render_tb(tb):
+            output = io.StringIO()
+            rich.console.Console(file=output, color_system=None, width=240).print(tb)
+            return output.getvalue().rstrip('\n')
+
+        def _render(info):
+            counted = [error for error in _errors(info[1]) if isinstance(error, CountedError)]
+            calls = [error.calls for error in counted]
+            tb = rich.traceback.Traceback.from_exception(
+                *info, show_locals=True, width=240, code_width=220,
+                locals_max_string=1000, locals_max_length=100,
+            )
+            rendered = _render_tb(tb)
+            assert [error.calls for error in counted] == [count + 1 for count in calls], (
+                'RICH_SINGLE_EXCEPTION_CONVERSION'
+            )
+            return tb, rendered
+
+        def _assert_shown_snapshot(tb):
+            for stack in _stacks(tb.trace):
+                assert not any(char in stack.exc_type for char in ('\n', *controls))
+                for text in stack.notes:
+                    assert not any(char in text for char in controls)
+                    if label != 'composed':
+                        assert '\n' not in text
+                    assert 'rich-secret-token' not in text
+                assert not any(char in stack.exc_value for char in controls)
+                assert 'rich-secret-token' not in stack.exc_value
+                if label != 'composed':
+                    assert '\n' not in stack.exc_value, 'RICH_FIELD_NEWLINE'
+                if stack.syntax_error is not None:
+                    details = stack.syntax_error
+                    assert details.filename == filename or label == 'plain-syntax'
+                    assert not any(char in details.line + details.msg for char in ('\n', *controls))
+                for frame in stack.frames:
+                    assert not any(char in frame.name for char in ('\n', *controls))
+                    for key, node in (frame.locals or {}).items():
+                        assert not any(char in key for char in ('\n', *controls))
+                        tokens = ''.join(node.iter_tokens())
+                        assert not any(char in tokens for char in ('\n', *controls))
+                        assert 'rich-secret-token' not in tokens
+
+        expected, raw_expected, deferred = [], [], []
+        nested_text, memory_text = io.StringIO(), io.StringIO()
+        nested = logging.StreamHandler(nested_text)
+
+        class RichFormatter(logging.Formatter):
+            def __init__(self, terminal=False):
+                super().__init__()
+                self.terminal = terminal
+
+            def format(self, record):
+                metadata = record.msg['exc_info'] if isinstance(record.msg, dict) else record.exc_info
+                info = ((type(metadata), metadata, metadata.__traceback__)
+                        if isinstance(metadata, BaseException) else metadata)
+                assert info[1] is error and info[2] is original_trace
+                tb, rendered = _render(info)
+                if self.terminal:
+                    _assert_shown_snapshot(tb)
+                    assert not any(char in rendered for char in controls), 'RICH_RAW_CONTROL'
+                    assert 'rich-secret-token' not in rendered, 'RICH_URL_CREDENTIAL'
+                    assert fragment in rendered, (label, fragment, rendered)
+                    if label == 'syntax':
+                        assert display.safe_line(filename) in rendered, 'RICH_SYNTAX_FILENAME'
+                        assert 'syntax-msg:' + visible in rendered, 'RICH_SYNTAX_MESSAGE'
+                    if label == 'group':
+                        assert 'group:' + visible in rendered, 'RICH_GROUP_MESSAGE'
+                    if label == 'locals':
+                        assert 'local-key' + VISIBLE in rendered, 'RICH_LOCALS_KEY'
+                    if label.startswith('plain'):
+                        assert rendered == baseline, 'RICH_ASCII_LAYOUT'
+                    nested.handle(original)
+                    deferred.append((tb, rendered))
+                    expected.append(rendered + '\n')
+                else:
+                    assert rendered == baseline, 'RICH_NONTERMINAL_RAW_OUTPUT'
+                    if label == 'filename':
+                        assert any(frame.filename == filename
+                                   for stack in _stacks(tb.trace) for frame in stack.frames)
+                    if label == 'function':
+                        assert any(frame.name == 'function' + RAW
+                                   for stack in _stacks(tb.trace) for frame in stack.frames), (
+                            'NESTED_RAW_RICH_FRAME'
+                        )
+                    if label == 'syntax':
+                        assert tb.trace.stacks[0].syntax_error.line == 'syntax-line:' + hostile + '\n'
+                    if label == 'message':
+                        assert tb.trace.stacks[0].exc_value == 'message:' + hostile
+                return rendered
+
+        logger = logging.getLogger('rich-traceback-renderers')
+        logger.propagate = False
+        logger.setLevel(logging.WARNING)
+        terminal = logging.StreamHandler(sys.stderr)
+        written = logging.FileHandler('rich-raw.log', mode='w', encoding='utf-8')
+        memory = logging.StreamHandler(memory_text)
+        terminal.setFormatter(RichFormatter(terminal=True))
+        for handler in (written, memory, nested):
+            handler.setFormatter(RichFormatter())
+        logger.handlers[:] = [terminal, written, memory]
+        for label, error, fragment in cases:
+            original_trace = error.__traceback__
+            state = [(item, item.args, item.__traceback__, getattr(item, '__notes__', None),
+                      list(getattr(item, '__notes__', ())), item.__cause__, item.__context__)
+                     for item in _errors(error)]
+            info = (type(error), error, original_trace)
+            _baseline_tb, baseline = _render(info)
+            for route in ('record', 'dict-error', 'dict-tuple'):
+                message = label if route == 'record' else {
+                    'event': label, 'exc_info': error if route == 'dict-error' else info
+                }
+                original = logger.makeRecord(
+                    logger.name, logging.ERROR, 'logging.py', 1, message, (),
+                    info if route == 'record' else None,
+                )
+                before = original.__dict__.copy()
+                logger.handle(original)
+                assert original.__dict__ == before and original.msg is message, 'RICH_RAW_RECORD'
+                raw_expected.append(baseline + '\n')
+            for item, args, trace, notes, contents, cause, context in state:
+                assert item.args == args and item.__traceback__ is trace, 'RICH_RAW_EXCEPTION'
+                assert getattr(item, '__notes__', None) is notes
+                assert list(getattr(item, '__notes__', ())) == contents, 'RICH_RAW_NOTES'
+                assert item.__cause__ is cause and item.__context__ is context, 'RICH_RAW_CHAIN'
+        written.flush()
+        written.close()
+        raw = ''.join(raw_expected)
+        assert pathlib.Path('rich-raw.log').read_bytes() == raw.encode()
+        assert memory_text.getvalue() == nested_text.getvalue() == raw, 'NESTED_RAW_RICH_OUTPUT'
+        assert 'message:a\nb' in raw and '\x1b[31m' in raw and '\u202e' in raw, 'RICH_RAW_GUARD'
+        assert 'rich-secret-token' in raw, 'RICH_RAW_CREDENTIAL_GUARD'
+        for tb, rendered in deferred:
+            assert _render_tb(tb) == rendered, 'RICH_DEFERRED_RENDER_SCOPE'
+        for target, source, lines in files:
+            assert target.read_text() == source, 'RICH_RAW_SOURCE_FILE'
+            assert linecache.getlines(str(target)) is lines
+            assert ''.join(lines) == source, 'RICH_RAW_LINECACHE'
+        for function, code in functions:
+            assert function.__code__ is code, 'RICH_RAW_CODE'
+        assert syntax.filename == filename and syntax.msg == 'syntax-msg:' + hostile
+        assert syntax.text == 'syntax-line:' + hostile + '\n'
+        assert noted.__notes__ == ['note:' + hostile]
+        pathlib.Path('rich-expected.json').write_text(json.dumps(expected))
+        """,
+    )
+
+    result, stdout = diagnostic_lifetime._helper_invoke(probe, root, mode, path)
+    assert result.status == 0, result
+    expected = json.loads((root / "rich-expected.json").read_text())
+    assert result == terminal_probe.Capture(0, stdout, "".join(expected).encode()), result
+    assert b"--- Logging error ---" not in result.stderr, result
+    assert not any(control in result.stderr for control in (b"\r", b"\t", b"\x1b")), result
+    assert "\u202e".encode() not in result.stderr, result
+    assert b"rich-secret-token" not in result.stderr, result
+
+    embedded_root = probe_helpers.pipeline_project(
+        probe,
+        "embedded-rich-traceback",
+        """
+        import rich.traceback
+        """,
+    )
+    script = embedded_root / "embedded-rich-state.py"
+    script.write_text(
+        textwrap.dedent(
+            r"""
+            import contextlib, importlib.abc, importlib.machinery, io, sys
+            from pivot import cli
+
+            assert 'rich.traceback' not in sys.modules, 'RICH_EAGER_CLI_IMPORT'
+            assert not any(name == 'pygments' or name.startswith('pygments.')
+                           for name in sys.modules), 'RICH_EAGER_PYGMENTS_IMPORT'
+            names = ('extract', '__init__', '_render_stack', '_render_syntax_error')
+            native = []
+
+            class ObservingLoader(importlib.abc.Loader):
+                def __init__(self, loader):
+                    self.loader = loader
+
+                def create_module(self, spec):
+                    return self.loader.create_module(spec)
+
+                def exec_module(self, module):
+                    self.loader.exec_module(module)
+                    native.append((module.Traceback, tuple(vars(module.Traceback)[n] for n in names)))
+
+            class Observer(importlib.abc.MetaPathFinder):
+                def find_spec(self, fullname, path, target=None):
+                    if fullname != 'rich.traceback':
+                        return None
+                    spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+                    spec.loader = ObservingLoader(spec.loader)
+                    return spec
+
+            observer = Observer()
+            sys.meta_path.insert(0, observer)
+            before_path = sys.meta_path.copy()
+            def _invoke(args):
+                sys.argv = ['pivot', *args]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        cli.main()
+                    except SystemExit as error:
+                        assert error.code == 0, error
+
+            _invoke(['--help'])
+            assert sys.meta_path == before_path, 'RICH_UNUSED_IMPORT_HOOK_RESTORE'
+            assert 'rich.traceback' not in sys.modules, 'RICH_EAGER_HOOK_INSTALL'
+            assert not any(name == 'pygments' or name.startswith('pygments.')
+                           for name in sys.modules), 'RICH_EAGER_HOOK_PYGMENTS'
+            for iteration in range(2):
+                _invoke(['--quiet', 'list'])
+                assert sys.meta_path == before_path, 'RICH_EMBEDDED_IMPORT_HOOK_RESTORE'
+                assert len(native) == 1
+                tb_cls, previous = native[0]
+                assert sys.modules['rich.traceback'].Traceback is tb_cls
+                assert all(vars(tb_cls)[name] is method for name, method in zip(names, previous)), (
+                    'RICH_EMBEDDED_METHOD_RESTORE'
+                )
+            sys.meta_path.remove(observer)
+            print('embedded Rich state restored')
+            """
+        )
+    )
+    embedded = probe.run(
+        embedded_root,
+        str(script),
+        executable=probe.python,
+        extra_env={"PYTHONPATH": path} if path else None,
+    )
+    assert embedded == terminal_probe.Capture(0, b"embedded Rich state restored\n", b""), embedded
+
+
+def test_escape_rich_trace_supports_rich_13_5_schema() -> None:
+    raw = "a\nb\r\a\b\v\f\t\x1b\u202e"
+    frame = rich.traceback.Frame(
+        filename="source" + raw,
+        lineno=1,
+        name="function" + raw,
+        locals={"key" + raw: rich.pretty.Node(value_repr="value" + raw)},
+    )
+    syntax = types.SimpleNamespace(
+        offset=1, filename="source" + raw, lineno=1, msg="message" + raw, line="line" + raw + "\n"
+    )
+    stack = types.SimpleNamespace(
+        exc_type="Error" + raw,
+        exc_value="error" + raw,
+        syntax_error=syntax,
+        is_cause=False,
+        frames=[frame],
+    )
+    trace = rich.traceback.Trace(stacks=[cast("rich.traceback.Stack", cast("object", stack))])
+
+    _terminal_values._escape_rich_trace(trace, None)
+
+    assert not hasattr(stack, "notes") and not hasattr(stack, "exceptions")
+    assert not hasattr(syntax, "notes")
+    assert stack.exc_type == display.safe_line("Error" + raw)
+    assert stack.exc_value == display.safe_line("error" + raw)
+    assert syntax.msg == display.safe_line("message" + raw)
+    assert syntax.line == display.safe_line("line" + raw)
+    assert frame.filename == syntax.filename == "source" + raw
+    assert frame.name == display.safe_line("function" + raw)
+    assert frame.locals is not None
+    assert list(frame.locals) == [display.safe_line("key" + raw)]
+    assert "".join(frame.locals[display.safe_line("key" + raw)].iter_tokens()) == display.safe_line(
+        "value" + raw
+    )
+
+
+def test_escape_rich_trace_preserves_deduplicated_group_children() -> None:
+    raw = "a\nb\r\t\x1b\u202e"
+    composed_a = ValueError(display.compose("first\nline={v}", v=raw))
+    plain_b = TypeError("second")
+    groups = (
+        ExceptionGroup("group", [composed_a, composed_a, plain_b]),
+        ExceptionGroup("group", [ExceptionGroup("nested", [composed_a]), composed_a, plain_b]),
+        ExceptionGroup("group", [ExceptionGroup("nested", [composed_a, plain_b]), plain_b]),
+    )
+    for group in groups:
+        trace = rich.traceback.Traceback.extract(type(group), group, None)
+        _terminal_values._escape_rich_trace(trace, group)
+        console = rich.console.Console(color_system=None, width=240)
+        rendered = rich.traceback.Traceback(trace, width=240)
+        with console.capture() as capture:
+            console.print(rendered)
+        text = capture.get()
+
+        assert "TypeError: second" in text
+        assert "TypeError: first" not in text
+        assert "ValueError: first" in text
+        assert "line=" + display.safe_line(raw) in text
+        assert text.count("ValueError: first") == text.count("TypeError: second") == 1
+        child = trace.stacks[0].exceptions[0]
+        while child.stacks[0].is_group:
+            child = child.stacks[0].exceptions[0]
+        assert child.stacks[0].exc_value == "first\nline=" + display.safe_line(raw)
+
+
+def test_escape_rich_trace_skips_equal_group_children_like_rich() -> None:
+    raw = "a\nb\r\t\x1b\u202e"
+    group = ExceptionGroup(
+        "group",
+        [
+            _EqualError("first"),
+            _EqualError(display.compose("wrong\nline={v}", v=raw)),
+            TypeError("second"),
+        ],
+    )
+    trace = rich.traceback.Traceback.extract(type(group), group, None)
+    _terminal_values._escape_rich_trace(trace, group)
+    console = rich.console.Console(color_system=None, width=240)
+    with console.capture() as capture:
+        console.print(rich.traceback.Traceback(trace, width=240))
+    text = capture.get()
+
+    assert "TypeError: second" in text, text
+    assert "wrong" not in text, text
+    assert text.count("_EqualError: first") == 1, text
+
+
+def test_rich_stack_render_keeps_source_errors_out_of_frame_headers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = "a\nb\r\t\x1b\u202e"
+    extensionless = tmp_path / "extensionless"
+    extensionless.write_text("raise error\n")
+    # Cached source with no LF makes Rich's _guess_lexer() raise for an extensionless file.
+    cached = (11, None, ["raise error"], str(extensionless))
+    monkeypatch.setitem(linecache.cache, str(extensionless), cached)
+    second = tmp_path / ("second" + raw + ".py")
+    second.write_text("raise error\n")
+    stack = rich.traceback.Stack(
+        exc_type="ValueError",
+        exc_value="failed",
+        frames=[
+            rich.traceback.Frame(filename=str(extensionless), lineno=1, name="first"),
+            rich.traceback.Frame(filename=str(second), lineno=1, name="second"),
+        ],
+    )
+    tb = rich.traceback.Traceback(rich.traceback.Trace(stacks=[stack]), width=400)
+    render = _terminal_values._wrap_rich_render(
+        rich.traceback.Traceback._render_stack,
+        contextvars.ContextVar("source_error_terminal_snapshot", default=True),
+        _terminal_values._escape_rich_stack_renderables,
+    )
+    console = rich.console.Console(color_system=None, width=400)
+    with console.capture() as capture:
+        console.print(render(tb, stack))
+    lines = [line.rstrip() for line in capture.get().splitlines()]
+
+    assert lines[:3] == [f"{extensionless}:1 in first", "", "substring not found"], lines
+    assert f"{display.safe_line(str(second))}:1 in second" in lines, lines
+    assert not any(char in line for line in lines for char in ("\r", "\t", "\x1b", "\u202e"))
+
+
+def test_install_rich_traceback_hooks_waits_for_import_holding_rich_loader(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    finders, module, tb_cls = _helper_rich_import_boundary(monkeypatch)
+    # Python binds an imported submodule to its package; give the package its renderer back.
+    monkeypatch.setattr(rich, "traceback", rich.traceback)
+    saved = _terminal_values.snapshot_rich_traceback_state()
+    previous = {name: vars(tb_cls)[name] for name in _terminal_values._RICH_TRACEBACK_METHODS}
+    terminal_snapshot = contextvars.ContextVar("held_terminal_snapshot", default=False)
+    handler = cli._StderrHandler()
+    loader = _HeldRichLoader(module, handler)
+    finders.insert(0, _HeldRichFinder(loader))
+    importer = threading.Thread(
+        target=importlib.import_module, args=("rich.traceback",), daemon=True
+    )
+    installer = threading.Thread(
+        target=_terminal_values.install_rich_traceback_hooks,
+        args=(terminal_snapshot,),
+        daemon=True,
+    )
+    importer.start()
+    assert loader.selected.wait(10), "the import did not choose Rich's loader"
+    installer.start()
+    try:
+        installer.join(timeout=0.5)
+        assert installer.is_alive(), "installation returned while an import held Rich's loader"
+        assert not any(
+            isinstance(finder, _terminal_values._RichTracebackImportHook) for finder in finders
+        )
+        loader.publish.set()
+        assert loader.executing.wait(10), "the import did not publish rich.traceback"
+        record = logging.makeLogRecord({"msg": "terminal record during import"})
+        emitter = threading.Thread(
+            target=cli._handle_terminal_record, args=(handler, record), daemon=True
+        )
+        emitter.start()
+        emitter.join(timeout=10)
+        assert not emitter.is_alive(), "a terminal record waited for the import"
+        loader.emitted.set()
+        importer.join(timeout=10)
+        installer.join(timeout=10)
+        assert not importer.is_alive() and not installer.is_alive(), "import or install hung"
+
+        assert sys.modules["rich.traceback"] is module
+        assert tb_cls in _terminal_values._rich_traceback_originals
+        assert all(vars(tb_cls)[name] is not method for name, method in previous.items())
+        assert not any(
+            isinstance(finder, _terminal_values._RichTracebackImportHook) for finder in finders
+        )
+        assert capsys.readouterr().err == "terminal record during import\nimporter record\n"
+    finally:
+        loader.publish.set()
+        importer.join(timeout=30)
+        installer.join(timeout=30)
+        _terminal_values.restore_rich_traceback_state(saved)
+
+    assert all(vars(tb_cls)[name] is method for name, method in previous.items())
+    assert tb_cls not in _terminal_values._rich_traceback_originals
+
+
+def test_restore_rich_traceback_state_catches_interleaved_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finders, module, tb_cls = _helper_rich_import_boundary(monkeypatch)
+    saved = _terminal_values.snapshot_rich_traceback_state()
+    previous = {name: vars(tb_cls)[name] for name in _terminal_values._RICH_TRACEBACK_METHODS}
+    terminal_snapshot = contextvars.ContextVar("interleaved_terminal_snapshot", default=False)
+    try:
+        _terminal_values.install_rich_traceback_hooks(terminal_snapshot)
+        hook = next(
+            finder
+            for finder in finders
+            if isinstance(finder, _terminal_values._RichTracebackImportHook)
+        )
+        loader = _terminal_values._RichTracebackLoader(_PublishingRichLoader(), hook)
+        finders.on_iterate = functools.partial(loader.exec_module, module)
+
+        _terminal_values.restore_rich_traceback_state(saved)
+
+        assert sys.modules["rich.traceback"] is module
+        assert all(vars(tb_cls)[name] is method for name, method in previous.items())
+        assert tb_cls not in _terminal_values._rich_traceback_originals
+        assert not any(
+            isinstance(finder, _terminal_values._RichTracebackImportHook) for finder in finders
+        )
+    finally:
+        _terminal_values.restore_rich_traceback_state(saved)

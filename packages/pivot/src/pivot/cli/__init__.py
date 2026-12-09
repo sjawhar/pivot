@@ -529,6 +529,7 @@ def _install_log_hooks() -> None:
     initializer = traceback.TracebackException.__init__
     if getattr(initializer, "__globals__", None) is not globals():
         traceback.TracebackException.__init__ = _wrap_traceback_init(initializer)
+    _terminal_values.install_rich_traceback_hooks(_terminal_snapshot)
 
 
 @contextlib.contextmanager
@@ -561,6 +562,7 @@ def _plain_logs() -> Generator[None]:
     previous_get_message = logging.LogRecord.getMessage
     previous_format_message = logging.Formatter.formatMessage
     previous_snapshot = traceback.TracebackException.__init__
+    previous_rich = _terminal_values.snapshot_rich_traceback_state()
     _install_log_hooks()
     installed_get_message = logging.LogRecord.getMessage
     installed_format_message = logging.Formatter.formatMessage
@@ -582,6 +584,7 @@ def _plain_logs() -> Generator[None]:
             logging.Formatter.formatMessage = previous_format_message
         if traceback.TracebackException.__init__ is installed_snapshot:
             traceback.TracebackException.__init__ = previous_snapshot
+        _terminal_values.restore_rich_traceback_state(previous_rich)
         added = dict[int, logging.Handler]()
         for logger in _loggers():
             added.update(

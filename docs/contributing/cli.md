@@ -295,13 +295,16 @@ before the formatter adds its layout, not the formatter's entire output.
 Dictionary interpolation results (including `%c`) escape controls, and native traceback
 snapshots also redact URL credentials.
 
-Structured `exc_info` retains real exception objects and exception tuples. Newly captured native
-`traceback.TracebackException` snapshots escape messages, source fields, locals and notes while
-preserving positions, chains, syntax details and groups. This boundary covers native traceback
-renderers, not arbitrary manual traversal of traceback frames. Direct exception display in
-ordinary extra fields still uses escaped conversions. Nested nonterminal emissions capture raw
-snapshots. The snapshot hook is restored after embedded invocations; the console entry point
-keeps it installed through process shutdown.
+Structured `exc_info` retains real exception objects and exception tuples. During terminal
+formatting, native `traceback.TracebackException` snapshots and `rich.traceback.Traceback`
+renders escape messages, source fields, locals and notes while preserving positions, chains,
+syntax details and groups. Rich protection installs lazily, without loading its renderer at CLI
+startup. Both boundaries look up source using raw filenames before escaping displayed text,
+and use captured exception text without converting the exception a second time. Nested
+nonterminal emissions keep raw snapshots and renders. Embedded invocations restore the
+snapshot methods and import hooks they found; the console entry point keeps protection through
+process shutdown. Arbitrary manual traversal of raw frames remains outside these renderer
+boundaries. Direct exception display in ordinary extra fields still uses escaped conversions.
 
 ### JSON Output
 
