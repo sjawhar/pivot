@@ -106,10 +106,11 @@ _standalone_invocation = contextvars.ContextVar("standalone_invocation", default
 # Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
 # nested inside that one finds it unset and restores what it found, as an embedder's call does.
 _console_call = contextvars.ContextVar("console_call", default=False)
-# The handler whose ``StreamHandler.emit`` hook runs and whose text has not yet come through the
-# ``Handler.format`` hook in that call, so that no text is treated twice.
-_unformatted_emit: contextvars.ContextVar[logging.Handler | None] = contextvars.ContextVar(
-    "unformatted_emit", default=None
+# The text the ``Handler.format`` hook last returned in this context, with its handler. The
+# ``StreamHandler.emit`` hook leaves alone only that same string, returned unchanged, so no text
+# is treated twice and no text added after the hook goes untreated.
+_formatted_text: contextvars.ContextVar[tuple[logging.Handler, str] | None] = (
+    contextvars.ContextVar("formatted_text", default=None)
 )
 # The call of a subclass's own ``emit`` that a collector stands in for (``_emit_collected``).
 _collected_emission: contextvars.ContextVar[_CollectedEmission | None] = contextvars.ContextVar(
@@ -245,18 +246,21 @@ def _loggers() -> list[logging.Logger]:
     ]
 
 
+def _collection_for(handler: logging.Handler) -> _CollectedEmission | None:
+    """The active collection for this handler, if any."""
+    active = _collected_emission.get()
+    return active if active is not None and active.handler is handler else None
+
+
 def _process_stream(handler: logging.Handler) -> TextIO | None:
     """The stream of a ``StreamHandler`` when it is the process's stdout or stderr, read once at
     this call; None for any other handler or stream. While a collector stands in for the stream
     of a subclass's own ``emit``, the stream that call read at its start."""
     if not isinstance(handler, logging.StreamHandler):
         return None
-    active = _collected_emission.get()
-    stream = (
-        active.stream
-        if active is not None and active.handler is handler
-        else cast("logging.StreamHandler[TextIO]", handler).stream
-    )
+    stream_handler = cast("logging.StreamHandler[TextIO]", handler)
+    active = _collection_for(stream_handler)
+    stream = active.stream if active is not None else stream_handler.stream
     return (
         stream
         if stream is sys.stderr
@@ -273,13 +277,12 @@ def _handler_text(
     """The text ``handler`` writes for ``record``, decided at this call in spec Decision 6's order:
     a stream other than the process's stdout or stderr keeps logging's own behaviour; a native
     formatter's line is the native path's; a custom formatter's text is escaped whole on a
-    terminal and kept as written elsewhere. ``text`` is the text a subclass's own ``format``
-    returned without ``logging.Handler.format``, which takes the custom rule. Inside a collected
-    call of a subclass's own ``emit``, the text stays as the formatter wrote it: the collector
-    escapes the whole call once."""
+    terminal and kept as written elsewhere. ``text`` is a subclass's own ``format`` result,
+    unless it returned ``logging.Handler.format``'s text unchanged, and takes the custom rule.
+    Inside a collected call of a subclass's own ``emit``, the text stays as the formatter wrote
+    it: the collector escapes the whole call once."""
     stream = _process_stream(handler)
-    active = _collected_emission.get()
-    collected = active is not None and active.handler is handler
+    collected = _collection_for(handler) is not None
     if text is None:
         # logging's own Handler.format: the handler's formatter, else logging's default one
         formatter = handler.formatter or cast(
@@ -303,33 +306,32 @@ def _handler_text(
 
 
 def _format_record(self: logging.Handler, record: logging.LogRecord) -> str:
-    """``logging.Handler.format`` at the output boundary (``_handler_text``). The text it
-    returns has been treated, so the ``emit`` running on this handler leaves it alone."""
-    if _unformatted_emit.get() is self:
-        _unformatted_emit.set(None)
-    return _handler_text(self, record)
+    """Record the treated text so ``emit`` can recognize an unchanged passthrough."""
+    result = _handler_text(self, record)
+    _formatted_text.set((self, result))
+    return result
 
 
 def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord) -> None:
     """``logging.StreamHandler.emit``: one write of the text and the terminator, then a flush;
-    a RecursionError goes on and any other error goes to ``handleError``. A text that a
-    subclass's own ``format`` returned without ``logging.Handler.format`` takes the custom
-    formatter's rule; the terminator is the handler's own and is never escaped."""
-    token = _unformatted_emit.set(self)
+    a RecursionError goes on and any other error goes to ``handleError``. A subclass's own
+    ``format`` result takes the custom formatter's rule unless it returns the base hook's text
+    unchanged; the terminator is the handler's own and is never escaped."""
+    token = _formatted_text.set(None)
     try:
-        try:
-            text = self.format(record)
-            if _unformatted_emit.get() is self:
-                text = _handler_text(self, record, text)
-            stream = self.stream
-            stream.write(text + self.terminator)
-            self.flush()
-        except RecursionError:  # StreamHandler.emit lets it propagate (issue 36272)
-            raise
-        except Exception:  # what StreamHandler.emit reports
-            self.handleError(record)
+        text = self.format(record)
+        recorded = _formatted_text.get()
+        if not (recorded is not None and recorded[0] is self and recorded[1] is text):
+            text = _handler_text(self, record, text)
+        stream = self.stream
+        stream.write(text + self.terminator)
+        self.flush()
+    except RecursionError:  # StreamHandler.emit lets it propagate (issue 36272)
+        raise
+    except Exception:  # what StreamHandler.emit reports
+        self.handleError(record)
     finally:
-        _unformatted_emit.reset(token)
+        _formatted_text.reset(token)
 
 
 class _StreamCollector:
@@ -361,6 +363,8 @@ class _StreamCollector:
     def finish(self) -> None:
         """Write everything collected through ``display.escape_control``, keeping one final line
         feed raw, and flush the stream."""
+        if not self._parts:
+            return
         text = "".join(self._parts)
         body = text.removesuffix("\n")
         self._stream.write(display.escape_control(body) + text[len(body) :])
@@ -384,10 +388,49 @@ def _collector_stream(handler: logging.StreamHandler[TextIO]) -> TextIO | _Strea
     """``stream`` of the class ``_emit_collected`` gives a handler whose stream is not shadowed
     by ``__dict__``: the collector inside that call, and the handler class's own stream in any
     other thread."""
-    active = _collected_emission.get()
-    if active is not None and active.handler is handler:
+    active = _collection_for(handler)
+    if active is not None:
         return active.collector
     return cast("logging.StreamHandler[TextIO]", super(type(handler), handler)).stream
+
+
+@contextlib.contextmanager
+def _swap_handler_class(handler: logging.StreamHandler[TextIO]) -> Generator[None]:
+    """Override a stream descriptor without changing the handler's instance attributes."""
+    original_class = type(handler)
+    handler.__class__ = type(
+        original_class.__name__,
+        (original_class,),
+        {
+            "__slots__": (),
+            "__qualname__": original_class.__qualname__,
+            "__module__": original_class.__module__,
+            "stream": property(_collector_stream),
+        },
+    )
+    try:
+        yield
+    finally:
+        handler.__class__ = original_class
+
+
+@contextlib.contextmanager
+def _swap_stream_attribute(
+    handler: logging.StreamHandler[TextIO], collector: _StreamCollector
+) -> Generator[None]:
+    """Restore the original stream attribute unless the subclass replaced it during emit."""
+    fields = vars(handler)
+    had_stream = "stream" in fields
+    previous_stream = fields.get("stream")
+    fields["stream"] = collector
+    try:
+        yield
+    finally:
+        if fields.get("stream") is collector:
+            if had_stream:
+                fields["stream"] = previous_stream
+            else:
+                del fields["stream"]
 
 
 def _emit_collected(
@@ -399,44 +442,33 @@ def _emit_collected(
     contents of its ``__dict__`` and its class are as they were after the call."""
     collector = _StreamCollector(stream)
     token = _collected_emission.set(_CollectedEmission(handler, stream, collector))
-    original_class = type(handler)
-    descriptor = next(
-        (vars(base)["stream"] for base in original_class.__mro__ if "stream" in vars(base)), None
+    descriptor = inspect.getattr_static(type(handler), "stream", None)
+    swap = (
+        _swap_handler_class(handler)
+        if inspect.isdatadescriptor(descriptor)
+        else _swap_stream_attribute(handler, collector)
     )
-    fields = vars(handler)
-    had_stream = "stream" in fields
-    previous_stream = fields.get("stream")
-    # A property or a slot is not shadowed by __dict__: for this call, a class that differs from
-    # the handler's own only in ``stream`` and keeps its names, which no __dict__ key changes.
-    swap_class = inspect.isdatadescriptor(descriptor)
+    emit_failed = False
     try:
-        if swap_class:
-            handler.__class__ = type(
-                original_class.__name__,
-                (original_class,),
-                {
-                    "__slots__": (),
-                    "__qualname__": original_class.__qualname__,
-                    "__module__": original_class.__module__,
-                    "stream": property(_collector_stream),
-                },
-            )
-        else:
-            fields["stream"] = collector
-        try:
-            handler.emit(record)
-        finally:
-            if swap_class:
-                handler.__class__ = original_class
-            elif vars(handler).get("stream") is collector:
-                # A stream the subclass set during the call stays
-                if had_stream:
-                    vars(handler)["stream"] = previous_stream
-                else:
-                    del vars(handler)["stream"]
+        with swap:
+            try:
+                handler.emit(record)
+            except BaseException:
+                emit_failed = True
+                raise
     finally:
         _collected_emission.reset(token)
-        collector.finish()
+        try:
+            collector.finish()
+        except RecursionError:
+            raise
+        except Exception:
+            if emit_failed:
+                # Preserve the exception already raised by emit, even if its error hook fails.
+                with contextlib.suppress(Exception):
+                    handler.handleError(record)
+            else:
+                handler.handleError(record)
 
 
 def _handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
@@ -584,29 +616,28 @@ def _format_stack(stack: traceback.StackSummary, outside: tuple[str, ...], *fiel
     return ("Stack (most recent call last):\n" + "".join(stack.format())).removesuffix("\n")
 
 
+_LOG_HOOKS: tuple[tuple[type[object], str, object], ...] = (
+    (logging.Handler, "handle", _handle_record),
+    (logging.Handler, "format", _format_record),
+    (logging.StreamHandler, "emit", _emit_record),
+    (logging.Logger, "findCaller", _find_caller),
+    (logging.Handler, "handleError", _handle_logging_error),
+)
+
+
 def _install_log_hooks() -> None:
     """Install output-boundary hooks, preserving host callers and error hooks."""
-    if getattr(logging.Handler.handle, "__globals__", None) is vars(logging):
-        logging.Handler.handle = _handle_record  # pyright: ignore[reportAttributeAccessIssue] - Python 3.13 filters can return a LogRecord
-    if getattr(logging.Handler.format, "__globals__", None) is vars(logging):
-        logging.Handler.format = _format_record
-    if getattr(vars(logging.StreamHandler)["emit"], "__globals__", None) is vars(logging):
-        logging.StreamHandler.emit = _emit_record
-    # A custom finder owns caller selection and supplies opaque stack text.
-    if getattr(logging.Logger.findCaller, "__globals__", None) is vars(logging):
-        logging.Logger.findCaller = _find_caller
-    # Subclass overrides remain in control, including any delegation to the base method.
-    if getattr(logging.Handler.handleError, "__globals__", None) is vars(logging):
-        logging.Handler.handleError = _handle_logging_error
+    for owner, name, hook in _LOG_HOOKS:
+        if getattr(vars(owner)[name], "__globals__", None) is vars(logging):
+            setattr(owner, name, hook)
 
 
 @contextlib.contextmanager
 def _plain_logs() -> Generator[None]:
-    """Protect terminal handlers in every thread and restore an embedder's logging state.
+    """Protect handlers on the process's stdout or stderr and restore an embedder's logging state.
 
-    The ``Handler.handle``, ``Handler.format`` and ``StreamHandler.emit`` hooks escape a
-    record's text at the output boundary, for each ``StreamHandler`` on the process's stdout or
-    stderr and ``lastResort``, including
+    The ``Handler.handle``, ``Handler.format`` and ``StreamHandler.emit`` hooks treat a
+    record's text at the output boundary for those streams, including ``lastResort`` and
     handlers added during the invocation; other transports keep logging's own behaviour.
     Native findCaller captures stack provenance before flattening. Python's default error
     reports escape outside text on stderr; custom error handlers keep their behavior. Only
@@ -626,25 +657,16 @@ def _plain_logs() -> Generator[None]:
         for reference in references.copy()
         if (handler := reference()) is not None
     }
-    previous_handle = logging.Handler.handle
-    previous_format = logging.Handler.format
-    previous_emit = vars(logging.StreamHandler)["emit"]
-    previous_caller = logging.Logger.findCaller
-    previous_error = logging.Handler.handleError
+    previous_hooks = list[object]()
+    for owner, name, _hook in _LOG_HOOKS:
+        previous_hooks.append(vars(owner)[name])
     _install_log_hooks()
     try:
         yield
     finally:
-        if logging.Handler.handle is _handle_record:
-            logging.Handler.handle = previous_handle
-        if logging.Handler.format is _format_record:
-            logging.Handler.format = previous_format
-        if vars(logging.StreamHandler)["emit"] is _emit_record:
-            logging.StreamHandler.emit = previous_emit
-        if logging.Logger.findCaller is _find_caller:
-            logging.Logger.findCaller = previous_caller
-        if logging.Handler.handleError is _handle_logging_error:
-            logging.Handler.handleError = previous_error
+        for (owner, name, hook), previous in zip(_LOG_HOOKS, previous_hooks, strict=True):
+            if vars(owner)[name] is hook:
+                setattr(owner, name, previous)
         added = dict[int, logging.Handler]()
         for logger in _loggers():
             added.update(

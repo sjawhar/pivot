@@ -25,6 +25,20 @@ def _helper_invoke(
     )
 
 
+def _helper_invoke_on_terminal(
+    probe: terminal_probe.Probe, root: pathlib.Path, mode: str, click_path: str
+) -> tuple[terminal_probe.Capture, bytes]:
+    env = {"PYTHONPATH": click_path} if click_path else None
+    if mode == "ordinary":
+        return probe.run(root, "--quiet", "list", extra_env=env, terminal=True), b""
+    return (
+        terminal_probe.completion_capture(
+            probe, root, mode, ("checkout",), "p/", env, terminal=True
+        ),
+        terminal_probe.protocol_bytes(mode, ("p/produce",)),
+    )
+
+
 def test_ordinary_root_composed_log_keeps_layout_once(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
@@ -1012,18 +1026,8 @@ def test_terminal_handler_escapes_structured_dict_formatter_output(
     probe = terminal_probe_driver
     _version, path = completion_click_path
     root = _helper_structured_project(probe)
-    env = {"PYTHONPATH": path} if path else {}
-    if mode == "ordinary":
-        result = probe.run(root, "--quiet", "list", terminal=True, extra_env=env)
-        stdout = b""
-    else:
-        env.update(
-            _PIVOT_COMPLETE=f"{mode}_complete",
-            COMP_WORDS="pivot checkout p/",
-            COMP_CWORD="p/" if mode == "fish" else "2",
-        )
-        result = probe.run(root, terminal=True, extra_env=env)
-        stdout = terminal_probe.protocol_bytes(mode, ("p/produce",))
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
 
     expected = (
         f"event=hello count=1 path=plain.txt\nevent=hello count=2 path={cases.VISIBLE_FRAGMENT}\n"

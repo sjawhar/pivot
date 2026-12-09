@@ -40,8 +40,9 @@ All commands support:
 
 **Output.** Three rules hold for every command:
 
-- **URL credentials are hidden.** Any URL Pivot prints — an import's repository URL, a remote
-  cache URL, a URL in a warning, a log line or an error — shows `***` in place of its user-info:
+- **URL credentials are hidden, with logging exceptions below.** URLs Pivot prints — an import's
+  repository URL, a remote cache URL, a URL in a warning, its own log lines, native
+  `logging.Formatter` output or an error — show `***` in place of their user-info:
   `https://user:token@host/repo.git` prints as `https://***@host/repo.git`. So does a URL in a
   stage's reason or an error text in `--json` and `--jsonl` output, in the reason `pivot list`
   and `pivot params` give a mapped stage not yet expanded, in the
@@ -65,6 +66,9 @@ All commands support:
   source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
   or a control character, and as written otherwise:
   `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
+  A custom log formatter's output keeps URL credentials as written. So does the collected
+  terminal output of a `StreamHandler` subclass with its own `emit`, even with a native
+  formatter; on a pipe, that subclass's native formatter hides credentials as usual.
 - **Control characters are escaped in plain text output.** Every text Pivot did not write itself
   — a file name or path, a command-line argument, a value read from a file (a `.pvt` file, a lock
   file, `.pivot/config.yaml`, `params.yaml`, a remote listing), or a library's error, log or
@@ -81,19 +85,29 @@ All commands support:
   controls and markup through its own renderer).
   The invoked executable's name is escaped in usage, help and `Try '... --help'` hints too.
   Its actual name, command-line arguments and generated shell completion source stay unchanged.
-  A log line that a stream handler writes to the process's standard output or standard error is
-  escaped as it is written, and the record and its values stay unchanged. With a standard
-  `logging.Formatter` (or Pivot's own), each outside field is escaped and the handler keeps its
-  own format, prefixes and layout, on a terminal and a pipe alike. A custom formatter's text has
-  every control character escaped on a terminal, its own colours, tabs and line breaks included,
-  and prints as written on a pipe or a redirected file. This covers every stream handler on those
-  streams and Python's `lastResort` handler.
+  Stream handlers on the process's standard output or standard error, including Python's
+  `lastResort` handler, follow the rules below without changing the record or its values.
+  With a native `logging.Formatter` (or Pivot's own), each outside field is escaped and the
+  handler keeps its own format, prefixes and layout, on a terminal and a pipe alike.
+  A custom formatter's text has every control character escaped on a terminal, its own colours,
+  tabs and line breaks included, and prints as written on a pipe or a redirected file.
+  The handler's terminator stays as written.
+  For a `StreamHandler` subclass with its own `emit`, Pivot collects writes to the handler's
+  `stream` on a terminal and emits the combined text when `emit` returns or raises. Every control
+  character is escaped except one final line feed. This escapes even a native formatter's own
+  tabs and colours, delays output until the call ends, and escapes a terminator tab written by
+  `super().emit`. URL credentials in this collected terminal output stay as written; on a pipe,
+  the native formatter hides them. On a pipe or a redirected file, writes appear immediately
+  and formatting follows the native or custom rule above. Writes to another stream object,
+  such as directly to `sys.__stderr__`, are outside this rule.
+  `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.
   Opaque stack strings and cached exception text are escaped as outside text.
   The console command protects logs and warnings through process exit.
   Embedded invocations restore the caller's diagnostic hooks, log handlers and levels.
-  Nonterminal log handlers and raw stage stdout and stderr keep the original values.
+  File, queue, socket and in-memory handlers on other streams, and raw stage stdout and stderr,
+  keep the original values.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -1699,11 +1713,13 @@ ESC and Unicode layout controls — is returned verbatim.
 
 Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
 shell code, not display lines. Their source and command identities stay unchanged.
-During completion, warnings and logs on standard error or standard output use plain-CLI escaping
-in every thread. Terminal handlers keep their own formats, with the same escape as other commands.
+During completion, warnings and logs on standard error or standard output use the same plain-CLI
+rules in every thread. Stream handlers on these streams follow the native-formatter,
+custom-formatter and own-`emit` rules above, including their terminal-versus-pipe differences.
 The console command keeps this protection through process exit.
 Embedded calls restore the previous diagnostic hooks, handler registrations and logger levels,
-including on failure. Nonterminal handlers keep their own formats and raw text.
+including on failure. File, queue, socket and in-memory handlers on other streams keep their
+own formats and raw text.
 
 ---
 

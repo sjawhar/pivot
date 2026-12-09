@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 import termios
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast, final
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, final
 
 # The standalone probe imports test data, never the checkout's src/pivot package.
 if __package__ in (None, ""):
@@ -79,7 +79,8 @@ def capture(
     cwd: pathlib.Path,
     env: Mapping[str, str],
     *,
-    terminal: bool | Literal["stderr"] = False,
+    terminal: bool = False,
+    stdout_pipe: bool = False,
     answer: bytes | None = None,
 ) -> Capture:
     """Read an ordinary child's descriptors to EOF, then wait for its normal exit."""
@@ -94,10 +95,10 @@ def capture(
         )
         stdout, stderr = child.communicate(answer)
         return Capture(child.returncode, stdout, stderr)
-    out_master, out_slave = os.pipe() if terminal == "stderr" else pty.openpty()
+    out_master, out_slave = os.pipe() if stdout_pipe else pty.openpty()
     err_master, err_slave = pty.openpty()
     winsize = struct.pack("HHHH", 24, 120, 0, 0)
-    if terminal is True:
+    if not stdout_pipe:
         fcntl.ioctl(out_slave, termios.TIOCSWINSZ, winsize)
     fcntl.ioctl(err_slave, termios.TIOCSWINSZ, winsize)
     attributes = termios.tcgetattr(err_slave)
@@ -194,14 +195,17 @@ class Probe:
         self,
         root: pathlib.Path,
         *argv: str,
-        terminal: bool | Literal["stderr"] = False,
+        terminal: bool = False,
+        stdout_pipe: bool = False,
         answer: bytes | None = None,
         extra_env: Mapping[str, str] | None = None,
         executable: str | None = None,
     ) -> Capture:
         env = self.env | (dict(extra_env) if extra_env is not None else {})
         command = [self.pivot if executable is None else executable, *argv]
-        result = capture(command, root, env, terminal=terminal, answer=answer)
+        result = capture(
+            command, root, env, terminal=terminal, stdout_pipe=stdout_pipe, answer=answer
+        )
         index = len(self.commands)
         for stream, data in (("stdout", result.stdout), ("stderr", result.stderr)):
             (self.work / f"{index:04d}-{stream}.bin").write_bytes(data)
@@ -210,13 +214,14 @@ class Probe:
                 "argv": command,
                 "cwd": str(root),
                 "terminal": terminal,
+                "stdout_pipe": stdout_pipe,
                 "status": result.status,
                 "stdout_base64": base64.b64encode(result.stdout).decode("ascii"),
                 "stderr_base64": base64.b64encode(result.stderr).decode("ascii"),
             }
         )
         self._save()
-        if terminal == "stderr":
+        if terminal and stdout_pipe:
             return Capture(result.status, result.stdout, result.stderr.replace(b"\r\n", b"\n"))
         return result.normalized() if terminal else result
 
@@ -435,6 +440,8 @@ def completion_capture(
     words: tuple[str, ...],
     incomplete: str,
     extra_env: Mapping[str, str] | None = None,
+    *,
+    terminal: bool = False,
 ) -> Capture:
     args = ("pivot", *words, incomplete)
     # Fish passes the current token as typed (`commandline -t`), quoted as COMP_WORDS is.
@@ -446,7 +453,7 @@ def completion_capture(
     }
     if extra_env is not None:
         env.update(extra_env)
-    return probe.run(root, extra_env=env)
+    return probe.run(root, extra_env=env, terminal=terminal)
 
 
 def protocol_bytes(

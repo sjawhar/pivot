@@ -419,9 +419,10 @@ def _composed_text(value: object) -> _Message | None:
 
 # A printf conversion of ``str % args``: an optional mapping key, the flags, width, precision and
 # length modifier, and the conversion type
-_PERCENT = re.compile(
+PERCENT_CONVERSION = re.compile(
     r"%(?:\((?P<key>[^)]*)\))?"
-    + r"(?P<spec>[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d*))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
+    + r"(?P<spec>(?P<flags>[#0\- +]*)(?P<width>\*|\d*)"
+    + r"(?P<precision>\.(?:\*|\d*))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
 )
 
 
@@ -437,39 +438,32 @@ def percent_message(template: str, args: object) -> str:
     outside text, escaped, otherwise. An argument the template does not fit raises as ``%``
     raises.
     """
+    composed = isinstance(template, _Message)
     positional = cast("tuple[object, ...]", args) if isinstance(args, tuple) else (args,)
     values_to_check = (
         cast("collections.abc.Mapping[object, object]", args).values()
         if isinstance(args, collections.abc.Mapping)
         else positional
     )
-    if not isinstance(template, _Message) and all(
-        _composed_text(value) is None for value in values_to_check
+    if (not composed and all(_composed_text(value) is None for value in values_to_check)) or (
+        "%" in PERCENT_CONVERSION.sub("", template)
     ):
+        # Let Python handle syntax this parser does not read, converting each value once.
         text = template % args
         return _Message(text, escape_control(text))
-    matches = list(_PERCENT.finditer(template))
-    position = 0
-    for match in matches:
-        if "%" in template[position : match.start()]:
-            # Let Python handle syntax this parser does not read, converting each value once.
-            text = template % args
-            return _Message(text, escape_control(text))
-        position = match.end()
-    if "%" in template[position:]:
-        text = template % args
-        return _Message(text, escape_control(text))
-    source = template.terminal if isinstance(template, _Message) else template
+    source = template.terminal if composed else template
     index = 0
     text_parts = list[str]()
     shown = list[str]()
     position = 0
     shown_position = 0
-    for match, shown_match in zip(matches, _PERCENT.finditer(source), strict=True):
+    for match, shown_match in zip(
+        PERCENT_CONVERSION.finditer(template), PERCENT_CONVERSION.finditer(source), strict=True
+    ):
         literal = template[position : match.start()]
         shown_literal = source[shown_position : shown_match.start()]
         text_parts.append(literal)
-        shown.append(shown_literal if isinstance(template, _Message) else escape_control(literal))
+        shown.append(shown_literal if composed else escape_control(literal))
         position = match.end()
         shown_position = shown_match.end()
         spec = "%" + match["spec"]
@@ -500,9 +494,7 @@ def percent_message(template: str, args: object) -> str:
         raise TypeError("not all arguments converted during string formatting")
     tail = template[position:]
     text_parts.append(tail)
-    shown.append(
-        source[shown_position:] if isinstance(template, _Message) else escape_control(tail)
-    )
+    shown.append(source[shown_position:] if composed else escape_control(tail))
     return _Message("".join(text_parts), "".join(shown))
 
 

@@ -45,13 +45,6 @@ _STYLE_METHODS: dict[type[object], dict[str, str]] = {
 }
 # Pivot's _SafeFormatter defines these two itself and inherits the rest from logging.
 _SAFE_METHODS = ("format", "formatException")
-# A printf conversion of a record format: an optional field name, the flags, width, precision
-# and length modifier, and the conversion type; or ``%%``.
-_PERCENT = re.compile(
-    r"%(?:\((?P<key>[^)]*)\))?"
-    + r"(?P<spec>(?P<flags>[#0\- +]*)(?P<width>\*|\d*)"
-    + r"(?P<precision>\.(?:\*|\d*))?[hlL]?(?P<kind>[diouxXeEfFgGcrsa%]))"
-)
 # A standard format spec for a text, split at its precision: the fill, alignment, sign and
 # width that pad the escaped text, the precision that cuts the raw text, and the type.
 _TEXT_SPEC = re.compile(
@@ -126,12 +119,14 @@ def native_line(formatter: logging.Formatter, record: logging.LogRecord) -> str:
     ):
         text = display.text_of(record.msg)
         message = display.percent_message(text, record.args) if record.args else text
+        shown_message = display.terminal_message(message)
     else:
         message = record.getMessage()
-    shown_message = display.terminal_message(message)
+        shown_message = display.safe_line(message)
     made: dict[str, object] = {"message": message}
     if formatter.usesTime():
         made["asctime"] = formatter.formatTime(record, formatter.datefmt)
+    has_asctime = "asctime" in made
     style = cast("logging.PercentStyle", vars(formatter)["_style"])
     defaults = cast("collections.abc.Mapping[str, object] | None", vars(style)["_defaults"])
     # The style's own lookup order: the made fields, the record's own, then the defaults. Only
@@ -141,11 +136,13 @@ def native_line(formatter: logging.Formatter, record: logging.LogRecord) -> str:
     )
     try:
         if isinstance(style, logging.StringTemplateStyle):
-            line = _template_line(style, values, shown_message)
+            line = _template_line(style, values, shown_message, has_asctime=has_asctime)
         elif isinstance(style, logging.StrFormatStyle):
-            line = _brace_line(vars(style)["_fmt"], values, shown_message)
+            line = _brace_line(vars(style)["_fmt"], values, shown_message, has_asctime=has_asctime)
         else:
-            line = _percent_line(vars(style)["_fmt"], values, shown_message)
+            line = _percent_line(
+                vars(style)["_fmt"], values, shown_message, has_asctime=has_asctime
+            )
     except KeyError as error:
         # PercentStyle.format's own words, raised as it raises them
         raise ValueError(f"Formatting field not found in record: {error}")  # noqa: B904 - logging keeps the KeyError as its context, not its cause
@@ -181,7 +178,11 @@ def _is_logging_function(method: object, qualname: str) -> bool:
 
 
 def _percent_line(
-    template: str, values: collections.ChainMap[str, object], shown_message: str
+    template: str,
+    values: collections.ChainMap[str, object],
+    shown_message: str,
+    *,
+    has_asctime: bool,
 ) -> str:
     """``template % values`` as ``PercentStyle`` formats it, with step 3's rules for each field."""
     pieces = list[str]()
@@ -189,7 +190,7 @@ def _percent_line(
     # Python's % gives a conversion with no field name the whole mapping, and only when no
     # conversion came before it.
     consumed = False
-    for match in _PERCENT.finditer(template):
+    for match in display.PERCENT_CONVERSION.finditer(template):
         literal = template[position : match.start()]
         # Python reads the text between conversions: unchanged without a "%", and an error for
         # a conversion this pattern does not read, as natively.
@@ -210,7 +211,7 @@ def _percent_line(
         operand = {"v": value}
         if name == "message" and spec == "s":
             rendered = shown_message
-        elif name == "asctime" and "asctime" in values.maps[0]:
+        elif name == "asctime" and has_asctime:
             rendered = ("%(v)" + spec) % operand
         elif name == "message" or match["kind"] not in "sra" or "*" in spec:
             rendered = display.safe_line(("%(v)" + spec) % operand)
@@ -225,7 +226,11 @@ def _percent_line(
 
 
 def _brace_line(
-    template: str, values: collections.ChainMap[str, object], shown_message: str
+    template: str,
+    values: collections.ChainMap[str, object],
+    shown_message: str,
+    *,
+    has_asctime: bool,
 ) -> str:
     """``template.format(**values)`` as ``StrFormatStyle`` formats it, with step 3's rules for
     each field. An attribute or an index of a field gives the value the rules apply to."""
@@ -243,7 +248,7 @@ def _brace_line(
             # str.format's own nesting limit: a spec's fields hold no further nested field
             expanded = _FIELDS._vformat(spec, (), values, set(), 1)[0]
             rendered = display.safe_line(format(converted, expanded))
-        elif name == "asctime" and "asctime" in values.maps[0]:
+        elif name == "asctime" and has_asctime:
             rendered = format(converted, spec)
         elif name == "message":
             rendered = display.safe_line(format(converted, spec))
@@ -274,6 +279,8 @@ def _template_line(
     style: logging.StringTemplateStyle,
     values: collections.ChainMap[str, object],
     shown_message: str,
+    *,
+    has_asctime: bool,
 ) -> str:
     """``Template.substitute`` as ``StringTemplateStyle`` formats it: each field's text is its
     ``str()``, escaped, but for the message's view and the formatted time."""
@@ -290,7 +297,7 @@ def _template_line(
                 shown_message
                 if name == "message"
                 else str(value)
-                if name == "asctime" and "asctime" in values.maps[0]
+                if name == "asctime" and has_asctime
                 else display.safe_line(str(value))
             )
         elif match["escaped"] is not None:

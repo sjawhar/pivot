@@ -267,7 +267,7 @@ def test_terminal_handler_preserves_extra_value_contract(
 
 
 @pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
-def test_terminal_handler_sanitizes_nested_and_cyclic_containers(
+def test_terminal_handler_preserves_nested_and_cyclic_containers(
     terminal_probe_driver: terminal_probe.Probe,
     completion_click_path: tuple[str, str],
     mode: str,
@@ -279,7 +279,6 @@ def test_terminal_handler_sanitizes_nested_and_cyclic_containers(
         "nested-and-cyclic-containers",
         r"""
         import enum, json, logging, pathlib, sys
-        from pivot import display
 
         class Outside:
             def __str__(self):
@@ -1063,7 +1062,7 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
 
     script = root / "embedded-snapshot-state.py"
     script.write_text(
-        "import functools, gc, logging, traceback, unittest.mock, weakref\n"
+        "import functools, gc, logging, traceback, weakref\n"
         + "import click, click.testing\nfrom pivot import cli\n"
         + terminal_probe.PROBE_GROUP
         + probe_helpers.FIELD_SOURCE
@@ -1171,19 +1170,19 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
             logger.handlers[:] = [terminal]
             group = ProbeGroup(name='embedded-snapshot')
 
-            def _helper_command(outcome):
-                before = (
+            def _helper_hooks():
+                return (
                     logging.Handler.handle, logging.Handler.format, logging.StreamHandler.emit,
                     logging.Logger.findCaller, logging.Handler.handleError,
                 )
+
+            def _helper_command(outcome):
+                before = _helper_hooks()
                 logger.warning(outcome, exc_info=(ValueError, ValueError(RAW), None))
                 assert str(traceback.TracebackException.from_exception(ValueError(RAW))) == RAW
                 if outcome != 'nested':
                     group.main(args=['nested'], prog_name='embedded-snapshot', standalone_mode=False)
-                    assert (
-                        logging.Handler.handle, logging.Handler.format, logging.StreamHandler.emit,
-                        logging.Logger.findCaller, logging.Handler.handleError,
-                    ) == before
+                    assert _helper_hooks() == before
                 if outcome == 'callback-failure':
                     raise RuntimeError('callback failed')
 
@@ -1192,10 +1191,7 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
                     outcome, callback=functools.partial(_helper_command, outcome)
                 ))
             previous_handlers, previous_level = logger.handlers, logger.level
-            before = (
-                logging.Handler.handle, logging.Handler.format, logging.StreamHandler.emit,
-                logging.Logger.findCaller, logging.Handler.handleError,
-            )
+            before = _helper_hooks()
             for outcome in ('success', 'callback-failure', 'formatter-failure'):
                 result = click.testing.CliRunner().invoke(group, [outcome])
                 assert result.exit_code == (1 if outcome == 'callback-failure' else 0), result
@@ -1207,10 +1203,7 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
                 assert logger.handlers == [terminal]
                 snapshot = traceback.TracebackException.from_exception(ValueError(RAW))
                 assert str(snapshot) == RAW
-            assert (
-                logging.Handler.handle, logging.Handler.format, logging.StreamHandler.emit,
-                logging.Logger.findCaller, logging.Handler.handleError,
-            ) == before
+            assert _helper_hooks() == before
             assert str(traceback.TracebackException.from_exception(ValueError(RAW))) == RAW
             print('embedded snapshot state restored')
             """
@@ -1225,7 +1218,7 @@ def test_terminal_handler_preserves_structured_dict_edge_cases(
 
 
 @pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
-def test_terminal_handler_escapes_rich_traceback_renderers(
+def test_terminal_handler_preserves_rich_traceback_renderers_and_originals(
     terminal_probe_driver: terminal_probe.Probe,
     completion_click_path: tuple[str, str],
     mode: str,
@@ -1245,8 +1238,6 @@ def test_terminal_handler_escapes_rich_traceback_renderers(
             return 'https://user:' + secret_token + '@host/repo'
 
         hostile = RAW + ' ' + _fixture_url()
-        visible = display.safe_line(hostile)
-        controls = ('\r', '\t', '\x1b', '\u202e')
 
         class CountedError(Exception):
             def __init__(self, text):
@@ -1313,28 +1304,26 @@ def test_terminal_handler_escapes_rich_traceback_renderers(
         composed = ValueError(display.compose('authored\nfield={field}', field=hostile))
         composed.add_note(display.compose('authored note\nfield={field}', field=hostile))
         cases = [
-            ('plain', plain, 'plain message'),
+            ('plain', plain),
             ('plain-syntax', SyntaxError('plain syntax', (
                 str(pathlib.Path('plain.py').resolve()), 1, 2, 'x = 1\n'
-            )), 'plain syntax'),
-            ('message', CountedError('message:' + hostile), 'message:' + visible),
-            ('filename', _fixture('filename', filename), display.safe_line(filename)),
-            ('function', _fixture('function', 'function.py', 'function' + RAW),
-             'function' + VISIBLE),
+            ))),
+            ('message', CountedError('message:' + hostile)),
+            ('filename', _fixture('filename', filename)),
+            ('function', _fixture('function', 'function.py', 'function' + RAW)),
             ('source', _fixture('source', 'source.py',
-                               comment='  # source\t\x1b\u202e ' + _fixture_url()),
-             '# source\\x09\\x1b\\u202e https://***@host/repo'),
+                               comment='  # source\t\x1b\u202e ' + _fixture_url())),
             ('locals', _module_fixture('locals', 'locals.py', {
                 'local': {'nested': [Outside()]}, 'local-key' + RAW: Outside(),
                 'CountedError': CountedError,
-            }), 'local:' + visible),
-            ('note', noted, 'note:' + visible),
-            ('cause', caused, 'cause:' + visible),
-            ('context', contextual, 'context:' + visible),
-            ('group', grouped, 'child:' + visible),
-            ('syntax', syntax, 'syntax-line:' + visible),
-            ('tuple', CountedError('tuple:' + hostile), 'tuple:' + visible),
-            ('composed', composed, 'authored\nfield=' + visible),
+            })),
+            ('note', noted),
+            ('cause', caused),
+            ('context', contextual),
+            ('group', grouped),
+            ('syntax', syntax),
+            ('tuple', CountedError('tuple:' + hostile)),
+            ('composed', composed),
         ]
 
         def _errors(error):
@@ -1416,7 +1405,7 @@ def test_terminal_handler_escapes_rich_traceback_renderers(
         for handler in (written, memory, nested):
             handler.setFormatter(RichFormatter())
         logger.handlers[:] = [terminal, written, memory]
-        for label, error, fragment in cases:
+        for label, error in cases:
             original_trace = error.__traceback__
             state = [(item, item.args, item.__traceback__, getattr(item, '__notes__', None),
                       list(getattr(item, '__notes__', ())), item.__cause__, item.__context__)
@@ -1467,79 +1456,3 @@ def test_terminal_handler_escapes_rich_traceback_renderers(
     expected = json.loads((root / "rich-expected.json").read_text())
     assert result == terminal_probe.Capture(0, stdout, "".join(expected).encode()), result
     assert b"--- Logging error ---" not in result.stderr, result
-    embedded_root = probe_helpers.pipeline_project(
-        probe,
-        "embedded-rich-traceback",
-        """
-        import rich.traceback
-        """,
-    )
-    script = embedded_root / "embedded-rich-state.py"
-    script.write_text(
-        textwrap.dedent(
-            r"""
-            import contextlib, importlib.abc, importlib.machinery, io, sys
-            from pivot import cli
-
-            assert 'rich.traceback' not in sys.modules, 'RICH_EAGER_CLI_IMPORT'
-            assert not any(name == 'pygments' or name.startswith('pygments.')
-                           for name in sys.modules), 'RICH_EAGER_PYGMENTS_IMPORT'
-            names = ('extract', '__init__', '_render_stack', '_render_syntax_error')
-            native = []
-
-            class ObservingLoader(importlib.abc.Loader):
-                def __init__(self, loader):
-                    self.loader = loader
-
-                def create_module(self, spec):
-                    return self.loader.create_module(spec)
-
-                def exec_module(self, module):
-                    self.loader.exec_module(module)
-                    native.append((module.Traceback, tuple(vars(module.Traceback)[n] for n in names)))
-
-            class Observer(importlib.abc.MetaPathFinder):
-                def find_spec(self, fullname, path, target=None):
-                    if fullname != 'rich.traceback':
-                        return None
-                    spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-                    spec.loader = ObservingLoader(spec.loader)
-                    return spec
-
-            observer = Observer()
-            sys.meta_path.insert(0, observer)
-            before_path = sys.meta_path.copy()
-            def _invoke(args):
-                sys.argv = ['pivot', *args]
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    try:
-                        cli.main()
-                    except SystemExit as error:
-                        assert error.code == 0, error
-
-            _invoke(['--help'])
-            assert sys.meta_path == before_path, 'RICH_UNUSED_IMPORT_HOOK_RESTORE'
-            assert 'rich.traceback' not in sys.modules, 'RICH_EAGER_HOOK_INSTALL'
-            assert not any(name == 'pygments' or name.startswith('pygments.')
-                           for name in sys.modules), 'RICH_EAGER_HOOK_PYGMENTS'
-            for iteration in range(2):
-                _invoke(['--quiet', 'list'])
-                assert sys.meta_path == before_path, 'RICH_EMBEDDED_IMPORT_HOOK_RESTORE'
-                assert len(native) == 1
-                tb_cls, previous = native[0]
-                assert sys.modules['rich.traceback'].Traceback is tb_cls
-                assert all(vars(tb_cls)[name] is method for name, method in zip(names, previous)), (
-                    'RICH_EMBEDDED_METHOD_RESTORE'
-                )
-            sys.meta_path.remove(observer)
-            print('embedded Rich state restored')
-            """
-        )
-    )
-    embedded = probe.run(
-        embedded_root,
-        str(script),
-        executable=probe.python,
-        extra_env={"PYTHONPATH": path} if path else None,
-    )
-    assert embedded == terminal_probe.Capture(0, b"embedded Rich state restored\n", b""), embedded

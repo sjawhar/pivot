@@ -313,7 +313,8 @@ handler's `terminator` remains as written. On a pipe or a redirected file, the f
 text prints unchanged. In both cases the formatter reads the record's own typed values, and
 URL credentials stay as it wrote them. This rule also covers a custom formatter that reads or
 appends a traceback itself. A handler's own `format` is treated as custom output unless it
-delegates to `logging.Handler.format` in the same emission; no text is treated twice.
+returns the exact string produced by `logging.Handler.format` in the same emission unchanged;
+no passthrough text is treated twice.
 
 The terminal test asks the stream's `isatty()` at each call. A stream with no `isatty`, or
 whose `isatty` raises, is not a terminal; Pivot never asks the file descriptor instead. For an
