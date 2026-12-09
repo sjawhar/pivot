@@ -724,7 +724,6 @@ def loads_ordinary_selection(frame, code, entry, spec, name, calls):
         and selection[3] == name
         and selection[1][1] != "candidate"
         and selection[2] is not None
-        and (entry == "load_module" or import_system_spec(frame, entry) is spec)
     ):
         return False
     function, bound = entry_function(selection[2], entry)
@@ -792,7 +791,9 @@ def attribute_entry(frame, code):
             if selection[1][1] == "candidate":
                 start_candidate(name, spec, selection[1])
             return
-        elif loads_ordinary_selection(frame, code, entry, spec, name, calls):
+        elif import_system_spec(frame, entry) is spec and loads_ordinary_selection(
+            frame, code, entry, spec, name, calls
+        ):
             # Another loader runs the binding its class shares on its own library or alias spec.
             return
         else:

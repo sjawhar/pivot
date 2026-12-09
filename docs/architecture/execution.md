@@ -367,11 +367,12 @@ arguments are recovered from positional parameters, `*args`, and protocol-named 
 parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such as a ZIP archive's
 `zipimporter`, serves several names and several specs of one name, so a library spec of that name
 does not inherit an earlier candidate query. A shared binding (a static method, class method or
-bound method stored on the class, with no matched record bound to its own loader) counts as a
-library or alias selection's own load only when the import system calls it for that spec, the
-name matches, and the spec's own loader resolves the entry to the same binding. Those callers are
-`module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by `importlib.reload`) for
-`exec_module`, and `_load_backward_compatible` (the legacy fallback) or `_exec` for `load_module`.
+bound method stored on the class, except a loader's own bound method, which keeps the strict
+rules) counts as a library or alias selection's own load only when the import system calls it for
+that spec, the name matches, and the spec's own loader resolves the entry to the same binding.
+Those callers are `module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by
+`importlib.reload`) for `exec_module`, and `_load_backward_compatible` (the legacy fallback) or
+`_exec` for `load_module`.
 Any other call of a shared binding on another selection's spec keeps the strict rules below: the
 named attribution failures and no change once that name's candidate has started.
 A spec query, a method lookup or a retrieved method starts no load, and another method of the
