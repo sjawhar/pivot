@@ -446,9 +446,8 @@ _LOG_HOOKS: tuple[tuple[type[object], str, object], ...] = (
 def _install_log_hooks() -> None:
     """Install output-boundary hooks, preserving host callers and error hooks."""
     for owner, name, hook in _LOG_HOOKS:
-        namespace = (
-            vars(logging.handlers) if owner.__module__ == "logging.handlers" else vars(logging)
-        )
+        # Only the method that the owner's own module defines is replaced.
+        namespace = vars(sys.modules[owner.__module__])
         if getattr(vars(owner)[name], "__globals__", None) is namespace:
             setattr(owner, name, hook)
 
@@ -463,9 +462,10 @@ def _plain_logs() -> Generator[None]:
     for those streams, including ``lastResort`` and handlers added during the invocation;
     other transports keep logging's own behaviour.
     ``Logger.findCaller`` captures stack provenance before flattening. ``Handler.handleError``
-    escapes outside text in Python's default stderr reports; custom error handlers stay. Only
-    newly attached handlers are closed. Each hook found replaced by other code stays, and a
-    nested invocation restores the outer one's hooks, handler lists and levels.
+    escapes outside text in Python's default stderr reports; custom error handlers stay. Of the
+    newly attached handlers, only those whose own type is a ``logging.Handler`` subclass are
+    closed. Each hook found replaced by other code stays, and a nested invocation restores the
+    outer one's hooks, handler lists and levels.
     """
     loggers = _loggers()
     previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
@@ -505,7 +505,10 @@ def _plain_logs() -> Generator[None]:
             if logger.level != level:
                 logger.setLevel(level)
         for handler in added.values():
-            handler.close()
+            # Logging takes any object with level and handle, and logging.shutdown closes only
+            # the Handler instances it registered. A Mock's spec changes __class__, not its type.
+            if logging.Handler in type(handler).__mro__:
+                handler.close()
 
 
 class _DisplayContext(click.Context):

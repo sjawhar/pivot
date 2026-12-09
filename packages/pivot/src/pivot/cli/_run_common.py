@@ -139,15 +139,24 @@ class _HoldWhileTuiRuns(logging.Filter):
 
     def handle_with(
         self,
+        handler: logging.Handler,
         original_handle: Callable[[logging.LogRecord], bool],
         record: logging.LogRecord,
     ) -> bool:
-        """Run one complete handler cycle under the lock that guards TUI takeover."""
-        with self._lock:
-            handled = original_handle(record)
-            if handled:
-                self._remember_printed(record)
-            return handled
+        """Run one complete handler cycle under the lock that guards TUI takeover.
+
+        The handler's own lock comes first: Pivot's logging hooks may already hold it, around a
+        collected call of a handler with its own ``emit``, so every path takes it before this one.
+        """
+        handler.acquire()
+        try:
+            with self._lock:
+                handled = original_handle(record)
+                if handled:
+                    self._remember_printed(record)
+                return handled
+        finally:
+            handler.release()
 
     @property
     def write_lock(self) -> threading.RLock:
@@ -156,17 +165,26 @@ class _HoldWhileTuiRuns(logging.Filter):
 
     def release(
         self,
+        handler: logging.Handler,
         original_handle: Callable[[logging.LogRecord], bool],
         conditions: Mapping[str, object],
     ) -> None:
-        """Print held records that still describe the engine state at TUI exit."""
-        with self._lock:
-            self._released = True
-            for record in self._held.values():
-                condition = self._condition(record)
-                if condition is None or conditions.get(condition[0], condition[1]) == condition[1]:
-                    original_handle(record)
-            self._held.clear()
+        """Print held records that still describe the engine state at TUI exit, taking the
+        handler's lock before this one as ``handle_with`` does."""
+        handler.acquire()
+        try:
+            with self._lock:
+                self._released = True
+                for record in self._held.values():
+                    condition = self._condition(record)
+                    if (
+                        condition is None
+                        or conditions.get(condition[0], condition[1]) == condition[1]
+                    ):
+                        original_handle(record)
+                self._held.clear()
+        finally:
+            handler.release()
 
 
 class _ConsoleDeferral:
@@ -196,7 +214,7 @@ class _ConsoleDeferral:
 
             stream_handler.addFilter(hold)
             stream_handler.handle = functools.partial(
-                hold.handle_with, original_handle
+                hold.handle_with, stream_handler, original_handle
             )  # atomic wrapper
             self._handlers.append((stream_handler, hold, original_handle))
 
@@ -211,7 +229,7 @@ class _ConsoleDeferral:
         """Flush held records, then restore the console handlers exactly as they were."""
         conditions = self._conditions()
         for handler, hold, original_handle in self._handlers:
-            hold.release(original_handle, conditions)
+            hold.release(handler, original_handle, conditions)
             handler.removeFilter(hold)
             handler.handle = original_handle  # pyright: ignore[reportAttributeAccessIssue] - restore original
 

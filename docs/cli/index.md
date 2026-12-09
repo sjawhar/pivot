@@ -103,21 +103,15 @@ All commands support:
   terminal output stay as written; on a pipe, the native formatter hides them.
   A collector the handler keeps stays bound to its original stream: later writes collect
   into a collecting call of that same handler on that stream, and otherwise pass unchanged
-  to that stream, even after `setStream`.
-  Pivot swaps a stream instance attribute for the call under the handler's lock. For a
-  `stream` data descriptor, it installs a call-scoped wrapper on the defining class, or on
-  the handler's own class when only the defining class is immutable. Installation and
-  restoration use `type.__setattr__`; removing an inherited descriptor's shadow uses
-  `type.__delattr__`. A module lock and call count keep the wrapper until the last call ends.
-  Its setter gets the real stream, not a collector. The handler's class never changes and
-  each class's original entries are restored. While a collecting call of the class's
-  instances runs, `vars(cls)` and `inspect.getattr_static` show its `stream` property wrapper,
-  also on a subclass that inherits the property.
+  to that stream, even after `setStream`. The handler's class never changes. While a
+  collecting call of a class's instances runs, `vars(cls)` and `inspect.getattr_static` show
+  a wrapper of its `stream` property, also on a subclass that inherits the property; the
+  class's entries are as before once the last such call ends.
   On a pipe or a redirected file, writes appear immediately and formatting follows the
-  native or custom rule above. Three cases are outside R1: writes to another stream object,
-  such as directly to `sys.__stderr__`; a direct call of a subclass's own `handle` by other
-  code outside the four routes; and a call whose stream descriptor's defining class and
-  handler class are both immutable. That last call runs unchanged.
+  native or custom rule above. Three cases are outside this output rule: writes to another
+  stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
+  `handle` by other code outside the four routes; and a call whose stream descriptor's
+  defining class and handler class are both immutable. That last call runs unchanged.
   `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.

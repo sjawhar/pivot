@@ -7,7 +7,7 @@ import logging
 import logging.handlers
 import sys
 import threading
-from typing import TYPE_CHECKING, Any, NamedTuple, TextIO, cast
+from typing import TYPE_CHECKING, Any, TextIO, cast
 
 from pivot import display
 from pivot.cli import _terminal_values
@@ -16,23 +16,22 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
 
-class _CollectedEmission(NamedTuple):
-    handler: logging.Handler
-    stream: TextIO  # The stream read at the start of the call, before the collector replaces it.
-    collector: _StreamCollector
-
-
-_collected_emission: contextvars.ContextVar[_CollectedEmission | None] = contextvars.ContextVar(
-    "collected_emission", default=None
+# The collectors of the collecting calls that run in this context, outermost first: one handler's
+# call can log to another handler whose call logs back to the first.
+_active_collectors: contextvars.ContextVar[tuple[_StreamCollector, ...]] = contextvars.ContextVar(
+    "active_collectors", default=()
 )
 _descriptor_lock = threading.RLock()
 _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
 
 
-def collection_for(handler: object) -> _CollectedEmission | None:
-    """The active collection for this handler in the current context, if any."""
-    active = _collected_emission.get()
-    return active if active is not None and active.handler is handler else None
+def collection_for(handler: object) -> _StreamCollector | None:
+    """The collector of this handler's collecting call in the current context, while it runs."""
+    for collector in _active_collectors.get():
+        # A context copied during a call still holds its collector after the call has ended.
+        if collector.bound_handler is handler and collector.in_call:
+            return collector
+    return None
 
 
 def process_stream(handler: logging.Handler) -> TextIO | None:
@@ -41,7 +40,7 @@ def process_stream(handler: logging.Handler) -> TextIO | None:
         return None
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
     active = collection_for(stream_handler)
-    stream = active.stream if active is not None else stream_handler.stream
+    stream = active.bound_stream if active is not None else stream_handler.stream
     return (
         stream
         if stream is sys.stderr
@@ -59,23 +58,35 @@ class _StreamCollector:
     flush, belongs to the real stream. Only finish writes and flushes the completed collection.
     """
 
+    in_call: bool  # Whether the call this collector was made for still runs.
     _handler: logging.Handler
     _stream: TextIO
     _parts: list[str]
 
     def __init__(self, handler: logging.Handler, stream: TextIO) -> None:
+        self.in_call = True
         self._handler = handler
         self._stream = stream
         self._parts = list[str]()
 
+    @property
+    def bound_handler(self) -> logging.Handler:
+        """The handler whose collecting calls this collector writes into."""
+        return self._handler
+
+    @property
+    def bound_stream(self) -> TextIO:
+        """The stream read at the start of the call, which this collector stands for."""
+        return self._stream
+
     def write(self, text: object) -> int:
         active = collection_for(self._handler)
-        if active is None or active.stream is not self._stream:
+        if active is None or active.bound_stream is not self._stream:
             return self._stream.write(cast("str", text))
         # Match a text stream's refusal inside emit, where the subclass can see it.
         if not isinstance(text, str):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
-        active.collector._parts.append(text)
+        active._parts.append(text)
         return len(text)
 
     def writelines(self, lines: Iterable[object]) -> None:
@@ -90,6 +101,8 @@ class _StreamCollector:
         if not self._parts:
             return
         text = "".join(self._parts)
+        # A collector that the handler keeps holds none of the text of its finished call.
+        self._parts.clear()
         body = text.removesuffix("\n")
         self._stream.write(display.escape_control(body) + text[len(body) :])
         self._stream.flush()
@@ -110,12 +123,12 @@ class _StreamDescriptor:
     def __get__(self, instance: object, owner: type[object] | None = None) -> Any:
         active = collection_for(instance)
         if active is not None:
-            return active.collector
+            return active
         return self.original.__get__(instance, owner)
 
     def __set__(self, instance: object, value: object) -> None:
         if isinstance(value, _StreamCollector):
-            value = value._stream  # pyright: ignore[reportPrivateUsage] - Internal collector binding.
+            value = value.bound_stream
         self.original.__set__(instance, value)
 
     def __delete__(self, instance: object) -> None:
@@ -142,50 +155,54 @@ def _swap_stream_attribute(
 
 
 @contextlib.contextmanager
-def _swap_stream(
-    handler: logging.StreamHandler[TextIO], collector: _StreamCollector
-) -> Generator[bool]:
-    """Swap an attribute or count a descriptor wrapper; decline only two immutable classes."""
-    cls = type(handler)
-    holder = cls
-    defining = cls
-    wrapper: _StreamDescriptor | None = None
+def _use_stream_wrapper(holder: type[object], original: Any) -> Generator[None]:
+    """Count one call's use of the holder's wrapper; the first use installs it, the last restores.
+
+    The holder's entry is read again under the lock, since an overlapping call may have installed
+    or removed the wrapper after this call was prepared.
+    """
     with _descriptor_lock:
-        descriptor: Any = None
-        for defining in cls.__mro__:
-            if "stream" in vars(defining):
-                descriptor = vars(defining)["stream"]
-                break
-        if inspect.isdatadescriptor(descriptor):
-            # Read both flags before installing anything; an install error is not a flag test.
-            defining_immutable = bool(
-                type.__getattribute__(defining, "__flags__") & _IMMUTABLE_TYPE
-            )
-            handler_immutable = bool(type.__getattribute__(cls, "__flags__") & _IMMUTABLE_TYPE)
-            if not defining_immutable or not handler_immutable:
-                holder = cls if defining_immutable else defining
-                if isinstance(descriptor, _StreamDescriptor):
-                    wrapper = descriptor
+        wrapper = vars(holder).get("stream")
+        if not isinstance(wrapper, _StreamDescriptor):
+            wrapper = _StreamDescriptor(original, "stream" in vars(holder))
+            type.__setattr__(holder, "stream", wrapper)
+        wrapper.calls += 1
+    try:
+        yield
+    finally:
+        with _descriptor_lock:
+            wrapper.calls -= 1
+            if wrapper.calls == 0:
+                if wrapper.had_stream:
+                    type.__setattr__(holder, "stream", wrapper.original)
                 else:
-                    wrapper = _StreamDescriptor(descriptor, "stream" in vars(holder))
-                    type.__setattr__(holder, "stream", wrapper)
-                wrapper.calls += 1
-    if not inspect.isdatadescriptor(descriptor):
-        with _swap_stream_attribute(handler, collector):
-            yield True
-    elif wrapper is None:
-        yield False
-    else:
-        try:
-            yield True
-        finally:
-            with _descriptor_lock:
-                wrapper.calls -= 1
-                if wrapper.calls == 0:
-                    if wrapper.had_stream:
-                        type.__setattr__(holder, "stream", wrapper.original)
-                    else:
-                        type.__delattr__(holder, "stream")
+                    type.__delattr__(holder, "stream")
+
+
+def _stream_swap(
+    handler: logging.StreamHandler[TextIO], collector: _StreamCollector
+) -> contextlib.AbstractContextManager[None] | None:
+    """How a call puts the collector in place of the handler's stream, or None to decline it.
+
+    Only a stream data descriptor whose defining class and handler class are both immutable
+    declines. Nothing changes before the call enters the returned manager, which undoes its
+    temporary changes.
+    """
+    cls = type(handler)
+    with _descriptor_lock:
+        defining = next((base for base in cls.__mro__ if "stream" in vars(base)), cls)
+        descriptor: Any = vars(defining).get("stream")
+        if not inspect.isdatadescriptor(descriptor):
+            return _swap_stream_attribute(handler, collector)
+        # Read both flags before installing anything; an install error is not a flag test.
+        defining_immutable = bool(type.__getattribute__(defining, "__flags__") & _IMMUTABLE_TYPE)
+        handler_immutable = bool(type.__getattribute__(cls, "__flags__") & _IMMUTABLE_TYPE)
+        if defining_immutable and handler_immutable:
+            return None
+        holder = cls if defining_immutable else defining
+        if isinstance(descriptor, _StreamDescriptor):
+            descriptor = descriptor.original
+        return _use_stream_wrapper(holder, descriptor)
 
 
 def _runs_own_emit(handler: logging.Handler) -> bool:
@@ -193,80 +210,93 @@ def _runs_own_emit(handler: logging.Handler) -> bool:
     return "emit" in vars(handler) or type(handler).emit is not vars(logging.StreamHandler)["emit"]
 
 
-def _emit_collected[T](
+def _emit_collected(
     handler: logging.StreamHandler[TextIO],
     record: logging.LogRecord,
-    stream: TextIO,
-    call: Callable[[logging.LogRecord], T],
-) -> T:
+    collector: _StreamCollector,
+    swap: contextlib.AbstractContextManager[None],
+    call: Callable[[logging.LogRecord], object],
+) -> None:
     """Run emit or an own handle with collection, then apply the deferred-sink error rules.
 
+    The swap restores the stream and descriptor before finishing, including on a failed call.
     A failed final write or flush goes to handleError; RecursionError propagates. When the call
     already raised, preserve that error and suppress any Exception from handleError instead.
-    Restore the stream and descriptor before finishing, including on a failed call.
     """
-    collector = _StreamCollector(handler, stream)
-    collecting = False
     call_failed = False
     try:
-        with _swap_stream(handler, collector) as swapped:
-            if not swapped:
-                return call(record)
-            collecting = True
-            token = _collected_emission.set(_CollectedEmission(handler, stream, collector))
+        with swap:
+            token = _active_collectors.set((*_active_collectors.get(), collector))
             try:
-                try:
-                    return call(record)
-                except BaseException:
-                    call_failed = True
-                    raise
-            finally:
-                _collected_emission.reset(token)
-    finally:
-        if collecting:
-            try:
-                collector.finish()
-            except RecursionError:
+                call(record)
+            except BaseException:
+                call_failed = True
                 raise
-            except Exception:
-                if call_failed:
-                    with contextlib.suppress(Exception):
-                        handler.handleError(record)
-                else:
+            finally:
+                _active_collectors.reset(token)
+    finally:
+        # From now on, a write from a context copied during the call goes on to the stream.
+        collector.in_call = False
+        try:
+            collector.finish()
+        except RecursionError:
+            raise
+        except Exception:
+            if call_failed:
+                with contextlib.suppress(Exception):
                     handler.handleError(record)
+            else:
+                handler.handleError(record)
 
 
-def _collect_call[T](
-    handler: logging.Handler, record: logging.LogRecord, call: Callable[[logging.LogRecord], T]
-) -> T:
+def _collect_call(
+    handler: logging.Handler, record: logging.LogRecord, call: Callable[[logging.LogRecord], object]
+) -> None:
     """Set up collection once across routes; ordinary emits and nonterminals run unchanged.
 
-    An own emit's stream is read under the handler's lock, which another thread's collecting call
-    holds while its collector stands in for the stream, so this call never takes that collector
-    for a nonprocess stream. A handler that runs StreamHandler.emit takes no extra lock.
+    Only a handler whose own type is a StreamHandler is read further. An own emit's stream is
+    read under the handler's lock, which another thread's collecting call holds while its
+    collector stands in for the stream, so this call never takes that collector for a nonprocess
+    stream. A handler that runs StreamHandler.emit takes no extra lock. A call that two immutable
+    classes decline runs unchanged, under that lock.
     """
     if (
-        collection_for(handler) is not None
+        not issubclass(type(handler), logging.StreamHandler)
+        or collection_for(handler) is not None
         or not _runs_own_emit(handler)
-        or not isinstance(handler, logging.StreamHandler)
     ):
-        return call(record)
+        call(record)
+        return
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
     stream_handler.acquire()
     try:
         stream = process_stream(stream_handler)
         if stream is not None and _terminal_values.is_terminal(stream):
-            return _emit_collected(stream_handler, record, stream, call)
+            collector = _StreamCollector(stream_handler, stream)
+            swap = _stream_swap(stream_handler, collector)
+            if swap is None:
+                call(record)
+            else:
+                _emit_collected(stream_handler, record, collector, swap, call)
+            return
     finally:
         stream_handler.release()
-    return call(record)
+    call(record)
 
 
-def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> object:
-    """Collect the entire own handle; the base handle hook collects just its accepted emit."""
-    if "handle" in vars(handler) or type(handler).handle is not vars(logging.Handler)["handle"]:
-        return _collect_call(handler, record, handler.handle)
-    return handler.handle(record)
+def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> None:
+    """Collect the entire own handle; the base handle hook collects just its accepted emit.
+
+    Logging takes any object with level and handle, one with slots or a Mock included, and a Mock
+    with a StreamHandler spec passes isinstance; only a handler whose own type is a StreamHandler
+    has its handle read, and every other one is just given its record.
+    """
+    if issubclass(type(handler), logging.StreamHandler) and (
+        "handle" in vars(handler) or type(handler).handle is not vars(logging.Handler)["handle"]
+    ):
+        _collect_call(handler, record, handler.handle)
+    else:
+        handler.handle(record)
 
 
 def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:

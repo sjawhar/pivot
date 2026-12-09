@@ -328,8 +328,11 @@ For a handler subclass whose own `emit` writes to its `stream`, Pivot collects t
 `write`, `writelines` and `super().emit` output on a terminal. Collection is set up once per
 call through four routes: `logging.Logger.callHandlers`, Pivot's `logging.Handler.handle`
 hook, `logging.handlers.QueueListener.handle` and `logging.handlers.MemoryHandler.flush`.
-For a subclass with its own `handle`, collection lasts for the whole `handle` call, including
-writes after `emit` returns. Inside a collecting call, the formatter's text is left unchanged.
+Any other handler on these routes, an object with only `level` and `handle` included, gets its
+record as logging gives it. For a subclass with its own `handle`, collection lasts for the
+whole `handle` call, including writes after `emit` returns. When a collecting call logs to
+another handler whose call logs back to the first handler, that record's writes join the first
+call's collection. Inside a collecting call, the formatter's text is left unchanged.
 When `emit`, or an own `handle`, returns or raises, the collected text is escaped once through
 `display.escape_control`, keeping only one final line feed raw, then written and flushed to
 the original stream. When nothing was collected, nothing is written or flushed. A failed
@@ -338,25 +341,30 @@ from it propagates, even when the call raised. An error from `emit` or `handle` 
 propagates; when the final write or flush also failed with another `Exception`, the call's
 error is the one that propagates, and any `Exception` from `handleError` is suppressed.
 
-Pivot holds the handler's lock during collection. A stream instance attribute is swapped
-for the collector, then restored unless the subclass set a stream of its own; setting a
-collector counts as Pivot's change. A collector that the handler keeps stays bound to the
-stream it stood for. Later writes collect into a collecting call of the same handler on that
-same stream; otherwise each write passes unchanged to the bound stream, even after
-`setStream` changes the handler's stream.
+Pivot holds the handler's lock during collection. The TUI's console deferral, which wraps a
+root handler's `handle`, takes the handler's lock before its own, as these hooks do, so
+logging and release use the same lock order. A stream instance attribute is swapped for the
+collector, then restored unless the subclass set a stream of its own; setting a collector
+counts as Pivot's change. A collector that the handler keeps stays bound to the stream it
+stood for. Later writes collect into a collecting call of the same handler on that same
+stream; otherwise each write passes unchanged to the bound stream, even after `setStream`
+changes the handler's stream, and also when made after the call from a context copied during
+it.
 
 For a `stream` data descriptor, such as a property or slot, Pivot creates no handler class.
 It installs a call-scoped data-descriptor wrapper on the defining class through
 `type.__setattr__`, bypassing a metaclass's attribute hooks. If the defining class is
 immutable but the handler's own class is mutable, the wrapper instead shadows the inherited
 descriptor on the handler's class. Pivot reads both classes' immutable-type flags before
-installation. The wrapper returns the collector only for an instance in a collecting call;
-other gets, sets and deletes go to the original descriptor. Its setter receives the real
-stream, not a collector. A module lock protects installation and a count of calls using the
-wrapper. When the last call ends, Pivot restores an original entry through `type.__setattr__`
-or removes an inherited descriptor's shadow through `type.__delattr__`. The class's
-`__dict__` then has the same keys and value identities as before. The handler's class never
-changes, and the handler's own attribute changes stay.
+installation. The wrapper returns the collector only for an instance in a collecting call,
+also after the subclass sets another stream through the property during that call; that
+stream is the property's value once the call ends. Other gets, sets and deletes go to the
+original descriptor. Its setter receives the real stream, not a collector. A module lock
+protects installation and a count of calls using the wrapper. When the last call ends, Pivot
+restores an original entry through `type.__setattr__` or removes an inherited descriptor's
+shadow through `type.__delattr__`. The class's `__dict__` then has the same keys and value
+identities as before. The handler's class never changes, and the handler's own attribute
+changes stay.
 
 On a pipe or a redirected file, no collector is used: each write appears at once, and
 `logging.Handler.format` follows the native or custom rule above. Collection has costs on a
@@ -367,9 +375,9 @@ collected terminal output, while the native path hides them on a pipe. While any
 call of the class's instances runs, `vars(cls)` and `inspect.getattr_static` show the wrapper
 of its `stream` property, also on a subclass that inherits the property.
 
-Three cases are outside R1: a write to another stream object, such as a direct write to
-`sys.__stderr__`; a direct call of a subclass's own `handle` by other code outside the four
-routes; and a call whose stream descriptor's defining class and handler class are both
+Three cases are outside this output rule: a write to another stream object, such as a direct
+write to `sys.__stderr__`; a direct call of a subclass's own `handle` by other code outside the
+four routes; and a call whose stream descriptor's defining class and handler class are both
 immutable. That last call runs unchanged. An immutable handler class with a stream instance
 attribute is still collected.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes

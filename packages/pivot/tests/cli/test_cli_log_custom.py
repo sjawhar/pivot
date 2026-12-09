@@ -559,8 +559,9 @@ def test_log_custom_row_h_handler_own_format_and_super_format(
 
 
 # What each row i pipeline.py runs before its own case: F, the subclasses of (1) and (12), a record
-# with message M, the checks of (11), a recording process stderr for (12) and (18), and the
-# immutable-type flag of (19) to (21). A failed assertion makes `pivot list` exit non-zero.
+# with message M, the checks of (11), a recording process stderr for (12) and (18), a handler lock
+# that shows when a thread tries it, and the immutable-type flag of (19) to (21). A failed assertion
+# makes `pivot list` exit non-zero.
 _ROW_I_SOURCE = r"""
 import contextlib, ctypes, inspect, io, logging, logging.handlers, queue, sys, threading
 
@@ -667,6 +668,35 @@ def _recorded_stderr():
         yield sink
     finally:
         sys.stderr = previous
+
+
+class SignalingLock:
+    # A handler's RLock, forwarding each use to it, through acquire and a with statement alike.
+    # The thread named watch sets attempted as it starts to take the lock. A wait of 30 seconds
+    # raises, so two threads that take two locks in opposite orders fail the case, not hang it.
+    def __init__(self, lock, watch):
+        self.lock = lock
+        self.watch = watch
+        self.attempted = threading.Event()
+
+    def acquire(self):
+        if threading.current_thread().name == self.watch:
+            self.attempted.set()
+        if not self.lock.acquire(timeout=30):
+            raise RuntimeError('waited 30 seconds for the handler lock')
+        return True
+
+    def release(self):
+        self.lock.release()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *details):
+        self.release()
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
 
 
 _IMMUTABLE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
@@ -921,6 +951,45 @@ def test_log_custom_row_i_case_13_kept_stream_stays_bound_to_the_first_stream(
     assert pipe_result.stderr == (raw * 4).encode(), pipe_result
 
 
+def test_log_custom_row_i_case_13_kept_stream_written_from_a_copied_context_after_the_call(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i (13), with a context copied during the first call: after that call, a
+    write through the kept stream from the copied context goes on to the first stream as written,
+    never lost; a call made in the copied context, and a later call, each collect anew."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-13-copied-context",
+        r"""
+        import contextvars
+
+        class Copies(logging.StreamHandler):
+            # Its first call keeps the stream and a copy of the call's context; each call writes
+            # its record through the kept stream.
+            def emit(self, record):
+                if 'kept' not in vars(self):
+                    self.kept = self.stream
+                    self.copied = contextvars.copy_context()
+                self.kept.write('KEPT\t' + record.getMessage() + '\n')
+                self.kept.flush()
+
+        handler = Copies(sys.stderr)
+        _log_checked(handler, _record('first:' + RAW), own=('kept', 'copied'))
+        handler.copied.run(handler.kept.write, 'LATER\t' + RAW + '\n')
+        handler.copied.run(_log_checked, handler, _record('copied:' + RAW))
+        _log_checked(handler, _record('again:' + RAW))
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    later = f"LATER\t{_RAW}\n"
+    escaped = [f"KEPT\\x09{name}:{_VISIBLE}\n" for name in ("first", "copied", "again")]
+    raw = [f"KEPT\t{name}:{_RAW}\n" for name in ("first", "copied", "again")]
+    assert pty_result.stderr == (escaped[0] + later + escaped[1] + escaped[2]).encode(), pty_result
+    assert pipe_result.stderr == (raw[0] + later + raw[1] + raw[2]).encode(), pipe_result
+
+
 def test_log_custom_row_i_case_14_stream_property_setter_keeps_the_real_stream(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
@@ -1109,8 +1178,9 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     """c-log-custom row i, beside (16): one handler with its own ``handle`` logged from two
-    threads. B calls the handler's ``acquire`` while A's call waits inside ``emit``; on the
-    terminal both lines show escaped, and B's never as written."""
+    threads. B tries the handler's lock, through ``acquire`` or a ``with`` statement, while A's
+    call waits inside ``emit``; on the terminal both lines show escaped, and B's never as
+    written."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1118,17 +1188,12 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
         r"""
         class Racing(Own):
             # The emit of (1) and an own handle that takes the lock through acquire. A's emit
-            # waits on the gate; B's acquire signals before it takes the lock.
+            # waits on the gate; B's attempt at the lock, however it is taken, signals first.
             def __init__(self, stream):
                 super().__init__(stream)
                 self.inside = threading.Event()
-                self.attempted = threading.Event()
                 self.gate = threading.Event()
-
-            def acquire(self):
-                if threading.current_thread().name == 'race-b':
-                    self.attempted.set()
-                super().acquire()
+                self.lock = SignalingLock(self.lock, 'race-b')
 
             def handle(self, record):
                 accepted = self.filter(record)
@@ -1165,7 +1230,7 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
                 thread_a.start()
                 assert handler.inside.wait(30), ('A never reached its emit', errors)
                 thread_b.start()
-                assert handler.attempted.wait(30), ('B never called acquire', errors)
+                assert handler.lock.attempted.wait(30), ('B never tried the lock', errors)
             finally:
                 handler.gate.set()
                 for thread in (thread_a, thread_b):
@@ -1179,6 +1244,98 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
     assert pty_result.stderr == f"OWN\\x09A:{_VISIBLE}\nOWN\\x09B:{_VISIBLE}\n".encode(), pty_result
     assert pipe_result.stderr == f"OWN\tA:{_RAW}\nOWN\tB:{_RAW}\n".encode(), pipe_result
+
+
+def test_log_custom_row_i_case_16_console_deferral_takes_the_handler_lock_first(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i, beside (16), with the TUI's console deferral on a root handler. (a) A
+    handler with its own ``emit``: the deferral's release prints its held records while a live call
+    from another thread waits for the handler's lock, then the live record prints. (b) A plain
+    ``StreamHandler`` whose lock the main thread holds while the deferral ends: a live call from
+    another thread waits for that lock before it takes the deferral's, so the release takes the
+    handler's lock again, then the deferral's, and ends. Held and live records print once."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-16-deferral",
+        r"""
+        from pivot.cli import _run_common
+
+        here = threading.current_thread()
+        logger = logging.getLogger('row-i-deferral')
+        saved = logging.getLogger().handlers[:]
+        errors = []
+
+        def _log_from_thread(message):
+            try:
+                logger.handle(_record(message))
+            except BaseException as error:
+                errors.append(error)
+
+        # (a) The release holds the handler's lock, then the deferral's, while the live call tries
+        # the handler's lock, which the hooks take before they call the deferral's wrapper.
+        own = Own(sys.stderr)
+        own.lock = SignalingLock(own.lock, 'deferral-own')
+        own_live = threading.Thread(
+            target=_log_from_thread, args=('live:' + RAW,), name='deferral-own'
+        )
+
+        class StartLiveInRelease(logging.Filter):
+            releasing = False
+
+            def filter(self, record):
+                if self.releasing and threading.current_thread() is here and not own_live.ident:
+                    own_live.start()
+                    assert own.lock.attempted.wait(30), ('live never tried the lock', errors)
+                return True
+
+        start_live = StartLiveInRelease()
+        own.addFilter(start_live)
+        logging.getLogger().handlers[:] = [own]
+        try:
+            with _run_common.defer_console_logging():
+                for name in ('held-1:', 'held-2:'):
+                    logger.handle(_record(name + RAW))
+                start_live.releasing = True
+        finally:
+            if own_live.ident is not None:
+                own_live.join(30)
+            logging.getLogger().handlers[:] = saved
+        assert not own_live.is_alive(), 'the live call did not end'
+        assert errors == [], errors
+
+        # (b) The main thread holds the handler's lock, then ends the deferral. The live call waits
+        # for the handler's lock before the deferral's, so the release, which takes the handler's
+        # lock again, takes the deferral's and ends; the live record prints after the main thread
+        # lets the handler's lock go.
+        plain = logging.StreamHandler(sys.stderr)
+        plain.setFormatter(F)
+        plain.lock = SignalingLock(plain.lock, 'deferral-plain')
+        plain_live = threading.Thread(
+            target=_log_from_thread, args=('plain:' + RAW,), name='deferral-plain'
+        )
+        logging.getLogger().handlers[:] = [plain]
+        try:
+            with plain.lock, _run_common.defer_console_logging(hold_now=False):
+                plain_live.start()
+                assert plain.lock.attempted.wait(30), ('live never tried the lock', errors)
+        finally:
+            if plain_live.ident is not None:
+                plain_live.join(30)
+            logging.getLogger().handlers[:] = saved
+        assert not plain_live.is_alive(), 'the live call did not end'
+        assert errors == [], errors
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    names = ("held-1", "held-2", "live")
+    plain_line = f"F\tplain:{_VISIBLE}\n"
+    expected_pty = "".join(f"OWN\\x09{name}:{_VISIBLE}\n" for name in names) + plain_line
+    expected_pipe = "".join(f"OWN\t{name}:{_RAW}\n" for name in names) + plain_line
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
 
 def test_log_custom_row_i_case_17_refusing_metaclass_still_collects(
@@ -1265,6 +1422,197 @@ def test_log_custom_row_i_case_18_logger_queue_listener_and_memory_handler_route
     expected_pipe = "".join(
         f"OWN\t{route}:{_RAW}\nAFTER\t\nOWN\t{route}:{_RAW}\n" for route in routes
     )
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
+
+
+def test_log_custom_row_i_case_18_duck_handlers_get_the_logged_record_on_every_route(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i, beside (18): handlers that logging takes with only ``level`` and
+    ``handle``, a plain class, one with ``__slots__``, a ``Mock`` and a ``Mock`` with a
+    ``StreamHandler`` spec, reached through ``Logger.callHandlers``, a ``QueueListener`` and a
+    ``MemoryHandler``'s ``flush``: each gets the logged record itself, and its own writes to the
+    process's stderr print as written. They stay attached through an embedded call that attaches
+    more of them and a real ``logging.Handler`` and logs a typed record: its end closes only the
+    real handler and gives the logger back its own handler list and level, ducks still in it."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-18-duck",
+        r"""
+        import unittest.mock
+        import click
+        from pivot import cli
+
+        received, closed = [], []
+
+        def _write(prefix, record):
+            received.append(record)
+            sys.stderr.write(prefix + '\t' + record.getMessage() + '\n')
+
+        class Duck:
+            level = 0
+
+            def __init__(self, prefix):
+                self.prefix = prefix
+
+            def handle(self, record):
+                _write(self.prefix, record)
+
+        class Slotted:
+            __slots__ = ('level', 'prefix')
+
+            def __init__(self, prefix):
+                self.level = 0
+                self.prefix = prefix
+
+            def handle(self, record):
+                _write(self.prefix, record)
+
+        def _mock(prefix, **spec):
+            handler = unittest.mock.Mock(**spec)
+            handler.level = 0
+            handler.handle.side_effect = lambda record: _write(prefix, record)
+            handler.close.side_effect = lambda: closed.append(handler)
+            return handler
+
+        handlers = (
+            Duck('DUCK'), Slotted('SLOT'), _mock('MOCK'), _mock('SPEC', spec=logging.StreamHandler)
+        )
+        routes = ('logger', 'queue', 'memory')
+        records = {route: _record(route + ':' + RAW) for route in routes}
+        logger = logging.getLogger('row-i-duck')
+        logger.propagate = False
+        logger.handlers[:] = handlers
+        logger.handle(records['logger'])
+        listener = logging.handlers.QueueListener(queue.SimpleQueue(), *handlers)
+        listener.start()
+        listener.queue.put(records['queue'])
+        listener.stop()
+        for handler in handlers:
+            memory = logging.handlers.MemoryHandler(
+                10, logging.CRITICAL + 1, handler, flushOnClose=False
+            )
+            memory.handle(records['memory'])
+            memory.flush()
+            memory.close()
+        sent = [records[route] for route in routes for _ in handlers]
+        assert len(received) == len(sent), received
+        assert all(got is record for got, record in zip(received, sent)), received
+
+        # The four stay attached while an embedded call, through its own Pivot group, attaches two
+        # more and a real Handler in a new list, sets the logger's level, logs a record whose
+        # message is an object, and returns with all of them attached.
+        class Nested(cli.PivotGroup):
+            def get_command(self, ctx, cmd_name):
+                return self.commands.get(cmd_name) or super().get_command(ctx, cmd_name)
+
+        class Real(logging.Handler):
+            def emit(self, record):
+                _write('REAL', record)
+
+            def close(self):
+                closed.append(self)
+                super().close()
+
+        class Typed:
+            def __str__(self):
+                return 'typed:%s'
+
+        typed = Typed()
+        embedded = logging.LogRecord('c', logging.WARNING, 'f.py', 1, typed, (RAW,), None)
+        fields = dict(vars(embedded))
+        late = (Duck('LATE'), _mock('LATE-SPEC', spec=logging.StreamHandler))
+
+        def _attach():
+            real = Real()
+            logger.setLevel(logging.DEBUG)
+            logger.handlers = [*handlers, *late, real]
+            logger.handle(embedded)
+            return real
+
+        group = Nested(name='nested')
+        group.add_command(click.Command('attach', callback=_attach))
+        prior = logger.handlers
+        received.clear()
+        real = group.main(args=['attach'], prog_name='nested', standalone_mode=False)
+        assert type(real) is Real, real
+        assert closed == [real], closed
+        assert logger.handlers is prior and len(prior) == len(handlers), logger.handlers
+        assert all(got is handler for got, handler in zip(prior, handlers)), prior
+        assert logger.level == logging.NOTSET, logger.level
+        assert len(received) == len(handlers) + 3, received
+        assert all(got is embedded for got in received), received
+        assert embedded.msg is typed and embedded.args[0] is RAW, (embedded.msg, embedded.args)
+        assert vars(embedded) == fields, vars(embedded)
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    expected = "".join(
+        f"{prefix}\t{route}:{_RAW}\n"
+        for route in ("logger", "queue", "memory")
+        for prefix in ("DUCK", "SLOT", "MOCK", "SPEC")
+    ) + "".join(
+        f"{prefix}\ttyped:{_RAW}\n"
+        for prefix in ("DUCK", "SLOT", "MOCK", "SPEC", "LATE", "LATE-SPEC", "REAL")
+    )
+    assert pty_result.stderr == expected.encode(), pty_result
+    assert pipe_result.stderr == expected.encode(), pipe_result
+
+
+def test_log_custom_row_i_case_18_reentry_through_another_own_emit_stays_collected(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """c-log-custom row i, beside (18): handler A's own ``emit`` logs to handler B, whose own
+    ``emit`` logs back to A. On the terminal, A's second record is collected into A's first call
+    and B's call is collected on its own: no control character prints raw, and each record
+    reaches its handler's ``emit`` once."""
+    probe = terminal_probe_driver
+    root = _row_i_project(
+        probe,
+        "custom-row-i-18-reentry",
+        r"""
+        class Outer(logging.StreamHandler):
+            # Its first record's emit logs to a Bridge, which logs back to this handler.
+            def __init__(self, stream):
+                super().__init__(stream)
+                self.seen = []
+
+            def emit(self, record):
+                self.seen.append(record.getMessage())
+                if record.getMessage().startswith('outer:'):
+                    self.stream.write('O1\t')
+                    logging.getLogger('row-i-bridge').handle(_record('bridge:' + RAW))
+                    self.stream.write('O2\n')
+                else:
+                    self.stream.write('RE\t' + record.getMessage() + '\n')
+                self.flush()
+
+        class Bridge(Outer):
+            def emit(self, record):
+                self.seen.append(record.getMessage())
+                self.stream.write('B1\t' + record.getMessage() + '\t')
+                logging.getLogger('row-i-back').handle(_record('back:' + RAW))
+                self.stream.write('B2\n')
+                self.flush()
+
+        outer, bridge = Outer(sys.stderr), Bridge(sys.stderr)
+        for name, handler in (('row-i-bridge', bridge), ('row-i-back', outer)):
+            route = logging.getLogger(name)
+            route.propagate = False
+            route.handlers[:] = [handler]
+        with _unchanged(bridge):
+            _log_checked(outer, _record('outer:' + RAW))
+        assert outer.seen == ['outer:' + RAW, 'back:' + RAW], outer.seen
+        assert bridge.seen == ['bridge:' + RAW], bridge.seen
+        """,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+    expected_pty = f"B1\\x09bridge:{_VISIBLE}\\x09B2\nO1\\x09RE\\x09back:{_VISIBLE}\\x0aO2\n"
+    expected_pipe = f"O1\tB1\tbridge:{_RAW}\tRE\tback:{_RAW}\nB2\nO2\n"
     assert pty_result.stderr == expected_pty.encode(), pty_result
     assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
