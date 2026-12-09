@@ -357,6 +357,11 @@ bindings resolve within that storage rule. A direct call that bypasses all three
 of entry (such as a `functools.partial`, callable object, or C method), a C-to-C call, an opaque
 getter, an entry whose binding needs unsafe or inaccessible dictionary storage, or a change of a
 loader attribute after selection is outside it. Such a load behaves as it would without the check.
+One loader object that serves both a name's clean candidate and a library spec of that name (such
+as a ZIP archive's `zipimporter`) must be allowed to run its own entry on the library spec, and a
+call carrying that library spec therefore reads the same in the probe whichever spec's loader
+attribute the caller used, so a direct call through the candidate spec's loader cannot be told
+apart and is not refused.
 A namespace package's spec from the path finder has no loader: an import statement records it when
 `_load_unlocked` starts, and a direct `module_from_spec` of it records nothing.
 
@@ -370,8 +375,9 @@ does not inherit an earlier candidate query. A call that matches a candidate sel
 name and spec starts that candidate whoever makes it. A call that matches a library or alias
 selection's loader, name and spec, with that loader's entry bound to the loader itself, counts only
 when no other observed loader's entry matched the call or the import system called it for that
-spec: a bound entry shows its receiver, not whose attribute the caller read. A shared binding (a
-static method, class method or bound method stored on the class) names no receiver, so its loader
+spec: a bound entry shows its receiver, not whose attribute the caller read. A shared binding, an
+entry not bound to the loader itself (a static method, a class method of an instance loader, or a
+bound method of another object), does not show which loader object the caller used, so its loader
 is known only through the import system: a call whose matched entries are all shared bindings
 counts as that library or alias selection's own load only when the import system calls it for
 that spec, the name matches, and the spec's own loader resolves the entry to the same binding.

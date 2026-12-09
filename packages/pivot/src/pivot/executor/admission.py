@@ -788,28 +788,30 @@ def attribute_entry(frame, code):
         if selection is None or selection[0] is not spec:
             reason = "its spec was not selected by an import"
         elif (
-            selection[3] == name
+            selection[1][1] == "candidate"
+            and selection[3] == name
             and any(selection[2] is known for known in loaders)
+        ):
+            start_candidate(name, spec, selection[1])
+            return
+        # A shared binding, an entry not bound to the loader itself (a static method, a class
+        # method of an instance loader, or a bound method of another object), does not show
+        # which loader object the caller used. A record bound to its own loader shows the
+        # receiver, but not whose attribute the caller read when another observed loader's
+        # record matched the same call. So the selection's loader is known to have run the call
+        # only through its own-bound record, and only when no other observed loader's record
+        # matched or the import system called the entry for this spec.
+        elif (
+            selection[3] == name
+            and any(
+                call_loader is selection[2] and call_bound is call_loader
+                for _, call_loader, _, call_bound in calls
+            )
             and (
-                selection[1][1] == "candidate"
-                # A shared binding names no receiver, and an own-bound record shows only the
-                # receiver. So only the selection's loader's own-bound record shows that loader
-                # ran the call, and only when no other observed loader's record matched it or
-                # the import system called the entry for this spec.
-                or (
-                    any(
-                        call_loader is selection[2] and call_bound is call_loader
-                        for _, call_loader, _, call_bound in calls
-                    )
-                    and (
-                        all(known is selection[2] for known in loaders)
-                        or import_system_spec(frame, entry) is spec
-                    )
-                )
+                all(known is selection[2] for known in loaders)
+                or import_system_spec(frame, entry) is spec
             )
         ):
-            if selection[1][1] == "candidate":
-                start_candidate(name, spec, selection[1])
             return
         elif import_system_spec(frame, entry) is spec and loads_ordinary_selection(
             frame, code, entry, spec, name, calls
