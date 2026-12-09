@@ -1154,3 +1154,46 @@ def test_terminal_handler_keeps_typed_values_for_structured_encoders(
         + "}\n"
     )
     assert result == terminal_probe.Capture(0, stdout, (extra_line + dict_line).encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_collects_own_emit_of_a_subclass_with_its_own_handle(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A ``StreamHandler`` subclass with its own ``handle`` and its own ``emit`` writes to its
+    terminal stream: the emission shows escaped once, as for any subclass's own ``emit``."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-own-emit",
+        r"""
+        import logging, sys
+
+        class OwnHandle(logging.StreamHandler):
+            def handle(self, record):
+                if self.filter(record):
+                    self.acquire()
+                    try:
+                        self.emit(record)
+                    finally:
+                        self.release()
+                return True
+
+            def emit(self, record):
+                self.stream.write('HE:' + record.getMessage() + '\n')
+                self.flush()
+
+        logger = logging.getLogger('own-handle')
+        logger.propagate = False
+        logger.handlers[:] = [OwnHandle(sys.stderr)]
+        logger.warning(RAW)
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    expected = f"HE:{cases.VISIBLE_FRAGMENT}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
