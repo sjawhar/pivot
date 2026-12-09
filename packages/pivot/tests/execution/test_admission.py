@@ -2060,6 +2060,166 @@ class SetOnly:
     + _INSTANCE_EXEC_OVERRIDE
 )
 
+# A str-subclass dict key whose __eq__ must never run during loading-entry registration.
+_KEY_PREAMBLE = """
+class Key(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("key __eq__ ran")
+"""
+
+# A loader class whose namespace holds Key("exec_module") and no exact-str exec_module.
+_CLASS_NAMESPACE_KEY_SETUP = _helper_custom_loader_setup(
+    preamble=_KEY_PREAMBLE,
+    members="""
+    _key_exec_module = exec_module
+    del exec_module
+    vars()[Key("exec_module")] = _key_exec_module
+    del _key_exec_module
+""",
+)
+
+# A class loader whose own namespace holds Key("exec_module") and no exact-str exec_module.
+_CLASS_LOADER_NAMESPACE_KEY_SETUP = _helper_custom_loader_setup(
+    preamble=_KEY_PREAMBLE
+    + """
+
+def _key_exec_module(module: types.ModuleType) -> None:
+    pass
+""",
+    class_header="class CustomLoader(type):",
+    members="""
+    def __new__(mcls, path):
+        return super().__new__(
+            mcls, "PathLoader", (), {Key("exec_module"): _key_exec_module}
+        )
+""",
+)
+
+# A descriptor class whose namespace holds Key("__get__") and no exact __get__; the trap is armed
+# after class creation because type_ready looks up "__get__" when building the descriptor class.
+_DESCRIPTOR_TYPE_KEY_SETUP = _helper_custom_loader_setup(
+    preamble="""
+key_trap_armed = False
+key_eq_calls = list[object]()
+
+
+class Key(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        if key_trap_armed:
+            key_eq_calls.append(other)
+            raise RuntimeError("key __eq__ ran")
+        return str.__eq__(self, other)
+
+
+class _KeyDescriptor:
+    def _get(self, instance: object, owner: object = None) -> object:
+        raise RuntimeError("descriptor __get__ ran")
+
+    vars()[Key("__get__")] = _get
+    del _get
+""",
+    members="""
+    exec_module = _KeyDescriptor()
+""",
+    post_setup="\nkey_trap_armed = True\n",
+)
+
+# A spec query that checks the armed key trap was never compared after class creation.
+_KEY_CHECKED_QUERY_LOADER = """\
+import importlib.util
+
+assert importlib.util.find_spec("probe_target") is not None
+assert not key_eq_calls, key_eq_calls
+LOADED = None
+"""
+
+# An ordinary loader instance whose reachable __dict__ holds Key("exec_module").
+_INSTANCE_DICT_KEY_SETUP = (
+    _helper_custom_loader_setup(
+        preamble=_KEY_PREAMBLE,
+        initializer=(
+            '        object.__setattr__(self, Key("exec_module"), '
+            + "types.MethodType(_override_exec_module, self))\n"
+        ),
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# A class with an opaque non-data getter and an instance dict holding Key("exec_module").
+_OPAQUE_GETTER_INSTANCE_KEY_SETUP = (
+    _helper_custom_loader_setup(
+        preamble=_KEY_PREAMBLE
+        + """
+
+class _OpaqueGetter:
+    calls = 0
+
+    def __get__(self, instance: object, owner: object = None) -> object:
+        type(self).calls += 1
+        return lambda module: None
+""",
+        initializer=(
+            '        object.__setattr__(self, Key("exec_module"), '
+            + "types.MethodType(_override_exec_module, self))\n"
+        ),
+        members="""
+    exec_module = _OpaqueGetter()
+""",
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# A spec query that checks the opaque non-data getter did not run during registration.
+_OPAQUE_GETTER_QUERY_LOADER = """\
+import importlib.util
+
+assert importlib.util.find_spec("probe_target") is not None
+assert _OpaqueGetter.calls == 0, _OpaqueGetter.calls
+LOADED = None
+"""
+
+# A loader with an uninitialized staticmethod as an unused load_module beside valid entries.
+_UNINITIALIZED_STATICMETHOD_SETUP = _helper_custom_loader_setup(
+    members="\n    load_module = staticmethod.__new__(staticmethod)\n"
+)
+
+# A loader with an uninitialized classmethod as an unused load_module beside valid entries.
+_UNINITIALIZED_CLASSMETHOD_SETUP = _helper_custom_loader_setup(
+    members="\n    load_module = classmethod.__new__(classmethod)\n"
+)
+
+# A loader whose class exec_module is an uninitialized staticmethod shadowed by an instance override.
+_UNINITIALIZED_WRAPPER_OVERRIDE_SETUP = (
+    _helper_custom_loader_setup(
+        initializer="        self.exec_module = types.MethodType(_override_exec_module, self)\n",
+        members="\n    exec_module = staticmethod.__new__(staticmethod)\n",
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# A direct-from-object loader whose __dict__ is a raising property and managed dict holds Key.
+_HIDDEN_DICT_KEY_SETUP = (
+    _helper_custom_loader_setup(
+        preamble=_KEY_PREAMBLE,
+        class_header="class CustomLoader:",
+        initializer=(
+            '        object.__setattr__(self, Key("exec_module"), '
+            + "types.MethodType(_override_exec_module, self))\n"
+        ),
+        members=_RAISING_LOADER_DICT,
+    )
+    + _INSTANCE_EXEC_OVERRIDE
+)
+
+# A spec query that checks both spec presence and that the __dict__ property did not run.
+_HIDDEN_DICT_KEY_QUERY_LOADER = (
+    _DICT_CHECKED_QUERY_LOADER + "assert spec is not None\nLOADED = None\n"
+)
+
 
 @pytest.mark.parametrize(
     ("setup", "caller", "root_files", "ordinary_file", "refused"),
@@ -2151,6 +2311,78 @@ class SetOnly:
             "probe_target.py",
             ("probe_target.py",),
             id="r5-set-only-descriptor-override",
+        ),
+        pytest.param(
+            _CLASS_NAMESPACE_KEY_SETUP,
+            _QUERY_ONLY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-class-namespace-key",
+        ),
+        pytest.param(
+            _CLASS_LOADER_NAMESPACE_KEY_SETUP,
+            _QUERY_ONLY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-class-loader-namespace-key",
+        ),
+        pytest.param(
+            _DESCRIPTOR_TYPE_KEY_SETUP,
+            _KEY_CHECKED_QUERY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-descriptor-type-key",
+        ),
+        pytest.param(
+            _INSTANCE_DICT_KEY_SETUP,
+            _QUERY_ONLY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-instance-dict-key",
+        ),
+        pytest.param(
+            _OPAQUE_GETTER_INSTANCE_KEY_SETUP,
+            _OPAQUE_GETTER_QUERY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-opaque-getter-instance-key",
+        ),
+        pytest.param(
+            _UNINITIALIZED_STATICMETHOD_SETUP,
+            _QUERY_ONLY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-uninitialized-staticmethod",
+        ),
+        pytest.param(
+            _UNINITIALIZED_CLASSMETHOD_SETUP,
+            _QUERY_ONLY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-uninitialized-classmethod",
+        ),
+        pytest.param(
+            _UNINITIALIZED_WRAPPER_OVERRIDE_SETUP,
+            _EDGE_EXEC_LOADER,
+            {"probe_target.py": ""},
+            "probe_target.py",
+            ("probe_target.py",),
+            id="r6-uninitialized-wrapper-instance-override",
+        ),
+        pytest.param(
+            _HIDDEN_DICT_KEY_SETUP,
+            _HIDDEN_DICT_KEY_QUERY_LOADER,
+            {"probe_target.py": ""},
+            None,
+            (),
+            id="r6-hidden-dict-key",
         ),
     ],
 )
