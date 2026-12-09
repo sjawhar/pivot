@@ -31,16 +31,11 @@ import xxhash
 from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import discovery, fingerprint, loaded_source, skip, source_types
+from pivot import discovery, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 
-
-@pytest.fixture(autouse=True)
-def _isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each test starts from an empty record, as a new process does."""
-    monkeypatch.setattr(loaded_source, "_state", loaded_source._Publication(source_types.Payload()))
-    monkeypatch.setattr(loaded_source, "_warned", set[str]())
+pytestmark = pytest.mark.usefixtures("isolated_record")
 
 
 def _load(path: pathlib.Path, text: str, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:

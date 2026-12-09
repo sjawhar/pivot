@@ -14,17 +14,23 @@ import threading
 import time
 import types
 import uuid
-from typing import TYPE_CHECKING, Any, cast, final, override
+import zipfile
+import zipimport
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, final, override
 
 import xxhash
 
-from pivot import discovery, loaded_source
-from pivot.executor import core
+from pivot import discovery, fingerprint, loaded_source, skip
+from pivot.executor import core, worker
+from pivot.storage import store as store_mod
+from pivot.types import LockData
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-    from pivot import source_compilation
+    import pytest
+
+    from pivot import compose, source_compilation
 
 SOURCE = b"def value():\n    return 1\n"
 SOURCE_TEXT = SOURCE.decode()
@@ -512,3 +518,371 @@ class ServingFinder(importlib.abc.MetaPathFinder):
         if self._location is not None:
             return importlib.util.spec_from_file_location(fullname, self._location, loader=loader)
         return importlib.util.spec_from_loader(fullname, loader)
+
+
+ROUTES = ("project", "zip")
+OLD = b'def value():\n    return "old"\n'
+NEW = b'def value():\n    return "new"\n'
+REPLACEMENT = b'def replacement():\n    return "new"\n'
+NEW_ONLY = b'\n\ndef new_only():\n    return "new-only"\n'
+STAGE = b"from reload_helper import value\n\n\ndef stage():\n    return value()\n"
+_NEW_ONLY_STAGE = b"from reload_helper import new_only\n\n\ndef stage():\n    return new_only()\n"
+CLASS_A = b'class Worker:\n    def value(self):\n        return "old"\n'
+CLASS_NEW = b'class Worker:\n    def value(self):\n        return "new"\n'
+KEPT_CLASS_STAGE = (
+    b"import reload_helper\n\n\ndef stage():\n    return reload_helper.Worker().value()\n"
+)
+MARK_STAGE = b"import reload_helper\n\n\ndef stage():\n    return reload_helper.Worker.MARK\n"
+INSTANCE_STAGE = b"import reload_helper\n\n\ndef stage():\n    return reload_helper.Worker().mark\n"
+REBUILD = (
+    "def rebuild(cls):\n"
+    + "    namespace = dict(vars(cls))\n"
+    + "    {change}\n"
+    + '    namespace.pop("__dict__", None)\n'
+    + '    namespace.pop("__weakref__", None)\n'
+    + "    return type(cls)(cls.__name__, cls.__bases__, namespace)\n\n\n"
+    + "@rebuild\n"
+    + "class Worker:\n"
+    + '    MARK = "new"\n'
+)
+MARKER_CHANGES = {
+    "removed": 'del namespace["__firstlineno__"]',
+    "plain-int": 'namespace["__firstlineno__"] = int(str(namespace["__firstlineno__"]))',
+}
+
+NO_FIRSTLINE_SOURCES = {
+    "same-module-assignment": (
+        b'class Worker:\n    MARK = "new"\n\n' + b"Worker.__module__ = Worker.__module__\n"
+    ),
+    "rebuilt-namespace": REBUILD.format(change=MARKER_CHANGES["removed"]).encode(),
+    "factory": (
+        b"def make():\n"
+        + b'    return type("Worker", (), {"__module__": __name__, "MARK": "new"})\n\n\n'
+        + b"Worker = make()\n"
+    ),
+}
+
+SHARED_EMPTY = b'class Worker:\n    VALUE = 1\n    mark = "old"\n'
+SHARED_AFTER = SHARED_EMPTY.replace(b'"old"', b'"new"') + NEW_ONLY
+UNKNOWN_CODE = b'def value():\n    return "compiled A"\n'
+NATIVE_MARK = f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}reload_helper"
+_ROW23_STAGE = b"def stage() -> str:\n    return reload_helper.value()\n"
+
+
+@final
+class Route:
+    def __init__(self, root: pathlib.Path, name: str, route: str) -> None:
+        self.name = name
+        self.route = route
+        self.archive = root / f"{name}.zip"
+        self.path = root / f"{name}.py"
+        if route == "zip":
+            self.path = self.archive / f"{name}.py"
+
+    def write(self, source: bytes) -> None:
+        if self.route == "project":
+            self.path.write_bytes(source)
+            return
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            archive.writestr(f"{self.name}.py", source)
+
+    def loader(self) -> importlib.abc.Loader:
+        if self.route == "project":
+            return discovery._ProjectSourceLoader(self.name, str(self.path))
+        importer = zipimport.zipimporter(str(self.archive))
+        importer.invalidate_caches()
+        return discovery._RecordingLoader(cast("importlib.abc.Loader", cast("object", importer)))
+
+    def load(self, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+        monkeypatch.setitem(sys.modules, self.name, types.ModuleType(self.name))
+        return import_with(self.name, self.loader(), str(self.path))
+
+    def reload(
+        self, module: types.ModuleType, monkeypatch: pytest.MonkeyPatch | None = None
+    ) -> None:
+        finder = ServingFinder(self.name, self.loader(), str(self.path))
+        if monkeypatch is not None:
+            with monkeypatch.context() as patch:
+                patch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+                assert importlib.reload(module) is module
+            return
+        with patched(sys, "meta_path", [finder, *sys.meta_path]):
+            assert importlib.reload(module) is module
+
+    def execute(self, module: types.ModuleType) -> None:
+        loader = self.loader()
+        spec = importlib.util.spec_from_loader(self.name, loader, origin=str(self.path))
+        assert spec is not None
+        spec.has_location = True
+        module.__spec__ = spec
+        module.__loader__ = loader
+        module.__file__ = str(self.path)
+        loader.exec_module(module)
+
+
+def load_stage(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, source: bytes = STAGE
+) -> types.FunctionType:
+    route = Route(root, "reload_stage", "project")
+    route.write(source)
+    module = route.load(monkeypatch)
+    return cast("types.FunctionType", module.stage)
+
+
+class Fingerprinted(NamedTuple):
+    """Test-only evidence: one stage's manifest and the fingerprint scope that collected the
+    source its walk actually selected, so the records the stage carries come from that selection
+    and not from the manifest's hashes."""
+
+    manifest: dict[str, str]
+    scope: fingerprint.StageFingerprintScope
+
+
+def fingerprint_stage(stage: Callable[[], object]) -> Fingerprinted:
+    with fingerprint.stage_fingerprint_scope("reload/stage") as scope:
+        manifest = fingerprint.get_stage_fingerprint(stage)
+    return Fingerprinted(manifest, scope)
+
+
+def stage_records(stage: Fingerprinted) -> tuple[str, dict[str, str] | None]:
+    return loaded_source.stage_records(stage.manifest, stage.scope["source_evidence"].records)
+
+
+def assert_selected(helper: Route, stage: Fingerprinted, selected: bytes, latest: bytes) -> None:
+    """The stage carries the readable record of the run whose code it reached, while the bulk
+    record stays the latest run's."""
+    assert helper.name not in native_unreadable(stage.manifest), stage.manifest
+    token, carried = stage_records(stage)
+    assert carried is not None, "the stage's own selection must travel with it"
+    assert carried[helper.name] == text(helper.path, selected)
+    assert loaded_source.digests()[helper.name] == text(helper.path, latest)
+    assert loaded_source.check_stage(stage.manifest, (), (), token, carried) == ([], [])
+
+
+def native_unreadable(manifest: dict[str, str]) -> set[str]:
+    return skip.unreadable_source_modules(manifest)
+
+
+def assert_native_unreadable(helper: Route, stage: Fingerprinted, latest: bytes) -> None:
+    """The stage's projection is unreadable; the bulk record stays the latest execution's."""
+    assert helper.name in native_unreadable(stage.manifest), stage.manifest
+    token, carried = stage_records(stage)
+    assert carried is not None, "a stage-local unreadable projection must travel with the stage"
+    assert loaded_source._record_fields(carried[helper.name])[1] == ""
+    assert helper.name in loaded_source.check_stage(stage.manifest, (), (), token, carried)[1]
+    latest_digest = loaded_source._record_fields(loaded_source.digests()[helper.name])[1]
+    assert latest_digest == xxhash.xxh64(latest).hexdigest()
+
+
+def assert_new_only_stage_stays_readable(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper: Route,
+    module: types.ModuleType,
+) -> None:
+    """A stage fingerprinted after a kept-code stage, reaching only B, is not contaminated."""
+    stage = load_stage(root, monkeypatch, _NEW_ONLY_STAGE)
+    assert stage() == "new-only"
+    assert loaded_source.getsource(module.new_only) == NEW_ONLY.decode().lstrip("\n")
+    new_only = fingerprint_stage(stage)
+    assert f"func:{helper.name}.new_only" in new_only.manifest
+    assert helper.name not in native_unreadable(new_only.manifest), new_only.manifest
+    token, carried = stage_records(new_only)
+    assert carried is not None
+    assert carried[helper.name] == loaded_source.digests()[helper.name]
+    assert loaded_source._record_fields(carried[helper.name])[1] != ""
+    assert loaded_source.check_stage(new_only.manifest, (), (), token, carried) == ([], [])
+
+
+def bridge(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    module = types.ModuleType("reload_bridge")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+def resident(helper: Route, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    module = types.ModuleType(helper.name)
+    module.__file__ = str(helper.path)
+    monkeypatch.setitem(sys.modules, helper.name, module)
+    return module
+
+
+@final
+class UnrecordedLoader(importlib.abc.Loader):
+    def __init__(self, path: str, source: bytes) -> None:
+        self.path = path
+        self.source = source
+
+    @override
+    def exec_module(self, module: types.ModuleType) -> None:
+        exec(compile(self.source, self.path, "exec", dont_inherit=True), vars(module))
+
+
+_PARTIAL_A = b'# Run A defines only the class the later run keeps.\nclass C:\n    MARK = "old"\n'
+_PARTIAL_B = (
+    b'if "C" not in globals():\n    class C:\n        MARK = "new"\n\n\n'
+    + b'def fresh():\n    return "fresh"\n\n\n'
+    + b"def use(cls):\n    return cls.MARK\n"
+)
+_PARTIAL_STAGE = (
+    b"import functools\n\nimport reload_helper\n\n"
+    + b"FRESH = reload_helper.fresh\n"
+    + b"P = functools.partial(reload_helper.use, reload_helper.C)\n\n\n"
+    + b'def stage():\n    return FRESH() + ":" + P()\n'
+)
+
+
+class _CacheCase(NamedTuple):
+    before: bytes
+    after: bytes
+    stage: bytes
+    bind_before_reload: bool
+    readable_after: tuple[tuple[str, str], ...]
+
+
+CACHE_CASES = {
+    "function": _CacheCase(OLD, NEW, STAGE, True, (("value", NEW.decode()),)),
+    "class": _CacheCase(
+        CLASS_A,
+        CLASS_NEW,
+        KEPT_CLASS_STAGE,
+        False,
+        (
+            ("Worker", CLASS_NEW.decode()),
+            ("Worker.value", '    def value(self):\n        return "new"\n'),
+        ),
+    ),
+    "shared-slot": _CacheCase(SHARED_EMPTY, SHARED_AFTER, INSTANCE_STAGE, False, ()),
+    **{
+        name: _CacheCase(source.replace(b'"new"', b'"old"'), source, MARK_STAGE, False, ())
+        for name, source in NO_FIRSTLINE_SOURCES.items()
+    },
+    # B keeps A's class. FRESH sorts before P, so the walk reaches the helper's file first
+    # through B's code; P's form labels the class by its definition name only, and no replayed
+    # read covers the class body.
+    "partial-class": _CacheCase(
+        _PARTIAL_A,
+        _PARTIAL_B,
+        _PARTIAL_STAGE,
+        False,
+        (("fresh", 'def fresh():\n    return "fresh"\n'),),
+    ),
+}
+
+
+@final
+class UnsafeOrigin:
+    def __init__(self) -> None:
+        self.reads = 0
+
+    @property
+    def origin(self) -> str:
+        self.reads += 1
+        raise AssertionError("a user origin getter must never run")
+
+
+def source_free(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    code: types.CodeType | None = None,
+) -> tuple[types.ModuleType, UnsafeOrigin]:
+    module = types.ModuleType("source_free")
+    namespace = vars(module)
+    unsafe = UnsafeOrigin()
+    if case == "A1":
+        namespace.pop("__spec__", None)
+    elif case in ("A3", "A4"):
+        spec = importlib.machinery.ModuleSpec(module.__name__, loader=None)
+        if case == "A3":
+            vars(spec).pop("origin")
+        namespace["__spec__"] = spec
+    elif case == "A5":
+        namespace["__spec__"] = unsafe
+    elif case == "A6":
+        unrelated = types.ModuleType("unrelated_unsafe_origin")
+        vars(unrelated)["__spec__"] = unsafe
+        monkeypatch.setitem(sys.modules, unrelated.__name__, unrelated)
+    if code is None:
+        compiled = compile(
+            "def value(*_args):\n    return 17\n", str(root / "no-cell-file"), "exec"
+        )
+        code = next(item for item in compiled.co_consts if isinstance(item, types.CodeType))
+    namespace["value"] = types.FunctionType(code, namespace)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module, unsafe
+
+
+def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
+    root = pathlib.Path(".")
+    store = store_mod.WorkspaceStore(
+        project_root=root,
+        pipeline_name="reuse",
+        input_bindings={},
+        cache_dir=root / ".pivot" / "cache" / "files",
+    )
+    remote_calls = list[str]()
+
+    def read_remote(run_key: str, _objects_root: pathlib.Path) -> None:
+        remote_calls.append(run_key)
+        return None
+
+    taken = worker.take_run_cache_row(
+        worker.RunCacheStage(
+            name="reuse/stage",
+            deps={},
+            outs=[],
+            incremental=False,
+            unsafe_fingerprint=False,
+            force=False,
+            code_manifest=dict(manifest),
+            params={},
+            dep_hashes={},
+            hashed_dirs={},
+            lock_data=lock,
+            instance_of=None,
+        ),
+        store,
+        None,
+        state_dir=root / ".pivot",
+        project_root=root,
+        read_remote=read_remote,
+        restore=False,
+        unit=contextlib.nullcontext,
+        commit=lambda restored: restored,
+    )
+    assert taken is None
+    return bool(remote_calls)
+
+
+def assert_reuse(manifest: dict[str, str], *, reusable: bool) -> None:
+    lock = LockData(code_manifest=manifest, params={}, dep_hashes={}, output_hashes={})
+    for explain in (False, True):
+        decision = skip.check_stage(lock, dict(manifest), {}, {}, [], explain=explain)
+        assert decision["changed"] is not reusable
+    assert run_cache_reached(manifest, None) is reusable
+    if not reusable:
+        assert run_cache_reached(manifest, lock) is False
+
+
+def row23_source(root: pathlib.Path, helper: Route, definition: bytes = _ROW23_STAGE) -> bytes:
+    declared = str(helper.path.relative_to(root))
+    return (
+        b"import pivot\nimport reload_helper\n\n\n"
+        + f"@pivot.no_fingerprint(code_deps=[{declared!r}])\n".encode()
+        + definition
+        + b"\n\nwith pivot.Pipeline('row23') as pipeline:\n    pivot.stage(stage)()\n"
+    )
+
+
+def row23_pipeline(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, helper: Route
+) -> compose.Pipeline:
+    stage = load_stage(root, monkeypatch, row23_source(root, helper))
+    return cast("compose.Pipeline", stage.__globals__["pipeline"])
+
+
+def row23_assert_unreadable(manifest: dict[str, str], helper: Route, root: pathlib.Path) -> None:
+    assert native_unreadable(manifest) == {helper.name}, manifest
+    assert manifest[f"file:{helper.path.relative_to(root)}"] == ""
+    assert_reuse(manifest, reusable=False)

@@ -17,19 +17,12 @@ from typing import cast
 
 import pytest
 
-from pivot import loaded_source, source_types
+from pivot import loaded_source
 
 _PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 
 
 # --- Finding 1: a change time stamped in whole seconds -------------------------------------
-
-
-@pytest.fixture
-def isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An empty record, as a new process has (as `test_loaded_source._isolated_record`)."""
-    monkeypatch.setattr(loaded_source, "_state", loaded_source._Publication(source_types.Payload()))
-    monkeypatch.setattr(loaded_source, "_warned", set[str]())
 
 
 def _whole_second_ctime(result: os.stat_result) -> os.stat_result:

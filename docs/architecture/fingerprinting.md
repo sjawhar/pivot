@@ -549,9 +549,12 @@ independent code-object provenance checks.
 `test_recorder_record_is_not_marked_unseen_after_a_scan`,
 `test_pending_pivot_source_is_not_judged_before_recording` and
 `test_only_an_unexecuted_exact_pivot_source_loader_is_deferred`.
-`test_reload_source.py` covers per-run function and class provenance, class markers, shared
-slots, source-free code, `owner:` contributions, native unreadability across reuse tiers and the
-`@no_fingerprint` one-run rule through both trusted routes (`test_row23_file_hash_*`).
+`test_reload_execution.py` and `test_reload_class_markers.py` cover per-run function and class
+provenance, class markers and shared slots; `test_source_free_origins.py` covers source-free code;
+`test_owner_contributions.py` covers `owner:` contributions; `test_reload_reuse_tiers.py` and
+`test_reload_cli_repro.py` cover native unreadability across reuse tiers; and
+`test_declared_file_one_run.py` covers the `@no_fingerprint` one-run rule through both trusted
+routes (`test_row23_file_hash_*`, one of them through the CLI in `test_reload_cli_repro.py`).
 `test_covered_threads.py` exercises the discovery and post-stage scanner paths through the CLI;
 `test_startup_import_respects_recorder_order_in_the_initializer` covers worker startup.
 

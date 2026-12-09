@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import gc
+import importlib.machinery
+import json
+import pathlib
+import subprocess
+import sys
+import types
+import weakref
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+import xxhash
+from tests import test_api
+from tests.fingerprint import source_races
+
+from pivot import api, compose, decorators, loaded_source, project
+
+if TYPE_CHECKING:
+    import collections.abc
+
+# Opt out of package-wide test-module bootstrap: these regressions build fresh projects and
+# isolate loaded-source state to exercise real loaders and unknown-code failure paths.
+_PIVOT_SOURCE_ISOLATION = True
+pytestmark = pytest.mark.usefixtures("isolated_record")
+
+
+def test_no_fingerprint_stage_ignores_unreadable_undeclared_helper_modules(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    undeclared_path = same_stat_project / "undeclared_helper.py"
+    undeclared_path.write_bytes(source_races.OLD)
+    undeclared = types.ModuleType("undeclared_helper")
+    undeclared.__file__ = str(undeclared_path)
+    exec(compile(source_races.OLD, str(undeclared_path), "exec"), vars(undeclared))
+    monkeypatch.setitem(sys.modules, undeclared.__name__, undeclared)
+    stage = source_races.load_stage(
+        same_stat_project,
+        monkeypatch,
+        b"import undeclared_helper\n\n\n"
+        + b"def stage():\n"
+        + b"    return undeclared_helper.value()\n",
+    )
+    info = test_api._stage_info(stage)
+    info["no_fingerprint"] = True
+    computed = api.stage_fingerprint(info["name"], info)
+    assert not source_races.native_unreadable(computed.manifest), computed.manifest
+
+
+_ROW23_VIEW_HELPER = (
+    b"import numpy\n\nDATA = numpy.array([[1, 2, 3], [4, 5, 6]])\n"
+    + b"assert DATA.T is not DATA.T\n"
+)
+_ROW23_VIEW_STAGE = (
+    b"def stage() -> list[list[int]]:\n"
+    + b"    value = reload_helper.DATA\n"
+    + b"    for _ in range(3):\n"
+    + b"        value = value.T\n"
+    + b"    return value.tolist()\n"
+)
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+def test_row23_file_hash_rejects_a_second_run_that_retains_the_called_function(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(source_races.OLD)
+    module = helper.load(monkeypatch)
+    pipeline = source_races.row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    first = dict(pipeline.ensure_fingerprint(info["name"]))
+    assert info["func"]() == "old"
+    assert (
+        first[f"file:{helper.path.relative_to(same_stat_project)}"]
+        == xxhash.xxh64(source_races.OLD).hexdigest()
+    )
+    source_races.assert_reuse(first, reusable=True)
+
+    original = module.value
+    helper.write(source_races.REPLACEMENT)
+    helper.reload(module, monkeypatch)
+
+    assert sys.modules[helper.name] is module
+    assert module.value is original
+    assert info["func"]() == "old"
+    assert loaded_source.digests()[helper.name] == source_races.text(
+        helper.path, source_races.REPLACEMENT
+    )
+    second = pipeline.ensure_fingerprint(info["name"])
+    assert second == api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    source_races.row23_assert_unreadable(second, helper, same_stat_project)
+    assert pipeline.ensure_fingerprint(info["name"]) == second
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+def test_row23_file_hash_rejects_redefined_reachable_code_with_an_unrelated_old_holder(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(source_races.OLD)
+    module = helper.load(monkeypatch)
+    unrelated_holder = [module.value]
+    pipeline = source_races.row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    first = dict(pipeline.ensure_fingerprint(info["name"]))
+    assert info["func"]() == "old"
+    assert not source_races.native_unreadable(first), first
+
+    helper.write(source_races.NEW)
+    helper.reload(module, monkeypatch)
+
+    assert sys.modules[helper.name] is module
+    assert module.value is not unrelated_holder[0]
+    assert unrelated_holder[0]() == "old"
+    assert info["func"]() == "new"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, source_races.NEW)
+    second = pipeline.ensure_fingerprint(info["name"])
+    assert second == api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    source_races.row23_assert_unreadable(second, helper, same_stat_project)
+
+
+def _helper_row23_loaded_process(root: str, route: str) -> None:
+    directory = pathlib.Path(root)
+    with project.bound_root(directory), pytest.MonkeyPatch.context() as patch:
+        helper = source_races.Route(directory, "reload_helper", route)
+        module = helper.load(patch)
+        assert loaded_source.digest(str(helper.path)) is not None
+        stage_module = source_races.Route(directory, "reload_stage", "project").load(patch)
+        pipeline = cast("compose.Pipeline", stage_module.pipeline)
+        info = pipeline.get_stage("row23/stage")
+        assert sys.modules[helper.name] is module
+        output = info["func"]()
+        manifest = pipeline.ensure_fingerprint(info["name"])
+        assert not source_races.native_unreadable(manifest), manifest
+        source_races.assert_reuse(manifest, reusable=True)
+        print(json.dumps({"value": output, "manifest": manifest}))
+
+
+def _helper_row23_run_process(root: pathlib.Path, route: str) -> dict[str, Any]:
+    program = (
+        "import sys\n"
+        + f"sys.path.insert(0, {str(pathlib.Path(__file__).parents[2])!r})\n"
+        + "from tests.fingerprint import test_declared_file_one_run as cases\n"
+        + f"cases._helper_row23_loaded_process({str(root)!r}, {route!r})\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return cast("dict[str, Any]", json.loads(done.stdout))
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+def test_row23_file_hash_of_one_recorded_run_matches_a_fresh_process(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(source_races.NEW)
+    module = helper.load(monkeypatch)
+    pipeline = source_races.row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    manifest = pipeline.ensure_fingerprint(info["name"])
+    file_key = f"file:{helper.path.relative_to(same_stat_project)}"
+
+    assert info["func"]() == module.value() == "new"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, source_races.NEW)
+    assert manifest[file_key] == xxhash.xxh64(source_races.NEW).hexdigest()
+    assert not source_races.native_unreadable(manifest), manifest
+    source_races.assert_reuse(manifest, reusable=True)
+
+    fresh = _helper_row23_run_process(same_stat_project, route)
+    assert fresh["value"] == "new"
+    assert fresh["manifest"][file_key] == manifest[file_key]
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+@pytest.mark.parametrize(
+    ("judge", "judged"),
+    [
+        pytest.param(loaded_source.digests, False, id="unjudged"),
+        pytest.param(loaded_source.record_unseen_modules, True, id="judged-unreadable"),
+    ],
+)
+def test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    judge: collections.abc.Callable[[], object],
+    judged: bool,
+) -> None:
+    first_run = source_races.Route(same_stat_project, "reload_helper", "project")
+    first_run.write(source_races.OLD)
+    loader = importlib.machinery.SourceFileLoader(first_run.name, str(first_run.path))
+    monkeypatch.setitem(sys.modules, first_run.name, types.ModuleType(first_run.name))
+    module = source_races.import_with(first_run.name, loader, str(first_run.path))
+    assert type(module.__loader__) is importlib.machinery.SourceFileLoader
+    assert first_run.name not in loaded_source.digests()
+    assert "__builtins__" in vars(module)
+    original = module.value
+    judge()
+    assert (first_run.name in loaded_source.digests()) is judged
+    assert loaded_source.digest(str(first_run.path)) is None
+    helper = source_races.Route(same_stat_project, first_run.name, route)
+    pipeline = source_races.row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+
+    second_source = b'def replacement() -> str:\n    return "new"\n'
+    helper.write(second_source)
+    helper.execute(module)
+
+    assert sys.modules[helper.name] is module
+    assert module.value is original
+    assert info["func"]() == "old"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, second_source)
+    kept = pipeline.ensure_fingerprint(info["name"])
+    source_races.row23_assert_unreadable(kept, helper, same_stat_project)
+
+    # Reaching only the recorded second run must not hide the unobserved first run.
+    # This control distinguishes the run counter from retained-code provenance checks.
+    declared = str(helper.path.relative_to(same_stat_project))
+    with compose.Pipeline("row23-current") as current:
+        compose.stage(decorators.no_fingerprint(code_deps=[declared])(module.replacement))()
+    current_info = current.get_stage("row23-current/replacement")
+    assert current_info["func"]() == "new"
+    found = current.ensure_fingerprint(current_info["name"])
+    source_races.row23_assert_unreadable(found, helper, same_stat_project)
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+def test_row23_file_hash_of_a_native_transpose_loop_finishes_and_is_reusable(
+    same_stat_project: pathlib.Path, route: str
+) -> None:
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(_ROW23_VIEW_HELPER)
+    source_races.Route(same_stat_project, "reload_stage", "project").write(
+        source_races.row23_source(same_stat_project, helper, _ROW23_VIEW_STAGE)
+    )
+    result = _helper_row23_run_process(same_stat_project, route)
+    assert result["value"] == [[1, 4], [2, 5], [3, 6]]
+    manifest = cast("dict[str, str]", result["manifest"])
+    assert (
+        manifest["file:reload_stage.py"]
+        == xxhash.xxh64((same_stat_project / "reload_stage.py").read_bytes()).hexdigest()
+    )
+    assert (
+        manifest[f"file:{helper.path.relative_to(same_stat_project)}"]
+        == xxhash.xxh64(_ROW23_VIEW_HELPER).hexdigest()
+    )
+    assert not source_races.native_unreadable(manifest), manifest
+    source_races.assert_reuse(manifest, reusable=True)
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+def test_row23_file_hash_stays_unreadable_after_a_fresh_module_replaces_the_pruned_owner(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(source_races.OLD)
+    with monkeypatch.context() as old_session:
+        module = helper.load(old_session)
+        pipeline = source_races.row23_pipeline(same_stat_project, old_session, helper)
+        info = pipeline.get_stage("row23/stage")
+        assert info["func"]() == "old"
+        helper.write(source_races.NEW)
+        helper.reload(module, old_session)
+        assert info["func"]() == "new"
+        reloaded = pipeline.ensure_fingerprint(info["name"])
+        source_races.row23_assert_unreadable(reloaded, helper, same_stat_project)
+        retired = weakref.ref(module)
+        del module, pipeline, info
+
+    fresh = helper.load(monkeypatch)
+    assert fresh is not retired()
+    loaded_source.prune()
+    gc.collect()
+    loaded_source.prune()
+    assert retired() is None, "prune must release the replaced module object"
+    pipeline = source_races.row23_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+    assert info["func"]() == fresh.value() == "new"
+    manifest = pipeline.ensure_fingerprint(info["name"])
+    source_races.row23_assert_unreadable(manifest, helper, same_stat_project)
+    uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    source_races.row23_assert_unreadable(uncached, helper, same_stat_project)
+    assert uncached == manifest

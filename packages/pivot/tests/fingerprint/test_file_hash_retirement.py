@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 import pytest
 import xxhash
 from tests.execution import test_worker_skip_tiers
-from tests.fingerprint import source_races, test_reload_source
+from tests.fingerprint import source_races
 
 from pivot import api, compose, exceptions, loaded_source, project
 from pivot import registry as pivot_registry
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 # Opt out of package-wide test-module bootstrap: this regression isolates loaded-source
 # state to exercise real loaders without seeding private source payloads.
 _PIVOT_SOURCE_ISOLATION = True
-_isolated_record = test_reload_source._isolated_record
+pytestmark = pytest.mark.usefixtures("isolated_record")
 
 _SCALAR_OLD = b"VALUE = 'old'\n"
 _SCALAR_NEW = b"VALUE = 'new'\n"
@@ -59,7 +59,7 @@ class _ModuleCodeRefs:
 def _helper_lifetime_pipeline(
     root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    helper: test_reload_source._Route,
+    helper: source_races.Route,
     *,
     declared: pathlib.Path | None = None,
     definition: bytes = _SCALAR_STAGE,
@@ -74,7 +74,7 @@ def _helper_lifetime_pipeline(
     )
     # A monkeypatch undo entry must not keep the previous stage's globals/pipeline alive.
     sys.modules.pop("reload_stage", None)
-    stage = test_reload_source._helper_stage(root, monkeypatch, source)
+    stage = source_races.load_stage(root, monkeypatch, source)
     return cast("compose.Pipeline", stage.__globals__["pipeline"])
 
 
@@ -94,7 +94,7 @@ def _helper_lifetime_manifests(pipeline: compose.Pipeline) -> dict[str, dict[str
 def _helper_lifetime_assert(
     pipeline: compose.Pipeline,
     root: pathlib.Path,
-    helper: test_reload_source._Route,
+    helper: source_races.Route,
     *,
     digest: str | None = None,
 ) -> dict[str, dict[str, str]]:
@@ -105,8 +105,8 @@ def _helper_lifetime_assert(
     expected = {helper.name} if digest is None else set[str]()
     for manifest in manifests.values():
         assert manifest[f"file:{dependency.key}"] == ("" if digest is None else digest), manifest
-        assert test_reload_source._helper_native_unreadable(manifest) == expected, manifest
-        test_reload_source._helper_assert_reuse(manifest, reusable=digest is not None)
+        assert source_races.native_unreadable(manifest) == expected, manifest
+        source_races.assert_reuse(manifest, reusable=digest is not None)
     return manifests
 
 
@@ -122,7 +122,7 @@ def _helper_lifetime_collect(
 
 
 class _ScalarRetirement(NamedTuple):
-    helper: test_reload_source._Route
+    helper: source_races.Route
     pipeline: compose.Pipeline
     retired: weakref.ReferenceType[types.ModuleType]
     codes: _ModuleCodeRefs
@@ -134,9 +134,9 @@ def _helper_lifetime_retire(
     route: str,
     *,
     intermediate: bool = False,
-    helper: test_reload_source._Route | None = None,
+    helper: source_races.Route | None = None,
 ) -> _ScalarRetirement:
-    helper = test_reload_source._Route(root, "reload_helper", route) if helper is None else helper
+    helper = source_races.Route(root, "reload_helper", route) if helper is None else helper
     helper.write(_SCALAR_OLD)
     codes = _ModuleCodeRefs(helper.path)
     module = source_races._profiled(codes, functools.partial(helper.load, monkeypatch))
@@ -159,7 +159,7 @@ def _helper_lifetime_retire(
 
 
 def _helper_lifetime_disk(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
-    helper = test_reload_source._Route(root, "reload_helper", route)
+    helper = source_races.Route(root, "reload_helper", route)
     helper.write(_SCALAR_OLD)
     # An unimported ZIP member has no disk-file fallback; the archive itself does.
     disk = helper.archive if route == "zip" else helper.path
@@ -186,7 +186,7 @@ def _helper_lifetime_disk(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, r
 
 
 def _helper_lifetime_once(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
-    helper = test_reload_source._Route(root, "reload_helper", route)
+    helper = source_races.Route(root, "reload_helper", route)
     helper.write(_SCALAR_OLD)
     module = helper.load(monkeypatch)
     pipeline = _helper_lifetime_pipeline(root, monkeypatch, helper)
@@ -205,7 +205,7 @@ def _helper_lifetime_repeated(
     executions: int,
     changed: bool,
 ) -> None:
-    helper = test_reload_source._Route(root, "reload_helper", route)
+    helper = source_races.Route(root, "reload_helper", route)
     helper.write(_SCALAR_OLD)
     module = helper.load(monkeypatch)
     pipeline = _helper_lifetime_pipeline(root, monkeypatch, helper)
@@ -231,7 +231,7 @@ class _ScalarPause:
 def _helper_lifetime_overlap(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
-    helper = test_reload_source._Route(root, "reload_helper", route)
+    helper = source_races.Route(root, "reload_helper", route)
     helper.write(_SCALAR_OLD)
     codes = _ModuleCodeRefs(helper.path)
     module = source_races._profiled(codes, functools.partial(helper.load, monkeypatch))
@@ -265,7 +265,7 @@ def _helper_lifetime_overlap(
 def _helper_lifetime_unobserved(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
-    helper = test_reload_source._Route(root, "reload_helper", route)
+    helper = source_races.Route(root, "reload_helper", route)
     helper.write(_SCALAR_OLD)
     loader = (
         zipimport.zipimporter(str(helper.archive))
@@ -340,7 +340,7 @@ def _helper_lifetime_all_stages_die(
 def _helper_lifetime_fresh_report(root: pathlib.Path, route: str) -> dict[str, Any]:
     with project.bound_root(root), pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "dont_write_bytecode", True)
-        helper = test_reload_source._Route(root, "reload_helper", route)
+        helper = source_races.Route(root, "reload_helper", route)
         module = helper.load(patch)
         pipeline = _helper_lifetime_pipeline(root, patch, helper)
         manifests = _helper_lifetime_assert(
@@ -397,7 +397,7 @@ def _helper_lifetime_different_file(
 ) -> None:
     case = _helper_lifetime_retire(root, monkeypatch, route)
     (root / "different").mkdir()
-    other = test_reload_source._Route(root / "different", case.helper.name, route)
+    other = source_races.Route(root / "different", case.helper.name, route)
     other.write(_SCALAR_NEW)
     module = other.load(monkeypatch)
     clean = _helper_lifetime_pipeline(root, monkeypatch, other)
@@ -409,7 +409,7 @@ def _helper_lifetime_different_file(
 
 def _helper_lifetime_alias(
     root: pathlib.Path, route: str, spelling: str
-) -> tuple[test_reload_source._Route, test_reload_source._Route, pathlib.Path]:
+) -> tuple[source_races.Route, source_races.Route, pathlib.Path]:
     first, second = root / "first", root / "second"
     (first / "nested").mkdir(parents=True)
     (second / "nested").mkdir(parents=True)
@@ -420,8 +420,8 @@ def _helper_lifetime_alias(
     else:
         link.symlink_to(first, target_is_directory=True)
         directory = link
-    helper = test_reload_source._Route(directory, "reload_helper", route)
-    other = test_reload_source._Route(second, helper.name, route)
+    helper = source_races.Route(directory, "reload_helper", route)
+    other = source_races.Route(second, helper.name, route)
     other.write(_SCALAR_NEW)
     return helper, other, link
 
@@ -455,7 +455,7 @@ def _helper_lifetime_retarget_loaded_alias(
     retained = None
     retained_code = None
     if live_code:
-        first_source = _SCALAR_OLD + test_reload_source._OLD
+        first_source = _SCALAR_OLD + source_races.OLD
         helper.write(first_source)
         codes = _ModuleCodeRefs(helper.path)
         module = source_races._profiled(codes, functools.partial(helper.load, monkeypatch))
@@ -464,7 +464,7 @@ def _helper_lifetime_retarget_loaded_alias(
         retained_code = weakref.ref(retained.__code__)
         old = _helper_lifetime_pipeline(root, monkeypatch, helper)
         _helper_lifetime_assert(old, root, helper, digest=xxhash.xxh64(first_source).hexdigest())
-        helper.write(_SCALAR_NEW + test_reload_source._REPLACEMENT)
+        helper.write(_SCALAR_NEW + source_races.REPLACEMENT)
         source_races._profiled(codes, functools.partial(helper.reload, module, monkeypatch))
         assert module.value is retained
         sys.modules.pop(helper.name)
@@ -487,7 +487,7 @@ def _helper_lifetime_retarget_loaded_alias(
     expected = xxhash.xxh64(_SCALAR_NEW).hexdigest()
     _helper_lifetime_assert(direct_g, root, other, digest=expected)
 
-    first = test_reload_source._Route(root / "first", helper.name, route)
+    first = source_races.Route(root / "first", helper.name, route)
     direct_f = _helper_lifetime_pipeline(root, monkeypatch, first)
     _helper_lifetime_assert(direct_f, root, first)
     new_alias = _helper_lifetime_pipeline(root, monkeypatch, helper)
@@ -501,7 +501,7 @@ def _helper_lifetime_retarget_loaded_alias(
 
 
 def _helper_lifetime_failed_load(
-    helper: test_reload_source._Route, monkeypatch: pytest.MonkeyPatch
+    helper: source_races.Route, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with pytest.raises(RuntimeError, match="body failed"):
         helper.load(monkeypatch)
@@ -514,13 +514,13 @@ def _helper_lifetime_unknown(
     *,
     failure: str,
 ) -> None:
-    helper = test_reload_source._Route(root, "reload_helper", route)
+    helper = source_races.Route(root, "reload_helper", route)
     helper.write(_SCALAR_OLD)
     if failure == "failed":
         helper.write(_SCALAR_OLD + b"raise RuntimeError('body failed')\n")
         _helper_lifetime_failed_load(helper, monkeypatch)
     else:
-        loader = test_reload_source._UnrecordedLoader(str(helper.path), _SCALAR_OLD)
+        loader = source_races.UnrecordedLoader(str(helper.path), _SCALAR_OLD)
         monkeypatch.setitem(sys.modules, helper.name, types.ModuleType(helper.name))
         source_races.import_with(helper.name, loader, str(helper.path))
         if failure == "missing":
@@ -531,7 +531,7 @@ def _helper_lifetime_unknown(
     _helper_lifetime_assert(pipeline, root, helper)
 
 
-@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+@pytest.mark.parametrize("route", source_races.ROUTES)
 @pytest.mark.parametrize(
     "case",
     [
@@ -643,7 +643,7 @@ class _RunCacheReads:
 def _helper_lifetime_worker_tiers(
     root: pathlib.Path, manifest: dict[str, str], *, reusable: bool
 ) -> None:
-    test_reload_source._helper_assert_reuse(manifest, reusable=reusable)
+    source_races.assert_reuse(manifest, reusable=reusable)
     with state.StateDB(root / ".pivot") as db:
         generation = test_worker_skip_tiers._GenerationCase(root, db)
         generation.lock_data["code_manifest"] = dict(manifest)
@@ -697,7 +697,7 @@ def _helper_lifetime_worker_trust(
 ) -> None:
     frozen = dict(info["fingerprint"])
     effective = worker._effective_source_fingerprint(info, frozen)
-    assert test_reload_source._helper_native_unreadable(effective) == unreadable, effective
+    assert source_races.native_unreadable(effective) == unreadable, effective
     _helper_lifetime_worker_tiers(root, effective, reusable=not unreadable)
     edited, refused = worker._untrusted_modules(
         info, frozen, frozenset(), worker._StageImports(frozenset()), root
@@ -713,9 +713,9 @@ def _helper_lifetime_worker_case(
 ) -> None:
     link = None
     if spelling == "direct":
-        helper = test_reload_source._Route(root, "reload_helper", route)
+        helper = source_races.Route(root, "reload_helper", route)
         (root / "second").mkdir()
-        other = test_reload_source._Route(root / "second", helper.name, route)
+        other = source_races.Route(root / "second", helper.name, route)
         other.write(_SCALAR_NEW)
     else:
         helper, other, link = _helper_lifetime_alias(root, route, spelling)
@@ -785,7 +785,7 @@ def _helper_lifetime_worker_retarget_before_freeze(
     _helper_lifetime_worker_trust(root, frozen, unreadable=set[str]())
 
     # Equal bytes, through F's direct origin: the retargeted alias would also touch G.
-    first = test_reload_source._Route(root / "first", helper.name, route)
+    first = source_races.Route(root / "first", helper.name, route)
     source_races._profiled(codes, functools.partial(first.execute, module))
     assert len(codes.refs) == 2, "both real module bodies must have executed"
     assert module.VALUE == pipeline.get_stage("row23/stage")["func"]() == "old"
@@ -810,7 +810,7 @@ def _helper_lifetime_worker_retarget_before_freeze(
     _helper_lifetime_assert(pipeline, root, helper)
 
 
-@pytest.mark.parametrize("route", test_reload_source._ROUTES)
+@pytest.mark.parametrize("route", source_races.ROUTES)
 @pytest.mark.parametrize(
     "case",
     [
