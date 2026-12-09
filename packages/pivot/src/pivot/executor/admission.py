@@ -481,51 +481,75 @@ load_starts = {
     for function in (bootstrap._load_unlocked, bootstrap.module_from_spec)
 }
 
+def descriptor_flags(value):
+    has_get = False
+    has_data = False
+    for owner in class_mro(type(value)):
+        namespace = class_namespace(owner)
+        has_get = has_get or "__get__" in namespace
+        has_data = has_data or "__set__" in namespace or "__delete__" in namespace
+    return has_get, has_get and has_data
+
 def entry_function(loader, entry):
-    # What loader.<entry>(...) runs, found as attribute lookup finds it but without running a
-    # descriptor or loader code, and the object its first parameter binds. An entry with no
-    # Python code emits no PY_START of its own; only a load start sees a load through it.
+    # Resolve precedence statically before letting a built-in lookup bind a known-safe entry.
+    # Unknown getters stay outside observation, even when they would return Python code.
     loader_type = type(loader)
     is_class = issubclass(loader_type, type)
-    owner_mro = class_mro(loader if is_class else loader_type)
+    owner_mro = class_mro(loader_type)
     found = missing
+    found_owner = None
     for owner in owner_mro:
         found = class_namespace(owner).get(entry, missing)
         if found is not missing:
+            found_owner = owner
             break
-    bound = unbound
-    if is_class:
-        if type(found) is classmethod:
-            found, bound = found.__func__, loader
-        elif type(found) is staticmethod:
-            found = found.__func__
+    has_get, is_data = descriptor_flags(found)
+    if is_class and not is_data:
+        # A metaclass data descriptor wins; otherwise the loader class precedes its metaclass.
+        for owner in class_mro(loader):
+            own = class_namespace(owner).get(entry, missing)
+            if own is not missing:
+                found, found_owner = own, owner
+                has_get, is_data = descriptor_flags(found)
+                break
+    kind = type(found)
+    if (
+        not has_get
+        or kind is function_type
+        or kind is classmethod
+        or kind is staticmethod
+        or kind is method_type
+        or (kind is member_descriptor and found.__objclass__ is found_owner)
+    ):
+        # This bypasses user attribute hooks and reads the actual instance override, including
+        # a managed dict hidden by a __dict__ property. Native binding also preserves slots,
+        # already-bound methods, and classmethod receivers on classes and metaclasses.
+        getter = type.__getattribute__ if is_class else object.__getattribute__
+        try:
+            found = getter(loader, entry)
+        except AttributeError:  # a missing entry or unset native slot
+            return None, unbound
     else:
-        own = {}
-        # Read the real instance dict through a built-in descriptor on the MRO, never a property.
+        if is_class or is_data:
+            return None, unbound
+        # An opaque non-data getter can still be shadowed by an instance entry. An unavailable
+        # real dict is not an empty one: neither it nor the getter can expose a binding here.
+        found = missing
         for owner in owner_mro:
             descriptor = class_namespace(owner).get("__dict__")
             if (
                 type(descriptor) is getset_descriptor or type(descriptor) is member_descriptor
             ) and descriptor.__objclass__ is owner:
-                found_dict = descriptor.__get__(loader, loader_type)
-                if issubclass(type(found_dict), dict):
-                    own = found_dict
+                try:
+                    own = descriptor.__get__(loader, loader_type)
+                except AttributeError:
+                    break
+                if issubclass(type(own), dict):
+                    found = dict.get(own, entry, missing)
                 break
-        kind = type(found)
-        is_data = any(
-            "__set__" in ns or "__delete__" in ns
-            for ns in (class_namespace(owner) for owner in class_mro(kind))
-        )
-        if entry in own and not is_data:
-            found = own[entry]
-            if type(found) is method_type:
-                found, bound = found.__func__, found.__self__
-        elif kind is function_type:
-            bound = loader
-        elif kind is classmethod:
-            found, bound = found.__func__, loader_type
-        elif kind is staticmethod:
-            found = found.__func__
+    bound = unbound
+    if type(found) is method_type:
+        found, bound = found.__func__, found.__self__
     if type(found) is function_type and found.__code__ is check_name_code:
         # Observe the method it wraps, which only a load_module call reaches.
         found = found.__closure__[check_name_code.co_freevars.index("method")].cell_contents
@@ -608,91 +632,86 @@ def entry_calls(frame, code):
             calls.append((entry, loader, target))
     return calls
 
+def fail_attribution(loader, entry, name, reason):
+    owner = loader if issubclass(type(loader), type) else type(loader)
+    attribution_failures.append(
+        f"loading entry {class_qualname(owner)}.{entry}({name!r}) cannot be attributed to a "
+        + f"selected spec: {reason}"
+    )
+
 def attribute_entry(frame, code):
     calls = entry_calls(frame, code)
     if not calls:
         return
     entry, loader, target = calls[0]
     loaders = [call[1] for call in calls]
-    reason = None
     if any(call[0] != entry or call[2] is not target for call in calls):
+        fail_attribution(loader, entry, None, "its code runs more than one loading entry")
+        return
+    if target is missing:
         name = None
-        reason = "its code runs more than one loading entry"
+        spec = None
+    elif entry == "create_module":
+        spec = target
+        name = getattr(spec, "name", None)
+    elif entry == "exec_module":
+        name = getattr(target, "__name__", None)
+        spec = getattr(target, "__spec__", None)
     else:
-        if target is missing:
-            name = None
-            spec = None
-        elif entry == "create_module":
-            spec = target
-            name = getattr(spec, "name", None)
-        elif entry == "exec_module":
-            name = getattr(target, "__name__", None)
-            spec = getattr(target, "__spec__", None)
+        name = target
+        spec = None
+    if not isinstance(name, str):
+        name = None
+    reason = None
+    if spec is not None:
+        selection = selections.get(id(spec))
+        if selection is None or selection[0] is not spec:
+            reason = "its spec was not selected by an import"
+        elif selection[3] == name and any(selection[2] is known for known in loaders):
+            if selection[1][1] == "candidate":
+                start_candidate(name, spec, selection[1])
+            return
         else:
-            name = target
-            spec = None
-        if not isinstance(name, str):
-            name = None
-        mismatched_candidate = False
-        if spec is not None and spec is not missing:
-            selection = selections.get(id(spec))
-            if selection is None or selection[0] is not spec:
-                reason = "its spec was not selected by an import"
-            elif selection[3] == name and any(selection[2] is known for known in loaders):
-                if selection[1][1] == "candidate":
-                    start_candidate(name, spec, selection[1])
+            reason = "its spec was selected for another loader or module name"
+            # Fail before first-winner handling can hide misuse of another unstarted candidate.
+            if selection[1][1] == "candidate" and selection[3] not in started_candidates:
+                fail_attribution(loader, entry, name, reason)
                 return
-            else:
-                reason = "its spec was selected for another loader or module name"
-                # Fail immediately when an unstarted candidate's selected spec is misused.
-                mismatched_candidate = (
-                    selection[1][1] == "candidate" and selection[3] not in started_candidates
-                )
-        if not mismatched_candidate:
-            if target is missing or name is None:
-                if not any(
-                    selection[1][1] == "candidate"
-                    and selection[3] not in started_candidates
-                    and any(selection[2] is known for known in loaders)
-                    for selection in list(selections.values())
-                ):
-                    return
-                reason = (
-                    "its target argument could not be recovered"
-                    if target is missing
-                    else "its target has no module name"
-                )
-            else:
-                # Only a loader that served a candidate selection of this name can start it.
-                served = [
-                    selection
-                    for selection in list(selections.values())
-                    if selection[3] == name and any(selection[2] is known for known in loaders)
-                ]
-                # A candidate that already started in this phase stays the winner of its name, so a
-                # later entry for that name, such as the spec Python's legacy load_module shim
-                # makes, changes nothing.
-                if name in started_candidates or all(
-                    selection[1][1] != "candidate" for selection in served
-                ):
-                    return
-                if entry == "load_module":
-                    # load_module gets only a name: the loader's selections of that name must agree.
-                    if len({selection[1] for selection in served}) == 1:
-                        start_candidate(name, served[0][0], served[0][1])
-                        return
-                    reason = "its loader served specs of this name with different winners"
-                elif reason is None:
-                    reason = (
-                        "the module has no spec"
-                        if entry == "exec_module"
-                        else "it was given no spec"
-                    )
-    owner = loader if issubclass(type(loader), type) else type(loader)
-    attribution_failures.append(
-        f"loading entry {class_qualname(owner)}.{entry}({name!r}) cannot be attributed to a "
-        + f"selected spec: {reason}"
-    )
+    if target is missing or name is None:
+        if any(
+            selection[1][1] == "candidate"
+            and selection[3] not in started_candidates
+            and any(selection[2] is known for known in loaders)
+            for selection in list(selections.values())
+        ):
+            reason = (
+                "its target argument could not be recovered"
+                if target is missing
+                else "its target has no module name"
+            )
+            fail_attribution(loader, entry, name, reason)
+        return
+    # Only a loader that served a candidate selection of this name can start it.
+    served = [
+        selection
+        for selection in list(selections.values())
+        if selection[3] == name and any(selection[2] is known for known in loaders)
+    ]
+    # Keep the phase's winner, including the fresh spec Python's legacy load_module shim makes
+    # for the same already-started name. The mismatched unstarted-spec check above still wins.
+    if name in started_candidates or all(
+        selection[1][1] != "candidate" for selection in served
+    ):
+        return
+    if entry == "load_module":
+        # load_module gets only a name: the loader's selections of that name must agree.
+        if len({selection[1] for selection in served}) == 1:
+            start_candidate(name, served[0][0], served[0][1])
+            return
+        reason = "its loader served specs of this name with different winners"
+    elif reason is None:
+        reason = "the module has no spec" if entry == "exec_module" else "it was given no spec"
+    fail_attribution(loader, entry, name, reason)
 
 def record_load_start(frame, code):
     # Only the selected spec object itself counts: another spec here is another load, never an
@@ -707,7 +726,7 @@ def record_load_start(frame, code):
         loader = spec.loader
         if loader is None or entry_function(loader, "create_module")[0] is not None:
             return
-    start_candidate(spec.name, spec, selection[1])
+    start_candidate(selection[3], spec, selection[1])
 
 def entry_started(code, instruction_offset):
     frame = sys._getframe(1)

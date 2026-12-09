@@ -332,22 +332,27 @@ was selected for. The probe records a candidate when a loading entry of its clea
 starts: `create_module`, `exec_module` or the legacy `load_module`, called by the import system or
 by other code, in a custom loader's override as in the standard implementations. It also records
 it when CPython's `_load_unlocked` starts with that selected spec, and when `module_from_spec`
-does so for a loader whose `create_module` has no Python code. It matches the spec object's
-identity there; another spec is another load. It observes the Python code of those functions and
-methods with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other
-event. Calls through a saved bound method or a saved `module_from_spec` are observed too.
-Registration reads class namespaces, MROs and instance dictionaries through built-in descriptors
-and runs no `__dict__` or metaclass descriptor. The loader object, its class and its state stay
+does so for a loader with no statically observable Python `create_module`. These two record points
+match the spec object's identity and keep its name from selection, even if `spec.name` changes;
+another spec is another load. The probe observes the Python code of those functions and methods
+with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other event.
+Calls through a saved bound method or a saved `module_from_spec` are observed too.
+Registration reads class namespaces and MROs through built-in descriptors. After ruling out an
+unknown getter at the selected entry, a built-in attribute lookup reads its actual instance value
+and preserves native binding, including Python methods held in slots or on a metaclass. It runs
+no custom attribute hook, `__dict__` property or metaclass property. An opaque non-data getter can
+be bypassed only when a built-in dictionary descriptor exposes an instance override; an
+inaccessible dictionary is not treated as empty. The loader object, its class and its state stay
 unchanged, and each call runs with its own arguments, result, cache writes and exceptions. So a
 caught failure keeps its candidate when an extension module's creation fails, when a module object
 that already exists is executed, and when a required loader loads the module itself. The probe sees
-`_load_unlocked`, `module_from_spec` for a loader whose `create_module` has no Python code, and
-loading entries implemented as Python functions; a direct call that bypasses all three to another
-kind of entry (such as a `functools.partial`, callable object, or C method), a C-to-C call, an
-opaque C getter or a change of a loader attribute after selection is outside it, and such a load
-behaves as it would without the check. A namespace package's spec from the path finder has no
-loader: an import statement records it when `_load_unlocked` starts, and a direct `module_from_spec`
-of it records nothing.
+`_load_unlocked`, `module_from_spec` for a loader with no statically observable Python
+`create_module`, and loading entries implemented as Python functions; a direct call that bypasses
+all three to another kind of entry (such as a `functools.partial`, callable object, or C method),
+a C-to-C call, an opaque C getter or a change of a loader attribute after selection is outside it.
+Such a load behaves as it would without the check. A namespace package's spec from the path finder
+has no loader: an import statement records it when `_load_unlocked` starts, and a direct
+`module_from_spec` of it records nothing.
 
 A loading entry's call counts only when its loader, module name and spec match one selection: at
 creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,
