@@ -2720,6 +2720,15 @@ class LibraryLoader(CustomLoader):
 library_loader = LibraryLoader
 """
 
+# A LibraryLoader for `earlier_lib` whose own namespace stores the binding CustomLoader holds.
+_BASE_STORED_LIBRARY_LOADER = """
+class LibraryLoader(CustomLoader):
+    exec_module = CustomLoader.exec_module
+
+
+library_loader = LibraryLoader
+"""
+
 # The body of a legacy load_module that every instance of the loader class runs. It gets only a
 # name, so it runs the first `<name>.custom` in a folder of sys.path that the hook serves, and
 # keeps its module in sys.modules only when that file runs.
@@ -2833,11 +2842,14 @@ except ImportError:
     pass
 """
 
+
 # A required module queries the root candidate and, before it imports the same name from
 # `earlier_lib`, has the finder give that folder a subclass of CustomLoader whose class attribute
-# exec_module is the candidate loader's bound exec_module. No selected loader changes. In the probe
-# that bound method runs the clean file, which fails.
-_CANDIDATE_BOUND_LIBRARY_LOADER = """\
+# exec_module is `stored`, an expression that reads the candidate loader's exec_module. No
+# selected loader changes. LOADED is the module the import leaves in sys.modules, or None.
+def _helper_candidate_bound_library_loader(stored: str) -> str:
+    """Build the caller whose library loader class stores `stored` as its exec_module."""
+    return f"""\
 import importlib
 import importlib.util
 import sys
@@ -2846,7 +2858,7 @@ spec1 = importlib.util.find_spec("probe_target")
 
 
 class CandidateBoundLoader(CustomLoader):
-    exec_module = spec1.loader.exec_module
+    exec_module = {stored}
 
 
 library_loader = CandidateBoundLoader
@@ -2856,7 +2868,13 @@ try:
     import probe_target
 except ImportError:
     pass
+LOADED = sys.modules.get("probe_target")
 """
+
+
+# The library loader class stores the candidate loader's bound exec_module. In the probe that
+# bound method runs the clean file, which fails.
+_CANDIDATE_BOUND_LIBRARY_LOADER = _helper_candidate_bound_library_loader("spec1.loader.exec_module")
 
 # Each case of a shape: its id, the required module's caller, what an ordinary interpreter prints
 # once the caller has run and the file that names from the root, the modules admission refuses,
@@ -3064,6 +3082,32 @@ _STARTUP_QUERY_CHILDREN = {
     )
 }
 
+# A shared exec_module as a classmethod and as a staticmethod: every instance of the loader class
+# runs one function, which takes its file from the module's spec.
+_CLASSMETHOD_EXEC_MEMBER = """
+    @classmethod
+    def exec_module(cls, module):
+        path = module.__spec__.origin
+        with open(path) as source:
+            exec(compile(source.read(), path, "exec"), module.__dict__)
+"""
+_STATICMETHOD_EXEC_MEMBER = """
+    @staticmethod
+    def exec_module(module):
+        path = module.__spec__.origin
+        with open(path) as source:
+            exec(compile(source.read(), path, "exec"), module.__dict__)
+"""
+
+# The same body as a module-level function with no receiver, which a loader's __init__ can store
+# in its instance dict.
+_EXEC_FROM_SPEC_FUNCTION = """
+def _exec_from_spec(module):
+    path = module.__spec__.origin
+    with open(path) as source:
+        exec(compile(source.read(), path, "exec"), module.__dict__)
+"""
+
 
 @pytest.mark.parametrize(
     (
@@ -3134,6 +3178,111 @@ _STARTUP_QUERY_CHILDREN = {
             ("CustomLoader", "exec_module", "another loader or module name"),
             id="instance-library-holds-candidate-bound-method",
         ),
+        # A library loader class that stores, in its own namespace, a shared entry read from the
+        # candidate's loader runs the root's file in an ordinary run, which reads that entry from
+        # the root's loader.
+        *(
+            pytest.param(
+                _helper_custom_loader_setup(
+                    preamble=preamble,
+                    members=members,
+                    post_setup=_EARLIER_LIBRARY_ENTRY + _CALLER_LIBRARY_LOADER_ENTRY,
+                    fresh_loaders=True,
+                    loader_factory="entry_loader",
+                ),
+                None,
+                caller,
+                executor_core.POOL_CHILDREN,
+                "manual_loader.spec1.loader.path"
+                + " if manual_loader.LOADED.__dict__.get('RAN') == 'root' else None",
+                "probe_target.py",
+                ("probe_target", "html"),
+                ("CustomLoader", "exec_module", "another loader or module name"),
+                id=f"instance-library-class-copies-candidate-{shape}",
+            )
+            for shape, preamble, members, caller in (
+                ("classmethod", "", _CLASSMETHOD_EXEC_MEMBER, _CANDIDATE_BOUND_LIBRARY_LOADER),
+                (
+                    "bound-helper",
+                    _BOUND_EXEC_HELPER,
+                    _BOUND_EXEC_MEMBER,
+                    _CANDIDATE_BOUND_LIBRARY_LOADER,
+                ),
+                (
+                    "staticmethod",
+                    "",
+                    _STATICMETHOD_EXEC_MEMBER,
+                    _helper_candidate_bound_library_loader(
+                        "staticmethod(spec1.loader.exec_module)"
+                    ),
+                ),
+            )
+        ),
+        # A library loader class that stores, in its own namespace, the binding its base class
+        # holds. No code copies it from the candidate, and an ordinary run loads the library file.
+        # The refusal is a limit of the design: inside the probe this is the same state as a copy
+        # of the candidate loader's entry.
+        *(
+            pytest.param(
+                _helper_custom_loader_setup(
+                    preamble=preamble,
+                    members=members,
+                    post_setup=(
+                        _EARLIER_LIBRARY_ENTRY
+                        + _CALLER_LIBRARY_LOADER_ENTRY
+                        + _BASE_STORED_LIBRARY_LOADER
+                    ),
+                    fresh_loaders=True,
+                    loader_factory="entry_loader",
+                ),
+                None,
+                _EARLIER_LIBRARY_LOADER,
+                executor_core.POOL_CHILDREN,
+                # The library's origin, only when the root's file did not run in the module.
+                _LOADED_ORIGIN + " if 'RAN' not in manual_loader.LOADED.__dict__ else None",
+                "../earlier_lib/probe_target.custom",
+                ("probe_target", "html"),
+                ("CustomLoader", "exec_module", "another loader or module name"),
+                id=f"library-class-stores-base-{shape}",
+            )
+            for shape, preamble, members in (
+                ("classmethod", "", _CLASSMETHOD_EXEC_MEMBER),
+                ("bound-helper", _BOUND_EXEC_HELPER, _BOUND_EXEC_MEMBER),
+            )
+        ),
+        # Each loader instance holds the same shared entry in its instance dict, which its
+        # __init__ sets. An instance's own entry is not compared, so the library load stays
+        # allowed.
+        *(
+            pytest.param(
+                _helper_custom_loader_setup(
+                    preamble=preamble,
+                    initializer=initializer,
+                    post_setup=_EARLIER_LIBRARY_ENTRY,
+                    fresh_loaders=True,
+                ),
+                None,
+                _EARLIER_LIBRARY_LOADER,
+                executor_core.POOL_CHILDREN,
+                _LOADED_ORIGIN + " if 'RAN' not in manual_loader.LOADED.__dict__ else None",
+                "../earlier_lib/probe_target.custom",
+                (),
+                (),
+                id=f"instance-held-{shape}-library",
+            )
+            for shape, preamble, initializer in (
+                (
+                    "function",
+                    _EXEC_FROM_SPEC_FUNCTION,
+                    "        self.exec_module = _exec_from_spec\n",
+                ),
+                (
+                    "bound-helper",
+                    _BOUND_EXEC_HELPER + "_SHARED_EXEC_HELPER = _BoundExecHelper()\n",
+                    "        self.exec_module = _SHARED_EXEC_HELPER.exec_module\n",
+                ),
+            )
+        ),
         *(
             pytest.param(
                 _helper_custom_loader_setup(
@@ -3180,8 +3329,11 @@ def test_a_shared_loading_function_keeps_distinct_loader_instances_separate(
     classmethod or a helper's bound method stored on the class) starts the root's candidate only
     when it runs on that candidate's selected spec: an earlier library that a new instance of the
     class loads is allowed. The candidate's own loader run on another instance's spec still fails,
-    through an instance method or a shared function. In the startup rows only a module a worker
-    imports at its start queries the candidate."""
+    through an instance method or a shared function. A library loader class that stores, in its
+    own class namespace, a shared entry read from the candidate's loader, or the binding its base
+    class holds, is refused. A shared entry the loader instance holds is not compared and stays
+    allowed. In the startup rows only a module a worker imports at its start queries the
+    candidate."""
     html_location = _hidden_description("html")
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     root, outside, custom = _helper_custom_loading_project(
@@ -3312,8 +3464,12 @@ import probe_target
 LOADED = probe_target
 """
 
-# The same library import through an observed L2 whose class stores L1's bound exec_module.
-_TWO_OBSERVED_BOUND_LIBRARY_LOADER = """\
+
+# The same library import through an observed L2 whose class stores `stored`, an expression that
+# reads L1's exec_module.
+def _helper_two_observed_bound_library_loader(stored: str) -> str:
+    """Build the caller whose observed L2's class stores `stored` as its exec_module."""
+    return f"""\
 import importlib
 import importlib.util
 import sys
@@ -3322,7 +3478,7 @@ spec1 = importlib.util.find_spec("probe_target")
 
 
 class LibraryDirectoryLoader(CustomLoader):
-    exec_module = spec1.loader.exec_module
+    exec_module = {stored}
 
 
 finder = sys.path_importer_cache.get(earlier_lib)
@@ -3339,6 +3495,12 @@ except ImportError:
     pass
 LOADED = sys.modules.get("probe_target")
 """
+
+
+# The same library import through an observed L2 whose class stores L1's bound exec_module.
+_TWO_OBSERVED_BOUND_LIBRARY_LOADER = _helper_two_observed_bound_library_loader(
+    "spec1.loader.exec_module"
+)
 
 # A candidate L1 whose class stores the observed library loader L2's own bound exec_module.
 _CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_SETUP = """\
@@ -3357,14 +3519,6 @@ candidate_finder.loader = CandidateDirectoryLoader(custom)
 _CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_LOADER = (
     _CANDIDATE_HOLDS_OBSERVED_LIBRARY_BOUND_SETUP + _TWO_OBSERVED_MISMATCHED_LOADER
 )
-
-_CLASSMETHOD_EXEC_MEMBER = """
-    @classmethod
-    def exec_module(cls, module):
-        path = module.__spec__.origin
-        with open(path) as source:
-            exec(compile(source.read(), path, "exec"), module.__dict__)
-"""
 
 
 @pytest.mark.parametrize(
@@ -3434,6 +3588,38 @@ _CLASSMETHOD_EXEC_MEMBER = """
             ("CustomLoader", "exec_module", "another loader or module name"),
             id="observed-library-holds-candidate-bound-method",
         ),
+        # L2's class stores, in its own namespace, a shared entry read from L1. An ordinary run
+        # reads that entry from the root's loader, so the load through L2 runs the root's file.
+        *(
+            pytest.param(
+                preamble,
+                members,
+                caller,
+                "manual_loader.spec1.loader.path"
+                + " if manual_loader.LOADED.__dict__.get('RAN') == 'root' else None",
+                "probe_target.py",
+                ("probe_target", "probe_other", "html"),
+                ("CustomLoader", "exec_module", "another loader or module name"),
+                id=f"observed-library-class-copies-candidate-{shape}",
+            )
+            for shape, preamble, members, caller in (
+                ("classmethod", "", _CLASSMETHOD_EXEC_MEMBER, _TWO_OBSERVED_BOUND_LIBRARY_LOADER),
+                (
+                    "bound-helper",
+                    _BOUND_EXEC_HELPER,
+                    _BOUND_EXEC_MEMBER,
+                    _TWO_OBSERVED_BOUND_LIBRARY_LOADER,
+                ),
+                (
+                    "staticmethod",
+                    "",
+                    _STATICMETHOD_EXEC_MEMBER,
+                    _helper_two_observed_bound_library_loader(
+                        "staticmethod(spec1.loader.exec_module)"
+                    ),
+                ),
+            )
+        ),
         pytest.param(
             "",
             "",
@@ -3475,9 +3661,11 @@ def test_a_shared_binding_does_not_bypass_caller_provenance_when_library_loader_
     root's SourceFileLoader and executes the root file. When a loader's class stores the other
     observed loader's bound `exec_module`, both directions are refused: a load through L2 whose
     class stores L1's method runs the candidate loader's code and is refused even from the import
-    system, and a direct call on L1 whose class stores L2's method is refused. An ordinary
-    import-system load through L2 that runs L2's own code stays allowed: its shared classmethod
-    or bound helper, or its own bound method even when L1's class stores it."""
+    system, and a direct call on L1 whose class stores L2's method is refused. A load through L2
+    whose class stores, in its own class namespace, a shared entry read from L1 (a classmethod, a
+    staticmethod or a helper's bound method) is refused the same way. An ordinary import-system
+    load through L2 that runs L2's own code stays allowed: its shared classmethod or bound helper,
+    or its own bound method even when L1's class stores it."""
     html_location = _hidden_description("html")
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     earlier = tmp_path / "earlier_lib"
