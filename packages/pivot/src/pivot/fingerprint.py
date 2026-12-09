@@ -3368,6 +3368,19 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
 
     entries = _entries()
     for klass in _class_mro(loader_type):
+        # A class whose plain metadata (a `str` label naming a loaded plain module whose
+        # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
+        # (the standard library, pivot's own packages) gets no entry whatever classifying it
+        # decides, so it is not classified. Any other class is classified first and its module
+        # read again for the entry, since classifying a class may run code that changes it.
+        name = _class_module(klass)
+        module = sys.modules.get(name) if type(name) is str else None
+        if (
+            type(module) is types.ModuleType
+            and type(_module_namespace(module).get("__file__")) in (str, type(None))
+            and _reached_library_module(klass) is None
+        ):
+            continue
         if not is_user_code(klass):
             _mark_by_name(_reached_library_module(klass), entries)
 
@@ -3454,7 +3467,16 @@ def _is_user_class(cls: type[Any]) -> bool:
     for klass in _class_mro(cls):
         for label, raw in _class_namespace(klass).items():
             for _, member in _class_member_parts(label, raw):
-                if type(member) not in (types.FunctionType, types.MethodType, _LRU_CACHE_TYPE) and (
+                if type(member) is types.FunctionType:
+                    # The wrapper follower's first test, made without its generators. A function
+                    # that is not user code needs the follower only when it wraps another, read
+                    # after that test as the follower reads it; the follower's own first test of
+                    # it is then a hit of `is_user_code`'s cache.
+                    if is_user_code(member):
+                        return True
+                    if not hasattr(member, "__wrapped__"):
+                        continue
+                elif type(member) not in (types.MethodType, _LRU_CACHE_TYPE) and (
                     not issubclass(type(member), functools.partial)
                 ):
                     continue
