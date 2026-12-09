@@ -448,7 +448,8 @@ def percent_message(template: str, args: object) -> str:
     if (not composed and all(_composed_text(value) is None for value in values_to_check)) or (
         "%" in PERCENT_CONVERSION.sub("", template)
     ):
-        # Let Python handle syntax this parser does not read, converting each value once.
+        # Nothing composed to keep, or syntax this parser does not read: let Python format it,
+        # converting each value once.
         text = template % args
         return _Message(text, escape_control(text))
     source = template.terminal if composed else template

@@ -106,10 +106,11 @@ _standalone_invocation = contextvars.ContextVar("standalone_invocation", default
 # Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
 # nested inside that one finds it unset and restores what it found, as an embedder's call does.
 _console_call = contextvars.ContextVar("console_call", default=False)
-# The text the ``Handler.format`` hook last returned in this context, with its handler. The
-# ``StreamHandler.emit`` hook leaves alone only that same string, returned unchanged, so no text
-# is treated twice and no text added after the hook goes untreated.
-_formatted_text: contextvars.ContextVar[tuple[logging.Handler, str] | None] = (
+# The handler whose ``StreamHandler.emit`` hook runs in this context, with the text its
+# ``Handler.format`` hook last returned in that call. The emit hook leaves alone only that same
+# string, returned unchanged, so no text is treated twice and no text added after the hook goes
+# untreated. A ``format`` call outside that emission records nothing.
+_formatted_text: contextvars.ContextVar[tuple[logging.Handler, str | None] | None] = (
     contextvars.ContextVar("formatted_text", default=None)
 )
 # The call of a subclass's own ``emit`` that a collector stands in for (``_emit_collected``).
@@ -306,9 +307,12 @@ def _handler_text(
 
 
 def _format_record(self: logging.Handler, record: logging.LogRecord) -> str:
-    """Record the treated text so ``emit`` can recognize an unchanged passthrough."""
+    """Record the treated text, inside this handler's own ``_emit_record`` call only, so
+    ``emit`` can recognize an unchanged passthrough."""
     result = _handler_text(self, record)
-    _formatted_text.set((self, result))
+    current = _formatted_text.get()
+    if current is not None and current[0] is self:
+        _formatted_text.set((self, result))
     return result
 
 
@@ -317,7 +321,7 @@ def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord)
     a RecursionError goes on and any other error goes to ``handleError``. A subclass's own
     ``format`` result takes the custom formatter's rule unless it returns the base hook's text
     unchanged; the terminator is the handler's own and is never escaped."""
-    token = _formatted_text.set(None)
+    token = _formatted_text.set((self, None))
     try:
         text = self.format(record)
         recorded = _formatted_text.get()
@@ -337,7 +341,8 @@ def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord)
 class _StreamCollector:
     """Stands in for the terminal stream of a subclass's own ``emit`` for one call: it keeps the
     text ``write`` and ``writelines`` receive, and forwards every other attribute to the stream.
-    ``finish`` writes the call's text to the stream once, escaped, then flushes it."""
+    ``finish`` writes the call's text to the stream once, escaped, then flushes it; an empty
+    collection writes and flushes nothing."""
 
     _stream: TextIO
     _parts: list[str]
@@ -362,7 +367,8 @@ class _StreamCollector:
 
     def finish(self) -> None:
         """Write everything collected through ``display.escape_control``, keeping one final line
-        feed raw, and flush the stream."""
+        feed raw, and flush the stream. With nothing collected, write and flush nothing. An error
+        from the write or the flush goes to the caller."""
         if not self._parts:
             return
         text = "".join(self._parts)
@@ -437,9 +443,12 @@ def _emit_collected(
     handler: logging.StreamHandler[TextIO], record: logging.LogRecord, stream: TextIO
 ) -> None:
     """Run the subclass's own ``emit`` with a collector in place of its terminal ``stream``, then
-    write what the call wrote to the stream once, escaped (spec Decision 6, "A subclass's own
-    emit"). An error from ``emit`` goes on after that write. The handler's ``stream``, the
-    contents of its ``__dict__`` and its class are as they were after the call."""
+    write what the call wrote to the stream once, escaped, and flush it (spec Decision 6, "A
+    subclass's own emit"); an empty collection writes and flushes nothing. A failed final write
+    or flush goes to the handler's ``handleError`` (a RecursionError goes on). An error from
+    ``emit`` goes on after that write; when the write or flush also failed, ``emit``'s error is
+    the one that propagates, and any error from ``handleError`` is suppressed. The handler's
+    ``stream``, the contents of its ``__dict__`` and its class are as they were after the call."""
     collector = _StreamCollector(stream)
     token = _collected_emission.set(_CollectedEmission(handler, stream, collector))
     descriptor = inspect.getattr_static(type(handler), "stream", None)
@@ -502,7 +511,7 @@ def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> N
 def _report_logging_error(record: logging.LogRecord, error: BaseException) -> None:
     """Write Python's default logging error report, escaping its outside text before layout.
 
-    The report always goes to ``sys.stderr``, including a nonterminal handler's report. The
+    The report always goes to ``sys.stderr``, including a handler on another stream. The
     error uses ``_terminal_values.shown_traceback``, the call stack uses ``shown_frame``,
     and the message and arguments are escaped without modifying the record. Respect
     ``logging.raiseExceptions``, RecursionError from the message's repr, and OSError from stderr.

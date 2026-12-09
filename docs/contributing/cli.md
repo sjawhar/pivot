@@ -285,10 +285,13 @@ same classification, including when it has no formatter and uses logging's defau
 
 For a native formatter, on a terminal, a pipe or a redirected file, Pivot builds the line
 without adding or changing record attributes (`message`, `asctime` and `exc_text` included).
-The message is made once per call, even if the format does not place it. A composed message
-keeps its authored line breaks and escapes its outside fields; other messages are outside
-text as a whole. Only fields the format places are read and converted. Pivot's computed
-message and time take precedence, then the record's fields, then the formatter's defaults.
+The message is made once per call, even if the format does not place it. For a record that
+keeps logging's own `getMessage`, a composed message or a composed `%s` argument keeps its
+authored line breaks and escapes its outside fields; other messages are outside text as a
+whole. An overridden `getMessage()`'s result, from an instance override or a record factory's
+subclass, is escaped whole, even when it is composed. Only fields the format places are read
+and converted. Pivot's computed message and time take precedence, then the record's fields,
+then the formatter's defaults.
 
 The format string and formatted time keep their own tabs, line breaks and colours. A plain
 message placeholder places the message's terminal view. Other message placeholders apply
@@ -325,11 +328,13 @@ For a handler subclass whose own `emit` writes to its `stream`, Pivot collects t
 `write`, `writelines` and `super().emit` output on a terminal. Inside the call, the formatter's
 text is left unchanged. When `emit` returns or raises, the collected text is escaped once
 through `display.escape_control`, keeping only one final line feed raw, and written and
-flushed to the original stream. An error from `emit` then propagates. After the call, the
-handler's `stream`, the contents of its `__dict__` and its class are as they were; a stream
-the subclass set during the call stays. On a pipe or a redirected file, no collector is used:
-each write appears at once, and `logging.Handler.format` follows the native or custom rule
-above.
+flushed to the original stream; when nothing was collected, nothing is written or flushed. A
+failed final write or flush goes to the handler's `handleError`. An error from `emit` then
+propagates; when the final write or flush also failed, `emit`'s error is the one that
+propagates, and any error from `handleError` is suppressed. After the call, the handler's
+`stream`, the contents of its `__dict__` and its class are as they were; a stream the subclass
+set during the call stays. On a pipe or a redirected file, no collector is used: each write
+appears at once, and `logging.Handler.format` follows the native or custom rule above.
 
 This has costs on a terminal: even a native formatter's own tabs and colour codes show
 escaped, output appears when `emit` ends, and a tab in a terminator written by `super().emit`
