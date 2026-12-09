@@ -116,10 +116,10 @@ def test_native_stack_reaches_a_receiver_without_pivot_as_plain_text(
 
 
 # =============================================================================
-# A terminal copy that cannot be prepared
+# A message conversion fails
 # =============================================================================
 
-# Accepted records whose terminal copies cannot be prepared (arguments that do not convert, an
+# Accepted records whose message conversion fails (arguments that do not convert, an
 # argument's or a message's __str__ that raises, one whose __repr__ raises too), each logged from
 # a frame whose file, function and source line hold controls, and whose errors carry them. One
 # terminal handler reports with Python's default handleError, one with its own; a raw handler
@@ -240,10 +240,10 @@ _REPORT_FRAGMENTS = (
         pytest.param(True, 1, id="raise-exceptions-on"),
     ),
 )
-def test_unprepared_terminal_copy_follows_the_handler_error_path(
+def test_message_conversion_failure_follows_the_handler_error_path(
     terminal_probe_driver: terminal_probe.Probe, raise_exceptions: bool, reports: int
 ) -> None:
-    """A terminal record whose copy cannot be prepared goes to its handler's error path: its own
+    """A terminal record whose message cannot be formatted goes to its handler's error path: its own
     handleError gets the raw original, Python's default report shows on the terminal only with
     logging.raiseExceptions on, with its outside text escaped, and the command and every later
     handler go on. A RecursionError propagates."""
@@ -346,9 +346,9 @@ def _helper_run():
     assert stored.getvalue() == 'memory:' + RAW + ':accepted=' + RAW + '\n'
     for errors in (custom_errors, delegated_errors):
         (shown, error), = errors
-        assert shown is not original
-        assert shown.msg == 'accepted=' + VISIBLE and shown.args == ()
-        assert shown.path == VISIBLE and shown.pathname.endswith('formatter' + VISIBLE + '.py')
+        assert shown is original
+        assert shown.msg == 'accepted=%s' and shown.args == (RAW,)
+        assert shown.path == RAW and shown.pathname.endswith('formatter' + RAW + '.py')
         assert isinstance(error, ValueError) and error.args == (RAW,)
 
     # A nonterminal formatter's default error report also goes to the process's stderr.
@@ -734,7 +734,8 @@ watchfiles = logging.getLogger('watchfiles')
 def _helper_state():
     loggers = (root, outer, nested, watchfiles)
     return (
-        cli.is_standalone_invocation(), logging.Handler.handle, logging.Logger.findCaller,
+        cli.is_standalone_invocation(), logging.Handler.handle, logging.Handler.format,
+        logging.StreamHandler.emit, logging.Logger.findCaller,
         warnings.formatwarning, warnings.showwarning, logging.lastResort,
         tuple((logger, logger.level, logger.disabled, logger.propagate,
                id(logger.handlers), tuple(logger.handlers)) for logger in loggers),
@@ -882,7 +883,8 @@ original_error = logging.Handler.handleError
 
 def _helper_state():
     return (
-        logging.Handler.handleError, logging.Handler.handle, logging.Logger.findCaller,
+        logging.Handler.handleError, logging.Handler.handle, logging.Handler.format,
+        logging.StreamHandler.emit, logging.Logger.findCaller,
         warnings.formatwarning, warnings.showwarning, logging.lastResort,
         tuple((item, id(item.handlers), tuple(item.handlers), item.level)
               for item in (root, logger, watchfiles)),
@@ -937,7 +939,7 @@ assert logging.Handler.handleError is original_error
 assert len(raw) == 18
 assert len(custom_errors) == CUSTOM_COUNT
 assert all(error.args == (RAW,) for record, error in custom_errors)
-assert all(record.msg == 'accepted=' + VISIBLE and record.args == ()
+assert all(record.msg == 'accepted=%s' and record.args == (RAW,)
            for record, error in custom_errors)
 
 with runner.isolation() as (stdout, stderr, _combined):

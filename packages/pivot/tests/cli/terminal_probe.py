@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 import termios
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, final
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast, final
 
 # The standalone probe imports test data, never the checkout's src/pivot package.
 if __package__ in (None, ""):
@@ -79,7 +79,7 @@ def capture(
     cwd: pathlib.Path,
     env: Mapping[str, str],
     *,
-    terminal: bool = False,
+    terminal: bool | Literal["stderr"] = False,
     answer: bytes | None = None,
 ) -> Capture:
     """Read an ordinary child's descriptors to EOF, then wait for its normal exit."""
@@ -94,10 +94,11 @@ def capture(
         )
         stdout, stderr = child.communicate(answer)
         return Capture(child.returncode, stdout, stderr)
-    out_master, out_slave = pty.openpty()
+    out_master, out_slave = os.pipe() if terminal == "stderr" else pty.openpty()
     err_master, err_slave = pty.openpty()
     winsize = struct.pack("HHHH", 24, 120, 0, 0)
-    fcntl.ioctl(out_slave, termios.TIOCSWINSZ, winsize)
+    if terminal is True:
+        fcntl.ioctl(out_slave, termios.TIOCSWINSZ, winsize)
     fcntl.ioctl(err_slave, termios.TIOCSWINSZ, winsize)
     attributes = termios.tcgetattr(err_slave)
     attributes[3] &= ~termios.ECHO
@@ -193,7 +194,7 @@ class Probe:
         self,
         root: pathlib.Path,
         *argv: str,
-        terminal: bool = False,
+        terminal: bool | Literal["stderr"] = False,
         answer: bytes | None = None,
         extra_env: Mapping[str, str] | None = None,
         executable: str | None = None,
@@ -215,6 +216,8 @@ class Probe:
             }
         )
         self._save()
+        if terminal == "stderr":
+            return Capture(result.status, result.stdout, result.stderr.replace(b"\r\n", b"\n"))
         return result.normalized() if terminal else result
 
     def python_code(self, root: pathlib.Path, code: str, *, terminal: bool = False) -> Capture:

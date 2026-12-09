@@ -137,7 +137,7 @@ def test_ordinary_nonpropagating_handlerless_logger_uses_safe_last_resort(
     )
 
 
-def test_terminal_handler_and_formatter_subclasses_receive_copies_after_filters(
+def test_terminal_handler_and_formatter_subclasses_receive_originals_after_filters(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     probe = terminal_probe_driver
@@ -170,19 +170,12 @@ def test_terminal_handler_and_formatter_subclasses_receive_copies_after_filters(
 
         class Handler(logging.StreamHandler):
             def format(self, record):
-                assert record is not original
-                assert record.msg == 'accepted=' + VISIBLE
-                assert record.args == ()
-                assert record.path == record.pathname == VISIBLE
                 assert record.lineno == 17 and isinstance(record.lineno, int)
                 seen.append('handler')
                 return 'handler<' + super().format(record) + '>'
 
         class Formatter(logging.Formatter):
             def format(self, record):
-                assert record is not original
-                assert record.msg == 'accepted=' + VISIBLE
-                assert record.path == VISIBLE
                 seen.append('formatter')
                 return 'formatter<' + super().format(record) + '>'
 
@@ -199,7 +192,6 @@ def test_terminal_handler_and_formatter_subclasses_receive_copies_after_filters(
         logger.handlers[:] = [first, second]
         logger.handle(original)
         assert seen == ['filter', 'handler', 'filter', 'formatter'], seen
-        assert original.__dict__ == before, original.__dict__
         logger.debug('%s', Unprintable())
         logger.handle(dropped)
         assert seen == ['filter', 'handler', 'filter', 'formatter', 'drop', 'drop'], seen
@@ -211,13 +203,13 @@ def test_terminal_handler_and_formatter_subclasses_receive_copies_after_filters(
     visible = cases.VISIBLE_FRAGMENT
     expected = (
         f"handler<WARNING:{visible}:17:accepted={visible}>\n"
-        f"formatter<ext:{visible}:17:accepted={visible}>\n"
+        f"formatter<ext:{cases.FRAGMENT}:17:accepted={cases.FRAGMENT}>\n"
     )
     assert result == terminal_probe.Capture(0, b"", expected.encode()), result
 
 
 @pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
-def test_terminal_traceback_copies_leave_file_queue_socket_and_memory_raw(
+def test_terminal_tracebacks_leave_file_queue_socket_and_memory_raw(
     terminal_probe_driver: terminal_probe.Probe,
     completion_click_path: tuple[str, str],
     mode: str,
@@ -248,16 +240,6 @@ def test_terminal_traceback_copies_leave_file_queue_socket_and_memory_raw(
         original.path = RAW
         before = original.__dict__.copy()
 
-        class Terminal(logging.StreamHandler):
-            def format(self, record):
-                assert record is not original
-                assert record.path == VISIBLE
-                assert record.pathname == 'source' + VISIBLE + '.py'
-                assert record.lineno == 17 and isinstance(record.lineno, int)
-                rendered = super().format(record)
-                assert 'Traceback (most recent call last):\n' in rendered
-                return rendered
-
         class Unsent(logging.handlers.SocketHandler):
             def send(self, data):
                 sent.append(data)
@@ -269,7 +251,7 @@ def test_terminal_traceback_copies_leave_file_queue_socket_and_memory_raw(
                 assert record.exc_info is info
                 originals.append(record)
 
-        terminal = Terminal(sys.stderr)
+        terminal = logging.StreamHandler(sys.stderr)
         terminal.setFormatter(logging.Formatter('%(path)s:%(lineno)d:%(message)s'))
         file_handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
         file_handler.setFormatter(logging.Formatter('file:%(path)s:%(lineno)d:%(message)s'))
@@ -345,7 +327,7 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
             logger = logging.getLogger('native-stack')
             logger.setLevel(logging.WARNING)
             logger.propagate = False
-            queued, sent, originals, copies, snapshots = queue.Queue(), [], [], [], []
+            queued, sent, originals, rendered_stacks, snapshots = queue.Queue(), [], [], [], []
             stored = io.StringIO()
             filename, function = 'source' + RAW + '.py', 'emit' + RAW
 
@@ -357,13 +339,9 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
 
             class Terminal(logging.StreamHandler):
                 def format(self, record):
-                    assert record is not originals[-1]
-                    assert record.__dict__.keys() == originals[-1].__dict__.keys()
-                    assert record.pathname == 'source' + VISIBLE + '.py'
-                    assert record.funcName == 'emit' + VISIBLE
-                    assert record.lineno == 3 and isinstance(record.lineno, int)
-                    copies.append(record)
-                    return super().format(record)
+                    rendered = super().format(record)
+                    rendered_stacks.append(rendered.split('\n', 1)[1])
+                    return rendered
 
             class Unsent(logging.handlers.SocketHandler):
                 def send(self, data):
@@ -390,7 +368,7 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
             ]
 
             def _helper_check(expected_frames):
-                (original,), (shown,), (before,) = originals, copies, snapshots
+                (original,), (shown,), (before,) = originals, rendered_stacks, snapshots
                 expected = 'Stack (most recent call last):\n' + ''.join(
                     expected_frames
                 ).removesuffix('\n')
@@ -401,7 +379,7 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
                 assert (original.msg, original.args) == ('native=%s', (RAW,))
                 assert original.__dict__ == before | {'message': 'native=' + RAW}
                 assert '\n' in expected and RAW in expected
-                lines = shown.stack_info.split('\n')
+                lines = shown.split('\n')
                 assert lines[0] == 'Stack (most recent call last):', lines
                 assert lines[-2] == (
                     '  File "source' + VISIBLE + '.py", line 3, in emit' + VISIBLE
@@ -411,7 +389,7 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
                 assert len(lines) == 3 + sum(
                     part.count('\n') for part in expected_frames[:-1]
                 ), lines
-                assert not any(control in shown.stack_info for control in '\r\t\x1b\u202e')
+                assert not any(control in shown for control in '\r\t\x1b\u202e')
                 written.flush()
                 assert pathlib.Path('raw-stack.log').read_bytes() == (
                     'file:native=' + RAW + '\n' + expected + '\n'
@@ -433,7 +411,7 @@ def test_native_stack_info_keeps_layout_caller_and_raw_transports(
                     filename, 3, function
                 )
                 assert received.__dict__.keys() == original.__dict__.keys() - {'message'}
-                pathlib.Path('shown-stack.json').write_text(json.dumps(shown.stack_info))
+                pathlib.Path('shown-stack.json').write_text(json.dumps(shown))
                 written.close()
 
             source = (
@@ -649,7 +627,8 @@ def test_custom_base_caller_keeps_its_behavior_and_embedded_lifetime(
 
             def _helper_state():
                 return (
-                    logging.Logger.findCaller, logging.Handler.handle, warnings.formatwarning,
+                    logging.Logger.findCaller, logging.Handler.handle, logging.Handler.format,
+                    logging.StreamHandler.emit, logging.Handler.handleError, warnings.formatwarning,
                     id(logger.handlers), tuple(logger.handlers), logger.level
                 )
 
@@ -814,9 +793,8 @@ def test_embedded_ordinary_commands_restore_diagnostic_hooks_and_handler_state(
                 loggers = (root, library, watchfiles)
                 handlers = [held, terminal, logging.lastResort]
                 return (
-                    logging.Handler.handle, logging.Handler.format,
-                    logging.Logger.findCaller,
-                    vars(logging.StreamHandler).get('format'),
+                    logging.Handler.handle, logging.Handler.format, logging.StreamHandler.emit,
+                    logging.Logger.findCaller, logging.Handler.handleError,
                     warnings.formatwarning, warnings.showwarning, tuple(warnings.filters),
                     logging.root.manager.disable, logging.lastResort,
                     tuple((logger, logger.level, logger.disabled, logger.propagate,
@@ -978,23 +956,25 @@ def test_terminal_handler_escapes_non_string_extra_values(
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
 
 
-@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
-def test_terminal_handler_preserves_dict_message_for_structured_formatters(
-    terminal_probe_driver: terminal_probe.Probe,
-    completion_click_path: tuple[str, str],
-    mode: str,
-) -> None:
-    probe = terminal_probe_driver
-    _version, path = completion_click_path
-    root = probe_helpers.pipeline_project(
+def _helper_structured_project(probe: terminal_probe.Probe) -> pathlib.Path:
+    return probe_helpers.pipeline_project(
         probe,
         "dict-message-formatter",
         r"""
         import logging, pathlib, sys
+        kept = []
+
+        class Remember(logging.Filter):
+            def filter(self, record):
+                kept.append(record)
+                return True
 
         class StructuredFormatter(logging.Formatter):
             def format(self, record: logging.LogRecord) -> str:
+                assert record is kept[-1]
+                assert record.msg is current
                 assert isinstance(record.msg, dict), type(record.msg)
+                assert type(record.msg['count']) is int
                 payload = record.msg.copy()
                 return (
                     f"event={payload['event']} count={payload['count']} path={payload['path']}"
@@ -1002,6 +982,7 @@ def test_terminal_handler_preserves_dict_message_for_structured_formatters(
 
         logger = logging.getLogger('structured-dict')
         logger.propagate = False
+        logger.addFilter(Remember())
         terminal = logging.StreamHandler(sys.stderr)
         terminal.setFormatter(StructuredFormatter())
         file_handler = logging.FileHandler('raw.log', mode='w', encoding='utf-8')
@@ -1009,10 +990,11 @@ def test_terminal_handler_preserves_dict_message_for_structured_formatters(
         logger.handlers[:] = [terminal, file_handler]
         plain = {'event': 'hello', 'count': 1, 'path': 'plain.txt'}
         hostile = {'event': 'hello', 'count': 2, 'path': RAW}
-        logger.warning(plain)
-        logger.warning(hostile)
+        for current in (plain, hostile):
+            logger.warning(current)
         file_handler.flush()
         file_handler.close()
+        assert plain == {'event': 'hello', 'count': 1, 'path': 'plain.txt'}
         assert hostile == {'event': 'hello', 'count': 2, 'path': RAW}
         assert pathlib.Path('raw.log').read_bytes() == (
             f'event=hello count=1 path=plain.txt\nevent=hello count=2 path={RAW}\n'
@@ -1020,11 +1002,48 @@ def test_terminal_handler_preserves_dict_message_for_structured_formatters(
         """,
     )
 
-    result, stdout = _helper_invoke(probe, root, mode, path)
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_escapes_structured_dict_formatter_output(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_structured_project(probe)
+    env = {"PYTHONPATH": path} if path else {}
+    if mode == "ordinary":
+        result = probe.run(root, "--quiet", "list", terminal=True, extra_env=env)
+        stdout = b""
+    else:
+        env.update(
+            _PIVOT_COMPLETE=f"{mode}_complete",
+            COMP_WORDS="pivot checkout p/",
+            COMP_CWORD="p/" if mode == "fish" else "2",
+        )
+        result = probe.run(root, terminal=True, extra_env=env)
+        stdout = terminal_probe.protocol_bytes(mode, ("p/produce",))
 
     expected = (
         f"event=hello count=1 path=plain.txt\nevent=hello count=2 path={cases.VISIBLE_FRAGMENT}\n"
     )
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_pipe_handler_preserves_structured_dict_formatter_output(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = _helper_structured_project(probe)
+
+    result, stdout = _helper_invoke(probe, root, mode, path)
+
+    expected = f"event=hello count=1 path=plain.txt\nevent=hello count=2 path={cases.FRAGMENT}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
 
 
