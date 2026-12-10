@@ -91,15 +91,10 @@ _WORDS_CONSTANTS = frozenset(
     }
 )
 # What looks a name up by its text: a reference this walk cannot see
-_BY_TEXT_BUILTINS = frozenset({"getattr", "hasattr", "setattr", "delattr", "__import__"})
-_BY_TEXT_PATHS = frozenset(
-    {
-        "operator.attrgetter",
-        "operator.methodcaller",
-        "importlib.import_module",
-        "importlib.__import__",
-    }
-)
+_ATTR_BUILTINS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+_IMPORT_BUILTIN = "__import__"
+_IMPORT_PATHS = frozenset({"importlib.import_module", "importlib.__import__"})
+_OPERATOR_PATHS = frozenset({"operator.attrgetter", "operator.methodcaller"})
 _PARTIAL = "functools.partial"
 
 
@@ -573,13 +568,48 @@ def _looked_up_by_text(node: ast.AST, scope_of: Mapping[ast.AST, _Scope]) -> str
     match node:
         case ast.Constant(value=str() as text) if text in _CALLEES:
             return f"names {text} as text"
-        case ast.Call(func=func, args=args):
+        case ast.Call(func=func, args=args, keywords=keywords):
             func_paths = _paths(func, scope_of)
-            builtin = isinstance(func, ast.Name) and func.id in _BY_TEXT_BUILTINS and not func_paths
-            texts = {arg.value for arg in args if isinstance(arg, ast.Constant)}
-            looked_up = sorted(str(text) for text in texts & (_FUNCTION_NAMES | _MODULES))
-            if (builtin or func_paths & _BY_TEXT_PATHS) and looked_up:
-                return f"looks up {', '.join(looked_up)} by text"
+            builtin_name = func.id if isinstance(func, ast.Name) and not func_paths else None
+            if builtin_name == _IMPORT_BUILTIN or func_paths & _IMPORT_PATHS:
+                texts = {
+                    arg.value
+                    for arg in (*args, *(kw.value for kw in keywords))
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                }
+                looked_up = sorted(texts & _MODULES)
+                if looked_up:
+                    return f"looks up {', '.join(looked_up)} by text"
+            elif builtin_name in _ATTR_BUILTINS:
+                if (
+                    len(args) >= 2
+                    and isinstance(args[1], ast.Constant)
+                    and isinstance(args[1].value, str)
+                ):
+                    attr = args[1].value
+                    if attr == _STORE_METHOD:
+                        return f"looks up {attr} by text"
+                    target_modules = {
+                        p
+                        for p in _paths(args[0], scope_of)
+                        if p is not None and p in _MODULES | _PACKAGES
+                    }
+                    if target_modules and (
+                        attr in _FUNCTION_NAMES
+                        or attr in _MODULES
+                        or any(
+                            f"{target}.{attr}" in _MODULES | _PACKAGES for target in target_modules
+                        )
+                    ):
+                        return f"looks up {attr} by text"
+            elif func_paths & _OPERATOR_PATHS:
+                texts = {
+                    arg.value
+                    for arg in args
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                }
+                if _STORE_METHOD in texts:
+                    return f"looks up {_STORE_METHOD} by text"
         case ast.Subscript(value=value, slice=ast.Constant(value=str() as text)) if (
             text in _MODULES and "sys.modules" in _paths(value, scope_of)
         ):

@@ -404,16 +404,16 @@ class CorruptListingError(CacheError):
     the plain CLI names no class: only ``repro --tui``'s shutdown text, which names the error's
     class (``cli._run_common.run_tui_with_engine``), shows a subclass's name.
 
-    One rule decides whether a remedy follows the error, and every printer of the error takes it
-    (``with_remedy`` for a line, ``get_suggestion`` for a tip): an error whose ``__cause__`` is
-    an ``OSError`` prints alone. Its message names the entry and the operating system's reason,
-    which is what to put right: a cache object that cannot be read, which the remedy's
-    ``pivot track --force`` would fail to read again until access is given back, or a directory,
-    or a link to one, in the way of a listing file that ``listing.write`` cannot remove, whose
-    message says what to move aside. Any other error is followed by its class's ``REMEDY``
-    (``remedy``). ``listing._warn_stale``, which warns of a committed file passed over rather
-    than of an error, prints this class's ``REMEDY`` without the rule: the refusal it warns of
-    never has an ``OSError`` cause."""
+    One rule decides whether a remedy follows the error, and every printer that appends a remedy
+    uses it (``with_remedy`` for a line, ``get_suggestion`` for a tip): an error whose
+    ``__cause__`` is an ``OSError`` prints alone (``remedy`` is empty). Its message names the
+    entry and the operating system's reason, which is what to put right: a cache object that
+    cannot be read, which the remedy's ``pivot track --force`` would fail to read again until
+    access is given back, or a directory, or a link to one, in the way of a listing file that
+    ``listing.write`` cannot remove, whose message says what to move aside. For any other error,
+    ``remedy`` is its class's ``REMEDY``. ``listing._warn_stale``, which warns of a committed
+    file passed over rather than of an error, prints this class's ``REMEDY`` without the rule:
+    the refusal it warns of never has an ``OSError`` cause."""
 
     REMEDY: ClassVar[str] = (
         "`git checkout <the revision its lock or .pvt came from> -- <file>` restores the one "
