@@ -447,7 +447,7 @@ def test_a_reload_counts_the_earlier_run_of_a_first_import_that_erased_its_names
 _PIVOT_LOADERS = ("project", "zip", "wrapped-source-file")
 
 
-def _trusted_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.machinery.ModuleSpec:
+def _fresh_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.machinery.ModuleSpec:
     """The spec `loader` gives a fresh module whose body sets `VALUE`, a package when `package`."""
     name = f"fresh_{loader.replace('-', '_')}_{'package' if package else 'module'}"
     body = b"VALUE = 'one run'\n"
@@ -485,7 +485,7 @@ def test_a_namespace_only_module_creation_filled_shows_no_earlier_run(
     creation's keys (`__path__` for a package), so the namespace shows no earlier run. After the
     body runs, the namespace shows its run, and the fresh import through Pivot's loader counts
     exactly one execution."""
-    spec = _trusted_spec(same_stat_project, loader, package)
+    spec = _fresh_spec(same_stat_project, loader, package)
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     namespace = vars(module)

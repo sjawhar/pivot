@@ -535,14 +535,6 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from
     assert skip.unreadable_source_modules(manifest) == {module.__name__}, manifest
 
 
-def _source_or_none(function: Callable[..., object]) -> str | None:
-    """`loaded_source.getsource` of `function`, or None when its source is unreadable."""
-    try:
-        return loaded_source.getsource(function)
-    except OSError:
-        return None
-
-
 def _stage_outcome(function: Callable[..., object], module_name: str) -> str:
     """How fingerprinting takes a stage of `function`: `readable`; `unreadable`, when the manifest
     carries the native unreadable-source mark of `module_name` alone, so the stage reruns; or
@@ -558,16 +550,81 @@ def _stage_outcome(function: Callable[..., object], module_name: str) -> str:
     )
 
 
+def _record_preloaded_file_beside_other_text(
+    path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str, target: str
+) -> tuple[types.ModuleType, types.FunctionType, types.FunctionType]:
+    """Write `text` to `path` and import it before the recorder; run `other_text`, compiled under
+    the same file name, in the module's namespace, and check that its `target` has code equal to
+    the file's. Then bind the first name of `target` to the file's object again and `other` to the
+    other text's, record the unchanged file and edit it. Return the module, the file's `target`
+    and the other text's `target`."""
+    path.write_bytes(text.encode())
+    module = helpers.import_before_recorder(path, monkeypatch)
+    namespace = vars(module)
+    name = target.partition(".")[0]
+    original_root = namespace[name]
+    original: types.FunctionType = operator.attrgetter(target)(module)
+    exec(compile(other_text, str(path), "exec"), namespace)
+    other: types.FunctionType = operator.attrgetter(target)(module)
+    assert other.__code__ == original.__code__, "defaults are not part of a function's code"
+    assert other.__code__.co_filename == original.__code__.co_filename
+    assert other.__code__.co_firstlineno == original.__code__.co_firstlineno
+    assert other.__code__.co_qualname == original.__code__.co_qualname
+    assert other.__globals__ is original.__globals__ is namespace
+    namespace["other"] = namespace[name]
+    namespace[name] = original_root
+    _started_now(monkeypatch)
+    loaded_source.record_unseen_modules()
+    path.write_text('EDITED = "after the record"\n')
+    return module, original, other
+
+
 @pytest.mark.parametrize(
-    ("text", "other_text", "target", "stage"),
+    ("text", "other_text", "target"),
     [
         pytest.param(
             'def value(keys=("a", "b")):\n    return keys\n',
             'def value(keys=("a", "b")):\n    return keys\n',
             "value",
-            "readable",
             id="equal-tuple",
         ),
+        pytest.param(
+            'KEYS = ("a",)\ndef value(keys=KEYS):\n    return keys\n',
+            'OTHER = ("x",)\ndef value(keys=OTHER):\n    return keys\n',
+            "value",
+            id="non-literal",
+        ),
+    ],
+)
+def test_a_function_whose_defaults_match_an_unchanged_preloaded_files_def_keeps_the_files_source(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    other_text: str,
+    target: str,
+) -> None:
+    """A function compiled from other text, with code equal to the unchanged file's, keeps the
+    file's source when its defaults match the file's `def`: the same parameters have defaults,
+    and each default the file writes as a literal equals that literal. A default the file writes
+    as any other expression, such as a name, may differ, since the fingerprint reads it from the
+    live function. Recording the file keeps both the module's own function and this one readable,
+    and a stage of either is readable."""
+    path = tmp_path / "preloaded.py"
+    module, original, other = _record_preloaded_file_beside_other_text(
+        path, monkeypatch, text, other_text, target
+    )
+
+    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
+    original_source = loaded_source.getsource(original)
+    assert original_source in text, original_source
+    assert _stage_outcome(original, module.__name__) == "readable"
+    assert loaded_source.getsource(other) == original_source
+    assert _stage_outcome(other, module.__name__) == "readable"
+
+
+@pytest.mark.parametrize(
+    ("text", "other_text", "target", "stage"),
+    [
         pytest.param(
             'def value(keys=("a", "b")):\n    return keys\n',
             'def value(keys=("x", "y", "z")):\n    return keys\n',
@@ -639,13 +696,6 @@ def _stage_outcome(function: Callable[..., object], module_name: str) -> str:
             id="extra-default",
         ),
         pytest.param(
-            'KEYS = ("a",)\ndef value(keys=KEYS):\n    return keys\n',
-            'OTHER = ("x",)\ndef value(keys=OTHER):\n    return keys\n',
-            "value",
-            "readable",
-            id="non-literal",
-        ),
-        pytest.param(
             'class Box:\n    def value(self, keys=("a", "b")):\n        return keys\n',
             'class Box:\n    def value(self, keys=("x",)):\n        return keys\n',
             "Box.value",
@@ -664,42 +714,23 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
 ) -> None:
     """A `def` computes its defaults outside its code object, so a function compiled from other
     text can have code equal to the unchanged file's and still carry other defaults. Recording
-    the file keeps such a function readable only when the same parameters have defaults as in
-    the file's `def`, and each default the file writes as a literal equals that literal, with the
-    same types at every level and a dict's items in the same order. A default the file writes as
-    any other expression, such as a name, is read from the live function by the fingerprint, so
-    it does not matter. A function that breaks this rule is unreadable, so a stage that uses it
-    reruns, or is refused when it carries a list, dict or set default, which no readable source
-    shows to be a literal; the module's own function keeps the file's source either way."""
+    the file leaves such a function unreadable when a parameter has a default the file's `def`
+    lacks, or lacks one the `def` gives, or when a default the file writes as a literal differs
+    from that literal: in value, in a float's sign, in type at any level, or in a dict's item
+    order. A stage that uses it reruns, or is refused when it carries a list, dict or set
+    default, which no readable source shows to be a literal; the module's own function keeps the
+    file's source either way."""
     path = tmp_path / "preloaded.py"
-    data = text.encode()
-    path.write_bytes(data)
-    module = helpers.import_before_recorder(path, monkeypatch)
-    namespace = vars(module)
-    name = target.partition(".")[0]
-    original_root = namespace[name]
-    original: types.FunctionType = operator.attrgetter(target)(module)
-    exec(compile(other_text, str(path), "exec"), namespace)
-    other: types.FunctionType = operator.attrgetter(target)(module)
-    assert other.__code__ == original.__code__, "defaults are not part of a function's code"
-    assert other.__code__.co_filename == original.__code__.co_filename
-    assert other.__code__.co_firstlineno == original.__code__.co_firstlineno
-    assert other.__code__.co_qualname == original.__code__.co_qualname
-    assert other.__globals__ is original.__globals__ is namespace
-    namespace["other"] = namespace[name]
-    namespace[name] = original_root
-    _started_now(monkeypatch)
+    module, original, other = _record_preloaded_file_beside_other_text(
+        path, monkeypatch, text, other_text, target
+    )
 
-    loaded_source.record_unseen_modules()
-    path.write_text('EDITED = "after the record"\n')
-
-    assert loaded_source.digests()[module.__name__] == _text(path, data)
+    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
     original_source = loaded_source.getsource(original)
     assert original_source in text, original_source
     assert _stage_outcome(original, module.__name__) == "readable"
-    other_source = _source_or_none(other)
-    assert (other_source is not None) is (stage == "readable"), other_source
-    assert other_source in (None, original_source), "a readable function shows the file's def"
+    with pytest.raises(OSError):
+        loaded_source.getsource(other)
     assert _stage_outcome(other, module.__name__) == stage
 
 

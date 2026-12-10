@@ -4540,7 +4540,7 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         if expressions is None:
             expressions = _default_expressions(func)
         expression = expressions.get(parameter)
-        literal = _NOT_A_LITERAL if expression is None else _literal_value(expression)
+        literal = _literal_value(expression)
         if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
             continue
         text = _immutable_value_text(value)
@@ -4655,7 +4655,7 @@ def manifest_value(key: str, obj: Any) -> str | None:
     if _is_artifact_handles(value, compose.ArtifactHandle):
         return None
     expression = _default_expressions(owner).get(name)
-    literal = _NOT_A_LITERAL if expression is None else _literal_value(expression)
+    literal = _literal_value(expression)
     if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
         return None
     text = _immutable_value_text(value)
@@ -4706,14 +4706,16 @@ def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunc
         return None
 
 
-# What `_literal_value` gives for an expression that is not a Python literal.
+# What `_literal_value` gives when there is no expression or it is not a Python literal.
 _NOT_A_LITERAL = object()
 
 
-def _literal_value(expression: ast.expr) -> object:
+def _literal_value(expression: ast.expr | None) -> object:
     """The value of `expression` when it is a Python literal, which the AST records in full;
-    `_NOT_A_LITERAL` when it is not, or when this process lacks the memory or the stack to
-    evaluate it."""
+    `_NOT_A_LITERAL` when there is no expression, when it is not a literal, or when this process
+    lacks the memory or the stack to evaluate it."""
+    if expression is None:
+        return _NOT_A_LITERAL
     try:
         return ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):

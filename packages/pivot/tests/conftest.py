@@ -296,7 +296,8 @@ def _assertion_source(filename: str) -> bytes | None:
 @functools.cache
 def _assertion_code(filename: str, config: pytest.Config) -> types.CodeType:
     # pytest's rewrite of the file; bytes edited after verification only leave functions unreadable.
-    return pytest_rewrite._rewrite_test(pathlib.Path(filename), config)[1]
+    _stat, code = pytest_rewrite._rewrite_test(pathlib.Path(filename), config)
+    return code
 
 
 @pytest.fixture(autouse=True)

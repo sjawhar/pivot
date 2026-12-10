@@ -1737,16 +1737,20 @@ type _Definitions = Mapping[tuple[int, str], ast.arguments]
 
 def _definitions(tree: ast.Module | None) -> _Definitions:
     """The parameters of each `def` in `tree`, a run's parsed bytes (None when they do not parse,
-    which leaves the table empty), by its code's first line, which is its first decorator's line
-    when it has decorators, and its name."""
+    which leaves the table empty), by its code's first line (`_first_line`) and its name."""
     table = dict[tuple[int, str], ast.arguments]()
     if tree is None:
         return table
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
-            table[(first, node.name)] = node.args
+            table[(_first_line(node), node.name)] = node.args
     return table
+
+
+def _first_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
+    """The first line CPython gives the code of `node`, a `def` or a class: its first decorator's
+    line when it has decorators, else its own line."""
+    return node.decorator_list[0].lineno if node.decorator_list else node.lineno
 
 
 def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> bool:
@@ -1790,10 +1794,10 @@ def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> 
 
 
 def _default_matches(value: object, expression: ast.expr) -> bool:
-    """Whether `value` may be the default a `def` writes as `expression`: any value when the
-    expression is not a literal, as `fingerprint._literal_value` decides, else only a value equal
-    to that literal (`fingerprint.equals_literal`). A literal this process lacks the memory or the
-    stack to evaluate here is not trusted, since the fingerprint may still take it as a literal."""
+    """Whether `value` may be the default a `def` writes as `expression`: any value when
+    `ast.literal_eval` finds no literal in the expression, else only a value equal to that literal
+    (`fingerprint.equals_literal`). A literal this process lacks the memory or the stack to
+    evaluate here is not trusted, since the fingerprint may still take it as a literal."""
     try:
         literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):
@@ -1951,9 +1955,7 @@ def _claim(
     class_lines = frozenset[int]()
     if policy.verifies and tree is not None:
         class_lines = frozenset(
-            min([node.lineno, *(item.lineno for item in node.decorator_list)])
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ClassDef)
+            _first_line(node) for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
         )
     claim = source_types.Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
