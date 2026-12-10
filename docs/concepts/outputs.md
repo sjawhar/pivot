@@ -205,6 +205,14 @@ again: it refuses while a listing it did not write is in the way. When the
 cache's copy itself cannot be read, the error names it with the system's reason
 and gives no steps: give access back to it.
 
+For a cache copy whose bytes hash to another value, remove only the cache object
+the error names before following the restore steps above.
+
+Different listing bytes at the same hash need a different repair. Keep both
+copies until you know which one lists the directory's files. Move the other
+copy aside. If it is the committed listing, rename it to an unused name in
+the same directory. If it is the cache's copy, move it out of the cache.
+
 `pivot init` writes `*.listing -merge` into `.gitattributes`, so git never
 merges a listing line by line: when both branches of a merge changed a
 directory, its listing conflicts beside its conflicted lock. Take both from one
