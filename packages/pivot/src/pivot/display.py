@@ -282,27 +282,19 @@ def config_key_kind(key: object) -> str | None:
     return None
 
 
-def holds_a_container_twice(
-    value: object, *, include_keys: bool = True, mappings_only: bool = False
-) -> bool:
+def holds_a_container_twice(value: object, *, include_keys: bool = True) -> bool:
     """Whether ``value`` holds one list or mapping more than once, itself included.
 
     By default follow every mapping key/value, list/tuple item and set member. With
     ``include_keys=False``, follow only values and items: mapping keys, set members and the key
-    slot of a two-item tuple (a ``!!pairs`` pair) show separately by the key rule. With
-    ``mappings_only=True``, descend only through mappings, as a listing flattens them; each
-    other value is displayed independently. Repeating a tuple, set or scalar alone never counts.
+    slot of a two-item tuple (a ``!!pairs`` pair) show separately by the key rule. Repeating a
+    tuple, set or scalar alone never counts.
 
     The walk (``_held_items``) stops at the first repeated list or mapping, so a value whose text
     would write one list 2^40 times answers at once, and a value nested deeper than Python's
     stack cannot overflow it.
     """
-    return any(
-        repeated
-        for _, repeated in _held_items(
-            value, include_keys=include_keys, mappings_only=mappings_only
-        )
-    )
+    return any(repeated for _, repeated in _held_items(value, include_keys=include_keys))
 
 
 def holds_a_tagged_value(value: object) -> bool:
@@ -320,11 +312,11 @@ def holds_a_tagged_value(value: object) -> bool:
 
 
 def _held_items(
-    value: object, *, include_keys: bool = True, mappings_only: bool = False
+    value: object, *, include_keys: bool = True
 ) -> collections.abc.Generator[tuple[object, bool]]:
     """``value`` and each item it holds, through every list, tuple (a ``!!pairs`` pair), set, and
-    mapping's keys and values, each with whether it is a list or mapping met before. The flags
-    select the edges ``holds_a_container_twice`` describes.
+    mapping's keys and values, each with whether it is a list or mapping met before.
+    ``include_keys`` selects the edges ``holds_a_container_twice`` describes.
 
     One walk with a stack of its own reads the members of each list, mapping and set once, the
     first time it meets it, and a tuple's each time, so a caller that stops at an item reads no
@@ -334,8 +326,6 @@ def _held_items(
     pending: list[object] = [value]
     while pending:
         item = pending.pop()
-        if mappings_only and not isinstance(item, collections.abc.Mapping):
-            continue
         if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
             identity = id(cast("object", item))
             if identity in seen:

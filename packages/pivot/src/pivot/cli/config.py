@@ -15,9 +15,14 @@ from pivot.remote import config as remote_config
 _STATE_DIR_PATH = ("core", "state_dir")
 
 
-def _value_for_display(value: Any) -> Any:
-    """A whole displayed value by kind when its values/items repeat a container, else itself."""
-    if display.holds_a_container_twice(value, include_keys=False):
+def _value_for_display(value: Any, originals: dict[int, tuple[Any, Any]]) -> Any:
+    """A whole displayed value by kind when its values/items repeat a container, else itself.
+
+    A scoped read's copy is judged by its original (``originals``, from ``_keys_as_text``): the
+    copy keeps a ``!!pairs`` pair's value as the file read it, so a list or mapping held both
+    there and through mappings and lists is two objects in the copy and one in the original."""
+    judged = originals[id(value)][1] if id(value) in originals else value
+    if display.holds_a_container_twice(judged, include_keys=False):
         return display.remote_value_kind(value)
     return value
 
@@ -101,20 +106,29 @@ def _json_entries(texts: list[tuple[str, object, Any]]) -> list[tuple[str, objec
     return entries
 
 
-def _scoped_config(path: pathlib.Path) -> tuple[dict[str, Any], dict[int, int]]:
+def _scoped_config(
+    path: pathlib.Path,
+) -> tuple[dict[str, Any], dict[int, int], dict[int, tuple[Any, Any]]]:
     """The config file at ``path`` as ``--local`` and ``--global`` read it: every key under a tag
     (a ``TaggedScalar``) of every mapping reached through mappings and lists, as its text,
     unhidden (a key is hidden where it is shown). A tagged key whose text its mapping already
     holds keeps its object, so no entry is lost; it shows as that text, and
     ``config_files.key_text`` matches it by it. Also the line from 1 where each mapping and list
-    of it starts in the file, by the ``id`` of the read one (``_keys_as_text``)."""
+    of it starts in the file, and each read mapping and list with its original, by the ``id`` of
+    the read one (``_keys_as_text``)."""
     lines = dict[int, int]()
-    data = _keys_as_text(config.load_config_file(path), {}, lines, file=path)
-    return cast("dict[str, Any]", data), lines
+    originals = dict[int, tuple[Any, Any]]()
+    data = _keys_as_text(config.load_config_file(path), {}, lines, originals, file=path)
+    return cast("dict[str, Any]", data), lines, originals
 
 
 def _keys_as_text(
-    value: Any, copies: dict[int, Any], lines: dict[int, int], *, file: pathlib.Path | None = None
+    value: Any,
+    copies: dict[int, Any],
+    lines: dict[int, int],
+    originals: dict[int, tuple[Any, Any]],
+    *,
+    file: pathlib.Path | None = None,
 ) -> Any:
     """``value`` with the keys of each mapping reached through mappings and lists as
     ``_scoped_config`` reads them. ``copies`` holds the copy of each mapping and list already
@@ -122,17 +136,20 @@ def _keys_as_text(
     once and its copy shared as the original is, so the read stays linear in the file's size
     however many aliases name one node. The walk ends, as ``config_files.parse_yaml`` refuses a
     mapping or list that holds itself. ``lines`` gets the line where each original starts
-    (``config_files.value_line``), by the ``id`` of its copy. At the top level alone, ``file`` is
-    supplied so each entry's walk can refuse a value too deep, naming that value's line."""
+    (``config_files.value_line``), and ``originals`` the copy with its original, by the ``id`` of
+    the copy: holding both keeps each recorded ``id`` that of its object while the map lives. At
+    the top level alone, ``file`` is supplied so each entry's walk can refuse a value too deep,
+    naming that value's line."""
     if not isinstance(value, (dict, list)):
         return value
     original = cast("dict[object, Any] | list[Any]", value)
     if id(original) in copies:
         return copies[id(original)]
     if isinstance(original, list):
-        read_items = [_keys_as_text(item, copies, lines) for item in original]
+        read_items = [_keys_as_text(item, copies, lines, originals) for item in original]
         copies[id(original)] = read_items
         lines[id(read_items)] = config_files.value_line(original)
+        originals[id(read_items)] = (read_items, original)
         return read_items
     held = {key for key in original if isinstance(key, str)}
     read = dict[object, Any]()
@@ -141,13 +158,14 @@ def _keys_as_text(
         if as_text:
             held.add(str(key))
         if file is None:
-            item = _keys_as_text(item, copies, lines)
+            item = _keys_as_text(item, copies, lines, originals)
         else:
             with config_files.refusing_too_deep(file, config_files.value_line(item)):
-                item = _keys_as_text(item, copies, lines)
+                item = _keys_as_text(item, copies, lines, originals)
         read[str(key) if as_text else key] = item
     copies[id(original)] = read
     lines[id(read)] = config_files.value_line(original)
+    originals[id(read)] = (read, original)
     return read
 
 
@@ -192,20 +210,15 @@ def _json_value(value: Any) -> Any:
     return _format_value(value)
 
 
-def _json_listed_value(value: Any) -> Any:
-    """Nest listed mappings, judging each displayed leaf alone as a plain row does."""
-    if not isinstance(value, dict):
-        return _json_value(_value_for_display(value))
+def _json_listed_value(key: object, value: Any, originals: dict[int, tuple[Any, Any]]) -> Any:
+    """``value``, the value of ``key``, for a JSON listing: a mapping the listing expands
+    (``_listing_expands``) as an object of its entries, any other value judged alone as a plain
+    row judges it (``_value_for_display``)."""
+    if not _listing_expands(key, value):
+        return _json_value(_value_for_display(value, originals))
     mapping = cast("dict[object, Any]", value)
-    entries = _json_entries([(_json_key_text(key), key, item) for key, item in mapping.items()])
-    return {
-        shown: (
-            _json_value(_value_for_display(item))
-            if config_files.key_text(key) == "remotes"
-            else _json_listed_value(item)
-        )
-        for shown, key, item in entries
-    }
+    entries = _json_entries([(_json_key_text(name), name, item) for name, item in mapping.items()])
+    return {shown: _json_listed_value(name, item, originals) for shown, name, item in entries}
 
 
 def _redact_remote_value(value: Any) -> Any:
@@ -265,9 +278,34 @@ def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
     return shown
 
 
+def _listing_expands(key: object, value: object) -> bool:
+    """Whether a listing expands ``value``, the value of ``key``, into an entry for each key it
+    holds: a mapping, except under a key whose text (``config_files.key_text``) is ``remotes``,
+    which stays one value at any depth."""
+    return isinstance(value, dict) and config_files.key_text(key) != "remotes"
+
+
+def _listing_expands_a_mapping_twice(key: object, value: object) -> bool:
+    """Whether a listing of ``value``, the value of ``key``, expands one mapping more than once
+    (``_listing_expands``), as aliases share one. The walk keeps a stack of its own and reads each
+    mapping once, stopping at the first met again, so it takes time that grows with the file and
+    cannot pass Python's recursion limit."""
+    seen = set[int]()
+    pending: list[tuple[object, object]] = [(key, value)]
+    while pending:
+        name, item = pending.pop()
+        if not _listing_expands(name, item):
+            continue
+        if id(item) in seen:
+            return True
+        seen.add(id(item))
+        pending += cast("dict[object, object]", item).items()
+    return False
+
+
 def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tuple[Any, ...], Any]:
-    """Flatten a nested config dict to the key path of each value, as the file nests them; a
-    mapping under a key whose text (``config_files.key_text``) is ``remotes`` stays one value.
+    """Flatten a nested config dict to the key path of each value, as the file nests them,
+    expanding each mapping a listing expands (``_listing_expands``).
 
     A segment keeps the value YAML read: a mapping key can be an integer, a boolean, null, a date
     or a complex key, and the path stays a tuple so a row still says which entry it comes from.
@@ -276,7 +314,7 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
     result = dict[tuple[Any, ...], Any]()
     for key, value in data.items():
         full_path = (*path, key)
-        if isinstance(value, dict) and config_files.key_text(key) != "remotes":
+        if _listing_expands(key, value):
             nested = cast("dict[str, Any]", value)
             result.update(_flatten_config(nested, full_path))
         else:
@@ -316,19 +354,20 @@ def config_cmd() -> None:
 def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     """Display all configuration values."""
     data: dict[str, Any]
-    # The file a scoped listing reads, and the line where each of its mappings and lists starts;
-    # the merged listing reads the validated model
+    # The file a scoped listing reads, the line where each of its mappings and lists starts, and
+    # each with its original; the merged listing reads the validated model
     file: pathlib.Path | None = None
     lines = dict[int, int]()
+    originals = dict[int, tuple[Any, Any]]()
     # The merged listing's one read of each config file, for its model and each row's value and
     # label; the state directory's resolution and notices read the files on their own
     files: config.ConfigFiles | None = None
     if use_global:
         file = config_files.get_global_config_path()
-        data, lines = _scoped_config(file)
+        data, lines, originals = _scoped_config(file)
     elif use_local:
         file = config.get_local_config_path()
-        data, lines = _scoped_config(file)
+        data, lines, originals = _scoped_config(file)
     else:
         files = config.read_config_files()
         data = config.merged_config(files.global_file, files.project_file).model_dump()
@@ -341,9 +380,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     for name in data:
         if config_files.key_text(name) == "default_remote":
             data[name] = _redact_default_remote(data[name])
-        elif config_files.key_text(name) != "remotes" and display.holds_a_container_twice(
-            data[name], include_keys=False, mappings_only=True
-        ):
+        elif _listing_expands_a_mapping_twice(name, data[name]):
             # Listings expand mappings into rows, but each list/other leaf is displayed alone.
             # Stop repeated mapping branches before flattening can multiply those rows.
             data[name] = display.remote_value_kind(data[name])
@@ -362,7 +399,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                 converted = (
                     _redact_remotes(value, raw_listing=files is None)
                     if config_files.key_text(key) == "remotes"
-                    else _json_listed_value(value)
+                    else _json_listed_value(key, value, originals)
                 )
                 entry = display.to_json({written: converted}, indent=2)
             # The single-entry document's outer "{\n" and "\n}" belong to the full document.
@@ -440,7 +477,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             with config_files.refusing_too_deep(
                 value_file, lines.get(id(value), config_files.value_line(value))
             ):
-                shown_value = _format_value(_value_for_display(value))
+                shown_value = _format_value(_value_for_display(value, originals))
             row = f"{display.escape_control(key)} = {shown_value} ({source})"
             if (
                 files is not None
@@ -502,9 +539,11 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         raise click.ClickException(f"Unknown config key: '{_redact_key(key)}'")
 
     file: pathlib.Path | None
+    # A scoped read's mappings and lists with their originals; a merged read gives the file's own
+    originals = dict[int, tuple[Any, Any]]()
     if use_global:
         file = config_files.get_global_config_path()
-        data, lines = _scoped_config(file)
+        data, lines, originals = _scoped_config(file)
         value = _get_nested_value(data, key)
         line = lines.get(id(value), 1)
         source = config.ConfigScope.GLOBAL
@@ -515,7 +554,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
             source = config.ConfigSource.GLOBAL_IGNORED
     elif use_local:
         file = config.get_local_config_path()
-        data, lines = _scoped_config(file)
+        data, lines, originals = _scoped_config(file)
         value = _get_nested_value(data, key)
         line = lines.get(id(value), 1)
         source = config.ConfigScope.LOCAL
@@ -529,7 +568,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
     elif key == "default_remote":
         value = _redact_default_remote(value)
     with config_files.refusing_too_deep(file, line):
-        value = _value_for_display(value)
+        value = _value_for_display(value, originals)
         if output_json:
             text = display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
         else:

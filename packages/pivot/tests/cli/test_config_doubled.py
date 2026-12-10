@@ -770,3 +770,44 @@ def test_pair_values_keep_non_doubled_tagged_key_collision_precedence(
         "",
     )
     assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_scoped_pair_alias_preceding_its_direct_use_still_repeats(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A list first held by a pair, then directly, still repeats inside one displayed value."""
+    raw_config = b"cache:\n  dir: [!!pairs [{k: &a [x]}], *a]\n"
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(root, home, ("config", "get", f"--{scope}", "--json", "cache.dir"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        f'{{"key": "cache.dir", "value": "a list", "source": "{scope}"}}\n',
+        "",
+    )
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_pair_key_collision_precedence_ignores_aliases_in_other_entries(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """A pair value another entry also holds keeps its tagged key, so the date keeps the bare
+    JSON key, and that other entry does not make the requested value repeat."""
+    raw_config = (
+        b"ordinary: &m {2026-01-01: first, !custom 2026-01-01: second}\n"
+        + b"resources: !!pairs [{k: *m}]\n"
+    )
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(root, home, ("config", "get", f"--{scope}", "--json", "resources"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        '{"key": "resources", "value": [["k", {"2026-01-01": "first", '
+        + f'"2026-01-01:1": "second"}}]], "source": "{scope}"}}\n',
+        "",
+    )
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
