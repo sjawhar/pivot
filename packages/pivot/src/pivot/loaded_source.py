@@ -322,8 +322,10 @@ _FAILED_EXECUTION = "the module's loader execution failed"
 _LRU_CACHE_TYPE: type = type(functools.cache(len))
 # The keys module creation sets in a namespace: `types.ModuleType(name)` sets `__name__`,
 # `__doc__`, `__package__`, `__loader__` and `__spec__`, and `importlib.util.module_from_spec`
-# adds `__file__`, `__cached__` and `__path__` (CPython 3.13's `_init_module_attrs`). Code that
-# ran in the namespace, or wrote to the module, added any other key (`_shows_a_run`).
+# adds `__file__`, `__cached__` and `__path__` (CPython 3.13's `_init_module_attrs`). Before a body
+# runs, the import system and each loader Pivot trusts leave no other key
+# (test_a_namespace_only_module_creation_filled_shows_no_earlier_run). Code that ran in the
+# namespace, or wrote to the module, added any other key (`_shows_a_run`).
 _CREATION_KEYS = frozenset(
     {
         "__name__",
@@ -394,10 +396,12 @@ def _delegates(module: types.ModuleType, code: types.CodeType | None) -> bool:
 
 def _shows_a_run(namespace: dict[str, Any]) -> bool:
     """Whether `namespace` holds a key module creation does not set (`_CREATION_KEYS`): `exec`
-    adds `__builtins__` and a module body adds its names. It looks up only the creation keys,
-    exact strings, and compares their count with the namespace's size, never iterating its keys:
-    no key's `__hash__` runs and a concurrent change cannot raise."""
-    return len(namespace) > sum(key in namespace for key in _CREATION_KEYS)
+    adds `__builtins__`, a body adds the names it defines, so one that deletes `__builtins__`
+    still shows its run, and only a write adds a key that is no exact string. `list` reads the
+    keys once, in one C call that runs no code and neither hashes nor compares a key, so another
+    thread cannot change the view the rule reads. The rule then looks up only exact strings, so
+    no key's `__hash__` or `__eq__` runs."""
+    return any(type(key) is not str or key not in _CREATION_KEYS for key in list(namespace))
 
 
 @contextlib.contextmanager
@@ -442,13 +446,7 @@ def execution(
             owner = _owner_for(state, module)
             running = state.active_modules.get(id(module), 0)
             # A run before Pivot saw this object counts once: a first run `_verified_source`
-            # accepted, or one the namespace shows by a key module creation does not set
-            # (`_shows_a_run`). Creation sets only `_CREATION_KEYS`; `exec` adds `__builtins__` to
-            # globals that lack it, and a body adds the names it defines, so a body that deletes
-            # `__builtins__` still leaves its own names. A probe through SourceFileLoader and
-            # zipimporter measured `__builtins__` absent before the first run and present after
-            # each (test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder,
-            # test_row23_file_hash_counts_a_first_run_that_deleted_its_builtins).
+            # accepted, or one `_shows_a_run` finds.
             namespace = fingerprint.module_namespace(module)
             initial_execution = int(
                 owner.executions == 0 and (owner.verified or _shows_a_run(namespace))
@@ -812,7 +810,7 @@ def record_unseen_modules() -> None:
             ),
             module,
             kind=_ClaimKind.FALLBACK,
-            verified=code,
+            verified_code=code,
         )
         state = snapshot()
         seen_objects = state.objects
@@ -1678,11 +1676,8 @@ type _CompiledCodes = Mapping[tuple[int, str], list[types.CodeType]]
 def _compiled_codes(code: types.CodeType) -> _CompiledCodes:
     """`code` and every code object nested in its constants, by first line and qualified name."""
     table = dict[tuple[int, str], list[types.CodeType]]()
-    pending = [code]
-    while pending:
-        current = pending.pop()
+    for current in source_compilation.nested_codes(code):
         table.setdefault((current.co_firstlineno, current.co_qualname), []).append(current)
-        pending.extend(value for value in current.co_consts if isinstance(value, types.CodeType))
     return table
 
 
@@ -1698,18 +1693,18 @@ def _compiled_from(code: types.CodeType, compiled: _CompiledCodes | None) -> boo
 
 
 def _declarations(
-    module: types.ModuleType | None, verified: types.CodeType | None = None
+    module: types.ModuleType | None, verified_code: types.CodeType | None
 ) -> _CodesAndClasses:
-    """The code objects and classes `module`'s namespace declares. With `verified`, the code the
-    run's bytes compile to, a function of the namespace or a raw code object counts only when it
-    is code of those bytes (`_compiled_from`): a function compiled from other text under the same
-    file and first line is not."""
+    """The code objects and classes `module`'s namespace declares. With `verified_code`, the code
+    the run's bytes compile to (None when the claim verifies none), a function of the namespace or
+    a raw code object counts only when it is code of those bytes (`_compiled_from`): a function
+    compiled from other text under the same file and first line is not."""
     codes = dict[int, weakref.ReferenceType[types.CodeType]]()
     classes = dict[int, weakref.ReferenceType[type]]()
     if module is None:
         return _mapping(codes), _mapping(classes)
     namespace = fingerprint.module_namespace(module)
-    compiled = None if verified is None else _compiled_codes(verified)
+    compiled = None if verified_code is None else _compiled_codes(verified_code)
     pending: list[object] = list(_DICT_VALUES(namespace))
     seen = set[int]()
     # Visit the complete finite graph: unrelated data must not hide later declarations.
@@ -1815,16 +1810,18 @@ def _claim(
     *,
     kind: _ClaimKind,
     prepared: source_compilation.PreparedCode | None = None,
-    verified: types.CodeType | None = None,
+    verified_code: types.CodeType | None = None,
 ) -> bool:
     """Prepare and publish a complete claim, rebasing after callbacks or another writer. A claim
-    that verifies bytes gives `verified`, the code they compile to, which selects the namespace's
-    functions its run records (`_declarations`)."""
+    that verifies bytes gives `verified_code`, the code they compile to, which selects the
+    namespace's functions its run records (`_declarations`)."""
     name = loaded.module
     policy = _CLAIM_POLICIES[kind]
-    assert verified is not None or not policy.verifies or loaded.data is None
+    assert verified_code is not None or not policy.verifies or loaded.data is None
     declarations = (
-        _declarations(module, verified) if prepared is None and loaded.data is not None else None
+        _declarations(module, verified_code)
+        if prepared is None and loaded.data is not None
+        else None
     )
     class_lines = frozenset[int]()
     if policy.verifies and loaded.data is not None:
@@ -2493,7 +2490,7 @@ def _record_initial_source(
         ),
         module,
         kind=kind,
-        verified=code,
+        verified_code=code,
     )
 
 
@@ -2519,12 +2516,17 @@ def _verified_source(
     return _verified_file(filename, started)
 
 
+_DOES_NOT_COMPILE = "its file does not compile"
+
+
 def _verified_file(
     filename: str, started: int | None, *, bytecode: bool = True
 ) -> tuple[bytes | None, types.CodeType | None, str | None]:
     """`filename`'s bytes when unchanged since before this process started, else None, None and
     why. With `bytecode`, also the code they compile to (`_compiled_source`), which the CPython
-    bytecode an import may have run instead must equal; without it, the code is None."""
+    bytecode an import may have run instead must equal; without it, the code is None. The bytes
+    compile at most once, and not at all when a bytecode check rejects them before it needs their
+    code."""
     if started is None:
         return None, None, "pivot cannot tell when this process loaded it"
     since = started - _CHANGE_TIME_SLACK_NS
@@ -2539,11 +2541,14 @@ def _verified_file(
         return None, None, "its file changed after this process started"
     if not bytecode:
         return data, None, None
-    code = _compiled_source(data, filename)
+    compiled = functools.cache(functools.partial(_compiled_source, data, filename))
+    reason = _bytecode_reason(filename, data, compiled, source, since)
+    if reason is not None:
+        return None, None, reason
+    code = compiled()
     if code is None:
-        return None, None, "its file does not compile"
-    reason = _bytecode_reason(filename, data, code, source, since)
-    return (data, code, None) if reason is None else (None, None, reason)
+        return None, None, _DOES_NOT_COMPILE
+    return data, code, None
 
 
 def _compiled_source(data: bytes, filename: str) -> types.CodeType | None:
@@ -2559,11 +2564,16 @@ def _compiled_source(data: bytes, filename: str) -> types.CodeType | None:
 
 
 def _bytecode_reason(
-    filename: str, data: bytes, code: types.CodeType, source: os.stat_result, since: int
+    filename: str,
+    data: bytes,
+    compiled: Callable[[], types.CodeType | None],
+    source: os.stat_result,
+    since: int,
 ) -> str | None:
-    """Why the bytecode CPython's source file loader may have run for `filename` might not be
-    `code`, the code of `data`, the file's bytes since before `since`; None when it is, or was not
-    run.
+    """Why the bytecode CPython's source file loader may have run for `filename` might not be the
+    code of `data`, the file's bytes since before `since`; None when it is, or was not run.
+    `compiled` gives that code, None when `data` does not compile; it is called only to compare
+    the code with a cached file the loader accepts.
 
     The loader runs the cached file when it accepts it for the source (`_bytecode_accepted`) and
     compiles the source otherwise. A cached file that has not changed since `since` is the one
@@ -2596,6 +2606,9 @@ def _bytecode_reason(
     if not changed and not accepted:
         return None
     if accepted and (not changed or bytecode[4:8] == bytes(4)):
+        code = compiled()
+        if code is None:
+            return _DOES_NOT_COMPILE
         try:
             if marshal.loads(bytecode[16:]) == code:
                 return None

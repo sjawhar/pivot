@@ -515,10 +515,12 @@ one the namespace shows when Pivot's loader starts on an object it has not seen 
 creation (`types.ModuleType` and `module_from_spec`) sets only `__name__`, `__doc__`,
 `__package__`, `__loader__`, `__spec__`, `__file__`, `__cached__` and `__path__`; `exec` adds
 `__builtins__` and the body adds the names it defines, so any other key shows a run, and a body
-that deletes `__builtins__` still leaves its own names. A body that deletes every name it
-defined and `__builtins__` leaves no evidence of its run; like a forged class identity (below),
-it acts against Pivot's own analysis. User code that gives a fresh module any other key before
-its first run causes a rerun, never a stale result.
+that deletes `__builtins__` still leaves its own names. The rule reads the namespace's keys once,
+so a key another thread adds while it reads cannot hide an earlier run, and it counts a key that
+is no string as a run's without running that key's code. A body that deletes every name it
+defined and `__builtins__` leaves no evidence of its run; like a forged class identity (below), it
+acts against Pivot's own analysis. User code that gives a fresh module any other key before its
+first run causes a rerun, never a stale result.
 
 Workers check their own declared-file source state before reuse and after execution through the
 same readers (`worker._used_modules`). The coordinator sends required transient

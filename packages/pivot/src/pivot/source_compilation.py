@@ -22,7 +22,7 @@ import xxhash
 from pivot import source_types
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
 
 class MarkerConstant(NamedTuple):
@@ -103,14 +103,18 @@ def _mark_classes(
     return code.replace(co_consts=tuple(constants)) if changed else code
 
 
-def code_refs(code: types.CodeType) -> Mapping[int, weakref.ReferenceType[types.CodeType]]:
-    """Weak references to `code` and each code object nested in its constants, by identity."""
-    refs = dict[int, weakref.ReferenceType[types.CodeType]]()
+def nested_codes(code: types.CodeType) -> Iterator[types.CodeType]:
+    """`code` and each code object nested in its constants."""
     pending = [code]
     while pending:
         current = pending.pop()
-        refs[id(current)] = weakref.ref(current)
+        yield current
         pending.extend(value for value in current.co_consts if isinstance(value, types.CodeType))
+
+
+def code_refs(code: types.CodeType) -> Mapping[int, weakref.ReferenceType[types.CodeType]]:
+    """Weak references to `code` and each code object nested in its constants, by identity."""
+    refs = {id(current): weakref.ref(current) for current in nested_codes(code)}
     return types.MappingProxyType(refs)
 
 
