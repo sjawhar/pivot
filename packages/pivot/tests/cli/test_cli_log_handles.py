@@ -2677,6 +2677,133 @@ def test_set_stream_made_while_an_own_handle_call_decides_on_its_stream_is_kept(
     probe_helpers._helper_assert_matching_pair(probe, root, _SET_WHILE_DECIDING_LINE.encode())
 
 
+# An own handle, no emit of its own, that starts the base handle on a thread named worker, in a
+# copy of its context, and returns; the worker first waits at the gate. The handler's lock, a
+# LetsTheWorkerFirst, forces the order that a preemption at a collecting call's end could make:
+# once the own handle has returned, the first time another thread tries the lock while the
+# handler's own stream is back in place, that thread opens the gate and waits up to 30 seconds
+# for the worker to end first. _stand_in_gone, from the stream kind, reads in the instance's or
+# the class's __dict__ whether the handler's own stream is back. Owner: _own_emit._emit_collected,
+# which puts the stand-in back and ends the call under one hold of the handler's lock, so the
+# logging thread that tries the lock to end the call still finds the stand-in, and the gate opens
+# only after the call: the worker's line prints escaped once. Were the call still open with the
+# own stream back, the worker would write its text to the real stream unescaped, as collected.
+_SCHEDULING_HANDLE = (
+    _FORWARDING_LOCK
+    + r"""
+import contextvars, logging, sys, threading
+
+errors = []
+armed = threading.Event()  # the own handle has started its worker and is about to return
+gate = threading.Event()  # lets the worker give the record to the base handle
+
+
+class SchedulesItsBaseHandle(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        context = contextvars.copy_context()
+        self.worker = threading.Thread(
+            target=context.run, args=(self._after_the_gate, record), name='worker', daemon=True
+        )
+        self.worker.start()
+        armed.set()
+        return True
+
+    def _after_the_gate(self, record):
+        if not gate.wait(30):
+            errors.append('the gate was never opened')
+        super().handle(record)
+
+
+class LetsTheWorkerFirst(ForwardingLock):
+    def acquire(self):
+        if armed.is_set() and threading.current_thread().name != 'worker' and _stand_in_gone():
+            armed.clear()
+            gate.set()
+            handler.worker.join(30)
+        return super().acquire()
+"""
+)
+# Scheduling's stream is the instance attribute that StreamHandler.__init__ sets, which a
+# collecting call's stand-in replaces.
+_SCHEDULING_ATTRIBUTE_STREAM = r"""
+Scheduling = SchedulesItsBaseHandle
+
+
+def _stand_in_gone():
+    return vars(handler)['stream'] is sys.stderr
+"""
+# Scheduling's stream is its class's property over an instance field, which a collecting call's
+# stand-in wraps on the class.
+_SCHEDULING_PROPERTY_STREAM = r"""
+class Scheduling(SchedulesItsBaseHandle):
+    @property
+    def stream(self):
+        return self._target
+
+    @stream.setter
+    def stream(self, value):
+        self._target = value
+
+
+OWN_STREAM = vars(Scheduling)['stream']
+
+
+def _stand_in_gone():
+    return vars(Scheduling)['stream'] is OWN_STREAM
+"""
+# A Scheduling on the case's stderr, a logger's only handler, logs S: and the fragment; then the
+# gate opens, if the lock has not opened it, and the worker is joined.
+_LOGGED_BESIDE_A_CALLS_END = r"""
+handler = Scheduling(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+handler.lock = LetsTheWorkerFirst(handler.lock)
+logger = logging.getLogger('own-handle-scheduled-beside-end')
+logger.propagate = False
+logger.handlers[:] = [handler]
+try:
+    logger.warning('S:' + RAW)
+finally:
+    armed.clear()
+    gate.set()
+    if handler.worker is not None:
+        handler.worker.join(30)
+assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
+assert errors == [], errors
+"""
+# The worker's native line, escaped once, on a terminal and a pipe alike.
+_SCHEDULED_BESIDE_END_LINE = f"E:S:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    "stream_kind",
+    (
+        pytest.param(_SCHEDULING_ATTRIBUTE_STREAM, id="attribute"),
+        pytest.param(_SCHEDULING_PROPERTY_STREAM, id="property"),
+    ),
+)
+def test_base_handle_scheduled_beside_a_collecting_calls_end_writes_its_line_escaped_once(
+    terminal_probe_driver: terminal_probe.Probe, stream_kind: str
+) -> None:
+    """An own ``handle`` gives the record to the base ``handle`` on a worker, in a copy of its
+    context, and returns. On a terminal the worker is let go the first time the logging thread
+    tries the handler's lock with the handler's own stream back in place, whether that stream is
+    an instance attribute or a class's property. The collecting call puts its stand-in back and
+    ends under one hold of that lock, so no such try comes before the call has ended, and the
+    worker goes on only after it: it never finds the call still open with the real stream in
+    place, which would write its text unescaped as collected. Its line shows escaped once, on a
+    terminal and a pipe alike. Owner: ``_own_emit._emit_collected``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-scheduled-beside-end",
+        _SCHEDULING_HANDLE + stream_kind + _LOGGED_BESIDE_A_CALLS_END,
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _SCHEDULED_BESIDE_END_LINE.encode())
+
+
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
 # emit of its own, that gives the record to the base handle, whose formatter writes HD: and the
 # message. The threads named chain-a and chain-b log one warning again and again, their calls in
