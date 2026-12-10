@@ -57,6 +57,31 @@ _COLLISION_STEPS = (
     f"the committed file {_RENAME_STEP}",
     _CACHE_COPY_OUT,
 )
+# The record mismatch remedy's steps, in the order it gives them: a newer pivot's listing first;
+# else, the record being wrong, restore the lock or .pvt itself and check the directory out from
+# it; else rewrite a stage's lock, or, with a tracked directory present, track it again.
+_LISTING_IS_THE_DIRECTORYS = "The listing is the directory's"
+_NEWER_PIVOT = "If a newer pivot wrote the listing"
+_RECORD_WRONG = "the record is wrong"
+_RECORD_STEP = "`git checkout <the revision the lock or .pvt came from> -- <the lock or .pvt>`"
+_CHECKOUT_STEP = "`pivot checkout <path>`"
+_LOCK_REWRITTEN = "rewrites a stage's lock"
+_TRACKED_PRESENT = "with a tracked directory present"
+_PVT_REWRITTEN = "rewrites its `.pvt`"
+_RECORD_STEPS = (
+    _NEWER_PIVOT,
+    _RECORD_WRONG,
+    _RECORD_STEP,
+    _CHECKOUT_STEP,
+    _REPRO_STEP,
+    _LOCK_REWRITTEN,
+    _TRACKED_PRESENT,
+    _TRACK_STEP,
+    _PVT_REWRITTEN,
+)
+# The words of the steps that put a listing right: after a record mismatch they leave the wrong
+# record as it is.
+_LISTING_STEPS = (_SHARED_STEP, _RENAME_STEP, _LISTING_WRITTEN, _REMOVE_CACHE_COPY)
 
 _PIPELINE = """\
 import pathlib
@@ -222,6 +247,17 @@ def _keeps_both(remedy: str) -> bool:
     """Whether ``remedy`` is ``ListingCollisionError.REMEDY``: keep both copies until one is known
     to be the listing, then move the other aside, the committed file or the cache's copy."""
     return remedy.startswith(_KEEP_BOTH) and _in_order_on_one_line(remedy, *_COLLISION_STEPS)
+
+
+def _restores_the_record(remedy: str) -> bool:
+    """Whether ``remedy`` is ``ListingRecordMismatchError.REMEDY``: the listing is the
+    directory's, so after a newer pivot's listing its steps restore or rewrite the record that
+    names it, the lock or `.pvt`, and none of them puts the listing right."""
+    return (
+        remedy.startswith(_LISTING_IS_THE_DIRECTORYS)
+        and _in_order_on_one_line(remedy, *_RECORD_STEPS)
+        and not [words for words in _LISTING_STEPS if words in remedy]
+    )
 
 
 def _names(project: _Project, unreadable: pathlib.Path | None = None) -> dict[str, object]:
@@ -869,6 +905,15 @@ def _pvt_that_overcounts(tmp_path: pathlib.Path) -> _Project:
     return project
 
 
+def _pvt_of_another_size(tmp_path: pathlib.Path) -> _Project:
+    """data/d.pvt recording one byte more than its listing holds, and data/d moved out of
+    data/."""
+    project = _tracked_project(tmp_path)
+    _rewrite_pvt_record(project, types.DirHash(hash=project.record, size=7, nfiles=1))
+    _move_data_aside(project)
+    return project
+
+
 def _assert_output_recommitted(project: _Project) -> None:
     """p/make ran: its output holds the one file it writes, and its lock records that output
     anew, one file of 5 bytes at the directory hash the listing beside the lock hashes to."""
@@ -956,7 +1001,7 @@ _HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. "
                     "WARNING: cache object {record}: lists 1 files of 5 bytes, but "
                     + f"{_RUN_CACHE_ROW_RECORDS} 2 files of 5 bytes. "
                 ),
-                remedy=_restores_the_committed_listing,
+                remedy=_restores_the_record,
                 end_state=_assert_output_recommitted,
             ),
             id="nfiles",
@@ -971,7 +1016,7 @@ _HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. "
                     "WARNING: cache object {record}: lists 1 files of 5 bytes, but "
                     + f"{_RUN_CACHE_ROW_RECORDS} 1 files of 6 bytes. "
                 ),
-                remedy=_restores_the_committed_listing,
+                remedy=_restores_the_record,
                 end_state=_assert_output_recommitted,
             ),
             id="size",
@@ -984,7 +1029,7 @@ def test_a_run_cache_restore_names_the_run_cache_row(
     """A stage restored from its run-cache row (no lock left, its output removed) reads the
     row's listing from the cache; a refusal of that listing names the row as the record it was
     checked against, in place of a lock or `.pvt`, then the remedy its kind takes: the cache
-    copy's own after bytes of another hash, the class remedy after a file count or size the
+    copy's own after bytes of another hash, the record's own after a file count or size the
     listing does not hold. The stage then runs: it fails to publish its listing over the cache
     copy of another hash, which stays, and after a count or size writes its output and a lock
     that records it."""
@@ -1019,7 +1064,7 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                     f"WARNING: {{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
                     + f"{_LOCK_OR_PVT_RECORDS} 2 files of 5 bytes. "
                 ),
-                remedy=_restores_the_committed_listing,
+                remedy=_restores_the_record,
                 end_state=_assert_output_recommitted,
             ),
             id="lock-nfiles",
@@ -1034,7 +1079,7 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                     f"WARNING: {{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
                     + f"{_LOCK_OR_PVT_RECORDS} 1 files of 6 bytes. "
                 ),
-                remedy=_restores_the_committed_listing,
+                remedy=_restores_the_record,
                 end_state=_assert_output_recommitted,
             ),
             id="lock-size",
@@ -1061,7 +1106,7 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                     f"Cannot restore {{root}}/data/d: {{root}}/{_LISTING}: lists 1 files of 6 "
                     + f"bytes, but {_LOCK_OR_PVT_RECORDS} 2 files of 6 bytes. "
                 ),
-                remedy=_restores_the_committed_listing,
+                remedy=_restores_the_record,
                 end_state=_assert_data_left_missing,
             ),
             id="pvt-nfiles",
@@ -1072,7 +1117,7 @@ def test_a_lock_or_pvt_refusal_keeps_its_words(tmp_path: pathlib.Path, case: _Re
     """A refusal of a listing read through a stage lock (`pivot repro`, the lock and the listing
     beside it in place, the stage's output and run-cache row removed) or a `.pvt` (`pivot
     checkout`, data/d moved out) still names `its lock or .pvt records`, then the remedy its
-    kind takes: the cache copy's own after bytes of another hash, the class remedy after a file
+    kind takes: the cache copy's own after bytes of another hash, the record's own after a file
     count or size the listing does not hold. A stage then runs as after a run-cache row's
     refusal; `pivot checkout` leaves data/d missing."""
     _assert_refused(tmp_path, case)
@@ -1133,3 +1178,61 @@ def test_a_run_cache_commit_names_the_run_cache_row(tmp_path: pathlib.Path) -> N
         result.stdout
     )
     assert not (project.root / _STAGE_LOCK).exists(), "a lock was written from the refused row"
+
+
+# =============================================================================
+# The record mismatch remedy for a tracked directory (rows P-record-nfiles, P-record-size)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("setup", "refusal"),
+    [
+        pytest.param(
+            _pvt_that_overcounts,
+            f"Cannot restore {{root}}/data/d: {{root}}/{_LISTING}: lists 1 files of 6 bytes, "
+            + f"but {_LOCK_OR_PVT_RECORDS} 2 files of 6 bytes. ",
+            id="P-record-nfiles",
+        ),
+        pytest.param(
+            _pvt_of_another_size,
+            f"Cannot restore {{root}}/data/d: {{root}}/{_LISTING}: lists 1 files of 6 bytes, "
+            + f"but {_LOCK_OR_PVT_RECORDS} 1 files of 7 bytes. ",
+            id="P-record-size",
+        ),
+    ],
+)
+def test_the_record_mismatch_remedy_restores_a_missing_tracked_directory(
+    tmp_path: pathlib.Path, setup: Callable[[pathlib.Path], _Project], refusal: str
+) -> None:
+    """A tracked directory out of place, whose `.pvt` alone now records another file count or
+    size than its committed listing and cache copy hold: `pivot checkout <path>` refuses the
+    listing and prints the record's remedy, and its first branch, followed as written (the
+    committed `.pvt` checked out of git, then `pivot checkout <path>`), restores the directory
+    from that listing and cache copy, both left as they were; the project's status is then
+    clean."""
+    project = setup(tmp_path)
+    listing = (project.root / _LISTING).read_bytes()
+    cached = project.cache_object.read_bytes()
+
+    refused = _pivot(project, "checkout", _TRACKED)
+
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    _assert_data_left_missing(project)
+    remedy = _remedy(_restore_warnings(refused), refusal.format(**_names(project)))
+    assert _restores_the_record(remedy), remedy
+    for step in (
+        ("git", "checkout", "HEAD", "--", f"{_TRACKED}.pvt"),
+        (helpers.PIVOT, "checkout", _TRACKED),
+    ):
+        done = _run(project, *step)
+        assert done.returncode == 0, (step, done.stdout + done.stderr)
+    _assert_data_restored(project)
+    status = _pivot(project, "status", "--json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert json.loads(status.stdout)["tracked_files"] == [
+        {"path": _TRACKED, "status": "clean", "size": 6}
+    ]
+    assert (project.root / _LISTING).read_bytes() == listing, "the listing file changed"
+    assert project.cache_object.read_bytes() == cached, "the cache's copy changed"
+    _assert_listing_cached(project)
