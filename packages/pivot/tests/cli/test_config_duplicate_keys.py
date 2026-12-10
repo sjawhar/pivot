@@ -1083,8 +1083,8 @@ def test_an_anchor_name_shows_escaped_once_in_every_reader(
     anchor's name once in a scoped `config list`, the merged one and `status`, in either config
     file, by the config key rule with a control character escaped once: U+202E as `'a\u202eb'`,
     the literal text `\u202e` as `'a\\u202eb'`, and neither shows the other's text or a raw
-    control character; a plain name, a quote and a URL show as before, the URL's password
-    hidden."""
+    control character; a plain name and a quote show as Python quotes them, and a URL up to
+    `://`, its password, host and path hidden."""
     text = raw_config.format(name=name).encode()
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: text})
 

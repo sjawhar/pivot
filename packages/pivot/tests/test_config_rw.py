@@ -244,8 +244,8 @@ def test_parse_yaml_shows_an_anchor_name_escaped_once(
     r"""The error for an undefined alias and the warning for an anchor given twice show the
     anchor's name by the config key rule, a control character escaped once, quoted as Python
     quotes text: U+202E as `'a\u202eb'` and the literal text `\u202e` as `'a\\u202eb'`, so the
-    two stay distinct, with no raw control character; a plain name, a quote and a URL as before,
-    the URL's password, host and path hidden."""
+    two stay distinct, with no raw control character; a plain name and a quote as Python quotes
+    them, and a URL up to `://`, its password, host and path hidden."""
     with pytest.raises(exceptions.ConfigError) as raised:
         config_files.parse_yaml(f"a: *{name}\n", "src", as_dict=False)
     with pytest.warns(ruamel.yaml.error.ReusedAnchorWarning) as caught:
