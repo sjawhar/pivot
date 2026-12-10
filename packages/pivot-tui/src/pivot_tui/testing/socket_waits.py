@@ -151,32 +151,18 @@ def _wait(
     return future
 
 
-async def _accept(
-    owner: anyio.abc.SocketListener,
-    *,
-    original: Callable[..., Awaitable[anyio.abc.SocketStream]],
-) -> anyio.abc.SocketStream:
+async def _cancel_recorded[T](
+    owner: object,
+    *args: object,
+    original: Callable[..., Awaitable[T]],
+    op: str,
+) -> T:
     recorders = _active_recorders(asyncio.get_running_loop())
     try:
-        return await original(owner)
+        return await original(owner, *args)
     except asyncio.CancelledError:
         for recorder in recorders:
-            recorder.record_cancel(owner, "accept")
-        raise
-
-
-async def _connection(
-    listener: anyio.abc.SocketListener,
-    wake: anyio.Event,
-    *,
-    original: Callable[..., Awaitable[bool]],
-) -> bool:
-    recorders = _active_recorders(asyncio.get_running_loop())
-    try:
-        return await original(listener, wake)
-    except asyncio.CancelledError:
-        for recorder in recorders:
-            recorder.record_cancel(listener, "wait_for_connection")
+            recorder.record_cancel(owner, op)
         raise
 
 
@@ -228,24 +214,6 @@ async def _stream_call(
             recorder.record_ending(ending)
 
 
-async def _readiness_wait(
-    stream: anyio.abc.SocketStream,
-    *,
-    original: Callable[..., Awaitable[None]],
-    op: str,
-) -> None:
-    # unix_socket's readiness waits go through anyio.wait_readable and wait_writable, whose
-    # futures _wait does not see, so a cancel in one is recorded here, under the op that anyio's
-    # own stream wait records.
-    recorders = _active_recorders(asyncio.get_running_loop())
-    try:
-        await original(stream)
-    except asyncio.CancelledError:
-        for recorder in recorders:
-            recorder.record_cancel(stream, op)
-        raise
-
-
 def _patch_socket_methods() -> contextlib.ExitStack:
     with contextlib.ExitStack() as patches:
         raw_mixin = backend._RawSocketMixin  # pyright: ignore[reportPrivateUsage] - instrument anyio's actual wait futures
@@ -262,7 +230,9 @@ def _patch_socket_methods() -> contextlib.ExitStack:
             unittest.mock.patch.object(
                 backend.UNIXSocketListener,
                 "accept",
-                functools.partialmethod(_accept, original=backend.UNIXSocketListener.accept),
+                functools.partialmethod(
+                    _cancel_recorded, original=backend.UNIXSocketListener.accept, op="accept"
+                ),
             )
         )
         for module in (pivot.unix_socket, pivot_tui.unix_socket):
@@ -270,7 +240,11 @@ def _patch_socket_methods() -> contextlib.ExitStack:
                 unittest.mock.patch.object(
                     module,
                     "wait_for_connection",
-                    functools.partial(_connection, original=module.wait_for_connection),
+                    functools.partial(
+                        _cancel_recorded,
+                        original=module.wait_for_connection,
+                        op="wait_for_connection",
+                    ),
                 )
             )
             for name in ("receive", "send"):
@@ -281,6 +255,9 @@ def _patch_socket_methods() -> contextlib.ExitStack:
                         functools.partial(_stream_call, original=getattr(module, name), op=name),
                     )
                 )
+            # unix_socket's readiness waits go through anyio.wait_readable and wait_writable, whose
+            # futures _wait does not see, so a cancel in one is recorded here, under the op that
+            # anyio's own stream wait records.
             for name, op in (
                 ("_wait_readable", "_wait_until_readable"),
                 ("_wait_writable", "_wait_until_writable"),
@@ -289,7 +266,7 @@ def _patch_socket_methods() -> contextlib.ExitStack:
                     unittest.mock.patch.object(
                         module,
                         name,
-                        functools.partial(_readiness_wait, original=getattr(module, name), op=op),
+                        functools.partial(_cancel_recorded, original=getattr(module, name), op=op),
                     )
                 )
         for name in ("receive", "send"):

@@ -940,12 +940,14 @@ async def test_disconnect_closes_at_0_2_s_when_the_lock_is_held(tmp_path: Path) 
 
 
 class _Deadline(TypedDict):
-    """A client connected to a raw peer socket under the recorder, with its deadline's handles."""
+    """A client connected to a raw peer socket under the recorder, with its deadline's handles and
+    the loop exception handler the recorder installed."""
 
     client: RpcPivotClient
     stream: anyio.abc.SocketStream
     peer: socket.socket
     waits: socket_waits.SocketWaits
+    handler: Callable[[asyncio.AbstractEventLoop, dict[str, Any]], object] | None
     raw_waits: list[tuple[object, str]]
     scopes: list[anyio.CancelScope]
 
@@ -1002,6 +1004,7 @@ async def _helper_deadline_client(
     # The spy goes in before the recorder opens, so the recorder wraps it and both restore in order.
     raw_waits = _helper_spy_raw_waits(monkeypatch)
     with socket_waits.record_socket_waits() as waits:
+        handler = asyncio.get_running_loop().get_exception_handler()
         scopes = _helper_capture_fail_after_scopes(monkeypatch)
         async with await anyio.create_unix_listener(path) as listener:
             client = RpcPivotClient()
@@ -1016,6 +1019,7 @@ async def _helper_deadline_client(
                         stream=stream,
                         peer=peer.extra(anyio.abc.SocketAttribute.raw_socket),
                         waits=waits,
+                        handler=handler,
                         raw_waits=raw_waits,
                         scopes=scopes,
                     )
@@ -1045,14 +1049,6 @@ def _helper_write(peer: socket.socket, data: bytes) -> None:
     assert peer.send(data) == len(data), "the peer must write all of its bytes at once"
 
 
-def _helper_drain(peer: socket.socket) -> None:
-    drained = 0
-    with contextlib.suppress(BlockingIOError):
-        while chunk := peer.recv(1 << 20):
-            drained += len(chunk)
-    assert drained > 0, "the drain must make the client's socket writable"
-
-
 def _helper_expire(scope: anyio.CancelScope) -> None:
     scope.deadline = asyncio.get_running_loop().time()
 
@@ -1064,7 +1060,7 @@ def _helper_ready_then_expire(ready: Callable[[], None], scope: anyio.CancelScop
 
 
 async def _helper_time_out_when_ready(
-    deadline: _Deadline, call: asyncio.Task[Any], ready: Callable[[], None], raw_waits_before: int
+    deadline: _Deadline, call: asyncio.Task[Any], ready: Callable[[], None]
 ) -> None:
     """End ``call`` by its own deadline in the loop turn in which ``ready`` readies its socket."""
     (scope,) = deadline["scopes"]
@@ -1074,31 +1070,26 @@ async def _helper_time_out_when_ready(
         await call
     handler = loop.get_exception_handler()
     reports = deadline["waits"].reports
-    raw_waits = [
-        name
-        for owner, name in deadline["raw_waits"][raw_waits_before:]
-        if owner is deadline["stream"]
-    ]
+    raw_waits = [name for owner, name in deadline["raw_waits"] if owner is deadline["stream"]]
     # One assertion, since the first failing one ends the run: its message shows both.
     assert (reports, raw_waits) == ([], []), (
         f"loop reports: {reports!r}; the client's entries into anyio's raw-socket waits: "
         f"{raw_waits!r}"
     )
-    assert handler is socket_waits._record_report, (
+    assert handler is deadline["handler"], (
         f"the call replaced the recorder's loop exception handler with {handler!r}"
     )
 
 
 async def _helper_time_out_with_the_reply_ready(deadline: _Deadline) -> bytes:
     """Time out a status call in the loop turn its whole reply becomes readable: none is left."""
-    raw_waits_before = len(deadline["raw_waits"])
     call = asyncio.create_task(deadline["client"].status())
     try:
         await anyio.wait_all_tasks_blocked()
         request = _helper_read_request(deadline["peer"])
         reply = _helper_status_reply(request["id"], "late")
         ready = functools.partial(_helper_write, deadline["peer"], reply)
-        await _helper_time_out_when_ready(deadline, call, ready, raw_waits_before)
+        await _helper_time_out_when_ready(deadline, call, ready)
     finally:
         await asyncio.gather(call, return_exceptions=True)
     return b""
@@ -1190,8 +1181,7 @@ async def test_reply_ready_at_call_deadline_is_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The expiry is queued ahead of the reply's readiness callback: the order agronholm/anyio#1481
-    # names. In CPython's natural order the reply is read first and nothing is reported
-    # (witnesses-md v3, receive-natural).
+    # names. In CPython's natural order the reply is read first and nothing is reported.
     monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
     with anyio.fail_after(10):
         async with _helper_deadline_client(tmp_path / "ready.sock", monkeypatch) as deadline:
@@ -1204,20 +1194,18 @@ async def test_send_ready_at_call_deadline_is_clean(
 ) -> None:
     # The expiry is queued ahead of the writability callback: the order agronholm/anyio#1481 names.
     # In CPython's natural order a loop turn runs readiness callbacks before due timers, so the wait
-    # ends before the deadline and nothing is reported (witnesses-md v3 shows that order for a
-    # reply, receive-natural).
+    # ends before the deadline and nothing is reported.
     monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
     with anyio.fail_after(10):
         async with _helper_deadline_client(tmp_path / "send.sock", monkeypatch) as deadline:
-            raw_waits_before = len(deadline["raw_waits"])
             call = asyncio.create_task(
                 deadline["client"].diff_output("x" * (8 * 1024 * 1024), None, None)
             )
             try:
                 await anyio.wait_all_tasks_blocked()
                 assert not call.done(), "the request must block its send on the full socket"
-                ready = functools.partial(_helper_drain, deadline["peer"])
-                await _helper_time_out_when_ready(deadline, call, ready, raw_waits_before)
+                ready = functools.partial(rpc_helpers.drain_socket, deadline["peer"])
+                await _helper_time_out_when_ready(deadline, call, ready)
             finally:
                 await asyncio.gather(call, return_exceptions=True)
 

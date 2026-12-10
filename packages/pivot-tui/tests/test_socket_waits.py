@@ -15,6 +15,7 @@ import pytest
 from anyio._backends import _asyncio as backend
 
 import pivot.unix_socket
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot_tui import unix_socket
 from pivot_tui.testing import socket_waits
 
@@ -56,12 +57,7 @@ def _helper_send_then_cancel(peer: anyio.abc.SocketStream, task: asyncio.Task[by
 
 
 def _helper_drain_then_cancel(peer: anyio.abc.SocketStream, task: asyncio.Task[None]) -> None:
-    raw = peer.extra(anyio.abc.SocketAttribute.raw_socket)
-    drained = 0
-    with contextlib.suppress(BlockingIOError):
-        while chunk := raw.recv(1 << 20):
-            drained += len(chunk)
-    assert drained > 0, "the race must make the socket writable before cancelling"
+    rpc_helpers.drain_socket(peer.extra(anyio.abc.SocketAttribute.raw_socket))
     asyncio.get_running_loop().call_soon(task.cancel)
 
 
@@ -113,6 +109,19 @@ async def test_a_receive_cancelled_when_readable_records_the_anyio_race(
             waits.assert_clean()
 
 
+async def _helper_blocked_send(
+    send: Callable[[bytes], Coroutine[Any, Any, None]], stream: anyio.abc.SocketStream
+) -> asyncio.Task[None]:
+    """Start ``send`` of 1 MiB behind ``stream``'s 4096-byte send buffer; return it waiting."""
+    stream.extra(anyio.abc.SocketAttribute.raw_socket).setsockopt(
+        socket.SOL_SOCKET, socket.SO_SNDBUF, 4096
+    )
+    task = asyncio.create_task(send(b"x" * (1024 * 1024)))
+    await anyio.wait_all_tasks_blocked()
+    assert not task.done(), "the send must wait on the full socket buffer"
+    return task
+
+
 async def _helper_cancel_a_receive_when_readable(
     module: ModuleType, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
 ) -> asyncio.Task[Any]:
@@ -125,12 +134,7 @@ async def _helper_cancel_a_receive_when_readable(
 async def _helper_cancel_a_send_when_writable(
     module: ModuleType, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
 ) -> asyncio.Task[Any]:
-    client.extra(anyio.abc.SocketAttribute.raw_socket).setsockopt(
-        socket.SOL_SOCKET, socket.SO_SNDBUF, 4096
-    )
-    task = asyncio.create_task(module.send(client, b"x" * (1024 * 1024)))
-    await anyio.wait_all_tasks_blocked()
-    assert not task.done(), "the send must wait on the full socket buffer"
+    task = await _helper_blocked_send(functools.partial(module.send, client), client)
     asyncio.get_running_loop().call_soon(_helper_drain_then_cancel, peer, task)
     return task
 
@@ -223,12 +227,7 @@ async def _helper_cancel_in_the_waits(
     receiving.cancel()
     with pytest.raises(asyncio.CancelledError):
         await receiving
-    client.extra(anyio.abc.SocketAttribute.raw_socket).setsockopt(
-        socket.SOL_SOCKET, socket.SO_SNDBUF, 4096
-    )
-    sending = asyncio.create_task(calls["send"](b"x" * (1024 * 1024)))
-    await anyio.wait_all_tasks_blocked()
-    assert not sending.done(), "the send must wait on the full socket buffer"
+    sending = await _helper_blocked_send(calls["send"], client)
     sending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sending
@@ -368,13 +367,7 @@ async def test_a_close_under_a_receive_is_not_clean(tmp_path: pathlib.Path) -> N
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "module",
-    [
-        pytest.param(pivot.unix_socket, id="pivot"),
-        pytest.param(unix_socket, id="pivot-tui"),
-    ],
-)
+@pytest.mark.parametrize("module", _COPIES)
 async def test_a_cancelled_listener_wait_is_recorded(
     tmp_path: pathlib.Path, module: ModuleType
 ) -> None:

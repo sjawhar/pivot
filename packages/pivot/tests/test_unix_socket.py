@@ -7,6 +7,7 @@ import fcntl
 import functools
 import os
 import pathlib
+import random
 import shutil
 import socket
 import subprocess
@@ -554,8 +555,9 @@ _COPIES = [
     pytest.param(unix_socket, id="pivot"),
     pytest.param(pivot_tui.unix_socket, id="pivot-tui"),
 ]
-# Far more than a 4096-byte send buffer holds, so a send of it waits until the peer reads.
-_BLOCKING_PAYLOAD = bytes(range(256)) * 4096
+# Far more than a 4096-byte send buffer holds, so a send of it waits until the peer reads. Its bytes
+# do not repeat, so a send that restarts from its first byte after a partial send delivers others.
+_BLOCKING_PAYLOAD = random.Random(0).randbytes(1 << 20)
 
 
 class _Transport(TypedDict):
@@ -583,6 +585,13 @@ _STREAM = _Transport(
 
 def _helper_transport(module: ModuleType) -> _Transport:
     return _Transport(receive=module.receive, send=module.send, aclose=module.aclose)
+
+
+_TRANSPORTS = [
+    pytest.param(_STREAM, id="stream"),
+    pytest.param(_helper_transport(unix_socket), id="helper-pivot"),
+    pytest.param(_helper_transport(pivot_tui.unix_socket), id="helper-pivot-tui"),
+]
 
 
 def _helper_raw(stream: anyio.abc.SocketStream) -> socket.socket:
@@ -788,24 +797,21 @@ type _Scenario = Callable[
         ),
     ],
 )
-@pytest.mark.parametrize("module", _COPIES)
+@pytest.mark.parametrize("transport", _TRANSPORTS)
 async def test_helpers_end_like_the_stream(
-    tmp_path: pathlib.Path, module: ModuleType, scenario: _Scenario, expected: object
+    tmp_path: pathlib.Path, transport: _Transport, scenario: _Scenario, expected: object
 ) -> None:
-    """Each helper call ends as anyio's own stream call ends in the same scenario."""
-    outcomes = list[object]()
+    """Each helper call ends as anyio's own stream call ends in the same scenario. The stream row is
+    the control: it fails when anyio's stream no longer ends as the scenario records."""
     with anyio.fail_after(10):
-        for name, transport in (("stream", _STREAM), ("helper", _helper_transport(module))):
-            path = tmp_path / f"{name}.sock"
-            async with (
-                await unix_socket.create_unix_listener(path) as listener,
-                await unix_socket.connect_unix(path) as client,
-                await listener.accept() as peer,
-            ):
-                outcomes.append(await scenario(transport, client, peer))
-    stream_outcome, helper_outcome = outcomes
-    assert stream_outcome == expected, "anyio's stream no longer ends as this scenario records"
-    assert helper_outcome == expected, "the helper must end as anyio's stream ends"
+        path = tmp_path / "transport.sock"
+        async with (
+            await unix_socket.create_unix_listener(path) as listener,
+            await unix_socket.connect_unix(path) as client,
+            await listener.accept() as peer,
+        ):
+            outcome = await scenario(transport, client, peer)
+    assert outcome == expected, "the call must end as anyio's own stream ends in this scenario"
 
 
 type _Block = Callable[[_Transport, anyio.abc.SocketStream], Awaitable[asyncio.Task[object]]]

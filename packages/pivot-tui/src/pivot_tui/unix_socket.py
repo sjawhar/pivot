@@ -87,7 +87,12 @@ async def connect_unix(path: pathlib.Path) -> anyio.abc.SocketStream:
 # InvalidStateError into the loop's exception handler (agronholm/anyio#1481). anyio.wait_readable
 # and anyio.wait_writable guard their set_result, so receive and send wait through them around
 # nonblocking recv and send, and end as anyio's UNIX stream ends. A descriptor closed under such a
-# wait leaves the selector and nothing wakes the wait, so aclose wakes it first.
+# wait leaves the selector and nothing wakes the wait, so aclose wakes it first. A stream these
+# helpers use is closed only through aclose: anyio's own stream.aclose(), which an `async with
+# stream` exit calls, wakes only anyio's own waits, so a helper wait pending then is never woken,
+# and the descriptor's wait record stays and refuses a later wait on a descriptor that reuses the
+# number with BusyResourceError. Nor is the stream's own receive or send used while a helper
+# waits: it registers its reader or writer in place of the helper's, whose wait then never ends.
 # pivot-tui's test_socket_waits.py::test_a_helper_wait_cancelled_when_ready_reports_nothing
 # exercises the race; test_unix_socket.py::test_helpers_end_like_the_stream and
 # test_unix_socket.py::test_a_helper_wait_ends_when_its_stream_closes exercise the endings.
