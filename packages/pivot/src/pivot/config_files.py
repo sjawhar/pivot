@@ -39,8 +39,10 @@ class Pairs(list[tuple[Any, Any]]):
     builds pairs as a plain ``list``, which an empty one shares with an empty list; built as this
     class, pairs keep the kind YAML reads, with no pair or with many (``round_trip``)."""
 
-    # ruamel's position attributes also affect mapping keys and writing; keep ours separate.
-    source_line: int | None = None
+    def __init__(self, *, source_line: int) -> None:
+        super().__init__()
+        # ruamel's position attributes also affect mapping keys and writing; keep ours separate.
+        self.source_line: int = source_line
 
 
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
@@ -224,8 +226,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         # alias of the node gets it, and takes its pairs once the builder has filled it
         builder = super().construct_yaml_pairs(node)
         built = next(builder)
-        pairs = Pairs()
-        pairs.source_line = node.start_mark.line + 1
+        pairs = Pairs(source_line=node.start_mark.line + 1)
         yield pairs
         for _ in builder:
             pass
@@ -553,7 +554,7 @@ def value_line(value: object, *, fallback: object = None) -> int:
     original source value supplies the fallback. If neither value has a recorded line, return 1.
     """
     for item in (value, fallback):
-        if isinstance(item, Pairs) and item.source_line is not None:
+        if isinstance(item, Pairs):
             return item.source_line
         if isinstance(item, ruamel.yaml.comments.CommentedBase) and item.lc.line is not None:
             return item.lc.line + 1

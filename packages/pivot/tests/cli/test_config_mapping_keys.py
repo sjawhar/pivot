@@ -2113,13 +2113,12 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     stderr line `Error: Invalid YAML in <file>: cannot build the value at line <n>`. With
     `--json`, n is the line where the deep key's top-level value starts. The plain listing names
     the same line, except that a deep key inside a value a row shows (a list or a `!!pairs`
-    value) is refused at the line where that value starts. A `!!pairs` value starts at its tag.
-    `_ROW14_LISTING_LINES` holds the exact line asserted for each layout it names; any line of
-    the file passes for the others. The merged readers end as the base ends at n = 2 where one
-    file holds keys the model ignores, and otherwise refuse so, naming the project file;
-    `config get` ends as at n = 2 at the base or
-    refuses so. No output says `Unexpected`, no command ends with a traceback, and no file
-    changes."""
+    value) is refused at the line where that value starts. A `!!pairs` value with no anchor, as
+    here, starts at its tag. `_ROW14_LISTING_LINES` holds the exact line asserted for each layout
+    it names; any line of the file passes for the others. The merged readers end as the base ends
+    at n = 2 where one file holds keys the model ignores, and otherwise refuse so, naming the
+    project file; `config get` ends as at n = 2 at the base or refuses so. No output says
+    `Unexpected`, no command ends with a traceback, and no file changes."""
     paths = _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
