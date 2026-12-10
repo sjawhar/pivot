@@ -344,13 +344,13 @@ def shown_traceback(error: BaseException | None, trace: TracebackType | None) ->
     if error is None:
         return "NoneType: None"
     snapshot = traceback.TracebackException(type(error), error, trace, compact=True)
-    escape_traceback(snapshot, error)
+    _escape_traceback(snapshot, error)
     text = "".join(snapshot.format())
     # Outside fields were escaped before Python supplied these layout separators.
     return display.join("\n", text.removesuffix("\n").split("\n"))
 
 
-def escape_traceback(snapshot: traceback.TracebackException, error: BaseException | None) -> None:
+def _escape_traceback(snapshot: traceback.TracebackException, error: BaseException | None) -> None:
     """Rewrite the completed tree once, including children captured by a host initializer."""
     pending: list[tuple[traceback.TracebackException, BaseException | None]] = [(snapshot, error)]
     while pending:
@@ -368,7 +368,7 @@ def _escape_snapshot(node: traceback.TracebackException, error: BaseException | 
     """Escape one native snapshot, never converting its source exception a second time."""
     fields = vars(node)
     printed = cast("str", fields["_str"])
-    message = display._composed_text(error)  # pyright: ignore[reportPrivateUsage] - shared non-converting provenance inspection
+    message = display.composed_text(error)
     if message is not None and printed.startswith(message):
         # The message, and any suggestion Python added after it ("Did you mean ...")
         printed = display.terminal_message(message) + display.safe_line(printed[len(message) :])

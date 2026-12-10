@@ -439,11 +439,11 @@ def text_of(value: object) -> str:
     argument; any other ``str`` subclass runs its own ``__str__``."""
     if type(value) is str:
         return value
-    composed = _composed_text(value)
+    composed = composed_text(value)
     return str(value) if composed is None else composed
 
 
-def _composed_text(value: object) -> _Message | None:
+def composed_text(value: object) -> _Message | None:
     """The composed message ``text_of(value)`` is, read without running any ``__str__``:
     ``value`` itself, or the one argument of an exception with no ``__str__`` of its own; None
     for any other value."""
@@ -487,7 +487,7 @@ def percent_message(template: str, args: object) -> str:
         if isinstance(args, collections.abc.Mapping)
         else positional
     )
-    if (not composed and all(_composed_text(value) is None for value in values_to_check)) or (
+    if (not composed and all(composed_text(value) is None for value in values_to_check)) or (
         "%" in PERCENT_CONVERSION.sub("", template)
     ):
         # Nothing composed to keep, or syntax this parser does not read: let Python format it,

@@ -10,7 +10,6 @@ import functools
 import logging
 import sys
 import threading
-import types
 from collections.abc import (  # noqa: TC003 - used in function signatures
     Callable,
     Collection,
@@ -186,12 +185,10 @@ class _HoldWhileTuiRuns(logging.Filter):
         if self._own_handle:
             with _own_emit.counted_call(handler), _own_emit.hidden_write_call():
                 return original_handle(record)
-        handler.acquire()
-        try:
-            with self._lock, _own_emit.hidden_write_call():
-                return original_handle(record)
-        finally:
-            handler.release()
+        # As Python 3.13's Handler.handle takes the handler's lock: a with statement, never
+        # acquire or release (/usr/lib/python3.13/logging/__init__.py).
+        with handler.lock, self._lock, _own_emit.hidden_write_call():  # pyright: ignore[reportOptionalContextManager] - Python 3.13's Handler.handle
+            return original_handle(record)
 
     @property
     def filter_lock(self) -> threading.RLock:
@@ -214,13 +211,19 @@ class _HoldWhileTuiRuns(logging.Filter):
             for record in self._take_held(conditions):
                 _own_emit.collect_handle(handler, record, original_handle)
             return
-        handler.acquire()
-        try:
-            with self._lock:
-                for record in self._take_held(conditions):
-                    original_handle(record)
-        finally:
-            handler.release()
+        with handler.lock, self._lock:  # pyright: ignore[reportOptionalContextManager] - as handle_with takes it
+            for record in self._take_held(conditions):
+                original_handle(record)
+
+
+# A console handler that the deferral wraps: the handler, its hold, the handle it saved and the
+# wrapper that it put in that handle's place.
+type _Wrapped = tuple[
+    logging.Handler,
+    _HoldWhileTuiRuns,
+    Callable[[logging.LogRecord], bool],
+    functools.partial[bool],
+]
 
 
 class _ConsoleDeferral:
@@ -228,14 +231,12 @@ class _ConsoleDeferral:
 
     _tui_started: threading.Event
     _conditions: Callable[[], Mapping[str, object]]
-    _handlers: list[tuple[logging.Handler, _HoldWhileTuiRuns, Callable[[logging.LogRecord], bool]]]
+    _handlers: list[_Wrapped]
 
     def __init__(self, conditions: Callable[[], Mapping[str, object]]) -> None:
         self._tui_started = threading.Event()
         self._conditions = conditions
-        self._handlers = list[
-            tuple[logging.Handler, _HoldWhileTuiRuns, Callable[[logging.LogRecord], bool]]
-        ]()
+        self._handlers = list[_Wrapped]()
 
     def attach(self) -> None:
         """Wrap each console handler so that starting the Textual TUI waits for its writes."""
@@ -250,19 +251,19 @@ class _ConsoleDeferral:
             original_handle = stream_handler.handle
             hold = _HoldWhileTuiRuns(
                 self._tui_started,
-                own_handle=_own_emit.is_own_handle(
-                    stream_handler, beneath_deferral(stream_handler, original_handle)
-                ),
+                own_handle=_own_emit.is_own_handle(stream_handler, original_handle),
             )
+            wrapper = functools.partial(hold.handle_with, stream_handler, original_handle)
 
             stream_handler.addFilter(hold)
             # _own_emit.handle_record, Pivot's Handler.handle hook, has the hold mark printed
             # each warning that its filter passed and that the handler then wrote.
             _own_emit.listen_for_writes(stream_handler, hold.mark_printed)
-            stream_handler.handle = functools.partial(
-                hold.handle_with, stream_handler, original_handle
-            )  # atomic wrapper
-            self._handlers.append((stream_handler, hold, original_handle))
+            # Registered before it is put in place, so that a route call that finds the wrapper
+            # reads through it to the handle it saved.
+            _own_emit.register_deferral_wrapper(stream_handler, wrapper, original_handle)
+            stream_handler.handle = wrapper  # atomic wrapper
+            self._handlers.append((stream_handler, hold, original_handle, wrapper))
 
     def start_holding(self) -> None:
         """Let Textual take the terminal once every write that passed before it has finished.
@@ -276,13 +277,12 @@ class _ConsoleDeferral:
         filter and holds its record, so it cannot keep takeover waiting, and an older call that
         waits on a newer one cannot deadlock it.
         """
-        handlers = [handler for handler, _, _ in self._handlers]
+        handlers = [handler for handler, _, _, _ in self._handlers]
         with contextlib.ExitStack() as locks:
             # All handler locks before any hold lock, as every other path takes them.
             for handler in handlers:
-                handler.acquire()
-                locks.callback(handler.release)
-            for _, hold, _ in self._handlers:
+                locks.enter_context(handler.lock)  # pyright: ignore[reportArgumentType] - as handle_with takes it
+            for _, hold, _, _ in self._handlers:
                 locks.enter_context(hold.filter_lock)
             cutoff = _own_emit.start_after(self._tui_started.set)
         _own_emit.wait_for_calls_before(handlers, cutoff)
@@ -290,34 +290,13 @@ class _ConsoleDeferral:
     def release(self) -> None:
         """Flush held records, then restore the console handlers exactly as they were."""
         conditions = self._conditions()
-        for handler, hold, original_handle in self._handlers:
+        for handler, hold, original_handle, wrapper in self._handlers:
             # The held records print with the hold released, so none is marked printed.
             hold.release(handler, original_handle, conditions)
             handler.removeFilter(hold)
             _own_emit.stop_listening_for_writes(handler, hold.mark_printed)
             handler.handle = original_handle  # pyright: ignore[reportAttributeAccessIssue] - restore original
-
-
-def beneath_deferral(handler: logging.Handler, handle: object) -> object:
-    """The handle that ``handle`` runs when it is ``_ConsoleDeferral``'s wrapper of ``handler``,
-    through nested wrappers, else ``handle`` itself. Pivot's logging hooks classify that saved
-    handle, so the wrapper alone starts no collection and an own handle beneath it still does."""
-    while type(handle) is functools.partial:
-        wrapper = cast("functools.partial[object]", handle)
-        method = wrapper.func
-        # An exact type: isinstance and inspect.ismethod follow a forwarded __class__, and the
-        # type cannot be subclassed, so the check reads no user attribute
-        # (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py).
-        if (
-            type(method) is not types.MethodType
-            or cast("types.MethodType", method).__func__ is not _HoldWhileTuiRuns.handle_with
-            or len(wrapper.args) != 2
-            or wrapper.args[0] is not handler
-            or wrapper.keywords
-        ):
-            return wrapper
-        handle = wrapper.args[1]
-    return handle
+            _own_emit.unregister_deferral_wrapper(handler, wrapper)
 
 
 @contextlib.contextmanager

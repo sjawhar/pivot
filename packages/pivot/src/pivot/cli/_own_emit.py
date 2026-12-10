@@ -42,6 +42,11 @@ type WriteListener = Callable[[tuple[object, ...]], None]
 # attribute of the handler. A tuple is replaced whole under the lock and read without it.
 _listeners_changed = threading.Lock()
 _write_listeners = dict[int, tuple[WriteListener, ...]]()
+# The TUI deferral's wrappers of each handler's handle, by the handler's id: each wrapper, in the
+# order its deferral attached, with the handle it saved. A tuple is replaced whole under the lock
+# and read without it.
+_wrappers_changed = threading.Lock()
+_deferral_wrappers = dict[int, tuple[tuple[object, object], ...]]()
 
 
 class _WriteCall(TypedDict):
@@ -150,6 +155,27 @@ def stop_listening_for_writes(handler: logging.Handler, listener: WriteListener)
             _write_listeners[key] = remaining
         else:
             _write_listeners.pop(key, None)
+
+
+def register_deferral_wrapper(handler: logging.Handler, wrapper: object, saved: object) -> None:
+    """Have ``is_own_handle`` read ``wrapper``, the TUI deferral's wrapper of ``handler``'s
+    handle, as ``saved``, the handle that it wraps."""
+    key = id(handler)
+    with _wrappers_changed:
+        _deferral_wrappers[key] = (*_deferral_wrappers.get(key, ()), (wrapper, saved))
+
+
+def unregister_deferral_wrapper(handler: logging.Handler, wrapper: object) -> None:
+    """Stop ``is_own_handle`` reading ``wrapper`` as the handle that it wraps."""
+    key = id(handler)
+    with _wrappers_changed:
+        remaining = tuple(
+            pair for pair in _deferral_wrappers.get(key, ()) if pair[0] is not wrapper
+        )
+        if remaining:
+            _deferral_wrappers[key] = remaining
+        else:
+            _deferral_wrappers.pop(key, None)
 
 
 def note_passed(listener: WriteListener, key: tuple[object, ...]) -> None:
@@ -282,6 +308,17 @@ def _collected_text(parts: list[str]) -> str:
     return display.escape_control(body) + text[len(body) :]
 
 
+def _report_failed_write(error: BaseException) -> None:
+    """Report a failed write that has no record to name, as Python 3.13's Handler.handleError
+    reports an error: only while raiseExceptions is set and sys.stderr is there, and giving up on
+    an OSError of its own (/usr/lib/python3.13/logging/__init__.py). Like the report of Pivot's
+    handleError hook, it escapes each outside text in the traceback (shown_traceback)."""
+    if logging.raiseExceptions and sys.stderr:
+        with contextlib.suppress(OSError):
+            sys.stderr.write("--- Logging error ---\n")
+            sys.stderr.write(_terminal_values.shown_traceback(error, error.__traceback__) + "\n")
+
+
 _HANDED_OVER = 0  # An owner of writes that no thread is yet: thread idents are nonzero.
 
 
@@ -336,10 +373,13 @@ class _Writes:
             if not self.idle():
                 self.restores.append((stand_in.pop_all(), error))
 
-    def drain(self) -> bool:
+    def drain(self, report: Callable[[BaseException], None] | None = None) -> bool:
         """Drain in order, handing over to present producers. Continue after errors, then raise
-        the first; failed entries leave their marks unrun. On interruption, hand over to a
-        present producer or resume draining before propagating."""
+        the first; failed entries leave their marks unrun. With ``report``, each Exception that a
+        write raises goes to ``report`` inside its except block instead, and only an error that
+        is no Exception is raised. On interruption, hand over to a present producer or resume
+        draining before propagating; the resumed drain reports each failed write or flush
+        (_report_failed_write)."""
         failure: BaseException | None = None
         wrote = handing = False
         try:
@@ -358,7 +398,10 @@ class _Writes:
                 try:
                     wrote = self._write_then_mark(entry) or wrote
                 except BaseException as error:
-                    failure = error if failure is None else failure
+                    if report is not None and isinstance(error, Exception):
+                        report(error)
+                    else:
+                        failure = error if failure is None else failure
         finally:
             with self.lock:
                 left = self.owner == threading.get_ident()  # Interrupted between two writes.
@@ -366,9 +409,11 @@ class _Writes:
                     self.owner = _HANDED_OVER if self.queued else None
                     left = False
             if left:
-                with contextlib.suppress(Exception):
-                    if self.drain():
+                try:
+                    if self.drain(report=_report_failed_write):
                         self.stream.flush()
+                except Exception as error:
+                    _report_failed_write(error)
         if failure is not None:
             raise failure
         return wrote
@@ -764,7 +809,13 @@ def _is_native_handle(function: object) -> bool:
 
 
 def is_own_handle(handler: logging.Handler, handle: object) -> bool:
-    """Whether ``handle`` as an instance handle is custom rather than Handler.handle or Pivot's."""
+    """Whether ``handle`` as an instance handle is custom rather than Handler.handle or Pivot's,
+    read through each TUI deferral wrapper registered for ``handler`` to the handle it saved."""
+    # Latest first: a wrapper saved a handle in place before it, so one pass reads through nested
+    # deferrals. An identity test finds a wrapper, which reads no user attribute.
+    for wrapper, saved in reversed(_deferral_wrappers.get(id(handler), ())):
+        if handle is wrapper:
+            handle = saved
     # Exact types, also in _is_native_handle: isinstance, inspect.ismethod and inspect.isfunction
     # follow a forwarded __class__, and neither type can be subclassed, so the check reads no user
     # attribute (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py).
@@ -782,12 +833,7 @@ def _runs_own_handle(handler: logging.Handler) -> bool:
     fields = vars(handler)
     if "handle" not in fields:
         return not _is_native_handle(type(handler).handle)
-    # Only _run_common makes the wrapper; importing it here cycles and loads the engine at startup.
-    beneath: Callable[[logging.Handler, object], object] | None = getattr(
-        sys.modules.get("pivot.cli._run_common"), "beneath_deferral", None
-    )
-    handle: object = fields["handle"] if beneath is None else beneath(handler, fields["handle"])
-    return is_own_handle(handler, handle)
+    return is_own_handle(handler, fields["handle"])
 
 
 def _emit_collected(
@@ -932,8 +978,9 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
         if isinstance(accepted, logging.LogRecord):
             record = accepted
         if accepted:
-            self.acquire()
-            try:
+            # Python 3.13's Handler.handle takes the lock with a with statement and calls no
+            # acquire or release (/usr/lib/python3.13/logging/__init__.py).
+            with self.lock:  # pyright: ignore[reportOptionalContextManager] - Python 3.13's body.
                 ended = _context_collector(self)
                 writes = None if ended is None or ended.in_call else ended.writes
                 if writes is not None and not writes.arrive():
@@ -946,8 +993,6 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
                 finally:
                     if writes is not None:
                         writes.take_turn(self, record)
-            finally:
-                self.release()
         return accepted
     finally:
         if token is not None:
@@ -955,7 +1000,8 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
 
 
 def call_handlers(self: logging.Logger, record: logging.LogRecord) -> None:
-    """Python 3.13 Logger.callHandlers, changing only dispatch to each handler's handle."""
+    """Python 3.13 Logger.callHandlers, changing only dispatch to each handler's handle and the
+    logger's name, outside text, escaped in the warning that no handler was found."""
     current: logging.Logger | None = self
     found = 0
     while current:
@@ -972,9 +1018,8 @@ def call_handlers(self: logging.Logger, record: logging.LogRecord) -> None:
             if record.levelno >= logging.lastResort.level:
                 _dispatch_handle(logging.lastResort, record)
         elif logging.raiseExceptions and not self.manager.emittedNoHandlerWarning:
-            sys.stderr.write(
-                'No handlers could be found for logger "%s"\n' % self.name  # noqa: UP031
-            )
+            name = display.escape_control(self.name)
+            sys.stderr.write('No handlers could be found for logger "%s"\n' % name)  # noqa: UP031
             self.manager.emittedNoHandlerWarning = True
 
 
