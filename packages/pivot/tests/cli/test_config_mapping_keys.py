@@ -200,7 +200,8 @@ def _row14(layout: str, n: int) -> dict[str, str]:
             pairs = textwrap.indent(_row1(n), "  - ")
             return dict.fromkeys(("local", "global"), f"a:\n  b: !!pairs\n{pairs}")
         case "l2":
-            # Row 1's chain as the pairs of the top-level `!!pairs` value `p`, after `z: 1`
+            # `z: 1` puts `p:` on line 2, so the line 1 both listings name can only be the line a
+            # `!!pairs` value counts as starting at, not the line of the key `p`
             pairs = textwrap.indent(_row1(n), "- ")
             return dict.fromkeys(("local", "global"), f"z: 1\np: !!pairs\n{pairs}")
         case _:
@@ -804,7 +805,10 @@ _BASE_N2: dict[tuple[str, str], dict[str, _Outcome]] = {
         "parse-yaml": (
             1,
             "",
-            f"ConfigError: Invalid YAML in src: cannot build the value at line 2{_BUILD_ERROR_CHAIN}",
+            (
+                "ConfigError: Invalid YAML in src: cannot build the value at line 2"
+                f"{_BUILD_ERROR_CHAIN}"
+            ),
         )
     },
     ("row4b-n2", "global"): dict.fromkeys(
@@ -1305,7 +1309,10 @@ _BASE_ROW6: dict[str, _Outcome] = {
     ),
     "scoped-config-list": (
         0,
-        "k.ordereddict({'a': 1, 'b': 2}) = x (local)\nk.ordereddict({'b': 2, 'a': 1}) = y (local)\n",
+        (
+            "k.ordereddict({'a': 1, 'b': 2}) = x (local)\n"
+            "k.ordereddict({'b': 2, 'a': 1}) = y (local)\n"
+        ),
         "",
     ),
 }
@@ -2024,7 +2031,10 @@ def test_an_unhashable_key_names_the_line_the_base_names(text: str, words: str) 
             (
                 1,
                 "",
-                f"ConfigError: Invalid YAML in src: cannot build the value at line 1{_BUILD_ERROR_CHAIN}",
+                (
+                    "ConfigError: Invalid YAML in src: cannot build the value at line 1"
+                    f"{_BUILD_ERROR_CHAIN}"
+                ),
             ),
             id="p10-row2-n200-parse-yaml",
         ),
@@ -2034,7 +2044,10 @@ def test_an_unhashable_key_names_the_line_the_base_names(text: str, words: str) 
             (
                 1,
                 "",
-                "Error: Invalid YAML in <tmp>/.pivot/config.yaml: cannot build the value at line 1\n",
+                (
+                    "Error: Invalid YAML in <tmp>/.pivot/config.yaml: cannot build the value at "
+                    "line 1\n"
+                ),
             ),
             id="p10-row2-n200-scoped-config-list",
         ),
@@ -2098,15 +2111,15 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     value at the top level or under nested keys, under `resources:` or `remotes:`, or used as a
     top-level key or a remote name, the scoped listings, plain and `--json`, refuse with the one
     stderr line `Error: Invalid YAML in <file>: cannot build the value at line <n>`. With
-    `--json`, n is the line where the deep key's top-level value starts, 1 for a `!!pairs` value,
-    which records no line; the plain listing names the same line, except for a deep key inside a
-    value a row shows (a list or pairs), where it names the line where that value starts: 2 for a
-    chain under a top-level key; in (k) 2 with `--json` and 4, the list's first item, plain; in
-    (l1) 2 with `--json` and 1 plain; in (l2) 1 for both; any line of the file passes for the
-    other layouts. The merged readers end as the base ends at n = 2 where one file holds keys the
-    model ignores, and otherwise refuse so, naming the project file; `config get` ends as at
-    n = 2 at the base or refuses so. No output says `Unexpected`, no command ends with a
-    traceback, and no file changes."""
+    `--json`, n is the line where the deep key's top-level value starts. The plain listing names
+    the same line, except that a deep key inside a value a row shows (a list or a `!!pairs`
+    value) is refused at the line where that value starts. In both, a `!!pairs` value counts as
+    starting at line 1, as it records no line. `_ROW14_LISTING_LINES` holds the exact line
+    asserted for each layout it names; any line of the file passes for the others. The merged
+    readers end as the base ends at n = 2 where one file holds keys the model ignores, and
+    otherwise refuse so, naming the project file; `config get` ends as at n = 2 at the base or
+    refuses so. No output says `Unexpected`, no command ends with a traceback, and no file
+    changes."""
     paths = _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
