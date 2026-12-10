@@ -27,7 +27,7 @@ import yaml
 
 from pivot import cli, discovery, run_history, skip, status, types
 from pivot.engine import graph as engine_graph
-from pivot.remote import keys, run_cache, storage
+from pivot.remote import batch, keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state
 from tests import conftest
 from tests.cli import test_remote_run_cache_options as options
@@ -1095,6 +1095,85 @@ def _other_row_not_json(bucket: shared._Bucket, clone_a: pathlib.Path) -> None:
     """Make the remote's row of p/other not JSON."""
     row = _row_key("p/other", shared._run_key(clone_a, "p/other"))
     bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
+
+
+async def _helper_download_corrupt_listings(
+    self: storage.S3Remote,
+    items: list[tuple[str, pathlib.Path]],
+    concurrency: int = batch.DEFAULT_CONCURRENCY,
+    callback: Callable[[int, int, str], None] | None = None,
+    *,
+    readonly: bool = False,
+) -> list[types.TransferResult]:
+    for _, path in items:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"forged listing bytes\n")
+    return [types.TransferResult(hash=hash_, success=True) for hash_, _ in items]
+
+
+def test_pull_dry_run_names_the_walked_row_when_its_listing_download_is_corrupt(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+) -> None:
+    """A dry-run pull's expansion names the local row, leaving its outputs and cache untouched."""
+    with _clone(runner, tmp_path, "s3://forging/cache", _TREE_PIPELINE, _TREE_FILES) as root:
+        _invoke(runner, "repro", "p/plan")
+        (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
+        assert types.is_dir_hash(record)
+        files_dir = root / ".pivot" / "cache" / "files"
+        held = shared._stage_lock_path(root, "p/plan")
+        cached_listing = cache.get_cache_path(files_dir, record["hash"])
+        held.unlink()
+        cached_listing.unlink()
+
+        output = root / "data" / "p" / "plan"
+        assert output.is_dir()
+        assert {path.name for path in output.iterdir()} == {"a.yaml", "b.yaml"}
+        data_paths = set((root / "data").rglob("*"))
+        data_before = {path: path.read_bytes() for path in data_paths if path.is_file()}
+        cache_before = {
+            hash_: cache.get_cache_path(files_dir, hash_).read_bytes()
+            for hash_ in shared._cache_objects(root)
+        }
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            rows_before = db.list_run_cache_rows()
+        assert len(rows_before) == 1, rows_before
+        mocker.patch.object(
+            storage.S3Remote,
+            "download_batch",
+            autospec=True,
+            side_effect=_helper_download_corrupt_listings,
+        )
+
+        result = runner.invoke(cli.cli, ["pull", "--dry-run", "--remote-run-cache", "p/cut"])
+
+        assert result.exit_code == 1, result.output
+        refusal = re.search(
+            r"(?m)^  Error: (?P<path>[^\n]+): (?P<reason>its bytes hash to [^\n]+)$",
+            result.stderr,
+        )
+        assert refusal is not None, result.output
+        forged_hash = listing.digest(b"forged listing bytes\n")
+        assert refusal.group("reason") == (
+            f"its bytes hash to {forged_hash}, not to the directory hash "
+            + f"{record['hash']} its run-cache row records"
+        ), result.output
+        assert refusal.group("path").endswith(f"/{record['hash'][:2]}/{record['hash'][2:]}")
+        assert "its lock or .pvt records" not in result.output
+        assert "'p/cut' cannot expand" in result.stderr
+        assert f"({record['hash']}) could not be fetched from the remote" in result.stderr
+        assert not held.exists()
+        assert not cached_listing.exists()
+        assert output.is_dir()
+        assert set((root / "data").rglob("*")) == data_paths
+        assert {path: path.read_bytes() for path in data_before} == data_before
+        assert {
+            hash_: cache.get_cache_path(files_dir, hash_).read_bytes()
+            for hash_ in shared._cache_objects(root)
+        } == cache_before
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert db.list_run_cache_rows() == rows_before
 
 
 @pytest.mark.parametrize(
