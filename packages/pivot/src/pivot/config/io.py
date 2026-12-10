@@ -431,8 +431,8 @@ def deep_merge(
     changes the merged config, which the model validates into values of its own, and a copy of a
     value that aliases nest hundreds of levels deep would pass Python's recursion limit. Mappings
     both hold that nest too deep to merge pass it too: given ``source``, the config file
-    ``override`` was read from, they are refused as ``config_files.unbuildable_value_error`` at
-    the line where ``override``'s top-level value that holds them starts
+    ``override`` was read from, they are refused by ``config_files.refusing_too_deep`` at the
+    line where ``override``'s top-level value that holds them starts
     (``config_files.value_line``), and so are top-level keys of both too deep to compare, at the
     line where ``override`` starts; with no file the error goes on."""
     # `_merged` refuses a nested merge's overflow itself; this one is of the top-level keys
@@ -604,7 +604,7 @@ def _format_config_validation_error(
     (``display.holds_a_container_twice``), as aliases share one: its text writes the shared one
     each time. A value that repeats only a scalar does not, and shows it at each alias. Any
     other value shows as ``display.config_value_repr`` gives it. A refused value or key too deep
-    to show on Python's stack is refused as ``config_files.unbuildable_value_error``, naming the
+    to show on Python's stack is refused by ``config_files.refusing_too_deep``, naming the
     selected file and its own recorded start line. If merging lost that record, the selected
     file's value supplies the line (``_held_value``, ``config_files.value_line``). A remote's
     rule shows a refused URL as ``display.redact_remote_url`` gives it
@@ -684,7 +684,7 @@ def _kept_entries(
     Placing a key compares it with each key already placed whose hash is equal, so the project
     file's keys are compared with the global file's. Keys too deep to compare within Python's
     recursion limit are refused as ``deep_merge`` refuses mappings too deep to merge
-    (``config_files.unbuildable_value_error``), naming the file of the key placed and the line
+    (``config_files.refusing_too_deep``), naming the file of the key placed and the line
     where that file's value of the field starts."""
     entries = dict[str, dict[str, tuple[object, models.ConfigSource]]]()
     for field in _MAPPING_FIELDS:

@@ -195,6 +195,14 @@ def _row14(layout: str, n: int) -> dict[str, str]:
             chain = textwrap.indent(_row1(n), "      ").removeprefix("      ")
             text = f"a:\n  b:\n    c:\n    - {chain}    - ? *k{n}\n      : 1\n"
             return dict.fromkeys(("local", "global"), text)
+        case "l1":
+            # Row 1's chain as the pairs of a `!!pairs` value under `a.b`
+            pairs = textwrap.indent(_row1(n), "  - ")
+            return dict.fromkeys(("local", "global"), f"a:\n  b: !!pairs\n{pairs}")
+        case "l2":
+            # Row 1's chain as the pairs of the top-level `!!pairs` value `p`, after `z: 1`
+            pairs = textwrap.indent(_row1(n), "- ")
+            return dict.fromkeys(("local", "global"), f"z: 1\np: !!pairs\n{pairs}")
         case _:
             raise ValueError(layout)
 
@@ -1236,6 +1244,8 @@ _BASE_ROW14_N2_GETS: dict[str, dict[tuple[str, str], _Outcome]] = {
     "j1": {},
     "j2": {},
     "k": {},
+    "l1": {},
+    "l2": {},
 }
 # Captured at the base as above (table `small`): rows 4a, 5 and 6 through `parse_yaml` and
 # `config list --local`
@@ -1612,17 +1622,36 @@ def _base_output_params() -> list[Any]:
 
 # Row 14's depth, its layouts, and those whose scoped listings and merged readers it asserts
 _DEPTH = 1000
-_ROW14_LAYOUTS = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g", "h", "i", "j1", "j2", "k")
-_ROW14_LISTED = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g", "k")
+_ROW14_LAYOUTS = (
+    "a",
+    "a-prime",
+    "b",
+    "c",
+    "d",
+    "d-list",
+    "e",
+    "g",
+    "h",
+    "i",
+    "j1",
+    "j2",
+    "k",
+    "l1",
+    "l2",
+)
+_ROW14_LISTED = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g", "k", "l1", "l2")
 _ROW14_MERGED = ("a", "a-prime", "b", "e", "h", "i", "j1", "j2")
 # The one line each scoped listing names, by layout, where row 14 asserts one (any line of the
 # file elsewhere): where the deep key's top-level value starts, line 2 for a chain under one
-# top-level key; but the plain listing shows a list as one row's value, so for (k)'s list under
-# `a.b.c` it names the line where that value starts, its first item's
+# top-level key and line 1 for a `!!pairs` value, which records no line, as (l2)'s `p`; but the
+# plain listing shows a list or pairs as one row's value, so it names the line where that value
+# starts: its first item's for (k)'s list under `a.b.c`, line 1 for (l1)'s pairs under `a.b`
 _ROW14_LISTING_LINES = {
     "c": {"scoped-config-list": 2, "scoped-config-list-json": 2},
     "g": {"scoped-config-list": 2, "scoped-config-list-json": 2},
     "k": {"scoped-config-list": 4, "scoped-config-list-json": 2},
+    "l1": {"scoped-config-list": 1, "scoped-config-list-json": 2},
+    "l2": {"scoped-config-list": 1, "scoped-config-list-json": 1},
 }
 _MERGED_LISTINGS = ("merged-config-list", "merged-config-list-json")
 # The line where the project file's `resources:` or `remotes:` value starts in (h) and (i): the
@@ -2065,16 +2094,18 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     refusals: _Refusals,
 ) -> None:
     """Row 14: on row 1's chain 1,000 deep, in either file or both, under a top-level key, as the
-    items of a list under one or as a list's item under nested keys, under `resources:` or
-    `remotes:`, or used as a top-level key or a remote name, the scoped listings, plain and
-    `--json`, refuse with the one stderr line `Error: Invalid YAML in <file>: cannot build the
-    value at line <n>`. With `--json`, n is the line where the deep key's top-level value starts;
-    the plain listing names the same line, except for a deep key inside a value a row shows (a
-    list), where it names the line where that value starts: 2 for a chain under a top-level key,
-    and in (k) 2 with `--json` and 4, the list's first item, plain; any line of the file passes
-    for the other layouts. The merged readers end as the base ends at n = 2 where one file holds
-    keys the model ignores, and otherwise refuse so, naming the project file; `config get` ends
-    as at n = 2 at the base or refuses so. No output says `Unexpected`, no command ends with a
+    items of a list under one or as a list's item under nested keys, as the pairs of a `!!pairs`
+    value at the top level or under nested keys, under `resources:` or `remotes:`, or used as a
+    top-level key or a remote name, the scoped listings, plain and `--json`, refuse with the one
+    stderr line `Error: Invalid YAML in <file>: cannot build the value at line <n>`. With
+    `--json`, n is the line where the deep key's top-level value starts, 1 for a `!!pairs` value,
+    which records no line; the plain listing names the same line, except for a deep key inside a
+    value a row shows (a list or pairs), where it names the line where that value starts: 2 for a
+    chain under a top-level key; in (k) 2 with `--json` and 4, the list's first item, plain; in
+    (l1) 2 with `--json` and 1 plain; in (l2) 1 for both; any line of the file passes for the
+    other layouts. The merged readers end as the base ends at n = 2 where one file holds keys the
+    model ignores, and otherwise refuse so, naming the project file; `config get` ends as at
+    n = 2 at the base or refuses so. No output says `Unexpected`, no command ends with a
     traceback, and no file changes."""
     paths = _helper_write_files(config_project, files)
 
