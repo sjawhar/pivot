@@ -58,11 +58,32 @@ _write_call: contextvars.ContextVar[_WriteCall | None] = contextvars.ContextVar(
 )
 
 
+class _LockHolds(threading.local):
+    """The ids of the handlers whose lock handle_record holds on this thread, innermost last."""
+
+    ids: list[int]
+
+    def __init__(self) -> None:
+        self.ids = list[int]()
+
+
+_lock_holds = _LockHolds()
+
+
 def collection_for(handler: object) -> _StreamCollector | None:
-    """The collector of this handler's collecting call in the current context, while it runs."""
+    """The collector of this handler's collecting call in the current context, while it runs.
+
+    A context copied during the call can run on another thread. There the call counts only while
+    handle_record holds the handler's lock, which _emit_collected takes to end the call; any
+    other writer on that thread is outside the call, as on any other thread.
+    """
     for collector in _active_collectors.get():
         # A context copied during a call still holds its collector after the call has ended.
-        if collector.bound_handler is handler and collector.in_call:
+        if (
+            collector.bound_handler is handler
+            and collector.in_call
+            and (collector.thread == threading.get_ident() or id(handler) in _lock_holds.ids)
+        ):
             return collector
     return None
 
@@ -210,6 +231,7 @@ class _StreamCollector:
     """
 
     in_call: bool  # Whether the call this collector was made for still runs.
+    thread: int  # The ident of the thread that runs that call.
     _handler: logging.Handler
     _stream: TextIO
     _parts: list[str]
@@ -218,6 +240,7 @@ class _StreamCollector:
 
     def __init__(self, handler: logging.Handler, stream: TextIO) -> None:
         self.in_call = True
+        self.thread = threading.get_ident()
         self._handler = handler
         self._stream = stream
         self._parts = list[str]()
@@ -482,29 +505,33 @@ def _emit_collected(
     ``swapped`` holds the stand-in the caller entered. Once the call has returned or raised, one
     hold of the handler's lock puts the stand-in back, ends the call, makes the final write and
     its flush, and runs the marks that handle_record handed to the collector once the write has
-    gone through. A failed restore still ends the call and finishes, then propagates. A failed
-    final write or flush goes to handleError; RecursionError propagates. When the call already
-    raised, preserve that error and suppress any Exception from handleError instead.
+    gone through. A failed restore still ends the call and finishes, then propagates, with the
+    call's own error as its context. A failed final write or flush goes to handleError;
+    RecursionError propagates. When the call already raised, preserve that error and suppress
+    any Exception from handleError instead.
     """
-    call_failed = False
+    call_error: BaseException | None = None
     try:
         token = _active_collectors.set((*_active_collectors.get(), collector))
         try:
             call(record)
-        except BaseException:
-            call_failed = True
+        except BaseException as error:
+            call_error = error
             raise
         finally:
             _active_collectors.reset(token)
     finally:
         handler.acquire()
         try:
-            # A handle_record call in a context copied during the call holds this lock from its
-            # emit to its marks, so it finds the stand-in and the open call together: it collects
-            # and hands its marks to this collector before the final write, or writes escaped to
-            # the stream and marks after it.
+            # A writer on another thread is part of the call only while it holds this lock in
+            # handle_record (collection_for), so it finds the stand-in and the open call together:
+            # it collects and hands its marks to this collector before the final write, or writes
+            # escaped to the stream and marks after it.
             try:
-                swapped.close()
+                if call_error is None:
+                    swapped.close()
+                else:
+                    swapped.__exit__(type(call_error), call_error, call_error.__traceback__)
             finally:
                 collector.in_call = False
                 try:
@@ -512,7 +539,7 @@ def _emit_collected(
                 except RecursionError:
                     raise
                 except Exception:
-                    if call_failed:
+                    if call_error is not None:
                         with contextlib.suppress(Exception):
                             handler.handleError(record)
                     else:
@@ -628,11 +655,16 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
             record = accepted
         if accepted:
             self.acquire()
+            # While this lock is held, a context copied during a collecting call of this handler
+            # on another thread writes into that call (collection_for).
+            holds = _lock_holds.ids
+            holds.append(id(self))
             try:
                 _collect_call(self, record, self.emit, whole_handle=False)
                 if call is not None:
                     _mark_written(call, listeners)
             finally:
+                holds.pop()
                 self.release()
         return accepted
     finally:
