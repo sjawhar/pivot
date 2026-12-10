@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import json
 from typing import TYPE_CHECKING, cast, final
 
 import pytest
@@ -8,6 +9,7 @@ from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, fingerprint, loaded_source, registry
+from pivot.storage import state
 
 if TYPE_CHECKING:
     import pathlib
@@ -541,3 +543,426 @@ def test_registered_manifest_does_not_match_a_retained_keyword_name_by_its_hook(
     assert observer.ran == [], "The memo check must run no code of a retained keyword name"
     assert observer.computations == 1, "An unchecked keyword name must compute again, once"
     assert loaded_source.source_revision() is revision
+
+
+# A required parameter of the reached helper gains a default, so the stage's call of the helper
+# stops raising: the default set the computation read changes, with no source revision.
+_ADDED_DEFAULT_PIPELINE = (
+    b"from pivot import compose\n"
+    + b"from registry_default_helper import helper\n\n\n"
+    + b"def stage() -> str:\n"
+    + b"    try:\n        return helper()\n    except TypeError:\n        return 'zero'\n\n\n"
+    + b"with compose.Pipeline('defaults') as pipeline:\n    compose.stage(stage)()\n"
+)
+_POSITIONAL_HELPER = b"def helper(value: int) -> str:\n    return repr(value)\n"
+_KEYWORD_ONLY_HELPER = b"def helper(*, value: int) -> str:\n    return repr(value)\n"
+_FIRST_DEFAULT_ROWS = [
+    pytest.param(_POSITIONAL_HELPER, "__defaults__", (1,), id="positional-empty"),
+    pytest.param(_KEYWORD_ONLY_HELPER, "__kwdefaults__", {"value": 1}, id="keyword-only-empty"),
+]
+_ADDED_DEFAULT_ROWS = [
+    *_FIRST_DEFAULT_ROWS,
+    pytest.param(
+        b"def helper(value: int, unused: int = 0) -> str:\n    return repr(value)\n",
+        "__defaults__",
+        (1, 0),
+        id="positional-existing",
+    ),
+    pytest.param(
+        b"def helper(*, value: int, unused: int = 0) -> str:\n    return repr(value)\n",
+        "__kwdefaults__",
+        {"unused": 0, "value": 1},
+        id="keyword-only-existing",
+    ),
+]
+
+
+def _computed_memo(
+    pipeline: compose.Pipeline, info: registry.RegistryStageInfo
+) -> Callable[[str], dict[str, str]]:
+    """The retained pipeline, whose first lookup computes its memo."""
+    return pipeline.ensure_fingerprint
+
+
+def _persistent_hit_memo(
+    pipeline: compose.Pipeline, info: registry.RegistryStageInfo
+) -> Callable[[str], dict[str, str]]:
+    """A second registry, whose first lookup takes the entry the retained pipeline stored."""
+    pipeline.ensure_fingerprint(info["name"])
+    fingerprint.flush_manifest_cache()
+    fingerprint._close_state_db()
+    held = registry.StageRegistry()
+    held.add_existing(registry.pickle_stage_info(info))
+    return held.ensure_fingerprint
+
+
+@pytest.mark.parametrize(("helper_source", "attribute", "assigned"), _ADDED_DEFAULT_ROWS)
+@pytest.mark.parametrize(
+    ("strategy", "memo_walks"),
+    [
+        pytest.param(_computed_memo, 1, id="walk"),
+        pytest.param(_persistent_hit_memo, 0, id="persistent"),
+    ],
+)
+def test_registered_manifest_detects_changed_default_sets(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_source: bytes,
+    attribute: str,
+    assigned: object,
+    strategy: Callable[
+        [compose.Pipeline, registry.RegistryStageInfo], Callable[[str], dict[str, str]]
+    ],
+    memo_walks: int,
+) -> None:
+    route = source_races.Route(same_stat_project, "registry_default_helper", "project")
+    route.write(helper_source)
+    module = route.load(monkeypatch)
+    helper = cast("types.FunctionType", module.helper)
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _ADDED_DEFAULT_PIPELINE)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    name = "defaults/stage"
+    info = pipeline.get_stage(name)
+
+    assert stage() == "zero"
+    lookup = functools.partial(strategy(pipeline, info), name)
+    walks = _Walks()
+    # One pass keeps the helper's identity token as the memo read it, so only evidence of the
+    # default set itself can refuse the memo and a stored entry.
+    with fingerprint.fingerprint_pass():
+        before = source_races._profiled(walks, lookup)
+        assert walks.calls == memo_walks, "The memo must come from one walk or a persistent hit"
+        assert "func:registry_default_helper.helper" in before
+        assert not source_races.native_unreadable(before), before
+        assert lookup() is before, "An unchanged default set keeps the memo"
+        revision = loaded_source.source_revision()
+
+        monkeypatch.setattr(helper, attribute, assigned)
+
+        assert stage() == "1"
+        after = source_races._profiled(walks, lookup)
+    fresh = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert loaded_source.source_revision() is revision
+    assert fresh != before, "An uncached walk must detect the added default"
+    assert after != before, "The registered manifest must detect the added default"
+    assert after == fresh
+    assert walks.calls == memo_walks + 1, (
+        "The added default must refuse the memo and any stored entry, then walk once"
+    )
+
+
+@pytest.mark.parametrize(
+    ("helper_source", "attribute", "restored"),
+    [
+        pytest.param(
+            b"def helper(value: int = 1) -> str:\n    return repr(value)\n",
+            "__defaults__",
+            (1,),
+            id="positional",
+        ),
+        pytest.param(
+            b"def helper(*, value: int = 1) -> str:\n    return repr(value)\n",
+            "__kwdefaults__",
+            {"value": 1},
+            id="keyword-only",
+        ),
+    ],
+)
+def test_registered_manifest_rechecks_removed_and_restored_defaults(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_source: bytes,
+    attribute: str,
+    restored: object,
+) -> None:
+    route = source_races.Route(same_stat_project, "registry_default_helper", "project")
+    route.write(helper_source)
+    module = route.load(monkeypatch)
+    helper = cast("types.FunctionType", module.helper)
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _ADDED_DEFAULT_PIPELINE)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    name = "defaults/stage"
+    info = pipeline.get_stage(name)
+    key = "default:registry_default_helper.helper.value"
+
+    assert stage() == "1"
+    first = pipeline.ensure_fingerprint(name)
+    assert first[key] == "1"
+    assert not source_races.native_unreadable(first), first
+    assert pipeline.ensure_fingerprint(name) is first, "An unchanged default keeps the memo"
+    revision = loaded_source.source_revision()
+
+    monkeypatch.setattr(helper, attribute, None)
+
+    assert stage() == "zero"
+    removed = pipeline.ensure_fingerprint(name)
+    fresh_removed = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert key not in fresh_removed, "An uncached walk must detect the removed default"
+    assert removed == fresh_removed
+    assert pipeline.ensure_fingerprint(name) is removed, "An unchanged empty set keeps the memo"
+
+    monkeypatch.setattr(helper, attribute, restored)
+
+    assert stage() == "1"
+    after = pipeline.ensure_fingerprint(name)
+    fresh_after = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert loaded_source.source_revision() is revision
+    assert fresh_after[key] == "1", "An uncached walk must detect the restored default"
+    assert after != removed, "The empty default set the memo read must not hide the restored one"
+    assert after == fresh_after
+
+
+# What a row of the unreleased schema 46, which read no default set, holds: the fields of a
+# manifest cache row (`fingerprint._cached_stage_manifest`) and the kinds of walk steps its
+# reads replay (`fingerprint._read_step`, `fingerprint._read_token`).
+_SCHEMA_46_FIELDS = ("m", "s", "r", "o", "p", "w")
+_SCHEMA_46_STEP_KINDS = frozenset(
+    (
+        "g c d a cfg sub us ca mc n np m b ob fd bi lc hc fc lm lr u cls source hints schema "
+        + "pf pa pk i s k kk at sl bv ea ec ev mf cm ms pg ps pd cp wr df mp nf to ta px ns sd"
+    ).split()
+)
+
+
+def _schema_46_row(stored: bytes) -> bytes:
+    """A stored manifest cache row with only the fields and reads a schema-46 row holds."""
+    row = cast("dict[str, object]", json.loads(stored))
+    reads = cast("list[tuple[list[str], str]]", row["r"])
+    row["r"] = [
+        [path, token]
+        for path, token in reads
+        if path[-1].partition(":")[0] in _SCHEMA_46_STEP_KINDS
+    ]
+    return json.dumps({field: row[field] for field in _SCHEMA_46_FIELDS}).encode()
+
+
+@pytest.mark.parametrize(("helper_source", "attribute", "assigned"), _ADDED_DEFAULT_ROWS)
+def test_manifest_cache_without_default_set_evidence_is_a_miss(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_source: bytes,
+    attribute: str,
+    assigned: object,
+) -> None:
+    route = source_races.Route(same_stat_project, "registry_default_helper", "project")
+    route.write(helper_source)
+    module = route.load(monkeypatch)
+    helper = cast("types.FunctionType", module.helper)
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _ADDED_DEFAULT_PIPELINE)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    name = "defaults/stage"
+    info = pipeline.get_stage(name)
+
+    assert stage() == "zero"
+    with monkeypatch.context() as old:
+        old.setattr(fingerprint, "_CACHE_SCHEMA_VERSION", 46)
+        legacy = dict(pipeline.ensure_fingerprint(name))
+        fingerprint.flush_manifest_cache()
+        fingerprint._close_state_db()
+        key = fingerprint._make_manifest_cache_key(name, info["func"])
+        with state.StateDB(same_stat_project / ".pivot") as db:
+            stored = db.get_raw(key)
+            assert stored is not None, "The schema-46 lookup must store a real cache row"
+            db.put_raw(key, _schema_46_row(stored))
+        probe = registry.StageRegistry()
+        probe.add_existing(registry.pickle_stage_info(info))
+        probe_walks = _Walks()
+        hit = source_races._profiled(probe_walks, functools.partial(probe.ensure_fingerprint, name))
+        assert probe_walks.calls == 0, "The schema-46 row must be a hit at schema 46"
+        assert hit == legacy
+    assert "func:registry_default_helper.helper" in legacy
+    assert not source_races.native_unreadable(legacy), legacy
+    held = registry.StageRegistry()
+    held.add_existing(registry.pickle_stage_info(info))
+    replayed = registry.StageRegistry()
+    replayed.add_existing(registry.pickle_stage_info(info))
+    walks = _Walks()
+    # One pass keeps the helper's identity token as the first lookup read it, so no read the
+    # schema-46 row holds changes with the added default. `replayed` has no memo to refuse.
+    with fingerprint.fingerprint_pass():
+        assert held.ensure_fingerprint(name) == legacy
+        revision = loaded_source.source_revision()
+
+        monkeypatch.setattr(helper, attribute, assigned)
+
+        assert stage() == "1"
+        after = source_races._profiled(walks, functools.partial(replayed.ensure_fingerprint, name))
+    fresh = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert loaded_source.source_revision() is revision
+    assert fresh != legacy, "An uncached walk must detect the added default"
+    assert walks.calls == 1, "A stored row without default-set evidence must miss, then walk once"
+    assert after == fresh
+
+
+_INCLUDED_DEFAULT_PIPELINE = _ADDED_DEFAULT_PIPELINE + b"\n\nparent = compose.Pipeline('all')\n"
+
+
+@pytest.mark.parametrize(("helper_source", "attribute", "assigned"), _FIRST_DEFAULT_ROWS)
+def test_included_pipeline_rechecks_the_default_set_of_its_copied_memo(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_source: bytes,
+    attribute: str,
+    assigned: object,
+) -> None:
+    route = source_races.Route(same_stat_project, "registry_default_helper", "project")
+    route.write(helper_source)
+    module = route.load(monkeypatch)
+    helper = cast("types.FunctionType", module.helper)
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _INCLUDED_DEFAULT_PIPELINE)
+    child = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    parent = cast("compose.Pipeline", stage.__globals__["parent"])
+    name = "defaults/stage"
+
+    assert stage() == "zero"
+    seeded = dict(child.ensure_fingerprint(name))
+    assert "func:registry_default_helper.helper" in seeded
+    assert not source_races.native_unreadable(seeded), seeded
+    parent.include(child)
+    info = parent.get_stage(name)
+    computations = _FingerprintComputations()
+    lookup = functools.partial(parent.ensure_fingerprint, name)
+    copied = source_races._profiled(computations, lookup)
+    assert computations.calls == 0, "The include must copy the child's memo"
+    assert copied == seeded
+    assert lookup() is copied, "An unchanged default set keeps the copied memo"
+    revision = loaded_source.source_revision()
+
+    monkeypatch.setattr(helper, attribute, assigned)
+
+    assert stage() == "1"
+    after = source_races._profiled(computations, lookup)
+    fresh = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert loaded_source.source_revision() is revision
+    assert fresh != seeded, "An uncached walk must detect the added default"
+    assert after != seeded, "The included copy of the memo must detect the added default"
+    assert after == fresh
+    assert computations.calls == 1, "The added default must compute the included stage once"
+
+
+# Containers whose methods run code of the helper module, as those of `_HOOKED_HELPER` do.
+_HOOKED_CONTAINERS = (
+    b"class HookedTuple(tuple):\n"
+    + b"    def __len__(self):\n        return tuple.__len__(self)\n\n"
+    + b"    def __iter__(self):\n        return tuple.__iter__(self)\n\n\n"
+    + b"class HookedDict(dict):\n"
+    + b"    def __len__(self):\n        return dict.__len__(self)\n\n"
+    + b"    def __iter__(self):\n        return dict.__iter__(self)\n\n"
+    + b"    def items(self):\n        return dict.items(self)\n\n\n"
+)
+_NO_FINGERPRINT_PIPELINE = (
+    b"import pivot\n"
+    + b"from registry_default_helper import helper\n\n\n"
+    + b"@pivot.no_fingerprint(code_deps=['registry_default_helper.py'])\n"
+    + b"def stage() -> str:\n"
+    + b"    try:\n        return helper()\n    except TypeError:\n        return 'zero'\n\n\n"
+    + b"with pivot.Pipeline('defaults') as pipeline:\n    pivot.stage(stage)()\n"
+)
+
+
+def _assign_positional_default(
+    module: types.ModuleType, function: types.FunctionType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(function, "__defaults__", (1,))
+
+
+def _assign_keyword_default(
+    module: types.ModuleType, function: types.FunctionType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(function, "__kwdefaults__", {"value": 1})
+
+
+def _assign_hooked_positional_default(
+    module: types.ModuleType, function: types.FunctionType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(function, "__defaults__", module.HookedTuple((1,)))
+
+
+def _assign_hooked_keyword_default(
+    module: types.ModuleType, function: types.FunctionType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(function, "__kwdefaults__", module.HookedDict(value=1))
+
+
+@pytest.mark.parametrize(
+    ("helper_source", "owner", "change", "after_output"),
+    [
+        pytest.param(
+            _HOOKED_CONTAINERS + _POSITIONAL_HELPER,
+            "helper",
+            _assign_positional_default,
+            "1",
+            id="helper-positional-first-default",
+        ),
+        pytest.param(
+            _HOOKED_CONTAINERS + _KEYWORD_ONLY_HELPER,
+            "helper",
+            _assign_keyword_default,
+            "1",
+            id="helper-keyword-only-first-default",
+        ),
+        pytest.param(
+            _HOOKED_CONTAINERS + _POSITIONAL_HELPER,
+            "helper",
+            _assign_hooked_positional_default,
+            "1",
+            id="helper-hooked-defaults-tuple",
+        ),
+        pytest.param(
+            _HOOKED_CONTAINERS + _KEYWORD_ONLY_HELPER,
+            "helper",
+            _assign_hooked_keyword_default,
+            "1",
+            id="helper-hooked-kwdefaults-dict",
+        ),
+        pytest.param(
+            _HOOKED_CONTAINERS + _POSITIONAL_HELPER,
+            "stage",
+            _assign_keyword_default,
+            "zero",
+            id="stage-keyword-default",
+        ),
+        pytest.param(
+            _HOOKED_CONTAINERS + _POSITIONAL_HELPER,
+            "stage",
+            _assign_hooked_keyword_default,
+            "zero",
+            id="stage-hooked-kwdefaults-dict",
+        ),
+    ],
+)
+def test_file_hash_stage_keeps_its_memo_and_reads_no_defaults(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_source: bytes,
+    owner: str,
+    change: Callable[[types.ModuleType, types.FunctionType, pytest.MonkeyPatch], None],
+    after_output: str,
+) -> None:
+    route = source_races.Route(same_stat_project, "registry_default_helper", "project")
+    route.write(helper_source)
+    module = route.load(monkeypatch)
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _NO_FINGERPRINT_PIPELINE)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    name = "defaults/stage"
+    info = pipeline.get_stage(name)
+    lookup = functools.partial(pipeline.ensure_fingerprint, name)
+
+    assert info["no_fingerprint"]
+    assert stage() == "zero"
+    memo = lookup()
+    assert f"file:{route.path.relative_to(same_stat_project)}" in memo, memo
+    assert not source_races.native_unreadable(memo), memo
+    assert lookup() is memo, "An unchanged file-hash stage keeps its memo"
+    revision = loaded_source.source_revision()
+
+    change(module, cast("types.FunctionType", stage.__globals__[owner]), monkeypatch)
+
+    assert stage() == after_output
+    observer = _CodeOutsideComputation(vars(module))
+    after = source_races._profiled(observer, lookup)
+    assert observer.ran == [], "The memo check must run no code of a default or its container"
+    assert observer.computations == 0, "A file-hash stage reads no default, so it keeps its memo"
+    assert after is memo
+    assert loaded_source.source_revision() is revision
+    assert after == api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
