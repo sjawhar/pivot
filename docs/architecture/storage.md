@@ -23,7 +23,7 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
 | `fp:` | AST fingerprint and hash cache |
-| `remote:` | `remote_name:hash` → present when the remote is known to hold the object |
+| `remote:` | `remote_name:hash` → present when a push, pull, fetch, `status --remote` or a completed run's read found the object on the remote or sent it there. Plain `status` and `repro` read it as a hint (`reads.unavailable`); `pivot push` and `pivot status --remote` decide by the remote's own answer, not by this entry, and drop the entry of each object they find the remote lacks |
 | `remote_url:` | remote name → the URL its `remote:` entries were recorded for |
 | `nocommit:` | stage → `types.NoCommitRecord`: what the stage's outputs hold that no lock records yet |
 
