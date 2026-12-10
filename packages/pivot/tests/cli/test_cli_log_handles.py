@@ -2683,11 +2683,7 @@ def test_set_stream_made_while_an_own_handle_call_decides_on_its_stream_is_kept(
 # once the own handle has returned, the first time another thread tries the lock while the
 # handler's own stream is back in place, that thread opens the gate and waits up to 30 seconds
 # for the worker to end first. _stand_in_gone, from the stream kind, reads in the instance's or
-# the class's __dict__ whether the handler's own stream is back. Owner: _own_emit._emit_collected,
-# which puts the stand-in back and ends the call under one hold of the handler's lock, so the
-# logging thread that tries the lock to end the call still finds the stand-in, and the gate opens
-# only after the call: the worker's line prints escaped once. Were the call still open with the
-# own stream back, the worker would write its text to the real stream unescaped, as collected.
+# the class's __dict__ whether the handler's own stream is back.
 _SCHEDULING_HANDLE = (
     _FORWARDING_LOCK
     + r"""
