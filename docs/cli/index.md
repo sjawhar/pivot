@@ -1164,7 +1164,24 @@ the reason. A file nested too deep to read, such as block mappings 400 levels de
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
 a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
 deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
-failed starts (an alias's value starts at its anchor).
+failed starts (an alias's value starts at its anchor). A mapping key that aliases nest about
+1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each `i` up to
+1,000) fails with these words each `config list` that shows it, with `--local` or `--global`,
+plain or `--json`; `<n>` is the line where the value of the top-level key that holds it starts,
+or, for a key that is itself a top-level key, the line where its value starts (line 1 for a value
+that is neither a mapping nor a list). In a plain scoped listing, though, such a key inside a
+value that a row shows (a list, a `!!pairs` value or a `remotes` mapping) is refused at the line
+where that value starts, as a value too deep is. The read records no line for a `!!pairs` value,
+so `<n>` is 1 in place of the line where such a value starts. The merged `config list`, plain
+or `--json`, and the commands that check the merged configuration with the config model, such as
+`status` and `remote list`, fail so too where the config model reads such a key (under
+`resources`), naming the file that sets it, and where the merge compares such keys of the two
+files, naming the project file.
+`config set`, and `config unset` of a key the file holds, write such a key whole, each alias in
+it expanded, so they exit 1 with
+`Error: Cannot write <file> without changing what it means; the file is unchanged` and leave the
+file as it is; lists that aliases nest as deep are written once each, their aliases naming them,
+and such a write succeeds.
 Scoped commands first normalize the file's mappings and lists. This preparation can refuse
 another entry before `config get` selects its requested value. A plain scoped listing then
 flattens each top-level entry into rows and formats each row's value. A JSON listing converts
@@ -1173,7 +1190,8 @@ A merged read also refuses a value too deep to show in the config model's refusa
 The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
-the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
+the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`), which
+escapes a control character once (`'a\u202eb'` for U+202E). A config
 file in which a mapping or list holds itself through an alias, directly or through other mappings
 and lists (`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands
 in one line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every

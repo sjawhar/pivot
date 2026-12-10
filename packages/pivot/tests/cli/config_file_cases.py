@@ -153,3 +153,17 @@ DOUBLING_CHAIN_AT_A_RESOURCE = f"resources: {{a: {_DOUBLING_CHAIN}}}\n".encode()
 DOUBLING_CHAIN_AT_A_CHECKOUT_MODE_ITEM = f"cache: {{checkout_mode: [{_DOUBLING_CHAIN}]}}\n".encode()
 DOUBLING_CHAIN_OF_20_LEVELS_AT_CACHE_DIR = f"cache: {{dir: {_doubling_chain(20)}}}\n".encode()
 DOUBLING_CHAIN_OF_20_LEVELS_IN_PAIRS = f"foo: !!pairs [{{a: {_doubling_chain(20)}}}]\n".encode()
+
+# Anchor names, by case: each name, the text the undefined-alias error and the duplicate-anchor
+# warning show for it (by the config key rule, a control character escaped once, quoted as
+# Python quotes text), and the texts no output may hold. U+202E shows `'a\u202eb'`, neither raw
+# nor with its backslash escaped again; the literal text `\u202e` shows its backslash escaped,
+# `'a\\u202eb'`, never U+202E's text; a plain name and a quote show as Python quotes them; and a
+# URL shows up to `://`, its password, host and path hidden.
+ANCHOR_NAMES_SHOWN = (
+    ("control-character", "a\u202eb", "'a\\u202eb'", ("\u202e", "'a\\\\u202eb'")),
+    ("literal-backslash-text", "a\\u202eb", "'a\\\\u202eb'", ("\u202e", "'a\\u202eb'")),
+    ("plain", "plain", "'plain'", ()),
+    ("quote", "a'b", '"a\'b"', ()),
+    ("url", "s3://u:wJalr/K7MDENG@bucket/x", "'s3://***'", ("wJalr", "K7MDENG", "bucket/x")),
+)
