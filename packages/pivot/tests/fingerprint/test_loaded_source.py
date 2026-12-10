@@ -11,6 +11,7 @@ import json
 import linecache
 import logging
 import marshal
+import operator
 import os
 import pathlib
 import py_compile
@@ -532,6 +533,161 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from
         loaded_source.getsource(other)
     manifest = fingerprint.get_stage_fingerprint(other)
     assert skip.unreadable_source_modules(manifest) == {module.__name__}, manifest
+
+
+def _source_or_none(function: Callable[..., object]) -> str | None:
+    """`loaded_source.getsource` of `function`, or None when its source is unreadable."""
+    try:
+        return loaded_source.getsource(function)
+    except OSError:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("text", "other_text", "target", "readable"),
+    [
+        pytest.param(
+            'def value(keys=("a", "b")):\n    return keys\n',
+            'def value(keys=("a", "b")):\n    return keys\n',
+            "value",
+            True,
+            id="equal-tuple",
+        ),
+        pytest.param(
+            'def value(keys=("a", "b")):\n    return keys\n',
+            'def value(keys=("x", "y", "z")):\n    return keys\n',
+            "value",
+            False,
+            id="tuple-differs",
+        ),
+        pytest.param(
+            'def value(*, keys=("a", "b")):\n    return keys\n',
+            'def value(*, keys=("x",)):\n    return keys\n',
+            "value",
+            False,
+            id="kwonly-differs",
+        ),
+        pytest.param(
+            "def value(keys=(1,)):\n    return keys\n",
+            "def value(keys=(True,)):\n    return keys\n",
+            "value",
+            False,
+            id="type-differs",
+        ),
+        pytest.param(
+            "def value(keys=(0.0,)):\n    return keys\n",
+            "def value(keys=(-0.0,)):\n    return keys\n",
+            "value",
+            False,
+            id="float-sign",
+        ),
+        pytest.param(
+            'def value(keys={"a": [1]}):\n    return keys\n',
+            'def value(keys={"a": [2]}):\n    return keys\n',
+            "value",
+            False,
+            id="nested-differs",
+        ),
+        pytest.param(
+            'def value(keys={"a": 1, "b": 2}):\n    return keys\n',
+            'def value(keys={"b": 2, "a": 1}):\n    return keys\n',
+            "value",
+            False,
+            id="dict-order",
+        ),
+        pytest.param(
+            "def value(keys={1, 2}):\n    return keys\n",
+            "def value(keys={1.0, 2}):\n    return keys\n",
+            "value",
+            False,
+            id="set-member-type",
+        ),
+        pytest.param(
+            "def value(limit=3):\n    return limit\n",
+            "def value(limit=4):\n    return limit\n",
+            "value",
+            False,
+            id="scalar-differs",
+        ),
+        pytest.param(
+            'def value(keys=("a",)):\n    return keys\n',
+            "def value(keys):\n    return keys\n",
+            "value",
+            False,
+            id="default-missing",
+        ),
+        pytest.param(
+            'def value(a, keys=("a",)):\n    return keys\n',
+            'def value(a=1, keys=("a",)):\n    return keys\n',
+            "value",
+            False,
+            id="extra-default",
+        ),
+        pytest.param(
+            'KEYS = ("a",)\ndef value(keys=KEYS):\n    return keys\n',
+            'OTHER = ("x",)\ndef value(keys=OTHER):\n    return keys\n',
+            "value",
+            True,
+            id="non-literal",
+        ),
+        pytest.param(
+            'class Box:\n    def value(self, keys=("a", "b")):\n        return keys\n',
+            'class Box:\n    def value(self, keys=("x",)):\n        return keys\n',
+            "Box.value",
+            False,
+            id="method-differs",
+        ),
+    ],
+)
+def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_defaults(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    other_text: str,
+    target: str,
+    readable: bool,
+) -> None:
+    """A `def` computes its defaults outside its code object, so a function compiled from other
+    text can have code equal to the unchanged file's and still carry other defaults. Recording
+    the file keeps such a function readable only when the same parameters have defaults as in
+    the file's `def`, and each default the file writes as a literal equals that literal, with the
+    same types at every level and a dict's items in the same order. A default the file writes as
+    any other expression, such as a name, is read from the live function by the fingerprint, so
+    it does not matter. A function that breaks this rule is unreadable, so a stage that uses it
+    reruns; the module's own function keeps the file's source either way."""
+    path = tmp_path / "preloaded.py"
+    data = text.encode()
+    path.write_bytes(data)
+    module = helpers.import_before_recorder(path, monkeypatch)
+    namespace = vars(module)
+    name = target.partition(".")[0]
+    original_root = namespace[name]
+    original: types.FunctionType = operator.attrgetter(target)(module)
+    exec(compile(other_text, str(path), "exec"), namespace)
+    other: types.FunctionType = operator.attrgetter(target)(module)
+    assert other.__code__ == original.__code__, "defaults are not part of a function's code"
+    assert other.__code__.co_filename == original.__code__.co_filename
+    assert other.__code__.co_firstlineno == original.__code__.co_firstlineno
+    assert other.__code__.co_qualname == original.__code__.co_qualname
+    assert other.__globals__ is original.__globals__ is namespace
+    namespace["other"] = namespace[name]
+    namespace[name] = original_root
+    _started_now(monkeypatch)
+
+    loaded_source.record_unseen_modules()
+    path.write_text('EDITED = "after the record"\n')
+
+    assert loaded_source.digests()[module.__name__] == _text(path, data)
+    original_source = loaded_source.getsource(original)
+    assert original_source in text, original_source
+    assert not skip.unreadable_source_modules(fingerprint.get_stage_fingerprint(original))
+    other_source = _source_or_none(other)
+    assert (other_source is not None) is readable, other_source
+    assert other_source in (None, original_source), "a readable function shows the file's def"
+    manifest = fingerprint.get_stage_fingerprint(other)
+    unreadable = skip.unreadable_source_modules(manifest)
+    assert unreadable <= {module.__name__}, manifest
+    assert (not unreadable) is readable, manifest
 
 
 def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
