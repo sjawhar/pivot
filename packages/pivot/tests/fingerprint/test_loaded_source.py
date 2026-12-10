@@ -32,7 +32,7 @@ import xxhash
 from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import discovery, exceptions, fingerprint, loaded_source, skip
+from pivot import discovery, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 
@@ -536,14 +536,10 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from
 
 
 def _stage_outcome(function: Callable[..., object], module_name: str) -> str:
-    """How fingerprinting takes a stage of `function`: `readable`; `unreadable`, when the manifest
-    carries the native unreadable-source mark of `module_name` alone, so the stage reruns; or
-    `refused`, a `StageDefinitionError`: with no readable source, the fingerprint cannot show that
-    a list, dict or set default is a literal."""
-    try:
-        manifest = fingerprint.get_stage_fingerprint(function)
-    except exceptions.StageDefinitionError:
-        return "refused"
+    """How fingerprinting takes a stage of `function`: `readable`, or `unreadable` when the
+    manifest carries the native unreadable-source mark of `module_name` alone, so the stage
+    reruns."""
+    manifest = fingerprint.get_stage_fingerprint(function)
     marks = skip.unreadable_source_modules(manifest)
     return {frozenset(): "readable", frozenset({module_name}): "unreadable"}.get(
         frozenset(marks), f"marks {sorted(marks)}"
@@ -605,10 +601,11 @@ def test_a_function_whose_defaults_match_an_unchanged_preloaded_files_def_keeps_
 ) -> None:
     """A function compiled from other text, with code equal to the unchanged file's, keeps the
     file's source when its defaults match the file's `def`: the same parameters have defaults,
-    and each default the file writes as a literal equals that literal. A default the file writes
-    as any other expression, such as a name, may differ, since the fingerprint reads it from the
-    live function. Recording the file keeps both the module's own function and this one readable,
-    and a stage of either is readable."""
+    and each default the file writes as a literal matches that literal. A scalar or a tuple
+    matches by value and exact type; a list, a dict or a set, also inside a tuple, by its exact
+    type alone. A default the file writes as any other expression, such as a name, may differ,
+    since the fingerprint reads it from the live function. Recording the file keeps both the
+    module's own function and this one readable, and a stage of either is readable."""
     path = tmp_path / "preloaded.py"
     module, original, other = _record_preloaded_file_beside_other_text(
         path, monkeypatch, text, other_text, target
@@ -623,84 +620,184 @@ def test_a_function_whose_defaults_match_an_unchanged_preloaded_files_def_keeps_
 
 
 @pytest.mark.parametrize(
-    ("text", "other_text", "target", "stage"),
+    ("text", "other_text", "target"),
     [
         pytest.param(
-            'def value(keys=("a", "b")):\n    return keys\n',
-            'def value(keys=("x", "y", "z")):\n    return keys\n',
+            'def value(keys=["a"]):\n    return keys\n',
+            'def value(keys=["b"]):\n    return keys\n',
             "value",
-            "unreadable",
-            id="tuple-differs",
+            id="list-differs",
         ),
         pytest.param(
-            'def value(*, keys=("a", "b")):\n    return keys\n',
-            'def value(*, keys=("x",)):\n    return keys\n',
+            'def value(keys=(["a"],)):\n    return keys\n',
+            'def value(keys=(["b"],)):\n    return keys\n',
             "value",
-            "unreadable",
-            id="kwonly-differs",
-        ),
-        pytest.param(
-            "def value(keys=(1,)):\n    return keys\n",
-            "def value(keys=(True,)):\n    return keys\n",
-            "value",
-            "unreadable",
-            id="type-differs",
-        ),
-        pytest.param(
-            "def value(keys=(0.0,)):\n    return keys\n",
-            "def value(keys=(-0.0,)):\n    return keys\n",
-            "value",
-            "unreadable",
-            id="float-sign",
+            id="list-in-tuple",
         ),
         pytest.param(
             'def value(keys={"a": [1]}):\n    return keys\n',
             'def value(keys={"a": [2]}):\n    return keys\n',
             "value",
-            "refused",
             id="nested-differs",
         ),
         pytest.param(
             'def value(keys={"a": 1, "b": 2}):\n    return keys\n',
             'def value(keys={"b": 2, "a": 1}):\n    return keys\n',
             "value",
-            "refused",
             id="dict-order",
         ),
         pytest.param(
             "def value(keys={1, 2}):\n    return keys\n",
             "def value(keys={1.0, 2}):\n    return keys\n",
             "value",
-            "refused",
             id="set-member-type",
+        ),
+    ],
+)
+def test_a_function_with_other_container_defaults_keeps_an_unchanged_preloaded_files_source(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    other_text: str,
+    target: str,
+) -> None:
+    """A list, dict or set default the file writes as a literal is compared by its exact type
+    alone, also inside a tuple, since a preloaded module's own function may fill such a default
+    (a memo, a registry) before Pivot records the file. So a function compiled from other text,
+    with code equal to the unchanged file's and a container default that differs from the file's
+    literal in its items, in a dict's item order or in a set member's type, keeps the file's
+    source, and its stage is readable. The fingerprint compares that default with the file's
+    literal and records it by value, so the stage's manifest differs from that of the module's
+    own function, whose default equals the literal and records nothing."""
+    path = tmp_path / "preloaded.py"
+    module, original, other = _record_preloaded_file_beside_other_text(
+        path, monkeypatch, text, other_text, target
+    )
+    key = f"default:{module.__name__}.{target}.keys"
+
+    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
+    original_source = loaded_source.getsource(original)
+    assert original_source in text, original_source
+    assert _stage_outcome(original, module.__name__) == "readable"
+    assert loaded_source.getsource(other) == original_source
+    assert _stage_outcome(other, module.__name__) == "readable"
+    original_manifest = fingerprint.get_stage_fingerprint(original)
+    other_manifest = fingerprint.get_stage_fingerprint(other)
+    assert key not in original_manifest, "a default equal to its literal records nothing"
+    assert key in other_manifest, "a default unlike its literal is recorded by value"
+    assert other_manifest != original_manifest
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "argument", "parameter"),
+    [
+        pytest.param(
+            "def lookup(key, _cache={}):\n    _cache[key] = key.upper()\n    return _cache[key]\n",
+            "lookup",
+            "a",
+            "_cache",
+            id="memo-dict",
+        ),
+        pytest.param(
+            "def register(fn, _registry=[]):\n    _registry.append(fn)\n    return fn\n",
+            "register",
+            len,
+            "_registry",
+            id="registry-list",
+        ),
+    ],
+)
+def test_a_preloaded_modules_own_function_that_filled_its_container_default_keeps_its_source(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    name: str,
+    argument: object,
+    parameter: str,
+) -> None:
+    """A module imported before Pivot's recorder may call its own function before Pivot records
+    the file, filling the function's list or dict default (a memo, a registry). The function
+    keeps the file's `def` as its source, its stage is readable, and the fingerprint records the
+    filled default by value."""
+    path = tmp_path / "preloaded.py"
+    path.write_bytes(text.encode())
+    module = helpers.import_before_recorder(path, monkeypatch)
+    function: types.FunctionType = getattr(module, name)
+    function(argument)
+    _started_now(monkeypatch)
+    loaded_source.record_unseen_modules()
+    path.write_text('EDITED = "after the record"\n')
+
+    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
+    assert loaded_source.getsource(function) == text
+    assert _stage_outcome(function, module.__name__) == "readable"
+    manifest = fingerprint.get_stage_fingerprint(function)
+    key = f"default:{module.__name__}.{name}.{parameter}"
+    assert key in manifest, "the filled default is recorded by value"
+
+
+@pytest.mark.parametrize(
+    ("text", "other_text", "target"),
+    [
+        pytest.param(
+            'def value(keys=("a", "b")):\n    return keys\n',
+            'def value(keys=("x", "y", "z")):\n    return keys\n',
+            "value",
+            id="tuple-differs",
+        ),
+        pytest.param(
+            'def value(*, keys=("a", "b")):\n    return keys\n',
+            'def value(*, keys=("x",)):\n    return keys\n',
+            "value",
+            id="kwonly-differs",
+        ),
+        pytest.param(
+            "def value(keys=(1,)):\n    return keys\n",
+            "def value(keys=(True,)):\n    return keys\n",
+            "value",
+            id="type-differs",
+        ),
+        pytest.param(
+            "def value(keys=(0.0,)):\n    return keys\n",
+            "def value(keys=(-0.0,)):\n    return keys\n",
+            "value",
+            id="float-sign",
         ),
         pytest.param(
             "def value(limit=3):\n    return limit\n",
             "def value(limit=4):\n    return limit\n",
             "value",
-            "unreadable",
             id="scalar-differs",
         ),
         pytest.param(
             'def value(keys=("a",)):\n    return keys\n',
             "def value(keys):\n    return keys\n",
             "value",
-            "unreadable",
             id="default-missing",
         ),
         pytest.param(
             'def value(a, keys=("a",)):\n    return keys\n',
             'def value(a=1, keys=("a",)):\n    return keys\n',
             "value",
-            "unreadable",
             id="extra-default",
         ),
         pytest.param(
             'class Box:\n    def value(self, keys=("a", "b")):\n        return keys\n',
             'class Box:\n    def value(self, keys=("x",)):\n        return keys\n',
             "Box.value",
-            "unreadable",
             id="method-differs",
+        ),
+        pytest.param(
+            'def value(keys=["a"]):\n    return keys\n',
+            'def value(keys=("a",)):\n    return keys\n',
+            "value",
+            id="container-type-differs",
+        ),
+        pytest.param(
+            'def value(keys=(["a"],)):\n    return keys\n',
+            'def value(keys=("a",)):\n    return keys\n',
+            "value",
+            id="container-in-tuple-type-differs",
         ),
     ],
 )
@@ -710,16 +807,14 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
     text: str,
     other_text: str,
     target: str,
-    stage: str,
 ) -> None:
     """A `def` computes its defaults outside its code object, so a function compiled from other
     text can have code equal to the unchanged file's and still carry other defaults. Recording
     the file leaves such a function unreadable when a parameter has a default the file's `def`
     lacks, or lacks one the `def` gives, or when a default the file writes as a literal differs
-    from that literal: in value, in a float's sign, in type at any level, or in a dict's item
-    order. A stage that uses it reruns, or is refused when it carries a list, dict or set
-    default, which no readable source shows to be a literal; the module's own function keeps the
-    file's source either way."""
+    from that literal in value, in a float's sign or in type at any level, where a list, a dict
+    or a set counts by its exact type alone. A stage that uses it reruns; the module's own
+    function keeps the file's source either way."""
     path = tmp_path / "preloaded.py"
     module, original, other = _record_preloaded_file_beside_other_text(
         path, monkeypatch, text, other_text, target
@@ -731,7 +826,7 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
     assert _stage_outcome(original, module.__name__) == "readable"
     with pytest.raises(OSError):
         loaded_source.getsource(other)
-    assert _stage_outcome(other, module.__name__) == stage
+    assert _stage_outcome(other, module.__name__) == "unreadable"
 
 
 def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
