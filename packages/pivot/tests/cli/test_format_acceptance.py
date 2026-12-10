@@ -1150,7 +1150,8 @@ def test_a_listing_path_that_is_a_directory_is_named_and_replaced_by_a_stage_run
 
 # `pivot track --force` on a tracked directory whose committed listing pivot wrote, where the
 # configured cache holds no object for that listing (docs/cli/index.md: `--force` overwrites a
-# directory's `.pvt.listing`; CorruptListingError.REMEDY names `pivot track --force <path>`).
+# directory's `.pvt.listing`; CorruptListingError.REMEDY names renaming whatever is at the
+# listing path to an unused name first, then `pivot track --force <path>`).
 
 
 def _tracked_assets(root: pathlib.Path) -> pathlib.Path:
