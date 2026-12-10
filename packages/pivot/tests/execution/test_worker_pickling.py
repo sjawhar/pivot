@@ -3072,9 +3072,9 @@ def test_pivot_sends_a_module_by_value_where_cloudpickle_does(
     one it does not hold, and one not registered that it holds whose package is registered by
     value. A module it sends by reference loads as the one ``sys.modules`` holds. Either way the
     module and its function, sent in one pickle, load on one dictionary. So a cloudpickle release
-    that changes that rule fails here, and so does a Pivot rule that misses a module cloudpickle
-    sends by value: Pivot then leaves the module to cloudpickle's reduce, which sends it by value
-    on a dictionary of its own."""
+    that changes that rule for any of these four modules fails here, and so does a Pivot rule that
+    misses a module cloudpickle sends by value: Pivot then leaves the module to cloudpickle's
+    reduce, which sends it by value on a dictionary of its own."""
     with held(monkeypatch) as module:
         cloudpickle_by_value = not cloudpickle_module._should_pickle_by_reference(module)  # pyright: ignore[reportAttributeAccessIssue] - typings/cloudpickle declares only what executor.core reads
         loaded, get_value = _helper_sent_by_the_coordinator((module, module.get_value))

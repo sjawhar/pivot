@@ -76,8 +76,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep
   `core._SUPPORTED_CLOUDPICKLE` in step); check each before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
-  function's reduce or its rule for which module goes by value, and its control fails on one that
-  builds such a class by itself.
+  function's reduce or whether a module of the four kinds that
+  `test_pivot_sends_a_module_by_value_where_cloudpickle_does` lists goes by value, and its control
+  fails on one that builds such a class by itself. No test covers an unregistered module whose
+  name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
+  as cloudpickle does by reading the name alone, so read that branch of a release's
+  `_should_pickle_by_reference` before widening the cap.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and
