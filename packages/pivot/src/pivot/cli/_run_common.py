@@ -249,7 +249,7 @@ def beneath_deferral(handler: logging.Handler, handle: object) -> object:
         method = wrapper.func
         # An exact type: isinstance and inspect.ismethod follow a forwarded __class__, and the
         # type cannot be subclassed, so the check reads no user attribute
-        # (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py -k proxy).
+        # (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py).
         if (
             type(method) is not types.MethodType
             or cast("types.MethodType", method).__func__ is not _HoldWhileTuiRuns.handle_with

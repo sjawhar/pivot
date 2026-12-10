@@ -39,12 +39,16 @@ handler = logging.StreamHandler(sys.stderr)
 handler.handle = types.MethodType(writes_in_handle, handler)
 handler.setFormatter(logging.Formatter('E:%(message)s'))
 """
-# The same handle as a class's callable object, no function, which refuses every attribute that
-# it lacks.
+# The same handle as a class's callable object, no function, which raises when its __class__ or
+# any attribute that it lacks is read.
 _CALLABLE_HANDLE = r"""
 import logging, sys
 
 class WritesWhenCalled:
+    @property
+    def __class__(self):
+        raise RuntimeError('probed __class__')
+
     def __getattr__(self, name):
         raise RuntimeError('probed ' + name)
 
@@ -58,23 +62,32 @@ class CallsAnObject(logging.StreamHandler):
 handler = CallsAnObject(sys.stderr)
 handler.setFormatter(logging.Formatter('E:%(message)s'))
 """
-# An instance handle whose __class__ raises when it is read.
-_CLASS_REFUSING_HANDLE = r"""
-import logging, sys
+# A callable object that stands in for its target and raises when its __class__ is read; the
+# last argument of each call is the record.
+_REFUSES = r"""
+import functools, logging, sys
 
-class RefusesItsClass:
+class Refuses:
+    def __init__(self, target):
+        self.target = target
+
     @property
     def __class__(self):
         raise RuntimeError('probed __class__')
 
-    def __call__(self, record):
-        handler.stream.write('HD:' + record.getMessage() + '\n')
-        return logging.Handler.handle(handler, record)
-
+    def __call__(self, *args):
+        handler.stream.write('HD:' + args[-1].getMessage() + '\n')
+        return self.target(*args)
+"""
+# An instance handle that stands in for the handler's own handle.
+_CLASS_REFUSING_HANDLE = (
+    _REFUSES
+    + r"""
 handler = logging.StreamHandler(sys.stderr)
-handler.handle = RefusesItsClass()
+handler.handle = Refuses(handler.handle)
 handler.setFormatter(logging.Formatter('E:%(message)s'))
 """
+)
 _PLAIN_HANDLER = r"""
 import logging, sys
 
@@ -178,9 +191,9 @@ logger.propagate = False
 logger.handlers[:] = [handler]
 cli.cli.main(args=['--quiet', 'list'], prog_name='pivot', standalone_mode=False)
 """
-# Inside the TUI's console deferral, a user's partial of a proxy of the deferral wrapper's own
-# bound handle_with, with the wrapper's arguments.
-_PROXIED_DEFERRAL = r"""
+# Inside the TUI's console deferral, a user's partial of a stand-in for the deferral wrapper's own
+# bound handle_with, with the wrapper's arguments; the placeholder names the stand-in's class.
+_WRAPPED_IN_DEFERRAL = r"""
 from pivot.cli import _run_common
 
 handler = logging.StreamHandler(sys.stderr)
@@ -191,7 +204,7 @@ root.handlers[:] = [handler]
 try:
     with _run_common.defer_console_logging(hold_now=False):
         wrapper = handler.handle
-        handler.handle = functools.partial(Proxies(wrapper.func), *wrapper.args)
+        handler.handle = functools.partial({}(wrapper.func), *wrapper.args)
         root.warning(RAW)
 finally:
     root.handlers[:] = saved
@@ -326,17 +339,23 @@ def test_embedded_proxy_of_logging_handle_is_an_own_handle(
     assert pipe_result == terminal_probe.Capture(0, b"", _HANDLE_PIPE.encode()), pipe_result
 
 
-def test_console_deferral_collects_a_user_partial_of_a_method_proxy(
-    terminal_probe_driver: terminal_probe.Probe,
+@pytest.mark.parametrize(
+    "source",
+    (
+        pytest.param(_PROXY + _WRAPPED_IN_DEFERRAL.format("Proxies"), id="method-proxy"),
+        pytest.param(_REFUSES + _WRAPPED_IN_DEFERRAL.format("Refuses"), id="refusing-its-class"),
+    ),
+)
+def test_console_deferral_collects_a_user_partial_of_a_stand_in(
+    terminal_probe_driver: terminal_probe.Probe, source: str
 ) -> None:
-    """A user's ``functools.partial`` of an object proxy of the console deferral's own bound
-    method, with the wrapper's arguments, is not that wrapper by its actual type: it is the
-    handler's own ``handle``, so on a terminal its whole call shows escaped once, and on a pipe
-    each write prints as the class-defined handle's does."""
+    """A user's ``functools.partial`` of a stand-in for the console deferral's own bound method,
+    with the wrapper's arguments, whether an object proxy that forwards the method's
+    ``__class__`` or an object whose ``__class__`` raises, is not that wrapper by its actual
+    type: it is the handler's own ``handle``, so on a terminal its whole call shows escaped once,
+    and on a pipe each write prints as the class-defined handle's does."""
     probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(
-        probe, "own-handle-deferral-proxy", _PROXY + _PROXIED_DEFERRAL
-    )
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-stand-in", source)
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
 

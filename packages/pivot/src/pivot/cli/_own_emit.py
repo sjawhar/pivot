@@ -231,7 +231,7 @@ def _runs_own_handle(handler: logging.Handler) -> bool:
         handle: object = fields["handle"] if beneath is None else beneath(handler, fields["handle"])
         # Exact types, here and below: isinstance, inspect.ismethod and inspect.isfunction follow
         # a forwarded __class__, and neither type can be subclassed, so the check reads no user
-        # attribute (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py -k proxy).
+        # attribute (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py).
         if not (type(handle) is types.MethodType and handle.__self__ is handler):
             return True
         function = handle.__func__
