@@ -288,16 +288,20 @@ with Pipeline("plan") as pipeline:
 - **A recorded object that is not at hand.** `pivot status` and `pivot repro`
   decide from local state, as they do for outputs, and contact no remote: an
   object the lock records counts as available when it is in the cache, or when
-  the remote index (filled by `pivot push`, `pull` and `fetch`, and by a run that
-  completed after its read fetched the object) records it on the default remote.
+  the remote index (filled by `pivot push`, `pull`, `fetch`, `commit` and
+  `status --remote`, by a run that completed after its read fetched the object,
+  and by a restore from a remote run-cache row that fetched it) records it on
+  the default remote.
   Otherwise `pivot status` reports the stage stale, naming the objects and why,
   and suggests `pivot pull`, which fetches them, when a remote is configured and
   pulling brings the stage up to date (not beside an edited metric, or below a
   stage that must run);
   `pivot repro` runs the stage: its read fetches the object from the remote, or
-  fails naming it when the remote lacks it too. An object the index records is
-  not checked again, so its later loss from the remote is found by the next
-  read, not by `pivot status`.
+  fails naming it when the remote lacks it too. Plain `pivot status` does not
+  check an object the index records again, so its later loss from the remote is
+  found by the next read, or by `pivot push <stage>` or `pivot status --remote`,
+  which ask the remote itself and drop the index entry of each object they find
+  the remote lacks.
 - **Pulling.** `pivot pull <stage>` fetches the objects its lock records under
   `reads`, beside the stage's outputs, so the stage can run again in the clone;
   `pivot push <stage>` sends the same objects. An untargeted `pivot pull`

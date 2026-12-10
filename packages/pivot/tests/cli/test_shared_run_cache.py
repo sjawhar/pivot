@@ -1467,13 +1467,13 @@ def test_push_of_an_output_target_sends_its_stages_row(
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, [stage])
 
 
-def test_row_push_reuploads_an_object_the_index_lists_but_the_remote_lost(
+def test_a_push_sends_again_an_object_the_index_lists_but_the_remote_lost(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """B3: clone A pushed its objects, so its `remote:` index lists them; the remote then lost
-    p/first's output (deleted by hand). `pivot push --remote-run-cache` skips that object in its
-    object transfer, which reads the index as v0.11.3 does, and the row push, which asks the
-    remote itself, sends it again before the row."""
+    p/first's output (deleted by hand). `pivot push --remote-run-cache`'s object transfer asks
+    the remote itself about every object, whatever the index lists, and sends the lost one
+    again; the row push then finds every object there and creates the rows."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path)
     cached = _cached(made.a)
@@ -1483,7 +1483,7 @@ def test_row_push_reuploads_an_object_the_index_lists_but_the_remote_lost(
 
     lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
 
-    assert lines == [_objects_line(0, len(cached)), rows_line("origin", created=3)]
+    assert lines == [_objects_line(1, len(cached) - 1), rows_line("origin", created=3)]
     assert _bucket_keys(bucket, f"{_PREFIX}files/") == _object_keys(cached)
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, _CHAIN)
 
@@ -1517,14 +1517,20 @@ def _yaml_problem(text: str) -> str:
     raise AssertionError(f"{text!r} parses as YAML")
 
 
-@pytest.mark.parametrize("broken", ["lock", "row"])
+@pytest.mark.parametrize(
+    ("broken", "resent"),
+    [pytest.param("lock", False, id="lock"), pytest.param("row", True, id="row")],
+)
 def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
-    tmp_path: pathlib.Path, moto_services: dict[str, str], broken: str
+    tmp_path: pathlib.Path, moto_services: dict[str, str], broken: str, resent: bool
 ) -> None:
     """B48: clone A pushed its objects, then p/second's lock no longer parses, or its local row
     is not JSON; the remote has lost p/second's output. `pivot push --remote-run-cache` of the
     chain pushes the rows of p/first and p/third, fails p/second's push naming the file or the
-    row key and the error, sends none of p/second's objects, and exits 1."""
+    row key and the error, and exits 1. With the lock broken, the push reads it as no lock and
+    names none of p/second's objects, so the lost one stays off the remote. With the row broken,
+    the lock still names that object: the object transfer asks the remote, which lacks it, and
+    sends it again; the row push still fails on the row."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path)
     _push(made.a, made, bucket.remote.env)
@@ -1553,7 +1559,7 @@ def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
         keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
         for stage in ("p/first", "p/third")
     )
-    assert keys.hash_to_key(_PREFIX, lost) not in _bucket_keys(bucket, f"{_PREFIX}files/")
+    assert (keys.hash_to_key(_PREFIX, lost) in _bucket_keys(bucket, f"{_PREFIX}files/")) is resent
 
 
 # A chain of six stages, p/one -> ... -> p/six, over the input in.txt
@@ -1750,10 +1756,11 @@ def test_a_lost_object_is_resent_and_the_next_clone_restores(
     tmp_path: pathlib.Path, moto_services: dict[str, str]
 ) -> None:
     """B28, end to end: clone A pushed its objects and rows; the remote then lost p/first's
-    output. Clone A's next `pivot push --remote-run-cache` skips it in the object transfer (the
-    index lists it); its row push finds p/first's row on the remote, sends the lost object
-    again, which its cache holds, and keeps that row byte for byte (repaired); the other rows
-    are already there. Clone B then restores the whole chain from the remote."""
+    output. Clone A's next `pivot push --remote-run-cache` asks the remote about every object in
+    its object transfer, whatever the index lists, and sends the lost one again from its cache.
+    Its row push asks the remote again for its rows' objects, right before it would write a row:
+    it finds them all there, so every row is already there and kept byte for byte. Clone B then
+    restores the whole chain from the remote."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _run_and_push(made, bucket.remote)
@@ -1765,7 +1772,7 @@ def test_a_lost_object_is_resent_and_the_next_clone_restores(
     lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache")
     restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
 
-    assert lines == [_objects_line(0, len(cached)), rows_line("origin", already=2, repaired=1)]
+    assert lines == [_objects_line(1, len(cached) - 1), rows_line("origin", already=3)]
     assert {key: _bucket_read(bucket, key) for key in rows_before} == rows_before
     assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
     assert _outputs(made.b) == _outputs(made.a)
@@ -3583,9 +3590,11 @@ def _repair_member(made: _Clones, bucket: _Bucket) -> _Existing:
 
 
 def _shared_unstored_listing(made: _Clones, bucket: _Bucket) -> _Existing:
-    """Clone A pushes p/tree with its committed listing absent from both object stores. The
-    remote row names the same output as its local row but has another writer's run id, so the
-    push checks that row, repairs the listing and keeps the row's bytes."""
+    """Clone A pushes p/tree with its committed listing absent from both object stores; clone A's
+    index still lists it from its first push. The remote row names the same output as its local
+    row but has another writer's run id. The push stores the listing in the cache from its
+    committed file, and its object transfer asks the remote, which lacks it, and sends it again;
+    the row push then checks that row, finds every object there and keeps the row's bytes."""
     _run_and_push(made, bucket.remote)
     local_row = _local_row(made.a, "p/tree")
     entry = json.loads(local_row)
@@ -3753,7 +3762,7 @@ def _corrupt_listing(made: _Clones, bucket: _Bucket) -> _Existing:
             (),
             _Expected(
                 _plan("p/tree"),
-                [rows_line("origin", repaired=1)],
+                [rows_line("origin", already=1)],
                 0,
                 0,
                 _PREVIEW_READS - {"listing"},

@@ -457,10 +457,11 @@ def _deferred_writes_to_apply(
 def _split_project_writes(
     writes: types.DeferredWrites, stage_state_dir: pathlib.Path, project_state_dir: pathlib.Path
 ) -> tuple[types.DeferredWrites, types.DeferredWrites | None]:
-    """Split off the remote index entries for what a stage's reads fetched when the stage keeps
-    its records outside the project's state directory (a pipeline included from another root):
-    ``reads.unavailable``, ``pivot pull`` and ``pivot push`` read the index in the project's.
-    Returns the writes for the stage's state directory and those for the project's, or None."""
+    """Split off the remote index entries for what a stage's reads, or its restore from a remote
+    run-cache row, fetched when the stage keeps its records outside the project's state directory
+    (a pipeline included from another root): the remote index lives in the project's, where
+    ``reads.unavailable`` reads it. Returns the writes for the stage's state directory and those
+    for the project's, or None."""
     if "remote_hashes" not in writes or stage_state_dir == project_state_dir:
         return writes, None
     stage_writes = writes.copy()
