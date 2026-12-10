@@ -75,13 +75,13 @@ def collection_for(handler: object) -> _StreamCollector | None:
     for deciding whether a write is collected (left for the collector to escape).
 
     A context copied during the call can run on another thread. There the call counts only while
-    handle_record holds the handler's lock, which _emit_collected takes to end the call; any
-    other writer on that thread decides as on any other thread.
+    handle_record has joined it, which keeps _emit_collected from ending the call; any other
+    writer on that thread decides as on any other thread.
     """
     collector = _open_collector(handler)
     if collector is None or collector.thread == threading.get_ident():
         return collector
-    return collector if id(handler) in _lock_holds.ids else None
+    return collector if collector in _joined.collectors else None
 
 
 def _open_collector(handler: object) -> _StreamCollector | None:
@@ -90,14 +90,40 @@ def _open_collector(handler: object) -> _StreamCollector | None:
     ident = threading.get_ident()
     copied: _StreamCollector | None = None
     for collector in _active_collectors.get():
-        # A context copied during a call still holds its collector after the call has ended.
-        if collector.bound_handler is not handler or not collector.in_call:
+        if collector.bound_handler is not handler:
+            continue
+        # A context copied during a call still holds its collector after the call has ended; a
+        # thread that joined the call keeps it open until it leaves.
+        if not collector.in_call and collector not in _joined.collectors:
             continue
         if collector.thread == ident:
             return collector
         if copied is None:
             copied = collector
     return copied
+
+
+def _context_collector(handler: object) -> _StreamCollector | None:
+    """The collecting call of this handler that a write in the current context belongs to: the
+    open one (_open_collector), else the latest one the context holds that has ended but whose
+    stand-in has not yet gone back, whose final write that write must follow."""
+    collector = _open_collector(handler)
+    if collector is not None:
+        return collector
+    for ended in reversed(_active_collectors.get()):
+        if ended.bound_handler is handler and ended.stands_in:
+            return ended
+    return None
+
+
+def _join_open_call(handler: logging.Handler) -> _StreamCollector | None:
+    """Join the still-open collecting call of another thread that the current context holds, so
+    that this thread's writes count as part of it until it leaves; None if there is none."""
+    collector = _open_collector(handler)
+    if collector is None or collector.thread == threading.get_ident() or not collector.join():
+        return None
+    _joined.collectors.append(collector)
+    return collector
 
 
 def listen_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
@@ -139,8 +165,8 @@ def _mark_written(call: _WriteCall, listeners: tuple[WriteListener, ...]) -> Non
     """Have each listener mark printed the key its filter noted in ``call``, unless the call's
     write failed. Inside an open collecting call of the handler the write is that call's final
     write, after the handle_record call, so its collector marks the keys once the write has gone
-    through. The caller holds the handler's lock, which orders this read of the collecting call
-    against _emit_collected ending it."""
+    through. The caller is handle_record: on the call's own thread the call has not ended, and on
+    another thread handle_record has joined it, which keeps the call from ending until it leaves."""
     if call["failed"]:
         return
     outer = collection_for(call["handler"])
@@ -238,29 +264,40 @@ def wait_for_calls_before(handlers: Collection[logging.Handler], cutoff: int) ->
 class _StreamCollector:
     """Collect into a call of this handler on this stream, otherwise write to the bound stream.
 
-    A write from a context copied during the call joins it on any thread while the call runs,
-    and goes to the bound stream unchanged after it. A collector saved by an emit remains usable
-    after that call. Every other attribute, including flush, belongs to the real stream. Only
-    finish writes and flushes the completed collection.
+    A write from a context copied during the call joins it on any thread while the call runs.
+    After the call has ended, such a write goes to the bound stream unchanged, once the call's
+    final write is done. A collector saved by an emit remains usable after that call. Every other
+    attribute, including flush, belongs to the real stream. Only finish writes and flushes the
+    completed collection.
     """
 
     in_call: bool  # Whether the call this collector was made for still runs.
+    stands_in: bool  # Whether that call's stand-in is still in place, ended or not.
     thread: int  # The ident of the thread that runs that call.
     _handler: logging.Handler
     _stream: TextIO
     _parts: list[str]
-    # Orders a write from a copied context on another thread against the call's end.
-    _parts_lock: threading.Lock
+    # Guards in_call, the parts and the joined writers: it orders a write from a copied context
+    # on another thread against the call's end, and is held for that bookkeeping only.
+    _state: threading.Condition
+    _joined_writers: int  # How many handle_record calls of other threads have joined the call.
+    # Held by finish from ending the call through its final write, and by a write that finds
+    # the call ended, so that write follows the final write that holds the context's earlier
+    # writes. Reentrant: the final write's stream code may write through this collector.
+    _order: threading.RLock
     # The marks that handle_record handed over, to run once finish has written the text.
     _marks: list[tuple[WriteListener, tuple[object, ...]]]
 
     def __init__(self, handler: logging.Handler, stream: TextIO) -> None:
         self.in_call = True
+        self.stands_in = True
         self.thread = threading.get_ident()
         self._handler = handler
         self._stream = stream
         self._parts = list[str]()
-        self._parts_lock = threading.Lock()
+        self._state = threading.Condition(threading.Lock())
+        self._joined_writers = 0
+        self._order = threading.RLock()
         self._marks = list[tuple[WriteListener, tuple[object, ...]]]()
 
     @property
@@ -275,17 +312,26 @@ class _StreamCollector:
 
     def write(self, text: object) -> int:
         """Append to the open call of the handler that this context holds, on any thread, while
-        it runs; otherwise write to the bound stream unchanged."""
-        active = _open_collector(self._handler)
-        if active is not None and active.bound_stream is self._stream:
+        it runs; after it has ended, write to the bound stream unchanged once its final write is
+        done; outside every call, write to the bound stream unchanged."""
+        call = _context_collector(self._handler)
+        if call is None or call.bound_stream is not self._stream:
+            return self._stream.write(cast("str", text))
+        if call.in_call or call in _joined.collectors:
             # Match a text stream's refusal inside emit, where the subclass can see it.
             if not isinstance(text, str):
                 raise TypeError(f"write() argument must be str, not {type(text).__name__}")
-            with active._parts_lock:
-                if active.in_call:
-                    active._parts.append(text)
-                    return len(text)
-        return self._stream.write(cast("str", text))
+            size = len(text)  # Outside the lock: a str subclass's __len__ is user code.
+            with call._state:
+                if call.in_call or call in _joined.collectors:
+                    call._parts.append(text)
+                    return size
+        if id(self._handler) in _lock_holds.ids:
+            # handle_record holds the handler's lock, which a final write whose stream logs
+            # through this handler takes: waiting for that write could wait forever.
+            return self._stream.write(cast("str", text))
+        with call._order:
+            return self._stream.write(cast("str", text))
 
     def writelines(self, lines: Iterable[object]) -> None:
         for text in lines:
@@ -298,33 +344,66 @@ class _StreamCollector:
         """Have ``listener`` mark ``key`` printed once finish has written this call's text."""
         self._marks.append((listener, key))
 
-    def end(self) -> None:
-        """End the call: from now on a write from a context copied during it goes to the bound
-        stream, so finish has every part written before."""
-        with self._parts_lock:
-            self.in_call = False
+    def join(self) -> bool:
+        """Count a handle_record call of another thread as part of this call while it runs, so
+        the call cannot end under it; False once the call has begun to end."""
+        with self._state:
+            if not self.in_call:
+                return False
+            self._joined_writers += 1
+            return True
+
+    def leave(self) -> None:
+        """End the part of a handle_record call that joined this call."""
+        with self._state:
+            self._joined_writers -= 1
+            if not self._joined_writers:
+                self._state.notify_all()
 
     def finish(self) -> None:
-        """Escape the whole call once, keep one final LF raw, write it and flush; write nothing
-        if empty. The marks handed over run once the write has gone through, before the flush:
-        a failed write leaves their warnings unmarked, and a failed flush does not."""
-        marks, self._marks = self._marks, list[tuple[WriteListener, tuple[object, ...]]]()
-        wrote = bool(self._parts)
-        if wrote:
-            text = "".join(self._parts)
-            # A collector that the handler keeps holds none of the text of its finished call.
-            self._parts.clear()
-            body = text.removesuffix("\n")
-            try:
-                self._stream.write(display.escape_control(body) + text[len(body) :])
-            except Exception:
-                # The collected emit of an open handle_record call must not mark its warning.
-                note_write_failed(self._handler)
-                raise
+        """End the call and write it, then run the marks handed over and flush.
+
+        Under the order lock: refuse new joins, and new writes from copied contexts, which now
+        wait for this write; wait until every joined handle_record call has left; then escape
+        the whole call once, keep one final LF raw, and write it; write nothing if empty. The
+        marks run once the write has gone through, before the flush: a failed write leaves their
+        warnings unmarked, and a failed flush does not. No lock of the handler's is taken.
+        """
+        with self._order:
+            with self._state:
+                self.in_call = False
+                while self._joined_writers:
+                    self._state.wait()
+            marks, self._marks = self._marks, list[tuple[WriteListener, tuple[object, ...]]]()
+            wrote = bool(self._parts)
+            if wrote:
+                text = "".join(self._parts)
+                # A collector that the handler keeps holds none of the text of its finished call.
+                self._parts.clear()
+                body = text.removesuffix("\n")
+                try:
+                    self._stream.write(display.escape_control(body) + text[len(body) :])
+                except Exception:
+                    # The collected emit of an open handle_record call must not mark its warning.
+                    note_write_failed(self._handler)
+                    raise
         for listener, key in marks:
             listener(key)
         if wrote:
             self._stream.flush()
+
+
+class _JoinedCalls(threading.local):
+    """The collecting calls of other threads that handle_record on this thread has joined,
+    innermost last: until it leaves, its writes count as part of them (collection_for)."""
+
+    collectors: list[_StreamCollector]
+
+    def __init__(self) -> None:
+        self.collectors = list[_StreamCollector]()
+
+
+_joined = _JoinedCalls()
 
 
 class _StreamDescriptor:
@@ -340,9 +419,11 @@ class _StreamDescriptor:
         self.calls = 0
 
     def __get__(self, instance: object, owner: type[object] | None = None) -> Any:
-        active = _open_collector(instance)
-        if active is not None:
-            return active
+        # While the wrapper is in place, a context that holds a call of the handler, open or
+        # ended, writes through that call's collector, which orders it after the final write.
+        call = _context_collector(instance)
+        if call is not None:
+            return call
         return self.original.__get__(instance, owner)
 
     def __set__(self, instance: object, value: object) -> None:
@@ -383,10 +464,11 @@ def _swap_stream_attribute(
     """
     key = id(handler)
     fields = vars(handler)
-    # The caller holds the handler's lock while this enters, from the read that decided the call
-    # on; the exit takes it itself. Python's StreamHandler.setStream swaps the stream under that
-    # lock, so another thread's setStream lands before that read or after the install, and
-    # before or after the restore, never in between. The call itself runs with no lock.
+    # Pivot takes no handler lock here, as logging takes none outside Handler.handle: the install
+    # and the restore are bookkeeping under _descriptor_lock, which runs no user code but a
+    # dict subclass's item methods, where the handler's __dict__ is one. A setStream on another
+    # thread between the read that decided the call and the install, or during the restore, is
+    # outside R1 (spec v21's fourth case). The call itself runs with no lock.
     with _descriptor_lock:
         current = fields.get("stream", _ABSENT)
         swapped = _swapped_streams.get(key)
@@ -403,21 +485,17 @@ def _swap_stream_attribute(
     try:
         yield
     finally:
-        handler.acquire()
-        try:
-            with _descriptor_lock:
-                swapped["calls"] -= 1
-                if swapped["calls"] == 0:
-                    del _swapped_streams[key]
-                    standing = fields.get("stream", _ABSENT)
-                    if type(standing) is _StreamCollector:
-                        restore = swapped["replaced"].get(standing, swapped["first"])
-                        if restore is _ABSENT:
-                            del fields["stream"]
-                        else:
-                            fields["stream"] = restore
-        finally:
-            handler.release()
+        with _descriptor_lock:
+            swapped["calls"] -= 1
+            if swapped["calls"] == 0:
+                del _swapped_streams[key]
+                standing = fields.get("stream", _ABSENT)
+                if type(standing) is _StreamCollector:
+                    restore = swapped["replaced"].get(standing, swapped["first"])
+                    if restore is _ABSENT:
+                        del fields["stream"]
+                    else:
+                        fields["stream"] = restore
 
 
 @contextlib.contextmanager
@@ -529,13 +607,15 @@ def _emit_collected(
 ) -> None:
     """Run emit or an own handle with collection, then apply the deferred-sink error rules.
 
-    ``swapped`` holds the stand-in the caller entered. Once the call has returned or raised, one
-    hold of the handler's lock puts the stand-in back, ends the call, makes the final write and
-    its flush, and runs the marks that handle_record handed to the collector once the write has
-    gone through. A failed restore still ends the call and finishes, then propagates, with the
-    call's own error as its context. A failed final write or flush goes to handleError;
-    RecursionError propagates. When the call already raised, preserve that error and suppress
-    any Exception from handleError instead.
+    ``swapped`` holds the stand-in the caller entered. Once the call has returned or raised,
+    finish ends it (refusing new writers and waiting for the handle_record calls that joined it),
+    makes the final write under the collector's order lock, then runs the marks that
+    handle_record handed to the collector and flushes; the stand-in goes back after that, so a
+    write that still reaches it follows the final write. No handler lock is taken, and only the
+    collector's own lock is held across the final write. A failed final write or flush goes to
+    handleError; RecursionError propagates. When the call already raised, preserve that error
+    and suppress any Exception from handleError instead. A failed restore then propagates, with
+    the call's own error as its context.
     """
     call_error: BaseException | None = None
     try:
@@ -548,32 +628,31 @@ def _emit_collected(
         finally:
             _active_collectors.reset(token)
     finally:
-        handler.acquire()
+        # A writer on another thread counts as part of the call only while handle_record has
+        # joined it (collection_for), so it finds the stand-in and the open call together: it
+        # collects and hands its marks to this collector before the final write, or writes
+        # escaped to the stream and marks after it. Any other write from a copied context joins
+        # the call until finish ends it, and then goes to the stream unchanged after the final
+        # write. If finish is cut off, the stand-in still goes back.
         try:
-            # A writer on another thread decides as part of the call only while it holds this
-            # lock in handle_record (collection_for), so it finds the stand-in and the open call
-            # together: it collects and hands its marks to this collector before the final write,
-            # or writes escaped to the stream and marks after it. Any other write from a copied
-            # context joins the call until end(), and goes to the stream unchanged after it.
+            try:
+                collector.finish()
+            except RecursionError:
+                raise
+            except Exception:
+                if call_error is not None:
+                    with contextlib.suppress(Exception):
+                        handler.handleError(record)
+                else:
+                    handler.handleError(record)
+        finally:
             try:
                 if call_error is None:
                     swapped.close()
                 else:
                     swapped.__exit__(type(call_error), call_error, call_error.__traceback__)
             finally:
-                collector.end()
-                try:
-                    collector.finish()
-                except RecursionError:
-                    raise
-                except Exception:
-                    if call_error is not None:
-                        with contextlib.suppress(Exception):
-                            handler.handleError(record)
-                    else:
-                        handler.handleError(record)
-        finally:
-            handler.release()
+                collector.stands_in = False
 
 
 def _collect_call(
@@ -588,43 +667,39 @@ def _collect_call(
     A route's call of the whole handle collects for an own handle or an own emit. The base
     handle hook's accepted emit collects for an own emit only, so the emit inside an own handle
     that other code calls directly keeps its native line. Only a handler whose own type is a
-    StreamHandler is read further. Under the handler's lock, one step reads the stream that
-    decides the call, makes the collector and puts its stand-in in place; the stream's isatty
-    and a stream property run there, as native emit and setStream run stream code under it.
-    The call itself then runs as its route runs it: an emit under the lock that handle_record
-    holds, a whole handle with none, so calls of one handler can overlap, each with its own
-    collection. Once the call has returned or raised, one hold of the lock puts the stand-in
-    back and makes the final write. The stack that holds the stand-in spans the set-up and the
-    call, so an error between them still undoes it. The call is counted for the TUI's takeover
-    to wait on. A call that two immutable classes decline runs unchanged. A call in a context
-    that holds an open collecting call of the handler, one copied during it on another thread
-    included, runs inside that call, with no set-up and so no lock of its own.
+    StreamHandler is read further. Pivot takes no handler lock here, as logging takes none
+    outside Handler.handle: the read of the stream that decides the call, through a stream
+    property where it has one, and its isatty run unlocked; a nonterminal's call then runs
+    unchanged, and a terminal's stand-in is put in place under Pivot's own bookkeeping lock. The
+    call itself then runs as its route runs it: an emit under the lock that handle_record holds,
+    a whole handle with none, so calls of one handler can overlap, each with its own collection.
+    Once the call has returned or raised, its end makes the final write and puts the stand-in
+    back, with no handler lock (_emit_collected). The stack that holds the stand-in spans the
+    set-up and the call, so an error between them still undoes it. The call is counted for the
+    TUI's takeover to wait on. A call that two immutable classes decline runs unchanged. A call
+    in a context whose open collecting call of the handler counts it (collection_for: the call's
+    own thread, or handle_record that joined it) runs inside that call, with no set-up of its
+    own; any other call, a route call on another thread in a copied context included, opens its
+    own, so a write it makes after the open call has ended is still collected.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
-        or _open_collector(handler) is not None
+        or collection_for(handler) is not None
         or not (_runs_own_emit(handler) or (whole_handle and _runs_own_handle(handler)))
     ):
         call(record)
         return
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
     with contextlib.ExitStack() as swapped:
-        collector: _StreamCollector | None = None
-        stream_handler.acquire()
-        try:
-            stream = process_stream(stream_handler)
-            if stream is not None and _terminal_values.is_terminal(stream):
-                made = _StreamCollector(stream_handler, stream)
-                swap = _stream_swap(stream_handler, made)
-                if swap is not None:
-                    swapped.enter_context(swap)
-                    collector = made
-        finally:
-            stream_handler.release()
-        if collector is not None:
-            with counted_call(stream_handler):
-                _emit_collected(stream_handler, record, collector, swapped, call)
-            return
+        stream = process_stream(stream_handler)
+        if stream is not None and _terminal_values.is_terminal(stream):
+            collector = _StreamCollector(stream_handler, stream)
+            swap = _stream_swap(stream_handler, collector)
+            if swap is not None:
+                swapped.enter_context(swap)
+                with counted_call(stream_handler):
+                    _emit_collected(stream_handler, record, collector, swapped, call)
+                return
     call(record)
 
 
@@ -664,7 +739,9 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
     passed; once emit has returned, and its write did not fail, each listener marks its own
     noted key printed, under the handler's lock (``_mark_written``). The key is the one the
     filter compared, however the record changes after it; an own emit that returns without
-    writing is taken as written. Without Pivot's logging hooks, nothing is marked printed.
+    writing is taken as written. Without Pivot's logging hooks, nothing is marked printed. In a
+    context copied during another thread's collecting call of the handler, it joins that call
+    while it emits, so that its write counts as part of the call, which waits for it to leave.
     """
     listeners = _write_listeners.get(id(self), ())
     call: _WriteCall | None = None
@@ -686,14 +763,20 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
         if accepted:
             self.acquire()
             try:
-                # While this lock is held, a context copied during a collecting call of this
-                # handler on another thread counts as part of that call (collection_for).
+                # A write that finds a collecting call ended does not wait for its final write
+                # while this lock is held (_StreamCollector.write).
                 holds = _lock_holds.ids
                 holds.append(id(self))
                 try:
-                    _collect_call(self, record, self.emit, whole_handle=False)
-                    if call is not None:
-                        _mark_written(call, listeners)
+                    joined = _join_open_call(self)
+                    try:
+                        _collect_call(self, record, self.emit, whole_handle=False)
+                        if call is not None:
+                            _mark_written(call, listeners)
+                    finally:
+                        if joined is not None:
+                            _joined.collectors.pop()
+                            joined.leave()
                 finally:
                     holds.pop()
             finally:
