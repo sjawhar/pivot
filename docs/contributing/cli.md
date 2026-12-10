@@ -373,7 +373,8 @@ logging's own `handle`.
 
 A stream instance attribute is swapped for a collector while the handler's collecting calls run.
 Overlapping calls share that stand-in, and the last call to end restores the handler's own stream
-unless the subclass set a stream of its own; setting a collector counts as Pivot's change. A
+unless the subclass set a stream of its own (a `setStream` from another thread can be undone, as
+the cases outside this output rule below say); setting a collector counts as Pivot's change. A
 collector that the handler keeps stays bound to the stream it stood for. Later writes collect
 into a collecting call of the same handler on that same stream; otherwise each write passes
 unchanged to the bound stream, even after `setStream` changes the handler's stream, and also when
@@ -451,10 +452,13 @@ write that a subclass's own `handle` makes to its stream after another thread re
 stream during the call, with `setStream` or by assignment (as when `setStream(other)` and then
 `setStream(original)` put the real stream back in place of Pivot's stand-in), so the rest of the
 call's writes reach the terminal as written, since only keeping the handler's stream wrapped
-could reach them (`setStream` swaps under the handler's lock, so this needs an own `handle` that
-writes outside that lock); and a call whose stream descriptor's defining class and handler class
-are both immutable. That last call runs unchanged. An immutable handler class with a stream
-instance attribute is still collected.
+could reach them; in any collecting call, an own `emit`'s included, a `setStream` that another
+thread makes while Pivot puts its stand-in in place of a stream attribute, or puts the stream
+back, can also be undone, so the handler stays on its earlier stream after the call, because
+Pivot reads and writes that attribute without the handler's lock (do not swap a handler's stream
+from another thread while that handler logs under Pivot); and a call whose stream descriptor's
+defining class and handler class are both immutable. That last call runs unchanged. An immutable
+handler class with a stream instance attribute is still collected.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes
 through its own Rich console, and a claim needs the `c-richhandler` check of its actual output.
 

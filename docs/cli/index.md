@@ -117,8 +117,11 @@ All commands support:
   `handle` by other code outside the four routes, whose base `handle` then emits as it does
   for a handler without an own `handle`; writes that a subclass's own `handle` makes to its
   stream after another thread replaced that stream during the call, with `setStream` or by
-  assignment, which reach the terminal as written; and a call whose stream descriptor's
-  defining class and handler class are both immutable. That last call runs unchanged.
+  assignment, which reach the terminal as written, and a `setStream` from another thread that
+  lands while Pivot puts its stand-in in place or the stream back, which can be undone (do not
+  swap a handler's stream from another thread while it logs); and a call whose stream
+  descriptor's defining class and handler class are both immutable. That last call runs
+  unchanged.
   `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.
