@@ -21,7 +21,7 @@ import xxhash
 import yaml
 
 from pivot import run_history, types
-from pivot.storage import state
+from pivot.storage import cache, state
 from tests import helpers, xxh64_forge
 
 if TYPE_CHECKING:
@@ -95,7 +95,7 @@ class _Project(NamedTuple):
 
 
 def _cache_object(root: pathlib.Path, record: str) -> pathlib.Path:
-    return root / ".pivot" / "cache" / "files" / record[:2] / record[2:]
+    return cache.get_cache_path(root / ".pivot" / "cache" / "files", record)
 
 
 def _project(tmp_path: pathlib.Path, files: dict[str, str], *commands: tuple[str, ...]) -> _Project:
