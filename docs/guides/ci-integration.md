@@ -104,13 +104,50 @@ pivot status --json --check-imports
 
 The JSON output includes a `stages` array with status (`cached`, `stale`, `not_expanded` for a mapped stage whose producer is not current, or `orphaned` for an instance of a mapped stage whose key left its producer's listing, which the next run that expands that mapped stage removes, or for an instance a stage keeps from when it was mapped, which the next run of that stage removes), a `tracked_files` array, and a `suggestions` list. With `--explain`, each stage entry includes `will_run`, `code_changes`, `param_changes`, `dep_changes`, and `upstream_stale` fields. Each `dep_changes` entry names its artifact as `"identity": {"producer": ..., "key": ...}`, with `key` null for an input or a single-output stage. A stale stage that need not run has a `recovery` field, with or without `--explain`: `pull_outputs` (its lock is current, and `pivot pull` restores its missing outputs), `pull_reads` (`pivot pull` fetches objects it read by hash that the cache lacks), or `upstream` (it is current on its own, and stale only because a stage upstream of it is). The field is present only when that action recovers every reason the stage is stale, its upstream stages included: a stage with a missing output beside a hand-edited metric, or downstream of a stage that must run, has none. `pull_outputs` does not check that a remote is configured; `pull_reads` does. A stale stage with no `recovery` must run. When a remote is configured, the `pivot pull` suggestion counts the `pull_outputs` and `pull_reads` stages.
 
+With `--remote-run-cache`, or with `remote.run_cache: true` and no `--no-remote-run-cache`, each `cached` stage entry also ends with a `source` field: `local` for a stage its lock or the local run cache resolves, `remote` for one the remote's run-cache row would restore, whose `reason` is `remote run cache` ([Sharing Run-Cache Rows](remote-storage.md#sharing-run-cache-rows)). A stale entry has no `source`, nor has any entry when neither turns the walk on.
+
 With `--check-imports`, an `imports` array holds one entry per imported artifact: `path`, `status` (`up_to_date`, `update_available` or `error`), `current_rev` and `latest_rev` (the first 8 characters of each commit, set for `update_available`), and `error` (the message, or the exception's type name when it has no message, set for `error`); a field that does not apply is null.
 
 Notes such as "No remotes configured" and warnings go to standard error. An error that stops `status` before it produces a report (for example, `--remote-only` with no remote configured) exits nonzero and leaves standard output empty. If `status --all` can load some pipelines but not others, it reports the failed files on standard error and exits 1. Standard output still contains results for the pipelines that loaded. Check the exit status before using the output as a complete report.
 
 Every document is valid RFC 8259 JSON, so a strict parser (JavaScript's `JSON.parse`, Go's `encoding/json`, Rust's `serde_json`) reads it as Python's `json` module and jq do. A value that JSON has no number for is written as a string: a non-finite float (for example a stage parameter set to `float("inf")`) reads as `"Infinity"`, `"-Infinity"` or `"NaN"` — the same names Python used to write bare — in every `--json` document and every `--jsonl` line. A reader that expects a number for such a field must accept these three strings.
 
-A URL that Pivot prints has its credentials hidden: `https://user:token@host/repo.git` reads as `https://***@host/repo.git`, in JSON, in text and in warnings. The configured URL itself is unchanged, and a URL without credentials is printed byte for byte, unless an `@` follows its host before the next ASCII space, `/`, `?` or `#` (see [Output](../cli/index.md#global-options)).
+A URL that Pivot prints has its credentials hidden: `https://user:token@host/repo.git` reads as `https://***@host/repo.git`, in JSON, in text and in warnings. The configured URL itself is unchanged, and a URL without credentials is printed byte for byte (a refused remote URL excepted, below), unless an `@` follows its host before the next ASCII space or `/` (see [Output](../cli/index.md#global-options)).
+
+A remote URL's bucket part is the text between `://` and the first `/`, as written.
+Pivot refuses a bucket part with `@`, or with `:` unless it names an S3 access point ARN for `s3://`.
+The exception covers access point, Object Lambda, Multi-Region and Outposts ARN shapes, not any `arn:` prefix.
+A refused remote URL shows only `<scheme>://***`, or `***` when it has no `://` or the text before it is not a scheme, with no bucket or prefix, whatever the reason, including a YAML `!!binary` value.
+In merged-config errors, a refused remote value that is neither text nor bytes, such as a list, a mapping, a YAML set or a YAML-tagged scalar, shows only its kind.
+Pivot reads no credentials from a remote URL (see [Remote Storage](remote-storage.md#configure-a-remote)).
+
+Merged-configuration readers such as `status`, `doctor`, `config list` and `remote list` exit 1
+for a refused value, naming its key, file and rule. Raw inspection with `config get` under a
+valid key and scoped `config list --local` or `--global` keeps the supported remote value forms
+readable with exit 0, including with `--json`. Inspection does not rewrite the file, and
+`config set` or `config unset` can still repair values under valid keys. Invalid keys remain
+errors with exit 1; `Unknown config key` from get or unset masks an unsafe remote name as
+plain `remotes.***`, as the merged-config refusal does; a `config set remotes.<name>` refusal
+shows it as `'***'`.
+
+Raw output keeps valid URLs whole and shows refused or unparsed URLs by their scheme and
+`***` alone. A name holding `@`, `:`, `/` or any
+[control character](../cli/index.md#global-options) shows as `***:<n>` in raw listings, where
+`<n>` is its 1-based position among all entries in that file's `remotes` mapping. Text and JSON
+use the same positions. Harmless names, including a literal `***`, stay
+visible. A literal `***:2` is itself masked with its actual position, so name masking cannot
+overwrite another entry in the JSON object. In JSON, a name whose text an earlier entry already
+holds, such as a YAML integer `7` and a string `'7'`, also shows as `***:<n>`. Refusal errors
+use plain `***` instead.
+
+A remote list, mapping or YAML `!!set` shows only its kind, even for a whole `remotes` list or
+set, without parsing its contents. Sets show as `a set` in raw output and merged-config errors.
+Bytes and YAML-tagged scalars are checked through their URL text and written in JSON as the
+text that ordinary output shows: for example, `b's3://good/x'` for valid binary data,
+`b's3://***'` for refused binary data, or `s3://***` for a tagged scalar holding a refused URL.
+Other stored values retain free-text URL redaction. JSON writes every other value it cannot hold,
+such as a date, a timestamp or a set, as the text ordinary output shows
+([`pivot config list`](../cli/index.md#pivot-config-list)).
 
 ### Quiet Mode
 

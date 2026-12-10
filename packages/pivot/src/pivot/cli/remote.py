@@ -1,27 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import pathlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import click
 
-from pivot import config, display, names, project, types
+from pivot import config, display, names, project, registry, run_history, types
 from pivot.cli import completion
-from pivot.cli import config as cli_config
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
+from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
 from pivot.storage import state, track
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator, Mapping
 
     from pivot.expansion import Expansion
     from pivot.registry import MapTemplate, PipelineLike
-    from pivot.remote import protocol
+    from pivot.status import WalkResult
     from pivot.storage import listing
+    from pivot.types import StageExplanation
 
 # Gets the listings at the records given (by hash): those read for expansion (a dry run's), the
 # hashes downloaded into the cache (a fetch's or pull's), and why each one missing was not had
@@ -39,7 +41,6 @@ def remote() -> None:
 @cli_decorators.with_error_handling
 def remote_list() -> None:
     """List configured remote storage locations."""
-    cli_config.refuse_non_string_state_dir()
     remotes = remote_config.list_remotes()
     default = remote_config.get_default_remote()
 
@@ -105,8 +106,6 @@ def _mapped_targets(
     instance's (``cli_helpers.mapped_name``) or an output path an instance writes
     (``_instance_output``): the mapped stage, and the instance named (None for the mapped
     stage itself)."""
-    from pivot import registry
-
     templates = pipeline.list_templates()
     mapped = dict[str, tuple[str, str | None]]()
     for target in targets:
@@ -140,7 +139,9 @@ def _expand_mapped_targets(
     pipeline: PipelineLike | None,
     *,
     fetch_listings: _ListingFetch | None = None,
-) -> tuple[tuple[str, ...], frozenset[str]]:
+    remote: run_cache.RemoteRef | None = None,
+    jobs: int = batch.DEFAULT_CONCURRENCY,
+) -> tuple[tuple[str, ...], frozenset[str], WalkResult | None]:
     """``targets`` with each mapped stage (``Pipeline.map``) named in them replaced by its
     instances, its producer current (``cli_helpers.expand_mapped_stages``). Without targets
     nothing is expanded: a fetch or pull reads every committed lock, an instance's included
@@ -153,14 +154,27 @@ def _expand_mapped_targets(
     the mapped stages expand again. Returns the targets and the hashes downloaded, which the
     transfer that follows counts (``transfer.pull``'s ``prefetched``).
 
+    With ``remote`` (`pivot pull --remote-run-cache`), the run-cache walk on it decides whether
+    each producer is current (``cli_helpers.expand_mapped_stages_walked``, ``jobs`` requests at
+    once, the pull's limit), also with no targets, so every instance is walked. The expansion
+    after a fetch keeps what that walk settled (``WalkResult.settled``): it reads again no row
+    the first walk found, and decides again each stage a missing listing left stale. The walk is
+    returned third (None without ``remote``).
+
     Raises:
         click.ClickException: A target names a mapped stage that is not expanded, saying why;
             one whose listing could not be fetched, naming the listing; or an instance the
             expansion does not add.
     """
-    if not targets or pipeline is None:
-        return targets, frozenset()
-    result, _ = cli_helpers.expand_mapped_stages()
+    if pipeline is None or (not targets and remote is None):
+        return targets, frozenset(), None
+    walked: WalkResult | None = None
+    if remote is None:
+        result, _ = cli_helpers.expand_mapped_stages()
+    else:
+        result, walked = cli_helpers.expand_mapped_stages_walked(remote, jobs=jobs)
+    if not targets:
+        return targets, frozenset(), walked
     mapped = _mapped_targets(targets, pipeline)
     needed = cli_helpers.templates_and_upstream(
         dict.fromkeys(template for template, _ in mapped.values()), pipeline
@@ -173,7 +187,13 @@ def _expand_mapped_targets(
     downloaded = frozenset[str]()
     if records and fetch_listings is not None:
         fetched, downloaded, errors = fetch_listings(records)
-        result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
+        if remote is None:
+            result, _ = cli_helpers.expand_mapped_stages(fetched=fetched)
+        else:
+            assert walked is not None, "the first expansion walked the remote"
+            result, walked = cli_helpers.expand_mapped_stages_walked(
+                remote, fetched=fetched, known=walked.settled(), jobs=jobs
+            )
         unfetched = sorted(name for name in needed if name in result["listings"])
         if unfetched:
             cli_helpers.print_transfer_errors(errors)
@@ -186,7 +206,7 @@ def _expand_mapped_targets(
                 )
             )
     _refuse_mapped_targets(mapped, result)
-    return cli_helpers.require_expanded_targets(targets, result), downloaded
+    return cli_helpers.require_expanded_targets(targets, result), downloaded, walked
 
 
 def _templates(pipeline: PipelineLike | None) -> dict[str, MapTemplate] | None:
@@ -237,6 +257,205 @@ def _read_listings(
     for a dry run's expansion: nothing is written to the cache (``_ListingFetch``)."""
     listings, errors = transfer.read_remote_listings(remote_storage, records, jobs)
     return listings, frozenset(), errors
+
+
+class _Unlocked(NamedTuple):
+    """The stages of a pull's targets that have no lock, as the run-cache walk decides them."""
+
+    stages: list[str]  # in target order (``transfer.row_stages``)
+    walked: WalkResult
+    explained: dict[str, StageExplanation]  # each one's explanation, its upstream counted
+
+
+def _walk_unlocked(  # noqa: PLR0913 - the targets, the remote, the walk so far, the stores, jobs
+    targets: list[str] | None,
+    remote: run_cache.RemoteRef,
+    walked: WalkResult | None,
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    jobs: int,
+) -> _Unlocked:
+    """The stages of ``targets`` (every stage with none; ``transfer.row_stages``) that have no
+    lock, each decided with the stages above it by the run-cache walk on ``remote``
+    (``status.walk_run_cache``, ``jobs`` requests at once), from what the expansion's walk
+    (``walked``) decided.
+
+    Raises:
+        click.ClickException: The walk could not reach the remote, with the cause (the walk
+            named the remote on stderr).
+    """
+    from pivot import explain
+    from pivot import status as status_mod
+    from pivot.engine import graph as engine_graph
+
+    pipeline = cli_helpers.get_pipeline()
+    all_stages = cli_helpers.get_all_stages()
+    stages = transfer.row_stages(targets, all_stages)
+    locks = explain.read_locks(stages, all_stages, state_dir, cache_dir / "files")
+    unlocked = [name for name in stages if locks[name] is None]
+    if not unlocked:
+        return _Unlocked([], walked or status_mod.no_walk(), {})
+    graph = engine_graph.build_graph(all_stages)
+    stage_dag = engine_graph.get_stage_dag(graph)
+    order = engine_graph.get_execution_order(stage_dag, unlocked, single_stage=False)
+    result = status_mod.walk_run_cache(
+        order,
+        all_stages,
+        pipeline,
+        remote,
+        stage_dag=stage_dag,
+        force=False,
+        allow_missing=False,
+        known=walked,
+        jobs=jobs,
+    )
+    for miss in result.misses.values():
+        if miss.kind == "unreachable":
+            raise click.ClickException(miss.detail)
+    explained = status_mod.get_pipeline_explanations(
+        unlocked, False, all_stages, pipeline, graph=graph, remote=remote, walked=result
+    )
+    return _Unlocked(unlocked, result, {exp["stage_name"]: exp for exp in explained})
+
+
+def _not_fetched(stage: str, explanation: StageExplanation) -> str:
+    """The line that says why a pull fetches no row for ``stage``: the stage above it that runs
+    first, so its key is not known yet, or its own reason, its URLs' credentials hidden
+    (``display.safe_message``)."""
+    from pivot import status as status_mod
+
+    upstream = explanation["upstream_stale"]
+    reason = (
+        f"{status_mod.UPSTREAM_STALE_REASON_PREFIX} ({', '.join(upstream)})"
+        if upstream
+        else explanation["reason"]
+    )
+    return f"  {stage}: {display.safe_message(reason)}"
+
+
+def _unlocked_rows(unlocked: _Unlocked) -> Iterator[tuple[str, run_cache.RowHit | None]]:
+    """Each stage of ``unlocked``, in its order, with the remote's row the walk resolves it from,
+    as the walk read it at its run key (``WalkResult.hits``); None for a stage the walk resolves
+    from no remote row, whose reason ``_not_fetched`` gives."""
+    for stage in unlocked.stages:
+        if types.is_remote_hit(unlocked.explained[stage]):
+            yield stage, unlocked.walked.hits[stage]
+        else:
+            yield stage, None
+
+
+class _RowsPulled(NamedTuple):
+    """What the row step of `pivot pull --remote-run-cache` did."""
+
+    lines: list[str]  # its lines of output: the count line, then one per stage
+    unlocked: list[str]  # the target stages with no lock, which it checks out nothing for
+    failed: bool  # a row was found whose objects could not be fetched
+
+
+def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it, the stores, jobs
+    targets: list[str] | None,
+    remote: run_cache.RemoteRef,
+    remote_storage: protocol.RemoteStorage,
+    walked: WalkResult | None,
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    jobs: int,
+) -> _RowsPulled:
+    """Fetch the run-cache row of each target stage with no lock that the walk resolves from the
+    remote (``_walk_unlocked``): each object the row names that the cache lacks, checked against
+    its hash (``run_cache.fetch_hit``: the walk read the row and asked the remote for those
+    objects), then the row as the walk read it, filed locally with the run id
+    ``run_history.REMOTE_RUN_ID`` (``StateDB.apply_deferred_writes``), so `pivot repro` restores
+    the stage with no run and no network. The walk and each download send ``jobs`` requests at
+    once, the limit of the pull's own transfer. No lock is written. No line when no target stage
+    lacks a lock. The count line counts the stages whose rows it fetched, those with no row it
+    can fetch, and those whose row it found and whose objects it could not fetch."""
+    unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir, jobs)
+    if not unlocked.stages:
+        return _RowsPulled([], [], False)
+    files_dir = cache_dir / "files"
+    shown = display.escape_control(remote.name)
+    fetched = without = failed = 0
+    lines = list[str]()
+    with state.StateDB(state_dir) as project_db:
+        for stage, hit in _unlocked_rows(unlocked):
+            if hit is None:
+                without += 1
+                lines.append(_not_fetched(stage, unlocked.explained[stage]))
+                continue
+            miss, downloaded = asyncio.run(
+                run_cache.fetch_hit(remote_storage, hit, files_dir, jobs=jobs)
+            )
+            project_db.remote_hashes_add(remote.name, downloaded)
+            if miss is not None:
+                failed += 1
+                lines.append(f"  {stage}: remote run cache: {display.escape_control(miss.detail)}")
+                continue
+            _file_remote_row(stage, hit, state_dir)
+            fetched += 1
+            lines.append(f"  {stage}: row fetched; pivot repro restores it with no run")
+    head = (
+        f"Run-cache rows from '{shown}': {fetched} fetched, {without} without a row, "
+        + f"{failed} failed"
+    )
+    return _RowsPulled([head, *lines], unlocked.stages, failed > 0)
+
+
+def _file_remote_row(stage: str, hit: run_cache.RowHit, state_dir: pathlib.Path) -> None:
+    """File ``hit``, the remote's row of ``stage`` as the walk read it, in the stage's local run
+    cache at the local key of its run key, with the run id ``run_history.REMOTE_RUN_ID``."""
+    info = cli_helpers.get_stage(stage)
+    with state.StateDB(registry.get_stage_state_dir(info, state_dir)) as stage_db:
+        stage_db.apply_deferred_writes(
+            stage,
+            [types.identity_key(out.identity) for out in info["outs"]],
+            types.DeferredWrites(
+                run_cache_input_hash=run_history.local_run_cache_key(hit.run_key),
+                run_cache_entry=run_history.as_remote_row(hit.entry),
+            ),
+        )
+
+
+def _pull_rows_dry_run(  # noqa: PLR0913 - the targets, the remote, the walk, the stores, jobs
+    targets: list[str] | None,
+    remote: run_cache.RemoteRef,
+    walked: WalkResult | None,
+    state_dir: pathlib.Path,
+    cache_dir: pathlib.Path,
+    jobs: int,
+) -> list[str]:
+    """What ``_pull_rows`` would fetch, fetching, filing and reading again nothing: for each
+    target stage with no lock, the row it would fetch and how many objects that row names that
+    the cache lacks (``run_cache.uncached`` of the row the walk read), or why it would fetch
+    none. The walk sends ``jobs`` requests at once, as ``_pull_rows``'s does."""
+    unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir, jobs)
+    files_dir = cache_dir / "files"
+    shown = display.escape_control(remote.name)
+    lines = list[str]()
+    for stage, hit in _unlocked_rows(unlocked):
+        if hit is None:
+            lines.append(_not_fetched(stage, unlocked.explained[stage]))
+            continue
+        lacking = run_cache.uncached(files_dir, hit.objects)
+        lines.append(
+            f"Would fetch the run-cache row of {stage} from '{shown}' ({len(lacking)} objects)"
+        )
+    return lines
+
+
+def _checked_out_targets(targets: tuple[str, ...], unlocked: list[str]) -> tuple[str, ...]:
+    """``targets`` without each whose stage has no lock (``unlocked``): a pull checks out
+    nothing for such a stage, whose row it fetched or whose reason it named."""
+    if not unlocked:
+        return targets
+    all_stages = cli_helpers.get_all_stages()
+    left_out = set(unlocked)
+    stages = transfer.target_row_stages(list(targets), all_stages)
+    return tuple(
+        target
+        for target, stage in zip(targets, stages, strict=True)
+        if stage is None or stage not in left_out
+    )
 
 
 def untargeted_pull_count(
@@ -306,6 +525,15 @@ def _normalize_cli_targets(
 @click.option("-r", "--remote", "remote_name", help="Remote name (uses default if not specified)")
 @click.option("--dry-run", "-n", is_flag=True, help="Show what would be pushed")
 @click.option("-j", "--jobs", type=click.IntRange(min=1), default=None, help="Parallel upload jobs")
+@click.option(
+    "--remote-run-cache/--no-remote-run-cache",
+    "remote_run_cache",
+    default=None,
+    help="Also push the run-cache row of each stage pushed that has a lock and a local row at its "
+    + "key, once the remote itself holds every object the row names, so that `pivot repro "
+    + "--remote-run-cache` in another clone restores the stage with no run. Default: the "
+    + "remote.run_cache config key.",
+)
 @click.pass_context
 def push(
     ctx: click.Context,
@@ -313,12 +541,21 @@ def push(
     remote_name: str | None,
     dry_run: bool,
     jobs: int | None,
+    remote_run_cache: bool | None,
 ) -> None:
     """Push cached outputs to remote storage.
 
     TARGETS can be stage names or file paths. If specified, pushes those outputs: what
     'pivot pull' of the same targets fetches. Otherwise, pushes all cached files. An object the
-    remote lacks and the local cache does not hold fails the push, naming it.
+    remote lacks and the local cache does not hold fails the push, naming it. With
+    --remote-run-cache, the run-cache row of each stage pushed follows its objects: each stage
+    whose row cannot be pushed is named on stderr and fails the push, and each whose row on the
+    remote this pivot cannot read is named there and left as it is. With --dry-run too, the dry
+    run asks the remote itself for each stage's objects, reads the row already at the stage's key
+    and checks it as the push does, and writes nothing: it names on stderr each stage the push
+    would name, in the same words, and fails where the push would fail: a stage's records cannot
+    be read, one of its objects is in neither the local cache nor the remote, or the row at its
+    key cannot be read or its objects checked.
     """
     cli_ctx = cli_helpers.get_cli_context(ctx)
     quiet = cli_ctx["quiet"]
@@ -332,11 +569,21 @@ def push(
     # when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
-    remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
+    # The rows go where the objects go, with -r NAME too: the remote the resolver opened
+    rows_to = cli_helpers.remote_run_cache_ref(remote_run_cache, remote_name=remote_name)
+    if rows_to is None:
+        remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
+    else:
+        remote_storage, resolved_name = protocol.open_remote(rows_to.url), rows_to.name
+    rows_on = rows_to is not None
 
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode)
     pipeline = cli_decorators.get_pipeline_from_context()
-    targets, _ = _expand_mapped_targets(targets, pipeline)
+    targets, _, _ = _expand_mapped_targets(targets, pipeline)
+    if rows_on and not targets and pipeline is not None:
+        # Every stage's row goes: each mapped stage's instances' too, which a pipeline lists
+        # once expanded, as `pivot pull --remote-run-cache` and `pivot repro` expand them
+        cli_helpers.expand_mapped_stages()
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
 
@@ -344,9 +591,13 @@ def push(
     normalized = _normalize_cli_targets(targets, known_stages=stage_names)
     targets_list = _get_targets_list(normalized)
 
+    shown = display.escape_control(resolved_name)
+    result: types.TransferSummary
+    # Under --remote-run-cache alone, what it says of its rows
+    rows: _RowReport | None = None
     if dry_run:
         with state.open_readonly(state_dir, create=False) as readonly_db:
-            result = transfer.push_dry_run(
+            would_push = transfer.push_dry_run(
                 cache_dir,
                 state_dir,
                 remote_storage,
@@ -356,7 +607,11 @@ def push(
                 jobs,
                 all_stages=all_stages,
                 templates=templates,
+                run_cache=rows_on,
             )
+        if "rows" in would_push:
+            rows = _dry_run_row_report(would_push["rows"], shown)
+        result = would_push
     else:
         # Remote hash tracking is project-level (not per-stage), so use the
         # project-level StateDB regardless of --all mode.
@@ -364,7 +619,7 @@ def push(
             state.StateDB(state_dir) as state_db,
             cli_helpers.TransferProgress("Uploaded", quiet=quiet) as progress,
         ):
-            result = transfer.push(
+            pushed = transfer.push(
                 cache_dir,
                 state_dir,
                 remote_storage,
@@ -375,7 +630,11 @@ def push(
                 progress.callback,
                 all_stages=all_stages,
                 templates=templates,
+                run_cache=rows_on,
             )
+        if "rows" in pushed:
+            rows = _push_row_report(pushed["rows"], shown)
+        result = pushed
 
     transferred = result["transferred"]
     skipped = result["skipped"]
@@ -383,10 +642,10 @@ def push(
     if not transferred + skipped + failed:
         if not quiet:
             click.echo("No files to push")
-        return
-
-    if not quiet:
-        shown = display.escape_control(resolved_name)
+        # Under the option the row line follows, whatever it counts
+        if rows is None:
+            return
+    elif not quiet:
         if dry_run:
             click.echo(f"Would push {transferred} file(s) to '{shown}'")
         else:
@@ -394,11 +653,67 @@ def push(
                 f"Pushed to '{shown}': {transferred} transferred, {skipped} skipped, "
                 + f"{failed} failed"
             )
+    if rows is not None and not quiet:
+        click.echo(rows.line)
 
     # Always print errors to stderr and exit non-zero on failures
     cli_helpers.print_transfer_errors(result["errors"])
-    if failed > 0:
+    if rows is not None:
+        # Each stage whose row push failed, would fail, or was left unreadable is named
+        cli_helpers.print_transfer_errors(rows.errors, max_shown=len(rows.errors))
+    if failed > 0 or (rows is not None and rows.failed):
         raise SystemExit(1)
+
+
+class _RowReport(NamedTuple):
+    """What `pivot push --remote-run-cache` says of its rows."""
+
+    line: str  # its row line, after its object line
+    errors: list[str]  # its error lines (``_row_errors``)
+    failed: bool  # whether a row push failed, or would
+
+
+def _row_errors(rows: Mapping[str, run_cache.RowPush]) -> list[str]:
+    """The error of each of ``rows`` (by stage) that failed or whose row on the remote this pivot
+    cannot read, with the detail ``run_cache.stage_row``, ``run_cache.push_stage`` or
+    ``run_cache.preview_stage`` gave it: a push and its dry run name each such stage by the same
+    words."""
+    return [
+        f"{stage}: {row.detail}"
+        for stage, row in rows.items()
+        if row.outcome in ("unreadable", "failed")
+    ]
+
+
+def _dry_run_row_report(rows: transfer.RowsToPush, shown: str) -> _RowReport:
+    """What `pivot push --remote-run-cache --dry-run` says of its rows (``transfer.RowsToPush``):
+    a line naming the stages whose rows it would push to the remote shown as ``shown``, or that
+    it would push none, and the error of each stage whose row push would fail or leave the row
+    on the remote unreadable, in stage order; only a failure fails the dry run, as it fails the
+    push."""
+    line = (
+        f"Would push run-cache rows to '{shown}': "
+        + ", ".join(display.escape_control(stage) for stage in rows.stages)
+        if rows.stages
+        else f"Would push no run-cache rows to '{shown}'"
+    )
+    return _RowReport(
+        line,
+        _row_errors(rows.errors),
+        any(row.outcome == "failed" for row in rows.errors.values()),
+    )
+
+
+def _push_row_report(rows: dict[str, run_cache.RowPush], shown: str) -> _RowReport:
+    """What `pivot push --remote-run-cache` says of its rows (``transfer.PushSummary``'s, by
+    stage): a line counting each outcome (``row_pushes_line``) on the remote shown as ``shown``,
+    and the error of each that failed or that it left unreadable."""
+    line = cli_helpers.row_pushes_line(
+        f"Run-cache rows to '{shown}'", rows.values(), not_committed=False
+    )
+    return _RowReport(
+        line, _row_errors(rows), any(row.outcome == "failed" for row in rows.values())
+    )
 
 
 @cli_decorators.pivot_command(allow_all=True)
@@ -444,7 +759,7 @@ def fetch(
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode). A mapped stage
     # whose producer is current but whose listing this clone lacks expands once fetch fetched it.
     pipeline = cli_decorators.get_pipeline_from_context()
-    targets, prefetched = _expand_mapped_targets(
+    targets, prefetched, _ = _expand_mapped_targets(
         targets,
         pipeline,
         fetch_listings=_listing_fetch(
@@ -522,9 +837,19 @@ def fetch(
     is_flag=True,
     help="Only restore files that don't exist in workspace",
 )
+@click.option(
+    "--remote-run-cache/--no-remote-run-cache",
+    "remote_run_cache",
+    default=None,
+    help="Also fetch the run-cache row of each stage pulled that has no lock and that the remote's "
+    + "rows resolve at its current key (as `pivot status --remote-run-cache` decides it), with "
+    + "each object it names, and file it locally, so that `pivot repro` restores the stage with "
+    + "no run; no lock is written and nothing of such a stage is checked out. Default: the "
+    + "remote.run_cache config key.",
+)
 @cli_decorators.checkout_mode_option
 @click.pass_context
-def pull(
+def pull(  # noqa: PLR0913 - one value per option
     ctx: click.Context,
     targets: tuple[str, ...],
     remote_name: str | None,
@@ -532,6 +857,7 @@ def pull(
     jobs: int | None,
     force: bool,
     only_missing: bool,
+    remote_run_cache: bool | None,
     checkout_mode: str | None,
 ) -> None:
     """Pull cached outputs from remote and restore to workspace.
@@ -542,7 +868,9 @@ def pull(
     TARGETS can be stage names or file paths. If specified, pulls those
     outputs: what 'pivot checkout' of the same targets restores. Otherwise,
     pulls what the .pvt files and stage locks reference: what 'pivot checkout'
-    restores, and the objects the stages read by hash.
+    restores, and the objects the stages read by hash. With --remote-run-cache, a
+    stage pulled that has no lock gets its run-cache row from the remote when the
+    remote holds one for it.
     """
     if force and only_missing:
         raise click.ClickException("--force and --only-missing are mutually exclusive")
@@ -560,20 +888,27 @@ def pull(
     # which creates state.lmdb in the state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
+    # The rows come from where the objects come from, with -r NAME too
+    rows_from = cli_helpers.remote_run_cache_ref(remote_run_cache, remote_name=remote_name)
     remote_storage, resolved_name = transfer.create_remote_from_name(remote_name)
 
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode). A mapped stage
     # whose producer is current but whose listing this clone lacks expands once pull fetched it.
     pipeline = cli_decorators.get_pipeline_from_context()
-    targets, prefetched = _expand_mapped_targets(
+    targets, prefetched, walked = _expand_mapped_targets(
         targets,
         pipeline,
         fetch_listings=_listing_fetch(
             dry_run, cache_dir, state_dir, remote_storage, resolved_name, jobs
         ),
+        remote=rows_from,
+        jobs=jobs,
     )
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
+    # Rows are a stage's: with no pipeline there is none to fetch
+    if pipeline is None:
+        rows_from = None
 
     stage_names = set(all_stages) if all_stages is not None else None
     normalized = _normalize_cli_targets(targets, known_stages=stage_names)
@@ -601,6 +936,13 @@ def pull(
         if not quiet:
             shown = display.escape_control(resolved_name)
             click.echo(f"Would pull {result['transferred']} file(s) from '{shown}'")
+        if rows_from is not None:
+            row_lines = _pull_rows_dry_run(
+                targets_list, rows_from, walked, state_dir, cache_dir, jobs
+            )
+            if not quiet:
+                for line in row_lines:
+                    click.echo(line)
         cli_helpers.print_transfer_errors(result["errors"])
         if result["failed"] > 0:
             raise SystemExit(1)
@@ -636,11 +978,26 @@ def pull(
             f"Fetched from '{shown}': {transferred} transferred, {skipped} skipped, {failed} failed"
         )
 
+    # Step 1b, with --remote-run-cache: the run-cache row of each stage pulled with no lock
+    rows = (
+        _RowsPulled([], [], False)
+        if rows_from is None
+        else _pull_rows(targets_list, rows_from, remote_storage, walked, state_dir, cache_dir, jobs)
+    )
+    if not quiet:
+        for line in rows.lines:
+            click.echo(line)
+
     cli_helpers.print_transfer_errors(fetch_result["errors"])
 
     # If fetch had failures, exit without checkout
-    if fetch_result["failed"] > 0:
+    if fetch_result["failed"] > 0 or rows.failed:
         raise SystemExit(1)
+
+    # A stage with no lock has nothing to check out; with every target such a stage, nothing is
+    checked_out = _checked_out_targets(normalized, rows.unlocked)
+    if normalized and not checked_out:
+        return
 
     # Step 2: Checkout from cache to workspace
     # Import here to avoid circular imports at module level
@@ -652,7 +1009,7 @@ def pull(
 
     ctx.invoke(
         checkout_mod.checkout,
-        targets=normalized,
+        targets=checked_out,
         checkout_mode=checkout_mode,
         force=force,
         only_missing=only_missing,

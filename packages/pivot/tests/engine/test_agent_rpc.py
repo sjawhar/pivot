@@ -19,11 +19,10 @@ import pytest
 
 from pivot import compose, config, executor, loaders
 from pivot.compose import Pipeline
-from pivot.engine import sources
+from pivot.engine import rpc_wire, sources
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
-    BroadcastEventSink,
     CommitResult,
     EventBuffer,
     QueryResult,
@@ -31,7 +30,7 @@ from pivot.engine.agent_rpc import (
     QueryStatusResult,
 )
 from pivot.engine.engine import Engine
-from pivot.engine.types import EventSource, InputEvent, OutputEvent, RunRequested, StageStarted
+from pivot.engine.types import EventSource, InputEvent, RunRequested, StageStarted
 from pivot.storage import cache, state
 from pivot.types import ChangeType, DataDiffResult, OnError, StageExplanation
 from tests import helpers
@@ -300,10 +299,18 @@ async def test_agent_rpc_source_run_with_params(tmp_path: Path) -> None:
     ],
 )
 async def test_agent_rpc_run_takes_the_session_run_options(
-    set_on_error: str | None, on_error: OnError
+    monkeypatch: pytest.MonkeyPatch, set_on_error: str | None, on_error: OnError
 ) -> None:
     """An RPC run takes the run options of the engine's session (`repro --watch --serve
-    --no-commit --keep-going --resources gpu=2`), and the error mode `set_on_error` chose."""
+    --no-commit --keep-going --resources gpu=2`), and the error mode `set_on_error` chose: the
+    request leaves its error mode to the session, and the engine runs it with the session's
+    mode when it takes it."""
+    runs = list[dict[str, object]]()
+
+    async def _record_run(**options: object) -> dict[str, object]:
+        runs.append(options)
+        return {}
+
     async with Engine(
         parallel=False,
         max_workers=3,
@@ -311,6 +318,8 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         no_commit=True,
         on_error=OnError.KEEP_GOING,
     ) as engine:
+        monkeypatch.setattr(engine, "_orchestrate_execution", _record_run)
+        monkeypatch.setattr(engine, "_require_pipeline", lambda: None)
         source = AgentRpcSource(
             socket_path=Path("/tmp/unused.sock"), handler=AgentRpcHandler(engine=engine)
         )
@@ -329,8 +338,13 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         response = await source._handle_request({"jsonrpc": "2.0", "method": "run", "id": 2}, send)
         assert response is not None and response.get("result") == "accepted", response
         event = recv.receive_nowait()
+        assert event["type"] == "run_requested", event
+        sent = event.copy()
+        async with anyio.create_task_group() as tg:
+            monkeypatch.setattr(engine, "_run_task_group", tg)
+            await engine._handle_input_event(event)
 
-    assert event == RunRequested(
+    assert sent == RunRequested(
         type="run_requested",
         stages=None,
         force=False,
@@ -340,11 +354,20 @@ async def test_agent_rpc_run_takes_the_session_run_options(
         max_workers=3,
         resource_capacity={"gpu": 2},
         no_commit=True,
-        on_error=on_error,
+        on_error=None,
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
+        run_id=None,
+        reply=None,
     )
+    assert [
+        (run["parallel"], run["max_workers"], run["resource_capacity"], run["no_commit"])
+        for run in runs
+    ] == [(False, 3, {"gpu": 2}, True)], f"the engine ran {runs}"
+    assert [run["on_error"] for run in runs] == [on_error], f"the engine ran {runs}"
 
 
 @pytest.mark.anyio
@@ -603,66 +626,6 @@ def test_agent_rpc_source_conforms_to_protocol() -> None:
     source = AgentRpcSource(socket_path=Path("/tmp/test.sock"))
     _source: EventSource = source
     assert _source is source
-
-
-@pytest.mark.anyio
-async def test_agent_event_sink_broadcasts_to_subscribers() -> None:
-    """EventSink broadcasts events to all subscribers."""
-    sink = BroadcastEventSink()
-
-    # Subscribe two clients
-    recv1 = await sink.subscribe("client1")
-    recv2 = await sink.subscribe("client2")
-
-    # Emit an event
-    event = StageStarted(
-        type="stage_started",
-        seq=0,
-        stage="train",
-        index=0,
-        total=1,
-        run_id="test-run",
-    )
-    await sink.handle(event)
-
-    # Both should receive it
-    event1 = recv1.receive_nowait()
-    event2 = recv2.receive_nowait()
-
-    assert event1["type"] == "stage_started"
-    assert event2["type"] == "stage_started"
-    # Type narrow to StageStarted using discriminated union
-    if event1["type"] == "stage_started" and event2["type"] == "stage_started":
-        assert event1["stage"] == "train"
-        assert event2["stage"] == "train"
-
-    await sink.close()
-
-
-@pytest.mark.anyio
-async def test_agent_event_sink_unsubscribe() -> None:
-    """EventSink removes client on unsubscribe and closes channel."""
-    sink = BroadcastEventSink()
-
-    recv = await sink.subscribe("client1")
-    await sink.unsubscribe("client1")
-
-    # Event after unsubscribe should not be received
-    event = StageStarted(
-        type="stage_started",
-        seq=0,
-        stage="train",
-        index=0,
-        total=1,
-        run_id="test-run",
-    )
-    await sink.handle(event)
-
-    # Channel should be closed (EndOfStream) since unsubscribe closes the send channel
-    with pytest.raises(anyio.EndOfStream):
-        recv.receive_nowait()
-
-    await sink.close()
 
 
 @pytest.mark.anyio
@@ -1320,46 +1283,6 @@ async def test_rpc_run_on_invalid_pipeline_returns_error(
 
 
 @pytest.mark.anyio
-async def test_agent_rpc_source_connection_timeout() -> None:
-    """AgentRpcSource has timeout protection for idle connections.
-
-    Note: This test verifies timeout mechanism exists but uses short timeout
-    to avoid slow test execution. Production uses 5 minute timeout.
-    """
-    from pathlib import Path
-    from unittest.mock import patch
-
-    import anyio
-
-    from pivot.engine.agent_rpc import AgentRpcSource
-    from pivot.engine.types import InputEvent
-
-    socket_path = Path("/tmp/test_timeout.sock")
-    if socket_path.exists():
-        socket_path.unlink()
-
-    send, recv = anyio.create_memory_object_stream[InputEvent](10)
-
-    # Patch timeout to 0.5 seconds for testing
-    with patch("pivot.engine.agent_rpc._CLIENT_TIMEOUT", 0.5):
-        async with anyio.create_task_group() as tg:
-            source = AgentRpcSource(socket_path=socket_path)
-            tg.start_soon(source.run, send)
-
-            await helpers.wait_for_socket(socket_path)
-
-            # Connect but don't send anything (idle connection)
-            async with await anyio.connect_unix(str(socket_path)) as conn:
-                # Wait for timeout (should disconnect)
-                with anyio.move_on_after(1.0):
-                    with contextlib.suppress(anyio.ClosedResourceError, anyio.EndOfStream):
-                        # Connection should be closed by server timeout
-                        await conn.receive(4096)
-
-            tg.cancel_scope.cancel()
-
-
-@pytest.mark.anyio
 async def test_agent_rpc_source_accepts_new_connections_after_handler_exception(
     tmp_path: Path,
 ) -> None:
@@ -1531,16 +1454,14 @@ async def test_handler_events_since_query() -> None:
 
 @pytest.mark.anyio
 async def test_event_buffer_version_wraparound() -> None:
-    """EventBuffer wraps version at _MAX_VERSION to prevent overflow.
+    """EventBuffer wraps version at rpc_wire.MAX_VERSION to prevent overflow.
 
     Critical: Prevents version overflow causing event loss or duplication.
     """
-    from pivot.engine.agent_rpc import _MAX_VERSION
-
     buffer = EventBuffer(max_events=10)
 
     # Set version near max
-    buffer._version = _MAX_VERSION - 1
+    buffer._version = rpc_wire.MAX_VERSION - 1
 
     # Add events that trigger wraparound
     buffer.handle_sync(
@@ -1553,7 +1474,7 @@ async def test_event_buffer_version_wraparound() -> None:
             run_id="test-run",
         )
     )
-    assert buffer._version == _MAX_VERSION
+    assert buffer._version == rpc_wire.MAX_VERSION
 
     buffer.handle_sync(
         StageStarted(
@@ -1566,7 +1487,7 @@ async def test_event_buffer_version_wraparound() -> None:
         )
     )
     # Version should wrap to 1, not overflow
-    assert buffer._version == 1, "Version should wrap to 1 after reaching _MAX_VERSION"
+    assert buffer._version == 1, "Version should wrap to 1 after reaching rpc_wire.MAX_VERSION"
 
     # Client polling with old version should get all buffered events
     result = buffer.events_since(0)
@@ -1618,7 +1539,7 @@ async def test_event_buffer_query_future_version() -> None:
 
     Edge case: Client with version > current indicates wraparound - return all events
     to prevent missing data. This handles the case where version wrapped from
-    _MAX_VERSION to 1, but client still has old version number.
+    rpc_wire.MAX_VERSION to 1, but client still has old version number.
     """
     buffer = EventBuffer(max_events=100)
     buffer.handle_sync(
@@ -1746,39 +1667,35 @@ async def test_handler_events_since_negative_version() -> None:
 
 @pytest.mark.anyio
 async def test_handler_events_since_max_version_boundary() -> None:
-    """Handler accepts version exactly at _MAX_VERSION.
+    """Handler accepts version exactly at rpc_wire.MAX_VERSION.
 
-    Boundary condition: _MAX_VERSION itself is valid.
+    Boundary condition: rpc_wire.MAX_VERSION itself is valid.
     """
     from unittest.mock import MagicMock
-
-    from pivot.engine.agent_rpc import _MAX_VERSION
 
     buffer = EventBuffer(max_events=100)
     mock_engine = MagicMock()
     handler = AgentRpcHandler(engine=mock_engine, event_buffer=buffer)
 
-    # Should not raise - _MAX_VERSION is valid
-    result = await handler.handle_query("events_since", {"version": _MAX_VERSION})
+    # Should not raise - rpc_wire.MAX_VERSION is valid
+    result = await handler.handle_query("events_since", {"version": rpc_wire.MAX_VERSION})
     assert "version" in result
 
 
 @pytest.mark.anyio
 async def test_handler_events_since_exceeds_max_version() -> None:
-    """Handler rejects version > _MAX_VERSION with ValueError.
+    """Handler rejects version > rpc_wire.MAX_VERSION with ValueError.
 
     Boundary condition: Versions beyond max are invalid.
     """
     from unittest.mock import MagicMock
-
-    from pivot.engine.agent_rpc import _MAX_VERSION
 
     buffer = EventBuffer(max_events=100)
     mock_engine = MagicMock()
     handler = AgentRpcHandler(engine=mock_engine, event_buffer=buffer)
 
     with pytest.raises(ValueError, match="version must be integer between"):
-        await handler.handle_query("events_since", {"version": _MAX_VERSION + 1})
+        await handler.handle_query("events_since", {"version": rpc_wire.MAX_VERSION + 1})
 
 
 @pytest.mark.anyio
@@ -2160,48 +2077,6 @@ async def test_agent_rpc_source_set_on_error_non_string_mode(tmp_path: Path) -> 
 
 
 # =============================================================================
-# EventSink Buffer Overflow
-# =============================================================================
-
-
-@pytest.mark.anyio
-async def test_event_sink_slow_subscriber_drops_events() -> None:
-    """EventSink drops events for slow subscribers when buffer is full.
-
-    Critical: Slow clients should not block engine - events must be dropped.
-    """
-    sink = BroadcastEventSink(buffer_size=3)  # Small buffer for testing
-
-    recv = await sink.subscribe("slow_client")
-
-    # Fill subscriber's buffer without consuming
-    for i in range(5):
-        event = StageStarted(
-            type="stage_started",
-            seq=i,
-            stage=f"s{i}",
-            index=i,
-            total=5,
-            run_id="test-run",
-        )
-        await sink.handle(event)
-
-    # Subscriber should only see first 3 events (buffer size)
-    received_events = list[OutputEvent]()
-    try:
-        while True:
-            event = recv.receive_nowait()
-            received_events.append(event)
-    except anyio.WouldBlock:
-        pass
-
-    # Buffer size is 3, so at most 3 events delivered
-    assert len(received_events) <= 3, "Slow subscriber should miss events"
-
-    await sink.close()
-
-
-# =============================================================================
 # Commit Query
 # =============================================================================
 
@@ -2338,7 +2213,9 @@ async def test_rpc_commit_propagates_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Commit query propagates errors from commit_stages — server closes connection."""
+    """An error of commit_stages that no reply names (a ``RuntimeError``) gets -32603
+    "Internal error" with the request's id, and the connection stays open: a later request on
+    it gets its reply."""
     socket_path = tmp_path / "agent.sock"
 
     def _raise(_pipeline: object) -> tuple[list[str], list[str]]:
@@ -2354,22 +2231,26 @@ async def test_rpc_commit_propagates_error(
         source = AgentRpcSource(socket_path=socket_path, handler=handler)
 
         send, recv = anyio.create_memory_object_stream[InputEvent](10)
+        replies = list[object]()
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(source.run, send)
             await helpers.wait_for_socket(socket_path)
 
             async with await anyio.connect_unix(str(socket_path)) as conn:
-                request = {"jsonrpc": "2.0", "method": "commit", "id": 1}
-                await conn.send(json.dumps(request).encode() + b"\n")
-
-                # RuntimeError propagates through handle_query → _handle_request →
-                # _handle_connection, which catches all exceptions and closes connection.
-                # Client sees EndOfStream.
-                with pytest.raises(anyio.EndOfStream):
-                    await conn.receive(4096)
+                for request in (
+                    {"jsonrpc": "2.0", "method": "commit", "id": 1},
+                    {"jsonrpc": "2.0", "method": "stages", "id": 2},
+                ):
+                    await conn.send(json.dumps(request).encode() + b"\n")
+                    replies.append(json.loads((await conn.receive(4096)).decode()))
 
             tg.cancel_scope.cancel()
+
+    assert replies == [
+        {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Internal error"}, "id": 1},
+        {"jsonrpc": "2.0", "result": {"stages": [], "templates": {}}, "id": 2},
+    ], f"the commit and the request after it got {replies}"
 
 
 @pytest.mark.anyio

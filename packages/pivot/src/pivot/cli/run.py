@@ -10,7 +10,6 @@ import concurrent.futures
 import datetime
 import logging
 import pathlib
-import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -33,6 +32,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Mapping
 
     from pivot.executor import ExecutionSummary
@@ -91,18 +91,18 @@ def _run_with_tui(
             "The TUI requires the 'pivot-tui' package. Install it with: pip install 'pivot[tui]' or: uv pip install pivot-tui"
         ) from err
 
-    from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
+    from pivot.engine import agent_rpc
 
-    cancel_event = threading.Event()
     pipeline = cli_decorators.get_pipeline_from_context()
 
     state_dir = config.get_state_dir()
     socket_path = state_dir / "agent.sock"
+    # Refuses, before any worker or the TUI starts, while a server answers on the socket
+    agent_rpc.claim_socket(socket_path)
 
     app = tui_run.PivotApp(
         stage_names=stages_list,
         tui_log=tui_log,
-        cancel_event=cancel_event,
         socket_path=socket_path,
     )
 
@@ -129,14 +129,15 @@ def _run_with_tui(
             )
 
             eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-            rpc_handler = AgentRpcHandler(
+            rpc_handler = agent_rpc.AgentRpcHandler(
                 engine=eng,
                 event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
             )
             eng.add_source(
-                AgentRpcSource(socket_path=socket_path, handler=rpc_handler, ready=socket_ready)
+                agent_rpc.AgentRpcSource(
+                    socket_path=socket_path, handler=rpc_handler, ready=socket_ready
+                )
             )
-            eng.add_sink(BroadcastEventSink())
 
             _configure_oneshot_source(
                 eng,
@@ -159,10 +160,9 @@ def _run_with_tui(
         result_future=result_future,
     )
 
-    # Return results (re-raises if engine raised an exception)
-    if result_future.done():
-        return result_future.result()
-    return {}
+    # Done once run_tui_with_engine returns: the run's results, or the engine's error. A stopped
+    # run (the person's quit, Ctrl+C) raised instead, so no "No stages to run" follows it.
+    return result_future.result()
 
 
 def _run_json_mode(

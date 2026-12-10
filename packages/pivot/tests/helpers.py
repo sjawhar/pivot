@@ -8,7 +8,9 @@ swapped once its lookup found it, a path removed before a call reads it, a copy 
 through userspace, hard links to one cache object refused, failed or filled to the filesystem's
 limit, a directory made writable for a block, a tree member or every member of a tree made a
 private copy, a tree marked for another listing, the commands that delete a project or a tree a
-commit refused, and venvs that CI-only tests install with uv."""
+commit refused, values that fail the test when they are turned into text, a YAML alias chain that
+doubles at each level, the characters that reorder or break a line, venvs that CI-only tests
+install with uv, and an edit a file watcher sees as one change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -17,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import functools
+import gc
 import importlib.util
 import inspect
 import json
@@ -33,7 +36,7 @@ import sys
 import textwrap
 import threading
 import typing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
 import pytest
@@ -42,10 +45,11 @@ from pivot import cli, compose, discovery, exceptions, project, stage_def, types
 from pivot import names as stage_names
 from pivot.storage import cache, listing, naming, state, store, track
 from pivot.storage import mounts as mounts_module
+from tests import shell_isolation
 
 if TYPE_CHECKING:
     import types as stdlib_types
-    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
@@ -247,6 +251,23 @@ def umask(value: int) -> Generator[None]:
         os.umask(previous)
 
 
+@contextlib.contextmanager
+def collector_paused() -> Iterator[None]:
+    """The cyclic garbage collector off inside the block, and back on after it if it was on.
+
+    It keeps a collection over the objects that earlier tests left out of a timed window. The
+    window counts the route's own computation, but no automatic collection, including one the
+    route's own allocations would trigger.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def git_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     """An initialized pivot project in a git repository under ``tmp_path``, and the home its
     commands run with (``run_pivot``)."""
@@ -262,6 +283,23 @@ def git_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         ok(run_cli(root, home, *args))
     ok(run_pivot(root, home, "init"))
     return root, home
+
+
+def git_project_with_config(
+    tmp_path: pathlib.Path, files: Mapping[str, bytes]
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, pathlib.Path]]:
+    """A ``git_project`` whose project (``"local"``) and global (``"global"``) config files hold
+    ``files``, by scope, with no file for a scope ``files`` leaves out; its root, its home and
+    each config file's path, by scope."""
+    root, home = git_project(tmp_path)
+    paths = {
+        "local": root / ".pivot" / "config.yaml",
+        "global": home / ".config" / "pivot" / "config.yaml",
+    }
+    for scope, raw_config in files.items():
+        paths[scope].parent.mkdir(parents=True, exist_ok=True)
+        paths[scope].write_bytes(raw_config)
+    return root, home, paths
 
 
 def dry_run_keep_going(
@@ -343,6 +381,28 @@ def write_pipeline(root: pathlib.Path, name: str, code: str) -> None:
     """Write pipeline.py ``code`` into the new directory ``root / name``."""
     (root / name).mkdir()
     (root / name / "pipeline.py").write_text(code)
+
+
+def publish_file(
+    target: pathlib.Path,
+    text: str,
+    *,
+    staging: pathlib.Path,
+    times_ns: tuple[int, int] | None = None,
+) -> None:
+    """Put ``text`` at ``target`` in one rename, which a file watcher reports as one change.
+
+    A ``write_text`` of a watched path creates or truncates the file, then writes it, and a real
+    watcher can report the two in separate batches, so a test that counts what the watcher starts
+    could see two reloads or runs. The whole text goes first to ``staging / (target.name +
+    ".next")``: ``staging`` is a directory outside every root the watcher watches, on ``target``'s
+    file system, so the watcher sees only the ``os.replace``. With ``times_ns``, the staged file
+    takes those access and modification times (``os.utime``) before the rename."""
+    staged = staging / f"{target.name}.next"
+    staged.write_text(text)
+    if times_ns is not None:
+        os.utime(staged, ns=times_ns)
+    os.replace(staged, target)
 
 
 def skipping_lines(output: str) -> list[str]:
@@ -643,6 +703,113 @@ def run_refusal_commands(message: str, tree: pathlib.Path) -> None:
     assert not os.path.lexists(marker)
 
 
+# The 11 characters Pivot treats as control characters besides Unicode category Cc: the
+# bidirectional embedding, override and isolate controls reorder the text after them, and the line
+# and paragraph separators break its line.
+LAYOUT_CONTROLS = [
+    pytest.param("\u202a", id="lre"),
+    pytest.param("\u202b", id="rle"),
+    pytest.param("\u202c", id="pdf"),
+    pytest.param("\u202d", id="lro"),
+    pytest.param("\u202e", id="rlo"),
+    pytest.param("\u2066", id="lri"),
+    pytest.param("\u2067", id="rli"),
+    pytest.param("\u2068", id="fsi"),
+    pytest.param("\u2069", id="pdi"),
+    pytest.param("\u2028", id="line-separator"),
+    pytest.param("\u2029", id="paragraph-separator"),
+]
+
+
+def _converted(calls: list[str], conversion: str) -> NoReturn:
+    """Record in ``calls`` that a trap was turned into text by ``conversion``, and fail."""
+    calls.append(conversion)
+    raise AssertionError(f"{conversion}() of a value the code must not turn into text")
+
+
+class TrapMapping(dict[object, object]):
+    """A mapping whose ``str()``, ``repr()`` and ``format()`` each append their name to
+    ``calls``, a list the test owns, and then raise ``AssertionError``. The test asserts ``calls``
+    is empty: ``logging`` catches what a lazy ``%s`` argument raises in its handler and prints it,
+    so the raise alone would not fail the test."""
+
+    calls: list[str]
+
+    def __init__(self, calls: list[str], items: Mapping[object, object]) -> None:
+        super().__init__(items)
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+class TrapList(list[object]):
+    """A list that records and fails its conversion to text, as ``TrapMapping`` does."""
+
+    calls: list[str]
+
+    def __init__(self, calls: list[str], items: Iterable[object]) -> None:
+        super().__init__(items)
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+class TrapKey(tuple[object, ...]):
+    """A hashable sequence, as YAML reads a sequence used as a mapping key, that records and
+    fails its conversion to text, as ``TrapMapping`` does."""
+
+    calls: list[str]
+
+    def __new__(cls, calls: list[str], items: Iterable[object]) -> Self:
+        return super().__new__(cls, items)
+
+    def __init__(self, calls: list[str], items: Iterable[object]) -> None:
+        super().__init__()
+        self.calls = calls
+
+    @override
+    def __str__(self) -> str:
+        return _converted(self.calls, "str")
+
+    @override
+    def __repr__(self) -> str:
+        return _converted(self.calls, "repr")
+
+    @override
+    def __format__(self, format_spec: str) -> str:
+        return _converted(self.calls, "format")
+
+
+def doubling_alias_chain(levels: int, leaf: str) -> str:
+    """YAML text of a top-level ``chain`` sequence of ``levels`` anchored lists: ``&l0`` holds the
+    scalar ``leaf`` twice, and each later ``&l<n>`` holds ``*l<n-1>`` twice. An alias of the last,
+    ``*l<levels-1>``, is a list of ``2**levels`` leaves in a text that grows by one line a level;
+    ``str()`` of it writes every leaf."""
+    lines = [f"chain:\n  - &l0 ['{leaf}', '{leaf}']\n"]
+    lines.extend(f"  - &l{level} [*l{level - 1}, *l{level - 1}]\n" for level in range(1, levels))
+    return "".join(lines)
+
+
 def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     """The `stage_complete` event of each stage a `--jsonl` run reports, by stage."""
     events = jsonl_events(stdout)
@@ -653,17 +820,16 @@ def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
     This process's environment without any ``PIVOT*`` variable (a developer's
-    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command), without
-    ``VIRTUAL_ENV``, and with ``HOME`` set to ``home`` so the developer's global config does not
-    apply; ``AWS_PROFILE`` and ``AWS_DEFAULT_PROFILE`` are dropped too, so their AWS profile does
-    not apply either. Then ``extra``: a string value sets its variable, and ``None`` removes it (a
-    variable already absent stays absent).
+    ``PIVOT_CACHE_DIR`` or ``PIVOT_UNSAFE_FINGERPRINTING`` never reaches the command, nor do the
+    suite inputs the test process keeps), without the names in
+    ``shell_isolation.SHELL_VARIABLES_REMOVED``, and with ``HOME`` set to ``home`` so the
+    developer's global config does not apply. Then ``extra``: a string value sets its variable, and
+    ``None`` removes it (a variable already absent stays absent).
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PIVOT")
-        and key not in ("VIRTUAL_ENV", "AWS_PROFILE", "AWS_DEFAULT_PROFILE")
+        if not key.startswith("PIVOT") and key not in shell_isolation.SHELL_VARIABLES_REMOVED
     }
     env["HOME"] = str(home)
     for key, value in extra.items():

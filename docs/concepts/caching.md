@@ -456,6 +456,17 @@ This handles cases like: "I changed a parameter, ran the pipeline, then
 changed it back." The original outputs are still in cache and can be
 restored.
 
+With `--remote-run-cache` (or `remote.run_cache: true`), tier 3 also reads
+the default remote: when no lock matches and the local run cache has no row
+for the input hash, Pivot reads the stage's row from the remote at the full
+64-hex run key (the input hash is its first 16 characters), downloads only
+the objects the row names, checks each against its hash, and restores the
+outputs without executing the stage. The row is then kept in the local run
+cache. A row that cannot restore the stage is named on stderr and the stage
+runs. Another machine sends rows with `pivot push --remote-run-cache` or
+`pivot repro --push`; see
+[Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows).
+
 Every run prunes the run history to `core.run_history_retention` runs
 (100 by default). When the history holds more runs than that, the prune
 drops the oldest and the run-cache rows older than the oldest run it keeps.
@@ -478,7 +489,9 @@ collection (`pivot gc`) applies the same prune.
          │ changed
 ┌────────▼────────────────┐
 │ Tier 3: Run cache       │──hit────→ SKIP (restore outputs)
-│ (O(1), StateDB lookup)  │
+│ (O(1), StateDB lookup;  │
+│ then the remote's row   │
+│ with --remote-run-cache)│
 └────────┬────────────────┘
          │ miss
          ▼
@@ -584,8 +597,9 @@ entry. Delete it (see [A Cache Several Projects Share](#a-cache-several-projects
 
 Shows, for each stage, whether `pivot repro` would run it and why. It compares
 the stage's code, params and input hashes with its lock file (tier 2). It does
-not read generations (tier 1) or look up the run cache (tier 3), so a stage that
-`pivot repro` would restore from the run cache shows as `WILL RUN`. Here
+not read generations (tier 1), and without `--remote-run-cache` (or
+`remote.run_cache: true`) it does not look up the run cache (tier 3), so a stage
+that `pivot repro` would restore from the run cache shows as `WILL RUN`. Here
 `params.yaml` sets `min_value: 150`, a value an earlier run used:
 
 ```
@@ -607,6 +621,18 @@ Summary: 2 will run, 0 unchanged
 $ pivot repro
   [1–2/2] ○ 2 cached
 ```
+
+With `--remote-run-cache` (or `remote.run_cache: true`), `pivot status`, its
+`--explain`, and `pivot repro --explain` and `--dry-run` take tier 3 through the
+one function the run's tier 3 calls. A stage that no lock matches and that the
+local run cache's row, or the remote's, would restore is counted cached by
+`pivot status`, which names the remote's on a line
+`⇣ N stages in the remote run cache: …`; `--explain` shows it as `SKIP` with the
+reason `local run cache`, or as `SKIP (remote run cache)`; and `pivot repro
+--dry-run` prints `would skip (local run cache)` or
+`would skip (remote run cache)`. Nothing is restored and nothing from the remote enters
+the cache: a directory listing the cache lacks is read from the remote into a
+temporary directory.
 
 ### `pivot checkout`
 

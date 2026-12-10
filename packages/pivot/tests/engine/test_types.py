@@ -70,6 +70,10 @@ def test_run_requested_event() -> None:
         "cache_dir": None,
         "allow_uncached_incremental": False,
         "checkout_missing": False,
+        "remote_run_cache": None,
+        "push": None,
+        "run_id": None,
+        "reply": None,
     }
     assert event["type"] == "run_requested"
     assert event["stages"] == ["train", "evaluate"]
@@ -90,6 +94,10 @@ def test_run_requested_event() -> None:
         "cache_dir": None,
         "allow_uncached_incremental": False,
         "checkout_missing": False,
+        "remote_run_cache": None,
+        "push": None,
+        "run_id": None,
+        "reply": None,
     }
     assert event_all["stages"] is None
 
@@ -120,6 +128,10 @@ def test_input_event_union() -> None:
             "cache_dir": None,
             "allow_uncached_incremental": False,
             "checkout_missing": False,
+            "remote_run_cache": None,
+            "push": None,
+            "run_id": None,
+            "reply": None,
         },
         {"type": "cancel_requested"},
     ]

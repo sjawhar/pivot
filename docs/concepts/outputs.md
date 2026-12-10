@@ -267,10 +267,12 @@ A lock records each file of a directory artifact by its path inside the
 directory, and Pivot reads back every path it writes. Any character a file name
 holds is recorded, spaces and format characters included (a macOS screenshot's
 narrow no-break space, `Screenshot … 10.00.00 AM.png`). A name with a
-backslash cannot be recorded: the stage, or `pivot commit`, fails and names the
-file, and the previous lock is kept. A name with a control character (a TAB,
-an escape, DEL) is recorded with a warning naming it; a later release refuses
-these names, so rename such files.
+backslash or NUL cannot be recorded: the stage, or `pivot commit`, fails and names the
+file, and the previous lock is kept. A name with any other C0, DEL or C1 control
+character (a TAB or an escape, for example) is recorded with a warning naming it;
+a later release refuses these names, so rename such files.
+The 11 Unicode layout characters listed under
+[Global Options](../cli/index.md#global-options) are recorded without this warning.
 
 ## Directory outputs
 

@@ -225,7 +225,8 @@ class DeferredWrites(TypedDict, total=False):
     run_cache_input_hash: str
     run_cache_entry: RunCacheEntry
     # A run the stage-import check flagged: delete any run-cache entry at these input hashes (its
-    # key, and the unmarked key an older pivot files under, run_history.compute_input_hash).
+    # key, and the unmarked key an older pivot files under, each run_history.local_run_cache_key
+    # of a run key).
     run_cache_delete_input_hashes: list[str]
     increment_outputs: bool  # True → increment output generations; False/absent → skip
     file_hash_entries: list[FileHashEntry]
@@ -246,6 +247,11 @@ class StageResult(TypedDict):
     display_reason: NotRequired[str]
     reason: str
     input_hash: str | None  # None only for early failures before dep hashing
+    # The line naming why the stage's remote run-cache row restored nothing
+    # (`remote.run_cache.describe_miss`); absent when no row was read or the remote holds none
+    remote_miss: NotRequired[str]
+    # The read of the stage's remote run-cache row found the remote unreachable
+    remote_unreachable: NotRequired[bool]
     output_lines: list[tuple[str, bool]]
     metrics: NotRequired[list[tuple[str, float]]]  # (name, duration_ms) for cross-process
     deferred_writes: NotRequired[DeferredWrites]
@@ -508,6 +514,7 @@ class OutputMessageKind(enum.StrEnum):
 
     LOG = "log"
     STATE = "state"
+    REMOTE_UNREACHABLE = "remote_unreachable"
 
 
 class LogMessage(TypedDict):
@@ -527,7 +534,18 @@ class StateChange(TypedDict):
     state: Literal["waiting_on_lock", "running"]
 
 
-OutputMessage = LogMessage | StateChange | None
+class RemoteUnreachable(TypedDict):
+    """A worker's row read found the remote unreachable. Before it sends this message, the
+    worker sets the run's shared flag so no stage starts another row read. Reads already in
+    flight still wait out their retries. The stage's result reports the finding again
+    (``StageResult.remote_unreachable``).
+    """
+
+    kind: Literal[OutputMessageKind.REMOTE_UNREACHABLE]
+    line: str  # the miss's line (``run_cache.describe_miss``), which names the remote
+
+
+OutputMessage = LogMessage | StateChange | RemoteUnreachable | None
 
 
 # =============================================================================
@@ -615,10 +633,14 @@ class ChangeDecision(TypedDict, total=False):
     changed: Required[bool]
     reason: Required[str]
     code_changes: list[CodeChange]
-    run_cache_allowed: Required[bool]
     param_changes: list[ParamChange]
     dep_changes: list[DepChange]
     recovery: Recovery
+
+
+# Where `status.walk_run_cache` resolved a stage that will not run from: its lock or a local
+# run-cache row ("local"), or the remote's run-cache row ("remote")
+type RunCacheSource = Literal["local", "remote"]
 
 
 class StageExplanation(TypedDict, total=False):
@@ -633,6 +655,13 @@ class StageExplanation(TypedDict, total=False):
     dep_changes: Required[list[DepChange]]
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
+    source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
+
+
+def is_remote_hit(info: StageExplanation | PipelineStatusInfo) -> bool:
+    """Whether a stage's explanation or status row says the remote's run-cache row resolves the
+    stage: ``source`` is ``remote``."""
+    return "source" in info and info["source"] == "remote"
 
 
 # =============================================================================
@@ -710,6 +739,7 @@ class PipelineStatusInfo(TypedDict):
     reason: str
     upstream_stale: list[str]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
+    source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
 class TrackedFileInfo(TypedDict):
@@ -785,6 +815,7 @@ class ExplainStageJson(TypedDict):
     dep_changes: list[DepChangeJson]
     upstream_stale: list[str]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
+    source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
 
 class ExplainOutput(TypedDict, total=False):

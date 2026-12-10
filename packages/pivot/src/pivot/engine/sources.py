@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.engine.types import InputEvent
+    from pivot.remote.run_cache import RemoteRef
 
 __all__ = ["FilesystemSource", "OneShotSource"]
 
@@ -80,10 +81,12 @@ class OneShotSource:
         max_workers: int | None = None,
         resource_capacity: dict[str, int] | None = None,
         no_commit: bool = False,
-        on_error: OnError = OnError.FAIL,
+        on_error: OnError | None = OnError.FAIL,
         cache_dir: Path | None = None,
         allow_uncached_incremental: bool = False,
         checkout_missing: bool = False,
+        remote_run_cache: RemoteRef | None = None,
+        push: RemoteRef | None = None,
     ) -> None:
         """Initialize with run parameters.
 
@@ -96,10 +99,13 @@ class OneShotSource:
             max_workers: Maximum worker processes.
             resource_capacity: CLI resource capacity overrides.
             no_commit: If True, don't update lockfiles.
-            on_error: Error handling mode.
+            on_error: Error handling mode. None leaves the mode to the session, which the
+                engine gives the request when it takes it.
             cache_dir: Directory for lock files.
             allow_uncached_incremental: Allow incremental outputs without cache.
             checkout_missing: Checkout missing dependency files from cache.
+            remote_run_cache: The remote whose run-cache rows the run reads (None: none).
+            push: The remote the run pushes each stage it finishes to (None: none).
         """
         self._event = RunRequested(
             type="run_requested",
@@ -115,6 +121,10 @@ class OneShotSource:
             cache_dir=cache_dir,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote_run_cache=remote_run_cache,
+            push=push,
+            run_id=None,
+            reply=None,
         )
 
     @classmethod
@@ -134,6 +144,8 @@ class OneShotSource:
             cache_dir=request["cache_dir"],
             allow_uncached_incremental=request["allow_uncached_incremental"],
             checkout_missing=request["checkout_missing"],
+            remote_run_cache=request["remote_run_cache"],
+            push=request["push"],
         )
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:

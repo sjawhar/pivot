@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock
 import anyio
 import pytest
 import textual.binding
+import textual.geometry
 import textual.widgets
 
 import pivot_tui.rpc_client_impl
+import pivot_tui_rpc_test_helpers as rpc_helpers
 from pivot.types import (
     ArtifactIdentity,
     StageStatus,
@@ -32,7 +34,6 @@ from pivot_tui.widgets import (
     TabbedDetailPanel,
 )
 from pivot_tui.widgets import status as tui_status
-from pivot_tui_test_helpers import wait_for_socket
 
 if TYPE_CHECKING:
     import pathlib
@@ -47,6 +48,9 @@ class _FailingRpcClient:
         raise OSError("connect failed")
 
     async def disconnect(self) -> None:
+        return None
+
+    def end_calls(self) -> None:
         return None
 
 
@@ -682,6 +686,49 @@ async def test_watch_tui_shows_invalid_pipeline_until_next_good_reload() -> None
         assert "Pipeline invalid" not in app.title
 
 
+@pytest.mark.asyncio
+async def test_watch_tui_shows_a_pipeline_error_with_its_control_characters_as_text() -> None:
+    """The invalid pipeline's error line shows each control character of the error as ``\\xNN``
+    text and keeps the error's line breaks, as the notification of the same error does, so no
+    ESC of a pipeline module's or ``params.yaml``'s text reaches the terminal. A URL's user-info in
+    the error shows as ``***``, as the console's log line of the same error shows it."""
+    app = run_tui.PivotApp(stage_names=["demo/a"], watch_mode=True)
+    secret = "tok"
+    error = (
+        f"Failed to load pipeline.py: bad \x1b[31mred\nsecond\tline\nsee https://u:{secret}@host/x"
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.post_message(
+            run_tui.TuiUpdate(
+                TuiReloadMessage(
+                    type=TuiMessageType.RELOAD,
+                    stages=["demo/a"],
+                    stages_added=[],
+                    stages_removed=[],
+                    stages_modified=[],
+                    error=error,
+                )
+            )
+        )
+        await pilot.pause()
+        banner = app.query_one("#pipeline-error", textual.widgets.Static)
+        width, height = banner.size
+        drawn = [
+            "".join(segment.text for segment in strip).strip()
+            for strip in banner.render_lines(textual.geometry.Region(0, 0, width, height))
+        ]
+
+    assert not any("\x1b" in line or "\t" in line for line in drawn), drawn
+    assert drawn[:4] == [
+        "Pipeline invalid - waiting for fix",
+        "Failed to load pipeline.py: bad \\x1b[31mred",
+        "second\\x09line",
+        "see https://***@host/x",
+    ], drawn
+
+
 # =============================================================================
 # Reload Summary Message Formatting (Issue #289)
 # =============================================================================
@@ -753,7 +800,7 @@ def test_handle_reload_calls_notify_with_summary(mocker: MockerFixture) -> None:
     app._handle_reload(reload_msg)
 
     # Verify notify was called with the expected summary
-    mock_notify.assert_called_once_with("Reloaded: 1 added, 1 removed, 1 modified")
+    mock_notify.assert_called_once_with("Reloaded: 1 added, 1 removed, 1 modified", markup=False)
 
 
 def test_handle_reload_no_notify_when_no_changes(mocker: MockerFixture) -> None:
@@ -791,7 +838,8 @@ def test_handle_reload_no_notify_when_no_changes(mocker: MockerFixture) -> None:
 # =============================================================================
 
 
-def test_on_tui_shutdown_calls_bell_in_run_mode(mocker: MockerFixture) -> None:
+@pytest.mark.asyncio
+async def test_on_tui_shutdown_calls_bell_in_run_mode(mocker: MockerFixture) -> None:
     """on_tui_shutdown calls bell() in run mode to notify user of completion."""
     app = run_tui.PivotApp(stage_names=["stage1"])
 
@@ -806,13 +854,14 @@ def test_on_tui_shutdown_calls_bell_in_run_mode(mocker: MockerFixture) -> None:
     event = run_tui.TuiShutdown()
 
     # Call the handler
-    app.on_tui_shutdown(event)
+    await app.on_tui_shutdown(event)
 
     # Bell should be called in run mode
     mock_bell.assert_called_once()
 
 
-def test_on_tui_shutdown_no_bell_in_watch_mode(mocker: MockerFixture) -> None:
+@pytest.mark.asyncio
+async def test_on_tui_shutdown_no_bell_in_watch_mode(mocker: MockerFixture) -> None:
     """on_tui_shutdown does not call bell() in watch mode."""
     app = run_tui.PivotApp(stage_names=["stage1"], watch_mode=True)
 
@@ -824,24 +873,28 @@ def test_on_tui_shutdown_no_bell_in_watch_mode(mocker: MockerFixture) -> None:
     event = run_tui.TuiShutdown()
 
     # Call the handler
-    app.on_tui_shutdown(event)
+    await app.on_tui_shutdown(event)
 
     # Bell should NOT be called in watch mode
     mock_bell.assert_not_called()
 
 
-def test_on_tui_shutdown_without_error_keeps_watch_mode_running(mocker: MockerFixture) -> None:
+@pytest.mark.asyncio
+async def test_on_tui_shutdown_without_error_keeps_watch_mode_running(
+    mocker: MockerFixture,
+) -> None:
     """A watch-mode shutdown with no error leaves the TUI up until the user quits."""
     app = run_tui.PivotApp(stage_names=["stage1"], watch_mode=True)
     mocker.patch.object(app, "_write_to_log")
     mock_exit = mocker.patch.object(app, "exit")
 
-    app.on_tui_shutdown(run_tui.TuiShutdown())
+    await app.on_tui_shutdown(run_tui.TuiShutdown())
 
     mock_exit.assert_not_called()
 
 
-def test_on_tui_shutdown_with_engine_error_exits_watch_mode_nonzero(
+@pytest.mark.asyncio
+async def test_on_tui_shutdown_with_engine_error_exits_watch_mode_nonzero(
     mocker: MockerFixture,
 ) -> None:
     """A crashed watch engine ends the TUI with a non-zero return code."""
@@ -852,13 +905,14 @@ def test_on_tui_shutdown_with_engine_error_exits_watch_mode_nonzero(
     mocker.patch.object(app, "_close_log_file")
     mock_exit = mocker.patch.object(app, "exit")
 
-    app.on_tui_shutdown(run_tui.TuiShutdown(error="RuntimeError('engine crashed')"))
+    await app.on_tui_shutdown(run_tui.TuiShutdown(error="RuntimeError('engine crashed')"))
 
     mock_exit.assert_called_once_with(return_code=1)
     mock_poller.stop.assert_called_once()
 
 
-def test_on_tui_shutdown_stops_event_poller(mocker: MockerFixture) -> None:
+@pytest.mark.asyncio
+async def test_on_tui_shutdown_stops_event_poller(mocker: MockerFixture) -> None:
     """on_tui_shutdown calls event_poller.stop() in run mode."""
     app = run_tui.PivotApp(stage_names=["stage1"])
 
@@ -871,7 +925,7 @@ def test_on_tui_shutdown_stops_event_poller(mocker: MockerFixture) -> None:
     mocker.patch.object(app, "_write_to_log")
     mocker.patch.object(app, "bell")
 
-    app.on_tui_shutdown(run_tui.TuiShutdown())
+    await app.on_tui_shutdown(run_tui.TuiShutdown())
 
     mock_poller.stop.assert_called_once()
 
@@ -892,10 +946,12 @@ async def test_pivot_app_on_mount_resets_client_on_connect_failure(
     assert app._client is None
 
 
-def test_on_tui_shutdown_returns_when_already_quitting(mocker: MockerFixture) -> None:
+@pytest.mark.asyncio
+async def test_on_tui_shutdown_returns_when_already_quitting(mocker: MockerFixture) -> None:
     """on_tui_shutdown exits early when quitting flag is set."""
     app = run_tui.PivotApp(stage_names=["stage1"])
     app._quitting = True
+    app._quit_committed = True
 
     mock_poller = mocker.MagicMock()
     app.set_event_poller(mock_poller)
@@ -906,7 +962,7 @@ def test_on_tui_shutdown_returns_when_already_quitting(mocker: MockerFixture) ->
     mock_bell = mocker.patch.object(app, "bell")
     mock_write = mocker.patch.object(app, "_write_to_log")
 
-    app.on_tui_shutdown(run_tui.TuiShutdown())
+    await app.on_tui_shutdown(run_tui.TuiShutdown())
 
     mock_write.assert_called_once()
     mock_poller.stop.assert_not_called()
@@ -1252,7 +1308,7 @@ async def test_slow_rpc_reply_does_not_freeze_the_app(
     server = FakeRpcServer()
     server.delay_reply(method, reply_delay)
     await server.start(socket_path)
-    await wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     try:
         app = run_tui.PivotApp(
             stage_names=["demo/a", "demo/b"], watch_mode=True, socket_path=socket_path
@@ -1333,7 +1389,7 @@ async def test_pivot_app_connects_with_socket_path(
     server = FakeRpcServer()
     server.set_commit_result(committed=["stage_a"])
     await server.start(socket_path)
-    await wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     try:
         app = run_tui.PivotApp(
             stage_names=["stage_a"],
@@ -1594,7 +1650,7 @@ async def test_template_row_reads_not_yet_expanded_from_the_stages_answer(
     server.set_stages(["demo/plan"])
     server.set_templates({"demo/cut": []})
     await server.start(socket_path)
-    await wait_for_socket(socket_path)
+    await rpc_helpers.wait_for_socket(socket_path)
     try:
         app = run_tui.PivotApp(stage_names=["demo/plan", "demo/cut"], socket_path=socket_path)
         async with app.run_test() as pilot:

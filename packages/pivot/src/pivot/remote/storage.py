@@ -4,19 +4,20 @@ import asyncio
 import contextlib
 import logging
 import os
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from pivot import config, exceptions
 from pivot.remote import batch, keys
 from pivot.remote import config as remote_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
     import aioboto3
+    import aiohttp
     from aiobotocore.config import AioConfig
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import BotoCoreError, ClientError
     from types_aiobotocore_s3 import S3Client
     from types_aiobotocore_s3.type_defs import GetObjectOutputTypeDef
 
@@ -55,9 +56,19 @@ def _get_s3_config() -> AioConfig:
     return _cached_s3_config
 
 
+def _error_code(e: ClientError) -> str | None:
+    """The error code of S3's answer (``NoSuchKey``, ``PreconditionFailed``, ...)."""
+    return e.response.get("Error", {}).get("Code")
+
+
+def _http_status(e: ClientError) -> int | None:
+    """The HTTP status of S3's answer."""
+    return e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+
 def _is_not_found_error(e: ClientError) -> bool:
     """Check if botocore ClientError is a 404 Not Found."""
-    return e.response.get("Error", {}).get("Code") == "404"
+    return _error_code(e) == "404"
 
 
 _AUTH_ERROR_CODES = frozenset(
@@ -80,7 +91,70 @@ _AUTH_ERROR_MESSAGE = (
 
 def _is_auth_error(e: ClientError) -> bool:
     """Check if botocore ClientError is an authentication error."""
-    return e.response.get("Error", {}).get("Code") in _AUTH_ERROR_CODES
+    return _error_code(e) in _AUTH_ERROR_CODES
+
+
+# The error codes of a conditional row write whose condition failed: a create finds a row there
+# (412); a replace finds the row rewritten (412) or deleted (404) since the version it names.
+_CREATE_REFUSALS = frozenset({"PreconditionFailed"})
+_REPLACE_REFUSALS = frozenset({"PreconditionFailed", "NoSuchKey"})
+# S3's 409 to two conditional writes of one key at once; botocore does not retry it
+_CONDITIONAL_CONFLICT = "ConditionalRequestConflict"
+
+
+def _unreachable(
+    why: str, action: Literal["read", "write"], location: str
+) -> exceptions.RemoteUnreachableError:
+    """The error of a run-cache row request to ``action`` ``location`` that S3 cannot be reached
+    for, worded by ``why``; on a read, a run reads no more rows from the remote."""
+    return exceptions.RemoteUnreachableError(
+        f"Cannot reach S3 to {action} {location}: {why}. Check network connectivity."
+    )
+
+
+def _row_error(
+    e: BotoCoreError | ClientError, action: Literal["read", "write"], location: str
+) -> exceptions.RemoteConnectionError:
+    """An actionable error for a run-cache row request to ``action`` ``location``.
+
+    ``RemoteUnreachableError`` when no connection could be made after ``remote.retries`` retries
+    (botocore's ``ConnectionError``: DNS, refused, connect timeout, proxy, TLS, a reset before
+    S3's answer began); the credentials message for missing or rejected credentials;
+    ``RemoteAccessDeniedError`` with the location and the fix for a refusal (403); any other
+    failure with S3's answer. Among those, none a ``ConnectionError``: a connection S3 closed
+    with no answer (``ConnectionClosedError``), one that broke under the body
+    (``ResponseStreamingError``), and a write that timed out (``ReadTimeoutError``: S3 may have
+    stored it).
+    """
+    from botocore import exceptions as botocore_exc
+
+    if isinstance(e, botocore_exc.ConnectionError):
+        return _unreachable(str(e), action, location)
+    if isinstance(e, botocore_exc.NoCredentialsError):
+        return exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE)
+    if isinstance(e, botocore_exc.ClientError):
+        if _is_auth_error(e):
+            return exceptions.RemoteConnectionError(_AUTH_ERROR_MESSAGE)
+        if _http_status(e) == 403:
+            return exceptions.RemoteAccessDeniedError(
+                f"Access denied to {action} {location}. Check AWS credentials."
+            )
+    return exceptions.RemoteConnectionError(f"S3 {action} error for {location}: {e}")
+
+
+def _row_stream_error(
+    e: aiohttp.ClientError | OSError | TimeoutError, location: str
+) -> exceptions.RemoteConnectionError:
+    """The error of a run-cache row read whose failure botocore does not wrap: an aiohttp error
+    of the body stream (a payload that broke off), an OS error or a timeout.
+    ``RemoteUnreachableError`` for a body read that waited past ``STREAM_READ_TIMEOUT`` (the
+    per-chunk ``wait_for``'s bare ``TimeoutError``); this read's error otherwise."""
+    # aiobotocore raises a body read's aiohttp ClientConnectionError as ResponseStreamingError
+    # and its timeout as AioReadTimeoutError, so neither comes here (the source of aiobotocore
+    # 2.25.1's StreamingBody.read, printed with inspect.getsource)
+    if isinstance(e, TimeoutError):
+        return _unreachable(f"S3 sent no bytes of it for {STREAM_READ_TIMEOUT} s", "read", location)
+    return exceptions.RemoteConnectionError(f"S3 read error for {location}: {e}")
 
 
 async def _stream_download_to_fd(
@@ -422,4 +496,111 @@ class S3Remote:
             open_client=self._client,
             transfer_one=download_one,
             metric="storage.download_batch",
+        )
+
+    async def _write_row(
+        self, key: str, put: Callable[[S3Client], Awaitable[object]], refusals: frozenset[str]
+    ) -> bool:
+        """Send ``put``, one conditional ``put_object`` of the row at ``key``: True when S3
+        stored it, False when S3 answers with an error code in ``refusals``.
+
+        A 409 ``ConditionalRequestConflict`` is sent again, up to ``remote.retries`` times; the
+        retries spent, it fails as any other failure does (``_row_error``).
+        """
+        from botocore import exceptions as botocore_exc
+
+        retries = config.get_remote_retries()
+        try:
+            async with self._client() as s3:
+                attempt = 0
+                while True:
+                    try:
+                        await put(s3)
+                        return True
+                    except botocore_exc.ClientError as e:
+                        code = _error_code(e)
+                        if code in refusals:
+                            return False
+                        if code != _CONDITIONAL_CONFLICT or attempt >= retries:
+                            raise
+                    attempt += 1
+                    logger.debug("Retrying S3 conditional write of %s (attempt %d)", key, attempt)
+        except (botocore_exc.BotoCoreError, botocore_exc.ClientError) as e:
+            raise _row_error(e, "write", f"s3://{self._bucket}/{key}") from e
+
+    async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:
+        """Create the row with ``body`` in one ``put_object`` with ``If-None-Match: *``: True
+        when created, False on 412 ``PreconditionFailed`` (a row is already there)."""
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        return await self._write_row(
+            key,
+            lambda s3: s3.put_object(Bucket=self._bucket, Key=key, Body=body, IfNoneMatch="*"),
+            _CREATE_REFUSALS,
+        )
+
+    async def get_run_cache_entry(self, stage_name: str, run_key: str) -> keys.RowVersion | None:
+        """The row's bytes and the ETag S3 returned with them, from one ``get_object``; None on
+        404 (no row). A row whose ``ContentLength`` is over ``keys.MAX_ROW_BYTES`` is refused
+        (``keys.row_too_large``) before its body is read; an answer that names no length (an
+        S3-compatible store sending it chunked) is read up to one byte past that size, and
+        refused when that byte comes, by the bytes that came. A read S3 did not answer within
+        ``STREAM_READ_TIMEOUT`` (botocore's ``ReadTimeoutError``, which is no
+        ``ConnectionError``: a get botocore sent ``remote.retries`` times more, or a body that
+        stalled, which nothing sends again) raises ``RemoteUnreachableError``, so a run reads no
+        more rows from a remote that hangs. Any other failure raises ``_row_error``'s error; one
+        of the body stream that botocore does not wrap (aiohttp's, an OS error, a timeout)
+        raises ``_row_stream_error``'s."""
+        import aiohttp
+        from botocore import exceptions as botocore_exc
+
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        location = f"s3://{self._bucket}/{key}"
+        try:
+            async with self._client() as s3:
+                response = await s3.get_object(Bucket=self._bucket, Key=key)
+                stream = response["Body"]
+                try:
+                    # The stubs call it required; a store sending the row chunked names none
+                    size = cast("int | None", response.get("ContentLength"))
+                    if size is not None and size > keys.MAX_ROW_BYTES:
+                        raise keys.row_too_large(location, size)
+                    body = await keys.read_row_body(
+                        stream.read,
+                        location,
+                        chunk_size=STREAM_CHUNK_SIZE,
+                        timeout=STREAM_READ_TIMEOUT,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        stream.close()  # pyright: ignore[reportUnknownMemberType]
+        except botocore_exc.ClientError as e:
+            if _http_status(e) == 404:
+                return None
+            raise _row_error(e, "read", location) from e
+        except botocore_exc.ReadTimeoutError as e:
+            # A hung S3 ends the get in this class, a stalled body in aiobotocore's subclass of it
+            raise _unreachable(str(e), "read", location) from e
+        except botocore_exc.BotoCoreError as e:
+            raise _row_error(e, "read", location) from e
+        except (aiohttp.ClientError, OSError, TimeoutError) as e:
+            raise _row_stream_error(e, location) from e
+        return keys.RowVersion(body, response["ETag"])
+
+    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
+        """The row's bytes, from the same one ``get_object`` (``get_run_cache_entry``): S3
+        returns the ETag with the bytes, so a read without the version costs no request less."""
+        row = await self.get_run_cache_entry(stage_name, run_key)
+        return None if row is None else row.body
+
+    async def replace_run_cache_entry(
+        self, stage_name: str, run_key: str, body: bytes, version: str
+    ) -> bool:
+        """Replace the row with ``body`` in one ``put_object`` with ``If-Match: <version>``, the
+        ETag a get read: True when replaced, False on 412 ``PreconditionFailed`` (the row was
+        rewritten since) or 404 ``NoSuchKey`` (it was deleted since; nothing is created)."""
+        key = keys.run_cache_key(self._prefix, stage_name, run_key)
+        return await self._write_row(
+            key,
+            lambda s3: s3.put_object(Bucket=self._bucket, Key=key, Body=body, IfMatch=version),
+            _REPLACE_REFUSALS,
         )

@@ -935,7 +935,7 @@ def test_watch_output_is_the_same_with_and_without_serve(
     display on a terminal, naming each stage and showing each URL with its user-info hidden;
     without it static or live console lines that name each stage, a stage's output only with
     --show-output, and no stage line under --quiet. In no mode does stdout show a URL's password.
-    The serve session keeps its RPC source and its result and broadcast sinks."""
+    The serve session keeps its RPC source and its result sink."""
     _register_a_b_c(mock_discovery)
     mocker.patch(
         "rich.console.Console.is_terminal",
@@ -976,7 +976,6 @@ def test_watch_output_is_the_same_with_and_without_serve(
     assert _helper_output_sinks(serve_engine) == output_sinks, serve_engine.sinks
     serve_sinks = [type(sink) for sink in serve_engine.sinks]
     assert sinks.ResultCollectorSink in serve_sinks, "serve should still collect stage results"
-    assert agent_rpc.BroadcastEventSink in serve_sinks, "serve should still broadcast events"
     assert agent_rpc.AgentRpcSource in [type(source) for source in serve_engine.sources], (
         "serve should still answer RPC on its socket"
     )
@@ -1257,7 +1256,7 @@ def test_repro_watch_no_commit_session_writes_no_lock(tmp_path: pathlib.Path) ->
         _helper_wait_for(lambda: runs_done() == 1, "The startup run did not finish", [log])
         assert _helper_locks(project) == [], "the no-commit startup run should write no lock"
 
-        (project / "data" / "raw" / "input.txt").write_text("edited")
+        helpers.publish_file(project / "data" / "raw" / "input.txt", "edited", staging=tmp_path)
         _helper_wait_for(lambda: runs_done() == 2, "The input edit started no run", [log])
         locks = _helper_locks(project)
         assert locks == [], f"the watch-triggered run in a --no-commit session wrote locks: {locks}"
@@ -1614,7 +1613,7 @@ def test_watch_with_its_log_in_the_project_runs_an_edited_stage_once(
     with _helper_watch_session(tmp_path, project, log, global_flags=[], mode_flags=[]) as proc:
         _helper_wait_for_startup_run(proc, project, log, _helper_console_reported)
 
-        (project / "data" / "raw" / "input.txt").write_text("edited")
+        helpers.publish_file(project / "data" / "raw" / "input.txt", "edited", staging=tmp_path)
         _wait_for_watch(proc, log, edit_ran)
         _helper_wait_for_quiet_log(proc, log, "the edited stage's run")
         _helper_assert_idle(proc, log)
@@ -2787,7 +2786,7 @@ def test_repro_watch_waits_for_a_fixed_params_yaml_then_reruns(tmp_path: pathlib
     try:
         _wait_for_watch(proc, log_path, lambda: scaled() == [2, 4])
 
-        params_yaml.write_text("smoke/scael:\n  factor: 3\n")
+        helpers.publish_file(params_yaml, "smoke/scael:\n  factor: 3\n", staging=tmp_path)
         _wait_for_watch(
             proc,
             log_path,
@@ -2802,7 +2801,7 @@ def test_repro_watch_waits_for_a_fixed_params_yaml_then_reruns(tmp_path: pathlib
         assert proc.poll() is None, log_path.read_text(errors="replace")
         assert scaled() == [2, 4], "nothing runs while params.yaml is invalid"
 
-        params_yaml.write_text("smoke/scale:\n  factor: 5\n")
+        helpers.publish_file(params_yaml, "smoke/scale:\n  factor: 5\n", staging=tmp_path)
         _wait_for_watch(proc, log_path, lambda: scaled() == [5, 10])
     finally:
         proc.send_signal(signal.SIGTERM)
@@ -2875,10 +2874,12 @@ def test_repro_watch_runs_a_lone_cpu_stage_and_survives_a_capacity_error(
         _wait_for_watch(proc, log_path, lambda: doubled() == [2])
 
         # Only `solo` is scheduled now: one stage, but the cpu capacity is still 2 workers.
-        (project / "data" / "raw" / "solo.csv").write_text("n\n5\n")
+        helpers.publish_file(project / "data" / "raw" / "solo.csv", "n\n5\n", staging=tmp_path)
         _wait_for_watch(proc, log_path, lambda: doubled() == [10])
 
-        pipeline_py.write_text(_WATCH_CPU_PIPELINE.replace('"cpu": 2', '"gpu": 2'))
+        helpers.publish_file(
+            pipeline_py, _WATCH_CPU_PIPELINE.replace('"cpu": 2', '"gpu": 2'), staging=tmp_path
+        )
         _wait_for_watch(
             proc,
             log_path,
@@ -2959,10 +2960,12 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
             time.sleep(0.1)
         assert output_path.exists(), f"the startup run did not finish within 30s\n{_logs()}"
 
-        pipeline_py.write_text(
+        helpers.publish_file(
+            pipeline_py,
             source
             + f"\npathlib.Path({str(importing)!r}).write_text('importing')\n"
-            + f"pathlib.Path({str(release)!r}).read_text()\n"
+            + f"pathlib.Path({str(release)!r}).read_text()\n",
+            staging=tmp_path,
         )
         for _ in range(300):
             if importing.exists():
@@ -3085,7 +3088,9 @@ def test_repro_watch_reload_with_missing_input_stays_alive_and_recovers(
             lambda event: event.get("type") == "stage_complete"
             and event.get("stage") == "reload/keep",
         )
-        pipeline_path.write_text(_watch_missing_input_pipeline(missing=True))
+        helpers.publish_file(
+            pipeline_path, _watch_missing_input_pipeline(missing=True), staging=tmp_path
+        )
         invalid = _wait_for_watch_event(
             process,
             messages,
@@ -3094,7 +3099,7 @@ def test_repro_watch_reload_with_missing_input_stays_alive_and_recovers(
         )
         assert process.poll() is None, invalid
 
-        (project / "data/raw/missing.txt").write_text("m\n")
+        helpers.publish_file(project / "data/raw/missing.txt", "m\n", staging=tmp_path)
         recovered = _wait_for_watch_event(
             process,
             messages,
@@ -3155,7 +3160,7 @@ def test_repro_watch_keeps_a_pipeline_file_target_across_a_reload(
             return event.get("type") == "stage_complete" and event.get("stage") == "extra/only"
 
         _wait_for_watch_event(process, messages, done)
-        target.write_text(_WATCH_TARGET_PIPELINE.format(text="second"))
+        helpers.publish_file(target, _WATCH_TARGET_PIPELINE.format(text="second"), staging=tmp_path)
         _wait_for_watch_event(
             process,
             messages,
@@ -3212,7 +3217,9 @@ def test_repro_watch_keeps_a_stage_target_across_a_reload(tmp_path: pathlib.Path
             return event.get("type") == "stage_complete" and event.get("stage") == "sub/part"
 
         _wait_for_watch_event(process, messages, done)
-        pipeline_path.write_text(_WATCH_STAGE_PIPELINE.format(text="second"))
+        helpers.publish_file(
+            pipeline_path, _WATCH_STAGE_PIPELINE.format(text="second"), staging=tmp_path
+        )
         _wait_for_watch_event(
             process,
             messages,
@@ -3274,7 +3281,9 @@ def test_repro_watch_keeps_an_instance_target_across_a_reload(tmp_path: pathlib.
             return event.get("type") == "stage_complete" and event.get("stage") == "demo/cut@a"
 
         _wait_for_watch_event(process, messages, done)
-        pipeline_path.write_text(_WATCH_MAPPED_PIPELINE.format(times=3))
+        helpers.publish_file(
+            pipeline_path, _WATCH_MAPPED_PIPELINE.format(times=3), staging=tmp_path
+        )
         _wait_for_watch_event(
             process,
             messages,
@@ -3314,7 +3323,7 @@ def test_repro_watch_reports_a_pipeline_file_target_that_exits(tmp_path: pathlib
             return event.get("type") == "stage_complete" and event.get("stage") == "extra/only"
 
         _wait_for_watch_event(process, messages, done)
-        target.write_text("import sys\n\nsys.exit(3)\n")
+        helpers.publish_file(target, "import sys\n\nsys.exit(3)\n", staging=tmp_path)
         invalid = _wait_for_watch_event(
             process,
             messages,
@@ -3324,7 +3333,7 @@ def test_repro_watch_reports_a_pipeline_file_target_that_exits(tmp_path: pathlib
         assert "sys.exit(3)" in invalid["error"], invalid
         assert process.poll() is None, "the session keeps running"
 
-        target.write_text(_WATCH_TARGET_PIPELINE.format(text="fixed"))
+        helpers.publish_file(target, _WATCH_TARGET_PIPELINE.format(text="fixed"), staging=tmp_path)
         _wait_for_watch_event(process, messages, done)
         _wait_for_watch_event(process, messages, _helper_idle)
 
@@ -3417,14 +3426,16 @@ def test_repro_watch_with_a_target_runs_a_stopped_stage_after_the_fixing_reload(
         _wait_for_watch_event(process, messages, _helper_completed("reload/part"))
         _wait_for_watch_event(process, messages, _helper_idle)
         (project / "data" / "raw" / "side.txt").unlink()
-        (project / "data" / "raw" / "b.txt").write_text("b2")
+        helpers.publish_file(project / "data" / "raw" / "b.txt", "b2", staging=tmp_path)
         _wait_for_watch_event(
             process,
             messages,
             lambda event: event.get("type") == "pipeline_reloaded"
             and event.get("error") is not None,
         )
-        (project / "pipeline.py").write_text(_helper_two_stage_pipeline())
+        helpers.publish_file(
+            project / "pipeline.py", _helper_two_stage_pipeline(), staging=tmp_path
+        )
         _wait_for_watch_event(process, messages, _helper_completed("reload/other"))
         _wait_for_watch_event(process, messages, _helper_idle)
 
@@ -3443,8 +3454,10 @@ def test_repro_watch_with_a_target_runs_the_stages_a_batch_s_data_change_affects
     try:
         _wait_for_watch_event(process, messages, _helper_completed("reload/part"))
         _wait_for_watch_event(process, messages, _helper_idle)
-        (project / "pipeline.py").write_text(_helper_two_stage_pipeline(suffix="-v2"))
-        (project / "data" / "raw" / "b.txt").write_text("b2")
+        helpers.publish_file(
+            project / "pipeline.py", _helper_two_stage_pipeline(suffix="-v2"), staging=tmp_path
+        )
+        helpers.publish_file(project / "data" / "raw" / "b.txt", "b2", staging=tmp_path)
         _wait_for_watch_event(process, messages, _helper_completed("reload/other"))
         _wait_for_watch_event(process, messages, _helper_idle)
 

@@ -1,16 +1,23 @@
-"""Unit tests for pivot.display: URL redaction, control escaping, strict JSON."""
+"""Unit tests for pivot.display: URL redaction, control escaping, Rich text, strict JSON."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import pathlib
-import re
-from typing import TYPE_CHECKING
+import subprocess
+import sys
+import time
+from typing import TYPE_CHECKING, cast
 
+import hypothesis
 import pytest
+import rich.text
+from hypothesis import strategies as st
 
-from pivot import display
+from pivot import config_files, display
+from tests import helpers, rich_text_rows
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -59,6 +66,19 @@ if TYPE_CHECKING:
             "ssh://***@github.com/org/repo.git",
             id="ssh-url-user-info",
         ),
+        # The passwords hold "not-a-secret", which the push's public leak check takes as a
+        # placeholder; the "?" or "#" after it is inside the password all the same
+        pytest.param(
+            "s3://user:not-a-secret?x@bucket/x",
+            "s3://***@bucket/x",
+            id="question-mark-in-password",
+        ),
+        pytest.param(
+            "s3://user:not-a-secret#x@bucket/x", "s3://***@bucket/x", id="hash-in-password"
+        ),
+        pytest.param(
+            "https://host?x=a@b", "https://***@b", id="at-in-query-before-any-slash-hidden"
+        ),
     ],
 )
 def test_redact_url_credentials_replaces_user_info(text: str, expected: str) -> None:
@@ -98,6 +118,387 @@ def test_redact_url_credentials_keeps_a_credential_whole_across_a_carriage_retur
 
 
 # =============================================================================
+# redact_remote_url
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        pytest.param("s3://bucket/prefix", "s3://***", id="plain-bucket"),
+        pytest.param(
+            "s3://arn:aws:s3:us-west-2:123456789012:accesspoint:myap/x",
+            "s3://***",
+            id="accesspoint-arn",
+        ),
+        pytest.param("s3://u:SEC RET@bucket/x", "s3://***", id="user-info"),
+        pytest.param("s3:///u:SEC RET@bucket/x", "s3://***", id="empty-bucket"),
+        pytest.param("ftp://u:SEC RET@host/x", "ftp://***", id="other-scheme"),
+    ],
+)
+def test_redact_remote_url_shows_only_a_scheme(url: str, shown: str) -> None:
+    """Whatever follows the scheme, no text of it shows: the helper does not decide acceptance."""
+    assert display.redact_remote_url(url) == shown, "A refused URL must show its scheme alone"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(" s3://u:SEC RET@bucket/x", id="leading-space"),
+        pytest.param("\ts3://u:SEC RET@bucket/x", id="leading-tab"),
+        pytest.param("u:SEC RET@bucket/x", id="no-scheme-separator"),
+        pytest.param("s3:/u:SEC RET@bucket/x", id="one-slash-after-scheme"),
+        pytest.param("u:not-a-secret@bucket/s3://x", id="at-before-separator"),
+        pytest.param("not-a-remote", id="no-scheme"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_redact_remote_url_shows_nothing_without_a_scheme(url: str) -> None:
+    """Text whose part before its first ``://`` is not a scheme, or that has no ``://``, shows
+    as ``***``."""
+    assert display.redact_remote_url(url) == "***", "Text with no scheme must show nothing"
+
+
+# =============================================================================
+# redact_config_key
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("key", "shown"),
+    [
+        pytest.param("https://someuser@h", "https://***", id="user-only"),
+        pytest.param("s3://u:SEC RET@b/x", "s3://***", id="password-holding-a-space"),
+        pytest.param("s3://AKID:wJalr/K7MDENG@bucket/x", "s3://***", id="password-holding-a-slash"),
+        pytest.param("foo.s3://u:SEC RET@b/x", "foo.s3://***", id="dotted-key"),
+        pytest.param("https://h/x", "https://***", id="no-user-info"),
+        pytest.param("a.b://c.d://e", "a.b://***", id="first-separator"),
+        pytest.param("://x", "://***", id="nothing-before-the-separator"),
+    ],
+)
+def test_redact_config_key_shows_the_text_up_to_the_first_scheme_separator(
+    key: str, shown: str
+) -> None:
+    """A key that holds ``://`` shows its text up to the first ``://``, then ``***``: nothing
+    after it shows, whatever it holds."""
+    assert display.redact_config_key(key) == shown
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("resources.gpu", id="dotted-key"),
+        pytest.param("git@github.com:org/repo", id="scp-like"),
+        pytest.param("s3:/b/x", id="one-slash-after-scheme"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_redact_config_key_leaves_a_key_without_a_scheme_separator(key: str) -> None:
+    """A key that holds no ``://`` keeps its text."""
+    assert display.redact_config_key(key) == key
+
+
+# =============================================================================
+# config_value_repr
+# =============================================================================
+
+
+def _helper_load(text: str) -> object:
+    """``text`` as Pivot reads a config file (``config_files.parse_yaml``): YAML 1.2, round trip,
+    a key tagged ``!!str`` as its text, a key under any other tag as a ``TaggedScalar``."""
+    return config_files.parse_yaml(text, "test", as_dict=False)
+
+
+def _helper_only_key(text: str) -> object:
+    """The one key of the mapping ``text`` as ``_helper_load`` reads it."""
+    (key,) = cast("dict[object, object]", _helper_load(text))
+    return key
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param(
+            "{'s3://u:SEC RET@b/x': 1, 's3://u:sec ret@b/y': 2}",
+            "{'s3://***': 1, 's3://***': 2}",
+            id="keys-that-show-one-text-both-stay",
+        ),
+        pytest.param(
+            "{a: [{'https://someuser@h': {'s3://u:SEC RET@b/x': x}}]}",
+            "{'a': [{'https://***': {'s3://***': 'x'}}]}",
+            id="key-at-any-depth",
+        ),
+        pytest.param(
+            "!!set {b: null, a: null, 's3://u:SEC RET@b/x': null, 's3://u:sec ret@b/y': null}",
+            "{'b', 'a', 's3://***', 's3://***'}",
+            id="set-members-in-file-order",
+        ),
+        pytest.param("!!set {}", "set()", id="empty-set"),
+        pytest.param(
+            "!!set {5: null, true: null, null: null, 2026-01-01: null}",
+            "{5, True, None, datetime.date(2026, 1, 1)}",
+            id="set-members-not-text",
+        ),
+        pytest.param(
+            "{!custom 's3://u:SEC RET@b/x': [!!set {!custom a: null}]}",
+            "{'s3://***': [{'a'}]}",
+            id="tagged-key-and-tagged-member-as-text",
+        ),
+        pytest.param(
+            "{2026-01-01: 1, ? [a, b] : 2}",
+            "{datetime.date(2026, 1, 1): 1, ('a', 'b'): 2}",
+            id="keys-not-text",
+        ),
+        pytest.param(
+            "!!pairs [{'s3://u:SEC RET@b/x': 1}, {a: {'s3://u:sec ret@b/y': 2}}]",
+            "[('s3://***', 1), ('a', {'s3://***': 2})]",
+            id="pair-keys",
+        ),
+        pytest.param(
+            "{a: 'https://someuser@h/p'}",
+            "{'a': 'https://someuser@h/p'}",
+            id="value-left-to-the-value-rule",
+        ),
+    ],
+)
+def test_config_value_repr_shows_each_key_and_set_member_by_the_key_rule(
+    text: str, shown: str
+) -> None:
+    """A value's ``repr()``, each mapping key, set member and pair key at any depth through
+    ``redact_config_key`` (a tagged one as its text first), every entry kept in file order; a
+    set as ``{<member>, …}``, an empty set as ``set()``, a pair as ``(<key>, <value>)``."""
+    assert display.config_value_repr(_helper_load(text)) == shown
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(_helper_load("{x: 2}"), id="mapping"),
+        pytest.param(_helper_load("[1, b]"), id="list"),
+        pytest.param(
+            _helper_load("{a: [{x: 2}, [1, b]], c: {d: null, e: 2026-01-01}}"), id="nested"
+        ),
+        pytest.param(_helper_load("[{2026-01-01: 1.5}, q, {}, []]"), id="date-key-and-empties"),
+        pytest.param({"a": [1, "b"], "c": {"d": None}}, id="plain-dict"),
+        pytest.param([{"x": 2}, [1, "b"]], id="plain-list"),
+    ],
+)
+def test_config_value_repr_of_a_value_without_a_scheme_separator_is_its_str(
+    value: object,
+) -> None:
+    """A mapping or list that holds no ``://`` and no set shows as ``str()`` shows it."""
+    assert display.config_value_repr(value) == str(value)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param("&a false", "False", id="false-scalar"),
+        pytest.param("&a true", "True", id="true-scalar"),
+        pytest.param("[&a false, *a, true, 0, 1]", "[False, False, True, 0, 1]", id="list"),
+        pytest.param("{&a true: &b false}", "{True: False}", id="mapping"),
+        pytest.param("!!set {&a true: null, false: null}", "{True, False}", id="set"),
+        pytest.param(
+            "!!pairs [{&a true: &b false}, {k: *a}]",
+            "[(True, False), ('k', True)]",
+            id="pairs",
+        ),
+        pytest.param("!!omap [{&a true: 1}]", "{True: 1}", id="ordered-map"),
+        pytest.param("[{&a false: *a}]", "[{False: False}]", id="mapping-inside-list"),
+    ],
+)
+def test_config_value_repr_displays_anchored_booleans_as_booleans(text: str, shown: str) -> None:
+    assert display.config_value_repr(_helper_load(text)) == shown
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "stored"),
+    [
+        pytest.param("&a false", "False", "0", id="anchored-false"),
+        pytest.param("&a true", "True", "1", id="anchored-true"),
+        pytest.param("false", "False", "False", id="plain-false"),
+        pytest.param("true", "True", "True", id="plain-true"),
+        pytest.param("0", "0", "0", id="integer-zero"),
+        pytest.param("1", "1", "1", id="integer-one"),
+    ],
+)
+def test_config_key_repr_shows_boolean_meaning_without_changing_the_scalar(
+    text: str, shown: str, stored: str
+) -> None:
+    value = _helper_load(text)
+
+    assert display.config_key_repr(value) == shown
+    assert str(value) == stored
+
+
+_SEQUENCE_KEY_KIND = "a value of type CommentedKeySeq"
+_MAPPING_KEY_KIND = "a value of type CommentedKeyMap"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "stored", "kind"),
+    [
+        pytest.param(
+            "{? [&a true, x] : 1}", "(True, 'x')", "(1, 'x')", _SEQUENCE_KEY_KIND, id="seq-true"
+        ),
+        pytest.param(
+            "{? [&a false, 0] : 1}",
+            "(False, 0)",
+            "(0, 0)",
+            _SEQUENCE_KEY_KIND,
+            id="seq-false-beside-an-integer",
+        ),
+        pytest.param(
+            "{? [true, x] : 1}", "(True, 'x')", "(True, 'x')", _SEQUENCE_KEY_KIND, id="seq-plain"
+        ),
+        pytest.param("{? [1, 0] : 1}", "(1, 0)", "(1, 0)", _SEQUENCE_KEY_KIND, id="seq-integers"),
+        pytest.param(
+            "{? {k: &a true} : 1}",
+            "ordereddict({'k': True})",
+            "ordereddict({'k': 1})",
+            _MAPPING_KEY_KIND,
+            id="map-true-value",
+        ),
+        pytest.param(
+            "{? {&a false: 0} : 1}",
+            "ordereddict({False: 0})",
+            "ordereddict({0: 0})",
+            _MAPPING_KEY_KIND,
+            id="map-false-key-beside-an-integer",
+        ),
+        pytest.param(
+            "{? {true: x} : 1}",
+            "ordereddict({True: 'x'})",
+            "ordereddict({True: 'x'})",
+            _MAPPING_KEY_KIND,
+            id="map-plain",
+        ),
+        pytest.param(
+            "{? {1: 0} : 1}",
+            "ordereddict({1: 0})",
+            "ordereddict({1: 0})",
+            _MAPPING_KEY_KIND,
+            id="map-integers",
+        ),
+        pytest.param(
+            "{? {? [&a true] : 1} : 2}",
+            "ordereddict({(True,): 1})",
+            "ordereddict({(1,): 1})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map",
+        ),
+        pytest.param(
+            "{? {? [&a false, 0] : 1} : 2}",
+            "ordereddict({(False, 0): 1})",
+            "ordereddict({(0, 0): 1})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map-false-beside-an-integer",
+        ),
+        pytest.param(
+            "{? {? {k: &a true} : 1} : 2}",
+            "ordereddict({ordereddict({'k': True}): 1})",
+            "ordereddict({ordereddict({'k': 1}): 1})",
+            _MAPPING_KEY_KIND,
+            id="map-in-map",
+        ),
+        pytest.param(
+            "{? {? {? [&a true] : 1} : 2} : 3}",
+            "ordereddict({ordereddict({(True,): 1}): 2})",
+            "ordereddict({ordereddict({(1,): 1}): 2})",
+            _MAPPING_KEY_KIND,
+            id="seq-in-map-in-map",
+        ),
+    ],
+)
+def test_config_key_repr_shows_boolean_members_of_a_complex_key_without_changing_the_key(
+    text: str, shown: str, stored: str, kind: str
+) -> None:
+    """A key written as a sequence or a mapping shows each anchored boolean in it, at any depth
+    of the keys it holds, as the unanchored key shows it, while the stored key keeps its scalars,
+    and its kind is described as before."""
+    key = _helper_only_key(text)
+
+    assert display.config_key_repr(key) == shown
+    assert str(key) == stored
+    assert display.remote_value_kind(key) == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        pytest.param("&a false", "a boolean", id="anchored-false"),
+        pytest.param("&a true", "a boolean", id="anchored-true"),
+        pytest.param("false", "a boolean", id="plain-false"),
+        pytest.param("true", "a boolean", id="plain-true"),
+        pytest.param("0", "an integer", id="integer-zero"),
+        pytest.param("1", "an integer", id="integer-one"),
+    ],
+)
+def test_remote_value_kind_describes_anchored_booleans_as_booleans(text: str, kind: str) -> None:
+    assert display.remote_value_kind(_helper_load(text)) == kind
+
+
+# =============================================================================
+# holds_a_tagged_value
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("!custom 's3://u:SEC RET@b/x'", id="tagged-scalar"),
+        pytest.param("!!str x", id="str-tagged-scalar"),
+        pytest.param("!<s3://u:wJalr/K7MDENG@bucket/x> 1", id="scalar-under-a-url-tag"),
+        pytest.param("[a, [b, {c: !custom x}]]", id="value-at-any-depth"),
+        pytest.param("{a: {!custom k: 1}}", id="key-of-a-nested-mapping"),
+        pytest.param("[!!set {!custom m: null}]", id="set-member"),
+        pytest.param("!!pairs [{a: !custom x}]", id="pair-value"),
+        pytest.param("!!pairs [{!custom k: 1}]", id="pair-key"),
+        pytest.param("{? [a, !custom x] : 1}", id="item-of-a-key-written-as-a-list"),
+    ],
+)
+def test_holds_a_tagged_value_finds_a_tagged_scalar_wherever_it_stands(text: str) -> None:
+    """A tagged scalar, one tagged ``!!str`` or under a tag that is a URL included, and a value
+    that holds one as a key or a value of a mapping, a list item, a set member, a pair's key or
+    value, or an item of a key written as a list, at any depth."""
+    assert display.holds_a_tagged_value(_helper_load(text)), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("{!!str a: [1, b, {c: 2026-01-01}]}", id="str-tagged-key-read-as-text"),
+        pytest.param("!!pairs [{a: [x]}]", id="pairs"),
+        pytest.param("!!set {a: null}", id="set"),
+        pytest.param("[&x shared, *x]", id="repeated-scalar"),
+        pytest.param("x", id="text"),
+    ],
+)
+def test_holds_a_tagged_value_is_false_for_a_value_without_one(text: str) -> None:
+    """A value with no tagged scalar in it, a key tagged ``!!str`` (which reads as text)
+    included."""
+    assert not display.holds_a_tagged_value(_helper_load(text)), text
+
+
+def _helper_lists_doubled(levels: int, leaf: str) -> str:
+    """``levels`` lists, each holding the one before it twice through aliases, the first holding
+    ``leaf``: written whole, the last holds ``leaf`` 2^(levels - 1) times."""
+    return f"a0: &a0 [{leaf}]\n" + "".join(
+        f"a{level}: &a{level} [*a{level - 1}, *a{level - 1}]\n" for level in range(1, levels)
+    )
+
+
+@pytest.mark.parametrize(
+    ("leaf", "holds"),
+    [pytest.param("!custom x", True, id="tagged-leaf"), pytest.param("x", False, id="plain-leaf")],
+)
+def test_holds_a_tagged_value_reads_each_list_aliases_share_once(leaf: str, holds: bool) -> None:
+    """Lists whose aliases double at each of 40 levels are read once each, so the walk answers at
+    once though their text would write the first list 2^39 times."""
+    assert display.holds_a_tagged_value(_helper_load(_helper_lists_doubled(40, leaf))) is holds
+
+
+# =============================================================================
 # escape_control
 # =============================================================================
 
@@ -125,10 +526,82 @@ def test_escape_control_keep_newlines_keeps_only_newlines() -> None:
     assert display.escape_control("a\nb\tc\x1bd", keep_newlines=True) == "a\nb\\x09c\\x1bd"
 
 
+# The code points Pivot treats as control characters: Unicode category Cc (the C0 controls, DEL
+# and the C1 controls), and the 11 that reorder or break a line (`helpers.LAYOUT_CONTROLS`)
+_CONTROL_CODE_POINTS = frozenset(
+    {
+        *range(0x20),
+        *range(0x7F, 0xA0),
+        *range(0x202A, 0x202F),
+        *range(0x2066, 0x206A),
+        0x2028,
+        0x2029,
+    }
+)
+
+
 def test_escape_control_output_holds_no_control_character() -> None:
-    every_control = "".join(chr(code) for code in [*range(0x20), 0x7F, *range(0x80, 0xA0)])
+    every_control = "".join(chr(code) for code in sorted(_CONTROL_CODE_POINTS))
     escaped = display.escape_control(every_control)
-    assert re.search(r"[\x00-\x1f\x7f-\x9f]", escaped) is None, escaped
+    assert [char for char in escaped if ord(char) in _CONTROL_CODE_POINTS] == [], escaped
+
+
+def test_the_control_set_is_c0_del_c1_and_the_eleven_layout_characters() -> None:
+    """Over every code point, the set the control pattern takes is exactly the 65 of category Cc
+    and the 11 that reorder or break a line: no mark, joiner or soft hyphen."""
+    taken = {
+        code
+        for code in range(sys.maxunicode + 1)
+        if display.CONTROL_CHARACTER.fullmatch(chr(code)) is not None
+    }
+    assert len(_CONTROL_CODE_POINTS) == 76
+    assert taken == _CONTROL_CODE_POINTS, [
+        f"U+{code:04X}" for code in sorted(taken ^ _CONTROL_CODE_POINTS)
+    ]
+
+
+@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_escape_control_writes_each_layout_control_as_a_unicode_escape(
+    character: str, keep_newlines: bool
+) -> None:
+    r"""A character that reorders or breaks a line is written as a backslash, `u` and four
+    lower-case hex digits (`\u202e`), also where newlines are kept."""
+    escaped = display.escape_control(f"a{character}b", keep_newlines=keep_newlines)
+    assert escaped == f"a\\u{ord(character):04x}b", escaped
+
+
+@pytest.mark.parametrize("character", helpers.LAYOUT_CONTROLS)
+def test_each_reader_of_the_control_set_treats_a_layout_control_as_a_control(
+    character: str,
+) -> None:
+    """A log line, a renderable and a remote name never carry a character that reorders or breaks
+    a line: the first two escape it, and a name holding it shows as ***."""
+    text = f"a{character}b"
+    assert character not in display.safe_message(text), display.safe_message(text)
+    assert character not in display.escape_markup(text), display.escape_markup(text)
+    assert display.redact_remote_name(text) == "***"
+
+
+@pytest.mark.parametrize("keep_newlines", [False, True], ids=["one-line", "keep-newlines"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a\u200eb", id="left-to-right-mark"),
+        pytest.param("a\u200fb", id="right-to-left-mark"),
+        pytest.param("a\u061cb", id="arabic-letter-mark"),
+        pytest.param("a\u200db", id="zero-width-joiner"),
+        pytest.param("a\u00adb", id="soft-hyphen"),
+        pytest.param("שלום", id="hebrew-text"),
+    ],
+)
+def test_escape_control_keeps_marks_joiners_soft_hyphens_and_rtl_text(
+    text: str, keep_newlines: bool
+) -> None:
+    """The format characters ordinary text holds, and right-to-left text, stay as written, and a
+    remote name holding them shows as written."""
+    assert display.escape_control(text, keep_newlines=keep_newlines) == text
+    assert display.redact_remote_name(text) == text
 
 
 def test_safe_message_escapes_then_redacts() -> None:
@@ -139,6 +612,161 @@ def test_safe_message_escapes_then_redacts() -> None:
 
 def test_escape_markup_escapes_controls_and_markup() -> None:
     assert display.escape_markup("a\x1b[1m[bold]") == "a\\x1b[1m\\[bold]"
+
+
+# =============================================================================
+# rich_text
+# =============================================================================
+
+_SETTINGS = hypothesis.settings(max_examples=500, deadline=None, derandomize=True, database=None)
+_SECONDS = 1.0
+
+
+@dataclasses.dataclass(frozen=True)
+class _Place:
+    """A place a text stands in a line Pivot builds with ``Text.assemble``, and what the console
+    prints there.
+
+    ``before`` and ``after`` are Pivot's own parts around the text, ``style`` is the style
+    ``rich_text`` gives the text and ``line_style`` the style of the whole line. The console
+    prints the runs of ``printed_before``, then the text in the SGR parameters
+    ``printed_style``, then the runs of ``printed_after``.
+    """
+
+    before: tuple[tuple[str, str], ...]
+    style: str
+    after: tuple[tuple[str, str], ...]
+    line_style: str
+    printed_before: tuple[tuple[str, str], ...]
+    printed_style: str
+    printed_after: tuple[tuple[str, str], ...]
+
+
+_PLACES = {
+    # Nothing after the text, as an engine diagnostic's message stands
+    "end": _Place(
+        before=(("⚠ Engine diagnostic:", "yellow bold"), (" ", "")),
+        style="",
+        after=(),
+        line_style="",
+        printed_before=(("⚠ Engine diagnostic:", "1;33"), (" ", "")),
+        printed_style="",
+        printed_after=(),
+    ),
+    # The text's style closes right after it, as a streamed output line's does
+    "close": _Place(
+        before=(("[demo/s1] ", "dim"),),
+        style="dim",
+        after=((" ok", ""),),
+        line_style="",
+        printed_before=(("[demo/s1] ", "2"),),
+        printed_style="2",
+        printed_after=((" ok", ""),),
+    ),
+    # A styled text starts right after it, as a search match does
+    "open": _Place(
+        before=(("before ", ""),),
+        style="",
+        after=(("def", "bold yellow"),),
+        line_style="",
+        printed_before=(("before ", ""),),
+        printed_style="",
+        printed_after=(("def", "1;33"),),
+    ),
+    # The text is inside the line's style, with Pivot's words on both sides
+    "inside": _Place(
+        before=(("before ", ""),),
+        style="bold",
+        after=((" after", ""),),
+        line_style="yellow",
+        printed_before=(("before ", "33"),),
+        printed_style="1;33",
+        printed_after=((" after", "33"),),
+    ),
+}
+
+
+def _helper_line(text: rich.text.Text, place: _Place) -> rich.text.Text:
+    """``text`` at ``place`` in a line of Pivot's."""
+    return rich.text.Text.assemble(*place.before, text, *place.after, style=place.line_style)
+
+
+def _helper_expected(shown: str, place: _Place) -> list[tuple[str, str]]:
+    """The runs the console must print for a text that shows as ``shown`` at ``place``."""
+    return rich_text_rows.merged(
+        [*place.printed_before, (shown, place.printed_style), *place.printed_after]
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "shown", "place"),
+    [
+        pytest.param(row.text, row.shown, _PLACES[place], id=f"{row.row}-{place}")
+        for row in rich_text_rows.ROWS
+        for place in row.places
+    ],
+)
+def test_rich_text_prints_each_row_as_given(text: str, shown: str, place: _Place) -> None:
+    """Each character of the text prints, none added or dropped and none read as a tag or an
+    emoji code, in the text's style, and Pivot's own parts after it print in theirs."""
+    printed = rich_text_rows.printed(_helper_line(display.rich_text(text, place.style), place))
+
+    assert rich_text_rows.runs(printed) == _helper_expected(shown, place), (
+        "the text and the styles after it, as the console printed them"
+    )
+
+
+@_SETTINGS
+@hypothesis.given(text=st.text(st.characters(exclude_characters="\\[:")))
+def test_rich_text_prints_as_the_escaped_markup_on_every_other_text(text: str) -> None:
+    """A text with no backslash, no ``[`` and no ``:`` holds no escape, no tag and no emoji code,
+    and prints as its escaped markup line prints: the same characters in the same styles."""
+    markup = rich_text_rows.printed(f"[dim red]{display.escape_markup(text)}[/dim red]")
+
+    assert rich_text_rows.runs(
+        rich_text_rows.printed(display.rich_text(text, "dim red"))
+    ) == rich_text_rows.runs(markup), f"{text!r} prints otherwise than its escaped markup line"
+
+
+def test_rich_text_prints_200000_backslashes_in_under_a_second() -> None:
+    """The run before a closing style: a run Rich's own markup parse reads in time in its
+    square."""
+    place = _PLACES["close"]
+
+    with helpers.collector_paused():
+        start = time.perf_counter()
+        printed = rich_text_rows.printed(
+            _helper_line(display.rich_text(rich_text_rows.BACKSLASHES, place.style), place)
+        )
+        seconds = time.perf_counter() - start
+
+    assert seconds < _SECONDS, f"printing took {seconds:.2f} s"
+    assert rich_text_rows.runs(printed) == _helper_expected(rich_text_rows.BACKSLASHES, place), (
+        "the backslashes print whole, and the style after them applies"
+    )
+
+
+def test_rich_text_puts_the_linear_patterns_in_rich() -> None:
+    """A fresh interpreter that calls only ``display.rich_text`` searches with the linear forms of
+    Rich's tag and line-end patterns (``pivot.rich_patterns``).
+
+    The probe reads Rich's two patterns right after the call, before it imports ``rich_patterns``
+    itself, so its own import cannot put them in place.
+    """
+    probe = (
+        "import rich.markup, rich.text; from pivot import display; "
+        "display.rich_text('x', 'dim'); "
+        "tags, whitespace = rich.markup.RE_TAGS, rich.text._re_whitespace; "
+        "from pivot import rich_patterns; "
+        "print(tags is rich_patterns.LINEAR_TAGS, "
+        "whitespace is rich_patterns.LINEAR_TRAILING_WHITESPACE)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], stdout=subprocess.PIPE, text=True, check=True, timeout=60
+    )
+    assert result.stdout.split() == ["True", "True"], (
+        f"the tag pattern, then the line-end pattern, is the linear form: {result.stdout!r}"
+    )
 
 
 # =============================================================================

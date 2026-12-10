@@ -486,13 +486,17 @@ def test_a_restart_after_a_reload_keeps_its_mapped_targets(
         cache_dir=None,
         allow_uncached_incremental=False,
         checkout_missing=False,
+        remote_run_cache=None,
+        push=None,
+        run_id=None,
+        reply=None,
     )
     engine = engine_mod.Engine(pipeline=_chain_pipeline(root))
 
-    kept = engine._drop_removed_stages(request)
+    kept = engine._drop_removed_stages(engine_mod._WaitingRequest(request))
 
     assert kept is not None
-    assert kept["stages"] == ["p/_stage_cut", "p/_stage_build@a"]
+    assert kept.request["stages"] == ["p/_stage_cut", "p/_stage_build@a"]
 
 
 def test_each_run_expands_afresh(

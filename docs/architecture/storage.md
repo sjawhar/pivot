@@ -19,7 +19,7 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `inode:` | `(st_dev, st_ino)` → the `hash:` key of one path with that identity; served only after the stat and the recorded path's device, inode and change time match |
 | `gen:` | artifact identity (`stage` or `stage:key`) → output generation counter |
 | `dep:` | `stage:dep_identity` → the dependency's generation when the stage ran; a file of a directory output records its directory's identity |
-| `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run) |
+| `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run; a row restored from the remote's run cache: `__remote__`) |
 | `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
 | `fp:` | AST fingerprint and hash cache |
@@ -43,6 +43,15 @@ the `instance_of` it gives the lock (`worker.record_membership`), changing no ot
 run the stage again with this Pivot before `pivot commit`. The reader validates each key on its
 own and drops only a malformed one. A written lock (`DeferredWrites.clear_no_commit_record`) or
 removal of the instance removes the record.
+
+A `runcache:` row's run id names the run that filed it, and pruning run history drops the rows
+`run_history.run_cache_keeps` does not keep (`StateDB.prune_run_cache`). A run id that starts
+with `__` names no run and is never pruned: `__remote__` (`run_history.REMOTE_RUN_ID`) marks a
+row read from the remote, filed by a restore under `pivot repro --remote-run-cache` (also with
+`--no-commit`) or by `pivot pull --remote-run-cache`, so the row outlives the history retention,
+and `pivot gc` keeps the objects it names (`gc._run_cache_keys`). The remote's own rows
+(`<prefix>ac/<stage>/<run key>.json`) are in
+[Remote Storage](../guides/remote-storage.md#sharing-run-cache-rows).
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by
 default); a best-effort hash-cache save waits `_WRITE_BACK_TIMEOUT` (2 s). The worker/coordinator
@@ -149,6 +158,15 @@ says its order of forms and questions.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot
   may have restarted an incremental output; `lock.restart_proofs` refuses the stage in
   `explain.get_stage_explanation` (status, verify) and in the engine before it schedules.
+- Directory listings stay beside the stage's current lock during a `core.state_dir` move.
+  Transfer object discovery, including run-cache row pushes, passes the `StageLock` that read
+  the lock to `remote.blobs.output_blobs`. If its listing is missing, a listing in the other
+  state directory is used only when its bytes match the recorded hash; otherwise the cache's
+  copy is read. Explain and mapped expansion locate the current lock with
+  `lock.current_stages_dir`.
+- A worker that commits execution or a local/remote row restore returns `lock_written=True`.
+  The coordinator records that lock as current before mapped expansion or completion push,
+  and keeps the record until completion pushes finish. A `--no-commit` run returns no such flag.
 - Every listing read follows `listing._resolve`: a committed listing is taken only when it hashes
   to the recorded hash and equals the cache's copy, if there is one. `listing.OnStale` chooses
   what a stale one does: `REFUSE` for `pivot verify`, `QUIET` for a stage the command does not run.

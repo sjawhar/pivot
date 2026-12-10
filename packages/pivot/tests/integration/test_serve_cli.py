@@ -445,6 +445,7 @@ def test_serve_mode_stopped_by_signals_exits_cleanly_and_leaves_nothing_behind(
 
         stderr = stderr_path.read_text(errors="replace")
         assert exit_code == 0, f"serve mode exited {exit_code} on {stops}:\n{stderr}"
+        assert "Exception in callback" not in stderr, stderr
         assert "unhandled exception during asyncio.run() shutdown" not in stderr, (
             f"a task failed while serve mode shut down on {stops}:\n{stderr}"
         )
@@ -460,6 +461,51 @@ def test_serve_mode_stopped_by_signals_exits_cleanly_and_leaves_nothing_behind(
         assert not left, f"serve mode left {left} in TMPDIR"
     finally:
         shutil.rmtree(private_tmp)
+
+
+# CI only: starts and signals the real serve process.
+def test_serve_stopped_by_sigterm_ends_a_connected_client_by_end_of_stream(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    serve_test_support.create_noop_project(project)
+    stderr_path = tmp_path / "serve.stderr"
+    env = {**os.environ, "PIVOT_CACHE_DIR": str(tmp_path / "cache")}
+    with stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            [_PIVOT_BIN, "repro", "--watch", "--serve"],
+            cwd=project,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+    monkeypatch.chdir(project)
+    try:
+        socket_path = pathlib.Path(".pivot", "agent.sock")
+        response = _helper_wait_for_status(proc, socket_path, time.monotonic() + 30)
+        assert response is not None, f"serve did not answer (exit {proc.poll()})"
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(socket_path))
+            client.sendall(b'{"jsonrpc":"2.0","method":"status","id":1}\n')
+            assert client.recv(4096).endswith(b"\n"), "the accepted client received no status reply"
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            assert client.recv(4096) == b"", (
+                "SIGTERM must give the connected client EOF, not a reset"
+            )
+            assert time.monotonic() - started < 2, (
+                "SIGTERM left the client's receive pending past 2 s"
+            )
+        assert proc.wait(timeout=20) == 0, "serve did not exit as a normal signal stop"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    stderr = stderr_path.read_text(errors="replace")
+    assert "Exception in callback" not in stderr, stderr
+    assert not (project / ".pivot" / "agent.sock").exists(), "serve left its socket"
 
 
 # Libraries that install a C SIGTERM handler: from an LD_PRELOAD constructor before Python
@@ -924,73 +970,3 @@ with pipeline:
         assert "Stage test/slow failed" not in stderr, stderr
     finally:
         shutil.rmtree(private_tmp)
-
-
-@pytest.mark.parametrize("long_path", [False, True], ids=["short-path", "long-path"])
-def test_stopping_first_live_serve_keeps_replacement_socket(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, long_path: bool
-) -> None:
-    """A newer serve takes the project's socket path as current startup behavior permits. When
-    the older serve stops, it must leave the newer socket in place."""
-    project = tmp_path / (("deep-project-" * 10) if long_path else "project")
-    serve_test_support.create_noop_project(project)
-    socket_path = project / ".pivot" / "agent.sock"
-    if long_path:
-        assert len(os.fsencode(socket_path)) > 108
-    tmpdirs = [pathlib.Path(tempfile.mkdtemp(prefix="t", dir="/tmp")) for _ in range(2)]
-    procs = list[subprocess.Popen[bytes]]()
-    first_inode: int | None = None
-    try:
-        for index, private_tmp in enumerate(tmpdirs):
-            stderr = (tmp_path / f"serve-{index}.stderr").open("wb")
-            procs.append(
-                subprocess.Popen(
-                    [_PIVOT_BIN, "repro", "--watch", "--serve"],
-                    cwd=project,
-                    env={
-                        **os.environ,
-                        "TMPDIR": str(private_tmp),
-                        "PIVOT_CACHE_DIR": str(tmp_path / f"cache-{index}"),
-                    },
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr,
-                )
-            )
-            stderr.close()
-            monkeypatch.chdir(project)
-            deadline = time.monotonic() + 30
-            response: dict[str, object] | None = None
-            while response is None and procs[-1].poll() is None and time.monotonic() < deadline:
-                # The replacement serve removes the first serve's socket before it binds its own,
-                # so the path can vanish between two reads. Read it once; a missing path means
-                # the replacement has not bound yet.
-                with contextlib.suppress(FileNotFoundError):
-                    if index and socket_path.lstat().st_ino == first_inode:
-                        time.sleep(0.1)
-                        continue
-                try:
-                    response = send_rpc(pathlib.Path(".pivot", "agent.sock"), "status")
-                except (ConnectionRefusedError, FileNotFoundError):
-                    time.sleep(0.1)
-            assert response is not None, f"serve {index} did not answer (exit {procs[-1].poll()})"
-            if index == 0:
-                first_inode = socket_path.lstat().st_ino
-
-        replacement_inode = socket_path.lstat().st_ino
-        procs[0].send_signal(signal.SIGTERM)
-        assert procs[0].wait(timeout=15) == 0
-        assert procs[1].poll() is None, "the replacement serve exited when the first stopped"
-        assert socket_path.exists(), "the first serve removed the replacement socket"
-        assert socket_path.lstat().st_ino == replacement_inode
-        assert send_rpc(pathlib.Path(".pivot", "agent.sock"), "status")["result"]
-    finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=10)
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        for private_tmp in tmpdirs:
-            shutil.rmtree(private_tmp)

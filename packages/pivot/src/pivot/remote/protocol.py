@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from pivot.remote import keys
     from pivot.types import TransferResult
 
 
@@ -51,6 +52,32 @@ class RemoteStorage(Protocol):
         *,
         readonly: bool = False,
     ) -> list[TransferResult]: ...
+
+    async def put_run_cache_entry(self, stage_name: str, run_key: str, body: bytes) -> bool:
+        """Create ``stage_name``'s row for ``run_key`` (``keys.run_cache_key``) holding ``body``,
+        only where no row is: True when created, False when a row is already there."""
+        ...
+
+    async def get_run_cache_entry(self, stage_name: str, run_key: str) -> keys.RowVersion | None:
+        """The row's bytes with the version they were read at, or None when there is no row. A
+        row whose reported length is over ``keys.MAX_ROW_BYTES`` raises ``keys.row_too_large``'s
+        error with its bytes unread; otherwise, ``keys.read_row_body`` refuses the row if it
+        reads one byte past the cap. Any other read failure raises the backend's ``RemoteError``.
+        """
+        ...
+
+    async def get_run_cache_body(self, stage_name: str, run_key: str) -> bytes | None:
+        """The row's bytes alone, or None when there is no row: a read that writes nothing back
+        needs no version, so it takes the fewest requests the backend allows. A row over
+        ``keys.MAX_ROW_BYTES`` and any failure raise as ``get_run_cache_entry``'s do."""
+        ...
+
+    async def replace_run_cache_entry(
+        self, stage_name: str, run_key: str, body: bytes, version: str
+    ) -> bool:
+        """Replace the row with ``body`` only while it is at ``version`` (a ``keys.RowVersion``'s):
+        True when replaced, False when the row was rewritten or deleted since. Never creates."""
+        ...
 
 
 def open_remote(url: str) -> RemoteStorage:

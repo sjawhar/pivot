@@ -1,0 +1,20 @@
+{
+  "kind": "storage#object",
+  "id": "pivot-test-bucket/fixture/row.json/1796020404030969",
+  "selfLink": "https://www.googleapis.com/storage/v1/b/pivot-test-bucket/o/fixture%2Frow.json",
+  "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/pivot-test-bucket/o/fixture%2Frow.json?generation=1796020404030969&alt=media",
+  "name": "fixture/row.json",
+  "bucket": "pivot-test-bucket",
+  "generation": "1796020404030969",
+  "metageneration": "1",
+  "contentType": "application/json",
+  "storageClass": "STANDARD",
+  "size": "34",
+  "md5Hash": "W4TIYjqFwqGTsDXBgadzzw==",
+  "crc32c": "d3gGBg==",
+  "etag": "CPmbxLGJr5gDEAE=",
+  "timeCreated": "2026-11-30T06:33:24.158Z",
+  "updated": "2026-11-30T06:33:24.158Z",
+  "timeStorageClassUpdated": "2026-11-30T06:33:24.158Z",
+  "timeFinalized": "2026-11-30T06:33:24.158Z"
+}

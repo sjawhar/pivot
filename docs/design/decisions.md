@@ -26,9 +26,12 @@ only by the maintainer's decision, and the pull request that changes a rule says
   would run (`pivot status`, `--explain`, `--dry-run`) use one skip-decision implementation. It
   checks generations, then the lock file, then the run cache
   ([Three-Tier Skip Algorithm](../concepts/caching.md#three-tier-skip-algorithm)). Pivot does
-  not follow this in full yet: the reporting commands share the lock-file comparison but not the
-  run-cache lookup, so after params change and change back, `pivot status` reports a stage as
-  stale that `pivot repro` restores from the run cache without running it.
+  not follow this in full yet: the reporting commands share the lock-file comparison, but they
+  take the run-cache lookup only under `--remote-run-cache` (or `remote.run_cache: true`). There
+  they look for the local run cache's row, then the remote's, through the one function the
+  worker's run-cache tier calls (`executor.worker.take_run_cache_row`). Without it they do not,
+  so after params change and change back, `pivot status` reports a stage as stale that
+  `pivot repro` restores from the run cache without running it.
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output
   the cache has lost, is rebuilt by running the stage.
@@ -105,8 +108,7 @@ only by the maintainer's decision, and the pull request that changes a rule says
   machines that share one cache.
 - The first step is a shared run cache: machines reuse each other's results through one remote
   object store ([Remote Storage](../guides/remote-storage.md)), with no new service and no
-  remote execution. Today the remote holds cache objects only; sharing run-cache entries
-  through it is not built yet.
+  remote execution.
 - Any machine with write access to the remote may publish results to it. Pivot reuses a shared
   result with no sharing check: it trusts the result as it trusts a committed lock file.
 
@@ -124,6 +126,6 @@ Chosen to be built, and not built yet:
 - Pivot has more than one consumer. Code that no consumer uses is deleted, but only after a
   check of every consumer: finding no use in one consumer's code does not show that nobody uses
   it.
-- Watch mode (`pivot repro --watch`), the TUI (`--tui`) and the JSON-RPC server (`--serve`) get
-  bug fixes, not new features. One that no consumer uses is deleted, not moved into a new
-  package; one that a consumer or distributed execution needs stays, still without new features.
+- The JSON-RPC server (`--serve`, and the socket that `--tui` uses) is the one interface that
+  the TUI and agents use to drive Pivot. Each change keeps it readable by its existing clients.
+  A change may add methods, parameters and fields, and it removes or renames none.

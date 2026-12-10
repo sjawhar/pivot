@@ -107,6 +107,7 @@ def _make_stage_info(
         "unsafe_fingerprint": False,
         "no_fingerprint": False,
         "loaded_sources_token": "",
+        "remote_run_cache": None,
     }
 
 

@@ -2241,6 +2241,7 @@ dev = [
     { name = "setuptools" },
     { name = "types-aioboto3", extra = ["all"] },
     { name = "types-psutil" },
+    { name = "wrapt" },
 ]
 docs = [
     { name = "griffe" },
@@ -2321,7 +2322,7 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.5.0" },
-    { name = "ruamel-yaml", specifier = ">=0.18.0" },
+    { name = "ruamel-yaml", specifier = ">=0.19.1,<0.20" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "setuptools", marker = "extra == 'dev'", specifier = ">=64" },
     { name = "tabulate", specifier = ">=0.9.0" },
@@ -2330,6 +2331,7 @@ requires-dist = [
     { name = "types-psutil", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "watchfiles", specifier = ">=1.0" },
     { name = "wcwidth", specifier = ">=0.2.0" },
+    { name = "wrapt", marker = "extra == 'dev'", specifier = ">=1.17" },
     { name = "xxhash", specifier = ">=3.0" },
 ]
 provides-extras = ["dvc", "gcs", "matplotlib", "s3", "tui", "docs", "dev"]

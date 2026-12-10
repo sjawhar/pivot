@@ -38,6 +38,7 @@ from pivot.types import (
     OnError,
     RunEventType,
     SchemaVersionEvent,
+    StageExplanation,
     categorize_stage_result,
 )
 
@@ -49,6 +50,8 @@ if TYPE_CHECKING:
     from pivot.cli import console as tui_console
     from pivot.cli.status import Explained
     from pivot.executor import ExecutionSummary
+    from pivot.remote.run_cache import RemoteRef, RowPush
+    from pivot.status import WalkResult
 
 
 _logger = logging.getLogger(__name__)
@@ -65,7 +68,10 @@ def _configure_watch_sources(
     """Configure sources for watch mode: one startup run, then filesystem changes.
 
     The startup run takes the session's run options, which ``eng`` holds, as every later run
-    does. It uses normal skip detection, so only stale stages execute unless ``force`` is set.
+    does. Its request leaves the error mode to the session, and the engine gives it the
+    session's mode when it takes the request, so a ``set_on_error`` accepted during the startup
+    snapshot reaches it. It uses normal skip detection, so only stale stages execute unless
+    ``force`` is set.
     """
     eng.add_source(engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce))
     eng.add_source(
@@ -97,6 +103,8 @@ def _configure_oneshot_source(
     on_error: OnError,
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    remote_run_cache: RemoteRef | None,
+    push: RemoteRef | None,
 ) -> None:
     """Configure OneShotSource for non-watch mode."""
     eng.add_source(
@@ -110,11 +118,13 @@ def _configure_oneshot_source(
             on_error=on_error,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote_run_cache=remote_run_cache,
+            push=push,
         )
     )
 
 
-def _get_explanations(
+def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool = False,
     allow_missing: bool = False,
@@ -123,6 +133,7 @@ def _get_explanations(
     *,
     leave_out: bool = False,
     checkout_missing: bool = False,
+    remote: RemoteRef | None = None,
 ) -> Explained:
     """Resolve dependencies, build graph, and return stage explanations, with a row for each
     mapped stage not yet expanded (``status.not_expanded_status``: the run would expand it
@@ -132,7 +143,9 @@ def _get_explanations(
     holds and each mapped stage it expands without refusing (``cli_helpers.removing_stages``),
     unless it commits nothing. The targets resolve as `pivot status` resolves them
     (``cli_helpers.resolve_mapped_targets``: a mapped stage not expanded stands for its
-    producer), and a missing dependency stops it unless ``allow_missing``.
+    producer), and a missing dependency stops it unless ``allow_missing``. With ``remote``
+    (``--remote-run-cache``), the run-cache walk on it decides each stage, the mapped stages'
+    producers included (``status.walk_run_cache``).
 
     In leave-out mode (``repro --all --keep-going``, which refuses ``allow_missing``) it shows
     what that run would do instead, with ``checkout_missing``
@@ -147,12 +160,20 @@ def _get_explanations(
             no_commit=no_commit,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote=remote,
         )
     from pivot import status as status_mod
     from pivot.cli import console as tui_console_mod
     from pivot.cli import status as status_cli
 
-    result, known = cli_helpers.expand_mapped_stages(force=force, allow_missing=allow_missing)
+    known: dict[str, StageExplanation] | None = None
+    walked: WalkResult | None = None
+    if remote is None:
+        result, known = cli_helpers.expand_mapped_stages(force=force, allow_missing=allow_missing)
+    else:
+        result, walked = cli_helpers.expand_mapped_stages_walked(
+            remote, force=force, allow_missing=allow_missing
+        )
     order = cli_helpers.run_order(stages_list)
     removing = (
         []
@@ -188,6 +209,8 @@ def _get_explanations(
         allow_missing=allow_missing,
         graph=graph,
         known=known,
+        remote=remote,
+        walked=walked,
     )
     return status_cli.Explained(
         explanations=explanations,
@@ -200,7 +223,7 @@ def _get_explanations(
     )
 
 
-def _output_explain(
+def _output_explain(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool = False,
     allow_missing: bool = False,
@@ -209,8 +232,10 @@ def _output_explain(
     *,
     leave_out: bool = False,
     checkout_missing: bool = False,
+    remote: RemoteRef | None = None,
 ) -> None:
-    """Output detailed stage explanations using status logic.
+    """Output detailed stage explanations using status logic, through the run-cache walk on
+    ``remote`` when given (``_get_explanations``).
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -228,6 +253,7 @@ def _output_explain(
         allow_uncached_incremental,
         leave_out=leave_out,
         checkout_missing=checkout_missing,
+        remote=remote,
     )
     pipeline = cli_helpers.get_pipeline()
     status_cli.output_explain_text(
@@ -244,7 +270,7 @@ def _output_explain(
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
 
-def _dry_run(
+def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     force: bool,
     as_json: bool,
@@ -255,13 +281,16 @@ def _dry_run(
     *,
     leave_out: bool = False,
     checkout_missing: bool = False,
+    remote: RemoteRef | None = None,
 ) -> None:
     """Show what would run without executing. A mapped stage not yet expanded would run: the
     run expands it once its producer is current, then runs its instances. A mapped stage the run
     refuses to expand would not run: the run fails it, and blocks each mapped stage behind it
     (``status_cli.DRY_RUN_SHOWN`` says how each such row is listed). An instance whose key left
     its producer's listing, or that a stage keeps from when it was mapped, would be removed
-    (``status.orphaned_instances``); nothing is.
+    (``status.orphaned_instances``); nothing is. With ``remote`` (``--remote-run-cache``), the
+    run-cache walk decides each stage, and the JSON of a stage it resolves says where from
+    (``source``).
 
     Raises:
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
@@ -286,6 +315,7 @@ def _dry_run(
         allow_uncached_incremental,
         leave_out=leave_out,
         checkout_missing=checkout_missing,
+        remote=remote,
     )
     pipeline = cli_helpers.get_pipeline()
     removals = {
@@ -299,13 +329,15 @@ def _dry_run(
         else:
             click.echo("No stages to run")
     elif as_json:
-        stages = {
-            exp["stage_name"]: _run_common.DryRunJsonStageOutput(
+        stages = dict[str, _run_common.DryRunJsonStageOutput]()
+        for exp in explained.explanations:
+            stage = _run_common.DryRunJsonStageOutput(
                 would_run=exp["will_run"],
                 reason=display.redact_url_credentials(exp["reason"] or "unchanged"),
             )
-            for exp in explained.explanations
-        }
+            if "source" in exp:
+                stage["source"] = exp["source"]
+            stages[exp["stage_name"]] = stage
         stages.update(
             (
                 row.name,
@@ -379,6 +411,8 @@ def _run_pipeline(
     resource_capacity: dict[str, int],
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    remote_run_cache: RemoteRef | None,
+    push: RemoteRef | None,
     refused: Mapping[str, str],
     hook_planned: bool,
 ) -> dict[str, ExecutionSummary] | None:
@@ -449,9 +483,6 @@ def _run_pipeline(
     if as_json:
         jsonl_callback = cli_helpers.emit_jsonl
 
-    # Create cancel event for TUI mode
-    cancel_event = threading.Event() if tui else None
-
     if watch:
         return _run_watch_mode(
             stages_list=stages_list,
@@ -492,7 +523,8 @@ def _run_pipeline(
         run_id=run_id,
         console=console,
         jsonl_callback=jsonl_callback,
-        cancel_event=cancel_event,
+        remote_run_cache=remote_run_cache,
+        push=push,
         refused=refused,
     )
 
@@ -559,10 +591,12 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
             ) from err
 
         from pivot import project
-        from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
+        from pivot.engine import agent_rpc
 
         state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
         socket_path = state_dir / "agent.sock"
+        # Refuses, before any worker or the TUI starts, while a server answers on the socket
+        agent_rpc.claim_socket(socket_path)
 
         app = tui_run.PivotApp(
             stage_names=display_order,
@@ -600,14 +634,15 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 )
 
                 eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-                rpc_handler = AgentRpcHandler(
+                rpc_handler = agent_rpc.AgentRpcHandler(
                     engine=eng,
                     event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
                 )
                 eng.add_source(
-                    AgentRpcSource(socket_path=socket_path, handler=rpc_handler, ready=socket_ready)
+                    agent_rpc.AgentRpcSource(
+                        socket_path=socket_path, handler=rpc_handler, ready=socket_ready
+                    )
                 )
-                eng.add_sink(BroadcastEventSink())
 
                 _configure_watch_sources(
                     eng,
@@ -685,12 +720,14 @@ def _run_serve_mode(
     via Unix socket while watching for file changes.
     """
     from pivot import project
+    from pivot.engine import agent_rpc
     from pivot.engine import graph as engine_graph
-    from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
 
     # Get project paths
     state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
     socket_path = state_dir / "agent.sock"
+    # Refuses, before any worker starts, while a server answers on the socket
+    agent_rpc.claim_socket(socket_path)
 
     # Get pipeline for Engine
     pipeline = cli_decorators.get_pipeline_from_context()
@@ -723,8 +760,8 @@ def _run_serve_mode(
             eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
 
             # Add agent RPC source with handler for status/stages queries
-            rpc_handler = AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-            eng.add_source(AgentRpcSource(socket_path=socket_path, handler=rpc_handler))
+            rpc_handler = agent_rpc.AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+            eng.add_source(agent_rpc.AgentRpcSource(socket_path=socket_path, handler=rpc_handler))
 
             # Add sinks
             _run_common.configure_output_sink(
@@ -736,7 +773,6 @@ def _run_serve_mode(
                 show_output=show_output,
             )
             eng.add_sink(sinks.ResultCollectorSink())
-            eng.add_sink(BroadcastEventSink())  # Broadcast events to connected agents
 
             # Run until interrupted (watch mode never exits on its own)
             await eng.run(exit_on_completion=False)
@@ -830,14 +866,19 @@ def _run_oneshot_mode(
     run_id: str | None,
     console: tui_console.Console | None,
     jsonl_callback: Callable[[dict[str, object]], None] | None,
-    cancel_event: threading.Event | None,
+    remote_run_cache: RemoteRef | None,
+    push: RemoteRef | None,
     refused: Mapping[str, str],
 ) -> dict[str, ExecutionSummary]:
-    """Run non-watch (one-shot) mode with unified event-driven execution.
+    """Run non-watch (one-shot) mode with unified event-driven execution. With ``push``, after
+    the summary, the push line (text mode) and a line on stderr for each failed push (every
+    mode) are printed.
 
     Raises:
         TargetsLeftOutError: The run left out named targets for a missing input
             (``Engine.left_out_targets``), after it ran the others and reported its results.
+        SystemExit: Exit 1 when a push failed (a ``failed`` outcome of ``Engine.push_outcomes``),
+            after the summary.
     """
     from pivot.executor import core as executor_core
 
@@ -848,6 +889,8 @@ def _run_oneshot_mode(
     use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
     # The targets the engine left out, copied from it once its run returns
     left_out = dict[str, exceptions.DependencyNotFoundError]()
+    # What each stage's push did, copied from the engine once its run returns
+    pushed: dict[str, RowPush] = {}
 
     # TUI mode for oneshot via RPC
     if tui and run_id:
@@ -858,15 +901,16 @@ def _run_oneshot_mode(
                 "The TUI requires the 'pivot-tui' package. Install it with: pip install 'pivot[tui]' or: uv pip install pivot-tui"
             ) from err
 
-        from pivot.engine.agent_rpc import AgentRpcHandler, AgentRpcSource, BroadcastEventSink
+        from pivot.engine import agent_rpc
 
         state_dir = config.get_state_dir()
         socket_path = state_dir / "agent.sock"
+        # Refuses, before any worker or the TUI starts, while a server answers on the socket
+        agent_rpc.claim_socket(socket_path)
 
         app = tui_run.PivotApp(
             stage_names=display_order,
             tui_log=tui_log,
-            cancel_event=cancel_event,
             socket_path=socket_path,
         )
 
@@ -894,14 +938,15 @@ def _run_oneshot_mode(
                 )
 
                 eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-                rpc_handler = AgentRpcHandler(
+                rpc_handler = agent_rpc.AgentRpcHandler(
                     engine=eng,
                     event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
                 )
                 eng.add_source(
-                    AgentRpcSource(socket_path=socket_path, handler=rpc_handler, ready=socket_ready)
+                    agent_rpc.AgentRpcSource(
+                        socket_path=socket_path, handler=rpc_handler, ready=socket_ready
+                    )
                 )
-                eng.add_sink(BroadcastEventSink())
 
                 _configure_oneshot_source(
                     eng,
@@ -912,6 +957,9 @@ def _run_oneshot_mode(
                     on_error=on_error,
                     allow_uncached_incremental=allow_uncached_incremental,
                     checkout_missing=checkout_missing,
+                    # A --tui run takes neither option (`cli_helpers.repro_remote_refs`)
+                    remote_run_cache=None,
+                    push=None,
                 )
                 await eng.run(exit_on_completion=True)
                 left_out.update(eng.left_out_targets)
@@ -925,10 +973,9 @@ def _run_oneshot_mode(
             result_future=result_future,
         )
 
-        # Return results (re-raises if engine raised an exception)
-        results = (result_future.result() if result_future.done() else {}) | (
-            _run_common.refused_results(refused)
-        )
+        # Done once run_tui_with_engine returns: the run's results, or the engine's error. A
+        # stopped run (the person's quit, Ctrl+C) raised instead.
+        results = result_future.result() | _run_common.refused_results(refused)
         if left_out:
             raise exceptions.TargetsLeftOutError(left_out)
         return results
@@ -956,9 +1003,12 @@ def _run_oneshot_mode(
                 on_error=on_error,
                 allow_uncached_incremental=allow_uncached_incremental,
                 checkout_missing=checkout_missing,
+                remote_run_cache=remote_run_cache,
+                push=push,
             )
             await eng.run(exit_on_completion=True)
             left_out.update(eng.left_out_targets)
+            pushed.update(eng.push_outcomes)
             stage_results = await result_sink.get_results()
             return _run_common.convert_results(stage_results)
 
@@ -1002,8 +1052,27 @@ def _run_oneshot_mode(
         )
         console.failed_stages(failed_stage_names)
 
+    # The push line, after the summary, in text mode
+    if push is not None and console and results:
+        click.echo(
+            cli_helpers.row_pushes_line(
+                f"Run-cache rows pushed to '{display.escape_control(push.name)}'",
+                pushed.values(),
+                not_committed=True,
+            )
+        )
+    # Each failed push, named after the summary in every output mode
+    push_failures = sorted(stage for stage, row in pushed.items() if row.outcome == "failed")
+    for stage in push_failures:
+        click.echo(
+            display.safe_message(f"Run-cache push failed for {stage}: {pushed[stage].detail}"),
+            err=True,
+        )
+
     if left_out:
         raise exceptions.TargetsLeftOutError(left_out)
+    if push_failures:
+        raise SystemExit(1)
     return results
 
 
@@ -1103,6 +1172,28 @@ def _run_oneshot_mode(
     + "--explain. Refused with --all --keep-going unless --watch is given, or --explain is "
     + "given with --fail-fast.",
 )
+@click.option(
+    "--remote-run-cache/--no-remote-run-cache",
+    "remote_run_cache",
+    default=None,
+    help="Restore a stage that no lock matches and the local run cache has no row for from the "
+    + "default remote's run-cache row, with no run; a row that cannot restore it is named and the "
+    + "stage runs. --dry-run and --explain show a stage such a row would restore as skipped "
+    + "(remote run cache), restoring nothing and putting nothing from the remote into the cache "
+    + "(a directory listing the cache lacks is read from the remote into a temporary directory); "
+    + "refused with --watch, --serve and --tui, with --dry-run or --explain too. Default: the "
+    + "remote.run_cache config key.",
+)
+@click.option(
+    "--push/--no-push",
+    "push",
+    default=None,
+    help="Push each stage's objects and run-cache row to the default remote as soon as the stage "
+    + "finishes, so that `pivot repro --remote-run-cache` in another clone restores it with no "
+    + "run; a push that fails is named after the summary and the command exits 1. Refused with "
+    + "--dry-run, --explain, --watch, --serve and --tui. Default: the remote.push_on_repro "
+    + "config key.",
+)
 @click.pass_context
 def repro(
     ctx: click.Context,
@@ -1124,6 +1215,8 @@ def repro(
     allow_uncached_incremental: bool,
     checkout_missing: bool,
     allow_missing: bool,
+    remote_run_cache: bool | None,
+    push: bool | None,
 ) -> None:
     """Reproduce pipeline stages with full dependency resolution.
 
@@ -1268,6 +1361,19 @@ def repro(
     if not has_stages and not dry_run and not as_json:
         raise click.ClickException("No pipeline found (pipeline.py)")
 
+    # The remotes the run reads rows from and pushes to, resolved once, before any stage: a
+    # one-shot run takes both, --dry-run and --explain the one they walk, and a --watch, --serve
+    # or --tui session neither, with --dry-run or --explain too (`repro_remote_refs`)
+    run_cache_remote, push_remote = cli_helpers.repro_remote_refs(
+        remote_run_cache,
+        push,
+        watch=watch,
+        serve=serve,
+        tui=tui_flag,
+        dry_run=dry_run,
+        explain=explain,
+    )
+
     # Handle explain mode
     if explain:
         _output_explain(
@@ -1278,6 +1384,7 @@ def repro(
             allow_uncached_incremental=allow_uncached_incremental,
             leave_out=leave_out,
             checkout_missing=checkout_missing,
+            remote=run_cache_remote,
         )
         return
 
@@ -1295,6 +1402,7 @@ def repro(
             allow_uncached_incremental,
             leave_out=leave_out,
             checkout_missing=checkout_missing,
+            remote=run_cache_remote,
         )
         return
 
@@ -1320,6 +1428,8 @@ def repro(
             resource_capacity=resource_capacity,
             allow_uncached_incremental=allow_uncached_incremental,
             checkout_missing=checkout_missing,
+            remote_run_cache=run_cache_remote,
+            push=push_remote,
             refused=refused,
             hook_planned=plan.hook_planned,
         )

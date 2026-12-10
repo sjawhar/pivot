@@ -11,6 +11,7 @@ import builtins
 import codecs
 import collections
 import collections.abc as collections_abc
+import concurrent.futures.process
 import contextlib
 import ctypes
 import dataclasses
@@ -21,6 +22,11 @@ import importlib._bootstrap as importlib_bootstrap
 import importlib.util
 import inspect
 import logging
+import multiprocessing
+import multiprocessing.connection
+import multiprocessing.managers
+import multiprocessing.pool
+import multiprocessing.util
 import os
 import pathlib
 import queue
@@ -46,6 +52,8 @@ from typing import (
     override,
 )
 
+import loky.backend.process
+import loky.process_executor
 import psutil
 import pydantic
 
@@ -66,6 +74,7 @@ from pivot import (
     types,
 )
 from pivot import state_dir as state_dir_mod
+from pivot.remote import protocol, run_cache
 from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, state
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -78,6 +87,7 @@ from pivot.types import (
     NoCommitRun,
     OutputMessage,
     OutputMessageKind,
+    RemoteUnreachable,
     StageResult,
     StageStatus,
     StateChange,
@@ -85,8 +95,9 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from multiprocessing import Queue
+    from multiprocessing.process import BaseProcess
     from types import ModuleType, TracebackType
 
 
@@ -585,7 +596,7 @@ def _untrusted_modules(
         stage_func = inspect.unwrap(stage_info["func"])
         stage_file = inspect.getsourcefile(stage_func)
         if (
-            loaded_source.coordinator_records(stage_func.__module__)
+            loaded_source.coordinator_record(stage_func.__module__) is not None
             or isinstance(stage_file, str)
             and pathlib.Path(stage_file).resolve().is_relative_to(project_root)
         ):
@@ -945,9 +956,26 @@ class WorkerStageInfo(TypedDict):
     # packages while the stage runs (`_sent_submodules_bound`). Why:
     # `docs/architecture/fingerprinting.md`, "Imports a Stage Makes While It Runs".
     sent_submodules: NotRequired[tuple[ModuleType | str, ...]]
+    # The remote whose run-cache rows the run reads (`pivot repro --remote-run-cache`), or None:
+    # with no lock that matches and no local row, the stage is restored from the remote's row
+    # when the remote holds one (`_read_remote_row`).
+    remote_run_cache: run_cache.RemoteRef | None
+    # Shared only when the run reads this remote; already-dispatched stages check it too.
+    remote_unreachable_event: NotRequired[threading.Event]
     # For an instance of a mapped stage, that stage's name (`RegistryStageInfo.instance_of`):
     # each lock and `--no-commit` record of the stage records it.
     instance_of: NotRequired[str]
+
+
+@dataclasses.dataclass(slots=True)
+class _RemoteRowRead:
+    """What the read of a stage's remote run-cache row found, which the stage's result reports
+    whatever the stage then does (``StageResult.remote_miss``, ``remote_unreachable``), and the
+    objects a hit downloaded, which a restore from it records (``_fetched_writes``)."""
+
+    miss: str | None = None  # the miss's line (``run_cache.describe_miss``); None for no row
+    unreachable: bool = False
+    fetched: list[str] = dataclasses.field(default_factory=list[str])
 
 
 def _error_on_one_line(exc: BaseException) -> str:
@@ -1063,8 +1091,12 @@ def _execute_stage(
     stage_info: WorkerStageInfo,
     cache_dir: pathlib.Path,
     output_queue: Queue[OutputMessage],
+    remote_read: _RemoteRowRead,
 ) -> StageResult:
     """Worker function executed in separate process. Must be module-level for pickling.
+
+    ``remote_read`` receives what the read of the stage's remote run-cache row found, for
+    ``execute_stage`` to report.
 
     Flag interactions:
     - --force: Always run stage, even if skip detection says it's unchanged
@@ -1246,7 +1278,7 @@ def _execute_stage(
                             ring_buffer,
                         )
 
-                    skip_reason, run_reason, input_hash, run_cache_allowed = _check_skip_or_run(
+                    skip_reason, run_reason, input_hash = _check_skip_or_run(
                         stage_info,
                         lock_data,
                         current_fingerprint,
@@ -1299,115 +1331,128 @@ def _execute_stage(
                             )
                         run_reason = _outputs_unusable_reason(restoration)
 
-                    # Check run cache for previously executed configuration (skip if forcing)
-                    run_cache_wanted = (
-                        bool(run_reason) and not stage_info["force"] and run_cache_allowed
-                    )
-                    legacy_input_hash = (
-                        older_pivot_input_hash(
-                            current_fingerprint,
-                            current_params,
-                            stage_info["deps"].values(),
-                            _to_identity_hashes(dep_hashes),
-                            stage_outs,
-                            hashed_dirs,
-                            store_cache_dir(store),
+                    # The run-cache tier (`take_run_cache_row`, the walk's rule too): a local
+                    # row, else the remote's, read before any naming unit (its objects are
+                    # downloaded as a read by hash downloads them, holding no lock a collection
+                    # waits on), then restored and committed inside one: the restore checks
+                    # whether objects exist and creates workspace links, then the lock file names
+                    # them (`commit_restore`, run inside the unit), and gc cannot delete while the
+                    # unit is open. With no row to restore, nothing is named and no unit is taken;
+                    # the engine registered the project before any stage ran
+                    # (`Engine._orchestrate_execution`).
+                    remote_ref = stage_info["remote_run_cache"]
+
+                    def commit_restore(taken: RowRestore) -> StageResult:
+                        """The result of a stage restored from a run-cache row, its lock written
+                        and its deferred writes built (none committed under --no-commit)."""
+                        reason = (
+                            "unchanged (run cache)"
+                            if taken.source == "local"
+                            else "unchanged (remote run cache)"
                         )
-                        if run_cache_wanted
-                        else None
-                    )
-                    if (
-                        run_cache_wanted
-                        and _run_cache_row(
-                            state_db, stage_name, input_hash, legacy_input_hash, stage_outs
-                        )
-                        is not None
-                    ):
-                        # Naming-lock unit (shared): the run-cache restore checks whether
-                        # objects exist and creates workspace links, then the lock file names
-                        # them. gc cannot delete while this unit is open. With no row to
-                        # restore, nothing is named and no unit is taken; the engine registered
-                        # the project before any stage ran (`Engine._orchestrate_execution`).
-                        with naming.naming_unit(
-                            naming_root, project=(project_root, project_state_dir)
-                        ):
-                            run_cache_skip = _try_skip_via_run_cache_with_store(
-                                stage_name,
-                                input_hash,
-                                stage_outs,
-                                store,
-                                state_db,
-                                state_dir=project_state_dir,
-                                legacy_input_hash=legacy_input_hash,
-                                claims=claims,
-                            )
-                            if run_cache_skip is not None:
-                                if no_commit:
-                                    # Nothing is committed. The coordinator keeps the record of
-                                    # the outputs restored and the inputs that chose them, which
-                                    # `pivot commit` records while those inputs are current, and
-                                    # saves the file hashes of the dependencies read and the
-                                    # outputs restored.
-                                    return StageResult(
-                                        status=StageStatus.CACHED,
-                                        reason="unchanged (run cache)",
-                                        input_hash=input_hash,
-                                        output_lines=ring_buffer.snapshot(),
-                                        metrics=metrics.get_entries(),
-                                        deferred_writes=DeferredWrites(
-                                            file_hash_entries=file_hash_entries
-                                            + run_cache_skip["file_hash_entries"],
-                                            no_commit_record=_no_commit_run(
-                                                stage_outs,
-                                                store,
-                                                project_root,
-                                                code_manifest=current_fingerprint,
-                                                dep_hashes=dep_hashes,
-                                                params=current_params,
-                                                output_hashes=run_cache_skip["output_hashes"],
-                                                read_hashes=run_cache_skip["reads"],
-                                                instance_of=instance_of,
-                                            ),
-                                        ),
-                                    )
-                                new_lock_data = LockData(
+                        fetched = _fetched_writes(remote_ref, remote_read.fetched)
+                        if no_commit:
+                            # Nothing is committed. The coordinator keeps the record of the
+                            # outputs restored and the inputs that chose them, which `pivot
+                            # commit` records while those inputs are current, and saves the
+                            # file hashes of the dependencies read and the outputs restored.
+                            writes = DeferredWrites(
+                                file_hash_entries=file_hash_entries + taken.file_hash_entries,
+                                no_commit_record=_no_commit_run(
+                                    stage_outs,
+                                    store,
+                                    project_root,
                                     code_manifest=current_fingerprint,
+                                    dep_hashes=dep_hashes,
                                     params=current_params,
-                                    dep_hashes=_to_identity_hashes(
-                                        dict(sorted(dep_hashes.items()))
-                                    ),
-                                    output_hashes=_to_identity_hashes(
-                                        dict(sorted(run_cache_skip["output_hashes"].items()))
-                                    ),
-                                    output_paths=lock_output_paths(stage_outs, store, project_root),
-                                )
-                                if run_cache_skip["reads"]:
-                                    new_lock_data["reads"] = run_cache_skip["reads"]
-                                if instance_of is not None:
-                                    new_lock_data["instance_of"] = instance_of
-                                _raise_if_stopped()
-                                deferred = _commit_lock_and_build_deferred(
-                                    stage_info,
-                                    new_lock_data,
-                                    input_hash,
-                                    run_cache_skip["output_hashes"],
-                                    production_lock,
-                                    state_db,
-                                    store=store,
-                                    hashed_dirs=hashed_dirs,
-                                    file_hash_entries=file_hash_entries
-                                    + run_cache_skip["file_hash_entries"],
-                                    increment_outputs=run_cache_skip["outputs_restored"],
-                                )
-                                return StageResult(
-                                    status=StageStatus.CACHED,
-                                    reason="unchanged (run cache)",
-                                    input_hash=input_hash,
-                                    output_lines=ring_buffer.snapshot(),
-                                    metrics=metrics.get_entries(),
-                                    deferred_writes=deferred,
-                                    lock_written=True,
-                                )
+                                    output_hashes=taken.output_hashes,
+                                    read_hashes=taken.reads,
+                                    instance_of=instance_of,
+                                ),
+                            )
+                            if taken.source == "remote":
+                                # The row read from the remote is a record the remote holds,
+                                # not a result of this run: it is filed under --no-commit too
+                                # (`engine._deferred_writes_to_apply`)
+                                writes["run_cache_input_hash"] = input_hash
+                                writes["run_cache_entry"] = taken.entry
+                                writes.update(fetched)
+                            return StageResult(
+                                status=StageStatus.CACHED,
+                                reason=reason,
+                                input_hash=input_hash,
+                                output_lines=ring_buffer.snapshot(),
+                                metrics=metrics.get_entries(),
+                                deferred_writes=writes,
+                            )
+                        _raise_if_stopped()
+                        deferred = _commit_lock_and_build_deferred(
+                            stage_info,
+                            taken.lock_data,
+                            input_hash,
+                            taken.output_hashes,
+                            production_lock,
+                            state_db,
+                            store=store,
+                            hashed_dirs=hashed_dirs,
+                            file_hash_entries=file_hash_entries + taken.file_hash_entries,
+                            increment_outputs=taken.outputs_restored,
+                            remote_row=run_history.is_remote_row(taken.entry),
+                        )
+                        deferred.update(fetched)
+                        return StageResult(
+                            status=StageStatus.CACHED,
+                            reason=reason,
+                            input_hash=input_hash,
+                            output_lines=ring_buffer.snapshot(),
+                            metrics=metrics.get_entries(),
+                            deferred_writes=deferred,
+                            lock_written=True,
+                        )
+
+                    restored = take_run_cache_row(
+                        RunCacheStage(
+                            name=stage_name,
+                            deps=stage_info["deps"],
+                            outs=stage_outs,
+                            incremental=bool(stage_info["incremental_inputs"]),
+                            unsafe_fingerprint=stage_info["unsafe_fingerprint"],
+                            force=stage_info["force"],
+                            code_manifest=current_fingerprint,
+                            params=current_params,
+                            dep_hashes=dep_hashes,
+                            hashed_dirs=hashed_dirs,
+                            lock_data=lock_data,
+                            instance_of=instance_of,
+                        ),
+                        store,
+                        state_db,
+                        state_dir=project_state_dir,
+                        project_root=project_root,
+                        read_remote=None
+                        if remote_ref is None
+                        else functools.partial(
+                            _read_remote_row,
+                            stage_name,
+                            remote_ref,
+                            stage_outs,
+                            remote_read,
+                            output_queue,
+                            stage_info["remote_unreachable_event"]
+                            if "remote_unreachable_event" in stage_info
+                            else None,
+                        ),
+                        restore=True,
+                        unit=functools.partial(
+                            naming.naming_unit,
+                            naming_root,
+                            project=(project_root, project_state_dir),
+                        ),
+                        commit=commit_restore,
+                        claims=claims,
+                    )
+                    if restored is not None and not isinstance(restored, run_cache.RowMiss):
+                        return restored
 
                 output_keys = frozenset(types.identity_key(out.identity) for out in stage_outs)
                 covered_modules = frozenset(
@@ -1710,19 +1755,26 @@ def execute_stage(
     cache_dir: pathlib.Path,
     output_queue: Queue[OutputMessage],
 ) -> StageResult:
-    """Execute a stage and report every user-code module resident in this worker.
+    """Execute a stage and report every user-code module resident in this worker, and what the
+    read of its remote run-cache row found: a miss other than no row (``remote_miss``), and a
+    remote that could not be reached (``remote_unreachable``), whatever the stage then did. A
+    worker stops new row reads in the run and reports the finding on ``output_queue`` as its
+    read returns, before the stage runs (``_read_remote_row``). Reads already in flight still
+    wait out their retries. The result repeats the report in case the queue message was lost.
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage
-    has unwound instead of returning.
+    has unwound instead of returning. The engine runs it in a worker as a job of that worker
+    (``core.execute_stage_as_job``).
     """
     invocation = state_dir_mod.begin_invocation(
         report=False,
         state_dirs={stage_info["project_root"]: stage_info["state_dir_resolution"]},
     )
+    remote_read = _RemoteRowRead()
     try:
         _begin_stage()
-        result = _execute_stage(stage_name, stage_info, cache_dir, output_queue)
+        result = _execute_stage(stage_name, stage_info, cache_dir, output_queue, remote_read)
     except WorkerTerminated:
         # Raised outside the stage's own error handling, as while its logging is set up.
         result = StageResult(
@@ -1736,6 +1788,10 @@ def execute_stage(
         state_dir_mod.end_invocation(invocation)
     if _stop.exit_requested:
         _exit_worker(1)
+    if remote_read.miss is not None:
+        result["remote_miss"] = remote_read.miss
+    if remote_read.unreachable:
+        result["remote_unreachable"] = True
     result["user_code_files"] = user_code_files()
     return result
 
@@ -1839,6 +1895,7 @@ def restore_outputs_to_hashes(
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
+    listings: Mapping[str, listing.DirListing] | None = None,
 ) -> bool: ...
 
 
@@ -1856,6 +1913,7 @@ def restore_outputs_to_hashes(
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
+    listings: Mapping[str, listing.DirListing] | None = None,
 ) -> OutputRestoreResult: ...
 
 
@@ -1872,6 +1930,7 @@ def restore_outputs_to_hashes(
     file_hash_entries: list[FileHashEntry] | None = None,
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
+    listings: Mapping[str, listing.DirListing] | None = None,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match recorded hashes and restore cacheable mismatches.
 
@@ -1915,22 +1974,24 @@ def restore_outputs_to_hashes(
                 continue
             members = None
             if is_dir_hash(expected_hash):
-                try:
-                    members = (
-                        listing.read(
-                            listing_lock.output_listing_path(ref.identity),
-                            expected_hash,
-                            store.cache_dir,
+                members = None if listings is None else listings.get(expected_hash["hash"])
+                if members is None:
+                    try:
+                        members = (
+                            listing.read(
+                                listing_lock.output_listing_path(ref.identity),
+                                expected_hash,
+                                store.cache_dir,
+                            )
+                            if listing_lock is not None
+                            else store.cached_listing(expected_hash)
                         )
-                        if listing_lock is not None
-                        else store.cached_listing(expected_hash)
-                    )
-                except exceptions.ListingMissingError:
-                    pass
-                except exceptions.CorruptListingError as e:
-                    # The output cannot be restored from this listing: the stage runs,
-                    # which rewrites it.
-                    logger.warning("%s. %s", e, e.REMEDY)
+                    except exceptions.ListingMissingError:
+                        pass
+                    except exceptions.CorruptListingError as e:
+                        # The output cannot be restored from this listing: the stage runs,
+                        # which rewrites it.
+                        logger.warning("%s. %s", e, e.REMEDY)
             if (
                 members is not None
                 and actual_listing is not None
@@ -1985,9 +2046,11 @@ def _check_skip_or_run(
     dep_hashes: dict[str, HashInfo],
     *,
     unavailable_reads: types.UnavailableReads | None = None,
-) -> tuple[str | None, str, str, bool]:
-    """Determine if stage can skip or must run. ``unavailable_reads`` is
-    ``reads.lock_unavailable`` of ``lock_data``."""
+) -> tuple[str | None, str, str]:
+    """Determine if stage can skip or must run: the skip reason (None: it runs), the run reason
+    and the local run-cache key. Whether the run cache may restore the stage is
+    ``take_run_cache_row``'s to decide. ``unavailable_reads`` is ``reads.lock_unavailable`` of
+    ``lock_data``."""
     out_identities = [out.identity for out in stage_info["outs"]]
     dep_hashes_by_identity = _to_identity_hashes(dep_hashes)
     input_hash = run_history.stage_input_hash(
@@ -2003,13 +2066,11 @@ def _check_skip_or_run(
         params=current_params,
         dep_hashes=dep_hashes_by_identity,
         out_paths=out_identities,
-        run_cache_allowed=not stage_info["incremental_inputs"]
-        and not stage_info["unsafe_fingerprint"],
         unavailable_reads=unavailable_reads,
     )
     if decision["changed"]:
-        return None, decision["reason"], input_hash, decision["run_cache_allowed"]
-    return "unchanged", "", input_hash, decision["run_cache_allowed"]
+        return None, decision["reason"], input_hash
+    return "unchanged", "", input_hash
 
 
 def store_cache_dir(store: store_mod.WorkspaceStore) -> pathlib.Path | None:
@@ -2047,6 +2108,37 @@ def lock_output_paths(
     return {
         ref.identity: store.resolve_display_path(ref).relative_to(root).as_posix() for ref in outs
     }
+
+
+def restored_lock_data(
+    code_manifest: dict[str, str],
+    params: dict[str, object],
+    dep_hashes: dict[str, HashInfo],
+    output_hashes: dict[str, HashInfo],
+    reads: list[str],
+    outs: list[types.ArtifactRef],
+    store: store_mod.WorkspaceStore,
+    project_root: pathlib.Path,
+    *,
+    instance_of: str | None,
+) -> LockData:
+    """The lock a restore from a run-cache row writes: the stage's current fingerprint
+    (``code_manifest``) and ``params``, its dependencies' hashes and the row's output hashes,
+    each sorted and keyed by identity, its outputs' paths (``lock_output_paths``), ``reads``,
+    the objects the row's run read by hash, when it read any, and ``instance_of``, the mapped
+    stage of an instance, when it is one."""
+    lock_data = LockData(
+        code_manifest=code_manifest,
+        params=params,
+        dep_hashes=_to_identity_hashes(dict(sorted(dep_hashes.items()))),
+        output_hashes=_to_identity_hashes(dict(sorted(output_hashes.items()))),
+        output_paths=lock_output_paths(outs, store, project_root),
+    )
+    if reads:
+        lock_data["reads"] = reads
+    if instance_of is not None:
+        lock_data["instance_of"] = instance_of
+    return lock_data
 
 
 def record_membership(
@@ -2161,6 +2253,364 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
     logger.debug("Nested parallelism: threading mode")
     with parallel_config(backend="threading"):
         return func(**kwargs)
+
+
+# How often a wait rechecks what can end it early: a terminated pool never finishes its pending
+# results, and an owner can take over a child the child sweep waits on.
+_POOL_POLL_S = 0.05
+# How often the job-end wait rechecks a manager thread's wakeup pipe and an open pool's workers.
+_SYNC_POLL_S = 0.005
+# Each executor module whose records the job-end wait reads, with the attribute of its manager
+# thread that holds the lock under which the executor starts a worker and adds it to `processes`.
+_EXECUTOR_MODULES: tuple[tuple[ModuleType, str], ...] = (
+    (concurrent.futures.process, "shutdown_lock"),
+    (loky.process_executor, "processes_management_lock"),
+)
+
+
+def _wait_for_stage_pools() -> None:
+    """Finish pool work and join unowned children before the job ends, leaving cached pools open.
+
+    Called before output handling while the stage counts as running, so stop handlers interrupt
+    the wait. Repeat after any work, since callbacks can create more. Only CPython and supported
+    loky records are inspected; the child sweep leaves every LokyProcess alone, and of joblib's
+    vendored loky reads only that class. The four limits are documented in
+    docs/architecture/execution.md.
+    """
+    joined_pools = dict[int, Any]()
+    swept_children: dict[int, BaseProcess] = {}
+    while _finish_stage_pools(joined_pools, swept_children):
+        pass
+
+
+def _finish_stage_pools(
+    joined_pools: dict[int, Any], swept_children: dict[int, BaseProcess]
+) -> bool:
+    """Run one pass and report whether work was awaited or live executors or counts changed."""
+    before_executors = _executor_fingerprint()
+    waited = False
+    for module, _ in _EXECUTOR_MODULES:
+        waited = _drain_executors(module) or waited
+    waited = _drain_pools(_live_pools(), joined_pools) or waited
+    waited = _sweep_children(swept_children) or waited
+    return _executor_fingerprint() != before_executors or waited
+
+
+def _snapshot[T](view: Callable[[], Iterable[T]]) -> tuple[T, ...]:
+    """Copy a dictionary view, retrying if another thread changes its size during iteration."""
+    while True:
+        try:
+            return tuple(view())
+        except RuntimeError:
+            continue
+
+
+def _executor_fingerprint() -> dict[object, int]:
+    """The submission count of each live executor, including ones created by done callbacks."""
+    return {
+        manager: _submitted(manager)
+        for module, _ in _EXECUTOR_MODULES
+        for manager in _snapshot(module._threads_wakeups.keys)
+        if manager.is_alive()
+    }
+
+
+def _drain_executors(module: ModuleType) -> bool:
+    """Join shutting-down managers without waiting on their futures; drain open executors.
+
+    Open executors must stay open for later jobs. Never set _global_shutdown: later submit()
+    calls would fail. A shutting-down manager handles cancellation itself. An open executor is
+    drained once a sync with its manager thread (`_sync_manager_loop`) ends with no unfinished
+    task and no task submitted since the sync began.
+    """
+    waited = False
+    for manager, wakeup in _snapshot(module._threads_wakeups.items):
+        synced_at: int | None = None
+        while manager.is_alive():
+            if manager.is_shutting_down():
+                _wake(wakeup)
+                manager.join()
+                waited = True
+                break
+            # Read before the pending tasks, so that a task submitted after them changes it.
+            submitted = _submitted(manager)
+            pending = [
+                item.future
+                for item in _snapshot(manager.pending_work_items.values)
+                if not item.future.done()
+            ]
+            if pending:
+                waited = True
+                # A callback of these futures can submit more work, or shut the executor down.
+                _wait_until_done(pending)
+            elif submitted != synced_at:
+                # Tasks submitted since the last sync are done, and their callbacks may still run.
+                _sync_manager_loop(manager, wakeup)
+                synced_at = submitted
+            else:
+                break
+    return waited
+
+
+def _submitted(manager: Any) -> int:
+    """How many tasks the manager thread's executor has taken (``_queue_count``), or -1 once the
+    executor is collected and can take no more."""
+    executor = manager.executor_reference()
+    return -1 if executor is None else executor._queue_count
+
+
+def _sync_manager_loop(manager: Any, wakeup: Any) -> None:
+    """Return once an open executor's manager thread has come back to its wait for results.
+
+    Both managers take a future out of ``pending_work_items`` and set its result before they run
+    its done callbacks, so a stage can return while a callback, which may submit more work, still
+    runs. Each manager clears its wakeup pipe each time its wait for a result or a wakeup ends,
+    and it starts that wait only after the last result's callbacks and any worker replacement:
+    a wakeup sent now stays unread until the manager comes back to that wait.
+    """
+    _wake(wakeup)
+    pause = threading.Event()
+    while manager.is_alive() and not manager.is_shutting_down() and _wakeup_pending(wakeup):
+        pause.wait(_SYNC_POLL_S)
+
+
+def _wake(wakeup: Any) -> None:
+    """Wake a manager, taking loky's external shutdown lock when its record supplies one."""
+    with contextlib.suppress(OSError, ValueError):
+        if isinstance(wakeup, tuple):
+            shutdown_lock, thread_wakeup = cast("tuple[Any, Any]", wakeup)
+            with shutdown_lock:
+                thread_wakeup.wakeup()
+        else:
+            wakeup.wakeup()
+
+
+def _wakeup_pending(wakeup: Any) -> bool:
+    """Whether a manager's wakeup pipe still holds a wakeup, read under the lock its closing
+    takes: the wakeup's own in CPython, the executor's shutdown lock in loky."""
+    lock, thread_wakeup = (
+        cast("tuple[Any, Any]", wakeup) if isinstance(wakeup, tuple) else (wakeup._lock, wakeup)
+    )
+    with contextlib.suppress(OSError, ValueError), lock:
+        return not thread_wakeup._closed and bool(thread_wakeup._reader.poll())
+    return False
+
+
+def _wait_until_done(futures: Sequence[Any]) -> None:
+    """Wait through callbacks: futures.wait() can hang on a future left in CANCELLED."""
+    count_down = _CountDown(len(futures))
+    for future in futures:
+        future.add_done_callback(count_down)
+    count_down.finished.wait()
+
+
+class _CountDown:
+    """A done callback for ``count`` futures: ``finished`` is set once each has called it."""
+
+    _left: int
+    _lock: threading.Lock
+    finished: threading.Event
+
+    def __init__(self, count: int) -> None:
+        self._left = count
+        self._lock = threading.Lock()
+        self.finished = threading.Event()
+
+    def __call__(self, _future: object) -> None:
+        with self._lock:
+            self._left -= 1
+            if self._left == 0:
+                self.finished.set()
+
+
+def _finalized_objects() -> list[tuple[Any, Any]]:
+    """Pair live objects with their finalizers, without invoking any finalizer.
+
+    Snapshot keys then look up each entry, as util._run_finalizers does: GC or other threads
+    can remove entries meanwhile.
+    """
+    # Typeshed does not declare `_finalizer_registry`.
+    registry = vars(multiprocessing.util)["_finalizer_registry"]
+    found = list[tuple[Any, Any]]()
+    for key in list(registry):
+        finalizer = registry.get(key)
+        weak = getattr(finalizer, "_weakref", None)
+        referent = weak() if weak is not None else None
+        if referent is not None:
+            found.append((finalizer, referent))
+    return found
+
+
+def _is_pool_finalizer(finalizer: Any, pool_class: type) -> bool:
+    """Recognize _terminate_pool bound to Pool or a subclass, including inherited methods."""
+    callback = getattr(finalizer, "_callback", None)
+    if not isinstance(callback, _stdlib_types.MethodType):
+        return False
+    owner = callback.__self__
+    return (
+        isinstance(owner, type)
+        and issubclass(owner, pool_class)
+        and getattr(owner, "_terminate_pool", None) == callback
+    )
+
+
+def _live_pools() -> list[Any]:
+    """Find live Pools and subclasses by their finalizers, which must never be run."""
+    return [
+        pool
+        for finalizer, pool in _finalized_objects()
+        if _is_pool_finalizer(finalizer, multiprocessing.pool.Pool)
+    ]
+
+
+def _drain_pools(pools: Sequence[Any], joined_pools: dict[int, Any]) -> bool:
+    """Drain open pools without closing them, and join closed pools once per job-end wait."""
+    waited = False
+    for pool in pools:
+        if pool._state == multiprocessing.pool.RUN:
+            waited = _finish_pool_tasks(pool) or waited
+        if pool._state == multiprocessing.pool.CLOSE and id(pool) not in joined_pools:
+            pool.join()
+            # A closed pool keeps its finalizer registered even after join().
+            joined_pools[id(pool)] = pool
+            waited = True
+    return waited
+
+
+def _finish_pool_tasks(pool: Any) -> bool:
+    """Drain unfinished cache entries while the pool and its result handler keep running."""
+    waited = False
+    while _pool_running(pool):
+        entries: list[Any] = [
+            entry
+            for entry in _snapshot(pool._cache.values)
+            if not (isinstance(entry, multiprocessing.pool.ApplyResult) and entry.ready())
+        ]
+        if not entries:
+            break
+        waited = True
+        for entry in entries:
+            _wait_for_pool_entry(pool, entry)
+    return waited
+
+
+def _pool_running(pool: Any) -> bool:
+    """Whether ``pool`` is open and its result handler still delivers its results."""
+    return pool._state == multiprocessing.pool.RUN and pool._result_handler.is_alive()
+
+
+def _wait_for_pool_entry(pool: Any, entry: Any) -> None:
+    """Wait for ApplyResult readiness or IMapIterator cache removal, rechecking pool state."""
+    if isinstance(entry, multiprocessing.pool.ApplyResult):
+        while not entry.ready() and _pool_running(pool):
+            entry.wait(timeout=_POOL_POLL_S)
+    elif isinstance(entry, multiprocessing.pool.IMapIterator):
+        _wait_for_imap(pool, entry)
+    else:
+        threading.Event().wait(0.01)
+
+
+def _wait_for_imap(pool: Any, imap: Any) -> None:
+    """Wait until an imap's job leaves the pool's cache, which its last result does."""
+    with imap._cond:
+        while imap._job in pool._cache and _pool_running(pool):
+            imap._cond.wait(timeout=_POOL_POLL_S)
+
+
+def _owned_children() -> set[int]:
+    """Collect child identities from live executor managers, open pools and live BaseManagers.
+
+    Read an executor's workers under the lock it holds while it starts one and adds it to
+    ``processes``, and an open pool's once its worker handler has added each worker it started,
+    so a replacement started before the caller read ``active_children()`` is found here. A
+    manager finalizer holds its server process as its first argument.
+    """
+    owned = set[int]()
+    for module, lock_name in _EXECUTOR_MODULES:
+        for manager in _snapshot(module._threads_wakeups.keys):
+            if manager.is_alive():
+                with getattr(manager, lock_name):
+                    owned.update(id(child) for child in _snapshot(manager.processes.values))
+    finalized = _finalized_objects()
+    for finalizer, pool in finalized:
+        if (
+            _is_pool_finalizer(finalizer, multiprocessing.pool.Pool)
+            and pool._state == multiprocessing.pool.RUN
+        ):
+            _wait_for_pool_workers(pool)
+            owned.update(id(child) for child in tuple(pool._pool))
+    for finalizer, manager in finalized:
+        args = getattr(finalizer, "_args", ())
+        if isinstance(manager, multiprocessing.managers.BaseManager) and args:
+            owned.add(id(args[0]))
+    return owned
+
+
+def _wait_for_pool_workers(pool: Any) -> None:
+    """Wait while an open pool's worker handler may hold a worker it started but has not yet
+    added to ``_pool``: ``_repopulate_pool_static`` starts each replacement, then appends it."""
+    pause = threading.Event()
+    while (
+        len(pool._pool) < pool._processes
+        and _pool_running(pool)
+        and pool._worker_handler.is_alive()
+    ):
+        pause.wait(_SYNC_POLL_S)
+
+
+def _sweep_children(swept_children: dict[int, BaseProcess]) -> bool:
+    """Terminate unowned daemon children, then join all unowned children, once per job-end wait.
+
+    Read the children before their owners (``_owned_children``), so a worker that an executor
+    or a pool starts in between is found owned. Skip each child swept before in this wait: a
+    child another reaper collected stays in ``active_children()``. Skip every ``LokyProcess`` by
+    class, loky's and, where it is already loaded, that of joblib's vendored copy: both copies
+    register the ``loky`` start method, and joblib's workers carry the class of whichever
+    registration stands. Read nothing else of that copy, and never import joblib.
+    """
+    joblib_process = getattr(
+        sys.modules.get("joblib.externals.loky.backend.process"), "LokyProcess", None
+    )
+    loky_processes: tuple[type, ...] = (
+        (loky.backend.process.LokyProcess, joblib_process)
+        if isinstance(joblib_process, type)
+        else (loky.backend.process.LokyProcess,)
+    )
+    candidates = [
+        child
+        for child in multiprocessing.active_children()
+        if id(child) not in swept_children and not isinstance(child, loky_processes)
+    ]
+    if not candidates:
+        return False
+    owned = _owned_children()
+    children = [child for child in candidates if id(child) not in owned]
+    for child in children:
+        if child.daemon:
+            child.terminate()
+    for child in children:
+        if _join_unowned(child):
+            swept_children[id(child)] = child
+    return bool(children)
+
+
+def _join_unowned(child: BaseProcess) -> bool:
+    """Join ``child`` once it exits and report True, or report False once an owner holds it.
+
+    Poll its exit code as well as its sentinel, so a grandchild keeping the sentinel pipe open
+    does not hold the wait unless another reaper collected the child (or SIGCHLD was ignored).
+    In that ECHILD case ``Popen.poll()`` returns None, so only the sentinel ends the wait, and
+    a grandchild holding it open holds the wait.
+    """
+    while child.exitcode is None and not multiprocessing.connection.wait(
+        [child.sentinel], timeout=_POOL_POLL_S
+    ):
+        if id(child) in _owned_children():
+            return False
+    if id(child) in _owned_children():
+        return False
+    child.join()
+    return True
 
 
 def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:
@@ -2716,7 +3166,13 @@ def _run_stage_function_with_store(
 
         _set_deterministic_seeds()
 
-        result = _execute_with_joblib_protection(func, kwargs)
+        try:
+            result = _execute_with_joblib_protection(func, kwargs)
+        finally:
+            # A stage already stopped unwinds at once. Any other end waits for the stage's pools
+            # while the stage still counts as running, so a stop interrupts the wait.
+            if not _stop.stop_requested:
+                _wait_for_stage_pools()
         _raise_if_stopped()
 
         output_values = _resolve_output_values(result, outs, stage_name)
@@ -3116,11 +3572,11 @@ def older_pivot_input_hash(
     hashed_dirs: Mapping[str, listing.HashedDirectory],
     cache_dir: pathlib.Path | None,
 ) -> str | None:
-    """The run-cache key an older pivot files the same run under: unmarked
-    (``run_history.compute_input_hash``), with each directory dependency hashed as that pivot
-    hashes it (``listing.legacy_digest`` of its members: this run's listing in ``hashed_dirs``,
-    else the cache's object). None when a directory's members cannot be read here; that run's
-    entry is then not found, and the stage reruns once."""
+    """The run-cache key an older pivot files the same run under: unmarked (the
+    ``run_history.local_run_cache_key`` of ``compute_run_key`` with ``marked`` False), with each
+    directory dependency hashed as that pivot hashes it (``listing.legacy_digest`` of its members:
+    this run's listing in ``hashed_dirs``, else the cache's object). None when a directory's
+    members cannot be read here; that run's entry is then not found, and the stage reruns once."""
     legacy = dict[types.ArtifactIdentity, HashInfo]()
     for identity, hash_info in dep_hashes.items():
         if not is_dir_hash(hash_info):
@@ -3151,12 +3607,14 @@ def _commit_lock_and_build_deferred(
     reusable: bool = True,
     file_hash_entries: list[FileHashEntry] | None = None,
     increment_outputs: bool = True,
+    remote_row: bool = False,
 ) -> DeferredWrites:
     """Commit lock file and build deferred writes for StateDB.
 
     Only called in the commit (non --no-commit) path. Writes the production lock file with the
     listing of each directory it records (``hashed_dirs`` holds the ones this run hashed; the
     rest come from the cache) and returns DeferredWrites for the coordinator to apply.
+    ``remote_row`` is as ``_build_deferred_writes`` takes it.
     """
     with stage_io.PIVOT_IO:
         production_lock.write(
@@ -3186,6 +3644,7 @@ def _commit_lock_and_build_deferred(
         ),
         file_hash_entries=file_hash_entries,
         increment_outputs=increment_outputs,
+        remote_row=remote_row,
     )
 
 
@@ -3200,6 +3659,7 @@ def _build_deferred_writes(
     legacy_input_hash: str | None = None,
     file_hash_entries: list[FileHashEntry] | None = None,
     increment_outputs: bool = True,
+    remote_row: bool = False,
 ) -> DeferredWrites:
     """Build deferred writes for coordinator to apply.
 
@@ -3209,6 +3669,11 @@ def _build_deferred_writes(
     pivot files under; its lock carries a key no fingerprint has and `skip.check_stage` never
     consults the run cache for it, so no tier skips it. A filed entry carries ``reads``, the
     objects the run read by hash, for the lock a restore from it writes.
+
+    ``remote_row``: a run-cache restore restored the stage from a row filed as read from the
+    remote (``run_history.is_remote_row``); the row filed from it keeps that mark
+    (``run_history.as_remote_row``), so no prune of run history drops it. Any other entry is
+    filed under this run's id.
     """
     # A lock written now supersedes the stage's whole nocommit: record: what a --no-commit run
     # left for `pivot commit`, and the `*.pvt` members it lists.
@@ -3244,10 +3709,10 @@ def _build_deferred_writes(
         ]
         if output_entries:
             result["run_cache_input_hash"] = input_hash
-            result["run_cache_entry"] = run_history.RunCacheEntry(
-                run_id=stage_info["run_id"],
-                output_hashes=output_entries,
+            entry = run_history.RunCacheEntry(
+                run_id=stage_info["run_id"], output_hashes=output_entries
             )
+            result["run_cache_entry"] = run_history.as_remote_row(entry) if remote_row else entry
             if reads:
                 result["run_cache_entry"]["reads"] = reads
     if not reusable:
@@ -3274,15 +3739,19 @@ class RunCacheSkipResult(TypedDict):
     outputs_restored: bool
     file_hash_entries: list[FileHashEntry]
     reads: list[str]  # the objects the restored run read by hash, for the lock it writes
+    listings: dict[str, listing.DirListing]  # inline listings decoded without writing the cache
 
 
 def _run_cache_output_hash(
-    output: run_history.OutputHashEntry, cache_dir: pathlib.Path | None
+    output: run_history.OutputHashEntry,
+    cache_dir: pathlib.Path | None,
+    *,
+    inline: dict[str, listing.DirListing] | None,
 ) -> HashInfo | None:
     """A run-cache output entry's hash. An entry an older pivot filed for a directory lists its
-    files inline: it becomes the record of its listing, which is put in ``cache_dir`` for the
-    restore to read, as ``StageLock.read`` does for an older pivot's lock. None when such an
-    entry is malformed or there is no cache."""
+    files inline: it becomes the record of its listing. When ``inline`` is None, store the
+    listing in ``cache_dir`` for the restore to read. Otherwise collect it by directory hash
+    in ``inline`` without writing to disk. None when the entry is malformed or has no cache."""
     raw = cast("Mapping[str, object]", output)
     if "manifest" not in raw:
         return run_history.entry_to_output_hash(output)
@@ -3291,26 +3760,29 @@ def _run_cache_output_hash(
         return None
     data = listing.encode(members)
     record = listing.record_of(members, data)
-    listing.store_object(cache_dir, record["hash"], data)
+    if inline is None:
+        listing.store_object(cache_dir, record["hash"], data)
+    else:
+        inline[record["hash"]] = members
     return record
 
 
 def _run_cache_row(
-    state_db: state.StateDB,
+    state_db: state.StateDB | None,
     stage_name: str,
     input_hash: str,
     legacy_input_hash: str | None,
-    stage_outs: list[types.ArtifactRef],
 ) -> run_history.RunCacheEntry | None:
-    """The run-cache row that could restore this stage's outputs, or None: the one at
-    ``input_hash``, else the one an older pivot filed at ``legacy_input_hash``. A stage with a
-    metric output is never restored from the run cache.
+    """The run-cache row that could restore this stage's outputs, or None (and None for no state
+    database): the one at ``input_hash``, else the one an older pivot filed at
+    ``legacy_input_hash``. Whether the stage may take a row at all, ``take_run_cache_row``
+    decides before it calls this.
 
     Read twice per lookup: before the naming unit (so a stage with no row, as in every stage of
-    a cold run, takes no unit for it) and again inside it by ``_try_skip_via_run_cache_with_store``
-    (so a row a prune removed in between restores nothing).
+    a cold run, takes no unit for it) and again inside it by ``take_run_cache_row`` (so a row a
+    prune removed in between restores nothing).
     """
-    if any(out.tag is types.ArtifactTag.METRIC for out in stage_outs):
+    if state_db is None:
         return None
     entry = state_db.lookup_run_cache(stage_name, input_hash)
     if entry is None and legacy_input_hash is not None:
@@ -3318,53 +3790,72 @@ def _run_cache_row(
     return entry
 
 
-def _try_skip_via_run_cache_with_store(
-    stage_name: str,
-    input_hash: str,
+def _row_output_hashes(
+    entry: run_history.RunCacheEntry,
     stage_outs: list[types.ArtifactRef],
-    store: store_mod.WorkspaceStore,
-    state_db: state.StateDB,
+    cache_dir: pathlib.Path | None,
     *,
-    state_dir: pathlib.Path,
-    legacy_input_hash: str | None = None,
-    claims: ownership.StageClaims | None = None,
-) -> RunCacheSkipResult | None:
-    """Restore all cached outputs from a matching run-cache entry: the one at ``input_hash``,
-    else the one an older pivot filed at ``legacy_input_hash`` (its unmarked key,
-    ``run_history.compute_input_hash``), read in memory (``_run_cache_output_hash``).
-
-    No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
-    each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
-    entry whose run read objects by hash that are now unavailable (``reads.unavailable``) is not
-    used: the lock written from it would record objects the stage cannot read again.
-    """
-    entry = _run_cache_row(state_db, stage_name, input_hash, legacy_input_hash, stage_outs)
-    if entry is None:
-        return None
-    entry_reads = entry["reads"] if "reads" in entry else []
-    if entry_reads and reads.unavailable(entry_reads, store_cache_dir(store)) is not None:
-        return None
+    inline: dict[str, listing.DirListing] | None,
+) -> dict[str, HashInfo] | None:
+    """The hash of each output a run-cache row records, by output key (``_run_cache_output_hash``),
+    when it records exactly the stage's outputs (``stage_outs``); None otherwise."""
     output_hashes = dict[str, HashInfo]()
     for output in entry["output_hashes"]:
-        output_hash = _run_cache_output_hash(output, store_cache_dir(store))
+        output_hash = _run_cache_output_hash(output, cache_dir, inline=inline)
         if output_hash is None:
             return None
         output_hashes[output["path"]] = output_hash
     expected_keys = {types.identity_key(ref.identity) for ref in stage_outs}
     if output_hashes.keys() != expected_keys:
         return None
-    identity_hashes = _to_identity_hashes(output_hashes)
+    return output_hashes
 
+
+def _try_skip_via_run_cache_with_store(
+    entry: run_history.RunCacheEntry,
+    stage_outs: list[types.ArtifactRef],
+    store: store_mod.WorkspaceStore,
+    state_db: state.StateDB | None,
+    *,
+    state_dir: pathlib.Path,
+    claims: ownership.StageClaims | None = None,
+    restore: bool = True,
+) -> RunCacheSkipResult | None:
+    """Restore all cached outputs from the run-cache row ``entry``: the local one
+    (``_run_cache_row``, an older pivot's read in memory by ``_run_cache_output_hash``) or one
+    read from the remote (``_read_remote_row``). With ``restore`` False, only check that every
+    output can be restored, writing nothing to the workspace or cache
+    (``restore_outputs_to_hashes``).
+
+    No lock records the entry's outputs until one is written (never, under ``--no-commit``), so
+    each restore records the ``*.pvt`` members it writes as the stage's (``claims``) first. An
+    entry whose run read objects by hash that are now unavailable (``reads.unavailable``) is not
+    used: the lock written from it would record objects the stage cannot read again.
+    """
+    entry_reads = entry["reads"] if "reads" in entry else []
+    if entry_reads and reads.unavailable(entry_reads, store_cache_dir(store)) is not None:
+        return None
+    inline_listings = dict[str, listing.DirListing]()
+    output_hashes = _row_output_hashes(
+        entry,
+        stage_outs,
+        store_cache_dir(store),
+        inline=None if restore else inline_listings,
+    )
+    if output_hashes is None:
+        return None
     restored_entries = list[FileHashEntry]()
     restoration = restore_outputs_to_hashes(
         store,
         stage_outs,
-        identity_hashes,
+        _to_identity_hashes(output_hashes),
         state_db,
         state_dir=state_dir,
+        restore=restore,
         report_changes=True,
         file_hash_entries=restored_entries,
         claims=claims,
+        listings=None if restore else inline_listings,
     )
     if not restoration.available:
         return None
@@ -3373,4 +3864,248 @@ def _try_skip_via_run_cache_with_store(
         outputs_restored=restoration.outputs_restored,
         file_hash_entries=restored_entries,
         reads=entry_reads,
+        listings=inline_listings,
+    )
+
+
+class RunCacheStage(NamedTuple):
+    """A stage the run-cache tier decides (``take_run_cache_row``): how it is declared and run,
+    its current inputs, and its lock."""
+
+    name: str
+    deps: dict[str, types.ArtifactRef]
+    outs: list[types.ArtifactRef]
+    incremental: bool  # it has an incremental output (``incremental_inputs``)
+    unsafe_fingerprint: bool
+    force: bool
+    code_manifest: dict[str, str]  # its current fingerprint
+    params: dict[str, Any]  # its current params
+    dep_hashes: dict[str, HashInfo]  # each dependency's current hash, by key
+    hashed_dirs: Mapping[str, listing.HashedDirectory]  # the directory dependencies it hashed
+    lock_data: LockData | None
+    instance_of: str | None
+
+
+class RowRestore(NamedTuple):
+    """What a run-cache row restores a stage to (``take_run_cache_row``)."""
+
+    source: types.RunCacheSource  # the local run cache's row, or the remote's
+    entry: run_history.RunCacheEntry  # the row restored from, with the run id it is filed under
+    output_hashes: dict[str, HashInfo]  # by output key
+    reads: list[str]  # the objects the row's run read by hash
+    lock_data: LockData  # the lock a restore writes (``restored_lock_data``)
+    outputs_restored: bool  # whether the restore wrote workspace bytes
+    file_hash_entries: list[FileHashEntry]  # of each file the restore read or wrote
+    hit: run_cache.RowHit | None  # the remote's row as read, with its run key and objects; or None
+    listings: dict[str, listing.DirListing]  # inline listings decoded without writing the cache
+
+
+def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how each side reads, restores and commits
+    stage: RunCacheStage,
+    store: store_mod.WorkspaceStore,
+    state_db: state.StateDB | None,
+    *,
+    state_dir: pathlib.Path,
+    project_root: pathlib.Path,
+    read_remote: Callable[[str, pathlib.Path], run_cache.RowHit | run_cache.RowMiss | None] | None,
+    restore: bool,
+    unit: Callable[[], contextlib.AbstractContextManager[object]],
+    commit: Callable[[RowRestore], T],
+    claims: ownership.StageClaims | None = None,
+) -> T | run_cache.RowMiss | None:
+    """The run-cache decision for a stage no lock resolves: the one rule the worker's run-cache
+    tier (``_execute_stage``) and the walk of `pivot status`, `--explain` and `--dry-run`
+    (``status.walk_run_cache``) both follow.
+
+    Whether it may take a row: not with ``force``, a metric output
+    (``run_history.run_cache_restores``), an
+    incremental output, an unsafe fingerprint, or a lock with a rerun mark
+    (``skip.rerun_mark_reason``). Which row: the local run cache's at the first 16 characters of
+    its run key, else the one an older pivot filed at its unmarked key (``_run_cache_row``, in
+    ``state_db``, None for none); else, when no lock matches (``skip.check_stage``: a matching
+    lock whose outputs merely cannot be restored reads no remote row), the remote's, read by
+    ``read_remote`` at the 64-hex run key into the cache's object root, filed with the run id
+    ``run_history.REMOTE_RUN_ID``. A missing callback or a callback that returns None takes no
+    remote row. A local row is never passed over for the remote's. What it restores, inside
+    ``unit`` (the worker's naming unit), where the local row is read again (a row a prune
+    removed since restores nothing): the row's outputs and reads
+    (``_try_skip_via_run_cache_with_store``, which with ``restore`` False only checks that the
+    outputs can be restored, in ``state_dir``); for the remote's row with ``restore`` False,
+    nothing is checked locally, since the read confirmed that the remote holds every object the
+    row names; and the lock a restore writes (``restored_lock_data``). ``commit`` then runs on
+    what the row restores, still inside ``unit``, so the unit lasts until the lock that names the
+    restored objects is on disk (``storage/AGENTS.md``): the worker writes the lock and builds
+    its deferred writes there; the walk takes what the row restores.
+
+    Returns what ``commit`` returns; the remote's miss; or None when the stage takes no row.
+    """
+    cache_dir = store_cache_dir(store)
+    lock_data = stage.lock_data
+    if (
+        stage.force
+        or stage.incremental
+        or stage.unsafe_fingerprint
+        or not run_history.run_cache_restores(stage.outs)
+        or (
+            lock_data is not None and skip.rerun_mark_reason(lock_data["code_manifest"]) is not None
+        )
+    ):
+        return None
+    dep_hashes = _to_identity_hashes(stage.dep_hashes)
+    run_key = run_history.stage_run_key(
+        stage.code_manifest, stage.params, stage.deps.values(), dep_hashes, stage.outs
+    )
+    input_hash = run_history.local_run_cache_key(run_key)
+    legacy_input_hash = older_pivot_input_hash(
+        stage.code_manifest,
+        stage.params,
+        stage.deps.values(),
+        dep_hashes,
+        stage.outs,
+        stage.hashed_dirs,
+        cache_dir,
+    )
+    entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash)
+    source: types.RunCacheSource = "local"
+    hit: run_cache.RowHit | None = None
+    if entry is None:
+        if read_remote is None or cache_dir is None:
+            return None
+        lock_matches = (
+            lock_data is not None
+            and not skip.check_stage(
+                lock_data=lock_data,
+                fingerprint=stage.code_manifest,
+                params=stage.params,
+                dep_hashes=dep_hashes,
+                out_paths=[out.identity for out in stage.outs],
+                unavailable_reads=reads.lock_unavailable(lock_data, cache_dir),
+            )["changed"]
+        )
+        if lock_matches:
+            return None
+        read = read_remote(run_key, cache_dir)
+        if read is None or isinstance(read, run_cache.RowMiss):
+            return read
+        hit = read
+        entry = run_history.as_remote_row(hit.entry)
+        source = "remote"
+    with unit():
+        if source == "local":
+            entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash)
+            if entry is None:
+                return None
+        if source == "remote" and not restore:
+            inline_listings = dict[str, listing.DirListing]()
+            output_hashes = _row_output_hashes(
+                entry,
+                stage.outs,
+                cache_dir,
+                inline=inline_listings,
+            )
+            assert output_hashes is not None, "the remote read checked the row's outputs"
+            skipped = RunCacheSkipResult(
+                output_hashes=output_hashes,
+                outputs_restored=False,
+                file_hash_entries=[],
+                reads=entry["reads"] if "reads" in entry else [],
+                listings=inline_listings,
+            )
+        else:
+            restored = _try_skip_via_run_cache_with_store(
+                entry,
+                stage.outs,
+                store,
+                state_db,
+                state_dir=state_dir,
+                claims=claims,
+                restore=restore,
+            )
+            if restored is None:
+                return None
+            skipped = restored
+        return commit(
+            RowRestore(
+                source=source,
+                entry=entry,
+                output_hashes=skipped["output_hashes"],
+                reads=skipped["reads"],
+                lock_data=restored_lock_data(
+                    stage.code_manifest,
+                    stage.params,
+                    stage.dep_hashes,
+                    skipped["output_hashes"],
+                    skipped["reads"],
+                    stage.outs,
+                    store,
+                    project_root,
+                    instance_of=stage.instance_of,
+                ),
+                outputs_restored=skipped["outputs_restored"],
+                file_hash_entries=skipped["file_hash_entries"],
+                hit=hit,
+                listings=skipped["listings"],
+            )
+        )
+
+
+def _read_remote_row(
+    stage_name: str,
+    remote: run_cache.RemoteRef,
+    stage_outs: list[types.ArtifactRef],
+    found: _RemoteRowRead,
+    output_queue: Queue[OutputMessage],
+    unreachable_event: threading.Event | None,
+    run_key: str,
+    objects_root: pathlib.Path,
+) -> run_cache.RowHit | run_cache.RowMiss | None:
+    """The worker's read of the stage's row at ``run_key`` on ``remote``
+    (``take_run_cache_row``'s ``read_remote``): ``run_cache.fetch_row``, which brings every
+    object a row that can restore the stage names into the cache at ``objects_root``. ``found``
+    records the objects downloaded for a hit; for a miss, the miss, unless the remote holds no
+    row at the key, and whether the remote could not be reached.
+
+    Once a row read finds the remote unreachable, set the shared flag before sending
+    ``RemoteUnreachable`` on ``output_queue``. A worker that reads the set flag returns None
+    without requesting the row or recording a miss. Reads that already passed the check may
+    still send their first request and wait for retries. If the flag cannot be read, try the
+    remote.
+
+    Run outside any naming unit, as a read by hash downloads (``reads._fetch``).
+    """
+    if unreachable_event is not None:
+        with contextlib.suppress(OSError, EOFError):
+            if unreachable_event.is_set():
+                return None
+    storage = protocol.open_remote(remote.url)
+    hit, fetched = reads.run_async(
+        lambda: run_cache.fetch_row(storage, stage_name, run_key, stage_outs, objects_root)
+    )
+    if isinstance(hit, run_cache.RowHit):
+        found.fetched = fetched
+        return hit
+    if hit.kind == "no_row":
+        return hit
+    found.unreachable = hit.kind == "unreachable"
+    if found.unreachable and unreachable_event is not None:
+        with contextlib.suppress(OSError, EOFError):
+            unreachable_event.set()
+    found.miss = run_cache.describe_miss(stage_name, remote, run_key, hit)
+    if found.unreachable:
+        with contextlib.suppress(OSError, EOFError, queue.Full):
+            output_queue.put_nowait(
+                RemoteUnreachable(kind=OutputMessageKind.REMOTE_UNREACHABLE, line=found.miss)
+            )
+    return hit
+
+
+def _fetched_writes(remote: run_cache.RemoteRef | None, fetched: list[str]) -> DeferredWrites:
+    """The remote index entries for the objects a restore from ``remote``'s row downloaded
+    (``fetched``), for the coordinator to record as ``pivot pull`` does; none for no download."""
+    if remote is None or not fetched:
+        return DeferredWrites()
+    return DeferredWrites(
+        remote_hashes=[
+            types.RemoteHashes(name=remote.name, url=remote.url, hashes=sorted(set(fetched)))
+        ]
     )

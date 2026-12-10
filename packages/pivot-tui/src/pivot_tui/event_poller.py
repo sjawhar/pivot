@@ -18,7 +18,7 @@ import time
 from typing import TYPE_CHECKING, cast
 
 import anyio
-from anyio import to_thread
+import anyio.to_thread
 
 from pivot.types import (
     StageStatus,
@@ -39,7 +39,7 @@ from pivot_tui.types import TuiExpandedMessage
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pivot_tui.client import EventBatch, PivotRpc
+    from pivot_tui.client import EventBatch, PivotClient
     from pivot_tui.types import TuiMessage
 
 __all__ = ["EventPoller"]
@@ -72,15 +72,17 @@ class EventPoller:
     *post_fn*.
     """
 
-    _client: PivotRpc
+    _client: PivotClient
     _post_fn: Callable[[TuiMessage], object]
     _version: int
     _stop_event: threading.Event
     _oneshot: bool
+    _in_call: bool
+    _sleep_scope: anyio.CancelScope | None
 
     def __init__(
         self,
-        client: PivotRpc,
+        client: PivotClient,
         post_fn: Callable[[TuiMessage], object],
         *,
         oneshot: bool = False,
@@ -90,6 +92,8 @@ class EventPoller:
         self._version = 0
         self._stop_event = threading.Event()
         self._oneshot = oneshot
+        self._in_call = False
+        self._sleep_scope = None
 
     async def run(self) -> None:
         """Poll for events until stopped.
@@ -97,50 +101,74 @@ class EventPoller:
         In watch mode (default), retries on transient connection errors.
         In oneshot mode, stops on fatal errors (EndOfStream, closed socket).
         """
-        self._stop_event.clear()
         async with anyio.create_task_group() as tg:
-            tg.start_soon(self._stop_watcher, tg.cancel_scope)
+            tg.start_soon(self._watch_stop)
             try:
                 await self._poll_loop()
             finally:
                 self._stop_event.set()
-                tg.cancel_scope.cancel()
 
     def stop(self) -> None:
-        """Signal the poller to stop immediately."""
+        """Signal the poller's loop to end its pending call or sleep."""
         self._stop_event.set()
 
-    async def _stop_watcher(self, cancel_scope: anyio.CancelScope) -> None:
-        await to_thread.run_sync(self._stop_event.wait)
-        cancel_scope.cancel()
+    async def _watch_stop(self) -> None:
+        await anyio.to_thread.run_sync(self._stop_event.wait)
+        if self._in_call:
+            self._client.end_calls()
+        elif self._sleep_scope is not None:
+            self._sleep_scope.cancel()
+
+    async def _sleep(self, seconds: float) -> None:
+        with anyio.CancelScope() as scope:
+            self._sleep_scope = scope
+            try:
+                if not self._stop_event.is_set():
+                    await anyio.sleep(seconds)
+            finally:
+                self._sleep_scope = None
 
     async def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                batch = await self._client.events_since(self._version)
+                self._in_call = True
+                try:
+                    batch = await self._client.events_since(self._version)
+                finally:
+                    self._in_call = False
+                if self._stop_event.is_set():
+                    return
                 self._process_batch(batch)
             except (anyio.EndOfStream, anyio.ClosedResourceError):
+                if self._stop_event.is_set():
+                    return
                 if self._oneshot:
                     _logger.warning("Event stream closed in oneshot mode, stopping poller")
                     return
                 _logger.debug("Connection closed, retrying in %ss", _RETRY_INTERVAL)
-                await anyio.sleep(_RETRY_INTERVAL)
+                await self._sleep(_RETRY_INTERVAL)
                 continue
             except (RpcProtocolError, json.JSONDecodeError) as exc:
+                if self._stop_event.is_set():
+                    return
                 _logger.error("Fatal protocol error, stopping poller: %s", exc)
                 return
             except Exception:
+                if self._stop_event.is_set():
+                    return
                 if self._oneshot:
                     _logger.debug("Poll error in oneshot mode, stopping", exc_info=True)
                     return
                 _logger.debug("Event poll failed, retrying in %ss", _RETRY_INTERVAL, exc_info=True)
-                await anyio.sleep(_RETRY_INTERVAL)
+                await self._sleep(_RETRY_INTERVAL)
                 continue
-            await anyio.sleep(_POLL_INTERVAL)
+            await self._sleep(_POLL_INTERVAL)
 
     def _process_batch(self, batch: EventBatch) -> None:
         """Convert events in a batch to TUI messages and post them."""
         for versioned in batch["events"]:
+            if self._stop_event.is_set():
+                return
             event = versioned["event"]
             try:
                 msg = _convert_event(event)
@@ -149,6 +177,8 @@ class EventPoller:
                 self._version = versioned["version"]  # Advance past failed event too
                 continue
             if msg is not None:
+                if self._stop_event.is_set():
+                    return
                 self._post_fn(msg)
             self._version = versioned["version"]  # Advance after each event
 

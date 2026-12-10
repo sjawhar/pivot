@@ -94,10 +94,11 @@ During watch mode, the Engine filters filesystem events based on stage state:
 
 ## Worker Pool
 
-Pivot uses `loky.get_reusable_executor()` with `spawn` context. `WorkerPool` owns workers and
-the manager process for the Engine lifetime. Each run gets its own manager-backed output queue
-and drain shutdown event, so logs cannot cross run boundaries. A manager that cannot be reached
-when a run starts (it died, or its socket was removed) is replaced then.
+Pivot uses `loky.get_reusable_executor()`, which starts each worker with loky's own `loky` start
+method, a fresh interpreter as with `spawn`. `WorkerPool` owns workers and the manager process
+for the Engine lifetime. Each run gets its own manager-backed output queue and drain shutdown
+event, so logs cannot cross run boundaries. A manager that cannot be reached when a run starts
+(it died, or its socket was removed) is replaced then.
 
 ### Why ProcessPoolExecutor?
 
@@ -110,6 +111,162 @@ when a run starts (it died, or its socket was removed) is replaced then.
 - **Safety** - Avoids fork() issues with threads (Python 3.13+ deprecates fork in multithreaded contexts)
 - **Compatibility** - Works on macOS and Linux
 - **Clean state** - Each worker starts fresh without inherited state
+- **Stage pools** - Inside a worker the default start method is `spawn` (`core._init_worker`),
+  so a stage's default-context pool starts fresh interpreters, and the children of its `spawn`
+  and `forkserver` pools start: a loky worker starts with `loky` as its default, which such a
+  child, never having imported loky, cannot set
+- **Stage code by value** - A stage's pool sends by value the code the worker got by value
+  (`core._forking_reducer_override`), and its children run that copy; a function or a class that
+  a module the worker imported holds by its qualified name goes by name, and the child imports it
+  from its file
+
+Inside what goes by value, `ForkingPickler`'s own reducers still apply, so a `Queue` or a `Pipe`
+that a nested process target captures passes its descriptors to the child, but for its reducer of a
+`functools.partial`, which drops the attributes `functools.update_wrapper` sets; a module copy
+that has a version goes by value even where `sys.modules` holds another module of its name; a text
+file open for reading arrives as a copy whose unbounded `readline()` calls return the sender's
+lines from its start and from where the sender had read to. `sys.stdin`, `sys.stdout` and
+`sys.stderr` keep cloudpickle's handling, while any other file open for update is refused.
+
+`TextIOWrapper` exposes no attribute for its `newline` argument. Pivot infers the copy's mode
+from how the sender splits its text. Some text, such as a file with only CRLF line endings,
+does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends between CR
+and LF can then make the copy's next `readline()` split differently from the sender's.
+Unbounded `readline()` sequences still match.
+
+### Module globals in a stage's pool
+
+Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
+whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function
+sent by value loads into it and a module object sent by value loads as its module, so a pool's
+initializer and per-child state in module globals work as in a plain `multiprocessing` program;
+without a record each load gets its own. A `fork` child differs (below). In the worker, a
+version's namespace is the job's own for the length of the job
+(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
+into the globals the stage's own code of that module runs in, found in the stage info the
+coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
+their instances, bound methods, static and class methods and properties, partials, and dict,
+list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
+The search reads container elements through base implementations, including dict keys and
+values, a function's defaults, keyword defaults, attributes, globals and closure, and a class's
+namespace and bases, without invoking a subclass's iteration methods, readers or truth tests. It
+reads a class's namespace and bases through `type`'s own descriptors and records each class by
+its id, so a metaclass's `__getattribute__` and `__hash__` do not run for them. This includes
+`OrderedDict`, `defaultdict` and list/dict subclasses. By-value container subclasses also retain
+instance-state traversal.
+The returned code and an instance the stage built read the stage's current module values.
+Where the search finds no namespace or module of a version, the job makes one. Its end drops
+the namespaces and modules it found or made. Outside a job, each versioned function or module
+the worker loads gets a new namespace or module, which the worker keeps nowhere.
+Job code held only in the elements of another container family, such as `array` or a library
+container that subclasses none of those six types, is not found through its elements.
+A module-level captured value of such a type requires unsafe fingerprinting
+(`PIVOT_UNSAFE_FINGERPRINTING=1`). Code held only by an object of a class sent by reference
+(a `SimpleNamespace`, a `functools.cache` wrapper), or only in the `__dict__` of an instance
+whose classes keep no C descriptor for it, is also not found. Examples of the latter are a class
+that defines `__dict__` itself without a base descriptor, or a class whose only base is
+`asyncio.Future`.
+A class sent by value gets the sender's class attributes on each load, undoing a task's change
+to one.
+
+The override sorts an object by `type(obj)`, never by its `__class__`, and hashes no type itself:
+it tells the types it sends with cloudpickle apart by their ids, so `ForkingPickler`'s own dispatch
+hashes the type of what the override leaves to it once, as without the override. Pivot reads the
+dictionary of each module it keeps for a version, makes for a job or sends through `ModuleType`'s
+own `__dict__` descriptor, since a task can change a kept module's class. Code of what a stage
+hands over still runs in these places: the pickle of what goes by value, which runs the reducers
+of what it reaches, as cloudpickle's does; the text-file rule above, which reads a file's `mode`
+and `name`; the error that names an object whose pickle by value failed; and two reads that Pivot
+accepts as a limit, although plain `ForkingPickler` or plain Python can succeed where they fail.
+To decide whether a function, a class or a `TypeVar` goes by value, in the override, and for a
+class or an instance's class in the search, `core._sent_by_value` reads its `__module__`, its
+`__qualname__` or `__name__` and its `__class__` through its metaclass, and calls the methods of
+the strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only
+a class's `__module__` and `__qualname__`. A lookup of `__name__`, `__dict__` or `__slots__` in a
+dictionary a stage handed over (a function's globals, a class's namespace) compares a stored key
+of the same hash by that key's own `__eq__`.
+
+A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
+so for its life what it loads goes into that job's namespaces and modules, not into ones of its
+own. Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
+`global` and an attribute it sets through a module object reach the tasks that read that global
+or that same module object. One limit remains: the job's code can hold two dictionaries for one
+module, its module copy's and its functions' globals, and the child inherits both, so what a
+task reads through the module object and what the module's own functions read as their globals
+can differ.
+
+### Waiting for a stage's pools and children
+
+Right after the stage function returns or raises, and before Pivot reads or writes its outputs,
+the worker waits for process-pool work and child processes (`worker._wait_for_stage_pools`).
+The wait runs inside the job while `_stop.stage_running` is still true, so Ctrl-C or SIGTERM
+interrupts it with `WorkerTerminated`. An already-stopped stage skips the wait and unwinds
+immediately. The wait never exits the worker on its own.
+
+- For `concurrent.futures.ProcessPoolExecutor` and `loky.ProcessPoolExecutor`, the worker wakes
+  and joins the manager thread of an executor shut down with `wait=False`, or one that no object
+  holds. It waits on none of that executor's futures, so `cancel_futures=True` does not leave
+  the wait stuck on a cancelled task.
+- An open executor finishes its pending futures and stays open for the next job. Cancelled
+  futures count as finished; the wait uses done callbacks, not `concurrent.futures.wait()`,
+  which never returns for a future left in `CANCELLED`. A future's result can be available while
+  its callbacks still run on the manager thread. Once no unfinished futures remain, the worker
+  wakes the executor's `_ThreadWakeup` and waits for the manager to clear its pipe on returning
+  to its wait for results. It then rechecks shutdown, pending futures and the executor's
+  submission count, so callbacks and work they submit finish before the job ends. It never sets
+  `_global_shutdown`, which would make every later `submit()` fail.
+- An open `multiprocessing.Pool`, subclasses such as `joblib.pool.MemmappingPool` included,
+  finishes its pending `apply_async`, `map_async` and `imap` work and stays open. A closed
+  pool is joined. The worker finds pools through their `_terminate_pool` finalizers but never
+  runs any finalizer: a pool's finalizer would abort pending tasks.
+- Of the processes in `multiprocessing.active_children()`, the worker joins each non-daemon
+  child and terminates then joins each daemon child that no open executor, open pool or manager
+  owns. Open pools and executors retain their workers, and managers retain their servers.
+  The worker reads candidate children before their owners. It snapshots an executor's workers
+  under its worker-spawn lock (`shutdown_lock` in CPython, `processes_management_lock` in loky),
+  and waits for an open pool's worker handler to append any replacements it has started.
+  While waiting for an unowned child's exit, `_join_unowned` stops waiting once `child.exitcode`
+  is set or its sentinel is ready, so a grandchild holding the sentinel pipe open does not hold
+  the wait unless another reaper collected the child (then `Popen.poll()` returns `None` on
+  `ECHILD`, only the sentinel ends the wait, and a grandchild holding it open holds the wait).
+  It rechecks ownership and leaves a child that has become owned alone. Each unowned child
+  is joined only once per job-end wait, even if another reaper collected it and
+  `multiprocessing` still lists it as active.
+  The sweep leaves every `LokyProcess` alone, of `loky` or of joblib's copy: both copies register
+  the `loky` start method, and joblib's workers carry the class of whichever registration stands.
+  It also leaves alone the workers that an open executor's manager thread holds in `processes`,
+  so an open `loky` executor on the `spawn` context keeps its `SpawnProcess` workers. A shut-down
+  `loky` executor's workers are joined through its manager thread.
+
+Within the four limits below, and unless the stage was stopped, results load before the job
+ends, not during the next stage. The worker repeats the checks after a pass that waited for
+work or changed the live executors or their submission counts, since a callback can submit to
+an executor checked earlier or create another. With no pools or children it returns after one pass.
+The records it reads are private to CPython 3.13 and loky below 3.8;
+`test_job_end_wait_process_executor_private_records_match_cpython_and_loky`,
+`test_job_end_wait_process_pool_private_records_match_cpython` and
+`test_job_end_wait_process_manager_private_records_match_cpython` check their form on live
+executors, pools and managers.
+Pivot has no stage timeout: work that never finishes holds its stage until Ctrl-C or the
+coordinator stops the worker.
+
+This wait has four limits:
+
+1. A thread that outlives its stage (`threading.Thread`, a `ThreadPoolExecutor` or a timer),
+   including what it later loads from a pipe, queue, manager proxy or subprocess output.
+2. Module state in the children of a pool that stays open across jobs. Those children keep
+   their module globals from one job to the next.
+3. A message a child left in a queue, pipe or connection that outlives the job. If the next
+   job reads it, its values fill names that job's namespace does not yet hold. Fingerprinting
+   refuses a project's module-level channel unless `PIVOT_UNSAFE_FINGERPRINTING=1`; a library
+   can still keep such a channel.
+4. Loky processes outside a `loky` executor that the stage shut down. That is a task still
+   pending in an executor of joblib's own copy of loky (`joblib.externals.loky`, joblib's `loky`
+   backend under `PIVOT_NESTED_PARALLELISM=processes`), whose records Pivot does not read, since
+   joblib is not a Pivot dependency and bounds no version of the copy it vendors; and a
+   `LokyProcess` that the stage started itself, outside any executor or pool, through
+   `multiprocessing.get_context("loky")` or loky's backend, which the sweep leaves alone with
+   every other `LokyProcess`.
 
 ### Pool Size
 
@@ -130,6 +287,14 @@ parent it dispatches. For a parent that runs past half the one-shot idle timeout
 idle workers pre-started for that wave. The ping restarts the worker’s idle clock without
 blocking it on the parent. When the parent resolves, pings stop and those workers become
 ordinary idle workers. A run whose stages all skip in the coordinator starts no workers.
+
+A submission sizes the pool from the stage work loky still holds: every record of its
+`_pending_work_items` except those of keep-alive pings, which `core.submit` tells apart by their
+callable (`_WorkItem.fn is core.keepalive_ping`), never by its name or by a count the pool keeps.
+A ping's record counts zero for as long as loky holds it, also once the pool has dropped the
+ping's future: at a consumer release, when the pool stops every ping at a run's end, and in the
+next run. A cancelled stage record still counts until loky removes it. A loky upgrade must
+recheck that `_WorkItem.fn` holds the submitted callable itself.
 
 For a one-shot Engine, an idle worker exits after the 10-second idle timeout, or occasionally
 after a second one, when loky's worker loses its process-lock race. The timeout is 116 times the
@@ -288,6 +453,34 @@ If the current inputs differ from the lock file but match a previous execution:
 
 This enables skipping even when switching between branches or reverting changes.
 
+With a remote to read rows from (`pivot repro --remote-run-cache`, or `remote.run_cache: true`),
+the worker's tier 3 then reads the remote: when no lock matches and the local run cache has no
+row (a local row is never passed over for the remote's), it reads the stage's row on the remote
+at the full 64-hex run key and brings into the cache each object the row names, checked against
+its hash (`remote.run_cache.fetch_row`). A hit restores the outputs as a local row does and
+files the row in the local run cache with the run id `__remote__`. A miss other than no row is
+named on stderr by the coordinator (`StageResult.remote_miss`) and the stage runs.
+
+A row read finds the remote unreachable (`exceptions.RemoteUnreachableError`) if no connection
+could be made, an OS error such as a reset broke the connection before the answer began, or a
+read timed out after 60 seconds without progress. The
+[retry rules depend on the backend](../guides/remote-storage.md#when-a-row-restores-nothing).
+The worker sets a shared flag before it puts the finding on the output queue
+(`types.RemoteUnreachable`). A worker that checks the flag after it is set sends no row request,
+even if its stage was already dispatched. A read that already passed the check may still send
+its first request and wait for its retries. If the worker cannot read the flag, it tries the
+remote anyway. The coordinator logs the first report once (`Engine._name_unreachable_remote`),
+whether it comes from the queue or the fallback in `StageResult.remote_unreachable`.
+
+`--force`, a metric or incremental output, and unsafe fingerprinting take no row, local or
+remote. One function makes this decision, `executor.worker.take_run_cache_row`: which row a
+stage takes, whether it may take one, and what it restores. `pivot status`, `--explain` and
+`--dry-run` under `--remote-run-cache` call it too (`status.walk_run_cache`), so they report
+what the run does; they restore nothing and put nothing from the remote into the cache
+(`remote.run_cache.lookup_row` reads each directory listing the cache lacks from the remote
+into a temporary directory). `--watch`, `--serve` and `--tui` take neither `--remote-run-cache`
+nor `--push`, with `--dry-run` or `--explain` too.
+
 ## StateDB Architecture
 
 StateDB is an LMDB-backed key-value store for all pipeline state. Its key prefixes and the `.pvt` discovery memo are described in [Storage](storage.md).
@@ -395,15 +588,21 @@ The engine supports graceful cancellation via a `CancelRequested` event. When se
 
 This cancellation is **stage-level**, not mid-stage. This ensures outputs are always in a consistent state (either fully written or not started).
 
-In watch mode, the Agent RPC `cancel` command sends a `CancelRequested` event, allowing external tools to stop execution between stages. The TUI also uses this for `Ctrl+C` handling.
+The Agent RPC `cancel` command sends a `CancelRequested` event, so an external tool can stop a run between stages. In run mode, the TUI sends `cancel` once, when the person confirms its quit prompt. The command then also stops the running stages mid-stage, as the next section tells.
 
 ### Stopping mid-stage
 
-`Ctrl+C` at a terminal (outside the TUI), and the death of the Pivot process (`SIGKILL`, or `SIGTERM`, which Pivot does not handle outside the `pivot` command's `repro --watch --serve`; that serve mode handles SIGTERM as `Ctrl+C`), stop running stages mid-stage. Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
+These events stop running stages mid-stage:
+
+- `Ctrl+C` at a terminal (outside the TUI).
+- A confirmed quit of the TUI in run mode (`pivot run --tui`, `pivot repro --tui`). The command stops its engine, and `Engine.__aexit__` stops the workers with `WorkerPool.hard_cancel`, as on `Ctrl+C`.
+- The death of the Pivot process: `SIGKILL`, or `SIGTERM`. Pivot does not handle `SIGTERM` outside the `pivot` command's `repro --watch --serve`, and that serve mode handles `SIGTERM` as `Ctrl+C`.
+
+Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
 
 - The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.
 - The worker exits once the stage has unwound, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Before exiting, it kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
-- Pivot itself (on `Ctrl+C`) waits up to the same 10 s for its workers, then kills any left with their child processes.
+- Pivot itself (on `Ctrl+C` or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
 
 A cleanup that must finish therefore has 10 s: remove a container with `docker rm --force`, which takes about a second, not `docker stop`, which waits 10 s for the container by default.
 
@@ -461,7 +660,7 @@ pivot commit
 
 ### How It Works
 
-1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash and the effective params) and the hashes of the outputs it wrote; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
+1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written, with one exception: a stage restored from the remote's run-cache row (`--remote-run-cache`) keeps that row in the local run cache, with the run id `__remote__`, as `pivot pull --remote-run-cache` files it. The row is a record the remote holds, not a result of this run, as the remote index entries for the objects the run's reads fetched are (`engine._deferred_writes_to_apply`); the restore still writes no lock and no generation, and the cache gains only the objects it fetched from the remote. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash and the effective params) and the hashes of the outputs it wrote; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
 2. `pivot commit [stage_names...]`: computes current workspace state (hashes deps and outputs), writes production lock files, saves outputs to cache, and updates StateDB. Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. It takes as the stage's own only the `*.pvt` files its lock lists, or that its `nocommit:` record lists and that are unchanged since; it refuses, naming it, any other `.pvt` in an output, which may be a user's sidecar. A refusal fails that stage alone; the other stages are still committed, and the CLI and the RPC `commit` both report the full result. A written lock removes the record. The code manifest it writes depends on the outputs:
    - The outputs on disk are the ones a `--no-commit` run wrote (its record): those outputs came from the inputs that run read, so when a dependency or a param differs from its record now, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock and no run-cache entry; run the stage again. The one exception is a stale record, one whose inputs or code are not the ones on disk now: a run that skips a stage from its lock writes no record and removes none, so when the lock already records these same outputs with the inputs of now (a param that changes no output, set and reverted), the stage commits with the lock's code manifest and `reads`, where those outputs came from, which retires the record; when the lock's static code is the record's, the record's rerun marks are kept too, since a mark only adds reruns. With the same inputs it writes the manifest that run recorded, also over a lock of other code (a refactor that kept the output). The run's code is the code the stage ran, which can differ from the code on disk now (a helper edited while the run continued), and a rerun mark the run set stays. An unmarked record files a run-cache entry under that manifest. A marked record stays non-reusable: it files no entry and deletes one at its static input hash.
    - A record that holds the run's code manifest and output hashes but not the inputs it read (an older Pivot wrote it), while the outputs on disk are still those: `pivot commit` refuses the stage, since those outputs cannot be checked against the inputs of now; run the stage again. The stale-record exception above applies to it too.

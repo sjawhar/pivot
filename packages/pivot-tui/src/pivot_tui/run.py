@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
 import collections
 import contextlib
@@ -13,11 +14,13 @@ from typing import (
     IO,
     TYPE_CHECKING,
     ClassVar,
+    Literal,
     Protocol,
     override,
 )
 
 import anyio
+import anyio.lowlevel
 import textual  # for textual.work decorator
 import textual.app
 import textual.binding
@@ -28,6 +31,7 @@ import textual.message
 import textual.timer
 import textual.widget
 import textual.widgets
+import textual.worker
 
 from pivot import display
 from pivot.types import (
@@ -41,6 +45,8 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from pivot_tui.client import PivotClient
     from pivot_tui.event_poller import EventPoller
 from pivot_tui.diff_panels import InputDiffPanel, OutputDiffPanel
@@ -193,6 +199,9 @@ _NO_REPLY = "Engine did not answer in time"
 _CONNECTION_LOST = "Engine closed the connection"
 _CONNECTION_ERRORS = (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError)
 
+# The engine's error modes, as the client sends them in set_on_error
+type _OnErrorMode = Literal["fail", "keep_going"]
+
 # Minimum terminal size for proper display
 _MIN_TERMINAL_WIDTH = 80
 _MIN_TERMINAL_HEIGHT = 24
@@ -200,6 +209,38 @@ _MIN_TERMINAL_HEIGHT = 24
 # Constants for commit lock acquisition
 _COMMIT_LOCK_POLL_INTERVAL = 5.0  # seconds between lock attempts
 _COMMIT_LOCK_TIMEOUT = 60.0  # total seconds before giving up
+
+_QUIT_END_S = 1.5
+_QUIT_CANCEL_REPLY_S = 1.0
+
+
+async def _rpc_failure(call: Awaitable[bool]) -> str | None:
+    """Await ``call``, a request whose reply says whether the engine accepted it. Return None
+    when it did, else why not: ``"no reply"`` (the reply timed out), ``"connection lost"``, the
+    engine's error message, or ``"the engine did not accept it"``."""
+    from pivot_tui.rpc_client_impl import RpcError
+
+    try:
+        accepted = await call
+    except TimeoutError:
+        return "no reply"
+    except _CONNECTION_ERRORS:
+        return "connection lost"
+    except RpcError as exc:
+        return exc.message
+    return None if accepted else "the engine did not accept it"
+
+
+async def _wait_rpc_worker(worker: textual.worker.Worker[object]) -> None:
+    """Wait without propagating a timeout's cancellation into the worker's own task."""
+    with contextlib.suppress(textual.worker.WorkerError):
+        _ = await worker.wait()
+
+
+def _read_cancel_reply(task: asyncio.Task[str | None]) -> None:
+    """Observe a cancel request that outlived the quit budget."""
+    if not task.cancelled():
+        _ = task.result()
 
 
 class PivotApp(textual.app.App[None]):
@@ -212,7 +253,6 @@ class PivotApp(textual.app.App[None]):
     _TAB_IDS: ClassVar[tuple[str, str, str]] = ("tab-logs", "tab-input", "tab-output")
 
     # Instance attributes (annotated for type checking since class is not @final)
-    _cancel_event: threading.Event | None
     _client: PivotClient | None
     _socket_path: pathlib.Path | None
     _stages: dict[str, StageInfo]
@@ -224,7 +264,6 @@ class PivotApp(textual.app.App[None]):
         stage_names: list[str] | None = None,
         tui_log: pathlib.Path | None = None,
         *,
-        cancel_event: threading.Event | None = None,
         watch_mode: bool = False,
         no_commit: bool = False,
         serve: bool = False,
@@ -256,8 +295,8 @@ class PivotApp(textual.app.App[None]):
         self._stats_log_timer: textual.timer.Timer | None = None
 
         # Run mode state
-        self._cancel_event = cancel_event
         self._exit_message: str | None = None
+        self._quit_requested: bool = False
 
         # Watch mode state
         self._no_commit: bool = no_commit
@@ -268,6 +307,8 @@ class PivotApp(textual.app.App[None]):
         self._current_run_id: str | None = None
         self._serve: bool = serve
         self._quitting: bool = False
+        self._quit_committed: bool = False
+        self._kept_shutdown: TuiShutdown | None = None
         self._quit_lock: threading.Lock = threading.Lock()
         self._client = client
         self._socket_path = socket_path
@@ -275,6 +316,13 @@ class PivotApp(textual.app.App[None]):
         self._log_file_lock: threading.Lock = threading.Lock()
         # Why the watched pipeline is invalid, shown until a reload loads a good pipeline
         self._pipeline_error: str | None = None
+        # The keep-going toggle. The TUI cannot learn the mode the command line set, so it
+        # starts at fail. `_accepted_on_error` is the mode the engine last accepted;
+        # `_sent_on_error` is the mode of the newest set_on_error still waiting for its reply
+        # (None when none waits), and `_on_error_waiting` counts the requests that wait.
+        self._accepted_on_error: _OnErrorMode = "fail"
+        self._sent_on_error: _OnErrorMode | None = None
+        self._on_error_waiting: int = 0
 
         # Open log file if configured
         if tui_log:
@@ -301,8 +349,16 @@ class PivotApp(textual.app.App[None]):
 
     @property
     def exit_message(self) -> str | None:
-        """Return message to display after TUI exits (e.g., running stages warning)."""
+        """Return the message to print after the TUI exits: the cancelled run's note after a
+        confirmed quit, or None."""
         return self._exit_message
+
+    @property
+    def quit_requested(self) -> bool:
+        """Whether the person quit the TUI in run mode: after a confirmed prompt, or on ``q``
+        with no stage running. It stays False after a declined prompt, so a later end of the
+        TUI does not cancel the run."""
+        return self._quit_requested
 
     def set_event_poller(self, poller: EventPoller) -> None:
         """Set the event poller for clean shutdown.
@@ -407,7 +463,7 @@ class PivotApp(textual.app.App[None]):
                 f"Terminal too small ({event.size.width}x{event.size.height}). "
                 f"Minimum: {_MIN_TERMINAL_WIDTH}x{_MIN_TERMINAL_HEIGHT}"
             )
-            self.notify(msg, severity="warning", timeout=5)
+            self.notify(msg, severity="warning", timeout=5, markup=False)
 
     # =========================================================================
     # Message handling
@@ -433,7 +489,7 @@ class PivotApp(textual.app.App[None]):
         except Exception:
             _logger.exception("Error handling TUI update for %s: %s", msg["type"], msg)
 
-    def on_tui_shutdown(self, event: TuiShutdown) -> None:  # pragma: no cover
+    async def on_tui_shutdown(self, event: TuiShutdown) -> None:  # pragma: no cover
         """Handle the engine finishing (both run and watch modes).
 
         In run mode: execution is complete; exit with a bell notification.
@@ -445,12 +501,22 @@ class PivotApp(textual.app.App[None]):
             return
         with self._quit_lock:
             if self._quitting:
+                if not self._quit_committed:
+                    self._kept_shutdown = event
                 return
             self._quitting = True
+            self._quit_committed = True
+        await self._exit_on_shutdown(event, time.monotonic() + _QUIT_END_S)
+
+    async def _exit_on_shutdown(
+        self, event: TuiShutdown, deadline: float
+    ) -> None:  # pragma: no cover
+        """Finish an engine shutdown, including one kept until a quit prompt was declined."""
         if event.error is None:
             self.bell()
         if self._event_poller is not None:
             self._event_poller.stop()
+        await self._end_rpc(deadline)
         self._shutdown_event.set()
         self._close_log_file()
         if event.error is None:
@@ -725,9 +791,9 @@ class PivotApp(textual.app.App[None]):
             case WatchStatus.RESTARTING:
                 self.title = f"{prefix}[↻] Reloading code..."
             case WatchStatus.DETECTING:
-                self.title = f"{prefix}[▶] {display.escape_markup(msg['message'])}"
+                self.title = f"{prefix}[▶] {display.escape_control(msg['message'])}"
             case WatchStatus.ERROR:
-                self.title = f"{prefix}[!] {display.escape_markup(msg['message'])}"
+                self.title = f"{prefix}[!] {display.escape_control(msg['message'])}"
 
     def _show_pipeline_error(self) -> None:
         """Show why the pipeline is invalid under the header, or hide the line once it is fixed."""
@@ -737,7 +803,8 @@ class PivotApp(textual.app.App[None]):
             line.display = False
             self.title = f"{prefix}[●] Watching for changes..."
         else:
-            line.update(f"Pipeline invalid - waiting for fix\n{self._pipeline_error}")
+            error = display.safe_message(self._pipeline_error)
+            line.update(f"Pipeline invalid - waiting for fix\n{error}")
             line.display = True
             self.title = f"{prefix}[!] Pipeline invalid - waiting for fix"
 
@@ -795,7 +862,7 @@ class PivotApp(textual.app.App[None]):
             stages_modified=msg["stages_modified"],
         )
         if summary:
-            self.notify(summary)
+            self.notify(summary, markup=False)
 
     # =========================================================================
     # History tracking (watch mode only)
@@ -1033,13 +1100,9 @@ class PivotApp(textual.app.App[None]):
         """Update footer context when focus changes."""
         self._update_footer_context()
 
-    def _get_keep_going_prefix(self) -> str:  # pragma: no cover
-        """Return title prefix for keep-going mode.
-
-        Note: keep_going toggle is not yet implemented in async Engine.
-        """
-        # TODO: Add keep_going support to async Engine
-        return ""
+    def _get_keep_going_prefix(self) -> str:
+        """Return the title prefix for the mode the engine last accepted: keep-going or none."""
+        return "[keep-going] " if self._accepted_on_error == "keep_going" else ""
 
     # =========================================================================
     # Actions
@@ -1264,16 +1327,48 @@ class PivotApp(textual.app.App[None]):
             self._debug_timer.stop()
             self._debug_timer = None
 
-    def action_toggle_keep_going(self) -> None:  # pragma: no cover
-        """Toggle keep-going mode (watch mode only).
+    def action_toggle_keep_going(self) -> None:
+        """Ask the engine for the other error mode (watch mode only).
 
-        Note: This feature is temporarily unavailable while migrating to async Engine.
+        The other mode is that of the newest request still waiting for its reply, else that of
+        the mode the engine last accepted, so quick presses alternate. The title changes only
+        when the engine accepts.
         """
-        # TODO: Add keep_going support to async Engine
-        self.notify(
-            "Keep-going toggle is temporarily unavailable during async migration",
-            severity="warning",
-        )
+        if not self._watch_mode:
+            return
+        if self._client is None:
+            self.notify("No client connection", severity="warning")
+            return
+        current = self._sent_on_error or self._accepted_on_error
+        mode: _OnErrorMode = "fail" if current == "keep_going" else "keep_going"
+        self._sent_on_error = mode
+        self._on_error_waiting += 1
+        self._send_on_error(self._client, mode)
+
+    @textual.work(group="rpc")
+    async def _send_on_error(self, client: PivotClient, mode: _OnErrorMode) -> None:
+        """Send ``set_on_error`` off the message loop; show the mode the engine accepts in the
+        title, or the error when it does not accept it.
+
+        Each press starts its worker in press order, and the client sends one request at a time,
+        so the requests go out and their replies come back in press order.
+        """
+        try:
+            failure = await _rpc_failure(client.set_on_error(mode))
+        finally:
+            self._on_error_waiting -= 1
+            if self._on_error_waiting == 0:
+                self._sent_on_error = None
+        if failure is not None:
+            self.notify(
+                f"Keep-going toggle failed: {display.escape_control(failure, keep_newlines=True)}",
+                severity="error",
+                markup=False,
+            )
+            return
+        title = self.title.removeprefix(self._get_keep_going_prefix())
+        self._accepted_on_error = mode
+        self.title = self._get_keep_going_prefix() + title
 
     def action_show_help(self) -> None:  # pragma: no cover
         """Show help screen with all keybindings."""
@@ -1340,13 +1435,17 @@ class PivotApp(textual.app.App[None]):
         try:
             result = await client.commit()
         except TimeoutError:
-            self.notify(f"Commit failed: {_NO_REPLY}", severity="error")
+            self.notify(f"Commit failed: {_NO_REPLY}", severity="error", markup=False)
             return
         except _CONNECTION_ERRORS:
-            self.notify(f"Commit failed: {_CONNECTION_LOST}", severity="error")
+            self.notify(f"Commit failed: {_CONNECTION_LOST}", severity="error", markup=False)
             return
         except RpcError as exc:
-            self.notify(f"Commit failed: {exc.message}", severity="error")
+            self.notify(
+                f"Commit failed: {display.escape_control(exc.message, keep_newlines=True)}",
+                severity="error",
+                markup=False,
+            )
             return
         finally:
             self._commit_in_progress = False
@@ -1356,9 +1455,10 @@ class PivotApp(textual.app.App[None]):
             self.notify(
                 f"Committed {len(committed)}, failed {len(failed)} stage(s)",
                 severity="warning",
+                markup=False,
             )
         elif committed:
-            self.notify(f"Committed {len(committed)} stage(s)")
+            self.notify(f"Committed {len(committed)} stage(s)", markup=False)
         else:
             self.notify("Nothing to commit")
 
@@ -1377,7 +1477,7 @@ class PivotApp(textual.app.App[None]):
             return
 
         stage_name = self._selected_stage_name
-        self.notify(f"Forcing re-run of {stage_name}...")
+        self.notify(f"Forcing re-run of {stage_name}...", markup=False)
         self._send_run(self._client, [stage_name])
 
     def action_force_rerun_all(self) -> None:  # pragma: no cover
@@ -1407,13 +1507,17 @@ class PivotApp(textual.app.App[None]):
             else:
                 success = await client.run(stages=stages, force=True)
         except TimeoutError:
-            self.notify(f"Re-run failed: {_NO_REPLY}", severity="error")
+            self.notify(f"Re-run failed: {_NO_REPLY}", severity="error", markup=False)
             return
         except _CONNECTION_ERRORS:
-            self.notify(f"Re-run failed: {_CONNECTION_LOST}", severity="error")
+            self.notify(f"Re-run failed: {_CONNECTION_LOST}", severity="error", markup=False)
             return
         except RpcError as exc:
-            self.notify(exc.message, severity="error")
+            self.notify(
+                display.escape_control(exc.message, keep_newlines=True),
+                severity="error",
+                markup=False,
+            )
             return
         if not success:
             self.notify("Failed to send re-run command", severity="error")
@@ -1483,39 +1587,89 @@ class PivotApp(textual.app.App[None]):
             self._quit_run_mode()
 
     @textual.work
-    async def _quit_run_mode(self) -> None:  # pragma: no cover
-        """Worker to handle quit in run mode (may show confirmation dialog)."""
-        if self._has_running_stages:
+    async def _quit_run_mode(self) -> None:
+        """Worker to handle quit in run mode (may show confirmation dialog).
+
+        A confirmed prompt sends ``cancel`` once, so the engine starts no new stage, and leaves
+        the exit message that the command prints once it has stopped the running stages. A
+        declined prompt sends nothing and keeps the TUI open unless the engine already ended.
+        """
+        should_cancel = self._has_running_stages
+        if should_cancel:
             should_quit = await self.push_screen_wait(ConfirmKillWorkersScreen())
             if not should_quit:
-                self._quitting = False  # Allow retry after cancel
+                kept, self._kept_shutdown = self._kept_shutdown, None
+                if kept is None:
+                    self._quitting = False  # Allow retry after cancel
+                    return
+                self._quit_committed = True
+                await self._exit_on_shutdown(kept, time.monotonic() + _QUIT_END_S)
                 return
-            # User confirmed quit - signal cancellation to engine
-            if self._cancel_event is not None:
-                self._cancel_event.set()
-            # Store message to print after TUI exits
+        self._quit_committed = True
+        self._kept_shutdown = None
+        deadline = time.monotonic() + _QUIT_END_S
+        if should_cancel:
             running = sum(1 for s in self._stages.values() if s.status == StageStatus.IN_PROGRESS)
-            self._exit_message = (
-                f"Note: {running} stage(s) are still running. Press Ctrl+C to forcefully kill them."
-            )
+            message = f"Run cancelled: {running} running stage(s) stopped."
+            failure = await self._cancel_run(deadline)
+            if failure is not None:
+                message = f"{message} The cancel request failed: {failure}."
+            self._exit_message = message
+        self._quit_requested = True
         # Exit cleanly - Textual restores terminal, loky cleanup skipped
         if self._event_poller is not None:
             self._event_poller.stop()
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.disconnect()
+        await self._end_rpc(deadline)
         self._shutdown_event.set()
         self._close_log_file()
         self.exit()
 
+    async def _end_rpc(self, deadline: float) -> None:
+        """End socket waits before Textual cancels workers, sharing the quit's deadline."""
+        client, self._client = self._client, None
+        if client is None:
+            return
+        client.end_calls()
+        # A key from the preceding loop turn may have created a worker not yet started.
+        await anyio.lowlevel.checkpoint()
+        waiters = {
+            asyncio.create_task(_wait_rpc_worker(worker))
+            for worker in self.workers
+            if worker.group == "rpc" and not worker.is_finished
+        }
+        if waiters:
+            _ = await asyncio.wait(waiters, timeout=max(0, deadline - time.monotonic()))
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+    async def _cancel_run(self, deadline: float) -> str | None:
+        """Send ``cancel`` once, allowing at most one second for the engine's reply."""
+        client = self._client
+        if client is None:
+            return "no client connection"
+        task = asyncio.create_task(_rpc_failure(client.cancel()))
+        done, _ = await asyncio.wait(
+            {task}, timeout=max(0, min(_QUIT_CANCEL_REPLY_S, deadline - time.monotonic()))
+        )
+        if done:
+            return task.result()
+        client.end_calls()
+        done, _ = await asyncio.wait({task}, timeout=max(0, deadline - time.monotonic()))
+        if done:
+            _ = task.result()
+        else:
+            task.add_done_callback(_read_cancel_reply)
+        return "no reply"
+
     @textual.work
     async def _quit_with_commit_prompt(self) -> None:  # pragma: no cover
         """Worker to handle quit with commit prompt (watch mode)."""
+        self._quit_committed = True
+        self._kept_shutdown = None
+        deadline = time.monotonic() + _QUIT_END_S
         # Stop event poller before exiting (daemon thread will die with process as fallback)
         if self._event_poller is not None:
             self._event_poller.stop()
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.disconnect()
+        await self._end_rpc(deadline)
         # Engine is managed externally (by CLI) - just exit TUI
         self.exit()

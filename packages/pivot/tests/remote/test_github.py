@@ -48,6 +48,26 @@ if TYPE_CHECKING:
             ("org", "repo"),
             id="http",
         ),
+        pytest.param(
+            "http://github.com/org/repo.git",
+            ("org", "repo"),
+            id="http-git-suffix",
+        ),
+        pytest.param(
+            "http://github.com/org/repo/",
+            ("org", "repo"),
+            id="http-trailing-slash",
+        ),
+        pytest.param(
+            "https://github.com/org/repo.git/",
+            ("org", "repo"),
+            id="https-git-suffix-trailing-slash",
+        ),
+        pytest.param(
+            "git@github.com:org/repo",
+            ("org", "repo"),
+            id="ssh-no-git-suffix",
+        ),
     ],
 )
 def test_parse_github_url(url: str, expected: tuple[str, str]) -> None:
@@ -96,6 +116,34 @@ def test_is_github_url_true(url: str) -> None:
 def test_is_github_url_false(url: str) -> None:
     """Non-GitHub URLs are rejected."""
     assert github.is_github_url(url) is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("https://github.com/owner/repo\n", id="https-final-newline"),
+        pytest.param("https://github.com/owner/repo.git\n", id="https-git-final-newline"),
+        pytest.param("https://github.com/owner/repo/\n", id="https-slash-final-newline"),
+        pytest.param("https://github.com/owner/repo.git/\n", id="https-git-slash-final-newline"),
+        pytest.param("http://github.com/owner/repo\n", id="http-final-newline"),
+        pytest.param("http://github.com/owner/repo.git\n", id="http-git-final-newline"),
+        pytest.param("http://github.com/owner/repo/\n", id="http-slash-final-newline"),
+        pytest.param("http://github.com/owner/repo.git/\n", id="http-git-slash-final-newline"),
+        pytest.param("git@github.com:owner/repo\n", id="ssh-final-newline"),
+        pytest.param("git@github.com:owner/repo.git\n", id="ssh-git-final-newline"),
+        pytest.param("https://github.com/own\ner/repo", id="https-owner-newline"),
+        pytest.param("https://github.com/owner/re\npo", id="https-repo-newline"),
+        pytest.param("git@github.com:own\ner/repo", id="ssh-owner-newline"),
+        pytest.param("https://github.com/owner/repo\t", id="final-tab"),
+        pytest.param("https://github.com/owner/repo\u202e", id="final-layout-control"),
+    ],
+)
+def test_a_github_url_with_a_control_character_is_not_a_github_url(url: str) -> None:
+    """A URL that a GitHub URL becomes with a control character in it, a final newline included,
+    is not a GitHub URL: neither detected nor parsed."""
+    assert github.is_github_url(url) is False
+    with pytest.raises(ValueError, match="Not a GitHub URL"):
+        github.parse_github_url(url)
 
 
 # get_token

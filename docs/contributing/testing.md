@@ -49,6 +49,8 @@ def test_it():
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 
+The test process sees none of your shell's `PIVOT*` variables except the suite inputs `PIVOT_TEST_UV`, `PIVOT_DIFFERENTIAL_SEEDS` and `PIVOT_IGNORE_GIT_CASES`, and no `VIRTUAL_ENV` or AWS profile. Git's background maintenance is off; a test that runs git in an environment without the test process's `GIT_*` variables must turn `maintenance.auto` off itself, and so must a test that pushes to a local repository, because git starts its `receive-pack` without those variables (`test_release_workflow.py` sets it in its gitconfig). Each test has a `HOME` of its own, and `PIVOT_CACHE_DIR` is unset. A test that needs one of these variables sets it with `monkeypatch`. `packages/pivot/tests/shell_isolation.py` has the details.
+
 ### usefixtures
 
 When a test needs a fixture's side effect but not its return value:
@@ -148,6 +150,21 @@ def my_stage():
     with open("log.txt", "a") as f:
         f.write("ran\n")
 ```
+
+## Watch-Mode Tests
+
+A real file watcher can report a watched file's creation or truncation and its later write in
+separate batches.
+Separate batches can cause separate reloads and runs, and one of them can read the empty file.
+A test with a real watcher (a running `FilesystemSource` with the real `watchfiles.awatch`, or
+`pivot repro --watch`) writes each watched file with `helpers.publish_file` once the watcher runs.
+Keep direct writes when those writes are the behavior under test, such as a sink's appends.
+The helper writes the complete file to a staging directory outside every watched root, on the same
+file system, then publishes it with `os.replace`.
+Stage in `tmp_path` when the project is a directory under it.
+When `tmp_path` is the watched root, stage in a directory from `tmp_path_factory.mktemp`.
+See `test_watch_reload_checks_dependencies_once` in
+`packages/pivot/tests/integration/test_warm_workers.py`.
 
 ## TypedDict Test Patterns
 

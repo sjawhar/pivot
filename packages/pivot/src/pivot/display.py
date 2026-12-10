@@ -1,27 +1,40 @@
-"""Make values safe to show: hide URL credentials, escape control characters, write strict JSON.
+"""Helpers for literal terminal text, URL redaction, and strict JSON.
 
-Every URL Pivot prints goes through ``redact_url_credentials``; every value read from a file
-(``.pvt``, lock, config, remote listing) that text output prints goes through
-``escape_control``, or ``escape_markup`` where Rich or Textual renders it; every log line and
-error message the CLI prints goes through ``safe_message``; every ``--json`` document, JSONL
-line and agent RPC message is encoded by ``to_json``.
+A control character is one matched by ``CONTROL_CHARACTER``.
+Pass URLs printed in text output through ``redact_url_credentials``, and refused remote URLs
+through ``redact_remote_url``. Pass each key of a key path read from a config file, each mapping
+key, set member and pair key inside a config value (``config_value_repr``), a config key the
+config model refuses as a key (``config_key_repr``), and a dotted key a person typed that Pivot
+refuses as unknown through ``redact_config_key``, and a remote name in a key through
+``redact_remote_name``. For values read from files (``.pvt``, lock, config or remote
+listings), use ``escape_control`` for plain text, ``rich_text`` for styled Rich text, or
+``pivot_tui.markup.content`` for Textual templates. Pass whole CLI log lines and error messages
+through ``safe_message``. Encode CLI JSON documents, JSONL lines and RPC messages with ``to_json``.
+``escape_markup`` keeps its output for older pivot-tui releases.
 """
 
 from __future__ import annotations
 
+import collections.abc
 import json
 import math
 import re
 from typing import TYPE_CHECKING, cast
 
+import ruamel.yaml.comments
+import ruamel.yaml.scalarbool
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    import rich.text
 
 # A scheme and "://", then the authority up to its last "@": the user-info. The authority ends
-# at the first "/", "?", "#" or space, so an "@" in a path, query or fragment, or further
-# along a message, is not user-info. Every other character, a control character included,
-# stays inside the authority, so a carriage return in a credential cannot end it early and
-# leave the rest of the secret shown. Text without URL user-info comes back unchanged.
+# at the first "/" or space, so an "@" in a path, or further along a message, is not user-info.
+# A "?" or "#" does not end it, as git reads a URL ("@ past the first slash does not count",
+# git's transport.c, transport_anonymize_url): a password holding a raw "?" or "#" is hidden
+# whole, and an "@" in a query or fragment before any "/" hides the text up to it, more than
+# needed but never less. Every other character, a control character included, stays inside the
+# authority, so a carriage return in a credential cannot end it early and leave the rest of the
+# secret shown. Text without URL user-info comes back unchanged.
 #
 # A scheme is a letter, then letters, digits, "+", "." and "-": without the lookbehind, a search
 # tries a scheme at each letter of a run of those characters, and each try reads to the end of
@@ -29,13 +42,18 @@ if TYPE_CHECKING:
 # end of a run, so the run's first letter is the only start that can match. The lookbehind
 # tries a scheme only where a run starts, and the first group keeps the run's leading digits,
 # "+", "." and "-", which cannot start a scheme.
-_URL_USER_INFO = re.compile(
-    r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/?# ]*@"
-)
+_URL_USER_INFO = re.compile(r"(?<![A-Za-z0-9+.\-])([0-9+.\-]*)([A-Za-z][A-Za-z0-9+.\-]*://)[^/ ]*@")
 
-# Unicode category Cc is exactly these code points: C0 controls, DEL and C1 controls.
-CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_CONTROL_CHARACTER_BUT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+# The control characters: the C0 controls, DEL and the C1 controls (Unicode category Cc), which
+# move the cursor or restyle a terminal, and the 11 characters that reorder or break a line of
+# text: the bidirectional embedding, override and isolate controls (U+202A to U+202E, U+2066 to
+# U+2069), which reverse or reorder what follows them on the line, and the line and paragraph
+# separators (U+2028, U+2029), which some terminals and editors show as a line break. The marks
+# U+200E, U+200F and U+061C, the joiner U+200D and the soft hyphen U+00AD are left as written:
+# ordinary text uses them (Hebrew and Arabic text, emoji), and an escape would change it.
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
 
 
 def redact_url_credentials(text: str) -> str:
@@ -49,16 +67,248 @@ def redact_url_credentials(text: str) -> str:
     return _URL_USER_INFO.sub(r"\1\2***@", text)
 
 
-def escape_control(text: str, *, keep_newlines: bool = False) -> str:
-    r"""Write each control character in ``text`` as visible ``\xNN`` text.
+def redact_remote_url(url: str) -> str:
+    """Show a refused remote URL as ``<scheme>://***``: no text after its scheme shows.
 
-    Covers every C0 control (tab and newline included, so one value stays on one line), DEL and
-    every C1 control, so a value read from a file cannot move the cursor or restyle the terminal.
-    ``keep_newlines`` keeps each newline, for a whole message whose own line breaks are its
-    layout; every other control is still escaped.
+    The bucket, the prefix and any user-info can each hold part of a password, so none shows,
+    whatever they hold. When the text before the first ``://`` is not a scheme, or there is no
+    ``://``, the URL shows as ``***``. This is an output helper for a URL already refused: it
+    decides no acceptance.
     """
-    pattern = _CONTROL_CHARACTER_BUT_NEWLINE if keep_newlines else CONTROL_CHARACTER
-    return pattern.sub(lambda match: f"\\x{ord(match.group()):02x}", text)
+    head, separator, _ = url.partition("://")
+    if separator and _SCHEME.fullmatch(head):
+        return f"{head}://***"
+    return "***"
+
+
+def redact_config_key(key: str) -> str:
+    """Show a config key that holds ``://`` as its text up to its first ``://``, then ``***``.
+
+    Nothing after the first ``://`` shows, whatever it holds: a URL's user-info can hold a
+    password with a space or a ``/``, which no URL grammar can tell from the URL's end, so
+    ``redact_url_credentials`` leaves such a password whole. ``foo.s3://u:SEC RET@b/x`` shows as
+    ``foo.s3://***``. A key without ``://`` comes back unchanged.
+    """
+    head, separator, _ = key.partition("://")
+    if separator:
+        return f"{head}://***"
+    return key
+
+
+# Parsed complex keys hold hashable scalars or other immutable keys, not ordinary mutable
+# mappings, lists or sets; copying keys must not walk those config value containers.
+_COMPLEX_KEYS = (ruamel.yaml.comments.CommentedKeySeq, ruamel.yaml.comments.CommentedKeyMap)
+
+
+def _boolean_for_display(value: object) -> object:
+    """An anchored YAML boolean (a ``ScalarBoolean``, which is an int) as a bool; any other value
+    as it is."""
+    return bool(value) if isinstance(value, ruamel.yaml.scalarbool.ScalarBoolean) else value
+
+
+def config_scalar_for_display(value: object) -> object:
+    """Show an anchored YAML boolean as a bool, and a key written as a sequence or a mapping (a
+    ``CommentedKeySeq`` or ``CommentedKeyMap``) as a new key of its class whose anchored booleans
+    are bools, in it and in each such key it holds at any depth (a key written as a mapping can
+    have such keys), so each shows as the unanchored one does, without changing the stored
+    scalars, keys or anchors (``_key_for_display``). Any other value, an ordinary mapping, list
+    or set of the config included, comes back as it is, unread."""
+    if isinstance(value, _COMPLEX_KEYS):
+        return _key_for_display(value, {})
+    return _boolean_for_display(value)
+
+
+def _key_for_display(value: object, shown: dict[int, object]) -> object:
+    """``value``, a key written as a sequence or a mapping or an item one holds, as
+    ``config_scalar_for_display`` shows it. ``shown`` holds the copy of each such key made so
+    far, by the ``id`` of the original, so a key that aliases share in several places is copied
+    once."""
+    if not isinstance(value, _COMPLEX_KEYS):
+        return _boolean_for_display(value)
+    copy = shown.get(id(value))
+    if copy is not None:
+        return copy
+    if isinstance(value, ruamel.yaml.comments.CommentedKeySeq):
+        copy = ruamel.yaml.comments.CommentedKeySeq(
+            [_key_for_display(item, shown) for item in value]
+        )
+    else:
+        copy = ruamel.yaml.comments.CommentedKeyMap(
+            [
+                (_key_for_display(key, shown), _key_for_display(item, shown))
+                for key, item in value.items()
+            ]
+        )
+    shown[id(value)] = copy
+    return copy
+
+
+def config_value_repr(value: object) -> str:
+    """A config value's ``repr()`` with each mapping key, set member and pair key, at any depth,
+    as ``config_key_repr`` shows it. Anchored booleans show as booleans; every other value inside
+    shows as its ``repr()``.
+
+    A set shows as ``{<member>, …}`` in its own order (the file's), an empty set as ``set()``.
+    A pair of a ``!!pairs`` value, which ruamel reads as a (key, value) tuple, shows as
+    ``(<key>, <value>)``; any other tuple as its items, as a list's, inside ``(…)``. The text is
+    written here, not taken from a mapping or set of changed keys, so two keys or members that
+    show one text both stay.
+    """
+    # Each `join` reads a list, not a generator: a generator's frame beside this function's would
+    # make two frames for each level of nesting, and lists that aliases nest 600 levels deep
+    # would pass Python's recursion limit.
+    if isinstance(value, dict):
+        mapping = cast("dict[object, object]", value)
+        entries = ", ".join(
+            [f"{config_key_repr(key)}: {config_value_repr(item)}" for key, item in mapping.items()]
+        )
+        return f"{{{entries}}}"
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        return f"[{', '.join([config_value_repr(item) for item in items])}]"
+    if isinstance(value, tuple):
+        members = cast("tuple[object, ...]", value)
+        if len(members) == 2:
+            key, item = members
+            return f"({config_key_repr(key)}, {config_value_repr(item)})"
+        shown = [config_value_repr(member) for member in members]
+        # A tuple of one item keeps the comma its `repr()` writes
+        return f"({shown[0]},)" if len(shown) == 1 else f"({', '.join(shown)})"
+    if isinstance(value, collections.abc.Set):
+        if not value:
+            return "set()"
+        return f"{{{', '.join([config_key_repr(member) for member in value])}}}"
+    return repr(config_scalar_for_display(value))
+
+
+def config_key_repr(key: object) -> str:
+    """A mapping key or set member as ``config_value_repr`` shows it, through
+    ``redact_config_key``: a text key as the ``repr()`` of its shown text, a tagged key (a
+    ``TaggedScalar``) as its text first, any other key as the ``repr()`` of its shown form
+    (``config_scalar_for_display``: an anchored boolean, alone or in a key written as a sequence
+    or a mapping, as the unanchored one) through the rule."""
+    if isinstance(key, ruamel.yaml.comments.TaggedScalar):
+        key = str(key)
+    if isinstance(key, str):
+        return repr(redact_config_key(key))
+    return redact_config_key(repr(config_scalar_for_display(key)))
+
+
+def holds_a_container_twice(value: object) -> bool:
+    """Whether ``value`` holds one list or mapping more than once, ``value`` itself included, as
+    aliases of a config file share one: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values. Repeating a tuple, set or scalar alone does not count.
+
+    The walk (``_held_items``) stops at the first repeated list or mapping, so a value whose text
+    would write one list 2^40 times answers at once, and a value nested deeper than Python's
+    stack cannot overflow it.
+    """
+    return any(repeated for _, repeated in _held_items(value))
+
+
+def holds_a_tagged_value(value: object) -> bool:
+    """Whether ``value`` is a tagged scalar (a ``TaggedScalar``, one under an explicit ``!!str``
+    included) or holds one at any depth: through every list, tuple (a ``!!pairs`` pair), set,
+    and mapping's keys and values.
+
+    The walk (``_held_items``) reads each list, mapping and set once, however many aliases share
+    it, so a value whose text would write one list 2^40 times answers in time that grows with the
+    file, and a value nested deeper than Python's stack cannot overflow it.
+    """
+    return any(
+        isinstance(item, ruamel.yaml.comments.TaggedScalar) for item, _ in _held_items(value)
+    )
+
+
+def _held_items(value: object) -> collections.abc.Generator[tuple[object, bool]]:
+    """``value`` and each item it holds, through every list, tuple (a ``!!pairs`` pair), set, and
+    mapping's keys and values, each with whether it is a list or mapping met before.
+
+    One walk with a stack of its own reads the members of each list, mapping and set once, the
+    first time it meets it, and a tuple's each time, so a caller that stops at an item reads no
+    further, and a value nested deeper than Python's stack cannot overflow the walk.
+    """
+    seen = set[int]()
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
+            identity = id(cast("object", item))
+            if identity in seen:
+                yield item, isinstance(item, (collections.abc.Mapping, list))
+                continue
+            seen.add(identity)
+        yield item, False
+        if isinstance(item, collections.abc.Mapping):
+            mapping = cast("collections.abc.Mapping[object, object]", item)
+            pending += mapping.keys()
+            pending += mapping.values()
+        elif isinstance(item, (list, tuple, collections.abc.Set)):
+            pending += cast("collections.abc.Iterable[object]", item)
+
+
+def remote_name_placeholder(position: int | None) -> str:
+    """The text a hidden remote name shows: ``***``, or ``***:<n>`` with its file position."""
+    return "***" if position is None else f"***:{position}"
+
+
+def redact_remote_name(name: object, *, position: int | None = None) -> str:
+    """Hide an unsafe remote name, using its file position only for raw inspection. A name YAML
+    read as something other than text is shown as its text through
+    ``config_scalar_for_display``, so an anchored boolean in it shows as the unanchored one."""
+    text = str(config_scalar_for_display(name))
+    if "@" in text or ":" in text or "/" in text or CONTROL_CHARACTER.search(text):
+        return remote_name_placeholder(position)
+    return text
+
+
+def remote_value_kind(value: object) -> str:
+    """Describe a refused remote value without showing or parsing its contents: an anchored
+    boolean by its meaning (``_boolean_for_display``), any other value by its own class."""
+    match _boolean_for_display(value):
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a float"
+        case list():
+            return "a list"
+        case dict():
+            return "a mapping"
+        case collections.abc.Set():
+            return "a set"
+        case ruamel.yaml.comments.TaggedScalar():
+            return "a tagged value"
+        case _:
+            return f"a value of type {type(value).__name__}"
+
+
+def escape_control(text: str, *, keep_newlines: bool = False) -> str:
+    r"""Write each control character in ``text`` as visible text.
+
+    A code point below 0x100 is written ``\xNN`` and any other ``\uNNNN`` (``\u202e``). Covers
+    every C0 control (tab and newline included, so one value stays on one line), DEL, every C1
+    control and the 11 characters that reorder or break a line (``CONTROL_CHARACTER``), so a
+    value read from a file cannot move the cursor, restyle the terminal or rearrange its line.
+    ``keep_newlines`` keeps each newline, for a whole message whose own line breaks are its
+    layout; every other control character, the line and paragraph separators included, is still
+    escaped.
+    """
+    if keep_newlines:
+        return CONTROL_CHARACTER.sub(_escape_but_newline, text)
+    return CONTROL_CHARACTER.sub(_escape, text)
+
+
+def _escape(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def _escape_but_newline(match: re.Match[str]) -> str:
+    return "\n" if match.group() == "\n" else _escape(match)
 
 
 def safe_message(text: str) -> str:
@@ -70,27 +320,36 @@ def safe_message(text: str) -> str:
 
 
 def escape_markup(text: str) -> str:
-    """``text`` ready for a Rich or Textual renderable: controls escaped, then markup escaped.
+    """Escape controls and Rich markup for older pivot-tui releases.
 
-    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from a renderable, so ESC, DEL and
-    the C1 controls would otherwise reach the terminal; Rich's markup escape covers only
-    markup. One value stays on one line, as in plain text output.
+    For literal styled values, use ``rich_text`` with Rich and ``pivot_tui.markup.content``
+    with Textual templates. Use plain text where markup is disabled.
+    This escape keeps its output for older pivot-tui releases that still call it.
 
-    The markup escape is ``rich_patterns.escape``. Importing ``rich_patterns`` first puts its
-    linear patterns in Rich's place (see that module). It imports Rich, so it is imported here
-    and not with this module: ``path_policy`` and every worker import this module, and need no
-    Rich.
+    Importing ``rich_patterns`` installs its linear patterns in Rich. It stays lazy because
+    every worker imports this module without needing Rich.
     """
     from pivot import rich_patterns
 
     return rich_patterns.escape(escape_control(text))
 
 
+def rich_text(text: str, style: str = "") -> rich.text.Text:
+    """Escape controls and build styled Rich text without parsing markup or emoji codes.
+
+    Rich strips only five C0 codes (BEL, BS, VT, FF, CR) from text, not ESC, DEL, C1 or line-layout
+    controls. Escape controls before building the text so those codes cannot reach the terminal.
+    """
+    from pivot import rich_patterns
+
+    return rich_patterns.literal_text(escape_control(text), style)
+
+
 def to_json(
     value: object,
     *,
     indent: int | None = None,
-    default: Callable[[object], object] | None = None,
+    default: collections.abc.Callable[[object], object] | None = None,
     sort_keys: bool = False,
 ) -> str:
     """Encode ``value`` as one RFC 8259 JSON text.
@@ -112,7 +371,9 @@ def to_json(
     )
 
 
-def _finite_default(default: Callable[[object], object]) -> Callable[[object], object]:
+def _finite_default(
+    default: collections.abc.Callable[[object], object],
+) -> collections.abc.Callable[[object], object]:
     return lambda obj: _finite(default(obj))
 
 

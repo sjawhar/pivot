@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from pivot.cli.status import Explained
     from pivot.executor.core import MissingTrackedFiles
     from pivot.registry import PipelineLike, RegistryStageInfo
+    from pivot.remote.run_cache import RemoteRef
+    from pivot.status import WalkResult
     from pivot.types import ArtifactRef, StageExplanation
 
 _logger = logging.getLogger(__name__)
@@ -241,13 +243,14 @@ def _explain_rows(
     return sorted(rows, key=lambda row: kinds.index(row.kind))
 
 
-def explanations(
+def explanations(  # noqa: PLR0913 - the run's options, each shown as the run takes it
     stages_list: list[str] | None,
     *,
     force: bool,
     no_commit: bool,
     allow_uncached_incremental: bool,
     checkout_missing: bool,
+    remote: RemoteRef | None = None,
 ) -> Explained:
     """What ``pivot repro --all --keep-going`` of ``stages_list`` would do, for ``--dry-run``
     and ``--explain``: the stage explanations, a row for each mapped stage that does not expand
@@ -273,6 +276,8 @@ def explanations(
     left-out stage changes no orphan the run would remove (``cli_helpers.removing_stages`` over
     the stages the run keeps). With ``checkout_missing``, a notice on stderr names each
     mapped stage shown as not yet expanded that the run may expand (``_log_restore_limits``).
+    With ``remote`` (``--remote-run-cache``), the run-cache walk on it decides each stage, the
+    mapped stages' producers included (``status.walk_run_cache``), as for any other mode.
     """
     from pivot import status as status_mod
     from pivot.cli import status as status_cli
@@ -286,18 +291,31 @@ def explanations(
     pipeline = cli_helpers.get_pipeline()
     # Each stage of the producers' execution order that is not current
     not_current = set[str]()
-    result, known = cli_helpers.expand_mapped_stages(
+    checks = expansion.InstanceChecks(
+        wanted=plan.wanted,
+        missing_tracked=plan.found.missing,
+        allow_uncached_incremental=allow_uncached_incremental,
         force=force,
-        restorable=plan.found.restorable,
-        checks=expansion.InstanceChecks(
-            wanted=plan.wanted,
-            missing_tracked=plan.found.missing,
-            allow_uncached_incremental=allow_uncached_incremental,
-            force=force,
-        ),
-        no_commit=no_commit,
-        not_current=not_current,
     )
+    walked: WalkResult | None = None
+    if remote is None:
+        result, known = cli_helpers.expand_mapped_stages(
+            force=force,
+            restorable=plan.found.restorable,
+            checks=checks,
+            no_commit=no_commit,
+            not_current=not_current,
+        )
+    else:
+        result, walked = cli_helpers.expand_mapped_stages_walked(
+            remote,
+            force=force,
+            restorable=plan.found.restorable,
+            checks=checks,
+            no_commit=no_commit,
+            not_current=not_current,
+        )
+        known = walked.explanations
     kept = expansion.without_templates(result, plan.left_out)
     # The run's own execution order for its targets, which the orphans it removes and the
     # stages shown for its targets both follow
@@ -332,8 +350,10 @@ def explanations(
         pipeline=pipeline,
         force=force,
         graph=graph,
-        known=known,
+        known=None if walked is not None else known,
         restorable=plan.found.restorable,
+        remote=remote,
+        walked=walked,
     )
     rows = _explain_rows(kept, shown_templates, pipeline)
     _log_restore_limits(

@@ -43,12 +43,17 @@ The key behaviors:
 
 1. **First dispatch** - The run's first submission starts the run's resource width
    (`Scheduler.resource_width`), capped by the Engine's limit. After it, `core.submit()` sets
-   loky's private `_max_workers` to the number of submitted, unfinished stages, or to a
-   parent's direct consumer wave. The Engine records each direct consumer wave's half-timeout
-   deadline, and its existing 100 ms execution loop services those deadlines, so a parent
-   costs no thread. Once a deadline passes, the loop sends a barrier-coordinated ping to each
-   idle pre-started worker. When the parent resolves or fails, or the run ends, the pings stop
-   and the Engine cancels the queued ping futures. Those workers then follow the normal timeout.
+   loky's private `_max_workers` to the number of pending stages, the one it submits included,
+   or to a parent's direct consumer wave. Pending stages are the records loky still holds in
+   `_pending_work_items`, except keep-alive ping records, which it leaves out by their callable
+   (`_WorkItem.fn is core.keepalive_ping`) for as long as loky holds them: also a ping whose
+   future the pool dropped at a consumer release, or when it stopped every ping at a run's end,
+   and that loky still holds in the next run. The Engine records each direct consumer wave's
+   half-timeout deadline, and its existing 100 ms execution loop services those deadlines, so a
+   parent costs no thread. Once a deadline passes, the loop sends a barrier-coordinated ping to
+   each idle pre-started worker. When the parent resolves or fails, or the run ends, the pings
+   stop and the Engine cancels the queued ping futures. Those workers then follow the normal
+   timeout.
 2. **Later dispatches** - An existing idle worker takes the stage. A new worker starts when
    every live worker already has work, or for the direct consumer wave of the parent that the
    Engine dispatches.
@@ -66,7 +71,9 @@ finds the reusable executor in the legacy `_executor` singleton (3.5.6, 3.6) or 
 `_executor_storage`; an unknown layout raises an error naming the installed Loky version. The
 fresh-wheel test installs 3.5.6, 3.6.0 and 3.7.0 and checks the worker count and idle exit for
 each. An upgrade must recheck reusable-executor lookup plus `_max_workers` and
-`_pending_work_items` submission accounting; an upstream change can reintroduce refill churn.
+`_pending_work_items` submission accounting, including that `_WorkItem.fn` holds the submitted
+callable itself, by which submission sizing leaves keep-alive pings out; an upstream change can
+reintroduce refill churn or count pings as stage work.
 
 loky fixes an executor's call queue when it creates the executor: `queue_size` is
 2 × max(cpu, width) + 1. It refuses to reuse an executor whose queue is smaller than the
