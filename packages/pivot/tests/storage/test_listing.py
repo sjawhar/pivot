@@ -399,9 +399,8 @@ class _Expected(NamedTuple):
     """A row's outcome under one ``OnStale`` mode."""
 
     outcome: _Outcome
-    warnings: tuple[object, ...] = ()
-    """Each WARNING record's message, in order: a text with the fields of ``_helper_fields``,
-    or ``mock.ANY`` for one whose words the row does not spell."""
+    warnings: tuple[str, ...] = ()
+    """Each WARNING record's message, in order: a text with the fields of ``_helper_fields``."""
 
 
 class _ReadRow(NamedTuple):
@@ -438,7 +437,7 @@ def _helper_refused_row(
 
 
 def _helper_passed_over_row(
-    name: str, build: _Build, message: str, warning: object, *, locked: bool = False
+    name: str, build: _Build, message: str, warning: str, *, locked: bool = False
 ) -> _ReadRow:
     """A row whose committed entry is passed over for the cache's good copy: with ``warning``
     under ``WARN``, without a word under ``QUIET``, and refused with ``message`` under
@@ -502,11 +501,6 @@ def _helper_fields(tmp_path: pathlib.Path, layout: _Layout) -> dict[str, str]:
         "in_the_way": _IN_THE_WAY,
         "remedy": exceptions.CorruptListingError.REMEDY,
     }
-
-
-def _helper_fill(text: object, fields: dict[str, str]) -> object:
-    """``text`` with ``fields`` filled in; ``mock.ANY`` stays as it is."""
-    return text.format(**fields) if isinstance(text, str) else text
 
 
 def _helper_fail_at(
@@ -939,8 +933,12 @@ _READ_ROWS = [
     _helper_passed_over_row(
         "13-dir", _helper_directory, _DIRECTORY, _DIRECTORY + _TAKEN_FROM_THE_CACHE
     ),
-    # Its warning repeats row 11's words, which its REFUSE case pins: WARN counts the warning
-    _helper_passed_over_row("13-link", _helper_link_to_a_directory, _LINK_TO_DIRECTORY, mock.ANY),
+    _helper_passed_over_row(
+        "13-link",
+        _helper_link_to_a_directory,
+        _LINK_TO_DIRECTORY,
+        _LINK_TO_DIRECTORY + _TAKEN_FROM_THE_CACHE,
+    ),
     _helper_passed_over_row("13-loop", _helper_link_loop, _LOOP, _LOOP + _TAKEN_FROM_THE_CACHE),
     _helper_row(
         "14-directory",
@@ -1034,7 +1032,7 @@ def test_read_names_what_is_at_the_listing_path(
 
     assert outcome == expected.outcome._replace(message=expected.outcome.message.format(**fields))
     warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert warned == [_helper_fill(text, fields) for text in expected.warnings]
+    assert warned == [text.format(**fields) for text in expected.warnings]
 
 
 @pytest.mark.parametrize(
@@ -1073,15 +1071,11 @@ def test_read_bytes_if_matching_passes_over_an_entry_it_cannot_read(
 
 
 @pytest.mark.parametrize(
-    ("build", "message", "suggestion"),
+    ("build", "message"),
     [
-        pytest.param(_helper_link_to_a_directory, _LINK_TO_DIRECTORY, "", id="W1"),
-        # The tip after a refusal raised from rmdir's error is pinned by W1 and W2
+        pytest.param(_helper_link_to_a_directory, _LINK_TO_DIRECTORY, id="W1"),
         pytest.param(
-            _helper_link_to_a_directory_changed_since,
-            _DIRECTORY + " ({notdir})",
-            mock.ANY,
-            id="W1e",
+            _helper_link_to_a_directory_changed_since, _DIRECTORY + " ({notdir})", id="W1e"
         ),
     ],
 )
@@ -1090,12 +1084,12 @@ def test_write_refuses_a_symlink_to_a_directory_naming_the_link(
     mocker: MockerFixture,
     build: _Build,
     message: str,
-    suggestion: object,
 ) -> None:
     """Row W1: ``listing.write`` to a symlink to a directory refuses it with row 11's text
     alone, raised from ``rmdir``'s error, so no tip follows, and touches neither the link nor
     the directory. W1e: when ``os.readlink`` fails, the entry having changed since, it gives the
-    directory text with ``rmdir``'s reason, as W2."""
+    directory text with ``rmdir``'s reason, as W2, raised from that error too, so no tip
+    follows."""
     layout = build(tmp_path, mocker)
     before = _helper_entries_under(tmp_path)
 
@@ -1105,7 +1099,7 @@ def test_write_refuses_a_symlink_to_a_directory_naming_the_link(
     assert type(info.value) is exceptions.CorruptListingError
     assert str(info.value) == message.format(**_helper_fields(tmp_path, layout))
     assert type(info.value.__cause__) is NotADirectoryError, "raised from rmdir's error"
-    assert info.value.get_suggestion() == suggestion
+    assert info.value.get_suggestion() == ""
     assert _helper_entries_under(tmp_path) == before, "the link and its directory are untouched"
 
 

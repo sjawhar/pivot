@@ -198,25 +198,17 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         if members is None:
             # None, the cache's object, for a producer a row resolved: what its restore reads
             committed: pathlib.Path | None = None
+            recorded_by = listing.RUN_CACHE_ROW_RECORDS
             if walked is None:
                 committed = listing.output_listing_path(
                     lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
                     directory,
                 )
+                recorded_by = listing.LOCK_OR_PVT_RECORDS
                 producer_lock = locks.get(directory.producer)
                 if producer_lock is not None:
                     committed = lock.committed_listing(producer_lock, committed)
-            found = _read_listing(
-                committed,
-                record,
-                cache_dir,
-                read,
-                recorded_by=(
-                    listing.RUN_CACHE_ROW_RECORDS
-                    if walked is not None
-                    else listing.LOCK_OR_PVT_RECORDS
-                ),
-            )
+            found = _read_listing(committed, record, cache_dir, read, recorded_by=recorded_by)
             if isinstance(found, exceptions.ListingMissingError):
                 continue
             if isinstance(found, exceptions.CorruptListingError):

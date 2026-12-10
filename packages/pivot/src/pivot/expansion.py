@@ -574,14 +574,13 @@ def _source_keys(
     producer the walk resolved from a row, its lock's for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
+    recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
     try:
         if record is not None and walked is not None:
             members = (
                 walked.members
                 if walked.members is not None
-                else listing.read(
-                    None, record, cache_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS
-                )
+                else listing.read(None, record, cache_dir, recorded_by=recorded_by)
             )
             return _SourceKeys(keys_of(members), None)
         return _SourceKeys(
@@ -610,17 +609,7 @@ def _source_keys(
             return _SourceKeys(e, None)
         members = None if record is None or fetched is None else fetched.get(record["hash"])
         if members is None:
-            return _SourceKeys(
-                e,
-                None
-                if record is None
-                else MissingListing(
-                    record,
-                    listing.RUN_CACHE_ROW_RECORDS
-                    if walked is not None
-                    else listing.LOCK_OR_PVT_RECORDS,
-                ),
-            )
+            return _SourceKeys(e, None if record is None else MissingListing(record, recorded_by))
         try:
             return _SourceKeys(keys_of(members), None)
         except exceptions.PipelineConfigError as error:
