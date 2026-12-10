@@ -11,11 +11,12 @@ import time
 import typing
 from dataclasses import dataclass, field
 
+import anyio.to_thread
 import xxhash
 
-from pivot import loaded_source
+from pivot import discovery, loaded_source
+from pivot.executor import admission, worker
 from pivot.executor import core as executor_core
-from pivot.executor import worker
 
 _T = typing.TypeVar("_T")
 
@@ -47,6 +48,7 @@ def _file_stamp(path: str) -> _FileStamp | None:
 if typing.TYPE_CHECKING:
     import concurrent.futures
     import multiprocessing as mp
+    from collections.abc import Collection
     from multiprocessing.managers import SyncManager
 
     import loky
@@ -83,16 +85,30 @@ class WorkerPool:
     # `loaded_source.token()` when this pool's workers were started: they hold those digests.
     _sources_token: str | None = None
 
-    def start(
+    async def start(
         self,
         *,
         max_workers: int,
+        loader_modules: Collection[str],
         idle_timeout_s: float | None = None,
         track_remote_unreachable: bool = False,
     ) -> None:
-        """Start a run without shrinking workers warmed by earlier runs."""
+        """Start a run without shrinking workers warmed by earlier runs.
+
+        The children's environment is prepared first, so the check of what they import
+        measures them in the environment they start in. That check, which can wait for probe
+        interpreters, runs on a worker thread, so the caller's event loop goes on. The executor
+        is acquired after it on the caller's thread: loky 3.7 keeps one per thread.
+        """
         if self._in_run:
             return
+        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
+        await anyio.to_thread.run_sync(
+            admission.refuse_hidden_dependencies,
+            discovery.import_session_root(),
+            loader_modules,
+            executor_core.POOL_CHILDREN,
+        )
         self._max_workers = max(self._max_workers, max_workers)
         executor = self._executor
         fresh_workers = True
@@ -129,13 +145,18 @@ class WorkerPool:
         self._accepting = True
         self._in_run = True
 
-    def restart(self, *, max_workers: int) -> None:
+    def restart(self, *, max_workers: int, loader_modules: Collection[str]) -> None:
         """Replace every worker before a reload starts its next run.
 
         ``max_workers`` is the reloaded run's width; that many fresh workers start together.
         If starting them fails, the pool holds no executor and the next ``start()`` creates
-        one, as on first use.
+        one, as on first use. The children's environment is prepared before the check of what
+        they import, as in ``start()``.
         """
+        executor_core._ensure_deterministic_environment()  # pyright: ignore[reportPrivateUsage] - the executor's own rule for its children's environment, applied before the check
+        admission.refuse_hidden_dependencies(
+            discovery.import_session_root(), loader_modules, executor_core.POOL_CHILDREN
+        )
         self._max_workers = max(self._max_workers, max_workers)
         self._executor = self._replace_executor(self._idle_timeout_s, warm_workers=max_workers)
         self._sources_token = loaded_source.token()

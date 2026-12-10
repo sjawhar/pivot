@@ -15,7 +15,7 @@ import pickle
 import shutil
 import tempfile
 import warnings
-from typing import IO, TYPE_CHECKING, Any, Literal, cast, override
+from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, cast, override
 
 import yaml
 
@@ -103,6 +103,9 @@ class Reader[R](abc.ABC):
     Readers are immutable, picklable, and their code is fingerprinted.
     """
 
+    imports_on_load: ClassVar[frozenset[str]] = frozenset()
+    imports_on_save: ClassVar[frozenset[str]] = frozenset()
+
     @abc.abstractmethod
     def load(self, path: pathlib.Path) -> R:
         """Load data from file path."""
@@ -116,6 +119,9 @@ class Writer[W](abc.ABC):
     Use for outputs where you only need to write, not read.
     Writers are immutable, picklable, and their code is fingerprinted.
     """
+
+    imports_on_load: ClassVar[frozenset[str]] = frozenset()
+    imports_on_save: ClassVar[frozenset[str]] = frozenset()
 
     @abc.abstractmethod
     def save(self, data: W, path: pathlib.Path) -> None:
@@ -154,6 +160,9 @@ class CSV[T](Loader[T, T]):
     Generic type parameter indicates the DataFrame type for type checking.
     Always returns pandas.DataFrame at runtime.
     """
+
+    imports_on_load: ClassVar[frozenset[str]] = frozenset({"pandas"})
+    imports_on_save: ClassVar[frozenset[str]] = frozenset({"pandas"})
 
     index_col: int | str | list[int | str] | None = None
     sep: str = ","
@@ -226,6 +235,8 @@ class YAML[T](Loader[T, T]):
         empty_factory: Callable returning the first-run value for an incremental output.
             Defaults to dict. Use list for list types: YAML(empty_factory=list).
     """
+
+    imports_on_save: ClassVar[frozenset[str]] = frozenset({"pandas", "numpy"})
 
     empty_factory: Callable[[], T] = dict  # pyright: ignore[reportAssignmentType] - dict is default
 
@@ -676,6 +687,9 @@ class DataFrameJSONL(Loader["pandas.DataFrame", "pandas.DataFrame"]):
     temp file + rename.
     """
 
+    imports_on_load: ClassVar[frozenset[str]] = frozenset({"pandas"})
+    imports_on_save: ClassVar[frozenset[str]] = frozenset({"pandas", "numpy"})
+
     @override
     def load(self, path: pathlib.Path, *, max_rows: int | None = None) -> pandas.DataFrame:
         """Load all rows, or at most ``max_rows`` data records after the metadata header."""
@@ -901,6 +915,8 @@ class MatplotlibFigure(Writer["Figure"]):
     This is a Writer (not Loader) because images cannot be loaded back as Figures.
     To read images, use a separate Reader like PathOnly() and load manually.
     """
+
+    imports_on_save: ClassVar[frozenset[str]] = frozenset({"matplotlib.pyplot"})
 
     dpi: int = 150
     bbox_inches: Literal["tight"] | None = "tight"
