@@ -10,9 +10,8 @@ uploads: ``bulk_exists`` (one batch question), the per-object existence request
 (``S3Remote._list_names``, ``GCSRemote._iter_keys``). A listing of ``<prefix>files/<two hex>/``
 is a batch's; one of ``<prefix>files/`` is the whole listing `pivot status --remote` reads.
 
-A test marked "Red" states a rule the old code broke. A test marked "Kept" states what the old
-code did too, and names the wrong code that makes it fail; each such wrong code is a temporary
-edit for one run.
+A test that names wrong code (M-IDX and the like) fails under it; each such wrong code is a
+temporary edit for one run, not code of the repository.
 """
 
 from __future__ import annotations
@@ -382,9 +381,7 @@ def test_an_indexed_object_the_remote_holds_is_asked_for_and_skipped(
     expected: _After,
 ) -> None:
     """The index lists data.txt's object and the remote holds it: the push asks the remote, in
-    one batch, and skips it; its entry stays. The dry run asks the same and writes nothing.
-
-    Red: the old rule skipped an object the index lists without asking the remote."""
+    one batch, and skips it; its entry stays. The dry run asks the same and writes nothing."""
     asked, after = _push_one_object(
         runner, tmp_path, mocker, remote, args, cached=[_DATA], held=[_DATA], indexed=[_HASH]
     )
@@ -411,9 +408,7 @@ def test_an_indexed_object_the_remote_lost_is_sent_from_the_cache(
     expected: _After,
 ) -> None:
     """The index lists data.txt's object, the remote lost it and the cache holds it: the push
-    asks the remote and sends it again; the index lists it after. The dry run would send it.
-
-    Red: the old rule skipped an object the index lists, so the remote never got it back."""
+    asks the remote and sends it again; the index lists it after. The dry run would send it."""
     asked, after = _push_one_object(
         runner, tmp_path, mocker, remote, args, cached=[_DATA], held=[], indexed=[_HASH]
     )
@@ -446,9 +441,7 @@ def test_an_indexed_object_neither_holds_fails_the_push_naming_it(
     expected: _After,
 ) -> None:
     """The index lists data.txt's object, and neither the remote nor the cache holds it: the
-    push fails naming it and drops its entry. The dry run fails the same, writing nothing.
-
-    Red: the old rule skipped an object the index lists and reported the push a success."""
+    push fails naming it and drops its entry. The dry run fails the same, writing nothing."""
     asked, after = _push_one_object(
         runner, tmp_path, mocker, remote, args, cached=[], held=[], indexed=[_HASH]
     )
@@ -477,7 +470,7 @@ def test_an_unindexed_object_the_remote_holds_is_skipped_and_indexed(
     """The index does not list data.txt's object and the remote holds it: the push asks, skips
     it and indexes it. The dry run asks the same and writes nothing.
 
-    Kept: the push and the dry run fail under M-IDX, where ``_plan_push`` takes
+    The push and the dry run fail under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing (the dry run
     reads the index the same way). The push fails under M-HELD, where ``_push_objects`` drops its
     ``remote_hashes_add(remote_name, on_remote - indexed)``."""
@@ -509,7 +502,7 @@ def test_an_unindexed_object_the_remote_lacks_is_sent_and_indexed(
     """The index does not list data.txt's object, the remote lacks it and the cache holds it:
     the push sends it and indexes it. The dry run would send it, and writes nothing.
 
-    Kept: the push and the dry run fail under M-IDX, where ``_plan_push`` takes
+    The push and the dry run fail under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing (the dry run
     reads the index the same way). The push fails under M-SENT, where ``_push_objects`` drops the
     ``remote_hashes_add`` of the hashes it sent."""
@@ -547,7 +540,7 @@ def test_an_unindexed_object_neither_holds_fails_the_push_naming_it(
     """The index does not list data.txt's object, and neither the remote nor the cache holds
     it: the push fails naming it and indexes nothing. The dry run fails the same.
 
-    Kept: the push and the dry run fail under M-IDX, where ``_plan_push`` takes
+    The push and the dry run fail under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing (the dry run
     reads the index the same way). Both fail under M-UNAV, where ``_plan_push`` counts each
     unavailable hash as on the remote."""
@@ -572,7 +565,7 @@ def test_a_push_of_no_object_asks_the_remote_nothing(
     """An untargeted push of an empty cache pushes nothing, asks the remote nothing, and
     records no URL for origin. Its dry run does the same.
 
-    Kept: the push fails under M-EMPTY, where ``_push_objects`` calls
+    The push fails under M-EMPTY, where ``_push_objects`` calls
     ``await remote.list_hashes()`` before its check for no objects; the dry run fails under the
     same call made by ``push_dry_run`` before its own check."""
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
@@ -645,13 +638,10 @@ def test_the_confirmation_lists_from_fifty_objects(
     existence request. It skips them all and the index lists them all after; the dry run asks
     the same and writes nothing.
 
-    With the index listing none: kept. It fails under M-IDX, where ``_plan_push`` takes
+    With the index listing none, it fails under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing. The 49
     row fails under M-49, which sets ``batch.BULK_EXISTS_LIST_THRESHOLD = 49``. The 50 and 51
-    rows fail under M-52, which sets ``batch.BULK_EXISTS_LIST_THRESHOLD = 52``.
-
-    With the index listing the first half: red. The old rule asked only about the objects the
-    index does not list, so its requests followed the other half's size."""
+    rows fail under M-52, which sets ``batch.BULK_EXISTS_LIST_THRESHOLD = 52``."""
     _hold(remote, contents, tmp_path / "sources")
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _project(root, remote)
@@ -696,7 +686,7 @@ def test_a_listing_stops_once_it_has_found_every_object(
     every cache object of the prefix. An untargeted push lists each prefix once and stops
     before that key; it skips all 50. Its dry run lists the same, writing nothing.
 
-    Kept: fails under M-STOP, which deletes the ``break`` in ``batch._exists_via_list``."""
+    It fails under M-STOP, which deletes the ``break`` in ``batch._exists_via_list``."""
     _hold(remote, _FIFTY, tmp_path / "sources")
     _put_strays(remote, sorted({hash_[:2] for hash_ in _FIFTY_HASHES}))
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
@@ -739,13 +729,10 @@ def test_a_failed_confirmation_fails_the_push_and_changes_nothing(
     an untargeted push fails naming the cause, sends nothing and changes no index entry. Its
     dry run fails the same.
 
-    With the index listing none: kept. It fails under M-IDX, where ``_plan_push`` takes
+    With the index listing none, it fails under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing. It fails
     under M-SWALLOW, where ``_plan_push`` takes a returned ``RemoteError`` as "the remote lacks
-    every hash".
-
-    With the index listing all: red. The old rule skipped every indexed object without asking,
-    so the push reported a success while the remote could not answer."""
+    every hash"."""
     backend = _backend(remote)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _project(root, remote)
@@ -811,7 +798,7 @@ def test_a_push_clears_an_index_recorded_for_another_url_first(
     records the remote's URL, then asks and sends the object; only its entry is listed after.
     The dry run would send it, and leaves the URL and both entries as they were.
 
-    Kept: the push fails under M-URL, where ``_push_objects`` skips ``check_remote_url``, and
+    The push fails under M-URL, where ``_push_objects`` skips ``check_remote_url``, and
     under M-IDX, where ``_plan_push`` takes ``absent = sorted(hashes - indexed)`` from the index
     and asks the remote nothing. The dry run fails under M-DRYIDX, where it skips each hash the
     index lists, whatever URL the index records."""
@@ -844,10 +831,7 @@ def test_a_failed_upload_leaves_no_index_entry(
     """The remote lacks data.txt's object, which the cache holds, and its upload fails: the push
     fails naming the upload's error, and the index lists no entry for the object.
 
-    Indexed: red. The old rule skipped the object the index lists, so nothing was uploaded and
-    the stale entry stayed.
-
-    Not indexed: kept. It fails under M-SENT-ALL, where ``_push_objects`` adds every uploaded
+    Not indexed, it fails under M-SENT-ALL, where ``_push_objects`` adds every uploaded
     hash to the index, the failed ones too."""
     backend = _backend(remote)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
@@ -875,10 +859,7 @@ def test_a_push_whose_upload_cannot_start_keeps_what_the_remote_answered(
     """The cache holds three objects; the remote holds the first and the third; the index lists
     the first and the second. The backend's ``upload_batch`` cannot start: the push fails naming
     the cause, and the index lists what the remote answered it holds, the first and the third,
-    and not the second.
-
-    Red: the old rule skipped the second without asking, so it never tried the upload, and the
-    index kept listing an object the remote lost."""
+    and not the second."""
     first, second, third = (b"the first object\n", b"the second object\n", b"the third object\n")
     _hold(remote, [first, third], tmp_path / "sources")
     backend = _backend(remote)
@@ -924,10 +905,7 @@ def test_the_plain_push_and_the_row_push_ask_one_absent_function(
 ) -> None:
     """An untargeted push of one cached object asks ``batch.absent`` once, about that object;
     a row push of it (``run_cache.push_row``, a stage with no row) asks it once more, about the
-    same object, and reports ``no_row``.
-
-    Red: the old plain push asked ``remote.bulk_exists`` itself, beside the row push's own
-    function, so the two pushes had two rules for which objects the remote lacks."""
+    same object, and reports ``no_row``."""
     absent = mocker.spy(batch, "absent")
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _project(root, remote)
@@ -1022,7 +1000,7 @@ def test_status_counts_an_indexed_listed_object_on_the_remote(
     """The index lists data.txt's object and the listing holds it: status counts nothing to
     push, from one whole listing, and the entry stays. A push of a fresh project sends nothing.
 
-    Kept: fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
+    It fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
     nothing. Fails under M-S1, where ``compare_status`` removes every indexed entry."""
     _hold(remote, [_DATA], tmp_path / "sources")
 
@@ -1042,10 +1020,7 @@ def test_status_counts_an_indexed_object_the_listing_lacks(
     """The index lists data.txt's object, which the listing lacks, and two objects the cache
     lacks: one the listing holds, one it lacks. Status counts data.txt's object to push, from
     one whole listing; the index then lists the listed object alone. A push of a fresh project
-    sends the one object.
-
-    Red: the old rule counted an indexed object on the remote whatever the listing said, and
-    left each entry the listing lacks in the index."""
+    sends the one object."""
     _hold(remote, [_KEPT], tmp_path / "sources")
     indexed = [_HASH, _KEPT_HASH, _GONE_HASH]
 
@@ -1066,7 +1041,7 @@ def test_status_indexes_a_listed_object(
     nothing to push, from one whole listing, and indexes the object. A push of a fresh project
     sends nothing.
 
-    Kept: fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
+    It fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
     nothing. Fails under M-S3, where ``compare_status`` adds nothing to the index."""
     _hold(remote, [_DATA], tmp_path / "sources")
 
@@ -1086,7 +1061,7 @@ def test_status_fails_with_the_remote_error_when_the_listing_fails(
     """The index lists data.txt's object and the remote's listing fails: status fails with the
     remote's error and leaves the index as it was.
 
-    Kept: fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
+    It fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
     nothing. Fails under M-S4, where ``compare_status`` removes the indexed entries before it
     lists."""
     backend = _backend(remote)
@@ -1126,7 +1101,7 @@ def test_status_counts_an_unindexed_unlisted_object_to_push(
     """The index does not list data.txt's object and the listing lacks it: status counts it to
     push, from one whole listing, and indexes nothing. A push of a fresh project sends it.
 
-    Kept: fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
+    It fails under M-IDX, where ``compare_status`` takes ``common = indexed`` and lists
     nothing."""
     status = _status_of_one_object(runner, tmp_path, mocker, remote, indexed=[], known=[_HASH])
     pushed = _fresh_push(runner, tmp_path, remote, indexed=[])
