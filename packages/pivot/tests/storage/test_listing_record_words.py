@@ -1,5 +1,3 @@
-"""Listing refusals name the run-cache row, lock or .pvt whose record they checked."""
-
 from __future__ import annotations
 
 import errno
@@ -39,7 +37,6 @@ if TYPE_CHECKING:
 # A run-cache row's listing, read as production reads it, forged in the cache
 # =============================================================================
 
-# Bytes no listing of the project hashes to
 _FORGED = b"forged listing bytes\n"
 
 
@@ -210,7 +207,6 @@ class _ForgingRemote:
         return results
 
 
-# The one file of each directory ``_helper_one_file_listing`` lists: ``hello``, 5 bytes
 _FILE_HASH = xxhash.xxh64(b"hello").hexdigest()
 
 

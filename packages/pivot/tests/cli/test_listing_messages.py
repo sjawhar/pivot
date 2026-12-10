@@ -1,11 +1,3 @@
-"""What the installed `pivot` prints after a tracked directory's or a stage's listing is refused,
-and whether the remedy it prints puts the project right when followed as written.
-
-Each test drives the installed binary (``helpers.run_pivot``) in a committed `git init` project
-that tracks ``data/d``; the listing's cache object is ``.pivot/cache/files/<h[:2]>/<h[2:]>``,
-``<h>`` the ``hash:`` of ``data/d.pvt``.
-"""
-
 from __future__ import annotations
 
 import errno
@@ -30,9 +22,7 @@ if TYPE_CHECKING:
 
 _TRACKED = "data/d"
 _LISTING = "data/d.pvt.listing"
-# Where a test puts data/d while a command runs without it
 _ASIDE = "d-aside"
-# Bytes no listing decodes from, and the hash they give
 _NOT_A_LISTING = b"not a listing\n"
 _NOT_A_LISTING_HASH = xxhash.xxh64(_NOT_A_LISTING).hexdigest()
 
@@ -45,7 +35,6 @@ _REMOVE_CACHE_COPY = "Remove the cache's copy"
 _KEEP_BOTH = "Keep both"
 _PULL_SENTENCE = "`pivot pull` fetches the cache's copy of a listing a remote holds. "
 
-# What `pivot checkout` prints on stdout after it leaves data/d missing
 _MISSING_D = (
     "Missing 1 file(s) from:",
     "  d",
@@ -53,7 +42,6 @@ _MISSING_D = (
     "Run 'pivot pull' to fetch from remote storage.",
 )
 
-# A stage with a directory output, `p/make`'s `tree`, beside the tracked directory
 _PIPELINE = """\
 import pathlib
 import tempfile
@@ -220,7 +208,7 @@ def _assert_listing_cached(project: _Project) -> None:
 
 
 # =============================================================================
-# No remedy after a cache object that cannot be read (Decision 10)
+# No remedy after a cache object that cannot be read
 # =============================================================================
 
 
@@ -416,7 +404,7 @@ def test_the_remedy_follows_a_corrupt_listing(
 
 
 # =============================================================================
-# Each listing remedy works as written (Decision 11)
+# Each listing remedy works as written
 # =============================================================================
 
 
@@ -640,7 +628,7 @@ def test_the_move_step_clears_a_dangling_listing_link(tmp_path: pathlib.Path) ->
 
 
 # =============================================================================
-# The record a refused listing names: a lock or `.pvt`, or a run-cache row (R4)
+# The record a refused listing names: a lock or `.pvt`, or a run-cache row
 # =============================================================================
 
 _STAGE_LISTING = ".pivot/stages/p/make=tree.listing"
@@ -650,15 +638,10 @@ _STAGE_LISTING = ".pivot/stages/p/make=tree.listing"
 _LOCK_OR_PVT_RECORDS = "its lock or .pvt records"
 _RUN_CACHE_ROW_RECORDS = "its run-cache row records"
 
-# `listing.store_object`'s refusal of the cache copy already at the hash of a listing that a
-# stage which ran publishes
 _STORE_REFUSAL = "{object}: its bytes hash to {other}, not to directory hash {record}"
 
-# Where an expected line holds a remedy: the text printed there runs to the end of its line and
-# is checked by its words (``_Refused.remedy``), as the implementer words it
 _REMEDY = "<remedy>"
 
-# The time a stage line gives a stage that ran (`  [1/1] ✓ p/make done 1.1s`)
 _RAN_FOR = re.compile(r"(?<= done )\d+\.\ds$")
 
 
@@ -760,9 +743,6 @@ def _row_restore(tmp_path: pathlib.Path) -> _Project:
     return _without_the_lock(project)
 
 
-# p/make's output holds one file, b.txt, of 5 bytes ("seed\n"); data/d holds a.txt, of 6 bytes.
-
-
 def _row_over_a_forged_object(tmp_path: pathlib.Path) -> _Project:
     """``_row_restore``, the cache copy of the row's listing holding bytes of another hash."""
     project = _row_restore(tmp_path)
@@ -860,10 +840,8 @@ def _assert_refused(tmp_path: pathlib.Path, case: _Refused) -> None:
     assert remedies and all(case.remedy(remedy) for remedy in remedies), remedies
 
 
-# A refusal of the cache copy of a listing whose bytes hash to another value, by its record
 _HASH_BY_ROW = f"{_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}. {_REMEDY}"
 _HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. {_REMEDY}"
-# A refusal of the listing beside p/make's lock for a count, then a size, it does not hold
 _LOCK_OVERCOUNT = (
     f"{{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but {_LOCK_OR_PVT_RECORDS} 2 files "
     + f"of 5 bytes. {_REMEDY}"

@@ -387,9 +387,6 @@ CheckedBytes = NewType("CheckedBytes", bytes)
 """Listing bytes known to hash to the directory hash they were read for (``check_hash``,
 ``check``, ``read_bytes``); only these reach ``decode_from`` and ``parse``."""
 
-# Who records the directory, as a refusal of a listing's hash, count or size names it: a stage
-# lock or a ``.pvt`` (every reader's default), or a run-cache row (its readers pass
-# ``recorded_by=RUN_CACHE_ROW_RECORDS``)
 LOCK_OR_PVT_RECORDS = "its lock or .pvt records"
 RUN_CACHE_ROW_RECORDS = "its run-cache row records"
 

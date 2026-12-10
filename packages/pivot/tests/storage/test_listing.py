@@ -338,13 +338,9 @@ def test_write_replaces_a_listing_atomically_and_leaves_identical_bytes_alone(
 
 _DATA = f"{_A} 1 - a.txt\n".encode()
 _RECORD = _helper_record(_DATA, size=1, nfiles=1)
-# What `_DATA` lists, spelled out rather than decoded
 _LISTED = listing.DirListing(files=_helper_files(("a.txt", _A, 1, False)), empty_dirs=[])
-# The bytes of a cache object overwritten since it was published: they hash to another value
 _JUNK = b"junk\n"
-# The words of an OSError that carries no strerror
 _WORDS = "the mount went away"
-# `storage.listing._DIRECTORY_IN_THE_WAY`, spelled here
 _IN_THE_WAY = (
     "a directory where pivot keeps a listing file; move anything in it aside and remove it "
     + "before anything else (a stage run refuses it, and `git checkout` deletes what it holds)"
@@ -355,7 +351,6 @@ _ROOT_READS_MODE_000 = pytest.mark.skipif(
 _REAL_READ_BYTES = pathlib.Path.read_bytes
 _REAL_READLINK = os.readlink
 
-# Each expected text, with the fields `_helper_fields` fills in
 _NEITHER = "No listing for directory {h}: neither {path} nor the cache object {h} exists"
 _DANGLING_NO_CACHE = (
     "No listing for directory {h}: {path} is a symlink whose target {target} does not exist"

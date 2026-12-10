@@ -1,7 +1,3 @@
-"""How the pre-flight's ``--checkout-missing`` restore of a missing tracked path ends, and the dry
-run's prediction of it (``executor.tracked_restore``): the outcome, the warning, and that a run
-outside leave-out mode still stops as in 0.10.4."""
-
 from __future__ import annotations
 
 import contextlib
