@@ -337,6 +337,8 @@ class Pickler(cloudpickle.Pickler):
     (``_make_class_once``), and sets its state in two steps where its dictionary reaches a
     subclass cloudpickle also sends by value (``_class_state_in_two_steps``)."""
 
+    _made_modules: dict[int, _MadeModuleRecord]
+
     def __init__(
         self,
         file: SupportsWrite[bytes],
@@ -348,7 +350,7 @@ class Pickler(cloudpickle.Pickler):
         # dictionary's id, beside the dictionary, which keeps that id from going to another
         # dictionary while the pickler lasts, as cloudpickle keys the namespace it makes for a
         # function's globals.
-        self._made_modules: dict[int, _MadeModuleRecord] = {}
+        self._made_modules = dict[int, _MadeModuleRecord]()
 
     @override
     def reducer_override(self, obj: object) -> object:
@@ -1305,13 +1307,13 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
     return module
 
 
-def _names_not_held(sent: dict[str, object], held: Container[str]) -> dict[str, object]:
+def _names_not_held(sent: dict[str, object], namespace: Container[str]) -> dict[str, object]:
     """The entries of ``sent``, what a load carries for its module version's namespace, whose names
-    are not in ``held``, that namespace itself, as each caller passes it. A load sets only these,
-    so a global that an earlier load added, or that a function has set since, as a pool's
-    initializer sets one its tasks read, keeps its value, as in an imported module, rather than
-    take the value the sender held."""
-    return {name: value for name, value in sent.items() if name not in held}
+    ``namespace``, the live namespace the load sets them in, lacks. A load sets only these, so a
+    global that an earlier load added, or that a function has set since, as a pool's initializer
+    sets one its tasks read, keeps its value, as in an imported module, rather than take the value
+    the sender held."""
+    return {name: value for name, value in sent.items() if name not in namespace}
 
 
 def _is_function_reduce(reduced: tuple[object, ...]) -> typing.TypeGuard[_FunctionReduce]:
@@ -1341,7 +1343,7 @@ def _make_function_in_namespace(
     (``_namespace_of_version``) in place of a new namespace, whoever sent the function, given the
     names of ``base_globals``, the module attributes cloudpickle sends with a function
     (``__package__``, ``__name__``, ``__path__``, ``__file__``), that it lacks
-    (``_names_not_held``, passed the live namespace as ``held``)."""
+    (``_names_not_held``)."""
     namespace = _namespace_of_version(version)
     namespace.update(_names_not_held(base_globals, namespace))
     return _MAKE_FUNCTION(code, namespace, name, argdefs, closure)
@@ -1349,8 +1351,7 @@ def _make_function_in_namespace(
 
 def _set_function_state(func: _stdlib_types.FunctionType, state: _FunctionState) -> None:
     """cloudpickle's ``_function_setstate`` for a function loaded into its module version's
-    namespace, given only the globals that namespace lacks (``_names_not_held``, passed the live
-    namespace as ``held``)."""
+    namespace, given only the globals that namespace lacks (``_names_not_held``)."""
     func_dict, slot_state = state
     sent = cast("dict[str, object]", slot_state["__globals__"])
     missing = _names_not_held(sent, func.__globals__)
@@ -1411,11 +1412,11 @@ def _module_contents(namespace: dict[str, object]) -> dict[str, object]:
 def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, object]) -> None:
     """The state setter of a module ``_reduce_module`` loads as its version's module: set on
     ``module`` each name of ``contents``, the sent module's, that its dictionary lacks as they are
-    set (``_names_not_held``, passed the live namespace as ``held``), as ``_set_function_state``
-    does, and ``__builtins__`` as cloudpickle's ``dynamic_subimport`` sets it. A name the
-    dictionary holds keeps its value: one that a pool's initializer set before the message, and
-    one that a function of the version loaded earlier in the message added, which carries the
-    module's value, as its sender holds the module and its functions on one dictionary."""
+    set (``_names_not_held``), as ``_set_function_state`` does, and ``__builtins__`` as
+    cloudpickle's ``dynamic_subimport`` sets it. A name the dictionary holds keeps its value: one
+    that a pool's initializer set before the message, and one that a function of the version loaded
+    earlier in the message added, which carries the module's value, as its sender holds the module
+    and its functions on one dictionary."""
     namespace = _MODULE_DICT(module)
     namespace.update(_names_not_held(contents, namespace))
     namespace["__builtins__"] = builtins.__dict__

@@ -459,8 +459,8 @@ def fork_initializer() -> str:
 
 # Row 39 again: the initializer sets an attribute of helpers.py through the module object, and
 # each task, a function of pipeline.py, reads it through that same module object, the job's copy
-# of helpers.py, which the child copied from the worker (row 11 below reads it through a function
-# of helpers.py)
+# of helpers.py, which the child copied from the worker (`fork_module_write_function_read` below
+# reads it through a function of helpers.py)
 @stage
 def fork_module_attribute() -> str:
     with concurrent.futures.ProcessPoolExecutor(

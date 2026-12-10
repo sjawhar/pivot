@@ -1550,12 +1550,8 @@ def _helper_held_module(
     the coordinator sends by value: pickled with ``executor_core.Pickler``, as loky sends a call
     (``_helper_sent_by_the_coordinator``), it is a module object that ``sys.modules`` does not
     hold, and the copy and its functions arrive on one dictionary, the copy's."""
-    module = _helper_imported_module(monkeypatch, source, name)
-    cloudpickle.register_pickle_by_value(module)
-    try:
+    with _helper_project_module(monkeypatch, source, name) as module:
         copy = _helper_sent_by_the_coordinator(module)
-    finally:
-        cloudpickle.unregister_pickle_by_value(module)
     monkeypatch.delitem(sys.modules, name)
     return copy
 
@@ -1986,12 +1982,8 @@ def _helper_job_function(monkeypatch: pytest.MonkeyPatch, name: str) -> Any:
     (``_helper_sent_by_the_coordinator``), its globals are the dictionary of the module made at
     load for its module's, on which a copy of that module sent in the same call would arrive too,
     and they hold only the globals its code reads."""
-    module = _helper_imported_module(monkeypatch, _JOB_GLOBALS, "wp_job")
-    cloudpickle.register_pickle_by_value(module)
-    try:
+    with _helper_project_module(monkeypatch, _JOB_GLOBALS, "wp_job") as module:
         return _helper_sent_by_the_coordinator(getattr(module, name))
-    finally:
-        cloudpickle.unregister_pickle_by_value(module)
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -3232,7 +3224,7 @@ def read_other():
 def _helper_reader_over(namespace: dict[str, object], name: str) -> types.FunctionType:
     """Function ``name`` of ``_READERS`` made over ``namespace`` as its globals, as a stage can build
     a function (``types.FunctionType``)."""
-    readers: dict[str, Any] = {}
+    readers = dict[str, Any]()
     exec(_READERS, readers)  # noqa: S102 - code made in the test
     return types.FunctionType(readers[name].__code__, namespace)
 

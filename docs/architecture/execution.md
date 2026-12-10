@@ -199,7 +199,10 @@ own, and those hold a module copy and its functions on one dictionary, as the wo
 Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
 `global` or through a module object, in a module the worker holds with the coordinator's record,
 reaches the tasks that read it, as a global of that module's functions or through the module
-object. Two limits remain, which Pivot accepts and leaves as they are:
+object.
+
+Two limits remain, in the worker and in a pool's child of each start method, which Pivot accepts
+and leaves as they are:
 
 1. A module without the coordinator's record, such as one made at run time, has no version. In
    a pool's `spawn`, `forkserver` or `fork` child, each load of one of its functions gets a
