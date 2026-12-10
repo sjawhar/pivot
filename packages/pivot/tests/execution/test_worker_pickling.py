@@ -23,12 +23,13 @@ inside what goes by value, at the character its sender had read to, as a copy wh
 splits its text as the file's own ``readline()`` does from its start and from that character; and
 a ``functools.partial`` inside what goes by value keeps its attributes. A function it sends with
 one version of its module's code loads, in a pool's child, into the one namespace that process
-keeps for that version, and a module it sends with that version loads as that namespace's module,
-with its own values over the stale ones its functions carry, whichever of them one message loads
-first. In a worker, while a job runs, the function loads into the globals of the job's own code
-of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
-and the module as the job's own copy of it, else into a namespace and as a module made for the
-job, and the job's end drops them.
+keeps for that version, and a module it sends with that version loads as that namespace's module.
+Each sets only the globals that namespace lacks, so a value set there before, as by a pool's
+initializer, stays, and the two read one value whichever of them one message loads first. In a
+worker, while a job runs, the function loads into the globals of the job's own code of that
+version, found in the stage info the coordinator sent (``executor.core._code_reached``), and the
+module as the job's own copy of it, else into a namespace and as a module made for the job, and
+the job's end drops them.
 Those tests run in this process and start no other.
 
 Unless a stop reached its stage, a job ends only once the process pools and child processes the
@@ -1545,12 +1546,14 @@ def _helper_send(
 def _helper_held_module(
     monkeypatch: pytest.MonkeyPatch, source: str, name: str
 ) -> types.ModuleType:
-    """A copy of module ``name`` run from ``source``, as cloudpickle hands a worker a module of
-    the root it sends by value: a module object that ``sys.modules`` does not hold."""
+    """A copy of module ``name`` run from ``source``, as a worker holds a module of the root that
+    the coordinator sends by value: pickled with ``executor_core.Pickler``, as loky sends a call
+    (``_helper_sent_by_the_coordinator``), it is a module object that ``sys.modules`` does not
+    hold, and the copy and its functions arrive on one dictionary, the copy's."""
     module = _helper_imported_module(monkeypatch, source, name)
     cloudpickle.register_pickle_by_value(module)
     try:
-        copy = pickle.loads(cloudpickle.dumps(module))
+        copy = _helper_sent_by_the_coordinator(module)
     finally:
         cloudpickle.unregister_pickle_by_value(module)
     monkeypatch.delitem(sys.modules, name)
@@ -1794,24 +1797,6 @@ def test_a_project_module_loads_as_the_one_module_of_its_version(
     assert get_model.__globals__ is first.__dict__, "its function should load into the module"
 
 
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_project_module_loads_with_its_own_values_over_its_functions_stale_globals(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A worker holds a copy of a project module and copies of its functions whose globals are
-    another dictionary, so a global the stage sets on the module leaves its functions' value of it
-    stale: the module loads with the value it holds, not the one its function carries, and the
-    function, loaded into the module's dictionary, reads it."""
-    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
-    vars(shared)["MODEL"] = 5
-    assert shared.get_model() == 0, "the function's globals should hold a stale value"
-
-    loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
-
-    assert loaded.MODEL == 5, "the module should load with its own value"
-    assert loaded.get_model() == 5, "its function should read the module's value"
-
-
 # A task that reads `wp_shared`'s model through the module's function, then through the module,
 # which its globals hold as `get_model` and `wp_shared`: cloudpickle pickles a function's globals
 # in the order its code names them, so the function loads first.
@@ -1825,12 +1810,14 @@ def task():
 def test_a_project_module_a_task_holds_after_its_function_loads_with_its_own_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A task whose globals hold a copy of a project module and a copy of its function, and whose
-    code names the function first, loads the function first, which adds its stale globals to the
-    module before the module loads: the module still loads with the value it holds, and both read
-    it."""
+    """A task whose globals hold a copy of a project module and a copy of its function, which
+    arrived on the module's dictionary, and whose code names the function first, loads the
+    function first, which adds the globals it carries, the module's values, to their version's
+    namespace before the module loads: the module then sets only the names that namespace lacks,
+    and both read the module's value."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     vars(shared)["MODEL"] = 5
+    assert shared.get_model() == 5, "the copy and its function should arrive on one dictionary"
     copies = _helper_held_copies(monkeypatch, _FUNCTION_FIRST_TASK, "wp_task")
     copies.update(get_model=shared.get_model, wp_shared=shared)
 
@@ -1843,12 +1830,14 @@ def test_a_project_module_a_task_holds_after_its_function_loads_with_its_own_val
 def test_a_project_module_sent_after_its_function_in_one_message_loads_with_its_own_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A copy of a project function and a copy of its module, sent in one message, as a pool sends
-    a task and its arguments, go by value as two objects that load one after the other, the
-    function first: the module still loads with the value it holds, over the stale one the
-    function added, and the function reads it."""
+    """A copy of a project function and a copy of its module, which arrived on one dictionary,
+    sent in one message, as a pool sends a task and its arguments, go by value as two objects
+    that load one after the other, the function first: the function adds the module's value it
+    carries to their version's namespace, the module then sets only the names that namespace
+    lacks, and both read the module's value."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     vars(shared)["MODEL"] = 5
+    assert shared.get_model() == 5, "the copy and its function should arrive on one dictionary"
 
     get_model, loaded = _helper_send(monkeypatch, (shared.get_model, shared), {"wp_shared": "v1"})
 
@@ -1992,13 +1981,15 @@ def get_both():
 
 
 def _helper_job_function(monkeypatch: pytest.MonkeyPatch, name: str) -> Any:
-    """A copy of function ``name`` of module ``wp_job`` run from ``_JOB_GLOBALS``, as cloudpickle
-    hands a worker a job's code: its globals are a new dictionary that holds only the globals its
-    code reads."""
+    """A copy of function ``name`` of module ``wp_job`` run from ``_JOB_GLOBALS``, as a worker
+    holds a job's code: pickled with ``executor_core.Pickler``, as loky sends a call
+    (``_helper_sent_by_the_coordinator``), its globals are the dictionary of the module made at
+    load for its module's, on which a copy of that module sent in the same call would arrive too,
+    and they hold only the globals its code reads."""
     module = _helper_imported_module(monkeypatch, _JOB_GLOBALS, "wp_job")
     cloudpickle.register_pickle_by_value(module)
     try:
-        return pickle.loads(cloudpickle.dumps(getattr(module, name)))
+        return _helper_sent_by_the_coordinator(getattr(module, name))
     finally:
         cloudpickle.unregister_pickle_by_value(module)
 

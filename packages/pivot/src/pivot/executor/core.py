@@ -5,7 +5,6 @@ import atexit
 import builtins
 import collections
 import contextlib
-import contextvars
 import functools
 import io
 import logging
@@ -771,10 +770,7 @@ def _forking_reducer_override(
         raise pickle.PicklingError(
             f"Can't send {obj!r} by value to another process: {error}"
         ) from error
-    # One dictionary per dump, kept on its pickler: pickle memoizes it, so every object the dump
-    # sends by value loads with the same new dictionary (``_HELD_BEFORE_MESSAGE``).
-    held_before = vars(pickler).setdefault("_pivot_held_before", {})
-    return _load_by_value, (held_before, data)
+    return _load_by_value, (data,)
 
 
 # A dispatch table, as typeshed declares ``pickle.Pickler.dispatch_table``: ``Any`` for the object
@@ -883,23 +879,6 @@ class _Reached(TypedDict):
 # separate unpickle, and nothing but the process links them, as nothing but ``sys.modules`` links
 # two imports of one module.
 _MODULES: Final = dict[_ModuleVersion, _stdlib_types.ModuleType]()
-
-# For the message ``_load_by_value`` loads (every object one ``ForkingPickler`` dump sent by
-# value, which share this record: ``_forking_reducer_override``), the names each namespace held
-# before the message first touched it (``_record_held_before``), by the namespace's id, beside the
-# namespace, which keeps that id from going to another dictionary while the record lasts; set
-# only while one of those objects loads. A message can load a function of a version before the
-# version's module, as cloudpickle pickles a function's globals in the order its code names them
-# and a pool sends a task and its arguments as separate objects, and the function adds to its
-# namespace the globals it carries that the namespace lacks (``_set_function_state``): in a worker
-# those are stale, as cloudpickle gave the module's copy and its functions' copies two
-# dictionaries. So a module's contents are set over each name its dictionary did not hold before
-# the message (``_set_module_contents``), whichever comes first, and a name it held before, such as
-# one a pool's initializer set, keeps its value. Each dictionary has its own entry, so a module
-# that loads inside another's load leaves the other's alone, and a function and a module of one
-# version that load into two dictionaries, as during a worker's job, each keep their own.
-type _HeldBefore = dict[int, tuple[dict[str, object], frozenset[str]]]
-_HELD_BEFORE_MESSAGE: Final = contextvars.ContextVar[_HeldBefore]("pivot_held_before_message")
 
 
 @final
@@ -1293,8 +1272,7 @@ def _namespace_of_version(version: _ModuleVersion) -> dict[str, object]:
     keeps nowhere; in any other process, such as a pool's child, the dictionary of the module it
     keeps for the version (``_kept_module``). A worker is a process that holds the coordinator's
     records (``loaded_source.is_worker``), which a pool's ``spawn`` or ``forkserver`` child does
-    not. Where the message being loaded touches the namespace for the first time, its names are
-    recorded first (``_record_held_before``)."""
+    not."""
     job = _job
     if job is not None:
         namespace = job.namespace(version)
@@ -1302,7 +1280,6 @@ def _namespace_of_version(version: _ModuleVersion) -> dict[str, object]:
         namespace = dict[str, object]()
     else:
         namespace = _MODULE_DICT(_kept_module(version))
-    _record_held_before(namespace)
     return namespace
 
 
@@ -1310,8 +1287,7 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
     """The module that a module of ``version`` sent by value loads as in this process: during a
     job, the job's (``_Job.module``); in a worker outside a job, a new one, which it keeps
     nowhere; in any other process, the one it keeps for the version (``_kept_module``), as
-    ``_namespace_of_version`` says. Where the message being loaded touches its dictionary for the
-    first time, the names it holds are recorded first (``_record_held_before``)."""
+    ``_namespace_of_version`` says."""
     job = _job
     if job is not None:
         module = job.module(version)
@@ -1319,18 +1295,7 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
         module = _empty_module(version[0])
     else:
         module = _kept_module(version)
-    _record_held_before(_MODULE_DICT(module))
     return module
-
-
-def _record_held_before(namespace: dict[str, object]) -> None:
-    """Record the names ``namespace`` holds where the message being loaded touches it for the
-    first time (``_HELD_BEFORE_MESSAGE``)."""
-    held_before = _HELD_BEFORE_MESSAGE.get()
-    if id(namespace) not in held_before:
-        # ``frozenset`` copies the names in C under the GIL: another thread may set a global
-        # meanwhile.
-        held_before[id(namespace)] = (namespace, frozenset(namespace))
 
 
 def _names_not_held(sent: dict[str, object], held: Container[str]) -> dict[str, object]:
@@ -1396,7 +1361,8 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
     child, the one whose dictionary the version's functions load into, so an initializer and a
     task sent apart whose globals hold a project module read and set one module, as in an imported
     program; during a worker's job, the job's own copy of it. Its contents go in the state for
-    ``_set_module_contents`` to set once they have unpickled (``_HELD_BEFORE_MESSAGE`` says why)."""
+    ``_set_module_contents`` to set once they have unpickled, as pickle memoizes the module before
+    its state, so a reference among them to the module loads as it."""
     namespace = _MODULE_DICT(module)
     version = _module_version(namespace)
     if version is None:
@@ -1433,12 +1399,14 @@ def _module_contents(namespace: dict[str, object]) -> dict[str, object]:
 
 def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, object]) -> None:
     """The state setter of a module ``_reduce_module`` loads as its version's module: set on
-    ``module`` each name of ``contents``, the sent module's, that its dictionary did not hold
-    before the message being loaded touched it (``_HELD_BEFORE_MESSAGE``), and ``__builtins__`` as
-    cloudpickle's ``dynamic_subimport`` sets it."""
+    ``module`` each name of ``contents``, the sent module's, that its dictionary lacks as they are
+    set (``_names_not_held``, passed the live namespace as ``held``), as ``_set_function_state``
+    does, and ``__builtins__`` as cloudpickle's ``dynamic_subimport`` sets it. A name the
+    dictionary holds keeps its value: one that a pool's initializer set before the message, and
+    one that a function of the version loaded earlier in the message added, which carries the
+    module's value, as its sender holds the module and its functions on one dictionary."""
     namespace = _MODULE_DICT(module)
-    _, held = _HELD_BEFORE_MESSAGE.get()[id(namespace)]
-    namespace.update(_names_not_held(contents, held))
+    namespace.update(_names_not_held(contents, namespace))
     namespace["__builtins__"] = builtins.__dict__
 
 
@@ -1586,17 +1554,12 @@ def _dumps_by_value(obj: object, forking_table: _DispatchTable) -> bytes:
     return buffer.getvalue()
 
 
-def _load_by_value(held_before: _HeldBefore, data: bytes) -> object:
-    """Load what ``_dumps_by_value`` made, with ``held_before``, its message's record
-    (``_HELD_BEFORE_MESSAGE``), set for this load only, after installing
-    ``_forking_reducer_override`` in this process (``_install_forking_override``), so a pool this
-    process starts sends what it loaded by value in turn."""
+def _load_by_value(data: bytes) -> object:
+    """Load what ``_dumps_by_value`` made, after installing ``_forking_reducer_override`` in this
+    process (``_install_forking_override``), so a pool this process starts sends what it loaded by
+    value in turn."""
     _install_forking_override()
-    token = _HELD_BEFORE_MESSAGE.set(held_before)
-    try:
-        return pickle.loads(data)
-    finally:
-        _HELD_BEFORE_MESSAGE.reset(token)
+    return pickle.loads(data)
 
 
 def _requested_reusable_executor_kwargs(
