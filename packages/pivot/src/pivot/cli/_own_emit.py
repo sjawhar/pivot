@@ -9,6 +9,7 @@ import logging
 import logging.handlers
 import sys
 import threading
+import time
 import types
 from typing import TYPE_CHECKING, Any, TextIO, TypedDict, cast
 
@@ -60,13 +61,8 @@ _write_call: contextvars.ContextVar[_WriteCall | None] = contextvars.ContextVar(
 
 
 def collection_for(handler: object) -> _StreamCollector | None:
-    """The collector of this handler's collecting call in the current context, while it runs,
-    for deciding whether a write is collected (left for the collector to escape).
-
-    A context copied during the call can run on another thread. There the call counts only while
-    handle_record has joined it (_joining); any other writer on that thread decides as on any
-    other thread.
-    """
+    """Find this context's collection; copied threads count only while handle_record has joined
+    the call, leaving other threads to apply the normal escaping rule."""
     collector = _open_collector(handler)
     if collector is None or collector.thread == threading.get_ident():
         return collector
@@ -74,8 +70,7 @@ def collection_for(handler: object) -> _StreamCollector | None:
 
 
 def _open_collector(handler: object) -> _StreamCollector | None:
-    """The open collecting call of this handler that the current context holds, on any thread:
-    the current thread's own call first, else one whose context this one copied."""
+    """Find this context's open call, preferring the current thread's own over a copied call."""
     ident = threading.get_ident()
     copied: _StreamCollector | None = None
     for collector in _active_collectors.get():
@@ -108,11 +103,8 @@ def _context_collector(handler: object) -> _StreamCollector | None:
 
 @contextlib.contextmanager
 def _joining(handler: logging.Handler, record: logging.LogRecord) -> Generator[None]:
-    """For one handle_record call, join the still-open collecting call of another thread that the
-    current context holds: its writes count as part of that call (collection_for), and it keeps
-    the call's stand-in in place until it leaves, so that a write it left for the collector
-    reaches it. Leaving first puts this thread's joins back as they were, with no call before
-    that, so that an interrupt cannot leave the thread joined."""
+    """Join another thread's open call and retain its stand-in. Restore this thread's depth
+    inline before calling leave, so interruption at that call cannot leak the join."""
     collector = _open_collector(handler)
     ident = threading.get_ident()
     if collector is None or collector.thread == ident:
@@ -127,7 +119,7 @@ def _joining(handler: logging.Handler, record: logging.LogRecord) -> Generator[N
             try:
                 yield
             finally:
-                collector.writes.keep_stand_in(stand_in)
+                collector.writes.keep_stand_in(stand_in, sys.exception())
     finally:
         if depth:
             joins[ident] = depth
@@ -301,29 +293,24 @@ _HANDED_OVER = 0  # An owner of writes that no thread is yet: thread idents are 
 
 
 class _Writes:
-    """The writes that follow a collecting call's final write, in order; a call that opens in a
-    context holding an ended call of the handler on the same stream shares them.
-
-    One thread owns and writes the queue; others append without waiting. A handle_record call
-    whose context holds an ended call with pending writes is present until it ends. The owner
-    hands over to a present call after each write, so a producer writes its own later lines
-    rather than keeping the ending thread busy.
-    """
+    """Ordered writes shared by calls on the same handler and stream. One thread drains; others
+    queue without waiting. Handling calls and direct writes register presence until returning,
+    allowing the owner to hand off after a write rather than draining a producer's backlog."""
 
     lock: threading.RLock  # Guards the queue and the state of every call that shares it.
     stream: TextIO
     queued: collections.deque[_Queued]
     owner: int | None  # The ident of the thread that writes the queue, _HANDED_OVER, or None.
-    present: int  # The handle_record calls that are present and have not taken their turn.
-    restores: list[contextlib.ExitStack]  # Stand-ins kept in place until the writes go idle.
+    present: dict[int, int]  # Per thread: calls that can take over before returning.
+    restores: list[tuple[contextlib.ExitStack, BaseException | None]]
 
     def __init__(self, stream: TextIO) -> None:
         self.lock = threading.RLock()
         self.stream = stream
         self.queued = collections.deque[_Queued]()
         self.owner = None
-        self.present = 0
-        self.restores = list[contextlib.ExitStack]()
+        self.present = dict[int, int]()
+        self.restores = list[tuple[contextlib.ExitStack, BaseException | None]]()
 
     def idle(self) -> bool:
         """Whether nothing is queued and no thread owns the writes."""
@@ -338,37 +325,32 @@ class _Writes:
         self.owner = ident
         return True
 
-    def arrive(self) -> bool:
-        """At the start of a handle_record call whose context holds a call that shares these
-        writes: be present, unless they are idle, until take_turn."""
+    def arrive(self, *, direct: bool = False) -> bool:
+        """Register a call until take_turn; direct writes reuse their thread's handling slot."""
+        ident = threading.get_ident()
         with self.lock:
-            if self.idle():
+            if self.idle() or (direct and ident in self.present):
                 return False
-            self.present += 1
+            self.present[ident] = self.present.get(ident, 0) + 1
             return True
 
-    def keep_stand_in(self, stand_in: contextlib.ExitStack) -> None:
-        """While the writes are not idle, keep the stand-in that ``stand_in`` would put back, so
-        that later writes still reach it; the drain that leaves them idle puts it back."""
+    def keep_stand_in(self, stand_in: contextlib.ExitStack, error: BaseException | None) -> None:
+        """Retain the stand-in and its originating error until queued writes finish."""
         with self.lock:
             if not self.idle():
-                self.restores.append(stand_in.pop_all())
+                self.restores.append((stand_in.pop_all(), error))
 
     def drain(self) -> bool:
-        """As the owner, write the queue, oldest first, handing it over after any write while a
-        call is present; return whether text was written. A failed or interrupted write leaves
-        its marks unrun, the rest are still written, and the first error is raised after."""
+        """Drain in order, handing over to present calls. Continue after errors, then raise the
+        first; failed entries leave their marks unrun."""
         ident = threading.get_ident()
         failure: BaseException | None = None
         wrote = handing = False
-        restores = list[contextlib.ExitStack]()
         try:
             while True:
                 with self.lock:
                     if not self.queued or (handing and self.present):
                         self.owner = _HANDED_OVER if self.queued else None
-                        if self.owner is None:
-                            restores, self.restores = self.restores, restores
                         break
                     if self.queued[0]["text"] is None:
                         self.owner = _HANDED_OVER  # Its preparer takes over once it is ready.
@@ -379,11 +361,6 @@ class _Writes:
                     wrote = self._write_then_mark(entry) or wrote
                 except BaseException as error:
                     failure = error if failure is None else failure
-            for restore in restores:
-                try:
-                    restore.close()
-                except BaseException as error:
-                    failure = error if failure is None else failure
         finally:
             with self.lock:
                 if self.owner == ident:  # An interrupt between two writes.
@@ -392,21 +369,53 @@ class _Writes:
             raise failure
         return wrote
 
-    def take_turn(self, handler: logging.Handler, record: logging.LogRecord) -> None:
-        """At the end of a handle_record call that arrived present: stop being present, and drain
-        the queue if it was handed over, with handleError given ``record`` if a write fails."""
+    def restore(self) -> None:
+        """Restore outside sink-error handlers, supplying each originating exception."""
+        pending = list[tuple[contextlib.ExitStack, BaseException | None]]()
         with self.lock:
-            self.present -= 1
-            if self.owner not in (None, _HANDED_OVER) or not self.queued:
+            if not self.idle():
                 return
-            self.owner = threading.get_ident()
+            pending, self.restores = self.restores, pending
+        failure: BaseException | None = None
+        for stack, error in pending:
+            try:
+                stack.__exit__(
+                    type(error) if error is not None else None,
+                    error,
+                    error.__traceback__ if error is not None else None,
+                )
+            except BaseException as raised:
+                failure = raised if failure is None else failure
+        if failure is not None:
+            raise failure
+
+    def take_turn(self, handler: logging.Handler, record: logging.LogRecord | None) -> None:
+        """Leave a presence slot and drain if handed over; restore errors always propagate."""
+        ident = threading.get_ident()
+        with self.lock:
+            depth = self.present[ident] - 1
+            if depth:
+                self.present[ident] = depth
+            else:
+                del self.present[ident]
+            if (
+                self.owner not in (None, _HANDED_OVER)
+                or not self.queued
+                or (record is None and self.present)
+            ):
+                return
+            self.owner = ident
         try:
             if self.drain():
                 self.stream.flush()
         except RecursionError:
             raise
         except Exception:
+            if record is None:
+                raise
             handler.handleError(record)
+        finally:
+            self.restore()
 
     def _write_then_mark(self, entry: _Queued) -> bool:
         """Write the entry's text, if any, then run its marks unless its writer or collection has
@@ -441,9 +450,9 @@ class _StreamCollector:
     Other attributes, including flush, belong to that stream.
 
     A collecting call takes no handler lock; handle_record holds it around joins, emit and marks.
-    The writes' RLock guards call state, joins, parts, marks and queued writes. Sizes, escaping,
-    stream code and listeners run outside it. Each thread alone changes its own joins entry, so
-    it may read that entry unlocked. No thread waits for a write. Lock order: handler, then
+    The writes' RLock serializes joining with call ending and guards parts, marks and the queue.
+    Each thread restores its join depth unlocked, inline before leave (_joining). Sizes,
+    escaping, stream code and listeners run outside the writes lock. Lock order: handler, then
     writes; listeners take the deferral lock outside the writes lock, as handle_with requires.
     """
 
@@ -482,31 +491,39 @@ class _StreamCollector:
         return self._stream
 
     def write(self, text: object) -> int:
-        """Collect a write that belongs to the call; write one whose context holds the ended call
-        in its turn (_Writes), at once while the writes are idle; write any other to the bound
-        stream unchanged."""
+        """Collect this call's writes; order ended-context writes through _Writes."""
         call = _context_collector(self._handler)
         if call is None or call.bound_stream is not self._stream:
             return self._stream.write(cast("str", text))
-        # Match a text stream's refusal inside emit, where the subclass can see it.
-        if not isinstance(text, str):
-            raise TypeError(f"write() argument must be str, not {type(text).__name__}")
-        size = len(text)
-        writer = _open_write_call(self._handler)
-        entry = _Queued(writer=writer, text=text, marks=(), collection=None)
-        ident = threading.get_ident()
         writes = call.writes
-        with writes.lock:
-            if call.in_call or ident in call.joins:
-                call._parts.append(text)
-                return size
-            direct = writes.owner == ident or writes.idle()
-            own = not direct and writes.queue(entry, ident)
-        if direct:
-            return self._stream.write(text)
-        if own:
-            writes.drain()
-        return size
+        present = writes.arrive(direct=True)
+        try:
+            if not isinstance(text, str):
+                raise TypeError(f"write() argument must be str, not {type(text).__name__}")
+            size = len(text)
+            entry = _Queued(
+                writer=_open_write_call(self._handler), text=text, marks=(), collection=None
+            )
+            ident = threading.get_ident()
+            with writes.lock:
+                if call.in_call or ident in call.joins:
+                    call._parts.append(text)
+                    return size
+                direct = writes.owner == ident or writes.idle()
+                own = not direct and writes.queue(entry, ident)
+            if direct:
+                return self._stream.write(text)
+            if own:
+                try:
+                    writes.drain()
+                finally:
+                    writes.restore()
+            elif present:
+                time.sleep(0)  # Let the owner hand over, without waiting while holding a lock.
+            return size
+        finally:
+            if present:
+                writes.take_turn(self._handler, None)
 
     def writelines(self, lines: Iterable[object]) -> None:
         for text in lines:
@@ -555,6 +572,8 @@ class _StreamCollector:
             raise
         except Exception:
             self._handler.handleError(record)
+        finally:
+            self.writes.restore()
 
     def finish(self) -> None:
         """End the call and write what it collected (_write_collection). Writers still joined
@@ -636,11 +655,10 @@ def _swap_stream_attribute(
 ) -> Generator[None]:
     """Stand a collector in for the stream attribute while any collecting call of the handler runs.
 
-    Overlapping calls share one count. Every collector of the handler routes a write by the
-    writing context, so whichever stands in serves each call's collection, and a write from no
-    collecting call goes to the bound stream. When the last call ends, a collector that Pivot put
-    in gives back what it replaced, any other collector gives back what the first collector
-    replaced, and a stream the subclass set stays.
+    Overlapping calls share one stand-in and count. It routes each context to its collection,
+    and other writes to the bound stream. Once the last call ends and its queue is idle, a
+    collector Pivot installed restores what it replaced; another collector restores the first
+    replaced value. A stream set by the subclass stays.
     """
     key = id(handler)
     fields = vars(handler)
@@ -789,15 +807,14 @@ def _emit_collected(
 ) -> None:
     """Run emit or an own handle with collection, then apply the deferred-sink error rules.
 
-    The call runs with ``swap``'s stand-in in place, and with the collector in the context from
-    inside the ``try`` whose ``finally`` ends it, so that an interrupt cannot leave it open.
-    finish then writes what it collected, and the stand-in goes back once the writes are idle
-    (_Writes.keep_stand_in). A failed final write or flush goes to handleError; RecursionError
-    propagates. When the call already raised, preserve that error and suppress any Exception
-    from handleError instead. A failed restore then propagates, with the call's error as context.
+    The collector is installed inside the try that ends it. Its stand-in and counted-call slot
+    remain until the queue is idle. Sink errors go to handleError (RecursionError propagates);
+    an existing call error takes precedence over handleError errors. Restore errors propagate,
+    retaining the originating call error even when another thread restores.
     """
     call_error: BaseException | None = None
     with contextlib.ExitStack() as stand_in:
+        stand_in.enter_context(counted_call(handler))
         stand_in.enter_context(swap)
         token: contextvars.Token[tuple[_StreamCollector, ...]] | None = None
         try:
@@ -819,7 +836,8 @@ def _emit_collected(
                         handler.handleError(record)
                 else:
                     handler.handleError(record)
-            collector.writes.keep_stand_in(stand_in)
+            collector.writes.keep_stand_in(stand_in, call_error)
+            collector.writes.restore()
 
 
 def _collect_call(
@@ -831,20 +849,13 @@ def _collect_call(
 ) -> None:
     """Set up collection once across routes; ordinary handlers and nonterminals run unchanged.
 
-    A route's call of the whole handle collects for an own handle or an own emit. The base
-    handle hook's accepted emit collects for an own emit only, so the emit inside an own handle
-    that other code calls directly keeps its native line. Only a handler whose own type is a
-    StreamHandler is read further. The read of the stream that decides the call, through a
-    stream property where it has one, and its isatty take no lock of the handler's (the locks
-    are on _StreamCollector); a nonterminal's call then runs unchanged, and a terminal's
-    stand-in is put in place. The call then runs as its route runs it, so calls of one handler
-    can overlap, each with its own collection, and its end makes the final write
-    (_emit_collected). The call is counted for the TUI's takeover to wait on. A call that two
-    immutable classes decline runs unchanged. A call in a context whose open collecting call of
-    the handler counts it (collection_for) runs inside that call, with no set-up of its own; any
-    other, a route call on another thread in a copied context included, opens its own, whose
-    final write follows the writes of a call of the handler on the same stream that the context
-    holds (_Writes).
+    Routes collect an own handle or emit; the accepted-emit hook collects only an own emit.
+    Only actual StreamHandler subclasses are inspected. Stream lookup, isatty and collection
+    follow _StreamCollector's lock contract; nonterminals run unchanged, and two immutable
+    classes can decline collection. Calls can overlap with separate collections, unless this
+    context already counts inside an open collection (collection_for). A new call shares any
+    ended call's pending writes on the same handler and stream. Its count lasts until those
+    writes drain, including a direct writer's turn, so TUI takeover still waits for them.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
@@ -862,8 +873,7 @@ def _collect_call(
         collector = _StreamCollector(stream_handler, stream, after)
         swap = _stream_swap(stream_handler, collector)
         if swap is not None:
-            with counted_call(stream_handler):
-                _emit_collected(stream_handler, record, collector, swap, call)
+            _emit_collected(stream_handler, record, collector, swap, call)
             return
     call(record)
 
@@ -899,16 +909,10 @@ def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> Non
 def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
     """Handler.handle: filter and emit under its lock, collecting an own emit on a terminal.
 
-    This hook is where the TUI's console deferral marks a warning printed. For a handler with
-    write listeners, the call opens a slot in which the deferral's filter notes the key that it
-    passed; once emit has returned, and its write did not fail, each listener marks its own
-    noted key printed, now or once a collector has written the text it holds
-    (``_mark_written``). The key is the one the filter compared, however the record changes
-    after it; an own emit that returns without writing is taken as written. Without Pivot's
-    logging hooks, nothing is marked printed. In a context copied during another thread's
-    collecting call of the handler, it joins that call while it emits (_joining). In one that
-    holds an ended call whose writes are not idle, it is present on them, and takes its turn
-    before it lets the lock go (_Writes).
+    A listener's filter notes its key in the call slot; _mark_written marks it only after the
+    text is written successfully (a silent emit counts as written). Record changes do not
+    change that key. Copied-context handling joins an open collection, or registers presence
+    on an ended call's queue and takes its turn before releasing the handler lock.
     """
     listeners = _write_listeners.get(id(self), ())
     call: _WriteCall | None = None
