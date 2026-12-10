@@ -15,7 +15,7 @@ from pivot import display
 from pivot.cli import _terminal_values
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+    from collections.abc import Callable, Collection, Generator, Iterable
 
 
 # The collectors of the collecting calls that run in this context, outermost first: one handler's
@@ -33,9 +33,9 @@ _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
 _calls_changed = threading.Condition(threading.RLock())
 _call_numbers = itertools.count()
 _calls_in_progress = dict[int, set[int]]()
-# Marks printed what a console deferral's filter passed in a handle_record call that has written
-# its record: it gets the call's notes, the key each deferral's filter passed by that filter.
-type WriteListener = Callable[[Mapping[object, tuple[object, ...]]], None]
+# Marks printed the key that its console deferral's filter passed in a handle_record call that
+# has written its record.
+type WriteListener = Callable[[tuple[object, ...]], None]
 # The listeners for each handler's writes, by the handler's id, so that finding them reads no
 # attribute of the handler. A tuple is replaced whole under the lock and read without it.
 _listeners_changed = threading.Lock()
@@ -46,10 +46,9 @@ class _WriteCall(TypedDict):
     """One handle_record call of a handler that has write listeners."""
 
     handler: logging.Handler
-    listeners: tuple[WriteListener, ...]
-    passed: dict[object, tuple[object, ...]]  # The key each deferral's filter passed, by filter.
+    passed: dict[WriteListener, tuple[object, ...]]  # The key each listener's filter passed.
     filtering: bool  # Whether the call's filter chain still runs.
-    failed: bool  # Whether the call's write went to handleError.
+    failed: bool  # Whether the call's write failed.
 
 
 # The handle_record call of a handler with write listeners that runs in this context. A call
@@ -86,20 +85,32 @@ def stop_listening_for_writes(handler: logging.Handler, listener: WriteListener)
             _write_listeners.pop(key, None)
 
 
-def note_passed(owner: object, key: tuple[object, ...]) -> None:
-    """Note that ``owner``, a console deferral's filter, passed a warning under ``key`` in the
-    handle_record call whose filter chain runs in this context; outside one, do nothing."""
+def note_passed(listener: WriteListener, key: tuple[object, ...]) -> None:
+    """Note that the filter of ``listener``'s console deferral passed a warning under ``key`` in
+    the handle_record call whose filter chain runs in this context; outside one, do nothing."""
     call = _write_call.get()
     if call is not None and call["filtering"]:
-        call["passed"][owner] = key
+        call["passed"][listener] = key
 
 
 def note_write_failed(handler: logging.Handler) -> None:
-    """Note that the write of the handle_record call open for ``handler`` in this context went to
-    handleError, so that its warning is not marked printed."""
+    """Note that the write of the handle_record call open for ``handler`` in this context failed,
+    so that its warning is not marked printed. Pivot notes it where it writes."""
     call = _write_call.get()
-    if call is not None and call["handler"] is handler:
+    # A write while the call's filters run is another record's, logged from a filter.
+    if call is not None and call["handler"] is handler and not call["filtering"]:
         call["failed"] = True
+
+
+@contextlib.contextmanager
+def hidden_write_call() -> Generator[None]:
+    """Hide the handle_record call open in this context, so that a route's call of a handle made
+    inside notes only into the slot that its own handle_record call opens."""
+    token = _write_call.set(None)
+    try:
+        yield
+    finally:
+        _write_call.reset(token)
 
 
 def process_stream(handler: logging.Handler) -> TextIO | None:
@@ -183,12 +194,15 @@ class _StreamCollector:
     _handler: logging.Handler
     _stream: TextIO
     _parts: list[str]
+    # The marks that handle_record handed over, to run once finish has written the text.
+    _marks: list[tuple[WriteListener, tuple[object, ...]]]
 
     def __init__(self, handler: logging.Handler, stream: TextIO) -> None:
         self.in_call = True
         self._handler = handler
         self._stream = stream
         self._parts = list[str]()
+        self._marks = list[tuple[WriteListener, tuple[object, ...]]]()
 
     @property
     def bound_handler(self) -> logging.Handler:
@@ -217,16 +231,31 @@ class _StreamCollector:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
 
+    def mark_after_write(self, listener: WriteListener, key: tuple[object, ...]) -> None:
+        """Have ``listener`` mark ``key`` printed once finish has written this call's text."""
+        self._marks.append((listener, key))
+
     def finish(self) -> None:
-        """Escape the whole call once, keep one final LF raw, and flush; do nothing if empty."""
-        if not self._parts:
-            return
-        text = "".join(self._parts)
-        # A collector that the handler keeps holds none of the text of its finished call.
-        self._parts.clear()
-        body = text.removesuffix("\n")
-        self._stream.write(display.escape_control(body) + text[len(body) :])
-        self._stream.flush()
+        """Escape the whole call once, keep one final LF raw, write it and flush; write nothing
+        if empty. The marks handed over run once the write has gone through, before the flush:
+        a failed write leaves their warnings unmarked, and a failed flush does not."""
+        marks, self._marks = self._marks, list[tuple[WriteListener, tuple[object, ...]]]()
+        wrote = bool(self._parts)
+        if wrote:
+            text = "".join(self._parts)
+            # A collector that the handler keeps holds none of the text of its finished call.
+            self._parts.clear()
+            body = text.removesuffix("\n")
+            try:
+                self._stream.write(display.escape_control(body) + text[len(body) :])
+            except Exception:
+                # The collected emit of an open handle_record call must not mark its warning.
+                note_write_failed(self._handler)
+                raise
+        for listener, key in marks:
+            listener(key)
+        if wrote:
+            self._stream.flush()
 
 
 class _StreamDescriptor:
@@ -433,8 +462,10 @@ def _emit_collected(
 
     ``swapped`` holds the stand-in the caller entered; it is undone before finishing, including
     on a failed call. The final write and its flush hold the handler's lock, as emit's own write
-    does. A failed final write or flush goes to handleError; RecursionError propagates. When the
-    call already raised, preserve that error and suppress any Exception from handleError instead.
+    does, and so do the marks that handle_record handed to the collector, which run once the
+    write has gone through. A failed final write or flush goes to handleError; RecursionError
+    propagates. When the call already raised, preserve that error and suppress any Exception
+    from handleError instead.
     """
     call_failed = False
     try:
@@ -544,19 +575,20 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
 
     This hook is where the TUI's console deferral marks a warning printed. For a handler with
     write listeners, the call opens a slot in which the deferral's filter notes the key that it
-    passed; once emit has returned, and not through handleError, each listener marks its own
-    noted key printed, under the handler's lock. The key is the one the filter compared, however
-    the record changes after it; an own emit that returns without writing is taken as written.
-    Without Pivot's logging hooks, nothing is marked printed.
+    passed; once emit has returned, and its write did not fail, each listener marks its own
+    noted key printed, under the handler's lock. Inside an open collecting call of the handler
+    the write is that call's final write, after this call, so its collector marks the keys once
+    the write has gone through. The key is the one the filter compared, however the record
+    changes after it; an own emit that returns without writing is taken as written. Without
+    Pivot's logging hooks, nothing is marked printed.
     """
-    listeners = _write_listeners.get(id(self))
+    listeners = _write_listeners.get(id(self), ())
     call: _WriteCall | None = None
     token: contextvars.Token[_WriteCall | None] | None = None
-    if listeners is not None:
+    if listeners:
         call = _WriteCall(
             handler=self,
-            listeners=listeners,
-            passed=dict[object, tuple[object, ...]](),
+            passed=dict[WriteListener, tuple[object, ...]](),
             filtering=True,
             failed=False,
         )
@@ -572,8 +604,14 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
             try:
                 _collect_call(self, record, self.emit, whole_handle=False)
                 if call is not None and not call["failed"]:
-                    for listener in call["listeners"]:
-                        listener(call["passed"])
+                    outer = collection_for(self)
+                    for listener in listeners:
+                        if (key := call["passed"].get(listener)) is None:
+                            continue
+                        if outer is None:
+                            listener(key)
+                        else:
+                            outer.mark_after_write(listener, key)
             finally:
                 self.release()
         return accepted

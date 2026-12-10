@@ -140,24 +140,14 @@ class _HoldWhileTuiRuns(logging.Filter):
                 if record.levelno >= logging.WARNING:
                     # _own_emit.handle_record, Pivot's Handler.handle hook, marks this key
                     # printed once it has written the record (mark_printed).
-                    _own_emit.note_passed(self, key)
+                    _own_emit.note_passed(self.mark_printed, key)
                 return True
             if key not in self._printed:
                 self._held.setdefault(key, record)
             return False
 
-    def mark_printed(self, passed: Mapping[object, tuple[object, ...]]) -> None:
-        """Mark printed the key this filter passed in a handle_record call that has written its
-        record, so that an equal warning is a repeat, unless released or holding that key.
-
-        _own_emit.handle_record, Pivot's Handler.handle hook, calls it after emit returned, not
-        through handleError, with the keys that the call's deferral filters passed: the key is
-        the one this filter compared, whatever the record became after it. Without Pivot's
-        logging hooks, nothing is marked printed.
-        """
-        key = passed.get(self)
-        if key is None:
-            return
+    def mark_printed(self, key: tuple[object, ...]) -> None:
+        """Mark a written warning's key printed, unless released or holding that key."""
         with self._lock:
             if not self._released and key not in self._held:
                 self._printed.add(key)
@@ -188,14 +178,15 @@ class _HoldWhileTuiRuns(logging.Filter):
         so that takeover waits for it. Logging's own handle, or Pivot's hook, runs under
         handler-then-deferral locks. The handler's own lock comes first: Pivot's logging hooks
         may already hold it, around an emit or a collected call's set-up and final write, so
-        every path takes it before this one.
+        every path takes it before this one. Either way the wrapped handle runs with the
+        handle_record call of an outer record hidden, so its filters note into its own call.
         """
         if self._own_handle:
-            with _own_emit.counted_call(handler):
+            with _own_emit.counted_call(handler), _own_emit.hidden_write_call():
                 return original_handle(record)
         handler.acquire()
         try:
-            with self._lock:
+            with self._lock, _own_emit.hidden_write_call():
                 return original_handle(record)
         finally:
             handler.release()

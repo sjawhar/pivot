@@ -291,8 +291,10 @@ def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord)
     """``logging.StreamHandler.emit``: one write of the text and the terminator, then a flush;
     a RecursionError goes on and any other error goes to ``handleError``. A subclass's own
     ``format`` result takes the custom formatter's rule unless it returns the base hook's text
-    unchanged; the terminator is the handler's own and is never escaped."""
+    unchanged; the terminator is the handler's own and is never escaped. A failed format or
+    write, not a failed flush, leaves the warning unmarked by the TUI's console deferral."""
     token = _formatted_text.set((self, None))
+    written = False
     try:
         text = self.format(record)
         recorded = _formatted_text.get()
@@ -300,19 +302,21 @@ def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord)
             text = _handler_text(self, record, text)
         stream = self.stream
         stream.write(text + self.terminator)
+        written = True
         self.flush()
     except RecursionError:  # StreamHandler.emit lets it propagate (issue 36272)
         raise
     except Exception:  # what StreamHandler.emit reports
+        if not written:
+            _own_emit.note_write_failed(self)
         self.handleError(record)
     finally:
         _formatted_text.reset(token)
 
 
 def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> None:
-    """Python's default error path, with safe stderr diagnostics and the record left unchanged.
-    A warning whose write failed here is not marked printed by the TUI's console deferral."""
-    _own_emit.note_write_failed(self)
+    """Python's default error path, with safe stderr diagnostics and the record left unchanged."""
+    _ = self  # Preserve handleError(self=..., record=...) keyword calls.
     # Like Python's handleError, this is called while handling the emit failure.
     _report_logging_error(record, cast("BaseException", sys.exception()))
 
