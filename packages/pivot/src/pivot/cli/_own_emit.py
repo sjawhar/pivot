@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import functools
 import inspect
+import itertools
 import logging
 import logging.handlers
 import sys
@@ -25,11 +25,14 @@ _active_collectors: contextvars.ContextVar[tuple[_StreamCollector, ...]] = conte
 )
 _descriptor_lock = threading.RLock()
 _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
-# The collecting and own-handle calls in progress, by id of their handler. Such a call holds no
-# lock that the TUI's takeover could wait on, so takeover waits on this count instead. An RLock,
-# so a signal handler or finalizer that logs inside a counted call cannot deadlock its thread.
-_calls_changed = threading.Condition()
-_calls_in_progress = dict[int, int]()
+# The collecting and own-handle calls in progress: their sequence numbers, by id of their
+# handler. Such a call holds no lock that the TUI's takeover could wait on, so takeover waits on
+# these numbers instead. The count's lock is never held across a counted call; it is an RLock
+# only so that a log run while a thread holds it (a count update, or takeover's first phase)
+# cannot deadlock that thread.
+_calls_changed = threading.Condition(threading.RLock())
+_call_numbers = itertools.count()
+_calls_in_progress = dict[int, set[int]]()
 
 
 def collection_for(handler: object) -> _StreamCollector | None:
@@ -67,44 +70,48 @@ def _stood_for(stream: object) -> object:
 
 @contextlib.contextmanager
 def counted_call(handler: logging.Handler) -> Generator[None]:
-    """Count one call of the handler as in progress until it returns or raises."""
+    """Count one call of the handler, under the next sequence number, until it returns or raises."""
     key = id(handler)
     with _calls_changed:
-        _calls_in_progress[key] = _calls_in_progress.get(key, 0) + 1
+        number = next(_call_numbers)
+        numbers = _calls_in_progress.get(key)
+        if numbers is None:
+            numbers = _calls_in_progress[key] = set[int]()
+        numbers.add(number)
     try:
         yield
     finally:
         with _calls_changed:
-            remaining = _calls_in_progress[key] - 1
-            if remaining:
-                _calls_in_progress[key] = remaining
-            else:
+            numbers.remove(number)
+            if not numbers:
                 del _calls_in_progress[key]
-                _calls_changed.notify_all()
+            _calls_changed.notify_all()
 
 
-def _idle(handlers: Collection[logging.Handler]) -> bool:
-    """Whether none of the handlers has a counted call in progress; the caller holds the lock."""
-    return not any(id(handler) in _calls_in_progress for handler in handlers)
-
-
-def run_when_idle(handlers: Collection[logging.Handler], action: Callable[[], object]) -> bool:
-    """Run ``action`` and return True if none of the handlers has a call in progress, else False.
-
-    The check and the action happen under the count's lock, so no counted call of these
-    handlers starts between them.
-    """
+def start_after(action: Callable[[], object]) -> int:
+    """Run ``action`` under the count's lock and return the cutoff it makes: every counted call
+    that started before it has a lower number, and every later one a higher number."""
     with _calls_changed:
-        if not _idle(handlers):
-            return False
         action()
-        return True
+        return next(_call_numbers)
 
 
-def wait_until_idle(handlers: Collection[logging.Handler]) -> None:
-    """Wait, holding no other lock, until none of the handlers has a call in progress."""
+def _calls_before(handlers: Collection[logging.Handler], cutoff: int) -> bool:
+    """Whether one of the handlers has a counted call numbered below ``cutoff``; the caller holds
+    the count's lock."""
+    return any(
+        number < cutoff
+        for handler in handlers
+        for number in _calls_in_progress.get(id(handler), ())
+    )
+
+
+def wait_for_calls_before(handlers: Collection[logging.Handler], cutoff: int) -> None:
+    """Wait, holding no other lock, until none of the handlers has a counted call numbered below
+    ``cutoff``; calls that start later are not waited for."""
     with _calls_changed:
-        _calls_changed.wait_for(functools.partial(_idle, handlers))
+        while _calls_before(handlers, cutoff):
+            _calls_changed.wait()
 
 
 class _StreamCollector:
@@ -198,8 +205,7 @@ class _SwappedStream(TypedDict):
     """A handler's stream attribute while its overlapping collecting calls stand collectors in."""
 
     first: object  # What the first collector replaced, or _ABSENT.
-    # Each collector Pivot put in, by id, with what it replaced; the reference keeps the id unique.
-    replaced: dict[int, tuple[_StreamCollector, object]]
+    replaced: dict[_StreamCollector, object]  # What each collector that Pivot put in replaced.
     calls: int
 
 
@@ -230,12 +236,12 @@ def _swap_stream_attribute(
         swapped = _swapped_streams.get(key)
         if swapped is None:
             swapped = _SwappedStream(
-                first=current, replaced=dict[int, tuple[_StreamCollector, object]](), calls=0
+                first=current, replaced=dict[_StreamCollector, object](), calls=0
             )
             _swapped_streams[key] = swapped
         # The first call puts its collector in, and so does one that finds the subclass's stream.
         if swapped["calls"] == 0 or type(current) is not _StreamCollector:
-            swapped["replaced"][id(collector)] = (collector, current)
+            swapped["replaced"][collector] = current
             fields["stream"] = collector
         swapped["calls"] += 1
     try:
@@ -249,8 +255,7 @@ def _swap_stream_attribute(
                     del _swapped_streams[key]
                     standing = fields.get("stream", _ABSENT)
                     if type(standing) is _StreamCollector:
-                        put_in = swapped["replaced"].get(id(standing))
-                        restore = swapped["first"] if put_in is None else put_in[1]
+                        restore = swapped["replaced"].get(standing, swapped["first"])
                         if restore is _ABSENT:
                             del fields["stream"]
                         else:
@@ -419,9 +424,10 @@ def _collect_call(
     and a stream property run there, as native emit and setStream run stream code under it.
     The call itself then runs as its route runs it: an emit under the lock that handle_record
     holds, a whole handle with none, so calls of one handler can overlap, each with its own
-    collection. Putting the stand-in back and the final write take the lock again. The call is
-    counted for the TUI's takeover to wait on. A call that two immutable classes decline runs
-    unchanged.
+    collection. Putting a stand-in attribute back and the final write take the lock again. The
+    stack that holds the stand-in spans the set-up and the call, so an error between them still
+    undoes it. The call is counted for the TUI's takeover to wait on. A call that two immutable
+    classes decline runs unchanged.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
@@ -431,24 +437,24 @@ def _collect_call(
         call(record)
         return
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
-    collector: _StreamCollector | None = None
-    swapped = contextlib.ExitStack()
-    stream_handler.acquire()
-    try:
-        stream = process_stream(stream_handler)
-        if stream is not None and _terminal_values.is_terminal(stream):
-            made = _StreamCollector(stream_handler, stream)
-            swap = _stream_swap(stream_handler, made)
-            if swap is not None:
-                swapped.enter_context(swap)
-                collector = made
-    finally:
-        stream_handler.release()
-    if collector is None:
-        call(record)
-        return
-    with counted_call(stream_handler):
-        _emit_collected(stream_handler, record, collector, swapped, call)
+    with contextlib.ExitStack() as swapped:
+        collector: _StreamCollector | None = None
+        stream_handler.acquire()
+        try:
+            stream = process_stream(stream_handler)
+            if stream is not None and _terminal_values.is_terminal(stream):
+                made = _StreamCollector(stream_handler, stream)
+                swap = _stream_swap(stream_handler, made)
+                if swap is not None:
+                    swapped.enter_context(swap)
+                    collector = made
+        finally:
+            stream_handler.release()
+        if collector is not None:
+            with counted_call(stream_handler):
+                _emit_collected(stream_handler, record, collector, swapped, call)
+            return
+    call(record)
 
 
 def collect_handle(
