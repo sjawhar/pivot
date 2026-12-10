@@ -137,9 +137,10 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
 
     A key of a mapping written as a mapping or a list, which ruamel builds as a
     ``CommentedKeyMap`` or a ``CommentedKeySeq`` just before ``check_mapping_key``, is given
-    ``display``'s subclass of its class there, before anything hashes it, so it computes its
-    hash from its items once (``display.CommentedKeyMap``). A pair's key, an ordered map's entry
-    key and a set member keep the class ruamel builds.
+    ``display``'s subclass of its class there, before anything hashes or compares it. It keeps
+    its native hash and memoizes nested key comparisons (``display.CommentedKeyMap``), for the
+    duplicate check and ruamel's later insert alike. A pair's key, an ordered map's entry key and
+    a set member keep the class ruamel builds.
 
     The duplicate check refuses a second merge key (``<<``) of a mapping before any key of it is
     built, whatever the first one merges (ruamel refuses one only after a first that merged a

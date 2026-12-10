@@ -16,6 +16,7 @@ through ``safe_message``. Encode CLI JSON documents, JSONL lines and RPC message
 from __future__ import annotations
 
 import collections.abc
+import contextvars
 import json
 import math
 import re
@@ -105,12 +106,19 @@ def _kept_hash(key: object, compute: collections.abc.Callable[[], int]) -> int:
     return kept
 
 
+# One comparison's memo, shared by key comparisons that dict lookups invoke recursively.
+_key_comparisons = contextvars.ContextVar[dict[tuple[int, int], bool] | None](
+    "config_key_comparisons", default=None
+)
+
+
 class CommentedKeyMap(ruamel.yaml.comments.CommentedKeyMap):
     """A mapping key of a config file that computes its hash from its items once and keeps it
     (``_kept_hash``). ruamel's own hash is the hash of the tuple of its items, which hashes each
     key it holds again, so a key that holds mapping keys n levels deep computes about 3^n
-    hashes. The kept value is ruamel's own hash, so the hash value, equality and ``isinstance``
-    stay ruamel's, and the class keeps ruamel's name, which ``remote_value_kind`` shows.
+    hashes. The kept value is ruamel's own hash. Equality keeps ruamel's mapping semantics
+    (order-independent, despite its order-dependent hash), memoizing pairs for the duration of
+    one comparison. Its name and ``isinstance`` stay ruamel's.
 
     The kept hash rests on these facts of ruamel.yaml 0.19.1, which
     ``packages/pivot/pyproject.toml`` caps below 0.20. A key never changes: the writers of
@@ -127,6 +135,28 @@ class CommentedKeyMap(ruamel.yaml.comments.CommentedKeyMap):
     @override
     def __hash__(self) -> int:
         return _kept_hash(self, super().__hash__)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, collections.abc.Mapping):
+            return NotImplemented
+        compared = _key_comparisons.get()
+        token = None
+        if compared is None:
+            compared = dict[tuple[int, int], bool]()
+            token = _key_comparisons.set(compared)
+        mapping = cast("collections.abc.Mapping[object, object]", other)
+        pair = (id(self), id(mapping))
+        try:
+            if pair not in compared:
+                # Mapping.__eq__ compares dicts, not ordered entries. Their key lookups must
+                # share this memo too; a fresh memo at each nested __eq__ stays exponential.
+                # Both operands keep all their immutable subkeys alive until this call ends.
+                compared[pair] = dict(self.items()) == dict(mapping.items())
+            return compared[pair]
+        finally:
+            if token is not None:
+                _key_comparisons.reset(token)
 
 
 class CommentedKeySeq(ruamel.yaml.comments.CommentedKeySeq):
@@ -228,7 +258,10 @@ def config_key_repr(key: object) -> str:
     ``redact_config_key``: a text key as the ``repr()`` of its shown text, a tagged key (a
     ``TaggedScalar``) as its text first, any other key as the ``repr()`` of its shown form
     (``config_scalar_for_display``: an anchored boolean, alone or in a key written as a sequence
-    or a mapping, as the unanchored one) through the rule."""
+    or a mapping, as the unanchored one) through the rule. A key holding a list or mapping twice
+    shows by its kind, unquoted (``config_key_kind``)."""
+    if (kind := config_key_kind(key)) is not None:
+        return kind
     if isinstance(key, ruamel.yaml.comments.TaggedScalar):
         key = str(key)
     if isinstance(key, str):
@@ -236,16 +269,40 @@ def config_key_repr(key: object) -> str:
     return redact_config_key(repr(config_scalar_for_display(key)))
 
 
-def holds_a_container_twice(value: object) -> bool:
-    """Whether ``value`` holds one list or mapping more than once, ``value`` itself included, as
-    aliases of a config file share one: through every list, tuple (a ``!!pairs`` pair), set,
-    and mapping's keys and values. Repeating a tuple, set or scalar alone does not count.
+def config_key_kind(key: object) -> str | None:
+    """A key holding a list or mapping twice as ``(a mapping)`` or ``(a list)``, else None.
+
+    Pair keys may be mutable mappings or lists, unlike immutable keys of ordinary mappings.
+    Check before any str/repr or display copy can expand their aliases.
+    """
+    if isinstance(key, (collections.abc.Mapping, list, tuple)) and holds_a_container_twice(
+        cast("object", key)
+    ):
+        return "(a mapping)" if isinstance(key, collections.abc.Mapping) else "(a list)"
+    return None
+
+
+def holds_a_container_twice(
+    value: object, *, include_keys: bool = True, mappings_only: bool = False
+) -> bool:
+    """Whether ``value`` holds one list or mapping more than once, itself included.
+
+    By default follow every mapping key/value, list/tuple item and set member. With
+    ``include_keys=False``, follow only values and items: mapping keys, set members and the key
+    slot of a two-item tuple (a ``!!pairs`` pair) show separately by the key rule. With
+    ``mappings_only=True``, descend only through mappings, as a listing flattens them; each
+    other value is displayed independently. Repeating a tuple, set or scalar alone never counts.
 
     The walk (``_held_items``) stops at the first repeated list or mapping, so a value whose text
     would write one list 2^40 times answers at once, and a value nested deeper than Python's
     stack cannot overflow it.
     """
-    return any(repeated for _, repeated in _held_items(value))
+    return any(
+        repeated
+        for _, repeated in _held_items(
+            value, include_keys=include_keys, mappings_only=mappings_only
+        )
+    )
 
 
 def holds_a_tagged_value(value: object) -> bool:
@@ -262,9 +319,12 @@ def holds_a_tagged_value(value: object) -> bool:
     )
 
 
-def _held_items(value: object) -> collections.abc.Generator[tuple[object, bool]]:
+def _held_items(
+    value: object, *, include_keys: bool = True, mappings_only: bool = False
+) -> collections.abc.Generator[tuple[object, bool]]:
     """``value`` and each item it holds, through every list, tuple (a ``!!pairs`` pair), set, and
-    mapping's keys and values, each with whether it is a list or mapping met before.
+    mapping's keys and values, each with whether it is a list or mapping met before. The flags
+    select the edges ``holds_a_container_twice`` describes.
 
     One walk with a stack of its own reads the members of each list, mapping and set once, the
     first time it meets it, and a tuple's each time, so a caller that stops at an item reads no
@@ -274,6 +334,8 @@ def _held_items(value: object) -> collections.abc.Generator[tuple[object, bool]]
     pending: list[object] = [value]
     while pending:
         item = pending.pop()
+        if mappings_only and not isinstance(item, collections.abc.Mapping):
+            continue
         if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
             identity = id(cast("object", item))
             if identity in seen:
@@ -283,9 +345,18 @@ def _held_items(value: object) -> collections.abc.Generator[tuple[object, bool]]
         yield item, False
         if isinstance(item, collections.abc.Mapping):
             mapping = cast("collections.abc.Mapping[object, object]", item)
-            pending += mapping.keys()
+            if include_keys:
+                pending += mapping.keys()
             pending += mapping.values()
-        elif isinstance(item, (list, tuple, collections.abc.Set)):
+        elif (
+            isinstance(item, tuple)
+            and len(cast("tuple[object, ...]", item)) == 2
+            and not include_keys
+        ):
+            pending.append(cast("tuple[object, object]", item)[1])
+        elif isinstance(item, (list, tuple)) or (
+            include_keys and isinstance(item, collections.abc.Set)
+        ):
             pending += cast("collections.abc.Iterable[object]", item)
 
 
@@ -297,7 +368,10 @@ def remote_name_placeholder(position: int | None) -> str:
 def redact_remote_name(name: object, *, position: int | None = None) -> str:
     """Hide an unsafe remote name, using its file position only for raw inspection. A name YAML
     read as something other than text is shown as its text through
-    ``config_scalar_for_display``, so an anchored boolean in it shows as the unanchored one."""
+    ``config_scalar_for_display``, so an anchored boolean in it shows as the unanchored one.
+    A doubled container key stays masked without forming its text."""
+    if config_key_kind(name) is not None:
+        return remote_name_placeholder(position)
     text = str(config_scalar_for_display(name))
     if "@" in text or ":" in text or "/" in text or CONTROL_CHARACTER.search(text):
         return remote_name_placeholder(position)

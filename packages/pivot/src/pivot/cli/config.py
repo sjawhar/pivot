@@ -15,6 +15,13 @@ from pivot.remote import config as remote_config
 _STATE_DIR_PATH = ("core", "state_dir")
 
 
+def _value_for_display(value: Any) -> Any:
+    """A whole displayed value by kind when its values/items repeat a container, else itself."""
+    if display.holds_a_container_twice(value, include_keys=False):
+        return display.remote_value_kind(value)
+    return value
+
+
 def _format_value(value: Any) -> str:
     """Format a config value for display: None (no value) as ``(not set)``, a list as its items'
     ``_plain_text`` joined by ``, ``, any other value as its ``_plain_text``; then control
@@ -48,7 +55,9 @@ def _json_scalar_key(key: object) -> str | None:
 def _json_key_text(key: object) -> str:
     """A mapping key's text before the ``:<n>`` rule, through ``display.redact_config_key``: a
     text key as it is, a null, boolean, integer or float key as JSON writes it as a key, any
-    other key as the plain form shows it."""
+    other key as the plain form shows it. A doubled key shows by kind, unquoted."""
+    if (kind := display.config_key_kind(key)) is not None:
+        return kind
     if isinstance(key, str):
         text = key
     else:
@@ -183,6 +192,22 @@ def _json_value(value: Any) -> Any:
     return _format_value(value)
 
 
+def _json_listed_value(value: Any) -> Any:
+    """Nest listed mappings, judging each displayed leaf alone as a plain row does."""
+    if not isinstance(value, dict):
+        return _json_value(_value_for_display(value))
+    mapping = cast("dict[object, Any]", value)
+    entries = _json_entries([(_json_key_text(key), key, item) for key, item in mapping.items()])
+    return {
+        shown: (
+            _json_value(_value_for_display(item))
+            if config_files.key_text(key) == "remotes"
+            else _json_listed_value(item)
+        )
+        for shown, key, item in entries
+    }
+
+
 def _redact_remote_value(value: Any) -> Any:
     """Mask a raw remote value without changing whether the stored config can be read."""
     if isinstance(value, (list, dict, collections.abc.Set)):
@@ -261,9 +286,10 @@ def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tu
 
 def _render_key(path: tuple[Any, ...]) -> str:
     """Render a key path as the dotted key a reader sees: each segment as text, through
-    ``display.redact_config_key``."""
+    ``display.redact_config_key``; a doubled key by its kind, without expanding its aliases."""
     return ".".join(
-        display.redact_config_key(str(display.config_scalar_for_display(segment)))
+        display.config_key_kind(segment)
+        or display.redact_config_key(str(display.config_scalar_for_display(segment)))
         for segment in path
     )
 
@@ -315,6 +341,12 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     for name in data:
         if config_files.key_text(name) == "default_remote":
             data[name] = _redact_default_remote(data[name])
+        elif config_files.key_text(name) != "remotes" and display.holds_a_container_twice(
+            data[name], include_keys=False, mappings_only=True
+        ):
+            # Listings expand mappings into rows, but each list/other leaf is displayed alone.
+            # Stop repeated mapping branches before flattening can multiply those rows.
+            data[name] = display.remote_value_kind(data[name])
 
     if output_json:
         # Encode each top-level entry alone: its key's text, the value conversion and the JSON
@@ -330,7 +362,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                 converted = (
                     _redact_remotes(value, raw_listing=files is None)
                     if config_files.key_text(key) == "remotes"
-                    else _json_value(value)
+                    else _json_listed_value(value)
                 )
                 entry = display.to_json({written: converted}, indent=2)
             # The single-entry document's outer "{\n" and "\n}" belong to the full document.
@@ -408,7 +440,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             with config_files.refusing_too_deep(
                 value_file, lines.get(id(value), config_files.value_line(value))
             ):
-                shown_value = _format_value(value)
+                shown_value = _format_value(_value_for_display(value))
             row = f"{display.escape_control(key)} = {shown_value} ({source})"
             if (
                 files is not None
@@ -496,8 +528,8 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
         value = _redact_remote_value(value)
     elif key == "default_remote":
         value = _redact_default_remote(value)
-
     with config_files.refusing_too_deep(file, line):
+        value = _value_for_display(value)
         if output_json:
             text = display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
         else:
