@@ -280,6 +280,14 @@ class _Walks:
             self.calls += 1
 
 
+def _second_registry(info: registry.RegistryStageInfo) -> registry.StageRegistry:
+    """A new registry holding a pickled copy of `info` (`registry.pickle_stage_info`), with no
+    memo of its own."""
+    held = registry.StageRegistry()
+    held.add_existing(registry.pickle_stage_info(info))
+    return held
+
+
 def test_registered_manifest_rechecks_defaults_a_persistent_hit_replayed_in_one_pass(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -299,8 +307,7 @@ def test_registered_manifest_rechecks_defaults_a_persistent_hit_replayed_in_one_
     walked = dict(pipeline.ensure_fingerprint(name))
     fingerprint.flush_manifest_cache()
     fingerprint._close_state_db()
-    held = registry.StageRegistry()
-    held.add_existing(registry.pickle_stage_info(info))
+    held = _second_registry(info)
     walks = _Walks()
     # One pass keeps the helper's identity token as the hit read it, so only the token of the
     # default itself can turn the stale persistent entry away.
@@ -371,20 +378,25 @@ def test_registered_manifest_rechecks_a_reached_loader_methods_literal_default(
     assert after == fresh
 
 
-# Each method of these classes runs code of the helper module: an `__eq__` that finds any value
-# equal, and container methods that a subclass assigned to `__defaults__` or `__kwdefaults__` runs.
-_HOOKED_HELPER = (
-    b"class HookedValue:\n"
-    + b"    def __eq__(self, other):\n        return True\n\n"
-    + b"    def __hash__(self):\n        return 0\n\n"
-    + b"    def __repr__(self):\n        return repr('a')\n\n\n"
-    + b"class HookedTuple(tuple):\n"
+# A `tuple` and a `dict` subclass whose methods run code of the helper module when an instance
+# assigned to `__defaults__` or `__kwdefaults__` is listed.
+_HOOKED_CONTAINERS = (
+    b"class HookedTuple(tuple):\n"
     + b"    def __len__(self):\n        return tuple.__len__(self)\n\n"
     + b"    def __iter__(self):\n        return tuple.__iter__(self)\n\n\n"
     + b"class HookedDict(dict):\n"
     + b"    def __len__(self):\n        return dict.__len__(self)\n\n"
     + b"    def __iter__(self):\n        return dict.__iter__(self)\n\n"
     + b"    def items(self):\n        return dict.items(self)\n\n\n"
+)
+# Each method of these classes runs code of the helper module: an `__eq__` that finds any value
+# equal, and the container methods of `_HOOKED_CONTAINERS`.
+_HOOKED_HELPER = (
+    b"class HookedValue:\n"
+    + b"    def __eq__(self, other):\n        return True\n\n"
+    + b"    def __hash__(self):\n        return 0\n\n"
+    + b"    def __repr__(self):\n        return repr('a')\n\n\n"
+    + _HOOKED_CONTAINERS
     + b"class HookedInt(int):\n"
     + b"    def __eq__(self, other):\n        return True\n\n"
     + b"    def __hash__(self):\n        return 0\n\n"
@@ -591,9 +603,7 @@ def _persistent_hit_memo(
     pipeline.ensure_fingerprint(info["name"])
     fingerprint.flush_manifest_cache()
     fingerprint._close_state_db()
-    held = registry.StageRegistry()
-    held.add_existing(registry.pickle_stage_info(info))
-    return held.ensure_fingerprint
+    return _second_registry(info).ensure_fingerprint
 
 
 @pytest.mark.parametrize(("helper_source", "attribute", "assigned"), _ADDED_DEFAULT_ROWS)
@@ -651,6 +661,45 @@ def test_registered_manifest_detects_changed_default_sets(
     )
 
 
+_STR_SUBCLASS_NAME_HELPER = (
+    b"class Name(str):\n    pass\n\n\n"
+    + b"def helper(x: int, *, value: int = 1) -> str:\n    return repr(x + value)\n"
+)
+
+
+def test_persistent_hit_sees_a_default_added_beside_a_str_subclass_keyword_name(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = source_races.Route(same_stat_project, "registry_default_helper", "project")
+    route.write(_STR_SUBCLASS_NAME_HELPER)
+    module = route.load(monkeypatch)
+    helper = cast("types.FunctionType", module.helper)
+    monkeypatch.setattr(helper, "__kwdefaults__", {module.Name("value"): 1})
+    stage = source_races.load_stage(same_stat_project, monkeypatch, _ADDED_DEFAULT_PIPELINE)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    name = "defaults/stage"
+    info = pipeline.get_stage(name)
+    key = "default:registry_default_helper.helper.x"
+
+    assert stage() == "zero"
+    lookup = functools.partial(_persistent_hit_memo(pipeline, info), name)
+    walks = _Walks()
+    # One pass keeps the helper's identity token as the hit read it, so only the read of the
+    # default set can turn the stored entry away.
+    with fingerprint.fingerprint_pass():
+        before = source_races._profiled(walks, lookup)
+        assert walks.calls == 0, "The first lookup must take the stored entry"
+
+        monkeypatch.setattr(helper, "__defaults__", (5,))
+
+        assert stage() == "6"
+        after = lookup()
+    fresh = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
+    assert key not in before
+    assert after == fresh, "A hit must see a default added beside a str-subclass keyword name"
+    assert after[key] == "5"
+
+
 @pytest.mark.parametrize(
     ("helper_source", "attribute", "restored"),
     [
@@ -684,6 +733,7 @@ def test_registered_manifest_rechecks_removed_and_restored_defaults(
     name = "defaults/stage"
     info = pipeline.get_stage(name)
     key = "default:registry_default_helper.helper.value"
+    lookup = functools.partial(pipeline.ensure_fingerprint, name)
 
     assert stage() == "1"
     first = pipeline.ensure_fingerprint(name)
@@ -695,7 +745,9 @@ def test_registered_manifest_rechecks_removed_and_restored_defaults(
     monkeypatch.setattr(helper, attribute, None)
 
     assert stage() == "zero"
-    removed = pipeline.ensure_fingerprint(name)
+    removing = _FingerprintComputations()
+    removed = source_races._profiled(removing, lookup)
+    assert removing.calls == 1, "The removed default must compute again, once"
     fresh_removed = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
     assert key not in fresh_removed, "An uncached walk must detect the removed default"
     assert removed == fresh_removed
@@ -704,7 +756,9 @@ def test_registered_manifest_rechecks_removed_and_restored_defaults(
     monkeypatch.setattr(helper, attribute, restored)
 
     assert stage() == "1"
-    after = pipeline.ensure_fingerprint(name)
+    restoring = _FingerprintComputations()
+    after = source_races._profiled(restoring, lookup)
+    assert restoring.calls == 1, "The restored default must compute again, once"
     fresh_after = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
     assert loaded_source.source_revision() is revision
     assert fresh_after[key] == "1", "An uncached walk must detect the restored default"
@@ -712,27 +766,17 @@ def test_registered_manifest_rechecks_removed_and_restored_defaults(
     assert after == fresh_after
 
 
-# What a row of the unreleased schema 46, which read no default set, holds: the fields of a
-# manifest cache row (`fingerprint._cached_stage_manifest`) and the kinds of walk steps its
-# reads replay (`fingerprint._read_step`, `fingerprint._read_token`).
+# The fields of a manifest cache row (`fingerprint._cached_stage_manifest`) of the unreleased
+# schema 46, which took no `ds` read of a function's defaults.
 _SCHEMA_46_FIELDS = ("m", "s", "r", "o", "p", "w")
-_SCHEMA_46_STEP_KINDS = frozenset(
-    (
-        "g c d a cfg sub us ca mc n np m b ob fd bi lc hc fc lm lr u cls source hints schema "
-        + "pf pa pk i s k kk at sl bv ea ec ev mf cm ms pg ps pd cp wr df mp nf to ta px ns sd"
-    ).split()
-)
 
 
 def _schema_46_row(stored: bytes) -> bytes:
-    """A stored manifest cache row with only the fields and reads a schema-46 row holds."""
+    """A stored manifest cache row with only the fields a schema-46 row holds and without its
+    `ds` reads."""
     row = cast("dict[str, object]", json.loads(stored))
     reads = cast("list[tuple[list[str], str]]", row["r"])
-    row["r"] = [
-        [path, token]
-        for path, token in reads
-        if path[-1].partition(":")[0] in _SCHEMA_46_STEP_KINDS
-    ]
+    row["r"] = [[path, token] for path, token in reads if path[-1] != "ds"]
     return json.dumps({field: row[field] for field in _SCHEMA_46_FIELDS}).encode()
 
 
@@ -764,18 +808,15 @@ def test_manifest_cache_without_default_set_evidence_is_a_miss(
             stored = db.get_raw(key)
             assert stored is not None, "The schema-46 lookup must store a real cache row"
             db.put_raw(key, _schema_46_row(stored))
-        probe = registry.StageRegistry()
-        probe.add_existing(registry.pickle_stage_info(info))
+        probe = _second_registry(info)
         probe_walks = _Walks()
         hit = source_races._profiled(probe_walks, functools.partial(probe.ensure_fingerprint, name))
         assert probe_walks.calls == 0, "The schema-46 row must be a hit at schema 46"
         assert hit == legacy
     assert "func:registry_default_helper.helper" in legacy
     assert not source_races.native_unreadable(legacy), legacy
-    held = registry.StageRegistry()
-    held.add_existing(registry.pickle_stage_info(info))
-    replayed = registry.StageRegistry()
-    replayed.add_existing(registry.pickle_stage_info(info))
+    held = _second_registry(info)
+    replayed = _second_registry(info)
     walks = _Walks()
     # One pass keeps the helper's identity token as the first lookup read it, so no read the
     # schema-46 row holds changes with the added default. `replayed` has no memo to refuse.
@@ -840,16 +881,6 @@ def test_included_pipeline_rechecks_the_default_set_of_its_copied_memo(
     assert computations.calls == 1, "The added default must compute the included stage once"
 
 
-# Containers whose methods run code of the helper module, as those of `_HOOKED_HELPER` do.
-_HOOKED_CONTAINERS = (
-    b"class HookedTuple(tuple):\n"
-    + b"    def __len__(self):\n        return tuple.__len__(self)\n\n"
-    + b"    def __iter__(self):\n        return tuple.__iter__(self)\n\n\n"
-    + b"class HookedDict(dict):\n"
-    + b"    def __len__(self):\n        return dict.__len__(self)\n\n"
-    + b"    def __iter__(self):\n        return dict.__iter__(self)\n\n"
-    + b"    def items(self):\n        return dict.items(self)\n\n\n"
-)
 _NO_FINGERPRINT_PIPELINE = (
     b"import pivot\n"
     + b"from registry_default_helper import helper\n\n\n"
