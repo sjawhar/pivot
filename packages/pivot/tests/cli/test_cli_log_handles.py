@@ -4706,6 +4706,165 @@ def test_deferred_restore_failure_propagates_with_the_originating_call_error(
     assert pipe_result.stderr == _DEFERRED_RESTORE_PIPE.encode(), pipe_result
 
 
+# Call 2 reserves its final write behind Call 1's held A1, then pauses before preparing its
+# text. Call 1 leaves its stand-in pending. Call 2's sink then fails, its own swap restore raises
+# first-restore, and the pending Call 1 restore raises second-restore.
+_EARLIER_SWAP_RESTORE_ERROR = r"""
+import contextlib, contextvars, logging, sys, threading
+from pivot.cli import _own_emit
+
+TERMINAL = sys.stderr.isatty()
+a1_started = threading.Event()
+call2_queued = threading.Event()
+call1_done = threading.Event()
+worker_errors = []
+restore_order = []
+collectors = []
+
+
+def _pause_reserved_write(frame, event, arg):
+    if event == 'call' and frame.f_code is _own_emit._collected_text.__code__:
+        sys.settrace(None)
+        call2_queued.set()
+        assert call1_done.wait(20), 'Call 1 did not return with the reserved write pending'
+        return None
+    return _pause_reserved_write
+
+
+class FailsCall2Write:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text == 'A1\n':
+            if TERMINAL:
+                a1_started.set()
+                assert call2_queued.wait(20), 'Call 2 never reserved its final write'
+                return self.target.write(text)
+            written = self.target.write(text)
+            a1_started.set()
+            return written
+        if TERMINAL and text == 'A2\n':
+            raise OSError('sink-fail')
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class OverlappingCalls(logging.StreamHandler):
+    def handle(self, record):
+        collector = _own_emit.collection_for(self)
+        if collector is not None:
+            collectors.append(collector)
+        if record.getMessage() == 'first':
+            self.worker = threading.Thread(
+                target=contextvars.copy_context().run, args=(self.second,), daemon=True
+            )
+            self.worker.start()
+            self.stream.write('A1\n')
+        else:
+            self.stream.write('A2\n')
+        return True
+
+    def second(self):
+        try:
+            assert a1_started.wait(20), 'A1 never reached the stream'
+            if TERMINAL:
+                sys.settrace(_pause_reserved_write)
+            logger.warning('second')
+        except BaseException as error:
+            worker_errors.append(error)
+        finally:
+            sys.settrace(None)
+
+    def handleError(self, record):
+        assert repr(sys.exception()) == "OSError('sink-fail')", sys.exception()
+
+
+@contextlib.contextmanager
+def _raises_after_restore(swap, message):
+    try:
+        with swap:
+            yield
+    finally:
+        restore_order.append(message)
+        raise RuntimeError(message)
+
+
+original_swap = _own_emit._stream_swap
+
+
+def _failing_swap(handled, collector):
+    swap = original_swap(handled, collector)
+    if handled is handler:
+        assert swap is not None, 'the terminal handler declined collection'
+        message = 'second-restore' if not collectors else 'first-restore'
+        return _raises_after_restore(swap, message)
+    return swap
+
+
+previous = sys.stderr
+sys.stderr = FailsCall2Write(previous)
+try:
+    handler = OverlappingCalls(sys.stderr)
+    logger = logging.getLogger('own-handle-earlier-swap-restore-error')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _own_emit._stream_swap = _failing_swap
+    try:
+        try:
+            logger.warning('first')
+            if TERMINAL:
+                assert len(collectors) == 2, collectors
+                writes = collectors[0].writes
+                assert collectors[1].writes is writes, 'the calls did not share their queue'
+                assert len(writes.restores) == 1, 'Call 1 did not retain its stand-in'
+                assert not writes.idle(), 'Call 2 has no pending final write'
+        finally:
+            call1_done.set()
+        handler.worker.join(20)
+        assert not handler.worker.is_alive(), 'Call 2 did not end'
+        assert handler.stream is sys.stderr, 'the stream was not restored'
+        assert id(handler) not in _own_emit._calls_in_progress, 'a counted call remains'
+        if TERMINAL:
+            assert writes.idle() and not writes.restores, 'the shared queue did not finish'
+        sys.stderr.write('caught: ' + repr(worker_errors[0] if worker_errors else None) + '\n')
+        sys.stderr.write('restores: ' + repr(restore_order) + '\n')
+    finally:
+        _own_emit._stream_swap = original_swap
+finally:
+    sys.stderr = previous
+"""
+_EARLIER_SWAP_RESTORE_PTY = (
+    "A1\ncaught: RuntimeError('first-restore')\nrestores: ['first-restore', 'second-restore']\n"
+)
+_EARLIER_SWAP_RESTORE_PIPE = "A1\nA2\ncaught: None\nrestores: []\n"
+
+
+def test_earlier_swap_restore_error_wins_over_pending_restore_error(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """Call 1 retains its stand-in while Call 2 shares its queue with a reserved final write.
+    Call 2's sink fails once Call 1 ends. Its swap restore raises ``first-restore`` before the
+    pending Call 1 restore raises ``second-restore``. Both real swaps close, but the first
+    restore error propagates, the queue goes idle, and no counted call remains. On a pipe
+    neither collection nor restoration runs and both writes succeed. The swap wrappers inject
+    only the restore errors. Owner: ``_own_emit._emit_collected``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-earlier-swap-restore-error", _EARLIER_SWAP_RESTORE_ERROR
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _EARLIER_SWAP_RESTORE_PTY.encode(), pty_result
+    assert pipe_result.stderr == _EARLIER_SWAP_RESTORE_PIPE.encode(), pipe_result
+
+
 # Mode A: Call 2 shares Call 1's queue and defers its stand-in while Call 1's final A1 write waits.
 # Call 1 then drains A2, which raises RecursionError or OSError (whose handleError raises
 # RuntimeError). Mode B: single-call handover with RecursionError on A while a copied-context
@@ -5434,6 +5593,179 @@ def test_interrupt_between_writes_in_drain_finishes_the_queue_and_restores(
 
     assert pty_result.stderr == _INTERRUPT_BETWEEN_WRITES_PTY.encode(), pty_result
     assert pipe_result.stderr == _INTERRUPT_BETWEEN_WRITES_PIPE.encode(), pipe_result
+
+
+# Two copied-context direct writers queue behind the outer call's held A. Interrupt W1 before
+# _write_then_mark starts, or deliver real SIGINT while its dequeue lock is held by a helper.
+# Recovery must retain W1 as well as W2, propagate the interrupt, and finish restoration.
+_INTERRUPT_BEFORE_DRAIN_WRITE = r"""
+import _thread, contextvars, inspect, logging, sys, threading, time
+from pivot.cli import _own_emit
+
+TERMINAL = sys.stderr.isatty()
+a_started = threading.Event()
+w1_done = threading.Event()
+w2_done = threading.Event()
+parked = threading.Event()
+holding = threading.Event()
+injected = []
+producer_errors = []
+returned = []
+caught = []
+workers = []
+
+write_code = _own_emit._Writes._write_then_mark.__code__
+if MODE == 'after-pop-sigint':
+    source, first_line = inspect.getsourcelines(_own_emit._Writes._write_then_mark)
+    pop_index = next(index for index, line in enumerate(source) if 'self.queued.popleft()' in line)
+    assert source[pop_index - 1].strip() == 'with self.lock:', source
+    lock_line = first_line + pop_index - 1
+
+
+def _interrupt_before_write(frame, event, arg):
+    if frame.f_code is write_code and frame.f_locals['entry']['text'] == 'W1\n':
+        if MODE == 'before-pop' and event == 'call':
+            injected.append(True)
+            sys.settrace(None)
+            raise KeyboardInterrupt
+        if MODE == 'after-pop-sigint' and event == 'line' and frame.f_lineno == lock_line:
+            sys.settrace(None)
+            parked.set()
+            assert holding.wait(20), 'the helper never acquired the dequeue lock'
+            return None
+    return _interrupt_before_write
+
+
+def _hold_dequeue_lock():
+    try:
+        assert parked.wait(20), 'the drain never reached the dequeue lock'
+        with handler.collector.writes.lock:
+            holding.set()
+            time.sleep(0.15)  # Let main block inside RLock.__enter__ before setting its SIGINT flag.
+            injected.append(True)
+            _thread.interrupt_main()
+            time.sleep(0.05)  # Deliver at the lock exit after popleft, not inside the trace.
+    except BaseException as error:
+        producer_errors.append(repr(error))
+
+
+class HoldsOuterWrite:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text == 'A\n':
+            if TERMINAL:
+                a_started.set()
+                assert w2_done.wait(20), 'the direct producers never finished queueing'
+                return self.target.write(text)
+            written = self.target.write(text)
+            a_started.set()
+            return written
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class TwoDirectProducers(logging.StreamHandler):
+    def handle(self, record):
+        self.collector = _own_emit.collection_for(self)
+        for index in (1, 2):
+            worker = threading.Thread(
+                target=contextvars.copy_context().run, args=(self.produce, index), daemon=True
+            )
+            workers.append(worker)
+            worker.start()
+        self.stream.write('A\n')
+        return True
+
+    def produce(self, index):
+        try:
+            assert a_started.wait(20), 'A never reached the stream'
+            if index == 2:
+                assert w1_done.wait(20), 'W1 never returned'
+            self.stream.write('W' + str(index) + '\n')
+            returned.append(index)
+        except BaseException as error:
+            producer_errors.append(repr(error))
+        finally:
+            (w1_done if index == 1 else w2_done).set()
+
+
+previous = sys.stderr
+sys.stderr = HoldsOuterWrite(previous)
+try:
+    handler = TwoDirectProducers(sys.stderr)
+    logger = logging.getLogger('own-handle-interrupt-before-drain-write')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    if TERMINAL and MODE == 'after-pop-sigint':
+        helper = threading.Thread(target=_hold_dequeue_lock, daemon=True)
+        workers.append(helper)
+        helper.start()
+    try:
+        sys.settrace(_interrupt_before_write)
+        logger.warning('outer')
+    except KeyboardInterrupt as error:
+        caught.append(type(error).__name__)
+    finally:
+        sys.settrace(None)
+    for worker in workers:
+        worker.join(20)
+        assert not worker.is_alive(), 'a producer or the lock holder did not end'
+    assert producer_errors == [], producer_errors
+    assert returned == [1, 2], returned
+    collector = handler.collector
+    sys.stderr.write('collected: ' + repr(collector is not None) + '\n')
+    sys.stderr.write('injected: ' + repr(bool(injected)) + '\n')
+    sys.stderr.write('caught: ' + repr(caught) + '\n')
+    sys.stderr.write('restored: ' + repr(handler.stream is sys.stderr) + '\n')
+    sys.stderr.write('idle: ' + repr(collector is None or collector.writes.idle()) + '\n')
+    sys.stderr.write('counts: ' + repr(_own_emit._calls_in_progress.get(id(handler))) + '\n')
+finally:
+    sys.stderr = previous
+"""
+_INTERRUPT_BEFORE_DRAIN_WRITE_PTY = (
+    "A\nW1\nW2\ncollected: True\ninjected: True\ncaught: ['KeyboardInterrupt']\n"
+    "restored: True\nidle: True\ncounts: None\n"
+)
+_INTERRUPT_BEFORE_DRAIN_WRITE_PIPE = (
+    "A\nW1\nW2\ncollected: False\ninjected: False\ncaught: []\n"
+    "restored: True\nidle: True\ncounts: None\n"
+)
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        pytest.param("MODE = 'before-pop'\n" + _INTERRUPT_BEFORE_DRAIN_WRITE, id="before-pop"),
+        pytest.param(
+            "MODE = 'after-pop-sigint'\n" + _INTERRUPT_BEFORE_DRAIN_WRITE, id="after-pop-sigint"
+        ),
+    ),
+)
+def test_interrupt_before_write_starts_in_drain_keeps_entry_and_restores(
+    terminal_probe_driver: terminal_probe.Probe, source: str
+) -> None:
+    """Two copied-context direct producers queue W1 and W2 behind the outer call's held A.
+    A trace raises ``KeyboardInterrupt`` on ``_write_then_mark``'s call event before its pop,
+    or parks main at its dequeue lock while a helper holds that lock and uses
+    ``_thread.interrupt_main()``. In the latter case the trace is removed before real SIGINT
+    arrives just after the pop. Recovery writes A, W1 and W2 once in order, propagates the
+    interrupt, restores the stream, leaves the queue idle and clears the call count. On a pipe
+    no collection or interrupt occurs. Owners: ``_own_emit._Writes._write_then_mark`` and
+    ``_own_emit._Writes.drain``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-interrupt-before-drain-write", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _INTERRUPT_BEFORE_DRAIN_WRITE_PTY.encode(), pty_result
+    assert pipe_result.stderr == _INTERRUPT_BEFORE_DRAIN_WRITE_PIPE.encode(), pipe_result
 
 
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
