@@ -26,8 +26,9 @@ _active_collectors: contextvars.ContextVar[tuple[_StreamCollector, ...]] = conte
 _descriptor_lock = threading.RLock()
 _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
 # The collecting and own-handle calls in progress, by id of their handler. Such a call holds no
-# lock that the TUI's takeover could wait on, so takeover waits on this count instead.
-_calls_changed = threading.Condition(threading.Lock())
+# lock that the TUI's takeover could wait on, so takeover waits on this count instead. An RLock,
+# so a signal handler or finalizer that logs inside a counted call cannot deadlock its thread.
+_calls_changed = threading.Condition()
 _calls_in_progress = dict[int, int]()
 
 
@@ -51,18 +52,17 @@ def process_stream(handler: logging.Handler) -> TextIO | None:
         return None
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
     active = collection_for(stream_handler)
-    # Typeshed's TextIO is not what a collector standing in for the stream is.
-    stream = cast("object", active.bound_stream if active is not None else stream_handler.stream)
-    if type(stream) is _StreamCollector:
-        stream = stream.bound_stream
-    return (
-        cast("TextIO", stream)
-        if stream is sys.stderr
-        or stream is sys.stdout
-        or stream is sys.__stderr__
-        or stream is sys.__stdout__
-        else None
-    )
+    stream = _stood_for(active.bound_stream if active is not None else stream_handler.stream)
+    for process in (sys.stderr, sys.stdout, sys.__stderr__, sys.__stdout__):
+        if stream is process:
+            return process
+    return None
+
+
+def _stood_for(stream: object) -> object:
+    """The stream that a collector in its place stands for, else ``stream`` itself."""
+    # An object parameter: typeshed's TextIO for a handler's stream has no room for a collector.
+    return stream.bound_stream if type(stream) is _StreamCollector else stream
 
 
 @contextlib.contextmanager
@@ -91,8 +91,8 @@ def _idle(handlers: Collection[logging.Handler]) -> bool:
 def run_when_idle(handlers: Collection[logging.Handler], action: Callable[[], object]) -> bool:
     """Run ``action`` and return True if none of the handlers has a call in progress, else False.
 
-    The action runs under the count's lock, so no counted call of these handlers starts until it
-    has returned.
+    The check and the action happen under the count's lock, so no counted call of these
+    handlers starts between them.
     """
     with _calls_changed:
         if not _idle(handlers):
@@ -191,11 +191,15 @@ class _StreamDescriptor:
         self.original.__delete__(instance)
 
 
-class _SwappedStream(TypedDict):
-    """A handler's stream attribute while its overlapping collecting calls stand a collector in."""
+_ABSENT = object()  # The value of a stream attribute that the handler does not have.
 
-    previous: object  # The attribute's value that the last call puts back.
-    had_stream: bool
+
+class _SwappedStream(TypedDict):
+    """A handler's stream attribute while its overlapping collecting calls stand collectors in."""
+
+    first: object  # What the first collector replaced, or _ABSENT.
+    # Each collector Pivot put in, by id, with what it replaced; the reference keeps the id unique.
+    replaced: dict[int, tuple[_StreamCollector, object]]
     calls: int
 
 
@@ -211,32 +215,29 @@ def _swap_stream_attribute(
 
     Overlapping calls share one count. Every collector of the handler routes a write by the
     writing context, so whichever stands in serves each call's collection, and a write from no
-    collecting call goes to the bound stream. The last call puts back the attribute it found,
-    unless the subclass set a stream of its own; setting a collector counts as Pivot's change.
-    The handler's lock is held only while the stand-in is put in place and back, never across
-    the call, and is taken before the descriptor lock.
+    collecting call goes to the bound stream. When the last call ends, a collector that Pivot put
+    in gives back what it replaced, any other collector gives back what the first collector
+    replaced, and a stream the subclass set stays.
     """
     key = id(handler)
     fields = vars(handler)
-    # Python's StreamHandler.setStream swaps the stream under the handler's lock, so a setStream
-    # from another thread cannot land between Pivot's read and its install or restore.
-    handler.acquire()
-    try:
-        with _descriptor_lock:
-            swapped = _swapped_streams.get(key)
-            current = fields.get("stream")
-            if swapped is None:
-                swapped = _SwappedStream(previous=current, had_stream="stream" in fields, calls=0)
-                _swapped_streams[key] = swapped
-                fields["stream"] = collector
-            elif type(current) is not _StreamCollector:
-                # The subclass set its own stream during an overlapping call: that one is put back.
-                swapped["previous"] = current
-                swapped["had_stream"] = "stream" in fields
-                fields["stream"] = collector
-            swapped["calls"] += 1
-    finally:
-        handler.release()
+    # The caller holds the handler's lock while this enters, from the read that decided the call
+    # on; the exit takes it itself. Python's StreamHandler.setStream swaps the stream under that
+    # lock, so another thread's setStream lands before that read or after the install, and
+    # before or after the restore, never in between. The call itself runs with no lock.
+    with _descriptor_lock:
+        current = fields.get("stream", _ABSENT)
+        swapped = _swapped_streams.get(key)
+        if swapped is None:
+            swapped = _SwappedStream(
+                first=current, replaced=dict[int, tuple[_StreamCollector, object]](), calls=0
+            )
+            _swapped_streams[key] = swapped
+        # The first call puts its collector in, and so does one that finds the subclass's stream.
+        if swapped["calls"] == 0 or type(current) is not _StreamCollector:
+            swapped["replaced"][id(collector)] = (collector, current)
+            fields["stream"] = collector
+        swapped["calls"] += 1
     try:
         yield
     finally:
@@ -246,11 +247,14 @@ def _swap_stream_attribute(
                 swapped["calls"] -= 1
                 if swapped["calls"] == 0:
                     del _swapped_streams[key]
-                    if type(fields.get("stream")) is _StreamCollector:
-                        if swapped["had_stream"]:
-                            fields["stream"] = swapped["previous"]
-                        else:
+                    standing = fields.get("stream", _ABSENT)
+                    if type(standing) is _StreamCollector:
+                        put_in = swapped["replaced"].get(id(standing))
+                        restore = swapped["first"] if put_in is None else put_in[1]
+                        if restore is _ABSENT:
                             del fields["stream"]
+                        else:
+                            fields["stream"] = restore
         finally:
             handler.release()
 
@@ -359,19 +363,19 @@ def _emit_collected(
     handler: logging.StreamHandler[TextIO],
     record: logging.LogRecord,
     collector: _StreamCollector,
-    swap: contextlib.AbstractContextManager[None],
+    swapped: contextlib.ExitStack,
     call: Callable[[logging.LogRecord], object],
 ) -> None:
     """Run emit or an own handle with collection, then apply the deferred-sink error rules.
 
-    The swap restores the stream and descriptor before finishing, including on a failed call.
-    The final write and its flush hold the handler's lock, as emit's own write does.
-    A failed final write or flush goes to handleError; RecursionError propagates. When the call
-    already raised, preserve that error and suppress any Exception from handleError instead.
+    ``swapped`` holds the stand-in the caller entered; it is undone before finishing, including
+    on a failed call. The final write and its flush hold the handler's lock, as emit's own write
+    does. A failed final write or flush goes to handleError; RecursionError propagates. When the
+    call already raised, preserve that error and suppress any Exception from handleError instead.
     """
     call_failed = False
     try:
-        with swap:
+        with swapped:
             token = _active_collectors.set((*_active_collectors.get(), collector))
             try:
                 call(record)
@@ -410,11 +414,14 @@ def _collect_call(
     A route's call of the whole handle collects for an own handle or an own emit. The base
     handle hook's accepted emit collects for an own emit only, so the emit inside an own handle
     that other code calls directly keeps its native line. Only a handler whose own type is a
-    StreamHandler is read further. No lock is held across the call, as logging holds none
-    across a handle, so calls of one handler can overlap: each keeps its own collection. The
-    handler's lock is taken only briefly, to put a stand-in stream in place and back, and for
-    the final write. The call is counted for the TUI's takeover to wait on. A call that two
-    immutable classes decline runs unchanged.
+    StreamHandler is read further. Under the handler's lock, one step reads the stream that
+    decides the call, makes the collector and puts its stand-in in place; the stream's isatty
+    and a stream property run there, as native emit and setStream run stream code under it.
+    The call itself then runs as its route runs it: an emit under the lock that handle_record
+    holds, a whole handle with none, so calls of one handler can overlap, each with its own
+    collection. Putting the stand-in back and the final write take the lock again. The call is
+    counted for the TUI's takeover to wait on. A call that two immutable classes decline runs
+    unchanged.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
@@ -424,17 +431,24 @@ def _collect_call(
         call(record)
         return
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
-    stream = process_stream(stream_handler)
-    if stream is None or not _terminal_values.is_terminal(stream):
-        call(record)
-        return
-    collector = _StreamCollector(stream_handler, stream)
-    swap = _stream_swap(stream_handler, collector)
-    if swap is None:
+    collector: _StreamCollector | None = None
+    swapped = contextlib.ExitStack()
+    stream_handler.acquire()
+    try:
+        stream = process_stream(stream_handler)
+        if stream is not None and _terminal_values.is_terminal(stream):
+            made = _StreamCollector(stream_handler, stream)
+            swap = _stream_swap(stream_handler, made)
+            if swap is not None:
+                swapped.enter_context(swap)
+                collector = made
+    finally:
+        stream_handler.release()
+    if collector is None:
         call(record)
         return
     with counted_call(stream_handler):
-        _emit_collected(stream_handler, record, collector, swap, call)
+        _emit_collected(stream_handler, record, collector, swapped, call)
 
 
 def collect_handle(
