@@ -97,72 +97,77 @@ def _run_with_tui(
 
     state_dir = config.get_state_dir()
     socket_path = state_dir / "agent.sock"
-    # Refuses, before any worker or the TUI starts, while a server answers on the socket
-    agent_rpc.claim_socket(socket_path)
+    # Claims the socket's path before any worker or the TUI starts: refuses while another server
+    # holds it or answers on the socket. The source adopts the claim and holds it until its
+    # listener closes.
+    with agent_rpc.claim_socket(socket_path) as claim:
+        app = tui_run.PivotApp(
+            stage_names=stages_list,
+            tui_log=tui_log,
+            socket_path=socket_path,
+        )
 
-    app = tui_run.PivotApp(
-        stage_names=stages_list,
-        tui_log=tui_log,
-        socket_path=socket_path,
-    )
+        result_future: concurrent.futures.Future[dict[str, executor_core.ExecutionSummary]] = (
+            concurrent.futures.Future()
+        )
 
-    result_future: concurrent.futures.Future[dict[str, executor_core.ExecutionSummary]] = (
-        concurrent.futures.Future()
-    )
-
-    async def run_engine_fn(
-        socket_ready: threading.Event,
-    ) -> dict[str, executor_core.ExecutionSummary]:
-        async with engine.Engine(
-            pipeline=pipeline,
-            resource_capacity=resource_capacity,
-            no_commit=no_commit,
-            on_error=on_error,
-        ) as eng:
-            result_sink = _run_common.configure_result_collector(eng)
-            _run_common.configure_output_sink(
-                eng,
-                quiet=False,
-                as_json=False,
-                use_console=False,
-                jsonl_callback=None,
-            )
-
-            eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-            rpc_handler = agent_rpc.AgentRpcHandler(
-                engine=eng,
-                event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
-            )
-            eng.add_source(
-                agent_rpc.AgentRpcSource(
-                    socket_path=socket_path, handler=rpc_handler, ready=socket_ready
-                )
-            )
-
-            _configure_oneshot_source(
-                eng,
-                stages_list,
-                force=force,
-                resource_capacity=resource_capacity or {},
+        async def run_engine_fn(
+            socket_ready: threading.Event,
+        ) -> dict[str, executor_core.ExecutionSummary]:
+            async with engine.Engine(
+                pipeline=pipeline,
+                resource_capacity=resource_capacity,
                 no_commit=no_commit,
                 on_error=on_error,
-                allow_uncached_incremental=allow_uncached_incremental,
-                checkout_missing=checkout_missing,
-            )
-            await eng.run(exit_on_completion=True)
-            stage_results = await result_sink.get_results()
-            return _run_common.convert_results(stage_results)
+            ) as eng:
+                result_sink = _run_common.configure_result_collector(eng)
+                _run_common.configure_output_sink(
+                    eng,
+                    quiet=False,
+                    as_json=False,
+                    use_console=False,
+                    jsonl_callback=None,
+                )
 
-    _run_common.run_tui_with_engine(
-        app,
-        run_engine_fn,
-        socket_path,
-        result_future=result_future,
-    )
+                eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+                rpc_handler = agent_rpc.AgentRpcHandler(
+                    engine=eng,
+                    event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
+                )
+                eng.add_source(
+                    agent_rpc.AgentRpcSource(
+                        socket_path=socket_path,
+                        handler=rpc_handler,
+                        ready=socket_ready,
+                        claim=claim,
+                    )
+                )
 
-    # Done once run_tui_with_engine returns: the run's results, or the engine's error. A stopped
-    # run (the person's quit, Ctrl+C) raised instead, so no "No stages to run" follows it.
-    return result_future.result()
+                _configure_oneshot_source(
+                    eng,
+                    stages_list,
+                    force=force,
+                    resource_capacity=resource_capacity or {},
+                    no_commit=no_commit,
+                    on_error=on_error,
+                    allow_uncached_incremental=allow_uncached_incremental,
+                    checkout_missing=checkout_missing,
+                )
+                await eng.run(exit_on_completion=True)
+                stage_results = await result_sink.get_results()
+                return _run_common.convert_results(stage_results)
+
+        _run_common.run_tui_with_engine(
+            app,
+            run_engine_fn,
+            socket_path,
+            result_future=result_future,
+        )
+
+        # Done once run_tui_with_engine returns: the run's results, or the engine's error. A
+        # stopped run (the person's quit, Ctrl+C) raised instead, so no "No stages to run"
+        # follows it.
+        return result_future.result()
 
 
 def _run_json_mode(
