@@ -25,8 +25,8 @@ _FUNCTION = "def value():\n    return 7\n"
 _CLASS = "class Worker:\n    VALUE = 7\n"
 _SIZES = (0, 128, 1024)
 # Fixed budgets for the work one update attempt may do beyond the same attempt beside no
-# unrelated record. A bounded retirement step fits within them; one copy or scan of every one
-# of 1024 unrelated records, or one probe of every one of 128 unrelated markers, does not.
+# unrelated record. They bound only the work the observer counts, in the forms `source_work`
+# names; a bounded retirement step fits within them.
 _ENTRY_ALLOWANCE = 256
 _PROBE_ALLOWANCE = 64
 

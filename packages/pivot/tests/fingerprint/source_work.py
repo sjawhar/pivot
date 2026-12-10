@@ -16,10 +16,18 @@ import immutables
 
 from pivot import loaded_source
 
+# The observer counts the work of Pivot's source-state code in these forms only: calls of the
+# copying constructors and builtins below, `copy` of a dict, list or set, `dict.fromkeys`, the
+# updating and combining methods, the set and dict operators, unpacking, one visit per loop step,
+# and one probe per call of `sys.getrefcount`. It neither counts nor reports any other form, such
+# as sequence concatenation and slicing (`t + (item,)`, `x[:]`), membership and equality scans,
+# or another call that copies or scans a collection, such as `sum`, `max`, `min`, `any`, `all`,
+# `str.join`, `collections.deque` or `copy.copy`.
+#
 # Constructors and builtins that copy every entry of a sized positional argument. The observer
-# also counts the copying methods and instructions below, and reports each copy form whose size it
-# cannot read (`Work.unmeasured`), such as one that takes a builtin iterator's entries, rather
-# than counting it as zero.
+# also counts the copying methods and instructions below, and reports each of these copy forms
+# whose size it cannot read (`Work.unmeasured`), such as one that takes a builtin iterator's
+# entries, rather than counting it as zero.
 _COPYING_BUILTINS = (dict, list, tuple, set, frozenset, sorted, immutables.Map)
 # Builtin methods of these collections that copy or visit every entry of each sized positional
 # argument: the updating ones into their receiver, the combining ones into a new collection that
@@ -557,10 +565,12 @@ class _Observer:
     a call that unpacks its positional arguments, whose copies no call event shows: the observer
     models those operands from the instructions before them in their block and reads them again
     in the running frame. `visited` adds one per loop step, so it counts each entry a generator
-    expression yields. A copy form whose operand the model does not name, whose read fails, or
-    that takes the entries of any other iterable with no length, such as a builtin iterator, goes
-    to `unmeasured`, never into a count as zero: the observer takes no entries to count them. The
-    hooks replace no call, argument or result, and hold no frame once they return.
+    expression yields. A recognized copy form whose operand the model does not name, whose read
+    fails, or that takes the entries of any other iterable with no length, such as a builtin
+    iterator, goes to `unmeasured`, never into a count as zero: the observer takes no entries to
+    count them. An operation the observer does not recognize, such as `t + (item,)` or `sum(m)`,
+    is neither counted nor reported. The hooks replace no call, argument or result, and hold no
+    frame once they return.
     """
 
     def __init__(self) -> None:
