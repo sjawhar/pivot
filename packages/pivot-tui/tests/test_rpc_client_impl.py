@@ -10,20 +10,26 @@ from __future__ import annotations
 # pyright: reportUntypedFunctionDecorator=false
 import asyncio
 import contextlib
+import functools
 import json
+import logging
+import math
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import anyio
 import anyio.abc
 import pytest
+from anyio._backends import _asyncio as backend
 
 import pivot_tui_rpc_test_helpers as rpc_helpers
+from pivot_tui import rpc_client_impl
 from pivot_tui.rpc_client_impl import RpcError, RpcPivotClient, RpcProtocolError
 from pivot_tui.testing import FakeRpcServer, socket_waits
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    import socket
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
     from pathlib import Path
 
 
@@ -928,3 +934,312 @@ async def test_disconnect_closes_at_0_2_s_when_the_lock_is_held(tmp_path: Path) 
             elapsed = time.monotonic() - started
         assert 0.19 <= elapsed < 0.5, f"disconnect's 0.2 s lock budget took {elapsed:.3f} s"
         assert raw.fileno() == -1, "the lock budget ended without closing the socket"
+
+
+# --- the call deadline ---
+
+
+class _Deadline(TypedDict):
+    """A client connected to a raw peer socket under the recorder, with its deadline's handles."""
+
+    client: RpcPivotClient
+    peer: socket.socket
+    waits: socket_waits.SocketWaits
+    raw_waits: list[str]
+    scopes: list[anyio.CancelScope]
+
+
+def _helper_enter_raw_wait(
+    owner: object,
+    loop: asyncio.AbstractEventLoop,
+    *,
+    original: Callable[..., asyncio.Future[Any]],
+    name: str,
+    entered: list[str],
+) -> asyncio.Future[Any]:
+    entered.append(name)
+    return original(owner, loop)
+
+
+def _helper_spy_raw_waits(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """List each entry into anyio's own raw-socket waits, whose readiness callback is unguarded."""
+    entered = list[str]()
+    for name in ("_wait_until_readable", "_wait_until_writable"):
+        original = getattr(backend._RawSocketMixin, name)
+        spy = functools.partialmethod(
+            _helper_enter_raw_wait, original=original, name=name, entered=entered
+        )
+        monkeypatch.setattr(backend._RawSocketMixin, name, spy, raising=True)
+    return entered
+
+
+@contextlib.contextmanager
+def _helper_fail_after(
+    delay: float | None,
+    shield: bool = False,
+    *,
+    original: Callable[[float | None, bool], contextlib.AbstractContextManager[anyio.CancelScope]],
+    scopes: list[anyio.CancelScope],
+) -> Iterator[anyio.CancelScope]:
+    with original(delay, shield) as scope:
+        scopes.append(scope)
+        yield scope
+
+
+def _helper_capture_fail_after_scopes(monkeypatch: pytest.MonkeyPatch) -> list[anyio.CancelScope]:
+    """List the scope of each ``anyio.fail_after`` entered from now on, so a test can expire it."""
+    scopes = list[anyio.CancelScope]()
+    wrapper = functools.partial(_helper_fail_after, original=anyio.fail_after, scopes=scopes)
+    monkeypatch.setattr(anyio, "fail_after", wrapper, raising=True)
+    return scopes
+
+
+@contextlib.asynccontextmanager
+async def _helper_deadline_client(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_Deadline]:
+    # The spy goes in before the recorder opens, so the recorder wraps it and both restore in order.
+    raw_waits = _helper_spy_raw_waits(monkeypatch)
+    with socket_waits.record_socket_waits() as waits:
+        scopes = _helper_capture_fail_after_scopes(monkeypatch)
+        async with await anyio.create_unix_listener(path) as listener:
+            client = RpcPivotClient()
+            await client.connect(path)
+            try:
+                async with await listener.accept() as peer:
+                    yield _Deadline(
+                        client=client,
+                        peer=peer.extra(anyio.abc.SocketAttribute.raw_socket),
+                        waits=waits,
+                        raw_waits=raw_waits,
+                        scopes=scopes,
+                    )
+            finally:
+                await client.disconnect()
+
+
+def _helper_status_reply(request_id: int, running: str) -> bytes:
+    """A status reply that only the stage it reports as running tells apart."""
+    result = {"state": "idle", "running": [running], "pending": []}
+    return json.dumps({"jsonrpc": "2.0", "result": result, "id": request_id}).encode() + b"\n"
+
+
+def _helper_read_request(peer: socket.socket) -> dict[str, Any]:
+    """Read the one request the client has sent, whole."""
+    buffer = b""
+    while b"\n" not in buffer:
+        data = peer.recv(65536)
+        assert data, f"the client closed its connection after sending {buffer!r}"
+        buffer += data
+    line, rest = buffer.split(b"\n", 1)
+    assert rest == b"", f"the client sent more than one request: {rest!r}"
+    return json.loads(line)
+
+
+def _helper_write(peer: socket.socket, data: bytes) -> None:
+    assert peer.send(data) == len(data), "the peer must write all of its bytes at once"
+
+
+def _helper_drain(peer: socket.socket) -> None:
+    drained = 0
+    with contextlib.suppress(BlockingIOError):
+        while chunk := peer.recv(1 << 20):
+            drained += len(chunk)
+    assert drained > 0, "the drain must make the client's socket writable"
+
+
+def _helper_expire(scope: anyio.CancelScope) -> None:
+    scope.deadline = asyncio.get_running_loop().time()
+
+
+def _helper_ready_then_expire(ready: Callable[[], None], scope: anyio.CancelScope) -> None:
+    ready()
+    # Queued now, the expiry runs ahead of the readiness callback that the next loop turn queues.
+    asyncio.get_running_loop().call_soon(_helper_expire, scope)
+
+
+async def _helper_time_out_when_ready(
+    deadline: _Deadline, call: asyncio.Task[Any], ready: Callable[[], None], raw_waits_before: int
+) -> None:
+    """End ``call`` by its own deadline in the loop turn in which ``ready`` readies its socket."""
+    (scope,) = deadline["scopes"]
+    loop = asyncio.get_running_loop()
+    loop.call_soon(_helper_ready_then_expire, ready, scope)
+    with pytest.raises(TimeoutError):
+        await call
+    handler = loop.get_exception_handler()
+    raw_waits = deadline["raw_waits"][raw_waits_before:]
+    assert deadline["waits"].reports == [], deadline["waits"].reports
+    assert raw_waits == [], f"the call waited in anyio's own raw-socket waits: {raw_waits}"
+    assert handler is socket_waits._record_report, (
+        f"the call replaced the recorder's loop exception handler with {handler!r}"
+    )
+
+
+async def _helper_time_out_with_the_reply_ready(deadline: _Deadline) -> bytes:
+    """Time out a status call in the loop turn its whole reply becomes readable: none is left."""
+    raw_waits_before = len(deadline["raw_waits"])
+    call = asyncio.create_task(deadline["client"].status())
+    try:
+        await anyio.wait_all_tasks_blocked()
+        request = _helper_read_request(deadline["peer"])
+        reply = _helper_status_reply(request["id"], "late")
+        ready = functools.partial(_helper_write, deadline["peer"], reply)
+        await _helper_time_out_when_ready(deadline, call, ready, raw_waits_before)
+    finally:
+        await asyncio.gather(call, return_exceptions=True)
+    return b""
+
+
+async def _helper_time_out_in_silence(deadline: _Deadline) -> bytes:
+    """Time out a status call by the real timer while the peer is silent; return its late reply."""
+    with pytest.raises(TimeoutError):
+        await deadline["client"].status()
+    request = _helper_read_request(deadline["peer"])
+    return _helper_status_reply(request["id"], "late")
+
+
+async def _helper_time_out_after_half_a_reply(deadline: _Deadline) -> bytes:
+    """Time out a status call by the real timer after it read half its reply; return the rest."""
+    call = asyncio.create_task(deadline["client"].status())
+    try:
+        await anyio.wait_all_tasks_blocked()
+        request = _helper_read_request(deadline["peer"])
+        reply = _helper_status_reply(request["id"], "late")
+        half = len(reply) // 2
+        _helper_write(deadline["peer"], reply[:half])
+        with pytest.raises(TimeoutError):
+            await call
+    finally:
+        await asyncio.gather(call, return_exceptions=True)
+    received = [e["data"] for e in deadline["waits"].endings if e["op"] == "receive"]
+    assert received == [reply[:half], None], (
+        f"the call must read half its reply, then wait until its deadline: {received!r}"
+    )
+    return reply[half:]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("writes", [pytest.param(1, id="ordinary"), pytest.param(2, id="split")])
+async def test_reply_before_deadline_returns_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writes: int
+) -> None:
+    with anyio.fail_after(10):
+        async with _helper_deadline_client(tmp_path / "answered.sock", monkeypatch) as deadline:
+            call = asyncio.create_task(deadline["client"].status())
+            try:
+                await anyio.wait_all_tasks_blocked()
+                request = _helper_read_request(deadline["peer"])
+                reply = _helper_status_reply(request["id"], "answered")
+                parts = [
+                    reply[len(reply) * i // writes : len(reply) * (i + 1) // writes]
+                    for i in range(writes)
+                ]
+                for part in parts:
+                    _helper_write(deadline["peer"], part)
+                    await anyio.sleep(0.05)
+                status = await call
+            finally:
+                await asyncio.gather(call, return_exceptions=True)
+        deadline["waits"].assert_clean()
+    assert status["running"] == ["answered"], f"the call returned another result: {status!r}"
+    received = [e["data"] for e in deadline["waits"].endings if e["op"] == "receive"]
+    assert received == parts, (
+        f"each write must reach the call in a receive of its own: {received!r}"
+    )
+
+
+@pytest.mark.anyio
+async def test_silent_peer_preserves_call_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert rpc_client_impl._RPC_TIMEOUT == 30.0, "a call's deadline must stay 30 s"
+    monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 0.2)
+    elapsed = math.inf
+    # A bound outside pytest.raises: a call with no deadline ends here and fails on its elapsed time.
+    with anyio.move_on_after(10):
+        async with _helper_deadline_client(tmp_path / "silent.sock", monkeypatch) as deadline:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await deadline["client"].status()
+            elapsed = time.monotonic() - started
+            assert _helper_read_request(deadline["peer"])["method"] == "status"
+            with pytest.raises(BlockingIOError):
+                deadline["peer"].recv(1)  # the connection is open: no EOF, no data
+            assert deadline["waits"].reports == [], deadline["waits"].reports
+    assert 0.2 <= elapsed < 1.0, (
+        f"the call ended {elapsed:.3f} s after it began (inf: not within the test's 10 s bound)"
+    )
+
+
+@pytest.mark.anyio
+async def test_reply_ready_at_call_deadline_is_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The expiry is queued ahead of the reply's readiness callback: the order agronholm/anyio#1481
+    # names. In CPython's natural order the reply is read first and nothing is reported
+    # (witnesses-md v3, receive-natural).
+    monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
+    with anyio.fail_after(10):
+        async with _helper_deadline_client(tmp_path / "ready.sock", monkeypatch) as deadline:
+            await _helper_time_out_with_the_reply_ready(deadline)
+
+
+@pytest.mark.anyio
+async def test_send_ready_at_call_deadline_is_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The expiry is queued ahead of the writability callback: the order agronholm/anyio#1481 names.
+    # In CPython's natural order a loop turn runs readiness callbacks before due timers, so the wait
+    # ends before the deadline and nothing is reported (witnesses-md v3 shows that order for a
+    # reply, receive-natural).
+    monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
+    with anyio.fail_after(10):
+        async with _helper_deadline_client(tmp_path / "send.sock", monkeypatch) as deadline:
+            raw_waits_before = len(deadline["raw_waits"])
+            call = asyncio.create_task(
+                deadline["client"].diff_output("x" * (8 * 1024 * 1024), None, None)
+            )
+            try:
+                await anyio.wait_all_tasks_blocked()
+                assert not call.done(), "the request must block its send on the full socket"
+                ready = functools.partial(_helper_drain, deadline["peer"])
+                await _helper_time_out_when_ready(deadline, call, ready, raw_waits_before)
+            finally:
+                await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("time_out", "first_timeout_s"),
+    [
+        pytest.param(_helper_time_out_in_silence, 0.2, id="after-silence"),
+        pytest.param(_helper_time_out_with_the_reply_ready, 5.0, id="after-ready-at-deadline"),
+        pytest.param(_helper_time_out_after_half_a_reply, 0.5, id="after-half-a-reply"),
+    ],
+)
+async def test_reply_timeout_keeps_connection_and_skips_late_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    time_out: Callable[[_Deadline], Awaitable[bytes]],
+    first_timeout_s: float,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=rpc_client_impl.__name__)
+    monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", first_timeout_s)
+    with anyio.fail_after(10):
+        async with _helper_deadline_client(tmp_path / "late.sock", monkeypatch) as deadline:
+            rest_of_late_reply = await time_out(deadline)
+            monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
+            call = asyncio.create_task(deadline["client"].status())
+            try:
+                await anyio.wait_all_tasks_blocked()
+                request = _helper_read_request(deadline["peer"])
+                new_reply = _helper_status_reply(request["id"], "new")
+                _helper_write(deadline["peer"], rest_of_late_reply + new_reply)
+                status = await call
+            finally:
+                await asyncio.gather(call, return_exceptions=True)
+    assert status["running"] == ["new"], f"the call returned another request's result: {status!r}"
+    skipped = [m for name, _, m in caplog.record_tuples if name == rpc_client_impl.__name__]
+    assert skipped == ["Unexpected response ID 1 (expected 2), skipping"], skipped
