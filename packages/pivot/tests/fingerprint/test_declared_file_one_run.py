@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import gc
+import importlib.abc
 import importlib.machinery
+import importlib.util
 import json
 import pathlib
 import subprocess
 import sys
 import types
 import weakref
+import zipfile
+import zipimport
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -15,7 +19,7 @@ import xxhash
 from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import api, compose, decorators, loaded_source, project
+from pivot import api, compose, decorators, discovery, loaded_source, project
 
 if TYPE_CHECKING:
     import collections.abc
@@ -306,6 +310,71 @@ def test_row23_file_hash_counts_a_first_run_that_deleted_its_builtins(
     assert info["func"]() == "old"
     uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
     source_races.row23_assert_unreadable(uncached, helper, same_stat_project)
+
+
+# Each loader Pivot trusts, around the import system's creation of a fresh module object: Pivot's
+# project loader, its wrapper around zipimport and around CPython's source loader, and CPython's
+# source loader alone, as it imports a module before Pivot's recorder.
+_TRUSTED_LOADERS = ("project", "zip", "wrapped-source-file", "source-file")
+
+
+def _trusted_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.machinery.ModuleSpec:
+    """The spec `loader` gives a fresh module whose body sets `VALUE`, a package when `package`."""
+    name = f"fresh_{loader.replace('-', '_')}_{'package' if package else 'module'}"
+    body = b"VALUE = 'one run'\n"
+    if loader == "zip":
+        archive = root / f"{name}.zip"
+        with zipfile.ZipFile(archive, "w") as files:
+            files.writestr(f"{name}/__init__.py" if package else f"{name}.py", body)
+        spec = zipimport.zipimporter(str(archive)).find_spec(name)
+        assert spec is not None and spec.loader is not None
+        spec.loader = discovery._RecordingLoader(cast("importlib.abc.Loader", spec.loader))
+        return spec
+    path = root / name / "__init__.py" if package else root / f"{name}.py"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(body)
+    plain = importlib.machinery.SourceFileLoader(name, str(path))
+    chosen: importlib.abc.Loader = {
+        "project": discovery._ProjectSourceLoader(name, str(path)),
+        "wrapped-source-file": discovery._RecordingLoader(plain),
+        "source-file": plain,
+    }[loader]
+    locations = [str(path.parent)] if package else None
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=chosen, submodule_search_locations=locations
+    )
+    assert spec is not None
+    return spec
+
+
+@pytest.mark.parametrize("package", [False, True], ids=["module", "package"])
+@pytest.mark.parametrize("loader", _TRUSTED_LOADERS)
+def test_a_namespace_only_module_creation_filled_shows_no_earlier_run(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, loader: str, package: bool
+) -> None:
+    """Before a body runs, the import system and each loader Pivot trusts leave only module
+    creation's keys (`__path__` for a package), so the namespace shows no earlier run, and a fresh
+    import through Pivot's loaders counts exactly one execution. After the body runs, the
+    namespace shows its run."""
+    spec = _trusted_spec(same_stat_project, loader, package)
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    namespace = vars(module)
+    assert set(namespace) <= loaded_source._CREATION_KEYS, sorted(namespace)
+    assert ("__path__" in namespace) is package
+    assert not loaded_source._shows_a_run(namespace)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+
+    spec.loader.exec_module(module)
+
+    assert namespace["VALUE"] == "one run"
+    assert loaded_source._shows_a_run(namespace)
+    owner = loaded_source.snapshot().owners.get(id(module))
+    if loader == "source-file":
+        assert owner is None, "CPython's own loader runs no Pivot recorder"
+        return
+    assert owner is not None
+    assert (owner.executions, owner.completed) == (1, 1), owner
 
 
 @pytest.mark.parametrize("route", source_races.ROUTES)

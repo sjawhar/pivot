@@ -1,6 +1,7 @@
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 from __future__ import annotations
 
+import ast
 import contextlib
 import functools
 import importlib
@@ -287,9 +288,21 @@ def _assertion_source(filename: str) -> bytes | None:
     # Rewriting changes code, not source ownership. Bootstrap only files unchanged since this
     # process started. pytest's rewriter compiles the source itself and writes its own cache into
     # `__pycache__` after start, so CPython's bytecode check does not apply to these modules.
+    # The code passed with these bytes is the rewritten code pytest ran (`_assertion_code`).
     return loaded_source._verified_file(
         filename, loaded_source._process_start_ns(), bytecode=False
     )[0]
+
+
+@functools.cache
+def _assertion_code(filename: str, config: pytest.Config) -> types.CodeType:
+    # The code pytest's rewriter ran for the verified bytes, built as pytest 9.0.2's
+    # `_pytest.assertion.rewrite._rewrite_test` builds it: parse, rewrite the asserts, compile.
+    data = _assertion_source(filename)
+    assert data is not None
+    tree = ast.parse(data, filename=filename)
+    pytest_rewrite.rewrite_asserts(tree, data, filename, config)
+    return compile(tree, filename, "exec", dont_inherit=True)
 
 
 @pytest.fixture(autouse=True)
@@ -315,7 +328,9 @@ def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> N
             and pathlib.Path(filename).resolve().is_relative_to(root)
             and (data := _assertion_source(filename)) is not None
         ):
-            loaded_source._record_initial_source(module, filename, data)
+            loaded_source._record_initial_source(
+                module, filename, data, _assertion_code(filename, request.config)
+            )
 
 
 @pytest.fixture(autouse=True)

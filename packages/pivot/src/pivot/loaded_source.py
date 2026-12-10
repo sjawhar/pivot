@@ -320,6 +320,22 @@ _OVERLAP = "the same module object ran overlapping executions"
 _FAILED_EXECUTION = "the module's loader execution failed"
 # The C type of `functools.lru_cache` wrappers, read from an instance: it has no public name.
 _LRU_CACHE_TYPE: type = type(functools.cache(len))
+# The keys module creation sets in a namespace: `types.ModuleType(name)` sets `__name__`,
+# `__doc__`, `__package__`, `__loader__` and `__spec__`, and `importlib.util.module_from_spec`
+# adds `__file__`, `__cached__` and `__path__` (CPython 3.13's `_init_module_attrs`). Code that
+# ran in the namespace, or wrote to the module, added any other key (`_shows_a_run`).
+_CREATION_KEYS = frozenset(
+    {
+        "__name__",
+        "__doc__",
+        "__package__",
+        "__loader__",
+        "__spec__",
+        "__file__",
+        "__cached__",
+        "__path__",
+    }
+)
 
 
 def _execution(
@@ -376,6 +392,14 @@ def _delegates(module: types.ModuleType, code: types.CodeType | None) -> bool:
         del frame
 
 
+def _shows_a_run(namespace: dict[str, Any]) -> bool:
+    """Whether `namespace` holds a key module creation does not set (`_CREATION_KEYS`): `exec`
+    adds `__builtins__` and a module body adds its names. It looks up only the creation keys,
+    exact strings, and compares their count with the namespace's size, never iterating its keys:
+    no key's `__hash__` runs and a concurrent change cannot raise."""
+    return len(namespace) > sum(key in namespace for key in _CREATION_KEYS)
+
+
 @contextlib.contextmanager
 def execution(
     module: types.ModuleType,
@@ -418,13 +442,16 @@ def execution(
             owner = _owner_for(state, module)
             running = state.active_modules.get(id(module), 0)
             # A run before Pivot saw this object counts once: a first run `_verified_source`
-            # accepted, or one the namespace's `__builtins__` key shows. `exec` adds that key to
-            # globals that lack it, and `module_from_spec` leaves it out: a probe through
-            # SourceFileLoader and zipimporter measured it absent before the first run and present
-            # after each (test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder).
+            # accepted, or one the namespace shows by a key module creation does not set
+            # (`_shows_a_run`). Creation sets only `_CREATION_KEYS`; `exec` adds `__builtins__` to
+            # globals that lack it, and a body adds the names it defines, so a body that deletes
+            # `__builtins__` still leaves its own names. A probe through SourceFileLoader and
+            # zipimporter measured `__builtins__` absent before the first run and present after
+            # each (test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder,
+            # test_row23_file_hash_counts_a_first_run_that_deleted_its_builtins).
             namespace = fingerprint.module_namespace(module)
             initial_execution = int(
-                owner.executions == 0 and (owner.verified or "__builtins__" in namespace)
+                owner.executions == 0 and (owner.verified or _shows_a_run(namespace))
             )
             reference = weakref.ref(module)
             owner = owner._replace(
@@ -773,7 +800,7 @@ def record_unseen_modules() -> None:
         if filename is None:
             ignored.append((name, module))
             continue
-        data, why = _verified_source(module, filename, started)
+        data, code, why = _verified_source(module, filename, started)
         _claim(
             source_types.Loaded(
                 filename,
@@ -785,6 +812,7 @@ def record_unseen_modules() -> None:
             ),
             module,
             kind=_ClaimKind.FALLBACK,
+            verified=code,
         )
         state = snapshot()
         seen_objects = state.objects
@@ -1643,12 +1671,45 @@ type _CodesAndClasses = tuple[
 ]
 
 
-def _declarations(module: types.ModuleType | None) -> _CodesAndClasses:
+# Code objects by first line and qualified name (`_compiled_codes`).
+type _CompiledCodes = Mapping[tuple[int, str], list[types.CodeType]]
+
+
+def _compiled_codes(code: types.CodeType) -> _CompiledCodes:
+    """`code` and every code object nested in its constants, by first line and qualified name."""
+    table = dict[tuple[int, str], list[types.CodeType]]()
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        table.setdefault((current.co_firstlineno, current.co_qualname), []).append(current)
+        pending.extend(value for value in current.co_consts if isinstance(value, types.CodeType))
+    return table
+
+
+def _compiled_from(code: types.CodeType, compiled: _CompiledCodes | None) -> bool:
+    """Whether a run records `code`: any code when the run verified no bytes (`compiled` is None),
+    else only code equal to code those bytes compile to with the same first line and qualified
+    name. CPython's code equality compares de-specialized bytecode, constants (nested code
+    included), names and line table."""
+    if compiled is None:
+        return True
+    candidates = compiled.get((code.co_firstlineno, code.co_qualname), ())
+    return any(code == candidate for candidate in candidates)
+
+
+def _declarations(
+    module: types.ModuleType | None, verified: types.CodeType | None = None
+) -> _CodesAndClasses:
+    """The code objects and classes `module`'s namespace declares. With `verified`, the code the
+    run's bytes compile to, a function of the namespace or a raw code object counts only when it
+    is code of those bytes (`_compiled_from`): a function compiled from other text under the same
+    file and first line is not."""
     codes = dict[int, weakref.ReferenceType[types.CodeType]]()
     classes = dict[int, weakref.ReferenceType[type]]()
     if module is None:
         return _mapping(codes), _mapping(classes)
     namespace = fingerprint.module_namespace(module)
+    compiled = None if verified is None else _compiled_codes(verified)
     pending: list[object] = list(_DICT_VALUES(namespace))
     seen = set[int]()
     # Visit the complete finite graph: unrelated data must not hide later declarations.
@@ -1658,7 +1719,7 @@ def _declarations(module: types.ModuleType | None) -> _CodesAndClasses:
             continue
         seen.add(id(value))
         if type(value) is types.FunctionType:
-            if value.__globals__ is namespace:
+            if value.__globals__ is namespace and _compiled_from(value.__code__, compiled):
                 codes.update(source_compilation.code_refs(value.__code__))
             # Library wraps-decorators keep the user's function in metadata or a closure.
             pending.append(_DICT_GET(vars(value), "__wrapped__"))
@@ -1684,7 +1745,8 @@ def _declarations(module: types.ModuleType | None) -> _CodesAndClasses:
                     classes[id(value)] = weakref.ref(cast("type", value))
                 pending.extend(own.values())
         elif type(value) is types.CodeType:
-            codes.update(source_compilation.code_refs(value))
+            if _compiled_from(value, compiled):
+                codes.update(source_compilation.code_refs(value))
         elif type(value) is _LRU_CACHE_TYPE:
             pending.append(_DICT_GET(vars(value), "__wrapped__"))
         elif type(value) in (tuple, list, set, frozenset):
@@ -1753,11 +1815,17 @@ def _claim(
     *,
     kind: _ClaimKind,
     prepared: source_compilation.PreparedCode | None = None,
+    verified: types.CodeType | None = None,
 ) -> bool:
-    """Prepare and publish a complete claim, rebasing after callbacks or another writer."""
+    """Prepare and publish a complete claim, rebasing after callbacks or another writer. A claim
+    that verifies bytes gives `verified`, the code they compile to, which selects the namespace's
+    functions its run records (`_declarations`)."""
     name = loaded.module
     policy = _CLAIM_POLICIES[kind]
-    declarations = _declarations(module) if prepared is None and loaded.data is not None else None
+    assert verified is not None or not policy.verifies or loaded.data is None
+    declarations = (
+        _declarations(module, verified) if prepared is None and loaded.data is not None else None
+    )
     class_lines = frozenset[int]()
     if policy.verifies and loaded.data is not None:
         try:
@@ -2196,14 +2264,15 @@ def _verify_initial_source(module: types.ModuleType, state: source_types.Payload
     source_file = _module_file(module)
     if owner is not None and (owner.executions != 0 or owner.verified) or not source_file:
         return False
-    data, _why = _verified_source(module, source_file, _process_start_ns())
-    if data is None:
+    data, code, _why = _verified_source(module, source_file, _process_start_ns())
+    if data is None or code is None:
         return False
     name = fingerprint.module_namespace(module)["__name__"]
     return _record_initial_source(
         module,
         source_file,
         data,
+        code,
         kind=(
             _ClaimKind.FALLBACK
             if fingerprint.is_user_code(module) and state.objects.get(name) is not module
@@ -2404,10 +2473,13 @@ def _record_initial_source(
     module: types.ModuleType,
     filename: str,
     data: bytes,
+    code: types.CodeType,
     *,
     kind: _ClaimKind = _ClaimKind.VERIFICATION,
 ) -> bool:
-    """Publish accepted initial bytes, never authorizing a later execution."""
+    """Publish accepted initial bytes, never authorizing a later execution. `code` is the module
+    code those bytes compile to: only the namespace's functions compiled from it gain their
+    source (`_declarations`)."""
     owner = source_provenance.resident_owner(snapshot(), module)
     if owner is not None and (owner.verified or owner.executions > 0):
         return False
@@ -2421,14 +2493,15 @@ def _record_initial_source(
         ),
         module,
         kind=kind,
+        verified=code,
     )
 
 
 def _verified_source(
     module: types.ModuleType, filename: str, started: int | None
-) -> tuple[bytes | None, str | None]:
-    """`filename`'s bytes if they are the bytes `module` was compiled from, else None and why
-    Pivot cannot show that.
+) -> tuple[bytes | None, types.CodeType | None, str | None]:
+    """`filename`'s bytes and the code they compile to if they are the bytes `module` was compiled
+    from, else None, None and why Pivot cannot show that.
 
     No recorder saw the module compile, so its file is read now. Those bytes are its code when
     CPython's source file loader imported it (a plain `sys.path` import), the file's change time
@@ -2442,17 +2515,18 @@ def _verified_source(
     loader = getattr(spec, "loader", None) or vars(module).get("__loader__")
     if type(loader) is not importlib.machinery.SourceFileLoader:
         name = f"{type(loader).__module__}.{type(loader).__qualname__}"
-        return None, f"its loader, {name}, is not CPython's source file loader"
+        return None, None, f"its loader, {name}, is not CPython's source file loader"
     return _verified_file(filename, started)
 
 
 def _verified_file(
     filename: str, started: int | None, *, bytecode: bool = True
-) -> tuple[bytes | None, str | None]:
-    """`filename`'s bytes when unchanged since before this process started, else None and why.
-    With `bytecode`, the CPython bytecode an import may have run instead must be their code."""
+) -> tuple[bytes | None, types.CodeType | None, str | None]:
+    """`filename`'s bytes when unchanged since before this process started, else None, None and
+    why. With `bytecode`, also the code they compile to (`_compiled_source`), which the CPython
+    bytecode an import may have run instead must equal; without it, the code is None."""
     if started is None:
-        return None, "pivot cannot tell when this process loaded it"
+        return None, None, "pivot cannot tell when this process loaded it"
     since = started - _CHANGE_TIME_SLACK_NS
     try:
         with open(filename, "rb") as file:
@@ -2460,18 +2534,36 @@ def _verified_file(
             source = os.fstat(file.fileno())
         link = os.lstat(filename)
     except OSError as error:
-        return None, f"its file cannot be read ({error.strerror})"
+        return None, None, f"its file cannot be read ({error.strerror})"
     if max(source.st_ctime_ns, link.st_ctime_ns) >= since or len(data) != source.st_size:
-        return None, "its file changed after this process started"
+        return None, None, "its file changed after this process started"
     if not bytecode:
-        return data, None
-    reason = _bytecode_reason(filename, data, source, since)
-    return (data, None) if reason is None else (None, reason)
+        return data, None, None
+    code = _compiled_source(data, filename)
+    if code is None:
+        return None, None, "its file does not compile"
+    reason = _bytecode_reason(filename, data, code, source, since)
+    return (data, code, None) if reason is None else (None, None, reason)
 
 
-def _bytecode_reason(filename: str, data: bytes, source: os.stat_result, since: int) -> str | None:
-    """Why the bytecode CPython's source file loader may have run for `filename` might not be the
-    code of `data`, the file's bytes since before `since`; None when it is, or was not run.
+def _compiled_source(data: bytes, filename: str) -> types.CodeType | None:
+    """The code CPython's source file loader compiles `data` to for `filename`
+    (`SourceLoader.source_to_code`), or None when it does not compile."""
+    # Compiling here must not repeat the module's SyntaxWarnings: its import showed them.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return compile(data, filename, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError):
+            return None
+
+
+def _bytecode_reason(
+    filename: str, data: bytes, code: types.CodeType, source: os.stat_result, since: int
+) -> str | None:
+    """Why the bytecode CPython's source file loader may have run for `filename` might not be
+    `code`, the code of `data`, the file's bytes since before `since`; None when it is, or was not
+    run.
 
     The loader runs the cached file when it accepts it for the source (`_bytecode_accepted`) and
     compiles the source otherwise. A cached file that has not changed since `since` is the one
@@ -2504,15 +2596,11 @@ def _bytecode_reason(filename: str, data: bytes, source: os.stat_result, since: 
     if not changed and not accepted:
         return None
     if accepted and (not changed or bytecode[4:8] == bytes(4)):
-        # Compiling here must not repeat the module's SyntaxWarnings: its import showed them.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            try:
-                compiled = compile(data, filename, "exec", dont_inherit=True)
-                if marshal.loads(bytecode[16:]) == compiled:
-                    return None
-            except (EOFError, TypeError, ValueError, SyntaxError):
-                pass
+        try:
+            if marshal.loads(bytecode[16:]) == code:
+                return None
+        except (EOFError, TypeError, ValueError):
+            pass
     if changed:
         return "its bytecode file changed after this process started"
     return "its cached bytecode is not the code of its file"

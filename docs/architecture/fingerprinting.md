@@ -451,10 +451,13 @@ does not bypass its code-object source check.
 
 For a module imported before recording began, verified source captures functions through raw
 wrapper metadata, closure cells, containers and partials. Only functions whose globals are that
-module's namespace gain its source authority. The identity-checked walk visits the complete
-finite graph, skipping exact source-free scalars, so unrelated data cannot hide later
-declarations. It does not call wrapper attribute hooks. Library classes, including frozen
-standard-library classes, need no user-source witness and add no unreadable-source mark.
+module's namespace and whose code equals the code its verified bytes compile to gain its source
+authority (CPython's code equality compares bytecode, constants, names and line table). A
+function compiled from other text under the same file and first line stays unreadable. The
+identity-checked walk visits the complete finite graph, skipping exact source-free scalars, so
+unrelated data cannot hide later declarations. It does not call wrapper attribute hooks. Library
+classes, including frozen standard-library classes, need no user-source witness and add no
+unreadable-source mark.
 
 Registry reuse is invalidated by every source-authority revision, even if the old functions
 remain alive. A reload can rebind a helper that the stage reads through its module, or
@@ -508,11 +511,14 @@ missing-file error. A clean once-run file keeps its recorded digest
 error.
 
 A run before Pivot saw the object counts as one: one whose bytes `_verified_source` accepted, or
-one that the namespace's `__builtins__` key shows when Pivot's loader starts on an object it has
-not seen run (`exec` adds the key, `module_from_spec` leaves it out). User code that deletes
-`__builtins__` from a namespace between two runs hides the earlier run; like a forged class
-identity (below), it acts against Pivot's own analysis. User code that adds the key to a fresh
-module before its first run causes a rerun, never a stale result.
+one the namespace shows when Pivot's loader starts on an object it has not seen run. Module
+creation (`types.ModuleType` and `module_from_spec`) sets only `__name__`, `__doc__`,
+`__package__`, `__loader__`, `__spec__`, `__file__`, `__cached__` and `__path__`; `exec` adds
+`__builtins__` and the body adds the names it defines, so any other key shows a run, and a body
+that deletes `__builtins__` still leaves its own names. A body that deletes every name it
+defined and `__builtins__` leaves no evidence of its run; like a forged class identity (below),
+it acts against Pivot's own analysis. User code that gives a fresh module any other key before
+its first run causes a rerun, never a stale result.
 
 Workers check their own declared-file source state before reuse and after execution through the
 same readers (`worker._used_modules`). The coordinator sends required transient
