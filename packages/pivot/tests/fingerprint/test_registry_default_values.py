@@ -29,6 +29,8 @@ _PIPELINE_SOURCE = (
     + b"with compose.Pipeline('defaults') as pipeline:\n    compose.stage(stage)()\n"
 )
 _LIST_HELPER = b"def helper(values: list[str] = ['a']) -> str:\n    return ','.join(values)\n"
+_SCALAR_HELPER = b"def helper(value: int = 1) -> str:\n    return repr(value)\n"
+_KEYWORD_SCALAR_HELPER = b"def helper(*, value: int = 1) -> str:\n    return repr(value)\n"
 
 
 @final
@@ -50,16 +52,9 @@ class _FingerprintComputations:
 @pytest.mark.parametrize(
     ("helper_source", "attribute", "assigned", "before_output", "after_output"),
     [
+        pytest.param(_SCALAR_HELPER, "__defaults__", (2,), "1", "2", id="positional-scalar"),
         pytest.param(
-            b"def helper(value: int = 1) -> str:\n    return repr(value)\n",
-            "__defaults__",
-            (2,),
-            "1",
-            "2",
-            id="positional-scalar",
-        ),
-        pytest.param(
-            b"def helper(*, value: int = 1) -> str:\n    return repr(value)\n",
+            _KEYWORD_SCALAR_HELPER,
             "__kwdefaults__",
             {"value": 2},
             "1",
@@ -305,23 +300,21 @@ def test_registered_manifest_rechecks_defaults_a_persistent_hit_replayed_in_one_
 
     assert stage() == "a"
     walked = dict(pipeline.ensure_fingerprint(name))
-    fingerprint.flush_manifest_cache()
-    fingerprint._close_state_db()
-    held = _second_registry(info)
+    lookup = functools.partial(_persistent_hit_memo(pipeline, info), name)
     walks = _Walks()
     # One pass keeps the helper's identity token as the hit read it, so only the token of the
     # default itself can turn the stale persistent entry away.
     with fingerprint.fingerprint_pass():
-        replayed = source_races._profiled(walks, functools.partial(held.ensure_fingerprint, name))
+        replayed = source_races._profiled(walks, lookup)
         assert walks.calls == 0, "A second registry must take its manifest from the persistent hit"
         assert replayed == walked
-        assert held.ensure_fingerprint(name) is replayed, "An unchanged default keeps the memo"
+        assert lookup() is replayed, "An unchanged default keeps the memo"
         revision = loaded_source.source_revision()
 
         values.append("b")
 
         assert stage() == "a,b"
-        after = held.ensure_fingerprint(name)
+        after = lookup()
     fresh = api.stage_fingerprint(name, info, use_manifest_cache=False).manifest
     assert loaded_source.source_revision() is revision
     assert fresh != walked, "An uncached walk must detect the in-place default mutation"
@@ -661,20 +654,38 @@ def test_registered_manifest_detects_changed_default_sets(
     )
 
 
-_STR_SUBCLASS_NAME_HELPER = (
-    b"class Name(str):\n    pass\n\n\n"
-    + b"def helper(x: int, *, value: int = 1) -> str:\n    return repr(x + value)\n"
+class _Name(str):
+    """A default's name that is a `str` subclass: the `ds` read counts it but never sorts it."""
+
+
+@pytest.mark.parametrize(
+    ("helper_source", "attribute", "assigned"),
+    [
+        pytest.param(
+            b"def helper(x: int, *, value: int = 1) -> str:\n    return repr(x + value)\n",
+            "__defaults__",
+            (5,),
+            id="positional",
+        ),
+        pytest.param(
+            b"def helper(*, x: int, value: int = 1) -> str:\n    return repr(x + value)\n",
+            "__kwdefaults__",
+            {_Name("value"): 1, _Name("x"): 5},
+            id="str-subclass-keyword",
+        ),
+    ],
 )
-
-
 def test_persistent_hit_sees_a_default_added_beside_a_str_subclass_keyword_name(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_source: bytes,
+    attribute: str,
+    assigned: object,
 ) -> None:
     route = source_races.Route(same_stat_project, "registry_default_helper", "project")
-    route.write(_STR_SUBCLASS_NAME_HELPER)
-    module = route.load(monkeypatch)
-    helper = cast("types.FunctionType", module.helper)
-    monkeypatch.setattr(helper, "__kwdefaults__", {module.Name("value"): 1})
+    route.write(helper_source)
+    helper = cast("types.FunctionType", route.load(monkeypatch).helper)
+    monkeypatch.setattr(helper, "__kwdefaults__", {_Name("value"): 1})
     stage = source_races.load_stage(same_stat_project, monkeypatch, _ADDED_DEFAULT_PIPELINE)
     pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
     name = "defaults/stage"
@@ -690,7 +701,7 @@ def test_persistent_hit_sees_a_default_added_beside_a_str_subclass_keyword_name(
         before = source_races._profiled(walks, lookup)
         assert walks.calls == 0, "The first lookup must take the stored entry"
 
-        monkeypatch.setattr(helper, "__defaults__", (5,))
+        monkeypatch.setattr(helper, attribute, assigned)
 
         assert stage() == "6"
         after = lookup()
@@ -703,18 +714,8 @@ def test_persistent_hit_sees_a_default_added_beside_a_str_subclass_keyword_name(
 @pytest.mark.parametrize(
     ("helper_source", "attribute", "restored"),
     [
-        pytest.param(
-            b"def helper(value: int = 1) -> str:\n    return repr(value)\n",
-            "__defaults__",
-            (1,),
-            id="positional",
-        ),
-        pytest.param(
-            b"def helper(*, value: int = 1) -> str:\n    return repr(value)\n",
-            "__kwdefaults__",
-            {"value": 1},
-            id="keyword-only",
-        ),
+        pytest.param(_SCALAR_HELPER, "__defaults__", (1,), id="positional"),
+        pytest.param(_KEYWORD_SCALAR_HELPER, "__kwdefaults__", {"value": 1}, id="keyword-only"),
     ],
 )
 def test_registered_manifest_rechecks_removed_and_restored_defaults(
