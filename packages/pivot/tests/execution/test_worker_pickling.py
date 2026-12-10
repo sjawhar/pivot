@@ -3000,8 +3000,14 @@ def test_a_function_whose_globals_name_is_not_a_string_loads() -> None:
     assert loaded.__globals__["__name__"] == 5, loaded.__globals__
 
 
-# The rule below runs on a module of one global under one name, held three ways.
-_BY_VALUE_RULE_MODULE = "VALUE = 1\n"
+# The rule below runs on a module of one global and its function, held four ways.
+_BY_VALUE_RULE_MODULE = """\
+VALUE = 1
+
+
+def get_value():
+    return VALUE
+"""
 
 
 def _helper_registered_rule_module(
@@ -3029,12 +3035,31 @@ def _helper_run_time_rule_module(
     )
 
 
+@contextlib.contextmanager
+def _helper_submodule_rule_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[types.ModuleType]:
+    """A module that ``sys.modules`` holds and that is not registered by value, of a package that
+    it holds and that is registered by value until the block ends: cloudpickle's rule walks up to
+    the package (its private ``_is_registered_pickle_by_value``)."""
+    package = _helper_imported_module(monkeypatch, "__path__ = []\n", "wp_by_value_rule_package")
+    module = _helper_imported_module(
+        monkeypatch, _BY_VALUE_RULE_MODULE, "wp_by_value_rule_package.wp_by_value_rule"
+    )
+    cloudpickle.register_pickle_by_value(package)
+    try:
+        yield module
+    finally:
+        cloudpickle.unregister_pickle_by_value(package)
+
+
 @pytest.mark.parametrize(
     "held",
     [
         pytest.param(_helper_registered_rule_module, id="registered-and-imported"),
         pytest.param(_helper_imported_rule_module, id="imported"),
         pytest.param(_helper_run_time_rule_module, id="not-imported"),
+        pytest.param(_helper_submodule_rule_module, id="submodule-of-a-registered-package"),
     ],
 )
 def test_pivot_sends_a_module_by_value_where_cloudpickle_does(
@@ -3043,15 +3068,22 @@ def test_pivot_sends_a_module_by_value_where_cloudpickle_does(
 ) -> None:
     """The coordinator's pickler sends a module by value, which loads as another module, exactly
     where cloudpickle's own rule (its private ``_should_pickle_by_reference``) sends it by value:
-    for a module registered by value that ``sys.modules`` holds, one not registered that it holds
-    and one it does not hold. A module it sends by reference loads as the one ``sys.modules``
-    holds. So a cloudpickle release that changes that rule fails here."""
+    for a module registered by value that ``sys.modules`` holds, one not registered that it holds,
+    one it does not hold, and one not registered that it holds whose package is registered by
+    value. A module it sends by reference loads as the one ``sys.modules`` holds. Either way the
+    module and its function, sent in one pickle, load on one dictionary. So a cloudpickle release
+    that changes that rule fails here, and so does a Pivot rule that misses a module cloudpickle
+    sends by value: Pivot then leaves the module to cloudpickle's reduce, which sends it by value
+    on a dictionary of its own."""
     with held(monkeypatch) as module:
         cloudpickle_by_value = not cloudpickle_module._should_pickle_by_reference(module)  # pyright: ignore[reportAttributeAccessIssue] - typings/cloudpickle declares only what executor.core reads
-        loaded = _helper_sent_by_the_coordinator(module)
+        loaded, get_value = _helper_sent_by_the_coordinator((module, module.get_value))
 
     assert (loaded is not module) == cloudpickle_by_value, (
         f"cloudpickle's rule sends it by value: {cloudpickle_by_value}; Pivot should agree"
+    )
+    assert get_value.__globals__ is vars(loaded), (
+        "the module and its function should load on one dictionary"
     )
 
 

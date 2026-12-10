@@ -388,7 +388,7 @@ class Pickler(cloudpickle.Pickler):
             set_state,
         )
 
-    def _module_object_reduce(self, module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
+    def _module_object_reduce(self, module: _stdlib_types.ModuleType) -> tuple[object, ...]:
         """The reduce of ``module``, an exact ``ModuleType`` (``reducer_override``): where
         cloudpickle sends it by value (``_module_sent_by_value``), it loads as the module made at
         load for its dictionary (``_made_module``), which pickle memoizes before the module's
@@ -852,7 +852,7 @@ class _JobPickler(Pickler):
         )
 
     @override
-    def _module_object_reduce(self, module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
+    def _module_object_reduce(self, module: _stdlib_types.ModuleType) -> tuple[object, ...]:
         """The reduce ``_reduce_module`` gives ``module`` where it has a module version
         (``_module_version``), which loads it as the module of that version in the loading
         process, even where ``sys.modules`` holds another module of its name; else
@@ -1384,7 +1384,7 @@ def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
 
 def _reduce_module_of_version(
     namespace: dict[str, object], version: _ModuleVersion
-) -> tuple[Any, ...]:
+) -> tuple[object, ...]:
     """The reduce of a module whose dictionary is ``namespace`` and that has the module version
     ``version`` (``_reduce_module``, ``_JobPickler._module_object_reduce``): it loads as the
     module of that version in the loading process (``_module_of_version``), and its contents
