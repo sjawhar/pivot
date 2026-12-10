@@ -467,6 +467,19 @@ exact source-free scalars, so unrelated data cannot hide later declarations. It 
 wrapper attribute hooks. Library classes, including frozen standard-library classes, need no
 user-source witness and add no unreadable-source mark.
 
+Limits of this authority, which arise only when other text compiled under a preloaded module's
+file name gives a function the same code as the file's:
+
+- The content of such a function's annotations is read from the file's text, not from the
+  function.
+- The bounds and constraints of such a function's type parameters are read from the file's text,
+  not from the function.
+
+An ordinary edit of an annotation or a bound changes the file's bytes, so the stages that use the
+file rerun. Even for such a function, other annotations, bounds or constraints change behavior
+only for code that reads annotations or type parameters at run time; the fingerprint already
+reads the live classes and modules that annotations name.
+
 Registry reuse is invalidated by every source-authority revision, even if the old functions
 remain alive. A reload can rebind a helper that the stage reads through its module, or
 reexecute identical bytes and change a tracked global. Live checks of the old subjects alone
@@ -524,7 +537,9 @@ whether one of Pivot's loaders created this module object for the import it exec
 import calls its loader's `create_module` before `exec_module` (the import system and
 `importlib.util.module_from_spec` both do), so `_ProjectSourceLoader` and `_RecordingLoader` note
 each object they create (`loaded_source.note_created`), and the claim of the object's first
-execution clears the note; a module body cannot change that record. `importlib.reload`, an
+execution clears the note. Module code defeats that record only by calling Pivot's own
+`loaded_source.note_created` on purpose: a forged identity of the same kind as forged class
+identity (below), which Pivot does not defend against. `importlib.reload`, an
 `exec_module` call on an existing object and an import by another loader before Pivot's recorder
 create no object through Pivot's loaders, so each counts an earlier run unless Pivot recorded the
 object's runs itself, also when that earlier run deleted every name it bound and `__builtins__`.

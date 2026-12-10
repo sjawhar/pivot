@@ -324,7 +324,7 @@ _LRU_CACHE_TYPE: type = type(functools.cache(len))
 # The keys module creation sets in a namespace: `types.ModuleType(name)` sets `__name__`,
 # `__doc__`, `__package__`, `__loader__` and `__spec__`, and `importlib.util.module_from_spec`
 # adds `__file__`, `__cached__` and `__path__` (CPython 3.13's `_init_module_attrs`). Before a body
-# runs, the import system and each loader Pivot trusts leave no other key
+# runs, the import system and each of Pivot's loaders leave no other key
 # (test_a_namespace_only_module_creation_filled_shows_no_earlier_run). Code that ran in the
 # namespace, or wrote to the module, added any other key (`_shows_a_run`). A body can delete every
 # key it added, so `execution` reads them only for an object one of Pivot's loaders created for
@@ -350,9 +350,11 @@ _CREATION_KEYS = frozenset(
 # access, and a caller that runs the body without Pivot's loader leaves the note in place until
 # then. Code that runs in a noted object in that window and leaves no key in its namespace is not
 # counted (`_shows_a_run`). `importlib.reload`, a direct `exec_module` of an existing object and
-# an import by another loader before Pivot's recorder call no Pivot loader's `create_module`, and
-# no module body can change this record. An int key runs no code, a dead object drops out by
-# itself, and each read compares the object with `is`, so a reused id cannot match.
+# an import by another loader before Pivot's recorder call no Pivot loader's `create_module`.
+# Module code defeats this record only by calling Pivot's own `loaded_source.note_created` on
+# purpose: a forged identity of the same kind as a class whose identity is forged, which Pivot
+# does not defend against. An int key runs no code, a dead object drops out by itself, and each
+# read compares the object with `is`, so a reused id cannot match.
 _created = weakref.WeakValueDictionary[int, types.ModuleType]()
 
 

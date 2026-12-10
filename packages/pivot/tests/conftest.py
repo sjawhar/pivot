@@ -1,7 +1,6 @@
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 from __future__ import annotations
 
-import ast
 import contextlib
 import functools
 import importlib
@@ -296,13 +295,8 @@ def _assertion_source(filename: str) -> bytes | None:
 
 @functools.cache
 def _assertion_code(filename: str, config: pytest.Config) -> types.CodeType:
-    # The code pytest's rewriter ran for the verified bytes, built as pytest 9.0.2's
-    # `_pytest.assertion.rewrite._rewrite_test` builds it: parse, rewrite the asserts, compile.
-    data = _assertion_source(filename)
-    assert data is not None
-    tree = ast.parse(data, filename=filename)
-    pytest_rewrite.rewrite_asserts(tree, data, filename, config)
-    return compile(tree, filename, "exec", dont_inherit=True)
+    # pytest's rewrite of the file; bytes edited after verification only leave functions unreadable.
+    return pytest_rewrite._rewrite_test(pathlib.Path(filename), config)[1]
 
 
 @pytest.fixture(autouse=True)

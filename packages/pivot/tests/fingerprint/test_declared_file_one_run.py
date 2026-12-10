@@ -441,10 +441,10 @@ def test_a_reload_counts_the_earlier_run_of_a_first_import_that_erased_its_names
     assert helper.name in refusals, refusals
 
 
-# Each loader Pivot trusts, around the import system's creation of a fresh module object: Pivot's
-# project loader, its wrapper around zipimport and around CPython's source loader, and CPython's
-# source loader alone, as it imports a module before Pivot's recorder.
-_TRUSTED_LOADERS = ("project", "zip", "wrapped-source-file", "source-file")
+# Pivot's own loaders, around the import system's creation of a fresh module object: its project
+# loader, and its recording wrapper around zipimport and around CPython's source loader. Each
+# records every execution it runs.
+_PIVOT_LOADERS = ("project", "zip", "wrapped-source-file")
 
 
 def _trusted_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.machinery.ModuleSpec:
@@ -462,11 +462,11 @@ def _trusted_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.m
     path = root / name / "__init__.py" if package else root / f"{name}.py"
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(body)
-    plain = importlib.machinery.SourceFileLoader(name, str(path))
     chosen: importlib.abc.Loader = {
         "project": discovery._ProjectSourceLoader(name, str(path)),
-        "wrapped-source-file": discovery._RecordingLoader(plain),
-        "source-file": plain,
+        "wrapped-source-file": discovery._RecordingLoader(
+            importlib.machinery.SourceFileLoader(name, str(path))
+        ),
     }[loader]
     locations = [str(path.parent)] if package else None
     spec = importlib.util.spec_from_file_location(
@@ -477,14 +477,14 @@ def _trusted_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.m
 
 
 @pytest.mark.parametrize("package", [False, True], ids=["module", "package"])
-@pytest.mark.parametrize("loader", _TRUSTED_LOADERS)
+@pytest.mark.parametrize("loader", _PIVOT_LOADERS)
 def test_a_namespace_only_module_creation_filled_shows_no_earlier_run(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, loader: str, package: bool
 ) -> None:
-    """Before a body runs, the import system and each loader Pivot trusts leave only module
-    creation's keys (`__path__` for a package), so the namespace shows no earlier run, and a fresh
-    import through Pivot's loaders counts exactly one execution. After the body runs, the
-    namespace shows its run."""
+    """Before a body runs, the import system and each of Pivot's loaders leave only module
+    creation's keys (`__path__` for a package), so the namespace shows no earlier run. After the
+    body runs, the namespace shows its run, and the fresh import through Pivot's loader counts
+    exactly one execution."""
     spec = _trusted_spec(same_stat_project, loader, package)
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -499,9 +499,6 @@ def test_a_namespace_only_module_creation_filled_shows_no_earlier_run(
     assert namespace["VALUE"] == "one run"
     assert loaded_source._shows_a_run(namespace)
     owner = loaded_source.snapshot().owners.get(id(module))
-    if loader == "source-file":
-        assert owner is None, "CPython's own loader runs no Pivot recorder"
-        return
     assert owner is not None
     assert (owner.executions, owner.completed) == (1, 1), owner
 
