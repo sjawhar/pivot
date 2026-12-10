@@ -34,6 +34,38 @@ _SHORT_KEY_BYTES = (
 )
 
 
+@pytest.mark.parametrize(
+    "key_text",
+    [
+        pytest.param(
+            "{" + ", ".join(f"key{index}: value{index}" for index in range(10)) + "}",
+            id="mapping",
+        ),
+        pytest.param(
+            "[" + ", ".join(f"item_{index:03}" for index in range(30)) + "]",
+            id="list",
+        ),
+    ],
+)
+def test_config_set_preserves_a_long_flow_key_with_an_end_comment(
+    tmp_path: pathlib.Path, key_text: str
+) -> None:
+    before = f"k:\n  ? {key_text} # key comment\n  : kept\n".encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": before})
+    path = paths["local"]
+
+    proc = helpers.run_pivot(root, home, "config", "set", "cache.dir", "y")
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        "Set cache.dir = y in local config\n",
+        "",
+    )
+    document = config_files.parse_yaml(path.read_bytes(), path, as_dict=True)
+    assert document.pop("cache") == {"dir": "y"}
+    assert document == config_files.parse_yaml(before, "before", as_dict=True)
+
+
 @pytest.mark.parametrize(("scope", "scope_args"), _SCOPES)
 @pytest.mark.parametrize(("before_cache", "edit", "output", "expected_cache"), _EDITS)
 @pytest.mark.parametrize(
