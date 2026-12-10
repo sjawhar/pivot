@@ -546,17 +546,16 @@ literal for each default that is not a scalar, handle, `StageParams` instance or
 subclass. The function's definition is parsed once per `fingerprint_pass()`, and at each such
 read outside one.
 
-A manifest-cache entry records the sorted names of each walked function's defaults as one read
-(`ds`), an empty list for a function with none. A hit lists them again, as the walk and the `d:`
-read list them, inside the computation, and records them for the memo, so an entry written before
-a default was added or removed misses, also inside one `fingerprint_pass()`, where a helper read
-as a global keeps the identity token it had when the pass first read it. A defaults container
-that is not an exact `tuple` or `dict` is listed too, but it leaves the attempt's defaults
-unwitnessed, so no memo of that attempt is reused. A name that is not an exact `str` (a `str`
-subclass, which `__kwdefaults__` accepts as a key) gives the fixed token `unlisted`, and while such
-a name stays, a hit inside one pass does not see a default added to that function.
-Entries written by `_CACHE_SCHEMA_VERSION` 46 or earlier hold no such read, and the version is
-part of every entry's key, so none of them is read.
+A manifest-cache entry records one read of each walked function's defaults (`ds`): their sorted
+names that are exact `str`s and the count of all its defaults, so a name that is a `str` subclass,
+which `__kwdefaults__` accepts as a key, is counted but never sorted or compared. A hit lists them
+again, as the walk and the `d:` read list them, inside the computation, and records them for the
+memo, so an entry written before a default was added or removed misses, also inside one
+`fingerprint_pass()`, where a helper read as a global keeps the identity token it had when the
+pass first read it. A defaults container that is not an exact `tuple` or `dict` is listed too,
+but it leaves the attempt's defaults unwitnessed, so no memo of that attempt is reused. Entries
+written by `_CACHE_SCHEMA_VERSION` 46 or earlier hold no such read, and the version is part of
+every entry's key, so none of them is read.
 
 For a library caller retaining one `Pipeline`, an in-place change to an identity-compared
 default is not detected. In particular, once a list differs from its literal and the memo

@@ -132,10 +132,12 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # which version 43 recorded by the package's name alone, records each submodule read so
 # (`submodule:<name>` entries, which a lock leaves out), and records which submodules each such
 # package holds (`us`), which a hit re-reads.
-# Version 47 (version 46 was never released) records the names of all of each walked function's
-# defaults, none included (`ds`), which a hit lists again, so an entry written before a function
-# gained or lost a default misses, also inside one `fingerprint_pass()`. The version keys each
-# cached AST hash too, so each is computed once more.
+# Version 47 (version 46 was never released) validates the actual provenance of a stage's code,
+# and a cached manifest records the stage's source projection (`p`) and source contributions
+# (`w`), and one read of each walked function's defaults (`ds`: their names that are exact
+# `str`s and the count of all of them, none included), which a hit lists again, so an entry
+# written before a function gained or lost a default misses, also inside one
+# `fingerprint_pass()`. The version keys each cached AST hash too, so each is computed once more.
 _CACHE_SCHEMA_VERSION = 47
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
@@ -335,13 +337,13 @@ class _ExpectedDefaults:
     computation read, held strongly to prevent identity reuse after reassignment. It may be or
     contain code, which then stays alive while the memo retains it. `names` holds the name of each
     default the function had when the attempt listed them (`_expect_default_names`), empty for none,
-    so a default added or removed is seen; None when the attempt never listed them, which no lookup
-    witnesses.
+    so a default added or removed is seen. Only that listing creates an entry
+    (`_record_default_names`).
     """
 
     owner: weakref.ref[types.FunctionType]
     expected: dict[str, tuple[object, bool]]
-    names: frozenset[str] | None
+    names: frozenset[str]
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Self:
         # Copied registries call the same functions; their identity witnesses must keep the same
@@ -370,8 +372,9 @@ class SourceEvidence:
         default_factory=dict[int, _ExpectedDefaults]
     )
     # The attempt read a default that nothing a memo holds can witness: one under a name that is
-    # not an exact `str`, of an owner that is not a plain function or that died, or as two values;
-    # or it listed a function's defaults from a container that is not exact, or as two sets.
+    # not an exact `str`, of an owner that is not a plain function, that died or whose defaults it
+    # had not listed, or as two values; or it listed a function's defaults from a container that
+    # is not exact, or as two sets.
     unwitnessed_defaults: bool = False
 
     def current(self) -> bool:
@@ -485,15 +488,10 @@ def _record_default(
     expected: object,
     identity: bool,
 ) -> None:
-    key = id(owner)
-    held = evidence.defaults.get(key)
-    if held is None:
-        evidence.defaults[key] = _ExpectedDefaults(
-            weakref.ref(owner), {parameter: (expected, identity)}, None
-        )
-        return
-    if held.owner() is not owner:
-        # A dead function's id was reused within the attempt.
+    held = evidence.defaults.get(id(owner))
+    if held is None or held.owner() is not owner:
+        # Its defaults were never listed (`_record_default_names` creates each entry), or the
+        # entry is a dead function's whose id was reused within the attempt.
         evidence.unwitnessed_defaults = True
         return
     previous = held.expected.get(parameter)
@@ -508,29 +506,25 @@ def _record_default(
         evidence.unwitnessed_defaults = True
 
 
-def _expect_default_names(
-    owner: object, defaults: list[tuple[str, Any]] | None
-) -> frozenset[str] | None:
+def _expect_default_names(owner: object, defaults: list[tuple[str, Any]] | None) -> None:
     """Record the names of all the defaults of `owner`, which `_function_defaults` listed as
-    `defaults`, and return them: the empty set for none, so a memo also sees a first default
-    added (`_defaults_hold`). Where no memo can witness them, record that and return None: they
-    were not listed (None), `owner` is not a plain function or a method of one, or a defaults
-    container or a name is not exact. Only exact `str` names are hashed or retained."""
-    function = owner.__func__ if type(owner) is types.MethodType else owner
+    `defaults`: the empty set for none, so a memo also sees a first default added
+    (`_defaults_hold`). Where no memo can witness them, record that instead: they were not listed
+    (None), `owner` is not a plain function or a method of one, or a defaults container or a name
+    is not exact. Only exact `str` names are hashed or retained."""
     evidence = _active_evidence.get()
+    if evidence is None:
+        return
+    function = owner.__func__ if type(owner) is types.MethodType else owner
     if (
         defaults is None
         or type(function) is not types.FunctionType
         or not _exact_defaults_containers(function)
         or any(type(name) is not str for name, _ in defaults)
     ):
-        if evidence is not None:
-            evidence.unwitnessed_defaults = True
-        return None
-    names = frozenset(name for name, _ in defaults)
-    if evidence is not None:
-        _record_default_names(evidence, function, names)
-    return names
+        evidence.unwitnessed_defaults = True
+        return
+    _record_default_names(evidence, function, frozenset(name for name, _ in defaults))
 
 
 def _record_default_names(
@@ -545,9 +539,7 @@ def _record_default_names(
         # A dead function's id was reused within the attempt.
         evidence.unwitnessed_defaults = True
         return
-    if held.names is None:
-        evidence.defaults[key] = dataclasses.replace(held, names=names)
-    elif held.names != names:
+    if held.names != names:
         # The attempt listed one function's defaults as two sets: no single set describes them.
         evidence.unwitnessed_defaults = True
 
@@ -571,7 +563,7 @@ def _defaults_hold(expectation: _ExpectedDefaults) -> bool:
     containers are enumerated, and only exact `str` names are hashed or compared.
     """
     owner = expectation.owner()
-    if owner is None or expectation.names is None or not _exact_defaults_containers(owner):
+    if owner is None or not _exact_defaults_containers(owner):
         return False
     try:
         defaults = _function_defaults(owner)
@@ -636,8 +628,7 @@ def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
             if owner is None:
                 outer.unwitnessed_defaults = True
                 continue
-            if expectation.names is not None:
-                _record_default_names(outer, owner, expectation.names)
+            _record_default_names(outer, owner, expectation.names)
             for parameter, (expected, identity) in expectation.expected.items():
                 _record_default(outer, owner, parameter, expected, identity)
     if (sources := _active_source_map.get()) is not None:
@@ -1395,47 +1386,43 @@ def _value_token(value: Any) -> str:
 
 
 def _default_token(owner: Callable[..., Any], parameter: str, value: Any) -> str:
-    """Like `_value_token`, for the default `value` of `owner`'s `parameter`, decided as
-    `_process_default_values` decides it: a value it records by its form is named by that form,
-    a literal default that no longer equals its literal and has no immutable text included, so a
-    cache hit tells such a default from its unchanged literal and from its other changes. As the
-    walk does, records what a memo checks the default against (`_expect_default`)."""
-    from pivot import compose
-
-    if _is_formed_default(value):
-        _expect_default(owner, parameter, value)
-        return f"default:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
-    if issubclass(type(value), _SCALAR_TYPES):
-        _expect_default(owner, parameter, value)
-        return _value_token(value)
-    if _is_artifact_handles(value, compose.ArtifactHandle):
-        _expect_default(owner, parameter, value)
+    """Like `_value_token`, for the default `value` of `owner`'s `parameter`, by the kind the walk
+    gives it (`_classify_default`), which records what a memo checks the default against: a value
+    the walk records by its form is named by that form, a literal default that no longer equals
+    its literal and has no immutable text included, so a cache hit tells such a default from its
+    unchanged literal and from its other changes."""
+    kind, literal, _ = _classify_default(
+        owner, parameter, value, functools.partial(_default_expressions, owner)
+    )
+    if kind is _DefaultKind.HANDLES:
         return "handles"
-    literal = _literal_value(_default_expressions(owner).get(parameter))
-    if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
-        _expect_default(owner, parameter, literal, literal=True)
-        return _value_token(value)
-    _expect_default(owner, parameter, value)
-    if literal is not _NOT_A_LITERAL and _immutable_value_text(value) is None:
+    if kind is _DefaultKind.FORMED or (
+        kind is _DefaultKind.OTHER
+        and literal is not _NOT_A_LITERAL
+        and _immutable_value_text(value) is None
+    ):
         return f"default:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     return _value_token(value)
 
 
 def _default_names_token(owner: Any) -> str:
-    """The token of a `ds` read: the sorted names of all of `owner`'s defaults, listed once as the
-    walk lists them (`_process_default_values`) and as the `d:` step reads them (`_read_step`),
-    and recorded for a memo (`_expect_default_names`), which leaves a defaults container that is
-    not exact unwitnessed. It is `unlisted` where the names cannot be listed or one is not an
-    exact `str`, and it raises nothing the `d:` step does not catch."""
+    """The token of a `ds` read: the sorted names of `owner`'s defaults that are exact `str`s and
+    the count of all of them, so a default added or removed changes it also beside a name that is
+    not (a `str` subclass `__kwdefaults__` holds as a key), which is never sorted or compared. The
+    defaults are listed once, as the walk lists them (`_process_default_values`) and as the `d:`
+    step reads them (`_read_step`), and recorded for a memo (`_expect_default_names`), which
+    leaves a defaults container or a name that is not exact unwitnessed. The token is `unlisted`
+    where they cannot be listed: `owner` is not a plain function or a method of one, or the
+    listing raised one of `_READ_ERRORS`, which `_read_step` catches too."""
     function = owner.__func__ if type(owner) is types.MethodType else owner
     defaults: list[tuple[str, Any]] | None = None
     if type(function) is types.FunctionType:
-        with contextlib.suppress(AttributeError, KeyError, IndexError, ValueError, TypeError):
+        with contextlib.suppress(*_READ_ERRORS):
             defaults = _function_defaults(function)
     _expect_default_names(function, defaults)
-    if defaults is None or any(type(name) is not str for name, _ in defaults):
+    if defaults is None:
         return "unlisted"
-    return json.dumps(sorted(name for name, _ in defaults))
+    return json.dumps([sorted(name for name, _ in defaults if type(name) is str), len(defaults)])
 
 
 def _is_formed_default(value: Any) -> bool:
@@ -1482,8 +1469,8 @@ def _type_of(value: Any) -> type[Any]:
 # `fc:INDEX` a class in a model's field annotations, `lm:NAME` a loader class's `load`, `save` or
 # `empty`, `lr:REF` a member those reach, `cfg:NAME` a loader's config field, `sd:NAME` a model's
 # field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints`,
-# `schema` and `ds`, the names of all of a function's defaults (`_default_names_token`), read the
-# visited object itself.
+# `schema` and `ds`, a function's exact `str` default names and the count of all its defaults
+# (`_default_names_token`), read the visited object itself.
 #
 # Value steps, from a value to an object inside it (`_form`): `pf`, `pa:INDEX` and `pk:KEY` a
 # partial's parts, `i:INDEX` a list's, tuple's or deque's item, `s:RANK` a set's member by its
@@ -1498,6 +1485,16 @@ def _type_of(value: Any) -> type[Any]:
 # `nf:INDEX` an item of an object array, `to` and `ta` a type alias's origin and arguments, and
 # `px` the mapping a `MappingProxyType` shows.
 _UNREAD = object()
+# What reading a step raises where nothing is there (`_read_step`, `_default_names_token`).
+_READ_ERRORS = (
+    AttributeError,
+    KeyError,
+    IndexError,
+    ValueError,
+    TypeError,
+    StopIteration,
+    ImportError,
+)
 
 
 def _read_step(owner: Any, step: str) -> Any:
@@ -1556,15 +1553,7 @@ def _read_step(owner: Any, step: str) -> Any:
                 return cast("type[Any]", type(owner))
             case _:
                 return _value_part(owner, kind, arg)
-    except (
-        AttributeError,
-        KeyError,
-        IndexError,
-        ValueError,
-        TypeError,
-        StopIteration,
-        ImportError,
-    ):
+    except _READ_ERRORS:
         return _UNREAD
 
 
@@ -4744,23 +4733,22 @@ def _process_default_values(func: Callable[..., Any]) -> None:
     longer does (a `__defaults__` assigned after load, a list the function appends to), it is
     recorded by its immutable text, or else by the hash of its form, which is admitted as above,
     so a changed list, dict or set default reruns its stage instead of being refused as a
-    non-scalar capture. Any other value is treated like a captured module value. Each decision is
-    also what a memo of the stage's fingerprint checks the default against (`_expect_default`).
-    The names of all the defaults, none included, are recorded first (`_expect_default_names`,
-    the `ds` read), so a memo and a cache hit also see a default added, a first one included, or
-    removed.
+    non-scalar capture. Any other value is treated like a captured module value. One function
+    makes each decision (`_classify_default`), for a cache hit's token and `manifest_value` too,
+    and records what a memo of the stage's fingerprint checks the default against
+    (`_expect_default`). The names of all the defaults, none included, are recorded first
+    (`_expect_default_names`, the `ds` read), so a memo and a cache hit also see a default added,
+    a first one included, or removed.
     """
     defaults = _function_defaults(func)
     _expect_default_names(func, defaults)
     _record_read(func, "ds")
     if not defaults:
         return
-    from pivot import compose
-
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     func_ref = _current_node().key
     entries = _entries()
-    expressions: dict[str, ast.expr] | None = None
+    expressions = functools.cache(functools.partial(_default_expressions, func))
     for parameter, value in defaults:
         binding_ref = f"{func_ref}.{parameter}"
         step = f"d:{parameter}"
@@ -4768,28 +4756,16 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         scalar = issubclass(type(value), _SCALAR_TYPES)
         if scalar:
             entries[f"default:{binding_ref}"] = repr(value)
-        if _is_formed_default(value):
-            _expect_default(func, parameter, value)
+        kind, literal, expression = _classify_default(func, parameter, value, expressions)
+        if kind is _DefaultKind.FORMED:
             form = _form(value)
             if not scalar:
                 entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
             with _walking(step):
                 _admit(form, binding_ref, _bound_opaque_message(binding_ref))
             continue
-        if scalar:
-            _expect_default(func, parameter, value)
+        if kind is not _DefaultKind.OTHER:
             continue
-        if _is_artifact_handles(value, compose.ArtifactHandle):
-            _expect_default(func, parameter, value)
-            continue
-        if expressions is None:
-            expressions = _default_expressions(func)
-        expression = expressions.get(parameter)
-        literal = _literal_value(expression)
-        if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
-            _expect_default(func, parameter, literal, literal=True)
-            continue
-        _expect_default(func, parameter, value)
         text = _immutable_value_text(value)
         if text is not None:
             entries[f"default:{binding_ref}"] = text
@@ -4811,6 +4787,52 @@ def _process_default_values(func: Callable[..., Any]) -> None:
                 chain=parameter,
                 parameter=parameter,
             )
+
+
+class _DefaultKind(enum.Enum):
+    """The kind of a default argument, which decides how the walk records it
+    (`_process_default_values`)."""
+
+    FORMED = "formed"
+    SCALAR = "scalar"
+    HANDLES = "handles"
+    LITERAL = "literal"  # equal to the literal its `def` writes (`equals_literal`)
+    OTHER = "other"
+
+
+def _classify_default(
+    owner: Callable[..., Any],
+    parameter: str,
+    value: Any,
+    expressions: Callable[[], Mapping[str, ast.expr]],
+) -> tuple[_DefaultKind, object, ast.expr | None]:
+    """The kind of the default `value` of `owner`'s `parameter`, decided as
+    `_process_default_values` says, with what a memo checks it against recorded
+    (`_expect_default`): the literal's snapshot for a default equal to its literal, else the value.
+    `expressions` gives the function's default expressions (`_default_expressions`); it is called
+    only for a default that reaches the literal check. Also returns that literal (`_NOT_A_LITERAL`
+    where there is none or the check was not reached) and the default's expression, which decide
+    how an `OTHER` default is recorded."""
+    from pivot import compose
+
+    literal: object = _NOT_A_LITERAL
+    expression: ast.expr | None = None
+    expected: object = value
+    if _is_formed_default(value):
+        kind = _DefaultKind.FORMED
+    elif issubclass(type(value), _SCALAR_TYPES):
+        kind = _DefaultKind.SCALAR
+    elif _is_artifact_handles(value, compose.ArtifactHandle):
+        kind = _DefaultKind.HANDLES
+    else:
+        expression = expressions().get(parameter)
+        literal = _literal_value(expression)
+        if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
+            kind, expected = _DefaultKind.LITERAL, literal
+        else:
+            kind = _DefaultKind.OTHER
+    _expect_default(owner, parameter, expected, literal=kind is _DefaultKind.LITERAL)
+    return kind, literal, expression
 
 
 def _is_artifact_handles(value: object, handle_type: type) -> bool:
@@ -4849,8 +4871,6 @@ def manifest_value(key: str, obj: Any) -> str | None:
     way the walk computes it: `pivot.api.manifest_value` says what `obj` is for each kind of key.
     None where the walk records no text for `obj`; LookupError for a `default:` key whose owner
     has no such default; ValueError for a key no single object gives."""
-    from pivot import compose
-
     kind, _, ref = key.partition(":")
     if kind in ("dep", "out") and _LOADER_METHOD_KEY.search(key):
         return hash_function_ast(_method_function(obj))
@@ -4882,11 +4902,12 @@ def manifest_value(key: str, obj: Any) -> str | None:
         if name not in own or field.default is dataclasses.MISSING:
             return None
         return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
-    # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
-    # form, handles and a literal default its value still equals by nothing, any other literal
-    # default by its immutable text or else the digest of its form, anything else by its
-    # immutable text. A decorated function's defaults are keyed under the function it wraps, a
-    # wrapper's own under its `<binding>.<wrapper>` key.
+    # As `_process_default_values` records it: a scalar by its repr, and any other default by its
+    # kind (`_classify_default`): a formed default by the digest of its form, handles and a
+    # literal default its value still equals by nothing, any other literal default by its
+    # immutable text or else the digest of its form, anything else by its immutable text. A
+    # decorated function's defaults are keyed under the function it wraps, a wrapper's own under
+    # its `<binding>.<wrapper>` key.
     wrapper_key = ref.rpartition(".")[0].endswith(".<wrapper>")
     owner = obj if wrapper_key else unwrap(obj)
     defaults = dict(_function_defaults(owner))
@@ -4897,13 +4918,12 @@ def manifest_value(key: str, obj: Any) -> str | None:
     value = defaults[name]
     if issubclass(type(value), _SCALAR_TYPES):
         return repr(value)
-    if _is_formed_default(value):
+    default_kind, literal, _ = _classify_default(
+        owner, name, value, functools.partial(_default_expressions, owner)
+    )
+    if default_kind is _DefaultKind.FORMED:
         return xxhash.xxh64(_form(value).text.encode()).hexdigest()
-    if _is_artifact_handles(value, compose.ArtifactHandle):
-        return None
-    expression = _default_expressions(owner).get(name)
-    literal = _literal_value(expression)
-    if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
+    if default_kind is not _DefaultKind.OTHER:
         return None
     text = _immutable_value_text(value)
     if text is None and literal is not _NOT_A_LITERAL:
