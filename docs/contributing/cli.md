@@ -381,17 +381,19 @@ Around logging's own `handle`, the wrapper takes the handler's lock, then its ow
 takes the two in that same order. Around an own `handle` it takes neither: the call is counted
 while it runs, and the deferral's lock guards only its own bookkeeping, which reads a record's
 key before taking that lock, since the key runs the record's own code. A warning counts as
-printed once a wrapped call returns a true value, if the deferral's filter accepted it after that
-call began and before the TUI started (an equal copy or replacement record, or the record filtered
-on another thread, counts) and it is not held for release; this holds whenever the deferral is not
-yet released, so a call accepted before takeover that returns after it still counts. A warning
-equal to one already counted is not printed again. Two calls in flight at once, before either
-returns, can each print an equal warning, as two threads logging through a plain handler can,
-since logging runs its filters before it takes the handler's lock; so can a warning whose only
-accepting filter runs after its own `handle` returned, which is not counted. At TUI exit, the
-release of an own `handle` marks the deferral released and takes the held records under the
-deferral's lock alone, then prints each, collected as a route's call of its `handle` would be,
-with no lock held; each prints once.
+printed where logging writes it: when logging's own `Handler.handle`, which Pivot's hook runs,
+accepts a record and its `emit` returns, each deferral of that handler counts the key of the
+filter chain's final record, a replacement included. The key is taken before `emit`, so a
+formatter that edits the record cannot change it, and it is not counted once the deferral is
+released or while an equal record is held for release. A write accepted before takeover that
+ends after it still counts. A warning equal to one already counted is not printed again; only a
+written warning is counted, so none is lost. Two repeats remain. Two calls in flight at once,
+before either writes, can each print an equal warning, as two threads logging through a plain
+handler can, since logging runs its filters before it takes the handler's lock. A warning that an
+own `handle` writes without logging's `Handler.handle`, to its stream or through a direct `emit`,
+is not counted. At TUI exit, the release of an own `handle` marks the deferral released and takes
+the held records under the deferral's lock alone, then prints each, collected as a route's call of
+its `handle` would be, with no lock held; each prints once.
 
 Before Textual takes the terminal, `start_holding()` takes all attached handler locks, then all
 deferral locks, so a passing native write and its flush finish first. A whole-handle collecting
