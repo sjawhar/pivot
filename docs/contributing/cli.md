@@ -369,16 +369,17 @@ writer to leave writes what it collected after the end, escaped, through the sam
 the call is still open, that context's writes go into the call's collection; a route call made
 there runs inside the call only once it has joined, and otherwise opens a collecting call of its
 own. Once the call has ended, that context's writes queue behind the call's final write without
-waiting, and a writer inside Pivot's `Handler.handle` hook takes over draining so the ending
-thread is not stalled by a continuous producer. The TUI's console deferral, below, takes the
-handler's lock only around logging's own `handle`.
+waiting, and an active copied-context producer takes over draining so the ending thread is not
+stalled by a continuous producer. The TUI's console deferral, below, takes the handler's lock
+only around logging's own `handle`.
 
-A stream instance attribute is swapped for a collector while the handler's collecting calls run.
-Overlapping calls share that stand-in, and the last call to end restores the handler's own stream
-unless the subclass set a stream of its own (a `setStream` from another thread can be undone, as
-the cases outside this output rule below say); setting a collector counts as Pivot's change. A
-collector that the handler keeps stays bound to the stream it stood for. Later writes collect
-into a collecting call of the same handler on that same stream; otherwise each write passes
+A stream instance attribute is swapped for a collector while the handler's collecting calls run
+and until their queued writes are idle. Overlapping calls share that stand-in, and once the last
+call has ended and its queue is idle the handler's own stream is restored unless the subclass set
+a stream of its own (a `setStream` from another thread can be undone, as the cases outside this
+output rule below say); setting a collector counts as Pivot's change. A collector that the
+handler keeps stays bound to the stream it stood for. Later writes collect into a collecting call
+of the same handler on that same stream; otherwise each write passes
 unchanged to the bound stream, even after `setStream` changes the handler's stream, and also when
 made after the call from a context copied during it.
 

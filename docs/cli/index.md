@@ -108,9 +108,9 @@ All commands support:
   A collector the handler keeps stays bound to its original stream: later writes collect
   into a collecting call of that same handler on that stream, and otherwise pass unchanged
   to that stream, even after `setStream`. The handler's class never changes. While a
-  collecting call of a class's instances runs, `vars(cls)` and `inspect.getattr_static` show
-  a wrapper of its `stream` property, also on a subclass that inherits the property; the
-  class's entries are as before once the last such call ends.
+  collecting call of a class's instances runs, and until any writes queued behind its end are
+  idle, `vars(cls)` and `inspect.getattr_static` show a wrapper of its `stream` property, also
+  on a subclass that inherits the property; the class's entries are as before once that work ends.
   On a pipe or a redirected file, writes appear immediately and formatting follows the
   native or custom rule above. Four cases are outside this output rule: writes to another
   stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
