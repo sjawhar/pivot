@@ -398,6 +398,123 @@ def test_unequal_same_hash_doubled_keys_both_insert_within_ten_seconds(
     assert paths[scope].read_bytes() == _UNEQUAL_COLLIDING_KEYS_30, "The read rewrote config"
 
 
+def _helper_full_keys_sharing_one_mapping(levels: int, uses: int) -> bytes:
+    """``uses`` mappings in a list under `resources`, each keyed by a copy of `key`: ruamel copies
+    the outer mapping at each use as a key, so no key holds a list or mapping twice and each
+    shows in full, but every copy holds the one key chain `t<levels>`, which the list then
+    holds ``uses`` times."""
+    chain = "t0: &t0 {flag: true}\n" + "".join(
+        f"t{level}: &t{level} {{? *t{level - 1} : 1}}\n" for level in range(1, levels + 1)
+    )
+    return (
+        chain
+        + f"key: &key {{? *t{levels} : 1}}\n"
+        + "resources: ["
+        + ", ".join(["{? *key : 1}"] * uses)
+        + "]\n"
+    ).encode()
+
+
+_FULL_KEYS_SHARING_ONE_MAPPING = _helper_full_keys_sharing_one_mapping(20, 50)
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(("config", "list"), id="list-plain"),
+        pytest.param(("config", "list", "--json"), id="list-json"),
+        pytest.param(("status",), id="status"),
+    ],
+)
+def test_merged_refusal_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
+) -> None:
+    """A refused value holds a mapping more than once through keys that show in full, not in
+    key form: the refusal shows it as `a list`, as at the base, not each key's whole text."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: _FULL_KEYS_SHARING_ONE_MAPPING}
+    )
+
+    proc = _helper_timed_read(root, home, command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        1,
+        "",
+        f"Error: Invalid config resources in {paths[scope]}: a list; "
+        + "expected Input should be a valid dictionary\n",
+    )
+    assert paths[scope].read_bytes() == _FULL_KEYS_SHARING_ONE_MAPPING, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("command", "stdout"),
+    [
+        pytest.param(
+            ("config", "get", "<scope>", "resources"),
+            "resources = a list (<label>)\n",
+            id="scoped-get-plain",
+        ),
+        pytest.param(
+            ("config", "get", "<scope>", "--json", "resources"),
+            '{"key": "resources", "value": "a list", "source": "<label>"}\n',
+            id="scoped-get-json",
+        ),
+        pytest.param(
+            ("config", "get", "resources"),
+            "resources = a list (<label>)\n",
+            id="merged-get-plain",
+        ),
+        pytest.param(
+            ("config", "get", "--json", "resources"),
+            '{"key": "resources", "value": "a list", "source": "<label>"}\n',
+            id="merged-get-json",
+        ),
+    ],
+)
+def test_get_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
+) -> None:
+    """`config get` judges the whole value with every key that shows in full, so a mapping its
+    full keys share makes it show as `a list`, not each key's whole text."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: _FULL_KEYS_SHARING_ONE_MAPPING}
+    )
+    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
+
+    proc = _helper_timed_read(root, home, scoped_command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<label>", scope), "")
+    assert paths[scope].read_bytes() == _FULL_KEYS_SHARING_ONE_MAPPING, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize("output_json", [False, True], ids=["plain", "json"])
+def test_scoped_listing_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
+    tmp_path: pathlib.Path, scope: str, output_json: bool
+) -> None:
+    """A listing row or JSON entry of that value shows it as `a list`; the rows of the key
+    chain itself, whose keys share nothing, keep their full keys."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: _FULL_KEYS_SHARING_ONE_MAPPING}
+    )
+
+    proc = _helper_timed_read(
+        root, home, ("config", "list", f"--{scope}", *(("--json",) if output_json else ()))
+    )
+
+    assert (proc.returncode, proc.stderr) == (0, "")
+    if output_json:
+        document = cast("dict[str, object]", json.loads(proc.stdout))
+        assert document["resources"] == "a list"
+        assert document["t1"] == {"ordereddict({'flag': True})": 1}
+    else:
+        assert f"resources = a list ({scope})\n" in proc.stdout
+        assert f"t1.ordereddict({{'flag': True}}) = 1 ({scope})\n" in proc.stdout
+    assert paths[scope].read_bytes() == _FULL_KEYS_SHARING_ONE_MAPPING, "The read rewrote config"
+
+
 _DOUBLED_MAPPING_VALUE_40 = config_file_cases.mappings_doubled(40).encode()
 
 
