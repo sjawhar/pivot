@@ -631,6 +631,30 @@ def test_run_evidence_reads_one_view_of_a_namespace_another_write_changes(
 
 
 @pytest.mark.parametrize("route", source_races.ROUTES)
+def test_a_body_run_in_a_created_object_that_deleted_its_builtins_shows_its_run(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A module object Pivot's loader created can run a body before Pivot's first execution of it.
+    A body that deletes `__builtins__` still leaves the names it bound, so the namespace shows that
+    run, and Pivot's loader counts it."""
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(b"VALUE = 'loaded'\n")
+    module = helper.create()
+    namespace = vars(module)
+    exec("VALUE = 'earlier'\ndel __builtins__", namespace)
+    assert "__builtins__" not in namespace, sorted(namespace)
+    assert namespace["VALUE"] == "earlier"
+    monkeypatch.setitem(sys.modules, helper.name, module)
+    assert loaded_source._created_for_import(module), "Pivot's loader noted the object it created"
+
+    helper.execute(module)
+
+    assert module.VALUE == "loaded"
+    owner = loaded_source.snapshot().owners[id(module)]
+    assert (owner.executions, owner.completed) == (2, 2), owner
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
 def test_row23_file_hash_of_a_native_transpose_loop_finishes_and_is_reusable(
     same_stat_project: pathlib.Path, route: str
 ) -> None:
