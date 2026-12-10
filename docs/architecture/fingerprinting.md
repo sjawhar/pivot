@@ -511,16 +511,26 @@ missing-file error. A clean once-run file keeps its recorded digest
 error.
 
 A run before Pivot saw the object counts as one: one whose bytes `_verified_source` accepted, or
-one the namespace shows when Pivot's loader starts on an object it has not seen run. Module
-creation (`types.ModuleType` and `module_from_spec`) sets only `__name__`, `__doc__`,
-`__package__`, `__loader__`, `__spec__`, `__file__`, `__cached__` and `__path__`; `exec` adds
-`__builtins__` and the body adds the names it defines, so any other key shows a run, and a body
-that deletes `__builtins__` still leaves its own names. The rule reads the namespace's keys once,
-so a key another thread adds while it reads cannot hide an earlier run, and it counts a key that
-is no exact string (a `str` subclass included) as a run's without running that key's code. A body
-that deletes every name it defined and `__builtins__` leaves no evidence of its run; like a forged
-class identity (below), it acts against Pivot's own analysis. User code that gives a fresh module
-any other key before its first run causes a rerun, never a stale result.
+one Pivot cannot rule out when its loader starts on an object it has not seen run. The evidence is
+whether one of Pivot's loaders created this module object for the import it executes. Every fresh
+import calls its loader's `create_module` right before `exec_module` (the import system and
+`importlib.util.module_from_spec` both do), so `_ProjectSourceLoader` and `_RecordingLoader` note
+each object they create (`loaded_source.note_created`), and the claim of the object's first
+execution clears the note; a module body cannot change that record. `importlib.reload`, an
+`exec_module` call on an existing object and an import by another loader before Pivot's recorder
+create no object through Pivot's loaders, so each counts an earlier run unless Pivot recorded the
+object's runs itself, also when that earlier run deleted every name it bound and `__builtins__`.
+An object one of Pivot's loaders created shows a run only in its namespace. Module creation
+(`types.ModuleType` and `module_from_spec`) sets only `__name__`, `__doc__`, `__package__`,
+`__loader__`, `__spec__`, `__file__`, `__cached__` and `__path__`; `exec` adds `__builtins__` and
+the body adds the names it defines, so any other key shows a run, and a body that deletes
+`__builtins__` still leaves its own names. The rule reads the namespace's keys once, so a key
+another thread adds while it reads cannot hide an earlier run, and it counts a key that is no exact
+string (a `str` subclass included) as a run's without running that key's code. Code that runs in
+such an object between its creation and Pivot's first execution of it, and leaves no key there, is
+not counted: only a caller that holds the object in that window, as the import system does, can
+run code there. User code that gives a fresh module any other key before its first run causes a
+rerun, never a stale result.
 
 Workers check their own declared-file source state before reuse and after execution through the
 same readers (`worker._used_modules`). The coordinator sends required transient

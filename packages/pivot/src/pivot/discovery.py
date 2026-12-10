@@ -108,6 +108,14 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
     """
 
     @override
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> _stdlib_types.ModuleType:
+        """The object the import system makes when a loader gives none, noted as Pivot's
+        (`loaded_source.note_created`)."""
+        module = _stdlib_types.ModuleType(spec.name)
+        loaded_source.note_created(module)
+        return module
+
+    @override
     def exec_module(self, module: _stdlib_types.ModuleType) -> None:
         self.execute(module, None)
 
@@ -187,11 +195,16 @@ class _RecordingLoader(importlib.abc.Loader):
         self._loader = loader
 
     @override
-    def create_module(
-        self, spec: importlib.machinery.ModuleSpec
-    ) -> _stdlib_types.ModuleType | None:
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> _stdlib_types.ModuleType:
+        """The wrapped loader's module, or, when it gives none, the object the import system
+        makes, noted as Pivot's (`loaded_source.note_created`). The wrapped loader's own module is
+        not noted: Pivot cannot show that an object another loader returns has not run."""
         create = getattr(self._loader, "create_module", None)
-        return None if create is None else create(spec)
+        module = None if create is None else create(spec)
+        if module is None:
+            module = _stdlib_types.ModuleType(spec.name)
+            loaded_source.note_created(module)
+        return module
 
     @override
     def exec_module(self, module: _stdlib_types.ModuleType) -> None:

@@ -374,6 +374,73 @@ def test_row23_file_hash_counts_a_first_run_that_erased_its_names(
     source_races.row23_assert_unreadable(kept, helper, same_stat_project)
 
 
+def _helper_bare_module(helper: source_races.Route) -> types.ModuleType:
+    """A module object made outside Pivot's loaders, holding only the keys module creation sets."""
+    return types.ModuleType(helper.name)
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+@pytest.mark.parametrize(
+    ("create", "runs", "refused"),
+    [
+        pytest.param(_helper_bare_module, (2, 2), True, id="no-pivot-loader-created-it"),
+        pytest.param(source_races.Route.create, (1, 1), False, id="pivot-loader-created-it"),
+    ],
+)
+def test_run_evidence_is_whether_a_pivot_loader_created_the_module_object(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    create: collections.abc.Callable[[source_races.Route], types.ModuleType],
+    runs: tuple[int, int],
+    refused: bool,
+) -> None:
+    """Two module objects whose namespaces hold only the keys module creation sets look alike, but
+    only an object one of Pivot's loaders created for the import shows it has not run. An object
+    no Pivot loader created may have run already, so Pivot's loader counts that earlier run, and
+    the declared file's one run is not shown."""
+    helper = source_races.Route(same_stat_project, "reload_helper", route)
+    helper.write(b"VALUE = 'loaded'\n")
+    module = create(helper)
+    assert set(vars(module)) <= loaded_source._CREATION_KEYS, sorted(vars(module))
+    monkeypatch.setitem(sys.modules, helper.name, module)
+
+    helper.execute(module)
+
+    assert module.VALUE == "loaded"
+    owner = loaded_source.snapshot().owners[id(module)]
+    assert (owner.executions, owner.completed) == runs, owner
+    refusals = loaded_source.modules_without_one_run({str(helper.path)})
+    assert (helper.name in refusals) is refused, refusals
+
+
+def test_a_reload_counts_the_earlier_run_of_a_first_import_that_erased_its_names(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`importlib.reload` executes an existing module object, which no Pivot loader created for
+    that import. CPython's loader imported this one before Pivot's recorder, and its body erased
+    every name it bound and `__builtins__`, so its namespace holds only the keys module creation
+    sets; the reload through Pivot's loader still counts that first run."""
+    holder = types.ModuleType("reload_holder")
+    monkeypatch.setitem(sys.modules, holder.__name__, holder)
+    helper = source_races.Route(same_stat_project, "reload_helper", "project")
+    helper.write(_ERASES_ITS_NAMES)
+    module = helpers.import_before_recorder(helper.path, monkeypatch)
+    helper.name = module.__name__
+    assert type(module.__loader__) is importlib.machinery.SourceFileLoader
+    assert holder.VALUE == "old"
+    assert set(vars(module)) <= loaded_source._CREATION_KEYS, sorted(vars(module))
+
+    helper.write(b"VALUE = 'loaded'\n")
+    helper.reload(module, monkeypatch)
+
+    assert module.VALUE == "loaded"
+    owner = loaded_source.snapshot().owners[id(module)]
+    assert (owner.executions, owner.completed) == (2, 2), owner
+    refusals = loaded_source.modules_without_one_run({str(helper.path)})
+    assert helper.name in refusals, refusals
+
+
 # Each loader Pivot trusts, around the import system's creation of a fresh module object: Pivot's
 # project loader, its wrapper around zipimport and around CPython's source loader, and CPython's
 # source loader alone, as it imports a module before Pivot's recorder.
@@ -494,12 +561,12 @@ def test_run_evidence_runs_no_code_of_a_namespace_key(
     monkeypatch: pytest.MonkeyPatch,
     key_type: type[_EqualityFails | _StrSubclassEqualityFails],
 ) -> None:
-    """A key that is no exact string, a `str` subclass included, shows a run's writes, and reading
-    it runs none of its code: the module loads, the key's hash and equality never run, and the
-    earlier run counts."""
+    """In a module object Pivot's loader created, a key that is no exact string, a `str` subclass
+    included, shows a run's writes, and reading it runs none of its code: the module loads, the
+    key's hash and equality never run, and the earlier run counts."""
     helper = source_races.Route(same_stat_project, "reload_helper", "project")
     helper.write(b"VALUE = 'loaded'\n")
-    module = types.ModuleType(helper.name)
+    module = helper.create()
     key = key_type()
     cast("dict[object, object]", vars(module))[key] = "planted"
     assert key.ran == ["__hash__"], "planting the key hashes it"
@@ -541,11 +608,12 @@ class _CreationKeysAddedWhileRead:
 def test_run_evidence_reads_one_view_of_a_namespace_another_write_changes(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A namespace that shows an earlier run still shows it when the creation keys it lacks are
-    added while the rule reads it: the rule reads the keys of one moment."""
+    """A namespace of a module object Pivot's loader created that shows an earlier run still shows
+    it when the creation keys it lacks are added while the rule reads it: the rule reads the keys
+    of one moment."""
     helper = source_races.Route(same_stat_project, "reload_helper", "project")
     helper.write(b"VALUE = 'loaded'\n")
-    module = types.ModuleType(helper.name)
+    module = helper.create()
     namespace = vars(module)
     exec("VALUE = 'earlier'", namespace)
     assert {"__builtins__", "VALUE"} <= set(namespace)

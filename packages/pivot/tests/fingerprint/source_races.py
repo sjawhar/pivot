@@ -597,6 +597,14 @@ class Route:
         with patched(sys, "meta_path", [finder, *sys.meta_path]):
             assert importlib.reload(module) is module
 
+    def create(self) -> types.ModuleType:
+        """A module object this route's loader creates, as the import system creates one before
+        its body runs. Its spec names no location, so creation sets no `__file__` or `__cached__`
+        and the namespace holds the keys a bare `types.ModuleType` holds until `execute`."""
+        spec = importlib.util.spec_from_loader(self.name, self.loader(), origin=str(self.path))
+        assert spec is not None
+        return importlib.util.module_from_spec(spec)
+
     def execute(self, module: types.ModuleType) -> None:
         loader = self.loader()
         spec = importlib.util.spec_from_loader(self.name, loader, origin=str(self.path))

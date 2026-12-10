@@ -325,7 +325,9 @@ _LRU_CACHE_TYPE: type = type(functools.cache(len))
 # adds `__file__`, `__cached__` and `__path__` (CPython 3.13's `_init_module_attrs`). Before a body
 # runs, the import system and each loader Pivot trusts leave no other key
 # (test_a_namespace_only_module_creation_filled_shows_no_earlier_run). Code that ran in the
-# namespace, or wrote to the module, added any other key (`_shows_a_run`).
+# namespace, or wrote to the module, added any other key (`_shows_a_run`). A body can delete every
+# key it added, so `execution` reads them only for an object one of Pivot's loaders created for
+# the import it executes (`_created`).
 _CREATION_KEYS = frozenset(
     {
         "__name__",
@@ -338,6 +340,25 @@ _CREATION_KEYS = frozenset(
         "__path__",
     }
 )
+
+# The module objects Pivot's loaders created for an import (`note_created`), by `id`, until the
+# first execution of each publishes its claim (`execution`). Every fresh import calls its loader's
+# `create_module` right before `exec_module`. `importlib.reload`, a direct `exec_module` of an
+# existing object and an import by another loader before Pivot's recorder call no Pivot loader's
+# `create_module`, and no module body can change this record. An int key runs no code, a dead
+# object drops out by itself, and each read compares the object with `is`, so a reused id cannot
+# match.
+_created = weakref.WeakValueDictionary[int, types.ModuleType]()
+
+
+def note_created(module: types.ModuleType) -> None:
+    """Note that one of Pivot's loaders created `module` for the import about to execute it."""
+    _created[id(module)] = module
+
+
+def _created_for_import(module: types.ModuleType) -> bool:
+    """Whether one of Pivot's loaders created this very object and no execution has claimed it."""
+    return _created.get(id(module)) is module
 
 
 def _execution(
@@ -446,10 +467,17 @@ def execution(
             owner = _owner_for(state, module)
             running = state.active_modules.get(id(module), 0)
             # A run before Pivot saw this object counts once: a first run `_verified_source`
-            # accepted, or one `_shows_a_run` finds.
-            namespace = fingerprint.module_namespace(module)
+            # accepted; for an object no Pivot loader created for this import, the run it may have
+            # had, which its namespace need not show, since a body can delete every name it bound;
+            # for an object one did create, code that wrote to its namespace before its body ran
+            # (`_shows_a_run`).
             initial_execution = int(
-                owner.executions == 0 and (owner.verified or _shows_a_run(namespace))
+                owner.executions == 0
+                and (
+                    owner.verified
+                    or not _created_for_import(module)
+                    or _shows_a_run(fingerprint.module_namespace(module))
+                )
             )
             reference = weakref.ref(module)
             owner = owner._replace(
@@ -481,6 +509,9 @@ def execution(
                 repeated_files=_record_reexecuted_files(state, owner),
             )
         change.candidate = candidate
+    if not borrowed:
+        # The claim just published counts this execution, so no later one reads as fresh.
+        _created.pop(id(module), None)
     context = _scopes.set((*_scopes.get(), handle))
     try:
         yield handle
