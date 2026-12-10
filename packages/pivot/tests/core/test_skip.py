@@ -40,8 +40,9 @@ def _helper_make_lock_data(
     return LockData(
         code_manifest=code_manifest or {"func:main": "abc123"},
         params=params or {"lr": 0.01},
-        dep_hashes=dep_hashes or {_id("input"): FileHash(hash="hash_a")},
-        output_hashes=output_hashes or {_id("stage", "output"): FileHash(hash="hash_out")},
+        dep_hashes=dep_hashes or {_id("input"): FileHash(hash="hash_a", isexec=False)},
+        output_hashes=output_hashes
+        or {_id("stage", "output"): FileHash(hash="hash_out", isexec=False)},
     )
 
 
@@ -55,7 +56,7 @@ def test_no_lock_data_returns_changed() -> None:
         lock_data=None,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
     )
     assert result["changed"] is True
@@ -73,7 +74,7 @@ def test_fast_code_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "DIFFERENT"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
     )
     assert result["changed"] is True
@@ -86,7 +87,7 @@ def test_fast_params_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.99},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
     )
     assert result["changed"] is True
@@ -99,7 +100,7 @@ def test_fast_deps_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="DIFFERENT")},
+        dep_hashes={_id("input"): FileHash(hash="DIFFERENT", isexec=False)},
         out_paths=[_id("stage", "output")],
     )
     assert result["changed"] is True
@@ -112,7 +113,7 @@ def test_fast_out_paths_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output"), _id("stage", "new_output")],
     )
     assert result["changed"] is True
@@ -125,7 +126,7 @@ def test_fast_nothing_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
     )
     assert result["changed"] is False
@@ -138,7 +139,7 @@ def test_fast_force_returns_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         force=True,
     )
@@ -157,7 +158,7 @@ def test_explain_returns_all_changes() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "DIFFERENT"},
         params={"lr": 0.99},
-        dep_hashes={_id("input"): FileHash(hash="DIFFERENT")},
+        dep_hashes={_id("input"): FileHash(hash="DIFFERENT", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=True,
     )
@@ -173,7 +174,7 @@ def test_explain_nothing_changed() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=True,
     )
@@ -189,7 +190,7 @@ def test_explain_force_with_no_changes() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=True,
         force=True,
@@ -212,7 +213,7 @@ def test_fast_mode_no_detail_fields_on_short_circuit() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "DIFFERENT"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
     )
     assert result["changed"] is True
@@ -232,8 +233,8 @@ def test_new_dep_added() -> None:
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
         dep_hashes={
-            _id("input"): {"hash": "hash_a"},
-            _id("extra"): FileHash(hash="hash_b"),
+            _id("input"): {"hash": "hash_a", "isexec": False},
+            _id("extra"): FileHash(hash="hash_b", isexec=False),
         },
         out_paths=[_id("stage", "output")],
         explain=True,
@@ -266,7 +267,7 @@ def test_code_function_added() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123", "func:helper": "def456"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=True,
     )
@@ -323,13 +324,13 @@ def test_group_dep_detects_accessed_key_change() -> None:
 def test_diff_dep_hashes_identity_keyed() -> None:
     """diff_dep_hashes works with ArtifactIdentity-keyed dicts and returns ArtifactIdentity."""
     old: dict[ArtifactIdentity, HashInfo] = {
-        _id("input"): FileHash(hash="aaa"),
-        _id("features", "emb"): FileHash(hash="bbb"),
+        _id("input"): FileHash(hash="aaa", isexec=False),
+        _id("features", "emb"): FileHash(hash="bbb", isexec=False),
     }
     new: dict[ArtifactIdentity, HashInfo] = {
-        _id("input"): FileHash(hash="aaa_changed"),
-        _id("features", "emb"): FileHash(hash="bbb"),
-        _id("extra"): FileHash(hash="ccc"),
+        _id("input"): FileHash(hash="aaa_changed", isexec=False),
+        _id("features", "emb"): FileHash(hash="bbb", isexec=False),
+        _id("extra"): FileHash(hash="ccc", isexec=False),
     }
     changes = skip.diff_dep_hashes(old, new)
     assert len(changes) == 2, f"Expected 2 changes, got {changes}"
@@ -346,14 +347,14 @@ def test_diff_dep_hashes_identity_keyed() -> None:
 
 def test_diff_dep_hashes_orders_keyless_and_keyed_dependencies_of_one_producer() -> None:
     old: dict[ArtifactIdentity, HashInfo] = {
-        _id("plan"): FileHash(hash="directory-before"),
-        _id("plan", "removed"): FileHash(hash="gone"),
-        _id("plan", "unchanged"): FileHash(hash="same"),
+        _id("plan"): FileHash(hash="directory-before", isexec=False),
+        _id("plan", "removed"): FileHash(hash="gone", isexec=False),
+        _id("plan", "unchanged"): FileHash(hash="same", isexec=False),
     }
     new: dict[ArtifactIdentity, HashInfo] = {
-        _id("plan", "unchanged"): FileHash(hash="same"),
-        _id("plan", "added"): FileHash(hash="new"),
-        _id("plan"): FileHash(hash="directory-after"),
+        _id("plan", "unchanged"): FileHash(hash="same", isexec=False),
+        _id("plan", "added"): FileHash(hash="new", isexec=False),
+        _id("plan"): FileHash(hash="directory-after", isexec=False),
     }
 
     changes = skip.diff_dep_hashes(old, new)
@@ -373,14 +374,14 @@ def test_check_stage_identity_keyed_dep_hashes() -> None:
     lock_data = LockData(
         code_manifest={"func:main": "abc"},
         params={},
-        dep_hashes={_id("input"): FileHash(hash="aaa")},
-        output_hashes={_id("stage", "out"): FileHash(hash="bbb")},
+        dep_hashes={_id("input"): FileHash(hash="aaa", isexec=False)},
+        output_hashes={_id("stage", "out"): FileHash(hash="bbb", isexec=False)},
     )
     result = skip.check_stage(
         lock_data=lock_data,
         fingerprint={"func:main": "abc"},
         params={},
-        dep_hashes={_id("input"): FileHash(hash="aaa")},
+        dep_hashes={_id("input"): FileHash(hash="aaa", isexec=False)},
         out_paths=[_id("stage", "out")],
     )
     assert result["changed"] is False
@@ -391,14 +392,14 @@ def test_check_stage_identity_keyed_dep_change_detected() -> None:
     lock_data = LockData(
         code_manifest={"func:main": "abc"},
         params={},
-        dep_hashes={_id("input"): FileHash(hash="aaa")},
-        output_hashes={_id("stage", "out"): FileHash(hash="bbb")},
+        dep_hashes={_id("input"): FileHash(hash="aaa", isexec=False)},
+        output_hashes={_id("stage", "out"): FileHash(hash="bbb", isexec=False)},
     )
     result = skip.check_stage(
         lock_data=lock_data,
         fingerprint={"func:main": "abc"},
         params={},
-        dep_hashes={_id("input"): FileHash(hash="CHANGED")},
+        dep_hashes={_id("input"): FileHash(hash="CHANGED", isexec=False)},
         out_paths=[_id("stage", "out")],
         explain=True,
     )
@@ -410,12 +411,14 @@ def test_check_stage_identity_keyed_dep_change_detected() -> None:
 
 def test_explain_reports_output_paths_change_as_stale() -> None:
     """Status must call a stage stale when only its declared outputs changed, as repro does."""
-    lock_data = _helper_make_lock_data(output_hashes={_id("stage", "old"): FileHash(hash="h")})
+    lock_data = _helper_make_lock_data(
+        output_hashes={_id("stage", "old"): FileHash(hash="h", isexec=False)}
+    )
     result = skip.check_stage(
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "new")],
         explain=True,
     )
@@ -430,7 +433,7 @@ def test_explain_reports_added_and_removed_params() -> None:
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01, "new_only": 2},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=True,
     )
@@ -446,7 +449,7 @@ def test_explain_unchanged_stage_has_empty_reason() -> None:
         lock_data=_helper_make_lock_data(),
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=True,
     )
@@ -573,7 +576,7 @@ def test_a_current_lock_whose_read_objects_are_unavailable_is_changed(explain: b
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=explain,
         unavailable_reads=_UNAVAILABLE,
@@ -594,7 +597,7 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull(explain: bool) -> 
         lock_data=lock_data,
         fingerprint={"func:main": "abc123"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=explain,
         unavailable_reads=_UNSEEN,
@@ -616,7 +619,7 @@ def test_a_code_change_is_named_before_unavailable_read_objects(
         lock_data=lock_data,
         fingerprint={"func:main": "DIFFERENT"},
         params={"lr": 0.01},
-        dep_hashes={_id("input"): FileHash(hash="hash_a")},
+        dep_hashes={_id("input"): FileHash(hash="hash_a", isexec=False)},
         out_paths=[_id("stage", "output")],
         explain=explain,
         unavailable_reads=unavailable,

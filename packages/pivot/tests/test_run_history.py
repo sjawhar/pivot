@@ -260,7 +260,8 @@ def _stage_artifacts(
         st.lists(core_properties._identities, max_size=4, unique_by=lambda i: i.producer)
     )
     dep_hashes: dict[ArtifactIdentity, HashInfo] = {
-        identity: FileHash(hash=draw(core_properties._hashes)) for identity in dep_identities
+        identity: FileHash(hash=draw(core_properties._hashes), isexec=False)
+        for identity in dep_identities
     }
     deps = [
         ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA)
@@ -369,7 +370,7 @@ def test_serialize_deserialize_run_cache_entry() -> None:
             id="directory-without-files",
         ),
         pytest.param(
-            FileHash(hash="aaaaaaaaaaaaaaa2"),
+            FileHash(hash="aaaaaaaaaaaaaaa2", isexec=None),
             {"path": "data/out", "hash": "aaaaaaaaaaaaaaa2"},
             id="file",
         ),
@@ -846,7 +847,9 @@ def remote_row_project(set_project_root: pathlib.Path) -> _RemoteRowProject:
         state_dir=state_dir,
         cache_dir=cache_dir,
         outputs=[
-            run_history.output_hash_to_entry(f"{_REMOTE_STAGE}:model", FileHash(hash=model)),
+            run_history.output_hash_to_entry(
+                f"{_REMOTE_STAGE}:model", FileHash(hash=model, isexec=False)
+            ),
             run_history.output_hash_to_entry(f"{_REMOTE_STAGE}:tree", tree_hash),
         ],
         reads=[snapshot],

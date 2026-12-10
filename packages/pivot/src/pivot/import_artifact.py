@@ -7,6 +7,7 @@ import logging
 import os
 import pathlib
 import shlex
+import stat
 import tempfile
 from typing import TYPE_CHECKING, TypedDict, cast
 
@@ -17,7 +18,7 @@ from pivot import config, discovery, display, exceptions, project, types
 from pivot.config import io as config_io
 from pivot.remote import config as remote_config
 from pivot.remote import git_archive, github, protocol
-from pivot.storage import cache, listing, ownership, state, track
+from pivot.storage import cache, listing, ownership, regular_file, state, track
 from pivot.storage import lock as storage_lock
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ class ResolvedImport(TypedDict):
     path: str
     hash: str
     size: int
+    isexec: bool  # the source file's owner execute bit
     remote_url: str
     rev_lock: str
 
@@ -43,13 +45,16 @@ class ImportResult(TypedDict):
     downloaded: bool
 
 
-async def _download_verified(remote_url: str, file_hash: str, data_path: pathlib.Path) -> int:
+async def _download_verified(
+    remote_url: str, file_hash: str, data_path: pathlib.Path, *, executable: bool
+) -> int:
     """Download ``file_hash`` to ``data_path`` only if its content matches; return its size.
 
     The file is downloaded to a temp file in the destination directory and moved over
-    ``data_path`` after its hash is checked, so a corrupt remote copy leaves any existing
-    file (the last good import) untouched. Its hash is recorded in the StateDB with the stat
-    taken before the move (the same inode), so a write after the move is not recorded as it.
+    ``data_path`` with the owner execute bit ``executable`` after its hash is checked, so a
+    corrupt remote copy leaves any existing file (the last good import) untouched. Its hash is
+    recorded in the StateDB with the stat taken before the move (the same inode), so a write
+    after the move is not recorded as it.
     """
     fd, tmp_name = tempfile.mkstemp(
         dir=data_path.parent, prefix=f".{data_path.name}.", suffix=".tmp"
@@ -61,7 +66,7 @@ async def _download_verified(remote_url: str, file_hash: str, data_path: pathlib
         actual_hash, tmp_stat = cache.hash_file(tmp_path)
         if actual_hash != file_hash:
             raise exceptions.RemoteError(f"Hash mismatch: expected {file_hash}, got {actual_hash}")
-        os.replace(tmp_path, data_path)
+        _place_with_bit(tmp_path, tmp_stat.st_mode, data_path, executable)
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp_path.unlink()
@@ -69,6 +74,34 @@ async def _download_verified(remote_url: str, file_hash: str, data_path: pathlib
         config.locate_state_dir(), [(data_path, tmp_stat, file_hash)], create=True
     )
     return tmp_stat.st_size
+
+
+def _place_with_bit(
+    tmp_path: pathlib.Path, mode: int, data_path: pathlib.Path, executable: bool
+) -> None:
+    """Move the complete file ``tmp_path``, whose mode is ``mode``, over ``data_path``, with its
+    owner execute bit set to ``executable`` and its other bits kept."""
+    kept = stat.S_IMODE(mode)
+    os.chmod(tmp_path, kept | stat.S_IXUSR if executable else kept & ~stat.S_IXUSR)
+    os.replace(tmp_path, data_path)
+
+
+def _give_bit(data_path: pathlib.Path, data_stat: os.stat_result, executable: bool) -> None:
+    """Replace the imported file at ``data_path``, whose stat is ``data_stat``, with a copy of
+    its bytes whose owner execute bit is ``executable``. A copy, not a chmod: the file may be a
+    hardlink or a symlink to a cache object, whose mode never changes."""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=data_path.parent, prefix=f".{data_path.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        # The copy takes data_path's mode (shutil.copystat), the mode data_stat holds
+        regular_file.copy_regular_file(data_path, tmp_path)
+        _place_with_bit(tmp_path, data_stat.st_mode, data_path, executable)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp_path.unlink()
 
 
 def _maybe_token(repo_url: str, token: str | None) -> str | None:
@@ -455,7 +488,7 @@ async def _resolve_remote_path_with_session(
         ]
     )
 
-    matches = list[tuple[str, str, str, int]]()
+    matches = list[tuple[str, str, str, int, bool]]()
     available = set[str]()
     renamed: str | None = None
 
@@ -469,7 +502,7 @@ async def _resolve_remote_path_with_session(
             available.add(identity)
 
             if identity == path:
-                if types.is_dir_hash(hash_info):
+                if "nfiles" in hash_info:
                     file_example = types.identity_key(
                         types.directory_file_identity(entry_identity, "{filename}")
                     )
@@ -479,7 +512,10 @@ async def _resolve_remote_path_with_session(
                         + f"e.g., '{file_example}'"
                     )
                     raise exceptions.PivotError(message)
-                matches.append((stage, path, entry["hash"], _entry_size(entry, identity)))
+                # A source lock written before Pivot recorded the bit imports a file that is
+                # not executable
+                isexec = hash_info["isexec"] if hash_info["isexec"] is not None else False
+                matches.append((stage, path, entry["hash"], _entry_size(entry, identity), isexec))
                 continue
             if not types.is_dir_hash(hash_info):
                 continue
@@ -512,7 +548,9 @@ async def _resolve_remote_path_with_session(
                 )
                 available.add(full_path)
                 if member["relpath"] == relpath:
-                    matches.append((stage, path, member["hash"], int(member["size"])))
+                    matches.append(
+                        (stage, path, member["hash"], int(member["size"]), member["isexec"])
+                    )
                 elif member["relpath"] == old_relpath:
                     renamed = _renamed_message(path, identity, member["relpath"], full_path)
 
@@ -534,18 +572,19 @@ async def _resolve_remote_path_with_session(
         )
 
     if len(matches) > 1:
-        stages = ", ".join(sorted({stage for stage, _, _, _ in matches}))
+        stages = ", ".join(sorted({stage for stage, _, _, _, _ in matches}))
         raise exceptions.PivotError(
             f"'{path}' names more than one output (of stage {stages}); "
             + "the source pipeline must rename one"
         )
 
-    stage, matched_path, hash_, size = matches[0]
+    stage, matched_path, hash_, size, isexec = matches[0]
     return ResolvedImport(
         stage=stage,
         path=matched_path,
         hash=hash_,
         size=size,
+        isexec=isexec,
         remote_url=remote_url,
         rev_lock=rev_lock,
     )
@@ -611,7 +650,9 @@ async def import_artifact(
     downloaded = False
     file_size = resolved["size"]
     if not no_download:
-        file_size = await _download_verified(resolved["remote_url"], resolved["hash"], data_path)
+        file_size = await _download_verified(
+            resolved["remote_url"], resolved["hash"], data_path, executable=resolved["isexec"]
+        )
         downloaded = True
 
     source = track.ImportSource(
@@ -626,6 +667,7 @@ async def import_artifact(
         path=data_path.name,
         hash=resolved["hash"],
         size=file_size,
+        isexec=resolved["isexec"],
         source=source,
     )
 
@@ -670,7 +712,8 @@ async def check_for_update(pvt_path: pathlib.Path, pvt_data: track.PvtData) -> U
 
 
 async def update_import(pvt_path: pathlib.Path, *, new_rev: str | None = None) -> UpdateResult:
-    """Update an imported artifact. Re-resolves ref, re-downloads if hash changed."""
+    """Update an imported artifact. Re-resolves ref, re-downloads if hash changed, and gives the
+    file the source's executable bit when only that bit changed."""
     pvt_data = track.read_pvt_file(pvt_path)
     if pvt_data is None:
         raise exceptions.PivotError(f"Invalid .pvt file: {pvt_path}")
@@ -687,20 +730,26 @@ async def update_import(pvt_path: pathlib.Path, *, new_rev: str | None = None) -
 
     downloaded = False
     data_path = track.get_data_path(pvt_path)
+    # A .pvt written before Pivot recorded the bit reads as not executable (pvt_to_hash_info)
+    record_changed = track.pvt_to_hash_info(pvt_data) != types.FileHash(
+        hash=resolved["hash"], isexec=resolved["isexec"]
+    )
     need_download = resolved["hash"] != pvt_data["hash"] or not data_path.exists()
 
     file_size = resolved["size"]
     if need_download:
-        file_size = await _download_verified(resolved["remote_url"], resolved["hash"], data_path)
+        file_size = await _download_verified(
+            resolved["remote_url"], resolved["hash"], data_path, executable=resolved["isexec"]
+        )
         downloaded = True
     elif data_path.exists():
-        file_size = data_path.stat().st_size
+        data_stat = data_path.stat()
+        file_size = data_stat.st_size
+        # Only the source's bit changed: the file keeps its bytes and takes that bit
+        if record_changed and bool(data_stat.st_mode & stat.S_IXUSR) != resolved["isexec"]:
+            _give_bit(data_path, data_stat, resolved["isexec"])
 
-    metadata_changed = (
-        resolved["rev_lock"] != old_rev
-        or resolved["hash"] != pvt_data["hash"]
-        or rev != source["rev"]
-    )
+    metadata_changed = resolved["rev_lock"] != old_rev or record_changed or rev != source["rev"]
     if metadata_changed:
         new_source = track.ImportSource(
             repo=source["repo"],
@@ -714,6 +763,7 @@ async def update_import(pvt_path: pathlib.Path, *, new_rev: str | None = None) -
             path=pvt_data["path"],
             hash=resolved["hash"],
             size=file_size,
+            isexec=resolved["isexec"],
             source=new_source,
         )
         track.write_pvt_file(pvt_path, new_pvt)

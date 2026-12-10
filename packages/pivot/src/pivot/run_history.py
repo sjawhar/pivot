@@ -18,7 +18,6 @@ from pivot.types import (
     StageStatus,
     ensure_completion_type,
     identity_key,
-    is_dir_hash,
 )
 
 if TYPE_CHECKING:
@@ -65,12 +64,14 @@ class RunCacheEntry(TypedDict):
 
 class OutputHashEntry(TypedDict):
     """Single output hash entry in run cache. A directory carries ``size`` and ``nfiles``; its
-    listing is the cache object at its hash."""
+    listing is the cache object at its hash. A file carries ``isexec``, its owner execute bit,
+    absent in an entry written before Pivot recorded the bit."""
 
     path: str
     hash: str
     size: NotRequired[int]
     nfiles: NotRequired[int]
+    isexec: NotRequired[bool]
 
 
 # Part of every run-cache key this pivot files under (compute_run_key). An older pivot reads a
@@ -84,25 +85,29 @@ _DIRECTORY_RECORD = "listing"
 
 
 def output_hash_to_entry(path: str, oh: HashInfo) -> OutputHashEntry:
-    """Convert internal HashInfo to serializable OutputHashEntry."""
+    """Convert internal HashInfo to serializable OutputHashEntry. A file whose bit is unknown
+    (``isexec`` None) gets no ``isexec``."""
     entry = OutputHashEntry(path=path, hash=oh["hash"])
-    if is_dir_hash(oh):
+    if "nfiles" in oh:
         entry["size"] = oh["size"]
         entry["nfiles"] = oh["nfiles"]
+    elif oh["isexec"] is not None:
+        entry["isexec"] = oh["isexec"]
     return entry
 
 
 def entry_to_output_hash(entry: OutputHashEntry) -> FileHash | DirHash | None:
     """Convert serialized OutputHashEntry back to internal HashInfo; None for an entry an older
     pivot filed for a directory, which lists its files inline (the caller converts it), and for
-    a directory entry without its size, which no pivot writes."""
+    a directory entry without its size, which no pivot writes. A file entry written before Pivot
+    recorded the executable bit has ``isexec`` None."""
     if "manifest" in cast("Mapping[str, object]", entry):
         return None
     if "nfiles" in entry:
         if "size" not in entry:
             return None
         return DirHash(hash=entry["hash"], size=entry["size"], nfiles=entry["nfiles"])
-    return FileHash(hash=entry["hash"])
+    return FileHash(hash=entry["hash"], isexec=entry["isexec"] if "isexec" in entry else None)
 
 
 # The keys of an output entry an older pivot filed for a directory, listing its files inline
@@ -117,7 +122,7 @@ OLDER_DIRECTORY_KEYS = frozenset({"manifest", "empty_dirs"})
 RUN_CACHE_ROW_KEYS = frozenset({"run_id", "output_hashes"})
 RUN_CACHE_ROW_OPTIONAL_KEYS = frozenset({"reads"})
 OUTPUT_ENTRY_REQUIRED_KEYS = frozenset({"path", "hash"})
-OUTPUT_ENTRY_OPTIONAL_KEYS = frozenset({"size", "nfiles"})
+OUTPUT_ENTRY_OPTIONAL_KEYS = frozenset({"size", "nfiles", "isexec"})
 
 
 def _is_count(value: object) -> bool:
@@ -127,8 +132,8 @@ def _is_count(value: object) -> bool:
 def run_cache_entry_error(row: object) -> str | None:
     """Why a parsed run-cache row does not hold ``RUN_CACHE_ROW_KEYS`` with any of
     ``RUN_CACHE_ROW_OPTIONAL_KEYS`` (``reads``, a list of content hashes), each output exactly
-    ``OUTPUT_ENTRY_REQUIRED_KEYS`` with any of ``OUTPUT_ENTRY_OPTIONAL_KEYS`` (or an older pivot's
-    inline directory, ``OLDER_DIRECTORY_KEYS``), or None.
+    ``OUTPUT_ENTRY_REQUIRED_KEYS`` with any of ``OUTPUT_ENTRY_OPTIONAL_KEYS`` (counts, and a
+    boolean ``isexec``) or an older pivot's inline directory (``OLDER_DIRECTORY_KEYS``), or None.
 
     For a reader that must not skip what it cannot read (`pivot gc`): a key outside the schema
     may be a newer pivot's record of objects. ``deserialize_run_cache_entry`` checks only what a
@@ -177,6 +182,8 @@ def run_cache_entry_error(row: object) -> str | None:
         for count in ("size", "nfiles"):
             if count in output and not _is_count(output[count]):
                 return f"output_hashes[{index}].{count} is not a count"
+        if "isexec" in output and not isinstance(output["isexec"], bool):
+            return f"output_hashes[{index}].isexec is not a boolean"
     return None
 
 

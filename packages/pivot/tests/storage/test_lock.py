@@ -72,7 +72,9 @@ def test_lock_file_read(set_project_root: Path) -> None:
     """Lock file contents can be read back."""
     cache_dir = set_project_root / ".cache"
     stage_lock = lock.StageLock("train", cache_dir)
-    dep_hashes: dict[ArtifactIdentity, HashInfo] = {_id("input"): {"hash": "0123456789abcdef"}}
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
+        _id("input"): {"hash": "0123456789abcdef", "isexec": False}
+    }
     data = LockData(
         code_manifest={"self:train": "def456", "func:helper": "ghi789"},
         params={"learning_rate": 0.01},
@@ -661,8 +663,8 @@ def _instance_lock_data() -> LockData:
     return LockData(
         code_manifest={"self:pack": "h"},
         params={"n": 1},
-        dep_hashes={_id("p/plan", "a.yaml"): {"hash": "0123456789abcdef"}},
-        output_hashes={identity: {"hash": "fedcba9876543210"}},
+        dep_hashes={_id("p/plan", "a.yaml"): {"hash": "0123456789abcdef", "isexec": False}},
+        output_hashes={identity: {"hash": "fedcba9876543210", "isexec": False}},
         output_paths={identity: "data/p/pack@a.yaml"},
     )
 
@@ -1117,12 +1119,12 @@ def test_pipeline_prefixed_stage_name_creates_subdirectory(tmp_path: Path) -> No
 def test_lock_roundtrip_identity_keys(tmp_path: Path) -> None:
     """LockData dep_hashes and output_hashes use ArtifactIdentity keys through roundtrip."""
     dep_hashes: dict[ArtifactIdentity, HashInfo] = {
-        _id("input"): {"hash": "aaaaaaaaaaaaaaaa"},
-        _id("features", "embeddings"): {"hash": "bbbbbbbbbbbbbbbb"},
+        _id("input"): {"hash": "aaaaaaaaaaaaaaaa", "isexec": False},
+        _id("features", "embeddings"): {"hash": "bbbbbbbbbbbbbbbb", "isexec": False},
     }
     output_hashes: dict[ArtifactIdentity, HashInfo] = {
-        _id("train"): {"hash": "cccccccccccccccc"},
-        _id("train", "metrics"): {"hash": "dddddddddddddddd"},
+        _id("train"): {"hash": "cccccccccccccccc", "isexec": False},
+        _id("train", "metrics"): {"hash": "dddddddddddddddd", "isexec": False},
     }
     data = LockData(
         code_manifest={"self:train": "fp1"},

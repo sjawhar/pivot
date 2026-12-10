@@ -125,7 +125,7 @@ def test_get_stage_explanation_with_allow_missing_stale_pvt(
         LockData(
             code_manifest={"self:pvt_stage": "abc"},
             params={},
-            dep_hashes={dep.identity: {"hash": "1111111111111111"}},
+            dep_hashes={dep.identity: {"hash": "1111111111111111", "isexec": False}},
             output_hashes={},
         )
     )
@@ -367,7 +367,7 @@ def test_diff_deps_directory_compares_listing_hashes() -> None:
 def test_diff_deps_unchanged() -> None:
     """Returns no changes when dependency hashes are unchanged."""
     identity = ArtifactIdentity("data.csv", None)
-    dep_hashes: dict[ArtifactIdentity, HashInfo] = {identity: {"hash": "abc123"}}
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {identity: {"hash": "abc123", "isexec": False}}
 
     assert skip.diff_dep_hashes(dep_hashes, dep_hashes) == []
 
@@ -726,7 +726,7 @@ def test_get_stage_explanation_deps_changed(tmp_path: pathlib.Path) -> None:
         state_dir,
         "dep_stage",
         {"self:dep_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "0d0d0d0d0d0d0d0d"}},
+        dep_hashes={dep.identity: {"hash": "0d0d0d0d0d0d0d0d", "isexec": False}},
     )
 
     result = explain.get_stage_explanation(
@@ -763,7 +763,7 @@ def test_get_stage_explanation_multiple_changes(tmp_path: pathlib.Path) -> None:
         "multi_stage",
         {"self:multi_stage": "old_code"},
         params={"epochs": 5},
-        dep_hashes={dep.identity: {"hash": "0000000000000001"}},
+        dep_hashes={dep.identity: {"hash": "0000000000000001", "isexec": False}},
     )
 
     result = explain.get_stage_explanation(
@@ -1383,7 +1383,7 @@ def test_get_stage_explanation_with_allow_missing_uses_pvt_hash(
         state_dir,
         "pvt_stage",
         {"self:pvt_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "1234123412341234"}},
+        dep_hashes={dep.identity: {"hash": "1234123412341234", "isexec": False}},
     )
     tracked_files: dict[str, track.PvtData] = {
         normalized_path: track.PvtData(path="data.csv", hash="1234123412341234", size=100)
@@ -1447,7 +1447,7 @@ def test_get_stage_explanation_allow_missing_uses_lock_file_hash(
         state_dir,
         "lock_fallback_stage",
         {"self:lock_fallback_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "4321432143214321"}},
+        dep_hashes={dep.identity: {"hash": "4321432143214321", "isexec": False}},
     )
 
     result = explain.get_stage_explanation(
@@ -1487,7 +1487,7 @@ def test_get_stage_explanation_restorable_of_dry_run_keep_going_has_no_lock_fall
         state_dir,
         "restorable_stage",
         {"self:restorable_stage": "abc"},
-        dep_hashes={dep.identity: {"hash": "4321432143214321"}},
+        dep_hashes={dep.identity: {"hash": "4321432143214321", "isexec": False}},
     )
     tracked_files = dict[str, track.PvtData]()
     if tracked:
@@ -1544,7 +1544,8 @@ def test_get_stage_explanation_assume_restored_of_dry_run_keep_going_takes_the_l
     """A dependency of ``assume_restored`` that the lock records takes the lock's hash and is not
     read from the disk: missing from it, the dependency is neither missing nor changed."""
     result = _helper_explain_assume_restored(
-        tmp_path, {_input_ref("data.csv").identity: {"hash": "4321432143214321"}}
+        tmp_path,
+        {_input_ref("data.csv").identity: {"hash": "4321432143214321", "isexec": False}},
     )
 
     assert not (tmp_path / "data.csv").exists()

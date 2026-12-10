@@ -674,7 +674,7 @@ def test_restore_from_cache_missing(tmp_path: pathlib.Path) -> None:
     """restore_from_cache returns False if cache entry missing."""
     test_file = tmp_path / "file.txt"
     cache_dir = tmp_path / "cache"
-    missing_hash: FileHash = {"hash": "0" * 16}
+    missing_hash: FileHash = {"hash": "0" * 16, "isexec": False}
 
     restored = cache.restore_from_cache(test_file, missing_hash, cache_dir)
 
@@ -1631,7 +1631,7 @@ def _helper_commit_same_new_outputs_at_barrier(
         if kind == "file":
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(content)
-            output_hash = FileHash(hash=cache.hash_file(out)[0])
+            output_hash = FileHash(hash=cache.hash_file(out)[0], isexec=False)
         else:
             (out / "sub").mkdir(parents=True)
             (out / "sub" / "tool").write_text(content)
@@ -3389,7 +3389,10 @@ def test_commit_keeps_a_written_output_whose_cache_object_is_at_the_hard_link_li
     helpers.refuse_links_to(monkeypatch, cache.get_cache_path(cache_dir, output_hash), errno.EMLINK)
 
     cache.store_hashed_output(
-        output, FileHash(hash=output_hash), cache_dir, state_dir=tmp_path / ".pivot"
+        output,
+        FileHash(hash=output_hash, isexec=False),
+        cache_dir,
+        state_dir=tmp_path / ".pivot",
     )
 
     kept = os.lstat(output)
@@ -4028,7 +4031,7 @@ def test_hardlink_no_op_check_compares_the_device_too(
     recorded = list[tuple[pathlib.Path, os.stat_result, str]]()
     assert cache.restore_from_cache(
         out,
-        FileHash(hash=file_hash),
+        FileHash(hash=file_hash, isexec=False),
         cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
         recorded=recorded,

@@ -270,7 +270,7 @@ class StageResult(TypedDict):
 # Content-addressable hashes for files and directories. Used throughout
 # the caching system to detect changes and identify cached artifacts.
 #
-#   FileHash          Simple {hash: str} for individual files.
+#   FileHash          A single file: its hash and its owner execute bit (``isexec``).
 #
 #   DirHash           A directory as a lock records it: the hash of its listing, its total
 #                     size and its file count. The members live in the listing
@@ -281,9 +281,13 @@ class StageResult(TypedDict):
 
 
 class FileHash(TypedDict):
-    """Hash info for a single file."""
+    """A single file: the hash of its bytes and its owner execute bit (``stat.S_IXUSR``).
+
+    ``isexec`` is ``None`` only where a record written before Pivot recorded the bit is read.
+    """
 
     hash: str
+    isexec: bool | None
 
 
 class DirManifestEntry(TypedDict):
@@ -308,7 +312,8 @@ HashInfo = FileHash | DirHash
 
 
 def is_dir_hash(h: HashInfo) -> TypeGuard[DirHash]:
-    """Type guard to narrow HashInfo to DirHash."""
+    """Type guard to narrow HashInfo to DirHash. A caller whose other branch needs a FileHash
+    tests ``"nfiles" in h`` itself, which the type checker narrows both ways."""
     return "nfiles" in h
 
 
@@ -454,23 +459,27 @@ def validate_artifact_identity(identity: ArtifactIdentity) -> None:
 
 
 class DepEntry(TypedDict):
-    """Entry in deps list for lock file storage. A directory carries ``size`` and ``nfiles``."""
+    """Entry in deps list for lock file storage. A directory carries ``size`` and ``nfiles``; a
+    file carries ``isexec``, absent in a lock written before Pivot recorded the bit."""
 
     producer: str
     key: str | None
     hash: str
     size: NotRequired[int]
     nfiles: NotRequired[int]
+    isexec: NotRequired[bool]
 
 
 class OutEntry(TypedDict):
-    """Entry in outs list for lock file storage. A directory carries ``size`` and ``nfiles``."""
+    """Entry in outs list for lock file storage. A directory carries ``size`` and ``nfiles``; a
+    file carries ``isexec``, absent in a lock written before Pivot recorded the bit."""
 
     key: str | None
     hash: str
     path: NotRequired[str]
     size: NotRequired[int]
     nfiles: NotRequired[int]
+    isexec: NotRequired[bool]
 
 
 class StorageLockData(TypedDict):

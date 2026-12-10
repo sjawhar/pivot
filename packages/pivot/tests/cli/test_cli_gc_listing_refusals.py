@@ -102,7 +102,8 @@ def _helper_move_the_state_dir_past_an_older_lock(space: gc_project.Workspace) -
     newer = space.copy()
     newer["stages_dir"] = space["root"] / "state" / "stages"
     gc_project.write_lock(
-        newer, outs={None: types.FileHash(hash=gc_project.publish(space, "newer-lock"))}
+        newer,
+        outs={None: types.FileHash(hash=gc_project.publish(space, "newer-lock"), isexec=False)},
     )
 
 

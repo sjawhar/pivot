@@ -305,8 +305,7 @@ class WorkspaceStore:
                 warn_left_out_symlinks=warn_left_out_symlinks,
             )
         else:
-            file_hash, _ = cache.hash_file(path, None)
-            hashed = types.FileHash(hash=file_hash)
+            hashed = cache.hash_file_record(path, None)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -453,8 +452,7 @@ class WorkspaceStore:
                 ignored=self._input_member_filter(ref),
             )
             return _record(hashed, hashed_dirs)
-        file_hash, _ = cache.hash_file(path, state_db, pending=pending)
-        return types.FileHash(hash=file_hash)
+        return cache.hash_file_record(path, state_db, pending=pending)
 
     def recorded_input_hash(
         self,

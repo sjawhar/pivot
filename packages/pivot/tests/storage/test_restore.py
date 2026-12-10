@@ -1221,7 +1221,7 @@ def test_get_waits_for_checkout_restore_on_shared_cache(tmp_path: pathlib.Path) 
     cache_path.write_text("cached content")
     target = project_root / "data" / "out.txt"
     target.parent.mkdir(parents=True)
-    output_hash = FileHash(hash=file_hash)
+    output_hash = FileHash(hash=file_hash, isexec=False)
 
     ctx = multiprocessing.get_context("spawn")
     started = ctx.Event()
@@ -1288,13 +1288,13 @@ def test_restore_file_force_keeps_existing_output_until_cache_swap(
 
     result = restore.restore_file(
         rel_path="data/out.txt",
-        output_hash=FileHash(hash=file_hash),
+        output_hash=FileHash(hash=file_hash, isexec=False),
         rev="HEAD",
         dest_path=target,
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
-        target=_own_restore(target, FileHash(hash=file_hash)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
         remote_factory=_helper_unused_remote,
     )
 
@@ -1723,13 +1723,13 @@ def test_restore_file_labels_a_retried_cache_restore_from_cache(
 
     result = restore.restore_file(
         rel_path="data/out.txt",
-        output_hash=FileHash(hash=file_hash),
+        output_hash=FileHash(hash=file_hash, isexec=False),
         rev="HEAD",
         dest_path=target,
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK],
         force=False,
-        target=_own_restore(target, FileHash(hash=file_hash)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
         remote_factory=_helper_unused_remote,
     )
 

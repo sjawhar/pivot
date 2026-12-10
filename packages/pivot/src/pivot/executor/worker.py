@@ -2094,8 +2094,7 @@ def hash_output(
     if path.is_dir():
         hashed = cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)
         return hashed["record"], hashed["listing"]
-    file_hash, _ = cache.hash_file(path, state_db, pending=pending)
-    return FileHash(hash=file_hash), None
+    return cache.hash_file_record(path, state_db, pending=pending), None
 
 
 def lock_output_paths(
@@ -3197,8 +3196,9 @@ def _hash_output_paths(
                 path, state_db, cache_dir=cache_dir, warn_left_out_symlinks=True, pending=pending
             )["record"]
         else:
-            file_hash, _ = cache.hash_file(path, state_db, pending=pending)
-            output_hashes[types.identity_key(ref.identity)] = FileHash(hash=file_hash)
+            output_hashes[types.identity_key(ref.identity)] = cache.hash_file_record(
+                path, state_db, pending=pending
+            )
     return output_hashes
 
 
@@ -3590,7 +3590,7 @@ def older_pivot_input_hash(
                 members = listing.read(None, hash_info, cache_dir)
             except (exceptions.ListingMissingError, exceptions.CorruptListingError):
                 return None
-        legacy[identity] = FileHash(hash=listing.legacy_digest(members))
+        legacy[identity] = FileHash(hash=listing.legacy_digest(members), isexec=None)
     return run_history.stage_input_hash(code_manifest, params, deps, legacy, outs, marked=False)
 
 

@@ -55,7 +55,7 @@ def test_gc_keeps_an_object_a_lock_names(
     """An object a stage lock's outs name survives; an object nothing names does not."""
     named = gc_project.publish(workspace, "named")
     gc_project.publish(workspace, "unnamed")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
@@ -69,7 +69,9 @@ def test_gc_keeps_an_object_only_a_lock_dep_names(
     """A consumer's lock outlives the producer that made its input, so deps are roots."""
     dep = gc_project.publish(workspace, "dependency")
     gc_project.publish(workspace, "unnamed")
-    gc_project.write_lock(workspace, deps={"upstream/clean": types.FileHash(hash=dep)})
+    gc_project.write_lock(
+        workspace, deps={"upstream/clean": types.FileHash(hash=dep, isexec=False)}
+    )
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
@@ -100,7 +102,7 @@ def test_gc_keeps_an_object_only_a_run_cache_row_names(
     """A run-cache row restores outputs the current lock no longer names."""
     cached = gc_project.publish(workspace, "cached")
     gc_project.publish(workspace, "unnamed")
-    gc_project.write_run_cache_row(workspace, types.FileHash(hash=cached))
+    gc_project.write_run_cache_row(workspace, types.FileHash(hash=cached, isexec=False))
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0")
 
@@ -237,7 +239,7 @@ def test_gc_refuses_a_lock_with_a_key_it_does_not_know(
     lock, and removes nothing."""
     named = gc_project.publish(workspace, "named by outs")
     read = gc_project.publish(workspace, "named only by an unknown key")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
     lock_path = workspace["stages_dir"] / f"{gc_project.STAGE}.lock"
     document = yaml.safe_load(lock_path.read_text())
     if where == "top level":
@@ -332,7 +334,7 @@ def test_gc_keeps_every_object_a_locks_reads_names(
     first = gc_project.publish(workspace, "read by hash, first")
     second = gc_project.publish(workspace, "read by hash, second")
     dead = gc_project.publish(workspace, "named by nothing")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
     lock_path = workspace["stages_dir"] / f"{gc_project.STAGE}.lock"
     document = yaml.safe_load(lock_path.read_text())
     document["reads"] = sorted([first, second])
@@ -351,7 +353,7 @@ def test_gc_refuses_a_lock_whose_reads_are_not_hashes(
     """A `reads` this pivot cannot read as content hashes names objects it cannot see."""
     named = gc_project.publish(workspace, "named by outs")
     gc_project.publish(workspace, "unnamed")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
     lock_path = workspace["stages_dir"] / f"{gc_project.STAGE}.lock"
     document = yaml.safe_load(lock_path.read_text())
     document["reads"] = ["not-a-key"]
@@ -375,7 +377,7 @@ def test_gc_keeps_what_a_run_cache_rows_and_a_no_commit_records_reads_name(
     row_read = gc_project.publish(workspace, "read by the row's run")
     pending_read = gc_project.publish(workspace, "read by an uncommitted run")
     dead = gc_project.publish(workspace, "named by nothing")
-    gc_project.write_run_cache_row(workspace, types.FileHash(hash=output))
+    gc_project.write_run_cache_row(workspace, types.FileHash(hash=output, isexec=False))
     with state.StateDB(workspace["state_dir"]) as db:
         ((name, data),) = db.list_run_cache_rows()
         row = json.loads(data)
@@ -403,7 +405,7 @@ def test_gc_refuses_a_lock_from_a_newer_schema(
     cannot read, so a collection refuses it rather than read the parts it knows."""
     named = gc_project.publish(workspace, "named by a newer lock")
     gc_project.publish(workspace, "unnamed")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
     lock_path = workspace["stages_dir"] / f"{gc_project.STAGE}.lock"
     document = yaml.safe_load(lock_path.read_text())
     document["schema_version"] = lock.SCHEMA_VERSION + 1
@@ -469,7 +471,7 @@ def test_gc_refuses_a_lock_it_cannot_fully_interpret(
     collection refuses, naming the lock and the reason, rather than read the text's keys."""
     named = gc_project.publish(workspace, "named by the lock")
     gc_project.publish(workspace, "unnamed")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
     lock_path = _helper_rewrite_lock(workspace, key, value, remove=remove)
     before = gc_project.keys(workspace)
 
@@ -552,7 +554,7 @@ def test_gc_refuses_a_run_cache_row_it_cannot_fully_interpret(
     """A run-cache row restores outputs without a lock; one this pivot cannot read may name any
     object, so a collection refuses, naming the row."""
     dead = gc_project.publish(workspace, "named by nothing")
-    gc_project.write_run_cache_row(workspace, types.FileHash(hash=dead))
+    gc_project.write_run_cache_row(workspace, types.FileHash(hash=dead, isexec=False))
     with state.StateDB(workspace["state_dir"]) as db:
         ((name, _),) = db.list_run_cache_rows()
         with db._write_transaction() as txn:  # a damaged row, as no pivot writes one
@@ -703,7 +705,7 @@ def test_gc_after_projects_needs_no_flag_next_time(
     """--projects registers what it names, so the refusal is a one-time cost per cache."""
     named = gc_project.publish(shared, "named")
     gc_project.publish(shared, "dead")
-    gc_project.write_lock(shared, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(shared, outs={None: types.FileHash(hash=named, isexec=False)})
 
     first = gc_project.run(runner, "--yes", "--grace-hours", "0", "--projects", ".")
     assert first.exit_code == 0, first.output
@@ -723,12 +725,14 @@ def test_gc_keeps_what_a_second_projects_locks_name(
     mine = gc_project.publish(shared, "mine")
     theirs = gc_project.publish(shared, "theirs")
     gc_project.publish(shared, "dead")
-    gc_project.write_lock(shared, outs={None: types.FileHash(hash=mine)})
+    gc_project.write_lock(shared, outs={None: types.FileHash(hash=mine, isexec=False)})
 
     other_root = tmp_path / "second"
     other_root.mkdir()
     other = gc_project.workspace(other_root, shared["cache_dir"])
-    gc_project.write_lock(other, stage_name="other/build", outs={None: types.FileHash(hash=theirs)})
+    gc_project.write_lock(
+        other, stage_name="other/build", outs={None: types.FileHash(hash=theirs, isexec=False)}
+    )
 
     result = gc_project.run(runner, "--yes", "--grace-hours", "0", "--projects", str(other_root))
 
@@ -859,7 +863,7 @@ def test_gc_dry_run_removes_nothing_and_counts_what_a_real_run_removes(
     named = gc_project.publish(workspace, "named")
     dead = gc_project.publish(workspace, "dead")
     other_dead = gc_project.publish(workspace, "other dead")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
 
     planned = gc_project.run_json(runner, "--dry-run", "--grace-hours", "0")
     assert gc_project.keys(workspace) == {named, dead, other_dead}, "a dry run removes nothing"
@@ -925,7 +929,7 @@ def test_gc_json_document_has_the_documented_shape(
 ) -> None:
     named = gc_project.publish(workspace, "named")
     gc_project.publish(workspace, "dead")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
 
     document = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
 
@@ -953,8 +957,8 @@ def test_gc_summary_counts_every_class_of_record(
     named = gc_project.publish(workspace, "named")
     cached = gc_project.publish(workspace, "cached")
     linked = gc_project.publish(workspace, "linked")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
-    gc_project.write_run_cache_row(workspace, types.FileHash(hash=cached))
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
+    gc_project.write_run_cache_row(workspace, types.FileHash(hash=cached, isexec=False))
     out = workspace["root"] / "out.txt"
     out.symlink_to(cache.get_cache_path(workspace["object_root"], linked))
 
@@ -1123,7 +1127,9 @@ def test_gc_dry_run_drops_the_committed_rows_the_prune_drops(
     (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 2\n")
     row_only = gc_project.publish(workspace, "named only by a committed row")
     gc_project.record_runs(workspace, runs)
-    gc_project.write_run_cache_row(workspace, types.FileHash(hash=row_only), row_run_id)
+    gc_project.write_run_cache_row(
+        workspace, types.FileHash(hash=row_only, isexec=False), row_run_id
+    )
 
     planned = gc_project.run_json(runner, "--dry-run", "--grace-hours", "0")
     done = gc_project.run_json(runner, "--yes", "--grace-hours", "0")
@@ -1262,7 +1268,7 @@ def test_gc_keeps_every_object_when_only_the_locked_walk_finds_an_unfollowed_lin
     """A link found after confirmation keeps every scanned object and explains why."""
     dead = gc_project.publish(workspace, "named by nothing")
     named = gc_project.publish(workspace, "named by a lock")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
     outside = tmp_path_factory.mktemp("outside-the-project")
     link = workspace["root"] / "data"
     naming_exclusive = gc.naming_exclusive
@@ -1340,7 +1346,7 @@ def test_gc_keeps_an_object_a_registered_peer_of_an_internal_cache_names(
     every object the peer's locks name."""
     mine = gc_project.publish(workspace, "mine")
     theirs = gc_project.publish(workspace, "theirs")
-    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=mine)})
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=mine, isexec=False)})
     peer = tmp_path / "peer"
     peer_stages = peer / ".pivot" / "stages"
     peer_stages.mkdir(parents=True)
@@ -1349,7 +1355,11 @@ def test_gc_keeps_an_object_a_registered_peer_of_an_internal_cache_names(
             code_manifest={"self:peer": "abc123"},
             params={},
             dep_hashes={},
-            output_hashes={types.ArtifactIdentity("peer/stage", None): types.FileHash(hash=theirs)},
+            output_hashes={
+                types.ArtifactIdentity("peer/stage", None): types.FileHash(
+                    hash=theirs, isexec=False
+                )
+            },
         )
     )
     naming.register_project(workspace["cache_dir"], peer, peer / ".pivot")
@@ -1387,7 +1397,11 @@ def test_gc_reads_a_named_project_from_its_configured_state_dir(
             code_manifest={"self:test": "abc123"},
             params={},
             dep_hashes={},
-            output_hashes={types.ArtifactIdentity("other/stage", None): types.FileHash(hash=named)},
+            output_hashes={
+                types.ArtifactIdentity("other/stage", None): types.FileHash(
+                    hash=named, isexec=False
+                )
+            },
         )
     )
 

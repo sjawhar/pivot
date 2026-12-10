@@ -180,7 +180,7 @@ def test_gc_dry_run_counts_what_a_real_run_removes_past_the_retention(
     """
     (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 1\n")
     row_only = _helper_publish(workspace, "named only by an old row")
-    _helper_two_runs_one_row(workspace, types.FileHash(hash=row_only))
+    _helper_two_runs_one_row(workspace, types.FileHash(hash=row_only, isexec=False))
 
     planned = _helper_json(runner, "--dry-run", "--grace-hours", "0")
     done = _helper_json(runner, "--yes", "--grace-hours", "0")
@@ -202,7 +202,7 @@ def test_gc_prunes_no_run_history_when_it_removes_nothing(
     """
     (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 1\n")
     dead = _helper_publish(workspace, "dead")
-    _helper_two_runs_one_row(workspace, types.FileHash(hash=dead))
+    _helper_two_runs_one_row(workspace, types.FileHash(hash=dead, isexec=False))
 
     result = _helper_run(runner, "--grace-hours", "0")
 
@@ -231,7 +231,10 @@ def test_gc_refuses_a_projects_path_that_is_not_a_pivot_project(
     second_stages.mkdir(parents=True)
     live = _helper_publish(shared, "named by the second project")
     _helper_write_lock(
-        shared, "demo/other", stages_dir=second_stages, outs={None: types.FileHash(hash=live)}
+        shared,
+        "demo/other",
+        stages_dir=second_stages,
+        outs={None: types.FileHash(hash=live, isexec=False)},
     )
     not_a_project = tmp_path / "not-a-project"
     not_a_project.mkdir()

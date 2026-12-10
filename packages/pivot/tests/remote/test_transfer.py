@@ -215,7 +215,9 @@ def test_get_target_hashes_file_output(lock_project: Path) -> None:
     """A target stage's file output names its cache object."""
     state_dir = lock_project / ".pivot"
 
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash="abc123def4567800")})
+    _helper_write_lock(
+        state_dir, "my_stage", outs={None: FileHash(hash="abc123def4567800", isexec=False)}
+    )
 
     result = transfer.get_target_hashes(
         ["my_stage"],
@@ -260,7 +262,9 @@ def test_get_target_hashes_multiple_stage_outputs(lock_project: Path) -> None:
     state_dir = lock_project / ".pivot"
 
     for i, stage in enumerate(["stage_a", "stage_b"]):
-        _helper_write_lock(state_dir, stage, outs={None: FileHash(hash=f"a{i}{'0' * 14}")})
+        _helper_write_lock(
+            state_dir, stage, outs={None: FileHash(hash=f"a{i}{'0' * 14}", isexec=False)}
+        )
 
     result = transfer.get_target_hashes(
         ["stage_a", "stage_b"],
@@ -300,10 +304,12 @@ def test_get_target_hashes_names_no_dependency_of_a_stage(lock_project: Path) ->
     _helper_write_lock(
         state_dir,
         "my_stage",
-        outs={None: FileHash(hash="0abc000000000000")},
-        deps={"upstream": FileHash(hash="de01a5b123456700")},
+        outs={None: FileHash(hash="0abc000000000000", isexec=False)},
+        deps={"upstream": FileHash(hash="de01a5b123456700", isexec=False)},
     )
-    _helper_write_lock(state_dir, "upstream", outs={None: FileHash(hash="de01a5b123456700")})
+    _helper_write_lock(
+        state_dir, "upstream", outs={None: FileHash(hash="de01a5b123456700", isexec=False)}
+    )
 
     result = transfer.get_target_hashes(
         ["my_stage"],
@@ -317,7 +323,9 @@ def test_get_target_hashes_names_no_dependency_of_a_stage(lock_project: Path) ->
 def test_get_target_hashes_refuses_every_unknown_target(lock_project: Path) -> None:
     """Targets that name no stage, output or tracked path are all refused, by name."""
     state_dir = lock_project / ".pivot"
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash="0abc000000000000")})
+    _helper_write_lock(
+        state_dir, "my_stage", outs={None: FileHash(hash="0abc000000000000", isexec=False)}
+    )
 
     with pytest.raises(exceptions.UnknownTargetError) as raised:
         transfer.get_target_hashes(
@@ -476,7 +484,7 @@ async def test_push_async_with_stages(lock_project: Path, mocker: MockerFixture)
     (files_dir / "ab").mkdir(parents=True)
     (files_dir / "ab" / ("c" * 14)).write_text("content1")
 
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -533,7 +541,7 @@ async def test_pull_async_all_already_local(lock_project: Path, mocker: MockerFi
     (files_dir / "ab").mkdir(parents=True)
     (files_dir / "ab" / ("c" * 14)).write_text("content1")
 
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -560,7 +568,7 @@ async def test_pull_async_downloads_missing(lock_project: Path, mocker: MockerFi
     state_dir = lock_project / ".pivot"
 
     hash1 = "ab" + "c" * 14
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -594,7 +602,7 @@ async def test_pull_async_without_targets_requests_only_referenced_objects(
     state_dir = lock_project / ".pivot"
     out_hash = "ab" + "c" * 14
     tracked_hash = "de" + "f" * 14
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=out_hash)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=out_hash, isexec=False)})
     track.write_pvt_file(
         lock_project / "data.txt.pvt", track.PvtData(path="data.txt", hash=tracked_hash, size=4)
     )
@@ -676,7 +684,7 @@ async def test_pull_async_handles_failures(lock_project: Path, mocker: MockerFix
     state_dir = lock_project / ".pivot"
 
     hash1 = "ab" + "c" * 14
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -712,8 +720,8 @@ async def test_pull_async_requests_only_the_targets_objects(
     _helper_write_lock(
         state_dir,
         "my_stage",
-        outs={None: FileHash(hash=out_hash)},
-        deps={"upstream": FileHash(hash=dep_hash)},
+        outs={None: FileHash(hash=out_hash, isexec=False)},
+        deps={"upstream": FileHash(hash=dep_hash, isexec=False)},
     )
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
@@ -1129,8 +1137,8 @@ async def test_pull_async_target_leaves_dependencies_on_the_remote_integration(
     _helper_write_lock(
         state_dir,
         "my_stage",
-        outs={None: FileHash(hash=out_hash)},
-        deps={"upstream": FileHash(hash=dep_hash)},
+        outs={None: FileHash(hash=out_hash, isexec=False)},
+        deps={"upstream": FileHash(hash=dep_hash, isexec=False)},
     )
 
     state_db = state_mod.StateDB(state_dir)

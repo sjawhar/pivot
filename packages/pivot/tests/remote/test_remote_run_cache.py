@@ -603,7 +603,7 @@ def _run_key(clone: _Clone, info: worker.WorkerStageInfo) -> str:
     its outputs."""
     raw_hash, _ = cache.hash_file(clone.root / "raw.txt")
     dep_hashes = dict[types.ArtifactIdentity, types.HashInfo](
-        (ref.identity, types.FileHash(hash=raw_hash)) for ref in info["deps"].values()
+        (ref.identity, types.FileHash(hash=raw_hash, isexec=False)) for ref in info["deps"].values()
     )
     return run_history.stage_run_key(
         info["fingerprint"], {}, info["deps"].values(), dep_hashes, info["outs"]

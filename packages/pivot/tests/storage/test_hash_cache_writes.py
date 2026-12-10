@@ -206,14 +206,14 @@ def test_a_write_just_after_a_copy_restore_is_not_recorded_as_the_cached_content
     batch = state_mod.FileHashBatch()
     outcome = checkout_mod._restore_path_sync(
         target,
-        checkout_mod.Expected(FileHash(hash=file_hash)),
+        checkout_mod.Expected(FileHash(hash=file_hash, isexec=False)),
         cache_dir,
         [cache.CheckoutMode.COPY],
         checkout_mod.CheckoutBehavior.ERROR,
         tmp_path / ".pivot",
         target=ownership.ForcedRestore(
             replacement=ownership.tracked_restore(target),
-            restored=FileHash(hash=file_hash),
+            restored=FileHash(hash=file_hash, isexec=False),
             claims=None,
         ),
         batch=batch,

@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 _STAGE = "skip/consume"
 _FINGERPRINT = {"self:consume": "0123456789abcdef"}
-_OUTPUT_HASH = FileHash(hash="feedfacefeedface")
+_OUTPUT_HASH = FileHash(hash="feedfacefeedface", isexec=False)
 
 
 def _ref(
@@ -98,7 +98,7 @@ class _GenerationCase:
         self.lock_data = LockData(
             code_manifest=dict(_FINGERPRINT),
             params={},
-            dep_hashes={self.dep.identity: FileHash(hash=dep_hash)},
+            dep_hashes={self.dep.identity: FileHash(hash=dep_hash, isexec=False)},
             output_hashes={self.out.identity: _OUTPUT_HASH},
         )
 
@@ -339,7 +339,7 @@ def _cached_output(
     path = store.prepare_output(ref)
     path.write_text(content)
     output_hash = helpers.commit_output(store, ref, path)
-    assert not types.is_dir_hash(output_hash)
+    assert "nfiles" not in output_hash
     return path, output_hash
 
 
@@ -474,7 +474,9 @@ def test_restore_reports_output_missing_from_cache_unavailable(
     file_hash, _ = cache.hash_file(path, None)
     path.unlink()
 
-    result = _restore(store, [ref], {ref.identity: FileHash(hash=file_hash)}, state_db)
+    result = _restore(
+        store, [ref], {ref.identity: FileHash(hash=file_hash, isexec=False)}, state_db
+    )
 
     assert result == worker.OutputRestoreResult(
         available=False,
@@ -526,10 +528,13 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
     restorable_path.unlink()
     uncached_path = store.prepare_output(uncached)
     uncached_path.write_text("never cached")
-    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0])
+    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0], isexec=False)
     uncached_path.unlink()
     outs = [unrecorded, restorable, uncached]
-    hashes = {restorable.identity: restorable_hash, uncached.identity: uncached_hash}
+    hashes: dict[types.ArtifactIdentity, HashInfo] = {
+        restorable.identity: restorable_hash,
+        uncached.identity: uncached_hash,
+    }
 
     checked = worker.restore_outputs_to_hashes(
         store, outs, hashes, state_db, restore=False, report_changes=True
@@ -564,7 +569,7 @@ def test_restore_keeps_checking_outputs_after_restoring_one(
     restorable_path.unlink()
     uncached_path = store.prepare_output(uncached)
     uncached_path.write_text("never cached")
-    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0])
+    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0], isexec=False)
     uncached_path.unlink()
 
     result = _restore(
@@ -817,7 +822,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         outs=[data_out, metric_out],
         no_commit=True,
     )
-    dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef")}
+    dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef", isexec=False)}
 
     _, _, input_hash = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
 
@@ -846,7 +851,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
     path.write_text("OUT")
     output_hash = helpers.commit_output(store, out, path)
     path.unlink()
-    dep_hash = FileHash(hash="0123456789abcdef")
+    dep_hash = FileHash(hash="0123456789abcdef", isexec=False)
     key = run_history.stage_input_hash(
         dict(_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
     )
@@ -992,7 +997,7 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
         restoration = worker.restore_outputs_to_hashes(
             store,
             [out],
-            {out.identity: FileHash(hash=output_hash)},
+            {out.identity: FileHash(hash=output_hash, isexec=False)},
             readonly_db,
             restore=False,
             report_changes=True,

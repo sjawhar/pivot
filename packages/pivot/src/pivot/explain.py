@@ -216,7 +216,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         for entry in members["files"]:
             file_identity = types.directory_file_identity(directory, entry["relpath"])
             if file_identity in files:
-                hashes[file_identity] = types.FileHash(hash=entry["hash"])
+                hashes[file_identity] = types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
     return hashes
 
 
@@ -297,7 +297,7 @@ def find_tracked_hash(
     relpath = str(dep.relative_to(tracked_path))
     for entry in members["files"]:
         if entry["relpath"] == relpath:
-            return types.FileHash(hash=entry["hash"])
+            return types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
 
     return None  # Path not found in the listing
 

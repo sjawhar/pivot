@@ -139,8 +139,8 @@ def test_get_target_hashes_excludes_noncached_outputs(set_project_root: pathlib.
             params={},
             dep_hashes={},
             output_hashes={
-                cached_ref.identity: FileHash(hash="1111111111111111"),
-                metric_ref.identity: FileHash(hash="2222222222222222"),
+                cached_ref.identity: FileHash(hash="1111111111111111", isexec=False),
+                metric_ref.identity: FileHash(hash="2222222222222222", isexec=False),
             },
         )
     )
@@ -172,8 +172,8 @@ def test_get_target_hashes_file_target_excludes_noncached(
             params={},
             dep_hashes={},
             output_hashes={
-                cached_ref.identity: FileHash(hash="1111111111111111"),
-                metric_ref.identity: FileHash(hash="2222222222222222"),
+                cached_ref.identity: FileHash(hash="1111111111111111", isexec=False),
+                metric_ref.identity: FileHash(hash="2222222222222222", isexec=False),
             },
         )
     )
@@ -263,7 +263,7 @@ def test_get_target_hashes_identity_target_with_lock_files_no_pipeline(
 ) -> None:
     """Identity target resolves via lock file scan even without a pipeline."""
     state_dir = set_project_root / ".pivot"
-    output_hash = FileHash(hash="aabbccdd11223344")
+    output_hash = FileHash(hash="aabbccdd11223344", isexec=False)
     lock.StageLock("train", lock.get_stages_dir(state_dir)).write(
         LockData(
             code_manifest={},
@@ -296,7 +296,9 @@ def test_get_target_hashes_no_pipeline_reads_each_stage_from_its_own_lock_locati
                 code_manifest={},
                 params={},
                 dep_hashes={},
-                output_hashes={types.ArtifactIdentity(stage, "output"): FileHash(hash=digest)},
+                output_hashes={
+                    types.ArtifactIdentity(stage, "output"): FileHash(hash=digest, isexec=False)
+                },
             )
         )
     state_dir = set_project_root / "altstate"
@@ -331,7 +333,7 @@ def test_get_target_hashes_file_path_target_reads_its_stage_lock_where_it_is(
                 code_manifest={},
                 params={},
                 dep_hashes={},
-                output_hashes={refs[stage].identity: FileHash(hash=digest)},
+                output_hashes={refs[stage].identity: FileHash(hash=digest, isexec=False)},
             )
         )
     workspace = store.WorkspaceStore(
@@ -398,7 +400,9 @@ def test_get_target_hashes_unresolved_file_target_is_an_unknown_target(
             params={},
             dep_hashes={},
             output_hashes={
-                types.ArtifactIdentity("train", "file"): FileHash(hash="aaaa000000000000")
+                types.ArtifactIdentity("train", "file"): FileHash(
+                    hash="aaaa000000000000", isexec=False
+                )
             },
         )
     )

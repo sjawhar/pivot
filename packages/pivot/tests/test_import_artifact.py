@@ -867,6 +867,7 @@ def _helper_mock_resolved_import(mocker: MockerFixture) -> None:
         path="source/build",
         hash="abc1230000000000",
         size=7,
+        isexec=False,
         remote_url="s3://bucket/prefix",
         rev_lock="deadbeef",
     )
