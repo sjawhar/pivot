@@ -313,6 +313,67 @@ def test_row23_file_hash_counts_a_first_run_that_deleted_its_builtins(
     source_races.row23_assert_unreadable(uncached, helper, same_stat_project)
 
 
+# A first run that leaves no key of its own: it keeps its value in another module, then deletes
+# each name it bound and `__builtins__`, so the namespace holds only the keys creation sets.
+_ERASES_ITS_NAMES = (
+    b"import sys\nsys.modules['reload_holder'].VALUE = 'old'\ndel sys\ndel __builtins__\n"
+)
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+@pytest.mark.parametrize(
+    ("judge", "judged"),
+    [
+        pytest.param(loaded_source.digests, False, id="unjudged"),
+        pytest.param(loaded_source.record_unseen_modules, True, id="judged-unreadable"),
+    ],
+)
+def test_row23_file_hash_counts_a_first_run_that_erased_its_names(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    judge: collections.abc.Callable[[], object],
+    judged: bool,
+) -> None:
+    """A first run Pivot did not see can leave its namespace holding only the keys module creation
+    sets. Nothing then shows that run, so current evidence cannot show that the recorded run
+    after it is the module object's only one, and the declared file stays unreadable while the
+    value that first run left is what the stage returns."""
+    holder = types.ModuleType("reload_holder")
+    monkeypatch.setitem(sys.modules, holder.__name__, holder)
+    first_run = source_races.Route(same_stat_project, "reload_helper", "project")
+    first_run.write(_ERASES_ITS_NAMES)
+    loader = importlib.machinery.SourceFileLoader(first_run.name, str(first_run.path))
+    monkeypatch.setitem(sys.modules, first_run.name, types.ModuleType(first_run.name))
+    module = source_races.import_with(first_run.name, loader, str(first_run.path))
+    assert type(module.__loader__) is importlib.machinery.SourceFileLoader
+    assert holder.VALUE == "old"
+    assert set(vars(module)) <= loaded_source._CREATION_KEYS, sorted(vars(module))
+    judge()
+    assert (first_run.name in loaded_source.digests()) is judged
+    helper = source_races.Route(same_stat_project, first_run.name, route)
+    declared = str(helper.path.relative_to(same_stat_project))
+    source = (
+        b"import pivot\nfrom reload_holder import VALUE\n\n\n"
+        + f"@pivot.no_fingerprint(code_deps=[{declared!r}])\n".encode()
+        + b"def stage() -> str:\n    return VALUE\n"
+        + b"\n\nwith pivot.Pipeline('row23') as pipeline:\n    pivot.stage(stage)()\n"
+    )
+    stage = source_races.load_stage(same_stat_project, monkeypatch, source)
+    pipeline = cast("compose.Pipeline", stage.__globals__["pipeline"])
+    info = pipeline.get_stage("row23/stage")
+
+    second_source = b'def replacement() -> str:\n    return "new"\n'
+    helper.write(second_source)
+    helper.execute(module)
+
+    assert sys.modules[helper.name] is module
+    assert info["func"]() == "old"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, second_source)
+    kept = pipeline.ensure_fingerprint(info["name"])
+    source_races.row23_assert_unreadable(kept, helper, same_stat_project)
+
+
 # Each loader Pivot trusts, around the import system's creation of a fresh module object: Pivot's
 # project loader, its wrapper around zipimport and around CPython's source loader, and CPython's
 # source loader alone, as it imports a module before Pivot's recorder.
