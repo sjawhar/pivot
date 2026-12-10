@@ -1349,11 +1349,12 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
 
     Gate the real forwarding stream's write, then its flush, with the busy handler first and
     last among two console handlers. On a pipe the gated write runs under the handler's lock,
-    so takeover's attempt to take that lock contends; on a terminal the collected final write
-    holds no handler lock, so takeover takes the lock, marks the TUI started, lets the lock go
-    and waits for the counted call. Synchronize on that contention, that release, or takeover's
-    return, with no sleep or negative wait; a takeover that does not wait for the passing write
-    and flush shows in the asserted order of write, flush and takeover.
+    so takeover's attempt to take that lock contends; synchronize on that contention. On a
+    terminal the collected final write holds no handler lock, so takeover takes the lock, marks
+    the TUI started, lets the lock go and waits for the counted call; synchronize on that
+    release, then check that takeover has still not returned two seconds later, while the
+    write is held. No sleep: a takeover that does not wait for the passing write fails either
+    check, and the order of write, flush and takeover is asserted once both are released.
     """
     probe = terminal_probe_driver
     root = _row_i_project(
@@ -1459,6 +1460,10 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                         starter.start()
                         assert boundary.wait(10), ('takeover made no attempt', errors)
                         assert not takeover_done.is_set(), 'takeover preceded the stream write'
+                        if TERMINAL:
+                            # Takeover has let the lock go and waits for the held write's call.
+                            starter.join(2)
+                            assert starter.is_alive(), ('takeover returned before the write', errors)
                         sink.allow_write.set()
                         assert sink.flushing.wait(10), ('flush never started', errors)
                         assert not takeover_done.is_set(), 'takeover preceded the stream flush'

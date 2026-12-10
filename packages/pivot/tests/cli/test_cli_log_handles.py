@@ -2130,11 +2130,12 @@ _in_deferral(handler, _w_then_x)
 # base handle on a worker thread in a copy of its context and returns. On a terminal, where the
 # call collects, the first call is forced so that the worker's write is in the collection before
 # the call ends: the own handle returns only once the worker, inside its emit, which joined the
-# call, has written and reached its flush; the call's end then waits for the worker to leave it,
-# so its mark is handed to the collector. The call's final write, the first write to the case's
-# stderr after it is armed, fails, and the mark is dropped with it. Then W: is logged again,
-# unforced. Each worker is joined. On a pipe the worker's own write fails. Either way nothing is
-# marked, so the second W: prints, once, and one logging error report goes aside.
+# call, has written and reached its flush, so the worker's mark is held with the collection, or,
+# if the worker leaves only after the call has ended, with the joined writers' late marks. The
+# call's final write, the first write to the case's stderr after it is armed, fails, and the mark
+# is dropped either way. Then W: is logged again, unforced. Each worker is joined. On a pipe the
+# worker's own write fails. Either way nothing is marked, so the second W: prints, once, and one
+# logging error report goes aside.
 _SCHEDULED_FINAL_WRITE_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
@@ -2391,8 +2392,9 @@ def test_console_deferral_marks_printed_the_warning_that_logging_writes(
     opens, where ``_own_emit.note_passed`` notes the filter's key and
     ``_own_emit._mark_written`` marks it; ``_own_emit.note_write_failed``, from
     ``cli._emit_record`` and ``_own_emit._StreamCollector.finish``, notes a failed write;
-    ``_StreamCollector.mark_after_write`` holds a collected call's mark until its final write,
-    which ``_own_emit._emit_collected`` starts under the handler's lock;
+    ``_StreamCollector.mark_after_write`` holds a mark until the text holding it is written,
+    by the call's final write, which ``_own_emit._emit_collected`` starts with no lock of the
+    handler's, or behind it;
     ``_own_emit.hidden_write_call``, from ``_HoldWhileTuiRuns.handle_with`` and
     ``_own_emit._dispatch_handle``, keeps a nested call's notes and failures out of an outer
     call's slot."""
@@ -2650,20 +2652,46 @@ def test_set_stream_while_an_own_handle_call_decides_leaves_the_call_on_the_stre
 
 
 # An own handle, no emit of its own, that starts the base handle on a thread named worker, in a
-# copy of its context, and returns; the worker first waits at the gate. The handler's lock, a
-# LetsTheWorkerFirst, forces the order that a preemption at a collecting call's end could make:
-# once the own handle has returned, the first time another thread tries the lock while the
-# handler's own stream is back in place, that thread opens the gate and waits up to 30 seconds
-# for the worker to end first. _stand_in_gone, from the stream kind, reads in the instance's or
-# the class's __dict__ whether the handler's own stream is back.
+# copy of its context, writes A: to its stream and returns; the worker first waits at the gate.
+# Two seams let the worker go first once the own handle has returned, where a preemption at a
+# collecting call's end could let it in: the case's stderr, StopsTheFinalWrite, at the write of
+# A:, on a terminal the call's final write; and the handler's lock, a LetsTheWorkerFirst, the
+# first time a thread other than the worker tries it with the handler's own stream back in place,
+# as a product that ends the call under that lock does. Whichever comes first opens the gate and
+# waits up to 30 seconds for the worker to end. _stand_in_gone, from the stream kind, reads in
+# the instance's or the class's __dict__ whether the handler's own stream is back.
 _SCHEDULING_HANDLE = (
     _FORWARDING_LOCK
     + r"""
 import contextvars, logging, sys, threading
 
+TERMINAL = sys.stderr.isatty()
 errors = []
 armed = threading.Event()  # the own handle has started its worker and is about to return
 gate = threading.Event()  # lets the worker give the record to the base handle
+
+
+def _let_the_worker_go_first():
+    if armed.is_set():
+        armed.clear()
+        gate.set()
+        handler.worker.join(30)
+
+
+class StopsTheFinalWrite:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text.startswith('A:'):
+            _let_the_worker_go_first()
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
 
 
 class SchedulesItsBaseHandle(logging.StreamHandler):
@@ -2675,6 +2703,7 @@ class SchedulesItsBaseHandle(logging.StreamHandler):
             target=context.run, args=(self._after_the_gate, record), name='worker', daemon=True
         )
         self.worker.start()
+        self.stream.write('A:\n')
         armed.set()
         return True
 
@@ -2686,10 +2715,8 @@ class SchedulesItsBaseHandle(logging.StreamHandler):
 
 class LetsTheWorkerFirst(ForwardingLock):
     def acquire(self):
-        if armed.is_set() and threading.current_thread().name != 'worker' and _stand_in_gone():
-            armed.clear()
-            gate.set()
-            handler.worker.join(30)
+        if threading.current_thread().name != 'worker' and _stand_in_gone():
+            _let_the_worker_go_first()
         return super().acquire()
 """
 )
@@ -2721,27 +2748,32 @@ OWN_STREAM = vars(Scheduling)['stream']
 def _stand_in_gone():
     return vars(Scheduling)['stream'] is OWN_STREAM
 """
-# A Scheduling on the case's stderr, a logger's only handler, logs S: and the fragment; then the
-# gate opens, if the lock has not opened it, and the worker is joined.
+# A Scheduling on the case's stderr, a StopsTheFinalWrite, a logger's only handler, logs S: and
+# the fragment; then the gate opens, if a seam has not opened it, and the worker is joined.
 _LOGGED_BESIDE_A_CALLS_END = r"""
-handler = Scheduling(sys.stderr)
-handler.setFormatter(logging.Formatter('E:%(message)s'))
-handler.lock = LetsTheWorkerFirst(handler.lock)
-logger = logging.getLogger('own-handle-scheduled-beside-end')
-logger.propagate = False
-logger.handlers[:] = [handler]
+previous = sys.stderr
+sys.stderr = StopsTheFinalWrite(previous)
 try:
-    logger.warning('S:' + RAW)
+    handler = Scheduling(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    handler.lock = LetsTheWorkerFirst(handler.lock)
+    logger = logging.getLogger('own-handle-scheduled-beside-end')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    try:
+        logger.warning('S:' + RAW)
+    finally:
+        armed.clear()
+        gate.set()
+        if handler.worker is not None:
+            handler.worker.join(30)
 finally:
-    armed.clear()
-    gate.set()
-    if handler.worker is not None:
-        handler.worker.join(30)
+    sys.stderr = previous
 assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
 assert errors == [], errors
 """
-# The worker's native line, escaped once, on a terminal and a pipe alike.
-_SCHEDULED_BESIDE_END_LINE = f"E:S:{_VISIBLE}\n"
+# The handle's line, then the worker's native line, escaped once, on a terminal and a pipe alike.
+_SCHEDULED_BESIDE_END_LINES = f"A:\nE:S:{_VISIBLE}\n"
 
 
 @pytest.mark.parametrize(
@@ -2755,14 +2787,16 @@ def test_base_handle_scheduled_beside_a_collecting_calls_end_writes_its_line_esc
     terminal_probe_driver: terminal_probe.Probe, stream_kind: str
 ) -> None:
     """An own ``handle`` gives the record to the base ``handle`` on a worker, in a copy of its
-    context, and returns. On a terminal the worker is let go the first time a thread other than
-    the worker tries the handler's lock with the handler's own stream back in place, whether that
-    stream is an instance attribute or a class's property, and otherwise once the logging call has
-    returned. The collecting call's end takes no handler lock and puts the stand-in back only
-    after its final write, so no such try comes during the call, and the worker goes on only
-    after it: it never finds the call still open with the real stream in place, which would
-    write its text unescaped as collected. Its line shows escaped once, on a terminal and a pipe
-    alike. Owner: ``_own_emit._emit_collected``."""
+    context, writes and returns. On a terminal the worker is let go where the collecting call's
+    end could let it in, whichever comes first: the call's final write reaching the stream, or,
+    on a product that ends the call under the handler's lock, the logging thread's try of that
+    lock with the handler's own stream back in place; for a stream that is an instance attribute
+    and one that is a class's property. The call has ended by its final write, so the worker's
+    emit writes outside it, escaped, behind that write: it never finds the call still open with
+    the real stream in place, which would write its text unescaped as collected. The handle's
+    line, then the worker's, escaped once, on a terminal and a pipe alike. Owner:
+    ``_own_emit._emit_collected``, and ``_own_emit._StreamCollector.write``, which queues a
+    ``handle_record`` write that finds the call ended behind its final write."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -2770,7 +2804,7 @@ def test_base_handle_scheduled_beside_a_collecting_calls_end_writes_its_line_esc
         _SCHEDULING_HANDLE + stream_kind + _LOGGED_BESIDE_A_CALLS_END,
     )
 
-    probe_helpers._helper_assert_matching_pair(probe, root, _SCHEDULED_BESIDE_END_LINE.encode())
+    probe_helpers._helper_assert_matching_pair(probe, root, _SCHEDULED_BESIDE_END_LINES.encode())
 
 
 # An own handle that filters and emits itself, without Handler.handle and so without the
@@ -3055,8 +3089,8 @@ def test_waited_worker_in_a_copied_context_writes_inside_the_open_call(
     ``asyncio.to_thread``'s thread. While the call is open, a write from a context copied during
     it goes into the call on any thread, so on a terminal the worker's line is escaped once,
     inside the call's one final write, between the handle's two writes; on a pipe each write
-    prints as written. Owner: ``_own_emit._open_collector``, which ``_StreamCollector.write``
-    and ``_StreamDescriptor.__get__`` ask."""
+    prints as written. Owner: ``_own_emit._context_collector``, which
+    ``_StreamCollector.write`` and ``_StreamDescriptor.__get__`` ask."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -3681,6 +3715,310 @@ def test_copied_context_writes_beside_the_calls_end_stay_in_order(
 
     assert pty_result.stderr == _BESIDE_THE_CALLS_END_PTY.encode(), pty_result
     assert pipe_result.stderr == _BESIDE_THE_CALLS_END_PIPE.encode(), pipe_result
+
+
+# A logger's only handler, with an own handle that schedules the base handle in a copy of its
+# context, by the worker kind's _scheduled, and returns only once the worker formats the job. The
+# case logs job %s, a Job, under the job's lock, which the job's __str__ takes too, so the worker,
+# which on a terminal has joined the call by then, waits for that lock until the logging call has
+# returned; the case then waits at most 20 seconds for the worker's base handle to return. All of
+# that runs under _returned_or_exit; then the worker kind's _stopped ends what it started.
+_JOINED_WRITER_NEEDS_THE_CALLERS_LOCK = (
+    _WATCHDOG
+    + r"""
+import asyncio, contextvars, logging
+
+errors = []
+handled = threading.Event()  # the worker's base handle has returned
+
+
+class Job:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.formatting = threading.Event()
+
+    def __str__(self):
+        self.formatting.set()
+        with self.lock:
+            return 'Job(' + RAW + ')'
+
+
+class HandsTheJobOn(logging.StreamHandler):
+    def handle(self, record):
+        _scheduled(self.handled_elsewhere, record)
+        if not job.formatting.wait(20):
+            errors.append('the worker never formatted the job')
+        return True
+
+    def handled_elsewhere(self, record):
+        try:
+            super().handle(record)
+        finally:
+            handled.set()
+
+
+def _logged_under_the_jobs_lock():
+    with job.lock:
+        logger.warning('job %s', job)
+    if not handled.wait(20):
+        errors.append("the worker's base handle never returned")
+"""
+)
+_SCHEDULED_ON_A_THREAD = r"""
+def _scheduled(function, *args):
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(function, *args), daemon=True).start()
+
+
+def _stopped():
+    pass
+"""
+_SCHEDULED_ON_AN_EVENT_LOOP = r"""
+loop = asyncio.new_event_loop()
+runner = threading.Thread(target=loop.run_forever, daemon=True)
+runner.start()
+
+
+def _scheduled(function, *args):
+    loop.call_soon_threadsafe(function, *args)
+
+
+def _stopped():
+    loop.call_soon_threadsafe(loop.stop)
+    runner.join(20)
+    assert not runner.is_alive(), 'the event loop did not stop'
+    loop.close()
+"""
+_LOGGED_WHILE_HOLDING_THE_JOBS_LOCK = r"""
+job = Job()
+handler = HandsTheJobOn(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+logger = logging.getLogger('own-handle-joined-writer-needs-the-callers-lock')
+logger.propagate = False
+logger.handlers[:] = [handler]
+_returned_or_exit(_logged_under_the_jobs_lock)
+_stopped()
+assert errors == [], errors
+"""
+# The worker's line once, escaped, on a terminal and a pipe alike; then returned.
+_JOB_LINES = f"E:job Job({_VISIBLE})\nreturned\n"
+
+
+@pytest.mark.parametrize(
+    "worker",
+    (
+        pytest.param(_SCHEDULED_ON_A_THREAD, id="thread"),
+        pytest.param(_SCHEDULED_ON_AN_EVENT_LOOP, id="event-loop"),
+    ),
+)
+def test_joined_writer_waiting_for_a_lock_the_logging_thread_holds_does_not_hang_the_call(
+    terminal_probe_driver: terminal_probe.Probe, worker: str
+) -> None:
+    """An own ``handle`` schedules the base ``handle`` in a copy of its context, on a thread or
+    through an event loop's ``call_soon_threadsafe``, and returns once the worker formats the
+    record, which the logging thread logged under a lock that the record's ``__str__`` takes
+    too: on a terminal the worker has joined the open call and waits for that lock, which the
+    logging thread holds until its call returns. The call's end does not wait for writers that
+    joined it, so the call returns, under a watchdog that only guards against a hang; the worker
+    then formats, and the last joined writer to leave writes what it collected after the end.
+    The line shows once, escaped, on a terminal and a pipe alike. Owner:
+    ``_own_emit._StreamCollector.finish`` and ``_own_emit._StreamCollector.leave``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-joined-writer-needs-the-callers-lock",
+        _JOINED_WRITER_NEEDS_THE_CALLERS_LOCK + worker + _LOGGED_WHILE_HOLDING_THE_JOBS_LOCK,
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _JOB_LINES.encode())
+
+
+# The case's stderr, HoldsTheALine: on a terminal, the write that holds A:, the call's final
+# write, says it has started and waits at most 60 seconds until the worker's base handle has
+# returned, then goes through. A logger's only handler, with an own handle that writes A: and the
+# message, starts a worker in a copy of its context and returns; the worker, on a terminal once
+# the final write has started, gives the record to the base handle.
+_EMIT_BESIDE_THE_FINAL_WRITE = r"""
+import contextvars, logging, sys, threading
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+final_write = threading.Event()  # the call's final write has started
+handled = threading.Event()  # the worker's base handle has returned
+
+
+class HoldsTheALine:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text.startswith('A:'):
+            final_write.set()
+            if not handled.wait(60):
+                errors.append("the worker's base handle never returned")
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class WritesThenHandsOn(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        self.stream.write('A:' + record.getMessage() + '\n')
+        context = contextvars.copy_context()
+        self.worker = threading.Thread(
+            target=context.run, args=(self.handled_beside_the_end, record), daemon=True
+        )
+        self.worker.start()
+        return True
+
+    def handled_beside_the_end(self, record):
+        if TERMINAL and not final_write.wait(60):
+            errors.append("the call's final write never started")
+        try:
+            super().handle(record)
+        finally:
+            handled.set()
+
+
+previous = sys.stderr
+sys.stderr = HoldsTheALine(previous)
+try:
+    handler = WritesThenHandsOn(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    logger = logging.getLogger('own-handle-emit-beside-the-final-write')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    try:
+        logger.warning(RAW)
+    finally:
+        if handler.worker is not None:
+            handler.worker.join(60)
+finally:
+    sys.stderr = previous
+assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
+assert errors == [], errors
+"""
+# The handle's A: line, then the worker's native line, each once: on a terminal A: in the call's
+# final write, escaped once, on a pipe as written.
+_EMIT_BESIDE_THE_FINAL_WRITE_PTY = f"A:{_VISIBLE}\nE:{_VISIBLE}\n"
+_EMIT_BESIDE_THE_FINAL_WRITE_PIPE = f"A:{_RAW}\nE:{_VISIBLE}\n"
+
+
+def test_base_handle_emit_arriving_during_the_final_write_prints_after_it(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """An own ``handle`` writes its A: line, then gives the record to the base ``handle`` on a
+    worker in a copy of its context and returns. On a terminal the worker's emit arrives while
+    the call's final write, which holds the A: line, is held back until that emit has returned:
+    ``handle_record``, which holds the handler's lock, does not wait for the final write, and
+    queues its write behind it instead of passing it, so the A: line prints before the worker's,
+    each once, escaped. On a pipe each line prints as its call writes it. Owner:
+    ``_own_emit._StreamCollector.write``, which queues the write, and
+    ``_own_emit._StreamCollector.finish``, which writes the queue after the final write."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-emit-beside-the-final-write", _EMIT_BESIDE_THE_FINAL_WRITE
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _EMIT_BESIDE_THE_FINAL_WRITE_PTY.encode(), pty_result
+    assert pipe_result.stderr == _EMIT_BESIDE_THE_FINAL_WRITE_PIPE.encode(), pipe_result
+
+
+# A logger's only handler, with an own handle that writes H: and the message, starts a worker in
+# a copy of its context, waits at most 20 seconds for it to end, and returns. The worker sets a
+# trace function that raises KeyboardInterrupt as the collecting call's join step returns True
+# on that thread, right after the base handle has joined the call, as a Ctrl-C there would; on a
+# pipe there is no call to join. The worker gives the record to the base handle, notes the
+# interrupt that it catches, and stops tracing. The case logs the fragment under
+# _returned_or_exit.
+_INTERRUPTED_AFTER_THE_JOIN = (
+    _WATCHDOG
+    + r"""
+import contextvars, logging
+
+errors = []
+interrupts = []
+
+
+def _interrupting_after_the_join(frame, event, arg):
+    code = frame.f_code
+    if code.co_name == 'join' and code.co_filename.endswith(os.path.join('cli', '_own_emit.py')):
+        return _raising_as_it_returns_true
+    return None
+
+
+def _raising_as_it_returns_true(frame, event, arg):
+    if event == 'return' and arg is True:
+        raise KeyboardInterrupt
+    return _raising_as_it_returns_true
+
+
+class InterruptedWorker(logging.StreamHandler):
+    def handle(self, record):
+        self.stream.write('H:' + record.getMessage() + '\n')
+        context = contextvars.copy_context()
+        worker = threading.Thread(
+            target=context.run, args=(self.handled_on_the_worker, record), daemon=True
+        )
+        worker.start()
+        worker.join(20)
+        if worker.is_alive():
+            errors.append('the worker did not end')
+        return True
+
+    def handled_on_the_worker(self, record):
+        sys.settrace(_interrupting_after_the_join)
+        try:
+            super().handle(record)
+        except KeyboardInterrupt:
+            interrupts.append('after the join')
+        finally:
+            sys.settrace(None)
+
+
+handler = InterruptedWorker(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+logger = logging.getLogger('own-handle-interrupted-after-the-join')
+logger.propagate = False
+logger.handlers[:] = [handler]
+_returned_or_exit(logger.warning, RAW)
+assert interrupts == (['after the join'] if sys.stderr.isatty() else []), interrupts
+assert errors == [], errors
+"""
+)
+# On a terminal the handle's H: line in the call's final write, escaped once, and nothing from
+# the interrupted worker; on a pipe H: as written, then the worker's native line. Then returned.
+_INTERRUPTED_AFTER_THE_JOIN_PTY = f"H:{_VISIBLE}\nreturned\n"
+_INTERRUPTED_AFTER_THE_JOIN_PIPE = f"H:{_RAW}\nE:{_VISIBLE}\nreturned\n"
+
+
+def test_interrupt_right_after_a_copied_context_writer_joins_the_call_leaves_it(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A worker in a copy of an own ``handle``'s context gives the record to the base
+    ``handle``, and on a terminal a ``KeyboardInterrupt``, injected by a trace function, arrives
+    as the join step returns, right after its ``handle_record`` has joined the open call; the
+    worker catches it. The join happens inside the ``try`` whose ``finally`` leaves, so the
+    interrupt still leaves the call, and the logging thread's call returns, under a watchdog that
+    only guards against a hang, with its own line printed once, escaped. On a pipe there is no
+    call to join, and both lines print. Owner: ``_own_emit._joining``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-interrupted-after-the-join", _INTERRUPTED_AFTER_THE_JOIN
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _INTERRUPTED_AFTER_THE_JOIN_PTY.encode(), pty_result
+    assert pipe_result.stderr == _INTERRUPTED_AFTER_THE_JOIN_PIPE.encode(), pipe_result
 
 
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
