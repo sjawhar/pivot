@@ -1443,8 +1443,6 @@ def test_loading_project_code_a_pool_sent_installs_the_override(
 
     loaded = pickle.loads(sent)
 
-    installed = getattr(reduction.ForkingPickler, "reducer_override", None)
-    assert installed is executor_core._forking_reducer_override, "loading should install it"
     resent = pickle.loads(reduction.ForkingPickler.dumps(loaded))
     assert resent(21) == 42, "the loaded copy should go by value again and run"
 

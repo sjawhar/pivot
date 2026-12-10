@@ -26,6 +26,7 @@ import multiprocessing
 import multiprocessing.connection
 import multiprocessing.managers
 import multiprocessing.pool
+import multiprocessing.reduction
 import multiprocessing.util
 import os
 import pathlib
@@ -2238,6 +2239,15 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
         # Called outside the except block so a stage error is not chained onto the ImportError.
         logger.debug("joblib not installed - nested parallelism protection disabled")
         return func(**kwargs)
+
+    forking_override = getattr(multiprocessing.reduction.ForkingPickler, "reducer_override", None)
+    joblib_pool = sys.modules.get("joblib.pool")
+    if forking_override is not None and joblib_pool is not None:
+        # Nonempty queue reducers use this private pickler, not ForkingPickler. Keep its table.
+        # Recheck joblib 1.5.3's queue dispatch with:
+        # python -c 'import inspect, joblib, joblib.pool as p; assert joblib.__version__ == "1.5.3";
+        # print(inspect.getsource(p.CustomizablePicklingQueue._make_methods))'
+        joblib_pool.CustomizablePickler.reducer_override = forking_override
 
     # Environment variable allows users to opt into multiprocessing
     env_override = os.environ.get("PIVOT_NESTED_PARALLELISM")

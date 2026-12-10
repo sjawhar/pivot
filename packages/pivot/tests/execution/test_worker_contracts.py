@@ -61,6 +61,7 @@ from pivot.types import (
     StageResult,
     StageStatus,
 )
+from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -2053,6 +2054,60 @@ def test_stage_runs_unprotected_when_joblib_is_not_installed(
     monkeypatch.setitem(sys.modules, "joblib", None)
 
     assert worker._execute_with_joblib_protection(_add, {"a": 2, "b": 3}) == 5
+
+
+_DISABLED_JOBLIB_SCRIPT = """\
+import json
+import multiprocessing.reduction
+import sys
+
+from pivot.executor import worker
+
+
+def plain() -> str:
+    return "plain-ok"
+
+
+def fail() -> str:
+    raise ValueError("disabled-joblib-stage-failed")
+
+
+assert not hasattr(multiprocessing.reduction.ForkingPickler, "reducer_override")
+result = worker._execute_with_joblib_protection(plain, {})
+assert "joblib.pool" not in sys.modules
+try:
+    worker._execute_with_joblib_protection(fail, {})
+except ValueError as error:
+    print(json.dumps({
+        "result": result,
+        "error": str(error),
+        "context_absent": error.__context__ is None,
+    }))
+else:
+    raise AssertionError("the stage's ValueError was not raised")
+"""
+
+
+@pytest.mark.parametrize("setting", [None, "processes"], ids=["default", "processes"])
+def test_disabled_joblib_multiprocessing_keeps_plain_stage_behavior(
+    tmp_path: pathlib.Path, setting: str | None
+) -> None:
+    proc = helpers.run_cli(
+        tmp_path,
+        tmp_path,
+        sys.executable,
+        "-c",
+        _DISABLED_JOBLIB_SCRIPT,
+        extra_env={"JOBLIB_MULTIPROCESSING": "0", "PIVOT_NESTED_PARALLELISM": setting},
+        timeout=60,
+    )
+
+    out = helpers.ok(proc)
+    assert json.loads(proc.stdout) == {
+        "result": "plain-ok",
+        "error": "disabled-joblib-stage-failed",
+        "context_absent": True,
+    }, out
 
 
 # =============================================================================

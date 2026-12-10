@@ -720,13 +720,12 @@ def _in_builtins(code: type | _stdlib_types.FunctionType | typing.TypeVar) -> bo
     return _of_type(module, str) and str.__str__(module) == "builtins"
 
 
-def _forking_reducer_override(
-    pickler: multiprocessing.reduction.ForkingPickler, obj: object
-) -> object:
-    """``ForkingPickler``'s reducer override in a worker and in each process that loads what it
-    sends (``_load_by_value``): a class, a function or a ``typing.TypeVar`` outside module
-    ``builtins`` that cloudpickle sends by value (``_sent_by_value``), and an object whose exact
-    type only cloudpickle pickles (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
+def _forking_reducer_override(pickler: pickle.Pickler, obj: object) -> object:
+    """The reducer override for ``ForkingPickler`` and joblib's ``CustomizablePickler`` in a
+    worker and in each process that loads what it sends (``_load_by_value``): a class, a
+    function or a ``typing.TypeVar`` outside module ``builtins`` that cloudpickle sends by value
+    (``_sent_by_value``), and an object whose exact type only cloudpickle pickles
+    (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
     the bytes ``_dumps_by_value`` makes of them, which ``_load_by_value`` loads, and a failure to
     make them raises ``pickle.PicklingError`` naming the object, though a text file whose mode
     holds ``+``, other than a standard stream, raises ``TypeError``
@@ -1559,18 +1558,21 @@ def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
 
 def _dumps_by_value(obj: object, forking_table: _DispatchTable) -> bytes:
     """``obj`` pickled with ``_JobPickler``, as the coordinator pickles the stage's code for the
-    worker, with ``forking_table``, the dispatch table of the ``ForkingPickler`` dump it serves,
-    for ``_load_by_value`` to load (``_forking_reducer_override``)."""
+    worker, with ``forking_table``, the dispatch table of the sending pool pickler, for
+    ``_load_by_value`` to load (``_forking_reducer_override``)."""
     buffer = io.BytesIO()
     _JobPickler(buffer, forking_table).dump(obj)
     return buffer.getvalue()
 
 
 def _load_by_value(data: bytes) -> object:
-    """Load what ``_dumps_by_value`` made, after installing ``_forking_reducer_override`` in this
-    process (``_install_forking_override``), so a pool this process starts sends what it loaded by
-    value in turn."""
+    """Load what ``_dumps_by_value`` made after installing the pool overrides, so this process
+    can send the code it loaded by value in turn, including through joblib's result queue."""
     _install_forking_override()
+    joblib_pool = sys.modules.get("joblib.pool")
+    if joblib_pool is not None:
+        # The spawned child has rebuilt its queues; their send closures make a pickler per result.
+        joblib_pool.CustomizablePickler.reducer_override = _forking_reducer_override
     return pickle.loads(data)
 
 

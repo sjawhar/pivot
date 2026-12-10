@@ -134,6 +134,30 @@ does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends
 and LF can then make the copy's next `readline()` split differently from the sender's.
 Unbounded `readline()` sequences still match.
 
+### Joblib backends inside a stage
+
+Joblib is optional. When installed, Pivot runs a stage under joblib's threading backend by
+default, so an unqualified `joblib.Parallel(n_jobs=2)` uses threads in the stage's worker.
+`PIVOT_NESTED_PARALLELISM=processes` instead selects loky with `max_nbytes=None`: disabling
+memmapping avoids resource-tracker cleanup races between Pivot's and joblib's loky pools.
+A stage can override either context with its own `parallel_config` or an explicit backend.
+
+An explicit `joblib.Parallel(backend="multiprocessing", n_jobs=2)` keeps that backend. Its
+task and result queues use the same by-value override as a stage's standard-library pools:
+`worker._execute_with_joblib_protection` binds the installed override to an already-loaded
+`joblib.pool.CustomizablePickler`, and `core._load_by_value` binds it in a child before loading
+the task's code. The child can then send project functions and instances back to the current
+stage's namespace, with the code and class identity described below. Neither binding imports
+joblib into a process that has not loaded it.
+
+The override leaves joblib's queue dispatch tables in place and passes the sending table into
+Pivot's by-value serializer. Joblib's array reducers therefore still choose memmapping:
+an array's `nbytes` must be strictly greater than `max_nbytes`, and `max_nbytes=None` disables
+automatic memmapping. The explicit multiprocessing backend keeps the call's `max_nbytes` and
+`temp_folder` settings, including when Pivot's surrounding context selects loky with memmapping
+disabled. Serialization, task and memmap-storage errors propagate; Pivot does not retry them
+on another backend.
+
 ### Module globals in a stage's pool
 
 In the worker, a module that the coordinator sends by value and the functions of it that a stage
