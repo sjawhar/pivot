@@ -310,8 +310,9 @@ def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord)
 
 
 def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> None:
-    """Python's default error path, with safe stderr diagnostics and the record left unchanged."""
-    _ = self  # Preserve handleError(self=..., record=...) keyword calls.
+    """Python's default error path, with safe stderr diagnostics and the record left unchanged.
+    A warning whose write failed here is not marked printed by the TUI's console deferral."""
+    _own_emit.note_write_failed(self)
     # Like Python's handleError, this is called while handling the emit failure.
     _report_logging_error(record, cast("BaseException", sys.exception()))
 

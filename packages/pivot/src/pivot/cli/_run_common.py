@@ -135,30 +135,29 @@ class _HoldWhileTuiRuns(logging.Filter):
             if key is None:
                 return printing
             if printing:
-                # A warning counts as printed where logging writes it (prepare_written).
-                return key not in self._printed
+                if key in self._printed:
+                    return False
+                if record.levelno >= logging.WARNING:
+                    # _own_emit.handle_record, Pivot's Handler.handle hook, marks this key
+                    # printed once it has written the record (mark_printed).
+                    _own_emit.note_passed(self, key)
+                return True
             if key not in self._printed:
                 self._held.setdefault(key, record)
             return False
 
-    def prepare_written(self, record: logging.LogRecord) -> Callable[[], None] | None:
-        """Prepare the count of a warning that logging is about to write on this hold's handler,
-        or return None when there is none to count.
+    def mark_printed(self, passed: Mapping[object, tuple[object, ...]]) -> None:
+        """Mark printed the key this filter passed in a handle_record call that has written its
+        record, so that an equal warning is a repeat, unless released or holding that key.
 
-        The key is taken before emit, so a formatter that edits the record during emit cannot
-        change it, and counted after emit returns, so only a warning that was written counts.
-        The count adds nothing once the deferral is released or while it holds an equal record.
+        _own_emit.handle_record, Pivot's Handler.handle hook, calls it after emit returned, not
+        through handleError, with the keys that the call's deferral filters passed: the key is
+        the one this filter compared, whatever the record became after it. Without Pivot's
+        logging hooks, nothing is marked printed.
         """
-        if (
-            record.levelno < logging.WARNING
-            or record.name.partition(".")[0] == "pivot_tui"
-            or self._released
-        ):
-            return None
-        return functools.partial(self._count_written, self._key(record))
-
-    def _count_written(self, key: tuple[object, ...]) -> None:
-        """Count a written warning as printed, unless released or held for release."""
+        key = passed.get(self)
+        if key is None:
+            return
         with self._lock:
             if not self._released and key not in self._held:
                 self._printed.add(key)
@@ -180,9 +179,9 @@ class _HoldWhileTuiRuns(logging.Filter):
     def handle_with(
         self,
         handler: logging.Handler,
-        original_handle: Callable[[logging.LogRecord], bool | logging.LogRecord],
+        original_handle: Callable[[logging.LogRecord], bool],
         record: logging.LogRecord,
-    ) -> bool | logging.LogRecord:
+    ) -> bool:
         """Run the wrapped handle, holding locks only where logging's own handle would.
 
         An own handle of the handler runs with no lock held, as logging calls it, and is counted
@@ -209,7 +208,7 @@ class _HoldWhileTuiRuns(logging.Filter):
     def release(
         self,
         handler: logging.Handler,
-        original_handle: Callable[[logging.LogRecord], bool | logging.LogRecord],
+        original_handle: Callable[[logging.LogRecord], bool],
         conditions: Mapping[str, object],
     ) -> None:
         """Print held records that still describe the engine state at TUI exit.
@@ -236,23 +235,13 @@ class _ConsoleDeferral:
 
     _tui_started: threading.Event
     _conditions: Callable[[], Mapping[str, object]]
-    _handlers: list[
-        tuple[
-            logging.Handler,
-            _HoldWhileTuiRuns,
-            Callable[[logging.LogRecord], bool | logging.LogRecord],
-        ]
-    ]
+    _handlers: list[tuple[logging.Handler, _HoldWhileTuiRuns, Callable[[logging.LogRecord], bool]]]
 
     def __init__(self, conditions: Callable[[], Mapping[str, object]]) -> None:
         self._tui_started = threading.Event()
         self._conditions = conditions
         self._handlers = list[
-            tuple[
-                logging.Handler,
-                _HoldWhileTuiRuns,
-                Callable[[logging.LogRecord], bool | logging.LogRecord],
-            ]
+            tuple[logging.Handler, _HoldWhileTuiRuns, Callable[[logging.LogRecord], bool]]
         ]()
 
     def attach(self) -> None:
@@ -274,9 +263,10 @@ class _ConsoleDeferral:
             )
 
             stream_handler.addFilter(hold)
-            # Logging's handle tells the hold of each warning it writes on this handler.
-            _own_emit.listen_for_writes(stream_handler, hold.prepare_written)
-            stream_handler.handle = functools.partial(  # pyright: ignore[reportAttributeAccessIssue] - since Python 3.12 handle returns a filter's replacement record; typeshed says bool
+            # _own_emit.handle_record, Pivot's Handler.handle hook, has the hold mark printed
+            # each warning that its filter passed and that the handler then wrote.
+            _own_emit.listen_for_writes(stream_handler, hold.mark_printed)
+            stream_handler.handle = functools.partial(
                 hold.handle_with, stream_handler, original_handle
             )  # atomic wrapper
             self._handlers.append((stream_handler, hold, original_handle))
@@ -307,10 +297,10 @@ class _ConsoleDeferral:
         """Flush held records, then restore the console handlers exactly as they were."""
         conditions = self._conditions()
         for handler, hold, original_handle in self._handlers:
-            # The held records print with the hold released, so they count nothing.
+            # The held records print with the hold released, so none is marked printed.
             hold.release(handler, original_handle, conditions)
             handler.removeFilter(hold)
-            _own_emit.stop_listening_for_writes(handler, hold.prepare_written)
+            _own_emit.stop_listening_for_writes(handler, hold.mark_printed)
             handler.handle = original_handle  # pyright: ignore[reportAttributeAccessIssue] - restore original
 
 

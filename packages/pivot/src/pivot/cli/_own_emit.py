@@ -15,7 +15,7 @@ from pivot import display
 from pivot.cli import _terminal_values
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Generator, Iterable
+    from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 
 
 # The collectors of the collecting calls that run in this context, outermost first: one handler's
@@ -33,13 +33,30 @@ _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
 _calls_changed = threading.Condition(threading.RLock())
 _call_numbers = itertools.count()
 _calls_in_progress = dict[int, set[int]]()
-# Prepares the count of a record that a handler is about to write, before its emit; the callable
-# it returns commits that count once the emit has returned. None: nothing to count.
-type WriteListener = Callable[[logging.LogRecord], Callable[[], None] | None]
+# Marks printed what a console deferral's filter passed in a handle_record call that has written
+# its record: it gets the call's notes, the key each deferral's filter passed by that filter.
+type WriteListener = Callable[[Mapping[object, tuple[object, ...]]], None]
 # The listeners for each handler's writes, by the handler's id, so that finding them reads no
 # attribute of the handler. A tuple is replaced whole under the lock and read without it.
 _listeners_changed = threading.Lock()
 _write_listeners = dict[int, tuple[WriteListener, ...]]()
+
+
+class _WriteCall(TypedDict):
+    """One handle_record call of a handler that has write listeners."""
+
+    handler: logging.Handler
+    listeners: tuple[WriteListener, ...]
+    passed: dict[object, tuple[object, ...]]  # The key each deferral's filter passed, by filter.
+    filtering: bool  # Whether the call's filter chain still runs.
+    failed: bool  # Whether the call's write went to handleError.
+
+
+# The handle_record call of a handler with write listeners that runs in this context. A call
+# nested in it, as record code that logs through the same handler makes, has its own.
+_write_call: contextvars.ContextVar[_WriteCall | None] = contextvars.ContextVar(
+    "write_call", default=None
+)
 
 
 def collection_for(handler: object) -> _StreamCollector | None:
@@ -52,14 +69,14 @@ def collection_for(handler: object) -> _StreamCollector | None:
 
 
 def listen_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
-    """Have ``listener`` count each record that logging's handle writes on ``handler``."""
+    """Have ``listener`` mark printed what handle_record writes on ``handler``."""
     key = id(handler)
     with _listeners_changed:
         _write_listeners[key] = (*_write_listeners.get(key, ()), listener)
 
 
 def stop_listening_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
-    """Stop ``listener`` counting the records written on ``handler``."""
+    """Stop ``listener`` marking printed what handle_record writes on ``handler``."""
     key = id(handler)
     with _listeners_changed:
         remaining = tuple(other for other in _write_listeners.get(key, ()) if other != listener)
@@ -67,6 +84,22 @@ def stop_listening_for_writes(handler: logging.Handler, listener: WriteListener)
             _write_listeners[key] = remaining
         else:
             _write_listeners.pop(key, None)
+
+
+def note_passed(owner: object, key: tuple[object, ...]) -> None:
+    """Note that ``owner``, a console deferral's filter, passed a warning under ``key`` in the
+    handle_record call whose filter chain runs in this context; outside one, do nothing."""
+    call = _write_call.get()
+    if call is not None and call["filtering"]:
+        call["passed"][owner] = key
+
+
+def note_write_failed(handler: logging.Handler) -> None:
+    """Note that the write of the handle_record call open for ``handler`` in this context went to
+    handleError, so that its warning is not marked printed."""
+    call = _write_call.get()
+    if call is not None and call["handler"] is handler:
+        call["failed"] = True
 
 
 def process_stream(handler: logging.Handler) -> TextIO | None:
@@ -509,28 +542,44 @@ def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> Non
 def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
     """Handler.handle: filter and emit under its lock, collecting an own emit on a terminal.
 
-    The handler's write listeners count the record that the filters passed, a replacement
-    included: each prepares its count before emit, so a formatter that edits the record cannot
-    change what is counted, and the counts commit only once emit has returned.
+    This hook is where the TUI's console deferral marks a warning printed. For a handler with
+    write listeners, the call opens a slot in which the deferral's filter notes the key that it
+    passed; once emit has returned, and not through handleError, each listener marks its own
+    noted key printed, under the handler's lock. The key is the one the filter compared, however
+    the record changes after it; an own emit that returns without writing is taken as written.
+    Without Pivot's logging hooks, nothing is marked printed.
     """
-    accepted = self.filter(record)
-    if isinstance(accepted, logging.LogRecord):
-        record = accepted
-    if accepted:
-        self.acquire()
-        try:
-            listeners = _write_listeners.get(id(self))
-            if listeners is None:
+    listeners = _write_listeners.get(id(self))
+    call: _WriteCall | None = None
+    token: contextvars.Token[_WriteCall | None] | None = None
+    if listeners is not None:
+        call = _WriteCall(
+            handler=self,
+            listeners=listeners,
+            passed=dict[object, tuple[object, ...]](),
+            filtering=True,
+            failed=False,
+        )
+        token = _write_call.set(call)
+    try:
+        accepted = self.filter(record)
+        if call is not None:
+            call["filtering"] = False
+        if isinstance(accepted, logging.LogRecord):
+            record = accepted
+        if accepted:
+            self.acquire()
+            try:
                 _collect_call(self, record, self.emit, whole_handle=False)
-            else:
-                prepared = [listener(record) for listener in listeners]
-                _collect_call(self, record, self.emit, whole_handle=False)
-                for commit in prepared:
-                    if commit is not None:
-                        commit()
-        finally:
-            self.release()
-    return accepted
+                if call is not None and not call["failed"]:
+                    for listener in call["listeners"]:
+                        listener(call["passed"])
+            finally:
+                self.release()
+        return accepted
+    finally:
+        if token is not None:
+            _write_call.reset(token)
 
 
 def call_handlers(self: logging.Logger, record: logging.LogRecord) -> None:
