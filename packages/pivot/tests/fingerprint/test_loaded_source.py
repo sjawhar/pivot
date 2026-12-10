@@ -464,7 +464,6 @@ def test_the_test_source_fixture_does_not_authorize_a_project_modules_unknown_co
     assert skip.unreadable_source_modules(manifest) == {name}
 
 
-_import_before_recorder = source_races.import_before_recorder
 _started_now = source_races.started_now
 
 
@@ -490,7 +489,7 @@ def test_a_module_imported_before_the_recorder_is_recorded_from_its_unchanged_fi
     path = tmp_path / "preloaded.py"
     data = b'def value():\n    return "v1"\n'
     path.write_bytes(data)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     _started_now(monkeypatch)
 
     loaded_source.record_unseen_modules()
@@ -510,7 +509,7 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from
     path = tmp_path / "preloaded.py"
     data = b'def value():\n    return "v1"\n'
     path.write_bytes(data)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     namespace = vars(module)
     original = module.value
     exec(compile('def value():\n    return "other"\n', str(path), "exec"), namespace)
@@ -543,7 +542,7 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     never reused, and the reason is logged once per process, not once per stage."""
     path = tmp_path / "preloaded.py"
     path.write_text('def value():\n    return "v1"\n')
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     name = module.__name__
 
     loaded_source.record_unseen_modules()
@@ -1002,7 +1001,7 @@ def test_stale_bytecode_the_import_ran_makes_the_module_unreadable(
     though Python's own check accepts the bytecode for it."""
     path = tmp_path / "stale.py"
     _leave_stale_bytecode(path)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     assert module.value() == "alpha", "the import ran the earlier bytecode"
     _started_now(monkeypatch)
 
@@ -1035,7 +1034,7 @@ def test_bytecode_written_after_the_process_started(
     started = time.time_ns()
     monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
     py_compile.compile(str(path), invalidation_mode=mode)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
 
     loaded_source.record_unseen_modules()
 
@@ -1063,8 +1062,8 @@ def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_remo
     monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
     pathlib.Path(importlib.util.cache_from_source(str(removed))).unlink()
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
-    kept_module = _import_before_recorder(kept, monkeypatch)
-    removed_module = _import_before_recorder(removed, monkeypatch)
+    kept_module = helpers.import_before_recorder(kept, monkeypatch)
+    removed_module = helpers.import_before_recorder(removed, monkeypatch)
 
     loaded_source.record_unseen_modules()
 
@@ -1081,7 +1080,7 @@ def test_prune_forgets_what_record_unseen_modules_recorded(
     session forgets its record, though the module stays loaded."""
     path = tmp_path / "preloaded.py"
     path.write_text("VALUE = 1\n")
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     _started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     assert module.__name__ in loaded_source.digests()
@@ -1144,7 +1143,7 @@ def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the
     path = tmp_path / "stepped.py"
     path.write_text('def value():\n    return "v1"\n')
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     path.write_text('def value():\n    return "v2, edited"\n')
     edited = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
     started = edited - 100_000_000 + 1_900_000_000
@@ -1628,7 +1627,7 @@ def test_prune_does_not_delete_a_record_published_after_its_old_decision(
 ) -> None:
     path = tmp_path / "pruning.py"
     path.write_bytes(source_races.SOURCE)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     reached = threading.Event()
     release = threading.Event()
     attempted = threading.Event()
@@ -1758,7 +1757,7 @@ def test_an_admitted_scan_cannot_claim_a_replaced_module(
 ) -> None:
     path = tmp_path / "stale_candidate.py"
     path.write_bytes(source_races.SOURCE)
-    old = _import_before_recorder(path, monkeypatch)
+    old = helpers.import_before_recorder(path, monkeypatch)
     _started_now(monkeypatch)
     schedule = source_races.ScanOrder("O1", old.__name__)
     scanning = source_races.Call(schedule.scan).start()
@@ -2321,7 +2320,7 @@ def test_empty_source_is_a_readable_fallback_until_a_recorder_claims_it(
 ) -> None:
     path = tmp_path / "empty.py"
     path.write_bytes(b"")
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     name = module.__name__
     _started_now(monkeypatch)
     loaded_source.record_unseen_modules()

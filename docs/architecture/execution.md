@@ -316,6 +316,144 @@ available. Before a later run reuses workers, Pivot replaces them if a user-code
 imported changed. A watch-mode code reload starts the reloaded run's width of fresh workers
 together, so that run starts its stages at once.
 
+The executor's `pivot.executor.admission` check refuses a top-level project or working-directory
+module only when a child would select it instead of a library module. When those folders and a
+library share a top-level name, Pivot measures each kind of child's imports in a new interpreter
+before starting the real children. For each measured name, a probe reports the selected spec's
+origin and whether it is a project candidate, a canonical alias or a library module, before any
+clean substitution. A non-alias candidate counts once the probe starts loading its clean
+substitute. The first candidate record for a name stays the winner for that phase, even if the
+load fails and an optional-import handler, a startup library or a required loader catches the
+exception. A later caught retry that selects another candidate does not replace that record.
+A spec-only query, such as `importlib.util.find_spec`, starts no load and records no winner.
+
+Selection metadata is associated with the returned spec object, with the loader and the name it
+was selected for. The probe records a candidate when a loading entry of its clean spec's loader
+starts: `create_module`, `exec_module` or the legacy `load_module`, called by the import system or
+by other code, in a custom loader's override as in the standard implementations. It also records
+it when CPython's `_load_unlocked` starts with that selected spec, and when `module_from_spec`
+does so for a loader with no statically observable Python `create_module`. These two record points
+match the spec object's identity and keep its name from selection, even if `spec.name` changes;
+another spec is another load. The probe observes the Python code of those functions and methods
+with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other event.
+Calls through a saved bound method or a saved `module_from_spec` are observed too.
+Registration reads class namespaces and MROs through built-in descriptors and inspects each
+namespace's keys by native iteration before any keyed lookup. It runs no custom attribute hook,
+`__dict__` property, metaclass property, dictionary-subclass hook or key equality. A binding whose
+resolution needs a namespace with a key that is not an exact `str`, or an instance dictionary that
+no built-in descriptor reads, is outside observation, even when the entry is an ordinary Python
+function. After ruling out an unknown getter and checking every needed namespace, a built-in
+attribute lookup binds the entry, preserving Python methods held in data slots or on a metaclass.
+A data slot read through its built-in descriptor does not read the instance dictionary and stays
+observed. An opaque non-data getter is bypassed only when a built-in dictionary descriptor exposes
+a readable instance override; an inaccessible dictionary is not treated as empty.
+`module_from_spec` still records a selected spec whose loader has no observable `create_module`.
+The loader object, its class and its state stay unchanged, and each call runs with its own
+arguments, result, cache writes and exceptions. So a caught failure keeps its candidate when an
+extension module's creation fails, when a module object that already exists is executed, and when
+a required loader loads the module itself. The probe sees `_load_unlocked`, `module_from_spec` for
+a loader with no observable Python `create_module`, and Python-function loading entries whose
+bindings resolve within that storage rule. A direct call that bypasses all three to another kind
+of entry (such as a `functools.partial`, callable object, or C method), a C-to-C call, an opaque
+getter, an entry whose binding needs unsafe or inaccessible dictionary storage, or a change of a
+loader attribute after selection is outside it. Such a load behaves as it would without the check.
+One loader object that serves both a name's clean candidate and a library spec of that name (such
+as a ZIP archive's `zipimporter`) must be allowed to run its own entry on the library spec, and a
+call carrying that library spec therefore reads the same in the probe whichever spec's loader
+attribute the caller used, so a direct call through the candidate spec's loader cannot be told
+apart and is not refused.
+A namespace package's spec from the path finder has no loader: an import statement records it when
+`_load_unlocked` starts, and a direct `module_from_spec` of it records nothing.
+
+A loading entry's call counts only when its loader, module name and spec match one selection: at
+creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,
+which takes only a name, the library or alias spec that the import system's legacy caller
+holds when every matched entry is a shared binding that passes the checks below, and otherwise
+the one winner that the loader's selections of that name agree on. Target
+arguments are recovered from positional parameters, `*args`, and protocol-named keyword-only
+parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such as a ZIP archive's
+`zipimporter`, serves several names and several specs of one name, so a library spec of that name
+does not inherit an earlier candidate query. A call that matches a candidate selection's loader,
+name and spec starts that candidate whoever makes it. A call that matches a library or alias
+selection's loader, name and spec counts when every matched entry belongs to that loader, whatever
+its binding, or when that loader's entry bound to the loader itself matched and the import system
+called it for that spec.
+A bound entry shows its receiver, not whose attribute the caller read, and a shared binding, an
+entry not bound to the loader itself (a static method, a class method of an instance loader, or a
+bound method of another object), does not show which loader object the caller used.
+Otherwise, a call whose matched entries are all shared bindings counts as that library or alias
+selection's own load only when the import system calls it for that spec, the name matches, the
+spec's own loader resolves the entry to the binding the call runs (the same code, closure contents
+and receiver), and the binding-source rule holds.
+Those callers are `module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by
+`importlib.reload`) for `exec_module`, and `_load_backward_compatible` (the legacy fallback) or
+`_exec` for `load_module`.
+The binding-source rule compares where the entries come from: the spec's own loader and every
+matched entry must resolve the entry from the same class namespace to the same stored object.
+It adds to the binding check and does not replace it: a class method that loaders of two
+subclasses take from one base class has each loader's own class as its receiver, so the same
+namespace and stored object do not show the same receiver.
+The rule reads class namespaces only. If the spec's own loader or any matched entry takes the
+entry from its loader instance, in the instance dictionary or a slot, the whole rule is skipped
+for the call, not only for that entry, and the binding, caller, spec and name checks still apply.
+So a shared entry copied from the candidate spec's loader onto a library loader instance after
+selection is an allowed limit outside the check, although a real child runs the root's file
+through that copied entry: inside the probe it is the same state as a loader whose `__init__`
+sets a shared function on each instance, which must be allowed.
+By contrast, a copy of the candidate loader's own bound method onto a library loader instance
+stays refused by the binding check, since it is bound to the candidate loader itself, not shared.
+A limit: a library loader class that stores in its own namespace the same binding another observed
+loader takes from another class (such as `exec_module = Base.exec_module`) is refused, although an
+ordinary run loads only the library file. Inside the probe it is the same state as a copy of the
+candidate loader's entry into a library loader class, which runs the root's file in a real child.
+Renaming the root file lets such a project run.
+Any other call keeps the strict rules below: the named attribution failures and no change once
+that name's candidate has started.
+A spec query, a method lookup or a retrieved method starts no load, and another method of the
+loader, such as `get_filename`, is not a loading entry.
+Once a name's candidate has started in a phase, a later entry for that name changes nothing, such
+as one for the fresh spec Python's legacy `load_module` shim makes inside that call, except in the
+first two failing cases here. The probe fails with the loader, the entry and the reason, so the
+check refuses every suspect, for an observed call with no recoverable target or non-string module
+name on a loader that served an unstarted candidate, for an observed call given another unstarted
+candidate's selected spec with a mismatched loader or module name, and for any other entry of a
+loader that served a candidate of that name that matches no single selection (such as
+`exec_module` on a module with no spec).
+
+A loader that bypasses the probe's finder is classified from the loaded module's own located
+origin, not from its name alone. Its physical filename distinguishes a regular module from a
+package initializer. Mutable runtime package flags do not.
+
+The probe measures startup imports on the child's start path and later imports on the
+coordinator's worker path. A module held from the earlier phase keeps that phase's winner.
+A later load with a different winner is measured in the later phase. An earlier alias or
+library module prevents refusal of a later project candidate of the same name.
+
+The probe follows the worker's optional-import fallback for NumPy and joblib: it catches every
+`ImportError`, including `ModuleNotFoundError` for the optional module or one of its dependencies,
+and continues measuring modules left loaded by the attempt and retained candidate winners. It
+catches no other exception from an optional import. Loader modules are required, even when also
+listed as optional, and are imported outside that handler. Any required-loader import failure fails
+the probe, so the check refuses every suspect.
+
+Pivot repeats the measurement at each check: those imports depend on code that can read any
+file, the program's main module, which the output-queue manager runs again, and the loader
+modules a worker imports, so no measurement is kept for a later check.
+
+A project link is an alias only when it has the library module's loader kind and resolved file,
+with the same package status and resolved package search locations. The probe imports an alias
+normally, through its project path, only when the child would select it on that phase's path.
+Only a winning project candidate that is not an alias is replaced by its clean library spec in
+the probe. An earlier library winner runs unchanged, and Pivot measures the dependencies it
+imports. Alias code can read files beside `__file__`, inspect `__cached__` and import its own
+dependencies. Pivot measures those imports too.
+Ordinary imports may create bytecode before the module body runs. Pivot neither suppresses those
+writes nor changes the child's bytecode settings, and it does not compare code objects.
+
+A failed path-finder lookup of the manager's main module does not stop later meta-path finders,
+such as a setuptools editable mapping. Normal alias imports also preserve loader-created dotted
+modules such as `six.moves`.
+
 ## Stage resources
 
 Stages can reserve scheduler-held resources while they execute:

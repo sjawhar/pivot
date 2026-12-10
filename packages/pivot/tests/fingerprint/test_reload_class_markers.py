@@ -11,6 +11,7 @@ from importlib import _bootstrap_external
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 
 import pytest
+from tests import helpers
 from tests.fingerprint import source_races
 
 from pivot import api, discovery, loaded_source
@@ -468,7 +469,7 @@ def test_classes_with_admitted_line_identity_include_the_explicit_forgery_except
     if evidence == "shared-slot":
         module = helper.load(monkeypatch)
     else:
-        module = source_races.import_before_recorder(helper.path, monkeypatch)
+        module = helpers.import_before_recorder(helper.path, monkeypatch)
         # The real unchanged-source verifier remains the admitting path.
         source_races.started_now(monkeypatch)
         loaded_source.record_unseen_modules()
@@ -527,7 +528,7 @@ def test_a_class_without_admitted_line_evidence_is_native_unreadable(
         module = helper.load(monkeypatch)
         invalid_line = 2
     else:
-        module = source_races.import_before_recorder(helper.path, monkeypatch)
+        module = helpers.import_before_recorder(helper.path, monkeypatch)
         source_races.started_now(monkeypatch)
         loaded_source.record_unseen_modules()
         invalid_line = 1
@@ -673,7 +674,7 @@ def test_verified_initial_authority_retires_before_a_shared_slot_reload_can_admi
 ) -> None:
     helper = source_races.Route(same_stat_project, "reload_helper", "project")
     helper.write(source_races.SHARED_EMPTY)
-    module = source_races.import_before_recorder(helper.path, monkeypatch)
+    module = helpers.import_before_recorder(helper.path, monkeypatch)
     source_races.started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     kept = module.Worker

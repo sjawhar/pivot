@@ -360,7 +360,7 @@ def test_repeated_import_sessions_over_preimported_module_keep_row9_class_readab
     path = same_stat_project / "preimported_row9.py"
     source = b'class Worker:\n    MARK = "initial"\n'
     path.write_bytes(source)
-    module = source_races.import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     source_races.started_now(monkeypatch)
 
     for _ in range(3):
@@ -403,7 +403,7 @@ def test_verified_initial_module_captures_contextmanager_and_dict_held_functions
         + b'def object_held():\n    return "wrapped-fn"\n'
     )
     path.write_bytes(source)
-    module = source_races.import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     source_races.started_now(monkeypatch)
     loaded_source.record_unseen_modules()
 
@@ -446,7 +446,7 @@ def test_verified_initial_declarations_ignore_large_unrelated_scalar_data(
     class_source = b"class Worker:\n    mark = 'class'\n"
     source = before + function_source + b"\n" + class_source + after
     helper.write(source)
-    module = source_races.import_before_recorder(helper.path, monkeypatch)
+    module = helpers.import_before_recorder(helper.path, monkeypatch)
     helper.name = module.__name__
     original = module.value
     original_code = original.__code__
@@ -500,7 +500,7 @@ def test_verified_initial_source_captures_callable_defaults(
     prefix = "*, " if keyword else ""
     source = f"def stage({prefix}callback=lambda: 'initial'):\n    return callback()\n"
     path.write_text(source)
-    module = source_races.import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     source_races.started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     callback = module.stage.__kwdefaults__["callback"] if keyword else module.stage.__defaults__[0]
@@ -517,7 +517,7 @@ def test_verified_initial_defaults_do_not_admit_another_globals_dictionary(
 ) -> None:
     path = same_stat_project / "verified_foreign_default.py"
     path.write_text("def stage(callback=lambda: 'initial'):\n    return callback()\n")
-    module = source_races.import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     original = module.stage.__defaults__[0]
     foreign = types.FunctionType(original.__code__, {"__name__": "foreign_default"})
     module.stage.__defaults__ = (foreign,)
@@ -548,7 +548,7 @@ def test_initial_declaration_capture_never_reads_an_unused_proxys_class(
 ) -> None:
     path = same_stat_project / "verified_proxy.py"
     path.write_bytes(_PROXY_SOURCE + b"def stage():\n    return 1\n")
-    module = source_races.import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     source_races.started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     assert module.reads == 0

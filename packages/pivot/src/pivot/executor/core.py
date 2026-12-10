@@ -41,7 +41,7 @@ from pivot import (
     registry,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.executor import tracked_restore, worker
+from pivot.executor import admission, tracked_restore, worker
 from pivot.storage import cache, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -1435,10 +1435,10 @@ def _get_executor(
     initializer arguments differ. loky pickles each call and result with ``Pickler``: its
     pickler is process-wide, and each call carries its name to the worker.
     """
+    root = discovery.import_session_root()
     _ensure_deterministic_environment()
     _ensure_cleanup_registered()
     loky.set_loky_pickler(__name__)
-    root = discovery.import_session_root()
     requested_kwargs = _requested_reusable_executor_kwargs(idle_timeout_s, root)
     return loky.get_reusable_executor(
         max_workers=_reusable_worker_target(
@@ -1504,6 +1504,44 @@ def submit_to_live_workers[T](
 def idle_worker_count(pool: loky.ProcessPoolExecutor) -> int:
     """Return how many live workers have no submitted work."""
     return max(0, len(pool._processes) - len(pool._pending_work_items))
+
+
+# These entry imports follow multiprocessing's manager and trackers, loky's worker entry,
+# _init_manager and _init_worker. First-use imports follow worker's stage execution and loaders.
+# Keep start-path imports separate: only managers and workers later take the coordinator's path.
+# multiprocessing's spawn launcher and both trackers' launchers pass this interpreter's flags
+# (`-O`, `-I`, ...); loky's worker launcher runs `sys.executable -m` with none. Those launchers
+# let their child inherit the C environment (`util.spawnv_passfds`), while loky gives a worker a
+# mapping it makes from `os.environ`.
+CHILD_MODULES: Final[Mapping[str, admission.ChildModules]] = {
+    "manager": admission.ChildModules(
+        start=("multiprocessing.spawn",),
+        other=("multiprocessing.managers", "pivot.executor.core"),
+        environment=admission.ChildEnvironment.NATIVE,
+        runs_main=True,
+        launcher_flags=True,
+    ),
+    "worker": admission.ChildModules(
+        start=("argparse", "loky.backend.popen_loky_posix"),
+        other=(
+            "loky.process_executor",
+            "cloudpickle",
+            "pivot.executor.core",
+            "pivot.executor.worker",
+        ),
+        environment=admission.ChildEnvironment.PYTHON,
+        optional=("numpy", "joblib"),
+        loaders=True,
+    ),
+    "trackers": admission.ChildModules(
+        start=("loky.backend.resource_tracker", "multiprocessing.resource_tracker"),
+        other=(),
+        environment=admission.ChildEnvironment.NATIVE,
+        launcher_flags=True,
+    ),
+}
+POOL_CHILDREN: Final = CHILD_MODULES
+TRACKER_CHILDREN: Final = {"trackers": CHILD_MODULES["trackers"]}
 
 
 def _init_worker(

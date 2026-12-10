@@ -13,7 +13,6 @@ import sys
 import threading
 import time
 import types
-import uuid
 import zipfile
 import zipimport
 from typing import TYPE_CHECKING, Any, NamedTuple, cast, final, override
@@ -452,17 +451,6 @@ def import_with(name: str, loader: importlib.abc.Loader, path: str) -> types.Mod
     spec.has_location = True
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def import_before_recorder(path: pathlib.Path, monkeypatch: Any) -> types.ModuleType:
-    """Import `path` through CPython's exact SourceFileLoader before any Pivot recorder."""
-    name = f"unseen_{uuid.uuid4().hex}"
-    spec = discovery._original_spec_from_file_location(name, path)
-    assert spec is not None and type(spec.loader) is importlib.machinery.SourceFileLoader
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
 
