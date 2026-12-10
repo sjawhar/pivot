@@ -398,57 +398,48 @@ class SocketClaim:
 
     The server that serves the path holds it from its claim until its listener closes, its
     start fails, or its process dies, when the kernel releases it. Pivot never deletes the lock
-    file. A command's check hands its claim to the ``AgentRpcSource`` it builds, which
-    ``adopt``s it and releases it once its listener has closed. As a context manager, the claim
-    is released when the block ends unless a source adopted it.
+    file. The claim's holder must end the hold: release the claim (as a context manager, it is
+    released when its block ends), or hand it to the ``AgentRpcSource`` that serves on the path
+    (``claim=``), which takes it over (``adopt``) and releases it once its listener has closed.
+    A claim kept and never released holds the lock until its process ends, and the source's own
+    claim of the path then refuses.
     """
 
     _path: pathlib.Path
     _descriptor: int | None
-    _adopted: bool
+    # A release and a hand-over (adopt) from two threads must not both take the descriptor
     _guard: threading.Lock
 
     def __init__(self, path: pathlib.Path, descriptor: int) -> None:
         """``descriptor`` holds the lock of the socket ``path`` (``_take_lock``)."""
         self._path = path
         self._descriptor = descriptor
-        self._adopted = False
         self._guard = threading.Lock()
 
     def __enter__(self) -> SocketClaim:
         return self
 
     def __exit__(self, *_exc_info: object) -> None:
-        # One hold of the guard, so that no adopt() lands between the test and the release
-        with self._guard:
-            if not self._adopted:
-                self._release_locked()
+        self.release()
 
-    def check(self) -> None:
-        """Return when the new server may bind its socket at the claimed path; raise a
-        ``PivotError`` naming the path to refuse. It runs under the lock this claim holds, and
-        takes no second one."""
-        _check_path(self._path)
-
-    def adopt(self) -> None:
-        """Hand this claim to the source that serves on its path, which then releases it alone.
-        A claim already released raises ``RuntimeError``, so that no source serves without the
-        lock."""
+    def adopt(self) -> SocketClaim:
+        """Take the hold over, as ``contextlib.ExitStack.pop_all`` takes callbacks over: return a
+        new claim of the same path that holds the lock, and leave this one released, so that its
+        holder's release does nothing. A claim already released raises ``RuntimeError``, so that
+        no source serves without the lock."""
         with self._guard:
             if self._descriptor is None:
                 raise RuntimeError(
                     f"The claim of {_shown_path(self._path)} was released, so no source may serve"
                     + " on it."
                 )
-            self._adopted = True
+            descriptor, self._descriptor = self._descriptor, None
+        return SocketClaim(self._path, descriptor)
 
     def release(self) -> None:
         """Release the lock. A later release, from any thread, does nothing."""
         with self._guard:
-            self._release_locked()
-
-    def _release_locked(self) -> None:
-        descriptor, self._descriptor = self._descriptor, None
+            descriptor, self._descriptor = self._descriptor, None
         if descriptor is None:
             return
         failure: OSError | None = None
@@ -483,11 +474,15 @@ def claim_socket(path: pathlib.Path) -> SocketClaim:
     and leaves the path as it stands. Where the lock cannot be made or taken (for example, the
     socket's directory is missing or not writable, the lock path is no regular file, or the
     filesystem's ``flock`` fails), it refuses with ``Cannot lock``, also before the probe. Holding
-    the lock, it runs ``SocketClaim.check``, and a refusal there releases the lock.
+    the lock, it decides as ``_check_path`` says, and a refusal there releases the lock.
+
+    The caller must end the hold: release the claim (use it as a context manager), or hand it to
+    the ``AgentRpcSource`` that serves on ``path`` (``claim=``). A claim kept and never released
+    holds the lock until its process ends, and the source's own claim of ``path`` then refuses.
     """
     claim = SocketClaim(path, _take_lock(path))
     try:
-        claim.check()
+        _check_path(path)
     except BaseException:
         claim.release()
         raise
@@ -793,9 +788,9 @@ class AgentRpcSource:
     ) -> None:
         """``ready`` is set once the socket is listening, so clients can connect. ``claim`` is the
         claim of ``socket_path`` that the command's check took (``claim_socket``), which ``run``
-        adopts; without one, ``run`` claims the path itself. A ``run`` takes the run options of
-        the handler's engine session (``AgentRpcHandler.run_request``); without a handler, the
-        default options."""
+        takes over (``SocketClaim.adopt``); without one, ``run`` claims the path itself. A
+        ``run`` takes the run options of the handler's engine session
+        (``AgentRpcHandler.run_request``); without a handler, the default options."""
         self._socket_path = socket_path
         self._claim = claim
         self._handler = handler
@@ -808,33 +803,31 @@ class AgentRpcSource:
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
         """Listen for agent connections and process requests.
 
-        It holds the claim of the socket path (``claim_socket``) from its start until its
-        listener has closed, also when its start fails, it is cancelled or it raises. A claim it
-        was handed it adopts (``SocketClaim.adopt``) and checks again under that hold, so that it
-        refuses a listener that took the path after the command's check; without one, it claims
-        the path itself. Refuses to start, with a ``PivotError``, where the claim refuses: for
-        example, while another server holds the path's lock or a server answers on the socket
-        path. An ``accept`` that fails (EMFILE, ENFILE) does not stop it: anyio's listener raises
-        the ``OSError`` as a ``BrokenResourceError`` caused by it, and the source accepts again
-        ``_ACCEPT_RETRY_S`` later; a ``ClosedResourceError`` (the listener closed) still ends it.
-        The first failure of a run of them logs a warning that names the ``OSError``, and the
-        others, until an ``accept`` succeeds, log at debug level, so a lack of file descriptors
-        does not log ten lines a second.
+        It holds the lock of the socket path from its start until its listener has closed, also
+        when its start fails, it is cancelled or it raises. A claim it was handed it takes over
+        (``SocketClaim.adopt``); without one, it claims the path itself (``claim_socket``).
+        Either way it checks the path again under that hold, so that it refuses a listener that
+        took the path after the claim's check. Refuses to start, with a ``PivotError``, where the
+        claim refuses: for example, while another server holds the path's lock or a server
+        answers on the socket path; and with a ``RuntimeError`` where the claim it was handed was
+        already released. An ``accept`` that fails (EMFILE, ENFILE) does not stop it: anyio's
+        listener raises the ``OSError`` as a ``BrokenResourceError`` caused by it, and the source
+        accepts again ``_ACCEPT_RETRY_S`` later; a ``ClosedResourceError`` (the listener closed)
+        still ends it. The first failure of a run of them logs a warning that names the
+        ``OSError``, and the others, until an ``accept`` succeeds, log at debug level, so a lack
+        of file descriptors does not log ten lines a second.
 
         A cancel starts the end task, which shuts down the open connections and wakes the
         listener. Each socket wait is shielded and registered with a 2-second backstop, so it
         normally ends by readiness, not cancellation. Request handling remains cancellable;
         the ``commit``, ``diff_output`` and ``explain`` worker threads are still awaited.
         """
-        claim = self._claim
-        if claim is None:
-            claim = claim_socket(self._socket_path)
-        else:
-            claim.adopt()
+        claim = self._claim.adopt() if self._claim is not None else claim_socket(self._socket_path)
         try:
-            if claim is self._claim:
-                # A listener may have taken the path since the command's check
-                claim.check()
+            # A listener may have taken the path since the claim's check (the command's, for a
+            # handed claim). After the source's own claim this check finds, under the same hold,
+            # what that claim's check left: nothing, so it permits as that check did.
+            _check_path(self._socket_path)
             # The probe cannot yield; honour a pending stop before entering the shielded bind.
             await anyio.lowlevel.checkpoint()
             await self._serve(send)

@@ -179,16 +179,21 @@ class Connection:
 
 @contextlib.asynccontextmanager
 async def serving(
-    socket_path: pathlib.Path, handler: agent_rpc.AgentRpcHandler | None = None
+    socket_path: pathlib.Path,
+    handler: agent_rpc.AgentRpcHandler | None = None,
+    claim: agent_rpc.SocketClaim | None = None,
 ) -> AsyncIterator[MemoryObjectReceiveStream[engine_types.InputEvent]]:
-    """Serve an ``AgentRpcSource`` at ``socket_path`` on this event loop while the block runs.
+    """Serve an ``AgentRpcSource`` at ``socket_path`` on this event loop while the block runs,
+    handed ``claim`` (without one, it claims the path itself).
 
     Yields the stream of what the server sends its engine, which nothing reads unless the test
     does. When the block ends, the server stops as a server stops: its task is cancelled.
     """
     send, engine_queue = anyio.create_memory_object_stream[engine_types.InputEvent](ENGINE_QUEUE)
     ready = threading.Event()
-    source = agent_rpc.AgentRpcSource(socket_path=socket_path, handler=handler, ready=ready)
+    source = agent_rpc.AgentRpcSource(
+        socket_path=socket_path, handler=handler, ready=ready, claim=claim
+    )
     async with send, engine_queue, anyio.create_task_group() as tg:
         tg.start_soon(source.run, send)
         with anyio.fail_after(TIMEOUT):

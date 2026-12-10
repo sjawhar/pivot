@@ -7,6 +7,7 @@ import fcntl
 import functools
 import json
 import logging
+import math
 import os
 import pathlib
 import shutil
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import anyio
 import anyio.abc
@@ -36,7 +37,7 @@ from tests.conftest import send_rpc
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from unittest import mock
 
     import click.testing
@@ -65,21 +66,22 @@ def _helper_listener(socket_path: pathlib.Path, backlog: int = 1) -> Iterator[so
 async def _helper_run_until_refused(
     source: agent_rpc.AgentRpcSource,
     send: MemoryObjectSendStream[engine_types.InputEvent],
-    refusals: list[exceptions.PivotError],
+    refusals: list[Exception],
 ) -> None:
     try:
         await source.run(send)
-    except exceptions.PivotError as refusal:
+    except (exceptions.PivotError, RuntimeError) as refusal:
         refusals.append(refusal)
 
 
-async def _helper_refusal(socket_path: pathlib.Path) -> str:
-    """Start a new server at ``socket_path`` and return why it refuses to start. Fails the test
-    when the server starts instead, listening at the path."""
+async def _helper_start_outcome(
+    source: agent_rpc.AgentRpcSource, ready: threading.Event
+) -> Exception | None:
+    """Start ``source``, which sets ``ready`` once it listens: the ``PivotError`` or
+    ``RuntimeError`` with which it refuses to start, or None once it listens (it is then
+    stopped)."""
     send, engine_queue = anyio.create_memory_object_stream[engine_types.InputEvent](1)
-    ready = threading.Event()
-    source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready)
-    refusals = list[exceptions.PivotError]()
+    refusals = list[Exception]()
     failures = list[str]()
     watchdog = asyncio.get_running_loop().call_later(8, _helper_rescue_startup, source, failures)
     try:
@@ -92,8 +94,17 @@ async def _helper_refusal(socket_path: pathlib.Path) -> str:
     finally:
         watchdog.cancel()
     assert not failures, failures
+    return refusals[0] if refusals else None
+
+
+async def _helper_refusal(socket_path: pathlib.Path) -> str:
+    """Start a new server at ``socket_path`` and return why it refuses to start. Fails the test
+    when the server starts instead, listening at the path."""
+    ready = threading.Event()
+    source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready)
+    refusal = await _helper_start_outcome(source, ready)
     assert not ready.is_set(), f"the new server took {socket_path} and listens on it"
-    return str(refusals[0])
+    return str(refusal)
 
 
 def _helper_record_connect_writer(
@@ -174,7 +185,7 @@ async def _helper_stop_during_startup(
         ready = threading.Event()
         source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready)
         send, receive = anyio.create_memory_object_stream[engine_types.InputEvent](1)
-        refusals = list[exceptions.PivotError]()
+        refusals = list[Exception]()
         attempts = list[socket.socket]()
         failures = list[str]()
         loop = asyncio.get_running_loop()
@@ -695,58 +706,6 @@ def _helper_fail_unlock(
     original(descriptor, operation)
 
 
-async def _helper_wait_ready(ready: threading.Event) -> None:
-    with anyio.fail_after(serve_test_support.TIMEOUT):
-        while not ready.is_set():
-            await anyio.sleep(0.01)
-
-
-@contextlib.asynccontextmanager
-async def _helper_serving(
-    socket_path: pathlib.Path, claim: agent_rpc.SocketClaim | None
-) -> AsyncIterator[None]:
-    """Serve an ``AgentRpcSource`` handed ``claim`` (None: it claims the path itself) at
-    ``socket_path`` on this event loop while the block runs. When the block ends, the server
-    stops as ``serve_test_support.serving`` stops it: its task is cancelled."""
-    send, engine_queue = anyio.create_memory_object_stream[engine_types.InputEvent](
-        serve_test_support.ENGINE_QUEUE
-    )
-    ready = threading.Event()
-    source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready, claim=claim)
-    async with send, engine_queue, anyio.create_task_group() as tg:
-        tg.start_soon(source.run, send)
-        await _helper_wait_ready(ready)
-        yield
-        tg.cancel_scope.cancel()
-
-
-async def _helper_run_until_it_ends(
-    source: agent_rpc.AgentRpcSource,
-    send: MemoryObjectSendStream[engine_types.InputEvent],
-    ended: list[str],
-) -> None:
-    try:
-        await source.run(send)
-    except exceptions.PivotError as refusal:
-        ended.append(str(refusal))
-    except RuntimeError as error:
-        ended.append(f"RuntimeError: {error}")
-
-
-async def _helper_start_outcome(source: agent_rpc.AgentRpcSource, ready: threading.Event) -> str:
-    """Start ``source``: its refusal's message, its ``RuntimeError``'s, or "listening" once it
-    listens (it is then stopped)."""
-    send, engine_queue = anyio.create_memory_object_stream[engine_types.InputEvent](1)
-    ended = list[str]()
-    async with send, engine_queue, anyio.create_task_group() as tg:
-        tg.start_soon(_helper_run_until_it_ends, source, send, ended)
-        with anyio.fail_after(serve_test_support.TIMEOUT):
-            while not ended and not ready.is_set():
-                await anyio.sleep(0.01)
-        tg.cancel_scope.cancel()
-    return ended[0] if ended else "listening"
-
-
 @pytest.mark.anyio
 async def test_live_owner_survives_econnrefused_probe(
     set_project_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -961,13 +920,6 @@ def test_held_claim_refuses_every_takeover(
     assert descriptors_after == descriptors, "the refused claim left a descriptor open"
 
 
-def _helper_unwritable_socket_directory(
-    socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch
-) -> None:
-    helpers.occupy(socket_path, "socket")
-    socket_path.parent.chmod(0o500)
-
-
 def _helper_no_socket_directory(
     _socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1041,7 +993,7 @@ def _helper_lock_flock_fails(socket_path: pathlib.Path, monkeypatch: pytest.Monk
     [
         pytest.param(
             ".pivot",
-            _helper_unwritable_socket_directory,
+            _helper_occupy_unremovable,
             os.strerror(errno.EACCES),
             id="unwritable-directory",
             marks=_NOT_ROOT,
@@ -1240,7 +1192,7 @@ async def test_listener_close_releases_claim_in_live_process(
 
     with hand(socket_path) as claim:
         async with (
-            _helper_serving(socket_path, claim),
+            serve_test_support.serving(socket_path, claim=claim),
             await serve_test_support.Connection.open(socket_path) as connection,
         ):
             replies = await connection.replies_before_probe()
@@ -1301,9 +1253,7 @@ async def _helper_fail_once_armed(
     return await original(listener, wake)
 
 
-async def _helper_raise_in_the_source(
-    socket_path: pathlib.Path, armed: threading.Event, _tg: anyio.abc.TaskGroup
-) -> None:
+async def _helper_raise_in_the_source(socket_path: pathlib.Path, armed: threading.Event) -> None:
     """Arm the serving source's next wait for a connection to raise, then connect, so that it
     waits again."""
     armed.set()
@@ -1311,16 +1261,12 @@ async def _helper_raise_in_the_source(
         await anyio.sleep_forever()
 
 
-async def _helper_raise_injected() -> None:
-    raise RuntimeError("injected after readiness")
-
-
 async def _helper_raise_beside_the_source(
-    _socket_path: pathlib.Path, _armed: threading.Event, tg: anyio.abc.TaskGroup
+    _socket_path: pathlib.Path, _armed: threading.Event
 ) -> None:
-    """A task beside the source in its task group raises, so the group cancels the source."""
-    tg.start_soon(_helper_raise_injected)
-    await anyio.sleep_forever()
+    """Raise beside the serving source, in the host task of its task group, so that the group
+    cancels the source."""
+    raise RuntimeError("injected after readiness")
 
 
 @pytest.mark.parametrize(
@@ -1338,7 +1284,7 @@ async def test_a_source_ended_by_an_exception_releases_its_claim(
     set_project_root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     hand: Callable[[pathlib.Path], contextlib.AbstractContextManager[agent_rpc.SocketClaim | None]],
-    end: Callable[[pathlib.Path, threading.Event, anyio.abc.TaskGroup], Awaitable[None]],
+    end: Callable[[pathlib.Path, threading.Event], Awaitable[None]],
 ) -> None:
     """A source that an exception ends once it serves, raised inside it or beside it in its task
     group, releases its lock, and the exception stands. A handed claim whose hander's ``with``
@@ -1352,22 +1298,19 @@ async def test_a_source_ended_by_an_exception_releases_its_claim(
             _helper_fail_once_armed, original=unix_socket.wait_for_connection, armed=armed
         ),
     )
-    ready = threading.Event()
-    send, engine_queue = anyio.create_memory_object_stream[engine_types.InputEvent](
-        serve_test_support.ENGINE_QUEUE
-    )
 
-    with pytest.RaisesGroup(
-        pytest.RaisesExc(RuntimeError, match="^injected after readiness$"),
-        allow_unwrapped=True,
-        flatten_subgroups=True,
+    with (
+        pytest.RaisesGroup(
+            pytest.RaisesExc(RuntimeError, match="^injected after readiness$"),
+            allow_unwrapped=True,
+            flatten_subgroups=True,
+        ),
+        contextlib.ExitStack() as hander,
     ):
-        async with send, engine_queue, anyio.create_task_group() as tg:
-            with hand(socket_path) as claim:
-                source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready, claim=claim)
-                tg.start_soon(source.run, send)
-                await _helper_wait_ready(ready)
-            await end(socket_path, armed, tg)
+        claim = hander.enter_context(hand(socket_path))
+        async with serve_test_support.serving(socket_path, claim=claim):
+            hander.close()
+            await end(socket_path, armed)
     helpers.occupy(socket_path, "socket")
     reclaimed = _helper_claim_outcome(socket_path)
 
@@ -1387,26 +1330,30 @@ def _helper_take_the_path(
 async def _helper_bind_failing_after_another(
     path: pathlib.Path,
     *,
-    foreign: contextlib.ExitStack,
-    taken: list[tuple[int, int] | None],
+    original: Callable[[pathlib.Path], Awaitable[anyio.abc.SocketListener]],
+    socket_path: pathlib.Path,
+    intrude: Callable[[], None],
 ) -> anyio.abc.SocketListener:
-    """``unix_socket.create_unix_listener``: another listener takes the path, then the bind
-    fails (``EACCES``, injected)."""
-    _helper_take_the_path(path, foreign, taken)
+    """``unix_socket.create_unix_listener``: for ``socket_path``, another listener takes the path
+    (``intrude``), then the bind fails (``EACCES``, injected)."""
+    if path != socket_path:
+        return await original(path)
+    intrude()
     raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(path))
 
 
 def _helper_fail_the_bind(
-    _socket_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    foreign: contextlib.ExitStack,
-    _scope: anyio.CancelScope,
-    taken: list[tuple[int, int] | None],
+    monkeypatch: pytest.MonkeyPatch, socket_path: pathlib.Path, intrude: Callable[[], None]
 ) -> None:
     monkeypatch.setattr(
         unix_socket,
         "create_unix_listener",
-        functools.partial(_helper_bind_failing_after_another, foreign=foreign, taken=taken),
+        functools.partial(
+            _helper_bind_failing_after_another,
+            original=unix_socket.create_unix_listener,
+            socket_path=socket_path,
+            intrude=intrude,
+        ),
     )
 
 
@@ -1417,24 +1364,19 @@ def _helper_chmod_failing_after_another(
     follow_symlinks: bool = True,
     original: Callable[..., None],
     socket_path: pathlib.Path,
-    foreign: contextlib.ExitStack,
-    taken: list[tuple[int, int] | None],
+    intrude: Callable[[], None],
 ) -> None:
-    """``pathlib.Path.chmod``: for ``socket_path``, another listener takes the path, then the
-    chmod fails (``EPERM``, injected)."""
+    """``pathlib.Path.chmod``: for ``socket_path``, another listener takes the path
+    (``intrude``), then the chmod fails (``EPERM``, injected)."""
     if path != socket_path:
         original(path, mode, follow_symlinks=follow_symlinks)
         return
-    _helper_take_the_path(path, foreign, taken)
+    intrude()
     raise PermissionError(errno.EPERM, os.strerror(errno.EPERM), str(path))
 
 
 def _helper_fail_the_chmod(
-    socket_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    foreign: contextlib.ExitStack,
-    _scope: anyio.CancelScope,
-    taken: list[tuple[int, int] | None],
+    monkeypatch: pytest.MonkeyPatch, socket_path: pathlib.Path, intrude: Callable[[], None]
 ) -> None:
     monkeypatch.setattr(
         pathlib.Path,
@@ -1443,44 +1385,36 @@ def _helper_fail_the_chmod(
             _helper_chmod_failing_after_another,
             original=pathlib.Path.chmod,
             socket_path=socket_path,
-            foreign=foreign,
-            taken=taken,
+            intrude=intrude,
         ),
     )
 
 
-def _helper_claim_then_stop(
-    path: pathlib.Path,
+async def _helper_checkpoint_after_another(
     *,
-    original: Callable[[pathlib.Path], agent_rpc.SocketClaim],
-    scope: anyio.CancelScope,
-    foreign: contextlib.ExitStack,
-    taken: list[tuple[int, int] | None],
-) -> agent_rpc.SocketClaim:
-    """``agent_rpc.claim_socket``: once the claim is held, another listener takes the path and a
-    stop is requested, which the checkpoint after the claim honours."""
-    claim = original(path)
-    _helper_take_the_path(path, foreign, taken)
-    scope.cancel()
-    return claim
+    original: Callable[[], Awaitable[None]],
+    socket_path: pathlib.Path,
+    intrude: Callable[[], None],
+) -> None:
+    """``anyio.lowlevel.checkpoint``, as ``agent_rpc`` calls it: where nothing stands at
+    ``socket_path`` yet (the claim permitted it), another listener first takes the path
+    (``intrude``)."""
+    if not os.path.lexists(socket_path):
+        intrude()
+    await original()
 
 
-def _helper_stop_after_the_claim(
-    _socket_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    foreign: contextlib.ExitStack,
-    scope: anyio.CancelScope,
-    taken: list[tuple[int, int] | None],
+def _helper_take_the_path_at_the_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, socket_path: pathlib.Path, intrude: Callable[[], None]
 ) -> None:
     monkeypatch.setattr(
-        agent_rpc,
-        "claim_socket",
+        anyio.lowlevel,
+        "checkpoint",
         functools.partial(
-            _helper_claim_then_stop,
-            original=agent_rpc.claim_socket,
-            scope=scope,
-            foreign=foreign,
-            taken=taken,
+            _helper_checkpoint_after_another,
+            original=anyio.lowlevel.checkpoint,
+            socket_path=socket_path,
+            intrude=intrude,
         ),
     )
 
@@ -1499,27 +1433,26 @@ async def _helper_start_ending(source: agent_rpc.AgentRpcSource, scope: anyio.Ca
 
 
 @pytest.mark.parametrize(
-    ("inject", "ending"),
+    ("inject", "deadline", "ending"),
     [
-        pytest.param(_helper_fail_the_bind, "EACCES", id="bind"),
-        pytest.param(_helper_fail_the_chmod, "EPERM", id="chmod"),
-        pytest.param(_helper_stop_after_the_claim, "cancelled", id="cancel-at-checkpoint"),
+        pytest.param(_helper_fail_the_bind, math.inf, "EACCES", id="bind"),
+        pytest.param(_helper_fail_the_chmod, math.inf, "EPERM", id="chmod"),
+        # A stop requested before the start lands at its first checkpoint, the one after the
+        # claim and its checks, which do not yield
+        pytest.param(
+            _helper_take_the_path_at_the_checkpoint,
+            -math.inf,
+            "cancelled",
+            id="cancel-at-checkpoint",
+        ),
     ],
 )
 @pytest.mark.anyio
 async def test_bind_failure_releases_claim_and_preserves_replacement(
     set_project_root: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    inject: Callable[
-        [
-            pathlib.Path,
-            pytest.MonkeyPatch,
-            contextlib.ExitStack,
-            anyio.CancelScope,
-            list[tuple[int, int] | None],
-        ],
-        None,
-    ],
+    inject: Callable[[pytest.MonkeyPatch, pathlib.Path, Callable[[], None]], None],
+    deadline: float,
     ending: str,
 ) -> None:
     """A start that the bind, the chmod or a stop at the checkpoint after the claim ends keeps
@@ -1528,13 +1461,16 @@ async def test_bind_failure_releases_claim_and_preserves_replacement(
     socket_path = set_project_root / serve_test_support.SOCKET
     ready = threading.Event()
     source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready)
-    scope = anyio.CancelScope()
     taken = list[tuple[int, int] | None]()
 
     with contextlib.ExitStack() as foreign:
         with monkeypatch.context() as patch:
-            inject(socket_path, patch, foreign, scope, taken)
-            ended = await _helper_start_ending(source, scope)
+            inject(
+                patch,
+                socket_path,
+                functools.partial(_helper_take_the_path, socket_path, foreign, taken),
+            )
+            ended = await _helper_start_ending(source, anyio.CancelScope(deadline=deadline))
         kept = _helper_identity(socket_path)
     reclaimed = _helper_claim_outcome(socket_path)
 
@@ -1544,90 +1480,95 @@ async def test_bind_failure_releases_claim_and_preserves_replacement(
     assert reclaimed == "claimed", f"the failed start kept its lock: {reclaimed}"
 
 
-async def _helper_hand_over_and_serve(socket_path: pathlib.Path) -> list[str]:
+async def _helper_hand_over_and_serve(socket_path: pathlib.Path) -> None:
     """A claim handed to a source that serves: the lock is held before the source binds, while
     it serves and until it stops, then free, although the hander's ``with`` is still open."""
     lock = _helper_lock_path(socket_path)
     with agent_rpc.claim_socket(socket_path) as claim:
         before = _helper_claim_outcome(socket_path)
         async with (
-            _helper_serving(socket_path, claim),
+            serve_test_support.serving(socket_path, claim=claim),
             await serve_test_support.Connection.open(socket_path) as connection,
         ):
             replies = await connection.replies_before_probe()
             serving = _helper_flock_outcome(lock)
         stopped = _helper_claim_outcome(socket_path)
-    return [before, str(replies), serving, stopped]
+
+    assert before == _helper_listening_refusal(".pivot/agent.sock"), (
+        f"a second claim was not refused before the source bound: {before}"
+    )
+    assert replies == [], f"the source answered the probe with {replies} first"
+    assert serving == "refused", f"the serving source does not hold the handed lock: {serving}"
+    assert stopped == "claimed", f"the stopped source kept the handed lock: {stopped}"
 
 
-async def _helper_hand_over_to_a_late_listener(socket_path: pathlib.Path) -> list[str]:
+async def _helper_hand_over_to_a_late_listener(socket_path: pathlib.Path) -> None:
     """A listener takes the path after the hander's check: the source's own check, under the
     handed lock, refuses it, and the source releases the lock."""
     with agent_rpc.claim_socket(socket_path) as claim, _helper_listener(socket_path):
         ready = threading.Event()
         source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready, claim=claim)
-        outcome = await _helper_start_outcome(source, ready)
+        refusal = await _helper_start_outcome(source, ready)
         released = _helper_flock_outcome(_helper_lock_path(socket_path))
-    return [outcome, released]
+
+    assert isinstance(refusal, exceptions.PivotError), (
+        f"the source served a path a listener took after the check: {refusal!r}"
+    )
+    assert str(refusal) == _helper_listening_refusal(".pivot/agent.sock"), refusal
+    assert released == "acquired", f"the refused source kept the handed lock: {released}"
 
 
-async def _helper_hander_exits_first(socket_path: pathlib.Path) -> list[str]:
+async def _helper_hander_exits_first(socket_path: pathlib.Path) -> None:
     """The hander's ``with`` exits while the source serves, as watch mode's does: the source
     keeps the lock until it stops."""
     with contextlib.ExitStack() as hander:
         claim = hander.enter_context(agent_rpc.claim_socket(socket_path))
-        async with _helper_serving(socket_path, claim):
+        async with serve_test_support.serving(socket_path, claim=claim):
             hander.close()
             serving = _helper_flock_outcome(_helper_lock_path(socket_path))
-    return [serving, _helper_claim_outcome(socket_path)]
+    stopped = _helper_claim_outcome(socket_path)
+
+    assert serving == "refused", (
+        f"the hander's exit released the lock of the source that serves: {serving}"
+    )
+    assert stopped == "claimed", f"the stopped source kept the handed lock: {stopped}"
 
 
-async def _helper_hand_over_a_released_claim(socket_path: pathlib.Path) -> list[str]:
+async def _helper_hand_over_a_released_claim(socket_path: pathlib.Path) -> None:
     """A source handed a claim that its hander already released refuses to start and binds
     nothing."""
     with agent_rpc.claim_socket(socket_path) as claim:
         pass
     ready = threading.Event()
     source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready, claim=claim)
-    outcome = await _helper_start_outcome(source, ready)
-    return [outcome, str(os.path.lexists(socket_path))]
+    refusal = await _helper_start_outcome(source, ready)
+
+    assert isinstance(refusal, RuntimeError), (
+        f"the source served on a claim its hander had released: {refusal!r}"
+    )
+    assert str(refusal) == (
+        "The claim of .pivot/agent.sock was released, so no source may serve on it."
+    ), refusal
+    assert not os.path.lexists(socket_path), "the refused source left a socket at the path"
 
 
 @pytest.mark.parametrize(
-    ("scenario", "observed"),
+    "scenario",
     [
-        pytest.param(
-            _helper_hand_over_and_serve,
-            [_helper_listening_refusal(".pivot/agent.sock"), "[]", "refused", "claimed"],
-            id="serve",
-        ),
-        pytest.param(
-            _helper_hand_over_to_a_late_listener,
-            [_helper_listening_refusal(".pivot/agent.sock"), "acquired"],
-            id="late-listener",
-        ),
-        pytest.param(_helper_hander_exits_first, ["refused", "claimed"], id="hander-exits-first"),
-        pytest.param(
-            _helper_hand_over_a_released_claim,
-            [
-                "RuntimeError: The claim of .pivot/agent.sock was released, so no source may"
-                + " serve on it.",
-                "False",
-            ],
-            id="released-before-adoption",
-        ),
+        pytest.param(_helper_hand_over_and_serve, id="serve"),
+        pytest.param(_helper_hand_over_to_a_late_listener, id="late-listener"),
+        pytest.param(_helper_hander_exits_first, id="hander-exits-first"),
+        pytest.param(_helper_hand_over_a_released_claim, id="released-before-adoption"),
     ],
 )
 @pytest.mark.anyio
 async def test_a_handed_claim_is_checked_again_and_kept(
-    set_project_root: pathlib.Path,
-    scenario: Callable[[pathlib.Path], Awaitable[list[str]]],
-    observed: list[str],
+    set_project_root: pathlib.Path, scenario: Callable[[pathlib.Path], Awaitable[None]]
 ) -> None:
     """A claim that a command's check hands to the source it builds: the source checks the path
     again under that hold and keeps the lock, without a gap, until it stops, while the hander's
-    ``with`` releases only a claim that no source adopted."""
-    assert await scenario(set_project_root / serve_test_support.SOCKET) == observed
+    ``with`` releases only a claim that no source took over."""
+    await scenario(set_project_root / serve_test_support.SOCKET)
 
 
 @pytest.mark.anyio
@@ -1899,6 +1840,13 @@ def _helper_exit_code(proc: subprocess.Popen[bytes]) -> int | None:
         return None
 
 
+def _helper_wait_for_line(log: pathlib.Path) -> None:
+    """Wait until the stage that writes ``log`` has run once."""
+    deadline = time.monotonic() + 30
+    while not (log.exists() and log.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+
 def _helper_read_line(client: socket.socket) -> dict[str, object]:
     """The next line ``client`` receives, parsed."""
     received = b""
@@ -1976,9 +1924,7 @@ def test_second_server_exits_1_before_any_worker_naming_the_socket(
 
     with _helper_process(project_root, tmp_path / "first", *serve) as first:
         _helper_wait_answering(first)
-        deadline = time.monotonic() + 30
-        while not (runs.exists() and runs.read_text()) and time.monotonic() < deadline:
-            time.sleep(0.1)
+        _helper_wait_for_line(runs)
         runs_before = runs.read_text()
         with _helper_process(project_root, tmp_path / "second", *serve, "--force") as second:
             exit_code = _helper_exit_code(second)
@@ -2218,42 +2164,37 @@ def _helper_report(path: pathlib.Path) -> str:
     return path.read_text() if path.exists() else "missing"
 
 
-def _helper_wait_for_line(log: pathlib.Path) -> None:
-    """Wait until the stage that writes ``log`` has run once."""
-    deadline = time.monotonic() + 30
-    while not (log.exists() and log.read_text()) and time.monotonic() < deadline:
-        time.sleep(0.1)
+class _ProbeFiles(TypedDict):
+    """The files that a command run by ``_CLAIM_PROBE`` shares with the test."""
+
+    # Where the probe writes each outcome of the lock it tries, one file each
+    reports: pathlib.Path
+    # The file whose creation releases the stage of _BARRIER_PIPELINE
+    release: pathlib.Path
+    # The file to which each run of that stage adds a line
+    log: pathlib.Path
 
 
-def _helper_drive_serve(
-    command: subprocess.Popen[bytes],
-    reports: pathlib.Path,
-    release: pathlib.Path,
-    log: pathlib.Path,
-) -> dict[str, str]:
+def _helper_drive_serve(command: subprocess.Popen[bytes], files: _ProbeFiles) -> dict[str, object]:
     """Check a serving command from this process: try the lock once the socket answers, release
     the stage, stop the server with SIGTERM, and try the lock again."""
     _helper_wait_answering(command)
     serving = _helper_flock_outcome(_helper_lock_path(serve_test_support.SOCKET))
-    release.touch()
-    _helper_wait_for_line(log)
+    files["release"].touch()
+    _helper_wait_for_line(files["log"])
     command.send_signal(signal.SIGTERM)
     exit_code = _helper_exit_code(command)
     return {
-        "engine": _helper_report(reports / "engine"),
+        "engine": _helper_report(files["reports"] / "engine"),
         "serving": serving,
-        "exit": str(exit_code),
+        "exit": exit_code,
         "after": _helper_flock_outcome(_helper_lock_path(serve_test_support.SOCKET)),
     }
 
 
-def _helper_drive_tui(
-    command: subprocess.Popen[bytes],
-    reports: pathlib.Path,
-    _release: pathlib.Path,
-    _log: pathlib.Path,
-) -> dict[str, str]:
+def _helper_drive_tui(command: subprocess.Popen[bytes], files: _ProbeFiles) -> dict[str, object]:
     """Read what the claim probe found, once it has tried the lock after the command returned."""
+    reports = files["reports"]
     deadline = time.monotonic() + 60
     while (
         not (reports / "after").exists() and command.poll() is None and time.monotonic() < deadline
@@ -2277,7 +2218,7 @@ _HELD_AFTER_RETURN = {"engine": "refused", "serving": "refused", "after": "refus
         pytest.param(
             ["console", "repro", "--watch", "--serve"],
             _helper_drive_serve,
-            {"engine": "refused", "serving": "refused", "exit": "0", "after": "acquired"},
+            {"engine": "refused", "serving": "refused", "exit": 0, "after": "acquired"},
             id="repro-watch-serve",
         ),
         pytest.param(
@@ -2307,10 +2248,8 @@ def test_every_serving_command_holds_its_claim_from_its_check_to_its_listener(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
-    drive: Callable[
-        [subprocess.Popen[bytes], pathlib.Path, pathlib.Path, pathlib.Path], dict[str, str]
-    ],
-    observed: dict[str, str],
+    drive: Callable[[subprocess.Popen[bytes], _ProbeFiles], dict[str, object]],
+    observed: dict[str, object],
 ) -> None:
     """Each command that serves the socket holds the socket's lock, without a gap, from its check
     of the socket path (before it builds its engine) through its serving, and releases it when
@@ -2340,7 +2279,7 @@ def test_every_serving_command_holds_its_claim_from_its_check_to_its_listener(
         str(release),
         *argv,
     ) as command:
-        seen = drive(command, reports, release, log)
+        seen = drive(command, _ProbeFiles(reports=reports, release=release, log=log))
     stderr = (tmp_path / "command" / "stderr").read_text(errors="replace")
 
     assert seen == observed, f"{seen}\n{stderr}"
