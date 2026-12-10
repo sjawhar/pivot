@@ -1379,3 +1379,45 @@ def test_terminal_handler_collects_an_own_handle_that_writes_to_its_stream(
     visible = cases.VISIBLE_FRAGMENT
     expected = f"HD:{visible}\\x0aE:{visible}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_own_handle_that_waits_on_another_thread_does_not_deadlock(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A ``StreamHandler`` subclass whose own ``handle`` hands the record to a worker thread
+    and waits for it: Python's logging holds no handler lock around ``handle``, so the worker's
+    ``super().handle`` runs, and the line shows escaped on the terminal. The wait has a bound, so
+    a held lock fails the command instead of hanging it."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-offload",
+        r"""
+        import concurrent.futures, logging, sys
+
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+
+        class Offload(logging.StreamHandler):
+            def handle(self, record):
+                return pool.submit(super().handle, record).result(timeout=2)
+
+        handler = Offload(sys.stderr)
+        handler.setFormatter(logging.Formatter('E:%(message)s'))
+        logger = logging.getLogger('own-handle-offload')
+        logger.propagate = False
+        logger.handlers[:] = [handler]
+        try:
+            logger.warning(RAW)
+        finally:
+            pool.shutdown(wait=True)
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    expected = f"E:{cases.VISIBLE_FRAGMENT}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
