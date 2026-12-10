@@ -1421,3 +1421,47 @@ def test_terminal_own_handle_that_waits_on_another_thread_does_not_deadlock(
 
     expected = f"E:{cases.VISIBLE_FRAGMENT}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_console_deferral_own_handle_that_waits_on_another_thread_does_not_deadlock(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """The handler of the test above as a root handler beneath the TUI's console deferral, as
+    ``pivot run --tui`` wraps it before Textual starts: the worker's ``super().handle`` runs,
+    and the line shows escaped on the terminal."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "deferral-own-handle-offload",
+        r"""
+        import concurrent.futures, logging, sys
+        from pivot.cli import _run_common
+
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+
+        class Offload(logging.StreamHandler):
+            def handle(self, record):
+                return pool.submit(super().handle, record).result(timeout=2)
+
+        handler = Offload(sys.stderr)
+        handler.setFormatter(logging.Formatter('E:%(message)s'))
+        root_logger = logging.getLogger()
+        saved = root_logger.handlers[:]
+        root_logger.handlers[:] = [handler]
+        try:
+            with _run_common.defer_console_logging(hold_now=False):
+                logging.getLogger('deferral-offload').warning(RAW)
+        finally:
+            root_logger.handlers[:] = saved
+            pool.shutdown(wait=True)
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    expected = f"E:{cases.VISIBLE_FRAGMENT}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
