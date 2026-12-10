@@ -1050,3 +1050,50 @@ def test_every_config_reader_refuses_a_mapping_or_list_that_holds_itself(
     got = {reader: (proc.returncode, proc.stdout, proc.stderr) for reader, proc in procs.items()}
     assert got == dict.fromkeys(procs, (1, "", refusal)), got
     assert path.read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize("reader", ["scoped-config-list", "merged-config-list", "status"])
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("raw_config", "exit_status", "words"),
+    [
+        pytest.param("a: *{name}\n", 1, "found undefined alias", id="undefined-alias"),
+        pytest.param(
+            "x: &{name} 1\ny: &{name} 2\n", 0, "found duplicate anchor", id="duplicate-anchor"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "shown", "absent"),
+    [
+        pytest.param(name, shown, absent, id=case)
+        for case, name, shown, absent in config_file_cases.ANCHOR_NAMES_SHOWN
+    ],
+)
+def test_an_anchor_name_shows_escaped_once_in_every_reader(
+    tmp_path: pathlib.Path,
+    reader: str,
+    scope: str,
+    raw_config: str,
+    exit_status: int,
+    words: str,
+    name: str,
+    shown: str,
+    absent: tuple[str, ...],
+) -> None:
+    r"""An undefined alias (exit 1) and an anchor given twice (exit 0, one warning) show the
+    anchor's name once in a scoped `config list`, the merged one and `status`, in either config
+    file, by the config key rule with a control character escaped once: U+202E as `'a\u202eb'`,
+    the literal text `\u202e` as `'a\\u202eb'`, and neither shows the other's text or a raw
+    control character; a plain name, a quote and a URL show as before, the URL's password
+    hidden."""
+    text = raw_config.format(name=name).encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: text})
+
+    proc = helpers.run_pivot(root, home, *config_file_cases.config_readers(scope)[reader])
+
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == exit_status, output
+    assert proc.stderr.count(f"{words} {shown}") == 1, proc.stderr
+    assert [part for part in absent if part in output] == [], output
+    assert paths[scope].read_bytes() == text, "The read rewrote config"
