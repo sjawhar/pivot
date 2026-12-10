@@ -1397,12 +1397,12 @@ an `!!omap` ordered map, a list, a `!!pairs` value and each of its pairs, a set,
 value with its tag and text, so `1` and `1.0` differ, and so do a timestamp and a date, and an
 empty `!!pairs []` is not an empty list `[]`), never by its comments, spacing, quoting, flow or
 block style, or anchors and aliases.
-The writer keeps its default output and 80-column target width whenever that output reads back.
-If that output does not read back at all, the command retries once, writing each key that is
-itself a mapping or a list as an explicit key (`? <key>`, then `: <value>`). These keys can span
-lines and exceed YAML's 1,024-character limit for implicit keys. The command checks the retry's
-meaning before writing the file.
-When the text reads back with another meaning, or not at all even with explicit keys, such as an
+The writer keeps its default output and 80-column target width whenever that output reads back
+as the edited file. Otherwise the command retries once, writing each key that is itself a mapping
+or a list as an explicit key (`? <key>`, then `: <value>`). These keys can span lines, exceed
+YAML's 1,024-character limit for implicit keys, and keep a comment after the key inside its
+mapping. The command checks the retry's meaning before writing the file.
+When the retry also reads back with another meaning, or not at all, such as an
 alias used as a key of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined
 alias `k:`) or a `!!pairs` value, empty or not (which the writer writes as a list), the command
 exits 1 with `Error: Cannot write <file> without changing what it means; the file is unchanged`
