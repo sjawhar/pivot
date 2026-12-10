@@ -343,16 +343,20 @@ _CREATION_KEYS = frozenset(
 
 # The module objects Pivot's loaders created for an import (`note_created`), by `id`, until the
 # first execution of each publishes its claim (`execution`). Every fresh import calls its loader's
-# `create_module` right before `exec_module`. `importlib.reload`, a direct `exec_module` of an
-# existing object and an import by another loader before Pivot's recorder call no Pivot loader's
-# `create_module`, and no module body can change this record. An int key runs no code, a dead
-# object drops out by itself, and each read compares the object with `is`, so a reused id cannot
-# match.
+# `create_module` before `exec_module`, and the note lasts from creation until that first
+# execution, however long that is: the import system puts the object in `sys.modules` before
+# `exec_module`, `importlib.util.LazyLoader` runs `exec_module` only at the first attribute
+# access, and a caller that runs the body without Pivot's loader leaves the note in place until
+# then. Code that runs in a noted object in that window and leaves no key in its namespace is not
+# counted (`_shows_a_run`). `importlib.reload`, a direct `exec_module` of an existing object and
+# an import by another loader before Pivot's recorder call no Pivot loader's `create_module`, and
+# no module body can change this record. An int key runs no code, a dead object drops out by
+# itself, and each read compares the object with `is`, so a reused id cannot match.
 _created = weakref.WeakValueDictionary[int, types.ModuleType]()
 
 
 def note_created(module: types.ModuleType) -> None:
-    """Note that one of Pivot's loaders created `module` for the import about to execute it."""
+    """Note that one of Pivot's loaders created `module` for the import that executes it."""
     _created[id(module)] = module
 
 

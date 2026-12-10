@@ -572,6 +572,7 @@ def test_run_evidence_runs_no_code_of_a_namespace_key(
     assert key.ran == ["__hash__"], "planting the key hashes it"
     key.ran.clear()
     monkeypatch.setitem(sys.modules, helper.name, module)
+    assert loaded_source._created_for_import(module), "Pivot's loader noted the object it created"
 
     helper.execute(module)
 
@@ -619,6 +620,7 @@ def test_run_evidence_reads_one_view_of_a_namespace_another_write_changes(
     assert {"__builtins__", "VALUE"} <= set(namespace)
     monkeypatch.setitem(sys.modules, helper.name, module)
     added = _CreationKeysAddedWhileRead(namespace)
+    assert loaded_source._created_for_import(module), "Pivot's loader noted the object it created"
 
     source_races._profiled(added, functools.partial(helper.execute, module))
 

@@ -513,7 +513,7 @@ error.
 A run before Pivot saw the object counts as one: one whose bytes `_verified_source` accepted, or
 one Pivot cannot rule out when its loader starts on an object it has not seen run. The evidence is
 whether one of Pivot's loaders created this module object for the import it executes. Every fresh
-import calls its loader's `create_module` right before `exec_module` (the import system and
+import calls its loader's `create_module` before `exec_module` (the import system and
 `importlib.util.module_from_spec` both do), so `_ProjectSourceLoader` and `_RecordingLoader` note
 each object they create (`loaded_source.note_created`), and the claim of the object's first
 execution clears the note; a module body cannot change that record. `importlib.reload`, an
@@ -526,11 +526,13 @@ An object one of Pivot's loaders created shows a run only in its namespace. Modu
 the body adds the names it defines, so any other key shows a run, and a body that deletes
 `__builtins__` still leaves its own names. The rule reads the namespace's keys once, so a key
 another thread adds while it reads cannot hide an earlier run, and it counts a key that is no exact
-string (a `str` subclass included) as a run's without running that key's code. Code that runs in
-such an object between its creation and Pivot's first execution of it, and leaves no key there, is
-not counted: only a caller that holds the object in that window, as the import system does, can
-run code there. User code that gives a fresh module any other key before its first run causes a
-rerun, never a stale result.
+string (a `str` subclass included) as a run's without running that key's code. The note lasts from
+the object's creation until Pivot's first execution of it, however long that is: the import system
+puts the object in `sys.modules` before `exec_module`, `importlib.util.LazyLoader` runs
+`exec_module` only at the module's first attribute access, and a caller that runs the body without
+Pivot's loader leaves the note in place until then. Code that runs in a noted object in that window
+and leaves no key there is not counted. User code that gives a fresh module any other key before
+its first run causes a rerun, never a stale result.
 
 Workers check their own declared-file source state before reuse and after execution through the
 same readers (`worker._used_modules`). The coordinator sends required transient
