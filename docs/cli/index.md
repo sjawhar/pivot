@@ -1398,9 +1398,10 @@ value with its tag and text, so `1` and `1.0` differ, and so do a timestamp and 
 empty `!!pairs []` is not an empty list `[]`), never by its comments, spacing, quoting, flow or
 block style, or anchors and aliases.
 The writer keeps its default output and 80-column target width whenever that output reads back.
-If the output cannot be parsed, the command retries once with explicit mapping and list keys
-(`? <key>`, then `: <value>`). These keys can span lines and exceed YAML's 1,024-character limit
-for implicit keys. The command checks the retry's meaning before writing the file.
+If that output does not read back at all, the command retries once, writing each key that is
+itself a mapping or a list as an explicit key (`? <key>`, then `: <value>`). These keys can span
+lines and exceed YAML's 1,024-character limit for implicit keys. The command checks the retry's
+meaning before writing the file.
 When the text reads back with another meaning, or not at all even with explicit keys, such as an
 alias used as a key of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined
 alias `k:`) or a `!!pairs` value, empty or not (which the writer writes as a list), the command

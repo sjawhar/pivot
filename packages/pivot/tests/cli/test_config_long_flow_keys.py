@@ -28,7 +28,6 @@ _EDITS = [
 
 # Captured at 0edf9c16 with the installed CLI through helpers.run_pivot:
 # pivot config set cache.dir y [--global]; pivot config unset cache.dir [--global].
-# Keep the captured wrapping, including spaces before newlines, rather than widening all YAML.
 _CACHE_BYTES = {"set": b"cache:\n  dir: y\n", "unset": b""}
 _SHORT_KEY_BYTES = (
     b"k:\n  {field_000: 0, field_001: 1, field_002: 2, field_003: 3, field_004: 4}: kept\n"
@@ -127,8 +126,9 @@ def test_config_edit_keeps_the_base_bytes_of_a_short_flow_key(
     proc = helpers.run_pivot(root, home, "config", *edit, *scope_args)
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, output.format(scope=scope), "")
-    assert path.read_bytes() == _SHORT_KEY_BYTES + _CACHE_BYTES[edit[0]]
-    document = config_files.parse_yaml(path.read_bytes(), path, as_dict=True)
+    written = path.read_bytes()
+    assert written == _SHORT_KEY_BYTES + _CACHE_BYTES[edit[0]]
+    document = config_files.parse_yaml(written, path, as_dict=True)
     entries = document.pop("k")
     assert len(entries) == 1
     ((key, value),) = entries.items()
@@ -137,6 +137,7 @@ def test_config_edit_keeps_the_base_bytes_of_a_short_flow_key(
     assert document == expected_cache
 
 
+# Keep the captured wrapping, including spaces before newlines, rather than widening all YAML.
 @pytest.mark.parametrize(("scope", "scope_args"), _SCOPES)
 @pytest.mark.parametrize(("before_cache", "edit", "output", "expected_cache"), _EDITS)
 @pytest.mark.parametrize(
@@ -209,6 +210,7 @@ def test_config_edit_keeps_the_base_bytes_without_a_long_flow_key(
     proc = helpers.run_pivot(root, home, "config", *edit, *scope_args)
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, output.format(scope=scope), "")
-    assert path.read_bytes() == after + _CACHE_BYTES[edit[0]]
-    document = config_files.parse_yaml(path.read_bytes(), path, as_dict=True)
+    written = path.read_bytes()
+    assert written == after + _CACHE_BYTES[edit[0]]
+    document = config_files.parse_yaml(written, path, as_dict=True)
     assert document == expected | expected_cache

@@ -1572,7 +1572,7 @@ def _inventory_params() -> list[Any]:
         at_12 = {"local": _p3(builder(12))}
         for reader in _WRITERS:
             outcome, rest = _BASE_P3_N12_WRITES[reader]
-            params += [
+            params.append(
                 pytest.param(
                     at_12,
                     "local",
@@ -1581,8 +1581,8 @@ def _inventory_params() -> list[Any]:
                     _WHOLE_OUTCOME,
                     {"local": _BASE_P3_N12_KEYS[row] + rest},
                     id=f"p3-{row}-n12-local-{reader}",
-                ),
-            ]
+                )
+            )
     return params
 
 
@@ -1844,14 +1844,14 @@ def test_a_write_beside_keys_30_deep_hashes_each_once_and_keeps_what_they_mean(
     the text the base writes after them at n = 12: the keys keep what they mean and the write
     makes its own edit, in whatever text it writes the keys."""
     keys = _COUNTED_FILES[row][0](30)
-    paths = _helper_write_files(config_project, {"local": _p3(keys)})
+    _helper_write_files(config_project, {"local": _p3(keys)})
     outcome, rest = _BASE_P3_N12_WRITES[reader]
 
     got = _helper_run(reader, "local", config_project)
 
     assert key_hash_counter.repeats == [], key_hash_counter.repeats
     assert got == outcome, _helper_shown(got)
-    written = config_files.parse_yaml(paths["local"].read_text(), "src", as_dict=False)
+    written = _helper_parse_project_file(config_project)
     intended = config_files.parse_yaml(keys + rest, "src", as_dict=False)
     assert round_trip.same_meaning(written, intended), "The write changed what the file means"
 
