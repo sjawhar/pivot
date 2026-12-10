@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+import json
+import time
+from typing import TYPE_CHECKING, cast
+
+import pytest
+import ruamel.yaml.comments
+
+from pivot import config_files
+from tests import helpers
+from tests.cli import config_file_cases
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+
+
+# The first two immutable keys do not share a container: ruamel copies the outer mapping
+# at each use as a key. From k2 on, those copies share the keys inside k1.
+_KEY0 = "ordereddict({'flag': True})"
+_Z_KEY0 = f"ordereddict({{'z': 0, {_KEY0}: 1}})"
+_KEY1 = f"ordereddict({{{_KEY0}: 1, {_Z_KEY0}: 2}})"
+_Z_KEY1 = f"ordereddict({{'z': 0, {_KEY1}: 1}})"
+
+
+def _helper_doubling_keys(prefix: str, levels: int) -> str:
+    """The spec's mapping-key chain, with distinct anchor names for separate chains."""
+    return f"{prefix}0: &{prefix}0 {{flag: true}}\n" + "".join(
+        f"{prefix}{level}: &{prefix}{level} "
+        + f"{{? *{prefix}{level - 1} : 1, ? {{z: 0, ? *{prefix}{level - 1} : 1}} : 2}}\n"
+        for level in range(1, levels + 1)
+    )
+
+
+def _helper_key_rows(levels: int) -> list[tuple[str, str]]:
+    """The unchanged small keys and the abbreviated doubled keys of the spec's chain."""
+    return [
+        ("k0.flag", "True"),
+        (f"k1.{_KEY0}", "1"),
+        (f"k1.{_Z_KEY0}", "2"),
+        (f"k2.{_KEY1}", "1"),
+        (f"k2.{_Z_KEY1}", "2"),
+        *[
+            (f"k{level}.(a mapping)", str(value))
+            for level in range(3, levels + 1)
+            for value in (1, 2)
+        ],
+    ]
+
+
+def _helper_key_document(levels: int) -> dict[str, object]:
+    """Each doubled key keeps a separate JSON entry, without changing either small key."""
+    return {
+        "k0": {"flag": True},
+        "k1": {_KEY0: 1, _Z_KEY0: 2},
+        "k2": {_KEY1: 1, _Z_KEY1: 2},
+        **{f"k{level}": {"(a mapping)": 1, "(a mapping):1": 2} for level in range(3, levels + 1)},
+    }
+
+
+def _helper_plain_rows(rows: list[tuple[str, str]], scope: str = "<scope>") -> str:
+    """Rows sorted by their shown key, retaining file order when two keys show one text."""
+    return "".join(
+        f"{key} = {value} ({scope})\n" for key, value in sorted(rows, key=lambda row: row[0])
+    )
+
+
+def _helper_timed_read(
+    root: pathlib.Path, home: pathlib.Path, command: tuple[str, ...]
+) -> subprocess.CompletedProcess[str]:
+    """A CLI read with a hard deadline as well as the spec's ten-second pass limit."""
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, *command, timeout=30)
+    took = time.monotonic() - start
+    assert took < 10, f"{command} took {took:.1f} s"
+    return proc
+
+
+_KEYS_14 = (_helper_doubling_keys("k", 14) + "resources: {? *k14 : 7, ? *k13 : 8}\n").encode()
+_KEY_ROWS_14 = _helper_key_rows(14) + [
+    ("resources.(a mapping)", "7"),
+    ("resources.(a mapping)", "8"),
+]
+_KEY_DOCUMENT_14 = _helper_key_document(14) | {"resources": {"(a mapping)": 7, "(a mapping):1": 8}}
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("command", "stdout"),
+    [
+        pytest.param(("config", "list"), _helper_plain_rows(_KEY_ROWS_14), id="list-plain"),
+        pytest.param(
+            ("config", "list", "--json"),
+            json.dumps(_KEY_DOCUMENT_14, indent=2) + "\n",
+            id="list-json",
+        ),
+        pytest.param(
+            ("config", "get", "resources"),
+            "resources = {(a mapping): 7, (a mapping): 8} (<scope>)\n",
+            id="get-plain",
+        ),
+        pytest.param(
+            ("config", "get", "--json", "resources"),
+            '{"key": "resources", "value": {"(a mapping)": 7, "(a mapping):1": 8}, '
+            + '"source": "<scope>"}\n',
+            id="get-json",
+        ),
+    ],
+)
+def test_scoped_reads_show_doubled_keys_in_place_without_losing_collisions(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
+) -> None:
+    """Row 1: only doubled keys abbreviate, not the resource mapping that holds them."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _KEYS_14})
+
+    proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
+
+    assert len(proc.stdout.encode()) + len(proc.stderr.encode()) < 10_000
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        stdout.replace("<scope>", scope),
+        "",
+    )
+    assert paths[scope].read_bytes() == _KEYS_14, "The read rewrote config"
+
+
+_KEYS_30 = (_helper_doubling_keys("k", 30) + "resources: {? *k30 : 1}\n").encode()
+_RESOURCE_KEY_REFUSAL = (
+    "Error: Invalid config resources in <file>: (a mapping); "
+    + "expected Input should be a valid string\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("command", "returncode", "stdout", "stderr"),
+    [
+        pytest.param(("config", "list"), 1, "", _RESOURCE_KEY_REFUSAL, id="list-plain"),
+        pytest.param(("config", "list", "--json"), 1, "", _RESOURCE_KEY_REFUSAL, id="list-json"),
+        pytest.param(
+            ("config", "get", "cache.dir"),
+            0,
+            "cache.dir = .pivot/cache (default)\n",
+            "",
+            id="get-cache-plain",
+        ),
+        pytest.param(
+            ("config", "get", "--json", "cache.dir"),
+            0,
+            '{"key": "cache.dir", "value": ".pivot/cache", "source": "default"}\n',
+            "",
+            id="get-cache-json",
+        ),
+        pytest.param(
+            ("config", "get", "resources"),
+            0,
+            "resources = {(a mapping): 1} (local)\n",
+            "",
+            id="get-resources-plain",
+        ),
+        pytest.param(
+            ("config", "get", "--json", "resources"),
+            0,
+            '{"key": "resources", "value": {"(a mapping)": 1}, "source": "local"}\n',
+            "",
+            id="get-resources-json",
+        ),
+        pytest.param(("status",), 1, "", _RESOURCE_KEY_REFUSAL, id="status"),
+    ],
+)
+def test_merged_reads_compare_separate_doubled_keys_and_refuse_by_kind_within_ten_seconds(
+    tmp_path: pathlib.Path,
+    command: tuple[str, ...],
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> None:
+    """Row 2: equal keys from separate files merge and locate their local refusal in time."""
+    files = {"global": _KEYS_30, "local": _KEYS_30}
+    root, home, paths = helpers.git_project_with_config(tmp_path, files)
+
+    proc = _helper_timed_read(root, home, command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        returncode,
+        stdout,
+        stderr.replace("<file>", str(paths["local"])),
+    )
+    assert {scope: paths[scope].read_bytes() for scope in files} == files, "The read rewrote config"
+
+
+_SEPARATE_CHAINS_30 = _helper_doubling_keys("a", 30) + _helper_doubling_keys("b", 30)
+_DUPLICATE_KEYS_30 = (
+    _SEPARATE_CHAINS_30 + "foo:\n  ? *a30\n  : first\n  ? *b30\n  : second\n"
+).encode()
+# An alias key's line is its anchor's, not the line where the alias is used.
+_DUPLICATE_WORDS = "duplicate key (a mapping) at lines 31 and 62\n"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(("config", "list"), id="plain"),
+        pytest.param(("config", "list", "--json"), id="json"),
+    ],
+)
+def test_equal_doubled_keys_from_separate_chains_are_still_duplicates_within_ten_seconds(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
+) -> None:
+    """Row 3: bounded comparison cannot turn two equal, separately built keys into two entries."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _DUPLICATE_KEYS_30})
+
+    proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        1,
+        "",
+        f"Error: Invalid YAML in {paths[scope]}: {_DUPLICATE_WORDS}",
+    )
+    assert paths[scope].read_bytes() == _DUPLICATE_KEYS_30, "The read rewrote config"
+
+
+def test_import_refuses_equal_doubled_keys_from_separate_chains_within_ten_seconds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Row 3: import also refuses duplicates while reading the source repository's config."""
+    root, home = helpers.git_project(tmp_path)
+    source_parent = tmp_path / "source"
+    source_parent.mkdir()
+    source, source_home, paths = helpers.git_project_with_config(
+        source_parent, {"local": _DUPLICATE_KEYS_30}
+    )
+    for command in (
+        ("git", "config", "uploadArchive.allowUnreachable", "true"),
+        ("git", "add", "-f", ".pivot/config.yaml"),
+        ("git", "commit", "-q", "-m", "source"),
+    ):
+        helpers.ok(helpers.run_cli(source, source_home, *command, timeout=30))
+
+    proc = _helper_timed_read(root, home, ("import", str(source), "some/path", "--rev", "HEAD"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        1,
+        "",
+        f"Error: Invalid YAML in remote config: {_DUPLICATE_WORDS}",
+    )
+    assert paths["local"].read_bytes() == _DUPLICATE_KEYS_30, "Import rewrote source config"
+    assert not (root / "some" / "path.pvt").exists(), "A refused import wrote an artifact"
+
+
+# -1 and -2 have the same Python hash. The keys' long equal part precedes the differing
+# scalar, so both the duplicate check and ruamel's actual insertion must compare that part.
+_UNEQUAL_COLLIDING_KEYS_30 = (
+    _SEPARATE_CHAINS_30
+    + "resources:\n  ? {? *a30 : 1, last: -1}\n  : 7\n"
+    + "  ? {? *b30 : 1, last: -2}\n  : 8\n"
+).encode()
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_unequal_same_hash_doubled_keys_both_insert_within_ten_seconds(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """Row 3's insertion edge: unequal colliding keys survive both comparisons in file order."""
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: _UNEQUAL_COLLIDING_KEYS_30}
+    )
+
+    proc = _helper_timed_read(root, home, ("config", "get", f"--{scope}", "--json", "resources"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        '{"key": "resources", "value": {"(a mapping)": 7, "(a mapping):1": 8}, '
+        + f'"source": "{scope}"}}\n',
+        "",
+    )
+    assert paths[scope].read_bytes() == _UNEQUAL_COLLIDING_KEYS_30, "The read rewrote config"
+
+
+_DOUBLED_MAPPING_VALUE_40 = config_file_cases.mappings_doubled(40).encode()
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("raw_config", "format_args", "stdout"),
+    [
+        pytest.param(
+            config_file_cases.DOUBLING_CHAIN_UNDER_FOO,
+            (),
+            "cache.dir = /tmp/c (<scope>)\nfoo = a list (<scope>)\n",
+            id="row4-list-plain",
+        ),
+        pytest.param(
+            config_file_cases.DOUBLING_CHAIN_UNDER_FOO,
+            ("--json",),
+            '{\n  "cache": {\n    "dir": "/tmp/c"\n  },\n  "foo": "a list"\n}\n',
+            id="row4-list-json",
+        ),
+        pytest.param(
+            _DOUBLED_MAPPING_VALUE_40,
+            (),
+            "foo = a mapping (<scope>)\n",
+            id="row4b-mapping-plain",
+        ),
+        pytest.param(
+            _DOUBLED_MAPPING_VALUE_40,
+            ("--json",),
+            '{\n  "foo": "a mapping"\n}\n',
+            id="row4b-mapping-json",
+        ),
+    ],
+)
+def test_scoped_listing_shows_doubled_values_by_kind_within_ten_seconds(
+    tmp_path: pathlib.Path,
+    scope: str,
+    raw_config: bytes,
+    format_args: tuple[str, ...],
+    stdout: str,
+) -> None:
+    """Rows 4 and 4b: the whole doubled value abbreviates before flattening or JSON encoding."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("command", "stdout"),
+    [
+        pytest.param(
+            ("config", "get", "<scope>", "cache.dir"),
+            "cache.dir = a list (<scope>)\n",
+            id="scoped-plain",
+        ),
+        pytest.param(
+            ("config", "get", "<scope>", "--json", "cache.dir"),
+            '{"key": "cache.dir", "value": "a list", "source": "<scope>"}\n',
+            id="scoped-json",
+        ),
+        pytest.param(
+            ("config", "get", "cache.dir"),
+            "cache.dir = a list (<scope>)\n",
+            id="merged-plain",
+        ),
+        pytest.param(
+            ("config", "get", "--json", "cache.dir"),
+            '{"key": "cache.dir", "value": "a list", "source": "<scope>"}\n',
+            id="merged-json",
+        ),
+    ],
+)
+def test_get_shows_a_doubled_cache_dir_by_kind_within_ten_seconds(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
+) -> None:
+    """Row 4c and merged get: both value renderers abbreviate the stored doubled list."""
+    raw_config = config_file_cases.DOUBLING_CHAIN_AT_CACHE_DIR
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
+
+    proc = _helper_timed_read(root, home, scoped_command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+_REMOTE_KEY_30 = (
+    _helper_doubling_keys("k", 30)
+    + "remotes:\n  origin: s3://good/origin\n  ? *k30\n  : s3://good/doubled\n"
+).encode()
+# Remote rows retain their entry order, rather than sorting the masked name before origin.
+_REMOTE_PLAIN_30 = _helper_plain_rows(_helper_key_rows(30)) + (
+    "remotes.origin = s3://good/origin (<scope>)\n"
+    + "remotes.***:2 = s3://good/doubled (<scope>)\n"
+)
+_REMOTE_DOCUMENT_30 = _helper_key_document(30) | {
+    "remotes": {"origin": "s3://good/origin", "***:2": "s3://good/doubled"}
+}
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("format_args", "stdout"),
+    [
+        pytest.param((), _REMOTE_PLAIN_30, id="plain"),
+        pytest.param(("--json",), json.dumps(_REMOTE_DOCUMENT_30, indent=2) + "\n", id="json"),
+    ],
+)
+def test_scoped_listing_masks_a_doubled_remote_key_without_expanding_it(
+    tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...], stdout: str
+) -> None:
+    """Row 5: a remote key keeps its position-numbered mask, not the ordinary key placeholder."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _REMOTE_KEY_30})
+
+    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
+    assert paths[scope].read_bytes() == _REMOTE_KEY_30, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_remote_list_keeps_the_base_refusal_type_for_a_doubled_remote_key(
+    tmp_path: pathlib.Path, scope: str
+) -> None:
+    """Row 5: the model still refuses the real CommentedKeyMap, without rendering its contents."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _REMOTE_KEY_30})
+
+    proc = _helper_timed_read(root, home, ("remote", "list"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        1,
+        "",
+        f"Error: Invalid config remotes in {paths[scope]}: a value of type CommentedKeyMap; "
+        + "expected Input should be a valid string\n",
+    )
+    assert paths[scope].read_bytes() == _REMOTE_KEY_30, "The read rewrote config"
+
+
+def _helper_parsed_key(entries: str) -> ruamel.yaml.comments.CommentedKeyMap:
+    """A real immutable key holding a small doubled chain and the supplied outer entries."""
+    document = config_files.parse_yaml(
+        _helper_doubling_keys("k", 3) + f"key: {{? {{{entries}}} : 1}}\n", "src", as_dict=False
+    )
+    return cast("ruamel.yaml.comments.CommentedKeyMap", next(iter(document["key"])))
+
+
+@pytest.mark.parametrize(
+    ("left_entries", "right_entries", "equal", "same_hash"),
+    [
+        pytest.param("? *k3 : 1, last: -1", "? *k3 : 1, last: -1", True, True, id="equal"),
+        pytest.param(
+            "? *k3 : 1, last: -1", "? *k3 : 1, last: -2", False, True, id="hash-collision"
+        ),
+        pytest.param("? *k3 : 1, last: -1", "last: -1, ? *k3 : 1", True, False, id="entry-order"),
+    ],
+)
+def test_parsed_doubled_keys_preserve_ruamel_equality_and_hash_behavior(
+    left_entries: str, right_entries: str, equal: bool, same_hash: bool
+) -> None:
+    """Small equality controls use actual keys, including ruamel's order-dependent hash."""
+    left = _helper_parsed_key(left_entries)
+    right = _helper_parsed_key(right_entries)
+    native_left = ruamel.yaml.comments.CommentedKeyMap(left)
+    native_right = ruamel.yaml.comments.CommentedKeyMap(right)
+
+    assert left is not right
+    assert (native_left == native_right) is equal
+    assert (left == right) is equal
+    assert (right == left) is equal
+    assert (left != right) is not equal
+    assert (left == native_right) is equal
+    assert (native_left == right) is equal
+    assert (hash(left) == hash(right)) is same_hash
+    assert hash(left) == hash(native_left)
+    assert hash(right) == hash(native_right)
+
+
+def test_doubled_keys_with_reordered_entries_keep_both_insertion_positions() -> None:
+    """Order changes ruamel's hash, so equal mappings written in two orders stay two keys."""
+    document = config_files.parse_yaml(
+        _helper_doubling_keys("k", 3)
+        + "keys:\n  ? {? *k3 : 1, last: -1}\n  : first\n"
+        + "  ? {last: -1, ? *k3 : 1}\n  : second\n",
+        "src",
+        as_dict=False,
+    )
+    keys = list(document["keys"])
+
+    assert len(keys) == 2
+    assert list(document["keys"].values()) == ["first", "second"]
+    assert list(keys[0].values()) == [1, -1]
+    assert list(keys[1].values()) == [-1, 1]
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("raw_config", "rows", "document", "resource_text", "cache_text", "refusal"),
+    [
+        pytest.param(
+            b"resources:\n  ? [a, b]\n  : 1\ncache: {dir: /tmp/c}\n",
+            "cache.dir = /tmp/c (<scope>)\nresources.('a', 'b') = 1 (<scope>)\n",
+            {"resources": {"('a', 'b')": 1}, "cache": {"dir": "/tmp/c"}},
+            "{('a', 'b'): 1}",
+            "/tmp/c",
+            "Error: Invalid config resources in <file>: ('a', 'b'); "
+            + "expected Input should be a valid string\n",
+            id="ordinary-list-key",
+        ),
+        pytest.param(
+            b"cache: {dir: [one, two]}\nresources: {cpu: 2}\n",
+            "cache.dir = one, two (<scope>)\nresources.cpu = 2 (<scope>)\n",
+            {"cache": {"dir": ["one", "two"]}, "resources": {"cpu": 2}},
+            "{'cpu': 2}",
+            "one, two",
+            "Error: Invalid config cache.dir in <file>: ['one', 'two']; "
+            + "expected Input should be a valid string\n",
+            id="scalar-keys",
+        ),
+    ],
+)
+def test_small_non_doubled_controls_keep_existing_command_bytes(
+    tmp_path: pathlib.Path,
+    scope: str,
+    raw_config: bytes,
+    rows: str,
+    document: dict[str, object],
+    resource_text: str,
+    cache_text: str,
+    refusal: str,
+) -> None:
+    """Row 6: ordinary keys and values retain their text in every Design-table command."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    resource_json = json.dumps(
+        {"key": "resources", "value": document["resources"], "source": scope}
+    )
+    cache = cast("dict[str, object]", document["cache"])
+    cache_json = json.dumps({"key": "cache.dir", "value": cache["dir"], "source": scope})
+    expected = {
+        ("config", "list", f"--{scope}"): (0, rows.replace("<scope>", scope), ""),
+        ("config", "list", f"--{scope}", "--json"): (0, json.dumps(document, indent=2) + "\n", ""),
+        ("config", "get", f"--{scope}", "resources"): (
+            0,
+            f"resources = {resource_text} ({scope})\n",
+            "",
+        ),
+        ("config", "get", f"--{scope}", "--json", "resources"): (0, resource_json + "\n", ""),
+        ("config", "get", "resources"): (0, f"resources = {resource_text} ({scope})\n", ""),
+        ("config", "get", "--json", "resources"): (0, resource_json + "\n", ""),
+        ("config", "get", f"--{scope}", "cache.dir"): (
+            0,
+            f"cache.dir = {cache_text} ({scope})\n",
+            "",
+        ),
+        ("config", "get", f"--{scope}", "--json", "cache.dir"): (0, cache_json + "\n", ""),
+        ("config", "get", "cache.dir"): (0, f"cache.dir = {cache_text} ({scope})\n", ""),
+        ("config", "get", "--json", "cache.dir"): (0, cache_json + "\n", ""),
+        ("config", "list"): (1, "", refusal.replace("<file>", str(paths[scope]))),
+        ("config", "list", "--json"): (1, "", refusal.replace("<file>", str(paths[scope]))),
+        ("status",): (1, "", refusal.replace("<file>", str(paths[scope]))),
+        ("remote", "list"): (1, "", refusal.replace("<file>", str(paths[scope]))),
+    }
+
+    for command, outcome in expected.items():
+        proc = helpers.run_pivot(root, home, *command, timeout=30)
+        assert (proc.returncode, proc.stdout, proc.stderr) == outcome, command
+
+    assert paths[scope].read_bytes() == raw_config, "The reads rewrote config"
