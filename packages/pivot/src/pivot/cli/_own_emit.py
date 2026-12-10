@@ -102,16 +102,15 @@ def note_write_failed(handler: logging.Handler) -> None:
         call["failed"] = True
 
 
-def _mark_written(
-    handler: logging.Handler, call: _WriteCall, listeners: tuple[WriteListener, ...]
-) -> None:
+def _mark_written(call: _WriteCall, listeners: tuple[WriteListener, ...]) -> None:
     """Have each listener mark printed the key its filter noted in ``call``, unless the call's
     write failed. Inside an open collecting call of the handler the write is that call's final
     write, after the handle_record call, so its collector marks the keys once the write has gone
-    through."""
+    through. The caller holds the handler's lock, which orders this read of the collecting call
+    against _emit_collected ending it."""
     if call["failed"]:
         return
-    outer = collection_for(handler)
+    outer = collection_for(call["handler"])
     for listener in listeners:
         if (key := call["passed"].get(listener)) is None:
             continue
@@ -123,8 +122,9 @@ def _mark_written(
 
 @contextlib.contextmanager
 def hidden_write_call() -> Generator[None]:
-    """Hide the handle_record call open in this context, so that a route's call of a handle made
-    inside notes only into the slot that its own handle_record call opens."""
+    """Hide the handle_record call open in this context, so that a nested call's notes and failed
+    writes stay out of that outer call's slot. _HoldWhileTuiRuns.handle_with hides it around the
+    handle it wraps, and _dispatch_handle around a route's call."""
     token = _write_call.set(None)
     try:
         yield
@@ -479,41 +479,44 @@ def _emit_collected(
 ) -> None:
     """Run emit or an own handle with collection, then apply the deferred-sink error rules.
 
-    ``swapped`` holds the stand-in the caller entered; it is undone before finishing, including
-    on a failed call. The final write and its flush hold the handler's lock, as emit's own write
-    does, and so do the marks that handle_record handed to the collector, which run once the
-    write has gone through. A failed final write or flush goes to handleError; RecursionError
-    propagates. When the call already raised, preserve that error and suppress any Exception
-    from handleError instead.
+    ``swapped`` holds the stand-in the caller entered. Once the call has returned or raised, one
+    hold of the handler's lock puts the stand-in back, ends the call, makes the final write and
+    its flush, and runs the marks that handle_record handed to the collector once the write has
+    gone through. A failed restore still ends the call and finishes, then propagates. A failed
+    final write or flush goes to handleError; RecursionError propagates. When the call already
+    raised, preserve that error and suppress any Exception from handleError instead.
     """
     call_failed = False
     try:
-        with swapped:
-            token = _active_collectors.set((*_active_collectors.get(), collector))
-            try:
-                call(record)
-            except BaseException:
-                call_failed = True
-                raise
-            finally:
-                _active_collectors.reset(token)
+        token = _active_collectors.set((*_active_collectors.get(), collector))
+        try:
+            call(record)
+        except BaseException:
+            call_failed = True
+            raise
+        finally:
+            _active_collectors.reset(token)
     finally:
         handler.acquire()
         try:
-            # From now on, a write from a context copied during the call goes on to the stream.
-            # A handle_record call in such a context holds this lock from its emit to its marks,
-            # so it hands them to this collector before the final write, or writes and marks
-            # after it.
-            collector.in_call = False
-            collector.finish()
-        except RecursionError:
-            raise
-        except Exception:
-            if call_failed:
-                with contextlib.suppress(Exception):
-                    handler.handleError(record)
-            else:
-                handler.handleError(record)
+            # A handle_record call in a context copied during the call holds this lock from its
+            # emit to its marks, so it finds the stand-in and the open call together: it collects
+            # and hands its marks to this collector before the final write, or writes escaped to
+            # the stream and marks after it.
+            try:
+                swapped.close()
+            finally:
+                collector.in_call = False
+                try:
+                    collector.finish()
+                except RecursionError:
+                    raise
+                except Exception:
+                    if call_failed:
+                        with contextlib.suppress(Exception):
+                            handler.handleError(record)
+                    else:
+                        handler.handleError(record)
         finally:
             handler.release()
 
@@ -535,10 +538,10 @@ def _collect_call(
     and a stream property run there, as native emit and setStream run stream code under it.
     The call itself then runs as its route runs it: an emit under the lock that handle_record
     holds, a whole handle with none, so calls of one handler can overlap, each with its own
-    collection. Putting a stand-in attribute back and the final write take the lock again. The
-    stack that holds the stand-in spans the set-up and the call, so an error between them still
-    undoes it. The call is counted for the TUI's takeover to wait on. A call that two immutable
-    classes decline runs unchanged.
+    collection. Once the call has returned or raised, one hold of the lock puts the stand-in
+    back and makes the final write. The stack that holds the stand-in spans the set-up and the
+    call, so an error between them still undoes it. The call is counted for the TUI's takeover
+    to wait on. A call that two immutable classes decline runs unchanged.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
@@ -628,7 +631,7 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
             try:
                 _collect_call(self, record, self.emit, whole_handle=False)
                 if call is not None:
-                    _mark_written(self, call, listeners)
+                    _mark_written(call, listeners)
             finally:
                 self.release()
         return accepted
