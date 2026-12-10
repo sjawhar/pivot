@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import shutil
+import stat
 from typing import TYPE_CHECKING, cast
 
 from pivot import cli, project, types
 from pivot.remote import sync as transfer
+from pivot.storage import cache, track
 from tests import helpers
 from tests.cli import map_removal_project
 
@@ -273,6 +275,39 @@ def test_get_skip_existing_without_force(
     assert result.exit_code == 0, result.output
     assert "Skipped" in result.output
     assert output_path.read_text() == "existing"
+
+
+_TOOL_CONTENT = "#!/bin/sh\necho hi\n"
+
+
+def test_get_rev_from_git_content_gives_the_recorded_bit(
+    runner: click.testing.CliRunner, git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    """`pivot get --rev` of a tracked file `pivot track` recorded executable, whose object the
+    cache no longer holds, writes the file from git's content at that revision with the bit its
+    .pvt there records. Git holds the file non-executable, so the bit comes from the .pvt."""
+    repo_path, commit = git_repo
+    (repo_path / ".pivot").mkdir()
+    monkeypatch.chdir(repo_path)
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    tool = repo_path / "tool.sh"
+    tool.write_text(_TOOL_CONTENT)
+    tool.chmod(0o755)
+    tracking = runner.invoke(cli.cli, ["track", "tool.sh"])
+    assert tracking.exit_code == 0, tracking.output
+    tool.chmod(0o644)
+    sha = commit("track tool.sh, and commit its bytes")
+    pvt_data = track.read_pvt_file(track.get_pvt_path(tool))
+    assert pvt_data is not None
+    cache.get_cache_path(repo_path / ".pivot" / "cache" / "files", pvt_data["hash"]).unlink()
+    tool.unlink()
+
+    result = runner.invoke(cli.cli, ["get", "--rev", sha[:7], "tool.sh"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Restored: {tool} (from git)" in result.output.splitlines(), result.output
+    assert tool.read_text() == _TOOL_CONTENT
+    assert tool.stat().st_mode & stat.S_IXUSR, "the file has the bit its .pvt records"
 
 
 # =============================================================================

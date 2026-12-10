@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, TypedDict
 import pydantic
 import pygtrie
 import pytest
+import yaml
 
 from pivot import (
     StageParams,
@@ -593,6 +594,67 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull_only_beside_pullab
         assert "recovery" not in result, result
 
 
+def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_new_reason(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A lock Pivot 0.14.0 wrote, which records its output by its hash alone, whose output is in
+    neither the workspace nor the cache. Its code, params and outputs match, so the lock's own
+    reason decides: the stage runs, which writes the output, and `pivot pull` is no recovery."""
+    state_dir = tmp_path / ".pivot"
+    store = _store(tmp_path)
+    table = _output_ref("s", "table", ArtifactTag.DATA)
+    path = store.resolve_display_path(table)
+    path.parent.mkdir(parents=True)
+    path.write_text("value: 1\n")
+    output_hash, _ = cache.hash_file(path)
+    path.unlink()
+    manifest = {"self:summarize": "abc123"}
+    stage_lock = lock.StageLock("s", lock.get_stages_dir(state_dir))
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 3,
+                "code_manifest": manifest,
+                "params": {},
+                "deps": [],
+                "outs": [
+                    {
+                        "key": "table",
+                        "hash": output_hash,
+                        "path": executor.worker.lock_output_paths([table], store, tmp_path)[
+                            table.identity
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+
+    result = explain.get_stage_explanation(
+        stage_name="s",
+        fingerprint=manifest,
+        deps={},
+        outs=[table],
+        params_instance=None,
+        overrides=None,
+        state_dir=state_dir,
+        store=store,
+        lock_data=_lock(state_dir, "s"),
+    )
+
+    assert result == StageExplanation(
+        stage_name="s",
+        will_run=True,
+        is_forced=False,
+        reason="Lock written before Pivot recorded executable bits",
+        code_changes=[],
+        param_changes=[],
+        dep_changes=[],
+        upstream_stale=[],
+    )
+
+
 def test_get_stage_explanation_code_changed(tmp_path: pathlib.Path) -> None:
     """Returns detailed code changes when code differs."""
     state_dir = tmp_path / ".pivot"
@@ -1041,6 +1103,48 @@ def test_producer_output_hashes_reports_an_edited_committed_listing_the_cache_ca
     assert "its bytes hash to" in unreadable[produced["file_identity"]]
 
 
+@pytest.mark.parametrize(
+    ("mode", "isexec"),
+    [pytest.param(0o755, True, id="executable"), pytest.param(0o644, False, id="not-executable")],
+)
+def test_producer_output_hashes_carries_a_members_bit(
+    mock_discovery: compose.Pipeline, mode: int, isexec: bool
+) -> None:
+    """The record of one file of a directory output that a consumer reads (an explicit member
+    handle, as each instance of a mapped stage reads its item) carries the executable bit the
+    producer's listing records for that file, beside its hash: a change of that bit alone is a
+    change of the consumer's input. The producer's lock and listing are written as a run writes
+    them, from the directory hashed on disk."""
+    root = mock_discovery.root
+    with compose.Pipeline("test", root=root) as pipeline:
+        _one_file_consumer(_directory_producer()["sub/b.txt"])
+    all_stages = pipeline.snapshot()
+    (dep,) = all_stages["test/_one_file_consumer"]["deps"].values()
+    assert dep.directory is not None, "the consumer reads one file of the directory output"
+    produced = root / "produced"
+    (produced / "sub").mkdir(parents=True)
+    (produced / "a.txt").write_text("alpha")
+    (produced / "sub" / "b.txt").write_text("beta")
+    (produced / "sub" / "b.txt").chmod(mode)
+    hashed = cache.hash_directory(produced)
+    state_dir = config.get_state_dir()
+    stages_dirs = {name: explain.stages_dir(info, state_dir) for name, info in all_stages.items()}
+    lock.StageLock("test/_directory_producer", stages_dirs["test/_directory_producer"]).write(
+        LockData(
+            code_manifest={},
+            params={},
+            dep_hashes={},
+            output_hashes={dep.directory: hashed["record"]},
+        ),
+        hashed_dirs={hashed["record"]["hash"]: hashed},
+    )
+    locks = explain.read_locks(all_stages, all_stages, state_dir, None)
+
+    hashes = explain.producer_output_hashes(locks, [dep], stages_dirs, None)
+
+    assert hashes[dep.identity] == {"hash": _BETA_HASH, "isexec": isexec}
+
+
 # Removed: annotation-style pipeline re-registration is not part of the compositional API.
 
 
@@ -1088,13 +1192,17 @@ def _discover_corpus(root: pathlib.Path) -> _TrackedCorpus:
     )
 
 
-def _track_corpus(root: pathlib.Path, runner: click.testing.CliRunner) -> _TrackedCorpus:
-    """``pivot track corpus`` over a.csv and sub/b.csv, then delete the directory, as a fresh
-    clone has it before ``pivot pull``: only a listing can give a member's hash."""
+def _track_corpus(
+    root: pathlib.Path, runner: click.testing.CliRunner, *, b_mode: int = 0o644
+) -> _TrackedCorpus:
+    """``pivot track corpus`` over a.csv and sub/b.csv (with mode ``b_mode``), then delete the
+    directory, as a fresh clone has it before ``pivot pull``: only a listing can give a member's
+    hash."""
     corpus = root / "corpus"
     (corpus / "sub").mkdir(parents=True)
     (corpus / "a.csv").write_bytes(b"a\n1\n")
     (corpus / "sub" / "b.csv").write_bytes(b"b\n2\n")
+    (corpus / "sub" / "b.csv").chmod(b_mode)
     result = runner.invoke(cli.cli, ["track", "corpus"])
     assert result.exit_code == 0, result.output
     shutil.rmtree(corpus)
@@ -1128,6 +1236,24 @@ def test_find_tracked_hash_reads_a_member_from_the_committed_listing(
     )
 
     assert result == {"hash": _B_CSV_HASH}
+
+
+@pytest.mark.parametrize(
+    ("mode", "isexec"),
+    [pytest.param(0o755, True, id="executable"), pytest.param(0o644, False, id="not-executable")],
+)
+def test_find_tracked_hash_carries_a_members_bit(
+    mock_discovery: compose.Pipeline, runner: click.testing.CliRunner, mode: int, isexec: bool
+) -> None:
+    """A member's record from a tracked directory's listing carries the executable bit the
+    listing records for it, beside its hash, as the record of the file a stage reads."""
+    tracked = _track_corpus(mock_discovery.root, runner, b_mode=mode)
+
+    result = explain.find_tracked_hash(
+        tracked["corpus"] / "sub" / "b.csv", tracked["tracked_files"], tracked["tracked_trie"], None
+    )
+
+    assert result == {"hash": _B_CSV_HASH, "isexec": isexec}
 
 
 def test_find_tracked_hash_reads_a_member_from_the_cache_without_a_committed_listing(

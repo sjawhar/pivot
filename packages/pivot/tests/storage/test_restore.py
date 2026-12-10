@@ -181,7 +181,8 @@ def _get_while_checkout_restores(
 
 
 def test_parse_lock_data_from_bytes_valid() -> None:
-    """Parses valid lock file content."""
+    """Parses valid lock file content: each file entry as written, its executable bit
+    included."""
     content = b"""
 schema_version: 3
 code_manifest:
@@ -192,16 +193,18 @@ deps:
   - producer: source
     key: data.csv
     hash: de4560000000000f
+    isexec: false
 outs:
   - key: null
     hash: 0789000000000000
+    isexec: true
 """
     result = restore._parse_lock_data_from_bytes(content)
 
     assert result is not None
     assert result.listings == {}
     out_entry = cast("dict[str, object]", cast("object", result.data["outs"][0]))
-    assert out_entry == {"key": None, "hash": "0789000000000000"}
+    assert out_entry == {"key": None, "hash": "0789000000000000", "isexec": True}
 
 
 def test_parse_lock_data_from_bytes_invalid() -> None:

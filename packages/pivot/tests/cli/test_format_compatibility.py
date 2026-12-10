@@ -20,7 +20,7 @@ import sys
 import pytest
 import yaml
 
-from tests import installed_dists
+from tests import helpers, installed_dists
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 _REPO = pathlib.Path(__file__).resolve().parents[4]
@@ -76,6 +76,8 @@ with Pipeline("p") as pipeline:
 
 _TREE = pathlib.Path("data/p/copy/tree.dat")
 _PARTS = pathlib.Path("data/p/split/parts")
+# The reason a stage runs whose lock records a single file without its executable bit
+_NO_BITS = "Lock written before Pivot recorded executable bits"
 
 
 def _env() -> dict[str, str]:
@@ -261,36 +263,43 @@ def test_docs_say_every_old_lock_is_read_as_missing(tmp_path: pathlib.Path):
 
 
 # =============================================================================
-# An older pivot's run-cache entry restores after an upgrade
+# An older pivot's run-cache entry never restores after an upgrade
 # =============================================================================
 
+_STAGES = ("p/copy", "p/split", "p/count", "p/upper")
 
-def test_a_run_cache_entry_an_older_pivot_filed_restores_after_an_upgrade(tmp_path: pathlib.Path):
-    """Pivot 0.5.10 files a run-cache entry under the key without this pivot's directory marker,
-    listing a directory output's files inline. After an upgrade, an input put back to a value the
-    old pivot ran restores that stage from the old entry instead of running it."""
+
+def test_a_run_cache_entry_an_older_pivot_filed_never_restores_after_an_upgrade(
+    tmp_path: pathlib.Path,
+):
+    """Pivot 0.5.10 files a run-cache entry for each input of p/split. After an upgrade, the
+    input is put back to a value the old pivot ran and made executable (0755): this pivot reads
+    no entry an older pivot filed, so its first `pivot repro` runs p/split, and the next one
+    finds every stage cached."""
     old = _released("0.5.10")
     root = _project(tmp_path / "src", tuple(old))
     raw = root / "data/raw/t.csv"
     first_raw = raw.read_text()
     _ok(_run(root, *old, "repro"))
-    first_parts = {path.name: path.read_bytes() for path in (root / _PARTS).iterdir()}
     raw.write_text("a\n1\n20\n3\n4\n")
     _ok(_run(root, *old, "repro"))
     raw.write_text(first_raw)
+    raw.chmod(0o755)
 
-    repro = _run(root, _PIVOT, "repro", "--jsonl")
+    first = _run(root, _PIVOT, "repro", "--jsonl")
+    verified = _run(root, _PIVOT, "verify")
+    second = _run(root, _PIVOT, "repro", "--jsonl")
 
-    assert repro.returncode == 0, repro.stdout + repro.stderr
-    events = [json.loads(line) for line in repro.stdout.splitlines()]
-    split = next(e for e in events if e["type"] == "stage_complete" and e["stage"] == "p/split")
-    assert (split["status"], split["reason"]) == ("cached", "unchanged (run cache)"), split
-    assert {path.name: path.read_bytes() for path in (root / _PARTS).iterdir()} == first_parts
-    assert "Verification passed" in _ok(_run(root, _PIVOT, "verify"))
+    assert first.returncode == 0, first.stdout + first.stderr
+    split = helpers.completed_stages(first.stdout)["p/split"]
+    assert split["status"] == "ran", split
+    assert "Verification passed" in _ok(verified)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert helpers.stage_statuses(second.stdout) == dict.fromkeys(_STAGES, "cached"), second.stdout
 
 
 # =============================================================================
-# An upgrade from 0.10.4 reruns only a stage that reaches a git or local-path library
+# An upgrade from 0.10.4 reruns every stage once, and changes only a library stage's `dist:` key
 # =============================================================================
 
 # The libraries of the upgraded project: `uppath` installed from its directory, `upgit` from a
@@ -379,16 +388,18 @@ _UPGRADE_OUTPUTS = {
 }
 
 
-def test_an_upgrade_from_0_10_4_reruns_only_stages_that_reach_a_git_or_local_path_library(
+def test_an_upgrade_from_0_10_4_reruns_every_stage_once_and_changes_only_dist_keys(
     tmp_path: pathlib.Path,
 ):
     """Pivot 0.10.4 from PyPI, in a venv that holds the three libraries, runs the project's four
     stages and writes their locks. This pivot reads them from a second venv that holds the same
-    libraries: `p/plain`, which reaches no git or local-path library, and `p/index_base`, which
-    reaches the index library only through a base class, are cached with no code change (a
-    `byname:` entry never reaches a lock); `p/path_global` and `p/git_base` are stale, each on its
-    library's `dist:` key alone. This pivot's `pivot repro` runs those two only, and then every
-    stage is cached."""
+    libraries. Each lock records its stage's output file with no executable bit, so every stage
+    is stale: `p/path_global` and `p/git_base` on their library's `dist:` key alone (Code
+    changed); `p/plain`, which reaches no git or local-path library, and `p/index_base`, which
+    reaches the index library only through a base class, with no code change (a `byname:` entry
+    never reaches a lock) and the reason that names a lock written before Pivot recorded
+    executable bits. This pivot's `pivot repro` runs all four once, and then every stage is
+    cached."""
     home = tmp_path / "home"
     src = tmp_path / "src"
     head = installed_dists.make_venv(tmp_path / "venv-head")
@@ -429,13 +440,16 @@ def test_an_upgrade_from_0_10_4_reruns_only_stages_that_reach_a_git_or_local_pat
 
     statuses, status_shown = installed_dists.stage_statuses(new)
     changes, explain_shown = installed_dists.stage_code_changes(new)
+    reported = installed_dists.pivot_ok(new, "status", "--json")
+    reasons = {entry["name"]: entry["reason"] for entry in json.loads(reported.stdout)["stages"]}
 
-    assert (statuses, changes) == (
+    assert (statuses, reasons, changes) == (
+        dict.fromkeys(_UPGRADE_OUTPUTS, "stale"),
         {
-            "p/plain": "cached",
-            "p/path_global": "stale",
-            "p/git_base": "stale",
-            "p/index_base": "cached",
+            "p/plain": _NO_BITS,
+            "p/path_global": "Code changed",
+            "p/git_base": "Code changed",
+            "p/index_base": _NO_BITS,
         },
         {
             "p/plain": [],
@@ -444,16 +458,14 @@ def test_an_upgrade_from_0_10_4_reruns_only_stages_that_reach_a_git_or_local_pat
             "p/index_base": [],
         },
     ), (
-        "this pivot must read the locks 0.10.4 wrote as stale only for a stage that reaches a git "
-        + f"or local-path library, on its `dist:` key alone:\n{status_shown}\n{explain_shown}"
+        "this pivot must read every lock 0.10.4 wrote as stale, and change only the `dist:` key "
+        + "of a stage that reaches a git or local-path library:\n"
+        + f"{status_shown}\n{installed_dists.shown(reported)}\n{explain_shown}"
     )
     reran, shown = installed_dists.repro_statuses(new)
-    assert reran == {
-        "p/plain": "cached",
-        "p/path_global": "ran",
-        "p/git_base": "ran",
-        "p/index_base": "cached",
-    }, f"this pivot's `pivot repro` must run p/path_global and p/git_base only:\n{shown}"
+    assert reran == dict.fromkeys(_UPGRADE_OUTPUTS, "ran"), (
+        f"this pivot's `pivot repro` must run every stage once:\n{shown}"
+    )
     settled, shown = installed_dists.stage_statuses(new)
     assert settled == dict.fromkeys(_UPGRADE_OUTPUTS, "cached"), (
         f"`pivot status` must report every stage cached after the run:\n{shown}"

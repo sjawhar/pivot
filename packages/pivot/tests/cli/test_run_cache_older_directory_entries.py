@@ -1,14 +1,13 @@
-"""An older pivot's run-cache entry settles a stage after an upgrade, whatever its
+"""An older pivot's run-cache entry never settles a stage after an upgrade, whatever its
 dependencies: one that reads a directory output whole, one that reads a pipeline input
 directory whole, the directory's producer, a consumer of one file in it, and a file stage.
 
-Pivot 0.5.10 (and #516) hashed a whole directory as the JSON of its inline file list; this
-pivot hashes it as its listing. The entry an older pivot filed is looked up under the key that
-pivot computed: unmarked, with each directory dependency hashed the older way from its members
-(``worker.older_pivot_input_hash``, ``listing.legacy_digest``). Main can add loaded-source
-fingerprint entries a 0.5.10 lock never held; that safe one-time ``Code changed`` run replaces
-the entry, and the following run is cached. From the PR #523 round-2 recheck (slice ``cip``);
-needs uv (``PIVOT_TEST_UV``) and PyPI, like tests/cli/test_format_compatibility.py.
+Pivot 0.5.10 filed each entry under its own run key, with each directory dependency hashed as
+the JSON of its inline file list. This pivot's run key also records each file dependency's
+executable bit, under a marker no older pivot's key holds, and this pivot looks an entry up
+under no other key, so it reads no entry an older pivot filed: the first run after the upgrade
+runs each stage, and the following run is cached. From the PR #523 round-2 recheck (slice
+``cip``); needs uv (``PIVOT_TEST_UV``) and PyPI, like tests/cli/test_format_compatibility.py.
 """
 
 from __future__ import annotations
@@ -72,6 +71,8 @@ _INPUTS = {
     "v1": {"data/raw/t.txt": "a b\n", "data/raw/seed.txt": "s1\n", "data/raw/docs/a.txt": "d1\n"},
     "v2": {"data/raw/t.txt": "c d\n", "data/raw/seed.txt": "s2\n", "data/raw/docs/a.txt": "d2\n"},
 }
+# The pipeline's single-file inputs; `data/raw/docs` is its input directory
+_FILE_INPUTS = ("data/raw/t.txt", "data/raw/seed.txt")
 
 
 def _env() -> dict[str, str]:
@@ -107,7 +108,9 @@ def _set_inputs(root: pathlib.Path, version: str) -> None:
 @pytest.fixture(scope="module")
 def old_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     """Pivot 0.5.10 runs the pipeline at inputs v1, then v2 (a run-cache entry for each), and the
-    inputs are put back to v1."""
+    inputs are put back to v1, the single-file inputs made executable (0755). The input
+    directory's member keeps its mode: a member's bit is part of a directory's record at both
+    versions, so a change of it would rerun r/scan for that alone."""
     old = _released("0.5.10")
     root = tmp_path_factory.mktemp("rc") / "src"
     root.mkdir()
@@ -120,6 +123,8 @@ def old_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     _set_inputs(root, "v2")
     _ok(_run(root, *old, "repro"))
     _set_inputs(root, "v1")
+    for rel in _FILE_INPUTS:
+        (root / rel).chmod(0o755)
     return root
 
 
@@ -140,16 +145,14 @@ def _repro_reasons(root: pathlib.Path) -> dict[str, tuple[str, str]]:
         "r/upper",  # control: a file-only stage
     ],
 )
-def test_an_old_run_cache_entry_settles_a_stage_after_an_upgrade(
+def test_an_old_run_cache_entry_never_settles_a_stage_after_an_upgrade(
     old_project: pathlib.Path, tmp_path: pathlib.Path, stage: str
 ) -> None:
     root = tmp_path / "w"
     shutil.copytree(old_project, root, symlinks=True)
 
     first = _repro_reasons(root)
-    if first[stage] == ("cached", "unchanged (run cache)"):
-        return
-    assert first[stage] == ("ran", "Code changed"), first
-
     second = _repro_reasons(root)
+
+    assert first[stage][0] == "ran", first
     assert second[stage][0] == "cached", second

@@ -3436,6 +3436,67 @@ def test_a_local_row_naming_other_objects_than_the_lock_pushes_no_row(
     assert _on_remote(remote, ran.objects) == set(ran.objects)
 
 
+def test_a_local_row_whose_output_bits_differ_from_the_lock_pushes_no_row(
+    remote: _Remote, clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """The local row at the lock's run key names the lock's output bytes with the executable
+    bit, and the lock records that output (written by the stage, not executable) without it.
+    The output identities differ, so the push sends the lock's objects and no row: a restore
+    from that row would give the output another bit than the lock's (``no_row``, with the
+    cause)."""
+    info = _info(clone_a)
+    ran = _ran(clone_a, output_queue)
+    other = ran.entry.copy()
+    other["output_hashes"] = [{**ran.entry["output_hashes"][0], "isexec": True}]
+    _apply(
+        clone_a,
+        info,
+        types.DeferredWrites(run_cache_input_hash=ran.key[:16], run_cache_entry=other),
+    )
+    with state.StateDB(clone_a.root / ".pivot", readonly=True) as db:
+        assert db.lookup_run_cache(_STAGE, ran.key[:16]) == other
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    assert pushed == run_cache.RowPush(
+        "no_row",
+        len(ran.objects),
+        "the local row at the lock's run key names other outputs than the lock",
+    )
+    assert _row_names(remote) == []
+    assert _on_remote(remote, ran.objects) == set(ran.objects)
+
+
+def test_a_lock_without_bits_pushes_no_row_and_says_why(
+    remote: _Remote, clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """The stage's lock records its single files by their hashes alone, as Pivot 0.14.0 writes
+    a lock, so its next run runs the stage. The push sends the lock's objects and no row, and
+    its cause says that the lock records no executable bits."""
+    info = _info(clone_a)
+    ran = _ran(clone_a, output_queue)
+    path = _stage_lock(clone_a).path
+    document = yaml.safe_load(path.read_text())
+    for entry in (*document["deps"], *document["outs"]):
+        entry.pop("isexec", None)
+    path.write_text(yaml.safe_dump(document))
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    assert (pushed.outcome, pushed.objects_sent) == ("no_row", len(ran.objects)), pushed
+    assert "records no executable bits" in pushed.detail, pushed.detail
+    assert _row_names(remote) == []
+    assert _on_remote(remote, ran.objects) == set(ran.objects)
+
+
 @pytest.mark.parametrize("count", [49, 50, 51])
 def test_a_row_push_confirms_every_object_at_the_list_threshold(
     remote: _Remote,

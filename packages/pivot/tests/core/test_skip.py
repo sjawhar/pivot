@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
+import yaml
 
 from pivot import skip
+from pivot.storage import lock
 from pivot.types import (
     ArtifactIdentity,
+    ChangeDecision,
+    ChangeType,
+    DepChange,
     DirHash,
     FileHash,
     HashInfo,
@@ -16,6 +21,9 @@ from pivot.types import (
     Recovery,
     UnavailableReads,
 )
+
+if TYPE_CHECKING:
+    import pathlib
 
 
 def _id(producer: str, key: str | None = None) -> ArtifactIdentity:
@@ -617,3 +625,335 @@ def test_a_code_change_is_named_before_unavailable_read_objects(
     assert decision["changed"] is True
     assert decision["reason"] == "Code changed"
     assert "recovery" not in decision, "pulling cannot undo a code change"
+
+
+# =============================================================================
+# A lock written before Pivot recorded executable bits
+# =============================================================================
+
+# The reason of a lock that records a single file with no executable bit
+_NO_BITS_REASON = "Lock written before Pivot recorded executable bits"
+_STAGE = "p/stage"
+_OUTPUT = _id(_STAGE)
+_FILE_DEP = _id("p/a")
+_DIRECTORY_DEP = _id("p/tree")
+_MANIFEST = {"self:stage": "0123456789abcdef"}
+_PARAMS: dict[str, Any] = {"n": 1}
+_DEP_HASH = "0123456789abcdef"
+_OUTPUT_HASH = "fedcba9876543210"
+_OTHER_HASH = "00112233445566ff"
+# Lock file entries as Pivot 0.14.0 writes them: a single file by its hash alone, and a directory
+# by the hash of its listing, which records each member's bit, its size and its file count
+_FILE_DEP_ENTRY: dict[str, object] = {"producer": "p/a", "key": None, "hash": _DEP_HASH}
+_FILE_OUT_ENTRY: dict[str, object] = {"key": None, "hash": _OUTPUT_HASH}
+_DIRECTORY_DEP_ENTRY: dict[str, object] = {
+    "producer": "p/tree",
+    "key": None,
+    "listing": _DEP_HASH,
+    "size": 3,
+    "nfiles": 1,
+}
+_DIRECTORY_OUT_ENTRY: dict[str, object] = {
+    "key": None,
+    "listing": _OUTPUT_HASH,
+    "size": 5,
+    "nfiles": 2,
+}
+
+
+def _helper_lock_file(
+    deps: list[dict[str, object]],
+    outs: list[dict[str, object]],
+    *,
+    manifest: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """A lock file of ``p/stage`` that records only files, as Pivot writes it (schema 3, which
+    Pivot 0.14.0 writes too): ``deps`` and ``outs`` at the top level."""
+    return {
+        "schema_version": 3,
+        "code_manifest": manifest or _MANIFEST,
+        "params": _PARAMS,
+        "deps": deps,
+        "outs": outs,
+    }
+
+
+def _helper_listed_lock_file(
+    deps: list[dict[str, object]], outs: list[dict[str, object]]
+) -> dict[str, object]:
+    """A lock file of ``p/stage`` that records a directory, as Pivot writes it: every entry under
+    ``records``."""
+    return {
+        "schema_version": 3,
+        "code_manifest": _MANIFEST,
+        "params": _PARAMS,
+        "deps": [],
+        "outs": [],
+        "records": {"deps": deps, "outs": outs},
+    }
+
+
+def _helper_read_lock(
+    tmp_path: pathlib.Path, document: dict[str, object] | None
+) -> LockData | None:
+    """``p/stage``'s lock as every caller of ``check_stage`` reads it (``StageLock.read``), from a
+    lock file holding ``document``; None, as for a stage that never ran, when it is None."""
+    stage_lock = lock.StageLock(_STAGE, tmp_path / "stages")
+    if document is not None:
+        stage_lock.path.parent.mkdir(parents=True)
+        stage_lock.path.write_text(yaml.safe_dump(document))
+    return stage_lock.read()
+
+
+@pytest.mark.parametrize(
+    ("explain", "expected"),
+    [
+        pytest.param(False, ChangeDecision(changed=True, reason=_NO_BITS_REASON), id="fast"),
+        pytest.param(
+            True,
+            ChangeDecision(
+                changed=True,
+                reason=_NO_BITS_REASON,
+                code_changes=[],
+                param_changes=[],
+                dep_changes=[],
+            ),
+            id="explain",
+        ),
+    ],
+)
+def test_check_stage_changes_a_lock_without_executable_bits(
+    tmp_path: pathlib.Path, explain: bool, expected: ChangeDecision
+) -> None:
+    """A lock Pivot 0.14.0 wrote records a single file by its hash alone, so it cannot say whether
+    that file had its executable bit. Such a lock is changed, with a reason that says so, though
+    its code, params and outputs all match: here the lock of a stage with no dependency and one
+    single-file output."""
+    lock_data = _helper_read_lock(tmp_path, _helper_lock_file([], [_FILE_OUT_ENTRY]))
+
+    decision = skip.check_stage(lock_data, _MANIFEST, _PARAMS, {}, [_OUTPUT], explain=explain)
+
+    assert decision == expected
+
+
+@pytest.mark.parametrize(
+    ("explain", "expected"),
+    [
+        pytest.param(False, ChangeDecision(changed=False, reason=""), id="fast"),
+        pytest.param(
+            True,
+            ChangeDecision(
+                changed=False, reason="", code_changes=[], param_changes=[], dep_changes=[]
+            ),
+            id="explain",
+        ),
+    ],
+)
+def test_check_stage_keeps_a_directory_only_lock_without_bits(
+    tmp_path: pathlib.Path, explain: bool, expected: ChangeDecision
+) -> None:
+    """A lock that records only directories names no single file: each member's bit is in its
+    directory's listing. So the lock Pivot 0.14.0 wrote for such a stage stays unchanged."""
+    lock_data = _helper_read_lock(
+        tmp_path, _helper_listed_lock_file([_DIRECTORY_DEP_ENTRY], [_DIRECTORY_OUT_ENTRY])
+    )
+
+    decision = skip.check_stage(
+        lock_data,
+        _MANIFEST,
+        _PARAMS,
+        {_DIRECTORY_DEP: DirHash(hash=_DEP_HASH, size=3, nfiles=1)},
+        [_OUTPUT],
+        explain=explain,
+    )
+
+    assert decision == expected
+
+
+def test_diff_dep_hashes_reports_a_bit_only_change() -> None:
+    """A file dependency whose executable bit changed and whose bytes did not is modified, with
+    its two equal hashes, as the RPC's ``DepChange`` carries them."""
+    old: dict[ArtifactIdentity, HashInfo] = {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)}
+    new: dict[ArtifactIdentity, HashInfo] = {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=True)}
+
+    assert skip.diff_dep_hashes(old, new) == [
+        DepChange(
+            identity=_FILE_DEP,
+            old_hash=_DEP_HASH,
+            new_hash=_DEP_HASH,
+            change_type=ChangeType.MODIFIED,
+        )
+    ]
+
+
+class _ReasonRow(NamedTuple):
+    """One row of the reason order for a lock: its lock file (None: the stage never ran), what
+    the stage has now, the decision's changed, reason and recovery, and the dependencies whose
+    bytes are the ones the lock records, which no explanation may name as changed."""
+
+    lock: dict[str, object] | None
+    dep_hashes: dict[ArtifactIdentity, HashInfo]
+    expected: tuple[bool, str, Recovery | None]
+    fingerprint: dict[str, str] = _MANIFEST
+    params: dict[str, Any] = _PARAMS
+    out_paths: tuple[ArtifactIdentity, ...] = (_OUTPUT,)
+    force: bool = False
+    unavailable_reads: UnavailableReads | None = None
+    same_bytes: frozenset[ArtifactIdentity] = frozenset()
+
+
+# A lock Pivot 0.14.0 wrote for a stage with no dependency and one single-file output, and the
+# lock of the same stage with bits
+_NO_BITS_LOCK = _helper_lock_file([], [_FILE_OUT_ENTRY])
+_BITS_LOCK = _helper_lock_file([], [{**_FILE_OUT_ENTRY, "isexec": False}])
+
+_REASON_ROWS = [
+    pytest.param(
+        _ReasonRow(_NO_BITS_LOCK, {}, (True, "forced", None), force=True),
+        id="without-bits-forced",
+    ),
+    pytest.param(_ReasonRow(None, {}, (True, "No previous run", None)), id="no-lock"),
+    pytest.param(
+        _ReasonRow(
+            _NO_BITS_LOCK,
+            {},
+            (True, "Code changed", None),
+            fingerprint={"self:stage": "fedcba9876543210"},
+        ),
+        id="without-bits-code-changed",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file([], [_FILE_OUT_ENTRY], manifest={**_MANIFEST, _EDITED_MARK: ""}),
+            {},
+            (True, "Previous run imported modules edited after pivot loaded them: helpers", None),
+        ),
+        id="without-bits-rerun-mark",
+    ),
+    pytest.param(
+        _ReasonRow(_NO_BITS_LOCK, {}, (True, "Params changed", None), params={"n": 2}),
+        id="without-bits-params-changed",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _helper_listed_lock_file([_DIRECTORY_DEP_ENTRY], [_FILE_OUT_ENTRY]),
+            {_DIRECTORY_DEP: DirHash(hash=_OTHER_HASH, size=3, nfiles=1)},
+            (True, "Input dependencies changed", None),
+        ),
+        id="without-bits-dependency-bytes-changed",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _NO_BITS_LOCK,
+            {},
+            (True, "Output paths changed", None),
+            out_paths=(_id(_STAGE, "renamed"),),
+        ),
+        id="without-bits-output-paths-changed",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _NO_BITS_LOCK,
+            {},
+            (True, _UNSEEN["reason"], Recovery.PULL_READS),
+            unavailable_reads=_UNSEEN,
+        ),
+        id="without-bits-reads-unavailable",
+    ),
+    pytest.param(
+        _ReasonRow(_NO_BITS_LOCK, {}, (True, _NO_BITS_REASON, None)),
+        id="without-bits-nothing-else",
+    ),
+    pytest.param(_ReasonRow(_BITS_LOCK, {}, (False, "", None)), id="with-bits-nothing-else"),
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file(
+                [{**_FILE_DEP_ENTRY, "isexec": False}], [{**_FILE_OUT_ENTRY, "isexec": False}]
+            ),
+            {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=True)},
+            (True, "Input dependencies changed", None),
+        ),
+        id="with-bits-owner-bit-changed",
+    ),
+    # A file dependency whose bit is unknown on one side: the lock's, or the current record's,
+    # which explain takes from a producer's lock without bits
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file([_FILE_DEP_ENTRY], [_FILE_OUT_ENTRY]),
+            {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=True)},
+            (True, _NO_BITS_REASON, None),
+            same_bytes=frozenset({_FILE_DEP}),
+        ),
+        id="file-dependency-locked-bit-unknown-now-executable",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file([_FILE_DEP_ENTRY], [_FILE_OUT_ENTRY]),
+            {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)},
+            (True, _NO_BITS_REASON, None),
+            same_bytes=frozenset({_FILE_DEP}),
+        ),
+        id="file-dependency-locked-bit-unknown-now-not-executable",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file([_FILE_DEP_ENTRY], [_FILE_OUT_ENTRY]),
+            {_FILE_DEP: FileHash(hash=_OTHER_HASH, isexec=False)},
+            (True, "Input dependencies changed", None),
+        ),
+        id="file-dependency-locked-bit-unknown-bytes-changed",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file(
+                [{**_FILE_DEP_ENTRY, "isexec": True}], [{**_FILE_OUT_ENTRY, "isexec": False}]
+            ),
+            {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=None)},
+            (False, "", None),
+            same_bytes=frozenset({_FILE_DEP}),
+        ),
+        id="file-dependency-current-bit-unknown-locked-executable",
+    ),
+    pytest.param(
+        _ReasonRow(
+            _helper_lock_file(
+                [{**_FILE_DEP_ENTRY, "isexec": False}], [{**_FILE_OUT_ENTRY, "isexec": False}]
+            ),
+            {_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=None)},
+            (False, "", None),
+            same_bytes=frozenset({_FILE_DEP}),
+        ),
+        id="file-dependency-current-bit-unknown-locked-not-executable",
+    ),
+]
+
+
+@pytest.mark.parametrize("explain", [False, True], ids=["fast", "explain"])
+@pytest.mark.parametrize("row", _REASON_ROWS)
+def test_check_stage_reason_for_a_lock_without_bits(
+    tmp_path: pathlib.Path, row: _ReasonRow, explain: bool
+) -> None:
+    """A lock Pivot 0.14.0 wrote (its single files recorded with no executable bit), against
+    each row of the order ``check_stage`` keeps, with nothing else differing, on the fast path
+    and on the explain path. A reason the stage has without the bits wins: ``--force``, no
+    previous run, code or a rerun mark, params, a dependency's bytes, output paths and objects
+    its run read that are unavailable. The lock's own reason applies only when none does. A lock
+    with bits is unchanged unless something changed, an owner bit included. A file dependency
+    whose bit is unknown on either side compares by its bytes alone: the same bytes are no
+    dependency change, other bytes are one."""
+    lock_data = _helper_read_lock(tmp_path, row.lock)
+
+    decision = skip.check_stage(
+        lock_data,
+        row.fingerprint,
+        row.params,
+        row.dep_hashes,
+        list(row.out_paths),
+        explain=explain,
+        force=row.force,
+        unavailable_reads=row.unavailable_reads,
+    )
+
+    assert (decision["changed"], decision["reason"], decision.get("recovery")) == row.expected
+    changed = {change["identity"] for change in decision.get("dep_changes", [])}
+    assert not changed & row.same_bytes, decision

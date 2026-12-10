@@ -405,6 +405,76 @@ def test_gc_refuses_a_lock_with_a_key_it_does_not_know(
     assert _helper_keys(workspace) == {named, read}, "a refused collection removed an object"
 
 
+@pytest.mark.parametrize("entries", ["deps", "outs"])
+@pytest.mark.parametrize("isexec", ["true", 1, None], ids=["string", "number", "null"])
+def test_gc_refuses_a_lock_with_a_non_boolean_isexec(
+    workspace: Workspace, runner: click.testing.CliRunner, entries: str, isexec: object
+) -> None:
+    """A file entry's executable bit is a boolean. A lock whose bit is anything else is one this
+    pivot cannot fully interpret, so a collection refuses it, naming the lock and the key, and
+    removes nothing."""
+    dep = _helper_publish(workspace, "named by deps")
+    out = _helper_publish(workspace, "named by outs")
+    _helper_publish(workspace, "unnamed")
+    _helper_write_lock(
+        workspace,
+        outs={None: types.FileHash(hash=out, isexec=False)},
+        deps={"upstream/clean": types.FileHash(hash=dep, isexec=False)},
+    )
+    lock_path = workspace["stages_dir"] / f"{_STAGE}.lock"
+    document = yaml.safe_load(lock_path.read_text())
+    document[entries][0]["isexec"] = isexec
+    lock_path.write_text(yaml.safe_dump(document))
+    before = _helper_keys(workspace)
+
+    result = _helper_run(runner, "--yes", "--grace-hours", "0")
+
+    assert result.exit_code != 0, result.output
+    flat = " ".join(result.output.split())
+    assert str(lock_path) in flat and "isexec" in flat, result.output
+    assert _helper_keys(workspace) == before, "a refused collection removed an object"
+
+
+def test_gc_keeps_the_objects_of_records_that_hold_bits(
+    workspace: Workspace, runner: click.testing.CliRunner
+) -> None:
+    """A stage lock and a run-cache row, as a run writes them, and a `.pvt`, as `pivot track`
+    writes it, record each single file with its executable bit. A collection reads each of them
+    and keeps every object they name."""
+    dep = _helper_publish(workspace, "a dependency")
+    out = _helper_publish(workspace, "an executable output")
+    tracked = _helper_publish(workspace, "an executable tracked file")
+    row_output = _helper_publish(workspace, "a row's executable output")
+    _helper_publish(workspace, "named by nothing")
+    _helper_write_lock(
+        workspace,
+        outs={None: types.FileHash(hash=out, isexec=True)},
+        deps={"upstream/clean": types.FileHash(hash=dep, isexec=False)},
+    )
+    track.write_pvt_file(
+        workspace["root"] / "tool.sh.pvt",
+        track.PvtData(
+            path="tool.sh", hash=tracked, size=len("an executable tracked file"), isexec=True
+        ),
+    )
+    _helper_write_run_cache_row(workspace, types.FileHash(hash=row_output, isexec=True))
+    document = yaml.safe_load((workspace["stages_dir"] / f"{_STAGE}.lock").read_text())
+    with state.StateDB(workspace["state_dir"], readonly=True) as db:
+        ((_, row),) = db.list_run_cache_rows()
+    assert (document["deps"], document["outs"]) == (
+        [{"producer": "upstream/clean", "key": None, "hash": dep, "isexec": False}],
+        [{"key": None, "hash": out, "isexec": True}],
+    ), "the lock holds the bits"
+    assert json.loads(row)["output_hashes"] == [
+        {"path": "data/demo/train.txt", "hash": row_output, "isexec": True}
+    ], "the row holds the bit"
+
+    result = _helper_run(runner, "--yes", "--grace-hours", "0")
+
+    assert result.exit_code == 0, result.output
+    assert _helper_keys(workspace) == {dep, out, tracked, row_output}, result.output
+
+
 def test_gc_keeps_every_object_a_locks_reads_names(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:

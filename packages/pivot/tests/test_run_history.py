@@ -78,6 +78,22 @@ def test_a_run_cache_row_whose_reads_are_not_hashes_is_not_one_gc_reads() -> Non
     assert run_history.run_cache_entry_error({**row, "reads": ["0123456789abcdef"]}) is None
 
 
+@pytest.mark.parametrize(
+    "isexec", ["true", 1, 0, None, [True]], ids=["string", "one", "zero", "null", "list"]
+)
+def test_run_cache_entry_error_refuses_a_non_boolean_isexec(isexec: object) -> None:
+    """A file output's executable bit is a boolean. A row whose bit is anything else is not one
+    this pivot reads, so `pivot gc` refuses it, naming the key, rather than read the rest."""
+    row = {
+        "run_id": "r",
+        "output_hashes": [{"path": "o", "hash": "0123456789abcdef", "isexec": isexec}],
+    }
+
+    error = run_history.run_cache_entry_error(row)
+
+    assert error is not None and "isexec" in error, error
+
+
 def test_generate_run_id_format() -> None:
     """Run ID should be YYYYMMDD_HHMMSS_<uuid8>."""
     run_id = run_history.generate_run_id()
@@ -171,43 +187,43 @@ def test_compute_run_key_order_independent_for_deps() -> None:
     assert hash_c == hash_d
 
 
-# The inputs of the local run-key pin
+# The inputs of a run whose key Pivot 0.14.0 gave
 _PINNED_MANIFEST = {"self:s": "0123456789abcdef"}
 _PINNED_PARAMS: dict[str, object] = {"n": 1}
-_PINNED_DEPS = [DepEntry(producer="p", key="p/out", hash="fedcba9876543210")]
-_PINNED_OUT_SPECS = [("s/out", True)]
+_PINNED_DEP = ArtifactIdentity("p", "p/out")
+_PINNED_DEP_HASH = "fedcba9876543210"
+_PINNED_OUT = ArtifactIdentity("s/out", None)
+# Pivot 0.14.0's run key of those inputs, the same v0.11.3 gave them
+_RUN_KEY_OF_0_14_0 = "c06378d9f9b985fbd3a2dcde9e5489b5e5cc8ff6366c677d0311d26291bbac79"
 
 
-def test_the_local_run_key_keeps_its_value() -> None:
-    """The local run-cache key of fixed inputs keeps the value v0.11.3 gave it, so each row a
-    project's StateDB holds is still found after the upgrade (R4). The literal was printed at
-    fdafb05c (v0.11.3), whose local key is the first 16 hex characters of the SHA-256 of this
-    text, with::
-
-        uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16])"
-    """
-    key = run_history.local_run_cache_key(
-        run_history.compute_run_key(
-            _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
-        )
-    )
-
-    assert key == "c06378d9f9b985fb"
-
-
-def test_the_run_key_is_the_whole_sha256_the_local_key_starts() -> None:
-    """The remote names a row by the whole 64-hex SHA-256 of the text whose first 16 hex
-    characters are the local key. The literal is that SHA-256 for the pinned inputs, printed at
-    fdafb05c from the text that pivot hashes for its local key (its first 16 characters are the
-    pinned local key)::
+def test_the_run_key_is_not_the_key_pivot_0_14_0_gave_the_same_inputs() -> None:
+    """Pivot 0.14.0 keyed a run by its file dependencies' hashes alone, so its key of a run on a
+    file without the executable bit is the key of a run on the same bytes with the bit. This
+    pivot's key of the same inputs, its file dependency not executable, is another key, local
+    and remote, so no row 0.14.0 filed is read. The literal is 0.14.0's run key of these
+    inputs, the one v0.11.3 gave them too, printed at fdafb05c (v0.11.3) with::
 
         uv run python -c "import hashlib, json; from pivot import run_history as r; d = {'code_manifest': {'self:s': '0123456789abcdef'}, 'params': {'n': 1}, 'deps': sorted([('p', 'p/out', 'fedcba9876543210')]), 'out_specs': sorted([('s/out', True)]), 'directories': r._DIRECTORY_RECORD}; print(hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).hexdigest())"
-    """
-    run_key = run_history.compute_run_key(
-        _PINNED_MANIFEST, _PINNED_PARAMS, _PINNED_DEPS, _PINNED_OUT_SPECS
+
+    Its first 16 characters are 0.14.0's local key."""
+    dep = ArtifactRef(
+        identity=_PINNED_DEP, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA
+    )
+    out = ArtifactRef(
+        identity=_PINNED_OUT, format=loaders.Text(), python_type=str, tag=ArtifactTag.DATA
     )
 
-    assert run_key == "c06378d9f9b985fbd3a2dcde9e5489b5e5cc8ff6366c677d0311d26291bbac79"
+    run_key = run_history.stage_run_key(
+        _PINNED_MANIFEST,
+        _PINNED_PARAMS,
+        [dep],
+        {_PINNED_DEP: FileHash(hash=_PINNED_DEP_HASH, isexec=False)},
+        [out],
+    )
+
+    assert run_key != _RUN_KEY_OF_0_14_0
+    assert run_history.local_run_cache_key(run_key) != _RUN_KEY_OF_0_14_0[:16]
 
 
 _RUN_KEY = re.compile(r"[0-9a-f]{64}")
@@ -220,18 +236,16 @@ _out_specs = st.lists(st.tuples(st.text(min_size=1), st.booleans()), max_size=3)
     st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
     core_properties._dep_entries,
     _out_specs,
-    st.booleans(),
 )
 def test_the_run_key_is_64_lower_case_hex_characters(
     manifest: dict[str, str],
     params: dict[str, object],
     deps: list[DepEntry],
     out_specs: list[tuple[str, bool]],
-    marked: bool,
 ) -> None:
-    """``compute_run_key`` is 64 lower-case hex characters, marked or not: the remote names a
-    row by the whole key, which ``keys.run_cache_key`` accepts."""
-    run_key = run_history.compute_run_key(manifest, params, deps, out_specs, marked=marked)
+    """``compute_run_key`` is 64 lower-case hex characters: the remote names a row by the whole
+    key, which ``keys.run_cache_key`` accepts."""
+    run_key = run_history.compute_run_key(manifest, params, deps, out_specs)
 
     assert _RUN_KEY.fullmatch(run_key), run_key
 
@@ -270,26 +284,21 @@ def _stage_artifacts(
     st.dictionaries(st.text(min_size=1), core_properties._hashes, max_size=4),
     st.dictionaries(st.text(min_size=1), core_properties._param_values, max_size=4),
     _stage_artifacts(),
-    st.booleans(),
 )
 def test_the_stage_input_hash_is_the_first_16_characters_of_the_stage_run_key(
     manifest: dict[str, str],
     params: dict[str, object],
     artifacts: tuple[list[ArtifactRef], dict[ArtifactIdentity, HashInfo], list[ArtifactRef]],
-    marked: bool,
 ) -> None:
     """``stage_run_key`` is to ``stage_input_hash`` what ``compute_run_key`` is to its
     ``local_run_cache_key``: 64 lower-case hex characters whose first 16 are the stage's local
     run-cache key."""
     deps, dep_hashes, outs = artifacts
 
-    run_key = run_history.stage_run_key(manifest, params, deps, dep_hashes, outs, marked=marked)
+    run_key = run_history.stage_run_key(manifest, params, deps, dep_hashes, outs)
 
     assert _RUN_KEY.fullmatch(run_key), run_key
-    assert (
-        run_history.stage_input_hash(manifest, params, deps, dep_hashes, outs, marked=marked)
-        == run_key[:16]
-    )
+    assert run_history.stage_input_hash(manifest, params, deps, dep_hashes, outs) == run_key[:16]
 
 
 def test_serialize_deserialize_run_manifest() -> None:

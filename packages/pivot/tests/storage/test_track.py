@@ -253,6 +253,27 @@ def test_pvt_field_error_skips_what_no_restore_needs() -> None:
     assert track.pvt_field_error(loose) is None
 
 
+@pytest.mark.parametrize(
+    "isexec",
+    [
+        pytest.param("true", id="string"),
+        pytest.param(1, id="one"),
+        pytest.param(0, id="zero"),
+        pytest.param(None, id="null"),
+        pytest.param([True], id="list"),
+    ],
+)
+def test_is_pvt_data_refuses_a_non_boolean_isexec(tmp_path: pathlib.Path, isexec: object) -> None:
+    """A file .pvt whose executable bit is not a boolean is not read: ``is_pvt_data`` refuses
+    it, and ``read_pvt_file`` reads the file holding it as no .pvt."""
+    data = _helper_pvt(isexec=isexec)
+    pvt_path = tmp_path / "data.csv.pvt"
+    pvt_path.write_text(yaml.safe_dump(data))
+
+    assert track.is_pvt_data(data) is False
+    assert track.read_pvt_file(pvt_path) is None
+
+
 # get_pvt_path
 
 

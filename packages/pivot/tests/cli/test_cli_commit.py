@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import stat
 import time
 from typing import TYPE_CHECKING, NamedTuple
 
 import anyio
 import pytest
+import yaml
 
 from conftest import isolated_pivot_dir
 from pivot import cli, compose, executor, types
@@ -784,6 +787,138 @@ def test_commit_refuses_when_only_a_param_that_changes_no_output_differs_from_th
         assert result.exit_code == 1, result.output
         assert _helper_refusal("demo/copy", "params.note") in " ".join(result.output.split())
         assert _helper_lock_bytes(root) == lock_before
+
+
+# =============================================================================
+# Commit and the executable bit
+# =============================================================================
+
+
+@pytest.mark.parametrize("how", _HOW)
+def test_commit_refuses_a_no_commit_run_whose_input_mode_changed_since(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, how: _NoCommitSetup
+) -> None:
+    """The `--no-commit` run read input.txt without its executable bit. A `chmod` that gives the
+    input that bit, its bytes the same, is an input change: `pivot commit`, named or bare,
+    refuses the stage, naming the input, and writes no lock and no run-cache row; the next run
+    runs the stage."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_no_commit_run(runner, root, how)
+        lock_before = _helper_lock_bytes(root)
+        rows_before = _helper_run_cache_rows(root)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.chmod(raw.stat().st_mode | stat.S_IXUSR)
+
+        named_commit = runner.invoke(cli.cli, ["commit", "demo/copy"])
+        bare_commit = runner.invoke(cli.cli, ["commit"])
+
+        for result in (named_commit, bare_commit):
+            assert result.exit_code == 1, result.output
+            assert _helper_refusal("demo/copy", "input.txt") in " ".join(result.output.split())
+            assert "Failed 1 stage(s)" in result.output
+        assert _helper_lock_bytes(root) == lock_before
+        assert _helper_run_cache_rows(root) == rows_before
+        rerun = runner.invoke(cli.cli, ["repro"])
+        assert "1 ran, 0 cached" in rerun.output, rerun.output
+
+
+def test_commit_after_an_output_mode_edit_records_the_bit_on_disk(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A `chmod` that gives the output of a `--no-commit` run the executable bit makes it another
+    output than the run wrote, as an edit does: `pivot commit` records the output as it is on
+    disk, its bit included (the "trust me" commit), and the next run is cached."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_no_commit_run(runner, root, _NoCommitSetup((), "1 ran, 0 cached"))
+        output = root / "data" / "demo" / "copy.txt"
+        output.chmod(output.stat().st_mode | stat.S_IXUSR)
+        output_hash, _ = cache.hash_file(output)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/copy"])
+
+        assert result.exit_code == 0, result.output
+        assert "Committed 1 stage(s)" in result.output
+        document = yaml.safe_load((root / ".pivot" / "stages" / "demo" / "copy.lock").read_text())
+        assert document["outs"] == [
+            {"key": None, "hash": output_hash, "isexec": True, "path": "data/demo/copy.txt"}
+        ]
+        rerun = runner.invoke(cli.cli, ["repro"])
+        assert "0 ran, 1 cached" in rerun.output, rerun.output
+
+
+@pytest.mark.parametrize("how", _HOW)
+@pytest.mark.parametrize(
+    ("removed", "replaced"),
+    [
+        pytest.param(("dep_isexec", "output_isexec"), {}, id="pivot-0.14.0"),
+        pytest.param((), {"dep_isexec": "false"}, id="dependency-bits-not-a-map"),
+        pytest.param((), {"output_isexec": {"demo/copy": "false"}}, id="output-bit-not-a-boolean"),
+    ],
+)
+def test_commit_refuses_a_no_commit_record_without_bits(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    how: _NoCommitSetup,
+    removed: tuple[str, ...],
+    replaced: dict[str, object],
+) -> None:
+    """A `--no-commit` record Pivot 0.14.0 wrote holds no executable bits, so nothing says its
+    outputs came from inputs with the bits they have now. `pivot commit`, named or bare, refuses
+    the stage, saying that an older Pivot wrote the record, and writes no lock. A bit map that is
+    not one of booleans reads as absent, so the commit refuses the same way."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_no_commit_run(runner, root, how)
+        lock_before = _helper_lock_bytes(root)
+        with state.StateDB(root / ".pivot") as db:
+            stored = db.get_raw(b"nocommit:demo/copy")
+            assert stored is not None, "the --no-commit run left its record"
+            record = {key: value for key, value in json.loads(stored).items() if key not in removed}
+            db.put_raw(b"nocommit:demo/copy", json.dumps({**record, **replaced}).encode())
+
+        named_commit = runner.invoke(cli.cli, ["commit", "demo/copy"])
+        bare_commit = runner.invoke(cli.cli, ["commit"])
+
+        for result in (named_commit, bare_commit):
+            assert result.exit_code == 1, result.output
+            flat = " ".join(result.output.split())
+            assert "Stage 'demo/copy': its --no-commit record" in flat, result.output
+            assert "an older Pivot" in flat, result.output
+            assert "Failed 1 stage(s)" in result.output
+        assert _helper_lock_bytes(root) == lock_before
+
+
+@pytest.mark.parametrize(
+    "args",
+    [pytest.param(["commit"], id="bare"), pytest.param(["commit", "demo/copy"], id="named")],
+)
+def test_commit_rewrites_a_lock_without_bits_with_bits(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str]
+) -> None:
+    """demo/copy's lock with its bits taken out, as Pivot 0.14.0 writes it. `pivot commit`, bare
+    (such a lock is stale) or named, writes the lock again with the bit of each file it
+    records."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_ONE_INPUT_PIPELINE)
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("alpha")
+        ran = runner.invoke(cli.cli, ["repro"])
+        assert ran.exit_code == 0, ran.output
+        path = root / ".pivot" / "stages" / "demo" / "copy.lock"
+        document = yaml.safe_load(path.read_text())
+        for entry in (*document["deps"], *document["outs"]):
+            entry.pop("isexec", None)
+        path.write_text(yaml.safe_dump(document))
+
+        result = runner.invoke(cli.cli, args)
+
+        assert result.exit_code == 0, result.output
+        assert "Committed 1 stage(s)" in result.output
+        rewritten = yaml.safe_load(path.read_text())
+        assert (rewritten["deps"], rewritten["outs"]) == (
+            [{**entry, "isexec": False} for entry in document["deps"]],
+            [{**entry, "isexec": False} for entry in document["outs"]],
+        )
 
 
 # =============================================================================

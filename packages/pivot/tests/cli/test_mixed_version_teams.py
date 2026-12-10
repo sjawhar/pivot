@@ -3,12 +3,13 @@
 Each test drives installed CLIs: this checkout's pivot (``_PIVOT``) and a released pivot
 (``uv tool run``; uv named by PIVOT_TEST_UV, else found on PATH). The story is the same in each:
 this pivot builds a project, a teammate on an older release works in it, and this pivot reads
-what the teammate left. From the PR #523 round-2 recheck (slice ``mix``); the base (#516), whose
-lock reader is 0.5.10's, passes each of them.
+what the teammate left. From the PR #523 round-2 recheck (slice ``mix``), whose base (#516,
+with 0.5.10's lock reader) passed each test as that recheck wrote it.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
@@ -18,7 +19,9 @@ import uuid
 
 import boto3
 import pytest
+import yaml
 
+from pivot import status as status_mod
 from tests import helpers
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
@@ -89,6 +92,7 @@ _LOG = pathlib.Path("data/p/log.txt")
 _TREE = pathlib.Path("data/p/copy/tree.dat")
 _ACC_LOCK = ".pivot/stages/p/acc.lock"
 _LOG_LOCK = ".pivot/stages/p/log.lock"
+_COPY_LOCK = ".pivot/stages/p/copy.lock"
 _ACC_LISTING = ".pivot/stages/p/acc=.listing"
 
 
@@ -343,7 +347,11 @@ def _producer_rerun_by_0_5_10(tmp_path: pathlib.Path) -> pathlib.Path:
     """In a clone of this pivot's project, a teammate on 0.5.10 changes the producer's input
     and runs only the producer (`pivot run p/copy`): copy's lock becomes 0.5.10's, the listing
     beside it stays the one this pivot committed, and tally's lock is still this pivot's. This
-    pivot's `repro` in that clone then reruns tally, whose lock records the new tree.
+    pivot's `pivot run p/tally` in that clone then reruns tally alone, whose lock records the new
+    tree, and `pivot checkout p/acc p/log` restores the outputs of the two stages no input of
+    which changed, as a `pivot repro` would. A `pivot repro` would also rerun copy, whose code
+    manifest 0.5.10 recorded differs from this pivot's (Code changed), and so replace the 0.5.10
+    lock these tests are about.
 
     The teammate works in a clone because pivot 0.5.10 cannot read a StateDB this pivot or the
     base wrote (UnicodeDecodeError at both, unrelated to this format); a clone has none."""
@@ -354,17 +362,32 @@ def _producer_rerun_by_0_5_10(tmp_path: pathlib.Path) -> pathlib.Path:
     shutil.copytree(src / "assets", root / "assets")
     (root / "data/raw/seed.txt").write_text("seed1\n")
     _ok(_run(root, *old, "run", "p/copy"))
-    _ok(_run(root, _PIVOT, "repro"))
+    _ok(_run(root, _PIVOT, "run", "p/tally"))
+    _ok(_run(root, _PIVOT, "checkout", "p/acc", "p/log"))
     return root
 
 
 def test_verify_of_a_consumer_after_0_5_10_reran_only_its_producer(tmp_path: pathlib.Path):
-    """`pivot verify` passes, as the base's does; the producer's stale listing is not the
-    listing of the tree tally's lock records (that lock's producer is 0.5.10's)."""
+    """`pivot verify` fails copy, whose lock 0.5.10 wrote, as Code changed (that reason comes
+    before the one that names a lock written before Pivot recorded executable bits), and tally
+    only as copy's consumer (``Upstream stale (p/copy)``): tally's own lock records the tree
+    0.5.10's copy wrote, read beside copy's 0.5.10 lock, and the producer's stale listing, which
+    is not the listing of that tree, is never named."""
     root = _producer_rerun_by_0_5_10(tmp_path)
-    verified = _run(root, _PIVOT, "verify")
+    copy_lock = yaml.safe_load((root / _COPY_LOCK).read_text())
+    verified = _run(root, _PIVOT, "verify", "--json")
     out = verified.stdout + verified.stderr
-    assert verified.returncode == 0, out
+    assert copy_lock["schema_version"] == 2, copy_lock
+    assert {
+        stage["name"]: (stage["status"], stage["reason"])
+        for stage in json.loads(verified.stdout)["stages"]
+    } == {
+        "p/copy": ("failed", "Code changed"),
+        "p/tally": ("failed", f"{status_mod.UPSTREAM_STALE_REASON_PREFIX} (p/copy)"),
+        "p/acc": ("passed", ""),
+        "p/log": ("passed", ""),
+    }, out
+    assert verified.returncode == 1, out
     assert "copy=tree.listing" not in out, out
 
 
@@ -373,8 +396,10 @@ def test_pull_of_a_consumer_after_0_5_10_reran_only_its_producer(
 ):
     """`pivot pull p/tally p/copy` in a fresh clone fetches both stages' outputs without a
     warning about the producer's listing, as the base does, and restores the tree the 0.5.10
-    producer wrote."""
+    producer wrote, whose lock is still copy's."""
     root = _producer_rerun_by_0_5_10(tmp_path)
+    copy_lock = yaml.safe_load((root / _COPY_LOCK).read_text())
+    assert copy_lock["schema_version"] == 2, copy_lock
     bucket = f"mix-{uuid.uuid4().hex[:8]}"
     env = _env(
         AWS_ENDPOINT_URL=moto_services["s3"],
