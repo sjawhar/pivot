@@ -116,7 +116,7 @@ _RESOURCE_PAIRS = (
 def test_merged_reads_refuse_resource_pairs_at_their_tag_line(
     tmp_path: pathlib.Path, scope: str
 ) -> None:
-    """Row 5: validation's too-deep refusal names the resource's pairs, not its nested list."""
+    """Validation's too-deep refusal names the resource's pairs, not its nested list."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _RESOURCE_PAIRS})
     pipeline = root / "pipeline.py"
     pipeline.write_text(helpers.one_stage_pipeline_code("test", "process"))
@@ -142,7 +142,7 @@ _GLOBAL_STATE_DIR_PAIRS = ("core:\n  state_dir: !!pairs\n" + _helper_pair_entrie
 
 
 def test_ignored_global_state_dir_pairs_keep_their_line_and_warning(tmp_path: pathlib.Path) -> None:
-    """Row 6: displaying ignored global pairs keeps the warning and names the tag line."""
+    """Displaying ignored global pairs keeps the warning and names the tag line."""
     root, home, paths = helpers.git_project_with_config(
         tmp_path, {"global": _GLOBAL_STATE_DIR_PAIRS}
     )
@@ -202,8 +202,7 @@ def test_ordinary_lists_keep_their_first_entry_line(
     _helper_assert_refusals(tmp_path, scope, raw_config, lines)
 
 
-# Captured from unchanged source at 0edf9c16: these are the CLI's full shallow-pairs outputs,
-# not renderings computed from the parsed value or the intended line-recording implementation.
+# Literal outputs, so the expected text does not come from the code under test.
 @pytest.mark.parametrize(("scope", "edit_options"), [("local", ()), ("global", ("--global",))])
 @pytest.mark.parametrize(
     ("raw_config", "listed", "listed_json"),
@@ -231,7 +230,7 @@ def test_shallow_repeated_pairs_keep_base_output_and_refuse_edits_without_changi
     listed: str,
     listed_json: str,
 ) -> None:
-    """Pair order, duplicate keys, presentation and set/unset refusals stay as at the base."""
+    """Shallow pairs keep order, repeated keys and display; set and unset refuse, file unchanged."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     path = paths[scope]
     readers = config_file_cases.config_readers(scope, "cache.dir")

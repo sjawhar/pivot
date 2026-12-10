@@ -41,7 +41,8 @@ class Pairs(list[tuple[Any, Any]]):
 
     def __init__(self, *, source_line: int) -> None:
         super().__init__()
-        # ruamel's position attributes also affect mapping keys and writing; keep ours separate.
+        # Not ruamel's `lc`: its constructor reads `lc` on a list used as a mapping key, so with
+        # it a `!!pairs` key would be built instead of refused.
         self.source_line: int = source_line
 
 
