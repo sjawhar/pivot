@@ -367,7 +367,9 @@ A namespace package's spec from the path finder has no loader: an import stateme
 
 A loading entry's call counts only when its loader, module name and spec match one selection: at
 creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,
-which takes only a name, the one winner that the loader's selections of that name agree on. Target
+which takes only a name, the library or alias spec that the import system's legacy caller
+holds when every matched entry is a shared binding that passes the checks below, and otherwise
+the one winner that the loader's selections of that name agree on. Target
 arguments are recovered from positional parameters, `*args`, and protocol-named keyword-only
 parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such as a ZIP archive's
 `zipimporter`, serves several names and several specs of one name, so a library spec of that name
