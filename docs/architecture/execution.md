@@ -136,6 +136,13 @@ Unbounded `readline()` sequences still match.
 
 ### Module globals in a stage's pool
 
+In the worker, a module that the coordinator sends by value and the functions of it that a stage
+reaches load on one dictionary (`core.Pickler`), a module made at run time (`types.ModuleType`)
+included: a value the stage sets on the module object is the one the module's functions read as
+their globals, and a global that one of those functions sets is the one the module object holds.
+The worker loads them again with each stage, so a value one stage sets on them reaches no later
+stage.
+
 Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
 whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function
 sent by value loads into it and a module object sent by value loads as its module, so a pool's
@@ -188,12 +195,27 @@ of the same hash by that key's own `__eq__`.
 
 A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
 so for its life what it loads goes into that job's namespaces and modules, not into ones of its
-own. Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
-`global` and an attribute it sets through a module object reach the tasks that read that global
-or that same module object. One limit remains: the job's code can hold two dictionaries for one
-module, its module copy's and its functions' globals, and the child inherits both, so what a
-task reads through the module object and what the module's own functions read as their globals
-can differ.
+own, and those hold a module copy and its functions on one dictionary, as the worker loaded them.
+Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
+`global` or through a module object, in a module the worker holds with the coordinator's record,
+reaches the tasks that read it, as a global of that module's functions or through the module
+object.
+
+Two limits remain, in the worker and in a pool's child of each start method, which Pivot accepts
+and leaves as they are:
+
+1. A module without the coordinator's record, such as one made at run time, has no version. In
+   a pool's `spawn`, `forkserver` or `fork` child, each load of one of its functions gets a
+   namespace of its own, also where one message sends a function and its module as two objects
+   (a task and its argument). So an initializer's write to such a module does not reach a task
+   that is a function of it. A function and its module that one sent object reaches still load on
+   one dictionary. In the worker, such a module and the functions of it that the coordinator sends
+   load on one (above), but a function of it that a pool returns to the worker gets a namespace of
+   its own, as in a pool's child.
+2. A function that pickles by reference, such as a `functools.cache` or `functools.lru_cache`
+   wrapper of a project module's function, goes by its module's name and its qualified name. It
+   reads the module object that the worker imports from the module's file, not the copy sent by
+   value, so a value the stage sets on that copy does not reach it.
 
 ### Waiting for a stage's pools and children
 

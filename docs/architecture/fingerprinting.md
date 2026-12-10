@@ -248,7 +248,8 @@ else is pickled again, and a stage that reads none pays nothing.
   namespace is pickled and sent again with each stage that reads it, and pickle's memo makes it
   the module whose functions and classes the rest of that pickle carries by value: the stage, and
   the helpers and loaders it holds, see one copy of each of its functions and classes; those
-  functions read their globals from the dict cloudpickle builds, not from the module's namespace.
+  functions load with the sent module's dictionary as their globals (`core.Pickler`), so a value
+  the stage sets on the module is the one they read.
   Where a helper the worker imports by name imports the module itself, the sent copy is not bound
   on the package, as that import bound the module first (below); what the stage holds of it stays
   the sent copy (the second limit below).
