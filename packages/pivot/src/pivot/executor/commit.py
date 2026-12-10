@@ -13,6 +13,7 @@ import pathlib
 
 from pivot import (
     config,
+    display,
     exceptions,
     parameters,
     project,
@@ -584,7 +585,7 @@ def _output_failure(
         if missing is not None or not output_stands:
             return f"output missing: {identity_key} — skipping"
     if isinstance(exc, exceptions.OutputOwnershipError):
-        return str(exc)
+        return display.text_of(exc)
     if isinstance(exc, exceptions.UnreadableLinkError):
         return f"{exc} — skipping"
     return f"cannot commit output {identity_key}: {exceptions.describe_error(exc)} — skipping"

@@ -192,8 +192,9 @@ def test_terminal_log_keeps_layout_of_a_composed_exception_argument(
     error: Callable[[], Exception], terminal: str
 ) -> None:
     """An exception whose message is composed, passed to a logger as a bare ``%s`` argument (as
-    ``storage.cache`` and ``executor.commit`` log a refusal), keeps its own line breaks; each
-    outside value, in the template's other arguments and inside the message, is escaped."""
+    ``storage.cache`` logs a refusal; ``executor.commit`` passes the exception's
+    ``display.text_of``, which shows the same), keeps its own line breaks; each outside value, in
+    the template's other arguments and inside the message, is escaped."""
     raised = error()
     record = _helper_record("Keeping %s: %s", (cases.FRAGMENT, raised))
     before = record.__dict__.copy()

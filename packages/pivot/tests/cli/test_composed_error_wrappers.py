@@ -14,7 +14,8 @@ from pivot.cli import remote as remote_cli
 from pivot.cli import targets as cli_targets
 from pivot.engine import engine as engine_mod
 from pivot.engine import types as engine_types
-from pivot.storage import cache, ownership, restore, track
+from pivot.executor import commit
+from pivot.storage import cache, ownership, restore, store, track
 from pivot.types import OnError
 from tests.cli import terminal_cases as cases
 
@@ -400,3 +401,45 @@ def test_remote_mapped_targets_keep_nested_layout_raw_deduplication_and_missing_
     remote_cli._refuse_mapped_targets(
         {"_helper_ready@a": ("p/_helper_ready", "p/_helper_ready@a")}, result
     )
+
+
+@pytest.mark.usefixtures("set_project_root")
+def test_commit_keeps_ownership_refusal_layout_in_its_log_line(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with compose.Pipeline("p", root=tmp_path) as pipeline:
+        compose.stage(_helper_plan)()
+    output = store.WorkspaceStore(tmp_path, "p", {}).resolve_display_path(
+        pipeline.get_stage("p/_helper_plan")["outs"][0]
+    )
+    rel = output.relative_to(tmp_path).as_posix()
+    output.mkdir(parents=True)
+    (output / "a.txt").write_text("a")
+    saved = output / (cases.FRAGMENT + ".txt")
+    saved.write_text("user input")
+    sidecar = track.get_pvt_path(saved)
+    track.write_pvt_file(sidecar, track.PvtData(path=saved.name, hash="0123456789abcdef", size=10))
+    sidecar_bytes = sidecar.read_bytes()
+    caplog.set_level(logging.ERROR, logger="pivot.executor.commit")
+
+    result = commit.commit_stages(pipeline, ["p/_helper_plan"])
+
+    records = [record for record in caplog.records if record.name == "pivot.executor.commit"]
+    assert len(records) == 1
+    layout = (
+        "Stage 'p/_helper_plan': Refusing to replace a stage output that holds user-owned files:\n"
+        "  - tracked path '{rel}/{name}' (sidecar '{rel}/{name}.pvt') is inside output '{rel}' "
+        "of stage 'p/_helper_plan'\n"
+        "Move each tracked path and its sidecar outside every stage output (for example under "
+        "data/raw/), then rerun."
+    )
+    raw = layout.format(rel=rel, name=cases.FRAGMENT + ".txt")
+    shown = layout.format(rel=rel, name=cases.VISIBLE_FRAGMENT + ".txt")
+    record = records[0]
+    assert result == (list[str](), ["p/_helper_plan"])
+    assert record.getMessage() == raw
+    assert cli._SafeFormatter("%(message)s").format(record) == shown
+    assert record.getMessage() == raw
+    assert saved.read_text() == "user input"
+    assert sidecar.read_bytes() == sidecar_bytes
