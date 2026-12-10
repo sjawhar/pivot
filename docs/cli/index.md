@@ -67,8 +67,8 @@ All commands support:
   or a control character, and as written otherwise:
   `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
   A custom log formatter's output keeps URL credentials as written. So does the collected
-  terminal output of a `StreamHandler` subclass with its own `emit`, even with a native
-  formatter; on a pipe, that subclass's native formatter hides credentials as usual.
+  terminal output of a `StreamHandler` subclass with its own `emit` or `handle`, even with a
+  native formatter; on a pipe, that subclass's native formatter hides credentials as usual.
 - **Control characters are escaped in plain text output.** Every text Pivot did not write itself
   — a file name or path, a command-line argument, a value read from a file (a `.pvt` file, a lock
   file, `.pivot/config.yaml`, `params.yaml`, a remote listing), or a library's error, log or
@@ -92,15 +92,19 @@ All commands support:
   A custom formatter's text has every control character escaped on a terminal, its own colours,
   tabs and line breaks included, and prints as written on a pipe or a redirected file.
   The handler's terminator stays as written.
-  For a `StreamHandler` subclass with its own `emit`, Pivot collects writes to the handler's
-  `stream` on a terminal. The four routes are `logging.Logger.callHandlers`, Pivot's
-  `logging.Handler.handle` hook, `logging.handlers.QueueListener.handle` and
-  `logging.handlers.MemoryHandler.flush`. Collection is set up once per call and lasts for
-  the whole call of a subclass's own `handle`, including writes after `emit`. The combined
-  text appears when `emit`, or an own `handle`, returns or raises. Every control character
-  is escaped except one final line feed. This escapes even a native formatter's own tabs and
-  colours and a terminator tab written by `super().emit`. URL credentials in this collected
-  terminal output stay as written; on a pipe, the native formatter hides them.
+  For a `StreamHandler` subclass with its own `emit` or its own `handle`, defined on its class
+  or bound on the instance, Pivot collects writes to the handler's `stream` on a terminal. The
+  four routes are `logging.Logger.callHandlers`, Pivot's `logging.Handler.handle` hook,
+  `logging.handlers.QueueListener.handle` and `logging.handlers.MemoryHandler.flush`.
+  Collection is set up once per call and lasts for the whole call of a subclass's own
+  `handle`, with or without an `emit` of its own, including writes before and after `emit`.
+  The combined text appears when `emit`, or an own `handle`, returns or raises. Every control
+  character is escaped except one final line feed. This escapes even a native formatter's own
+  tabs and colours and a terminator tab written by `super().emit`. URL credentials in this
+  collected terminal output stay as written; on a pipe, the native formatter hides them.
+  The TUI's console deferral wrapper alone starts no collection: a plain handler beneath it
+  keeps the native formatting, and an own `handle` that the wrapper saved is still collected.
+  Any other wrapper of `handle`, such as a `functools.partial`, counts as an own `handle`.
   A collector the handler keeps stays bound to its original stream: later writes collect
   into a collecting call of that same handler on that stream, and otherwise pass unchanged
   to that stream, even after `setStream`. The handler's class never changes. While a
@@ -110,8 +114,9 @@ All commands support:
   On a pipe or a redirected file, writes appear immediately and formatting follows the
   native or custom rule above. Three cases are outside this output rule: writes to another
   stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
-  `handle` by other code outside the four routes; and a call whose stream descriptor's
-  defining class and handler class are both immutable. That last call runs unchanged.
+  `handle` by other code outside the four routes, whose base `handle` then emits as it does
+  for a handler without an own `handle`; and a call whose stream descriptor's defining class
+  and handler class are both immutable. That last call runs unchanged.
   `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.

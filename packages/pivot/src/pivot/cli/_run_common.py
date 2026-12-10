@@ -10,6 +10,7 @@ import functools
 import logging
 import sys
 import threading
+import types
 from collections.abc import (  # noqa: TC003 - used in function signatures
     Callable,
     Collection,
@@ -145,7 +146,8 @@ class _HoldWhileTuiRuns(logging.Filter):
         """Run the wrapped handler under handler-then-deferral locks.
 
         The handler's own lock comes first: Pivot's logging hooks may already hold it, around a
-        collected call of a handler with its own ``emit``, so every path takes it before this one.
+        collected call of a handler with its own ``emit`` or ``handle``, so every path takes it
+        before this one.
         """
         handler.acquire()
         try:
@@ -220,8 +222,8 @@ class _ConsoleDeferral:
     def start_holding(self) -> None:
         """Wait for every passing write and flush, then let Textual take the terminal."""
         with contextlib.ExitStack() as locks:
-            # An own-emit collector can outlive handle_with, but keeps the handler's lock
-            # through its final write and flush. Take all handler locks before any hold lock.
+            # A collector of an own emit or handle can outlive handle_with, but keeps the handler's
+            # lock through its final write and flush. Take all handler locks before any hold lock.
             for handler, _, _ in self._handlers:
                 handler.acquire()
                 locks.callback(handler.release)
@@ -236,6 +238,28 @@ class _ConsoleDeferral:
             hold.release(handler, original_handle, conditions)
             handler.removeFilter(hold)
             handler.handle = original_handle  # pyright: ignore[reportAttributeAccessIssue] - restore original
+
+
+def beneath_deferral(handler: logging.Handler, handle: object) -> object:
+    """The handle that ``handle`` runs when it is ``_ConsoleDeferral``'s wrapper of ``handler``,
+    through nested wrappers, else ``handle`` itself. Pivot's logging hooks classify that saved
+    handle, so the wrapper alone starts no collection and an own handle beneath it still does."""
+    while type(handle) is functools.partial:
+        wrapper = cast("functools.partial[object]", handle)
+        method = wrapper.func
+        # An exact type: isinstance and inspect.ismethod follow a forwarded __class__, and the
+        # type cannot be subclassed, so the check reads no user attribute
+        # (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py -k proxy).
+        if (
+            type(method) is not types.MethodType
+            or cast("types.MethodType", method).__func__ is not _HoldWhileTuiRuns.handle_with
+            or len(wrapper.args) != 2
+            or wrapper.args[0] is not handler
+            or wrapper.keywords
+        ):
+            return wrapper
+        handle = wrapper.args[1]
+    return handle
 
 
 @contextlib.contextmanager

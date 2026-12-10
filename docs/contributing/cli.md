@@ -324,15 +324,23 @@ whose `isatty` raises, is not a terminal; Pivot never asks the file descriptor i
 already-imported Rich `FileProxy`, Pivot asks its `rich_proxied_file` instead, repeatedly
 through nested proxies, without importing Rich at CLI startup.
 
-For a handler subclass whose own `emit` writes to its `stream`, Pivot collects that call's
-`write`, `writelines` and `super().emit` output on a terminal. Collection is set up once per
-call through four routes: `logging.Logger.callHandlers`, Pivot's `logging.Handler.handle`
-hook, `logging.handlers.QueueListener.handle` and `logging.handlers.MemoryHandler.flush`.
+For a handler subclass whose own `emit` or own `handle` writes to its `stream`, Pivot collects
+that call's `write`, `writelines` and `super().emit` output on a terminal. An own `emit` is an
+`emit` set on the instance or a class's `emit` other than `StreamHandler.emit`. An own `handle`
+is a `handle` other than logging's `Handler.handle` and Pivot's hook, installed or not. An
+instance `handle` that is a method bound to the handler counts as that method's function; any
+other instance `handle` but the TUI's console deferral wrapper below, a `functools.partial`
+included, is an own `handle`, and so is a class's `handle` that is a callable object and no
+function. A method or function counts by its actual type, so an object proxy of one, which
+forwards `__class__`, is an own `handle`. Collection is set up once per call through four
+routes: `logging.Logger.callHandlers`, Pivot's `logging.Handler.handle` hook,
+`logging.handlers.QueueListener.handle` and `logging.handlers.MemoryHandler.flush`.
 Any other handler on these routes, an object with only `level` and `handle` included, gets its
-record as logging gives it. For a subclass with its own `handle`, collection lasts for the
-whole `handle` call, including writes after `emit` returns. When a collecting call logs to
-another handler whose call logs back to the first handler, that record's writes join the first
-call's collection. Inside a collecting call, the formatter's text is left unchanged.
+record as logging gives it. For a subclass with its own `handle`, with or without an `emit` of
+its own, collection lasts for the whole `handle` call, including writes before and after
+`emit`. When a collecting call logs to another handler whose call logs back to the first
+handler, that record's writes join the first call's collection. Inside a collecting call, the
+formatter's text is left unchanged.
 When `emit`, or an own `handle`, returns or raises, the collected text is escaped once through
 `display.escape_control`, keeping only one final line feed raw, then written and flushed to
 the original stream. When nothing was collected, nothing is written or flushed. A failed
@@ -343,8 +351,13 @@ error is the one that propagates, and any `Exception` from `handleError` is supp
 
 Pivot holds the handler's lock through collection, including the final write and flush.
 The TUI's console deferral, which wraps a root handler's `handle`, takes the handler's lock
-before its own, as these hooks do. Release uses that same order. Before Textual takes the
-terminal, `start_holding()` takes all attached handler locks, then all deferral locks, so a
+before its own, as these hooks do. Release uses that same order. Its wrapper alone starts no
+collection: Pivot classifies the `handle` that the wrapper saved, so a plain handler beneath it
+keeps the native path, and an own `handle` beneath it, class-defined or bound on the instance,
+is still collected. No other wrapper is read through: an unrelated `functools.partial` on the
+instance, one of an object proxy of the deferral's own method included, is the handler's own
+`handle`. Before Textual takes the terminal, `start_holding()` takes all attached handler
+locks, then all deferral locks, so a
 passing collected write and its flush finish before takeover. The deferral remembers an
 accepted warning when the wrapped handler returns, which can precede the collector's final
 write; the handler's lock still excludes takeover until that write and flush end.
@@ -382,7 +395,8 @@ of its `stream` property, also on a subclass that inherits the property.
 
 Three cases are outside this output rule: a write to another stream object, such as a direct
 write to `sys.__stderr__`; a direct call of a subclass's own `handle` by other code outside the
-four routes; and a call whose stream descriptor's defining class and handler class are both
+four routes, whose base `handle` then emits as it does for a handler without an own `handle`;
+and a call whose stream descriptor's defining class and handler class are both
 immutable. That last call runs unchanged. An immutable handler class with a stream instance
 attribute is still collected.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes

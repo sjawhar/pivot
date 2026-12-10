@@ -81,7 +81,7 @@ def is_native_formatter(
                     f"{safe_formatter.__qualname__}.{name}"
                 ):
                     return False
-            elif not _is_logging_function(method, qualname):
+            elif not is_logging_function(method, qualname):
                 return False
     return True
 
@@ -114,7 +114,7 @@ def native_line(formatter: logging.Formatter, record: logging.LogRecord) -> str:
     # Step 1, once per call. logging's own getMessage is ``str(msg) % args``, which
     # percent_message computes with each argument converted once, keeping a composed template's
     # or argument's terminal view.
-    if "getMessage" not in vars(record) and _is_logging_function(
+    if "getMessage" not in vars(record) and is_logging_function(
         type(record).getMessage, "LogRecord.getMessage"
     ):
         text = display.text_of(record.msg)
@@ -169,7 +169,7 @@ def native_line(formatter: logging.Formatter, record: logging.LogRecord) -> str:
     return line
 
 
-def _is_logging_function(method: object, qualname: str) -> bool:
+def is_logging_function(method: object, qualname: str) -> bool:
     """Whether ``method`` is the function ``logging/__init__.py`` defines under ``qualname``."""
     return (
         getattr(method, "__globals__", None) is vars(logging)

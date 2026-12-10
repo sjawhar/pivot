@@ -7,6 +7,7 @@ import logging
 import logging.handlers
 import sys
 import threading
+import types
 from typing import TYPE_CHECKING, Any, TextIO, cast
 
 from pivot import display
@@ -210,6 +211,38 @@ def _runs_own_emit(handler: logging.Handler) -> bool:
     return "emit" in vars(handler) or type(handler).emit is not vars(logging.StreamHandler)["emit"]
 
 
+def _runs_own_handle(handler: logging.Handler) -> bool:
+    """Whether a route's call of the handler's handle runs a handle of its own.
+
+    Handler.handle as logging defines it, and Pivot's hook, installed or not, are not its own.
+    An instance handle that is a method bound to the handler counts as that method's function,
+    as when the TUI's console deferral saves the handle and puts it back; any other instance
+    handle, an unrelated partial included, is its own. Only that deferral's wrapper is read
+    through, to the handle that it saved, so the wrapper alone is not an own handle.
+    """
+    function: object = type(handler).handle
+    fields = vars(handler)
+    if "handle" in fields:
+        # Only _run_common makes the wrapper. Importing it here would make an import cycle and
+        # load the engine at startup, so it is read from sys.modules.
+        beneath: Callable[[logging.Handler, object], object] | None = getattr(
+            sys.modules.get("pivot.cli._run_common"), "beneath_deferral", None
+        )
+        handle: object = fields["handle"] if beneath is None else beneath(handler, fields["handle"])
+        # Exact types, here and below: isinstance, inspect.ismethod and inspect.isfunction follow
+        # a forwarded __class__, and neither type can be subclassed, so the check reads no user
+        # attribute (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py -k proxy).
+        if not (type(handle) is types.MethodType and handle.__self__ is handler):
+            return True
+        function = handle.__func__
+    if function is handle_record:
+        return False
+    return not (
+        type(function) is types.FunctionType
+        and _terminal_values.is_logging_function(function, "Handler.handle")
+    )
+
+
 def _emit_collected(
     handler: logging.StreamHandler[TextIO],
     record: logging.LogRecord,
@@ -250,20 +283,27 @@ def _emit_collected(
 
 
 def _collect_call(
-    handler: logging.Handler, record: logging.LogRecord, call: Callable[[logging.LogRecord], object]
+    handler: logging.Handler,
+    record: logging.LogRecord,
+    call: Callable[[logging.LogRecord], object],
+    *,
+    whole_handle: bool,
 ) -> None:
-    """Set up collection once across routes; ordinary emits and nonterminals run unchanged.
+    """Set up collection once across routes; ordinary handlers and nonterminals run unchanged.
 
-    Only a handler whose own type is a StreamHandler is read further. An own emit's stream is
-    read under the handler's lock, which another thread's collecting call holds while its
-    collector stands in for the stream, so this call never takes that collector for a nonprocess
-    stream. A handler that runs StreamHandler.emit takes no extra lock. A call that two immutable
-    classes decline runs unchanged, under that lock.
+    A route's call of the whole handle collects for an own handle or an own emit. The base
+    handle hook's accepted emit collects for an own emit only, so the emit inside an own handle
+    that other code calls directly keeps its native line. Only a handler whose own type is a
+    StreamHandler is read further. A collecting handler's stream is read under the handler's
+    lock, which another thread's collecting call holds while its collector stands in for the
+    stream, so this call never takes that collector for a nonprocess stream. A handler that
+    collects nothing takes no extra lock. A call that two immutable classes decline runs
+    unchanged, under that lock.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
         or collection_for(handler) is not None
-        or not _runs_own_emit(handler)
+        or not (_runs_own_emit(handler) or (whole_handle and _runs_own_handle(handler)))
     ):
         call(record)
         return
@@ -294,7 +334,7 @@ def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> Non
     if issubclass(type(handler), logging.StreamHandler) and (
         "handle" in vars(handler) or type(handler).handle is not vars(logging.Handler)["handle"]
     ):
-        _collect_call(handler, record, handler.handle)
+        _collect_call(handler, record, handler.handle, whole_handle=True)
     else:
         handler.handle(record)
 
@@ -307,7 +347,7 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
     if accepted:
         self.acquire()
         try:
-            _collect_call(self, record, self.emit)
+            _collect_call(self, record, self.emit, whole_handle=False)
         finally:
             self.release()
     return accepted
