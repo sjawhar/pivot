@@ -379,10 +379,10 @@ called it for that spec.
 A bound entry shows its receiver, not whose attribute the caller read, and a shared binding, an
 entry not bound to the loader itself (a static method, a class method of an instance loader, or a
 bound method of another object), does not show which loader object the caller used.
-So when another observed loader's entry matched, a call whose matched entries are all shared
-bindings counts as that library or alias selection's own load only when the import system calls
-it for that spec, the name matches, the spec's own loader resolves the entry to the binding the
-call runs (the same code, closure contents and receiver), and the binding-source rule holds.
+Otherwise, a call whose matched entries are all shared bindings counts as that library or alias
+selection's own load only when the import system calls it for that spec, the name matches, the
+spec's own loader resolves the entry to the binding the call runs (the same code, closure contents
+and receiver), and the binding-source rule holds.
 Those callers are `module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by
 `importlib.reload`) for `exec_module`, and `_load_backward_compatible` (the legacy fallback) or
 `_exec` for `load_module`.
