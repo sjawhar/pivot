@@ -112,11 +112,13 @@ All commands support:
   a wrapper of its `stream` property, also on a subclass that inherits the property; the
   class's entries are as before once the last such call ends.
   On a pipe or a redirected file, writes appear immediately and formatting follows the
-  native or custom rule above. Three cases are outside this output rule: writes to another
+  native or custom rule above. Four cases are outside this output rule: writes to another
   stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
   `handle` by other code outside the four routes, whose base `handle` then emits as it does
-  for a handler without an own `handle`; and a call whose stream descriptor's defining class
-  and handler class are both immutable. That last call runs unchanged.
+  for a handler without an own `handle`; writes that a subclass's own `handle` makes to its
+  stream after another thread replaced that stream during the call, with `setStream` or by
+  assignment, which reach the terminal as written; and a call whose stream descriptor's
+  defining class and handler class are both immutable. That last call runs unchanged.
   `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.

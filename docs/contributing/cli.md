@@ -354,13 +354,16 @@ Across a call, collection holds a handler's lock only where logging does: inside
 subclass's own `handle`, so an own `handle` can hand its record to another thread that logs
 through the same handler and wait for it. The handler's lock is otherwise taken only briefly: to
 decide the call (read its stream, through a `stream` property where it has one, ask `isatty`, and
-put the collector in place), as native `emit` and `setStream` run stream code under that lock; to
-put a collector in place of a stream attribute back; and for the final collected write and its
-flush, as `emit`'s own write does. Calls of one handler can therefore overlap, and other threads
-can log through it while a call collects: each write goes to the collection of the call whose
-context made it, and a write from outside every collecting call goes to the real stream
-unchanged. The TUI's console deferral, below, also holds the handler's lock across logging's own
-`handle`.
+put the collector in place), as native `emit` and `setStream` run stream code under that lock;
+and, once the call has returned or raised, for one hold that puts the stand-in back, ends the call
+and makes the final collected write and its flush, as `emit`'s own write does. Calls of one
+handler can therefore overlap, and other threads can log through it while a call collects: each
+write goes to the collection of the call whose context made it, and a write from outside every
+collecting call goes to the real stream unchanged. A context copied during the call into another
+thread is part of the call only while that thread holds the handler's lock in Pivot's
+`Handler.handle` hook; otherwise its write is any other thread's, escaped by the native `emit`, or
+collected by a collecting call of its own. The TUI's console deferral, below, also holds the
+handler's lock across logging's own `handle`.
 
 A stream instance attribute is swapped for a collector while the handler's collecting calls run.
 Overlapping calls share that stand-in, and the last call to end restores the handler's own stream
@@ -435,12 +438,17 @@ collected terminal output, while the native path hides them on a pipe. While any
 call of the class's instances runs, `vars(cls)` and `inspect.getattr_static` show the wrapper
 of its `stream` property, also on a subclass that inherits the property.
 
-Three cases are outside this output rule: a write to another stream object, such as a direct
+Four cases are outside this output rule: a write to another stream object, such as a direct
 write to `sys.__stderr__`; a direct call of a subclass's own `handle` by other code outside the
-four routes, whose base `handle` then emits as it does for a handler without an own `handle`;
-and a call whose stream descriptor's defining class and handler class are both
-immutable. That last call runs unchanged. An immutable handler class with a stream instance
-attribute is still collected.
+four routes, whose base `handle` then emits as it does for a handler without an own `handle`; a
+write that a subclass's own `handle` makes to its stream after another thread replaced that
+stream during the call, with `setStream` or by assignment (as when `setStream(other)` and then
+`setStream(original)` put the real stream back in place of Pivot's stand-in), so the rest of the
+call's writes reach the terminal as written, since only keeping the handler's stream wrapped
+could reach them (`setStream` swaps under the handler's lock, so this needs an own `handle` that
+writes outside that lock); and a call whose stream descriptor's defining class and handler class
+are both immutable. That last call runs unchanged. An immutable handler class with a stream
+instance attribute is still collected.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes
 through its own Rich console, and a claim needs the `c-richhandler` check of its actual output.
 
