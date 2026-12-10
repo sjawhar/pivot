@@ -288,9 +288,10 @@ with Pipeline("plan") as pipeline:
 - **A recorded object that is not at hand.** `pivot status` and `pivot repro`
   decide from local state, as they do for outputs, and contact no remote: an
   object the lock records counts as available when it is in the cache, or when
-  the remote index (filled by `pivot push`, `pull`, `fetch` and `status --remote`,
-  and by a run that completed after its read, or its restore from a remote
-  run-cache row, fetched the object) records it on the default remote.
+  the remote index (filled by `pivot push`, `pull`, `fetch`, `commit` and
+  `status --remote`, by a run that completed after its read fetched the object,
+  and by a restore from a remote run-cache row that fetched it) records it on
+  the default remote.
   Otherwise `pivot status` reports the stage stale, naming the objects and why,
   and suggests `pivot pull`, which fetches them, when a remote is configured and
   pulling brings the stage up to date (not beside an edited metric, or below a

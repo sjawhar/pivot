@@ -638,7 +638,7 @@ def test_the_confirmation_lists_from_fifty_objects(
     existence request. It skips them all and the index lists them all after; the dry run asks
     the same and writes nothing.
 
-    With the index listing none, it fails under M-IDX, where ``_plan_push`` takes
+    It fails under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing. The 49
     row fails under M-49, which sets ``batch.BULK_EXISTS_LIST_THRESHOLD = 49``. The 50 and 51
     rows fail under M-52, which sets ``batch.BULK_EXISTS_LIST_THRESHOLD = 52``."""
@@ -729,7 +729,7 @@ def test_a_failed_confirmation_fails_the_push_and_changes_nothing(
     an untargeted push fails naming the cause, sends nothing and changes no index entry. Its
     dry run fails the same.
 
-    With the index listing none, it fails under M-IDX, where ``_plan_push`` takes
+    It fails under M-IDX, where ``_plan_push`` takes
     ``absent = sorted(hashes - indexed)`` from the index and asks the remote nothing. It fails
     under M-SWALLOW, where ``_plan_push`` takes a returned ``RemoteError`` as "the remote lacks
     every hash"."""
@@ -831,7 +831,7 @@ def test_a_failed_upload_leaves_no_index_entry(
     """The remote lacks data.txt's object, which the cache holds, and its upload fails: the push
     fails naming the upload's error, and the index lists no entry for the object.
 
-    Not indexed, it fails under M-SENT-ALL, where ``_push_objects`` adds every uploaded
+    It fails under M-SENT-ALL, where ``_push_objects`` adds every uploaded
     hash to the index, the failed ones too."""
     backend = _backend(remote)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
