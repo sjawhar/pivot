@@ -141,7 +141,8 @@ restore, in every checkout mode.
 ### Listing files
 
 A lock file records a directory by its listing's hash, its total size and its
-file count (`listing`, `size`, `nfiles`), and a file by its `hash`. The
+file count (`listing`, `size`, `nfiles`), and a file by its `hash` and its
+executable bit (`isexec`, `true` when its owner may execute it). The
 directory's members are in its *listing*, a text file committed beside the
 lock: one line per file (`<hash> <size> <x|-> <path>`, `x` when its owner may
 execute it) and one per deepest empty directory (`- - - <path>/`), sorted by
@@ -210,11 +211,15 @@ A lock file an earlier Pivot wrote (any `schema_version` below 3; one that
 records a directory lists the directory's files inside it) is read as it is,
 with one warning naming it: each directory it lists stands for its listing, and
 that listing goes into the cache, so nothing reruns or restores differently
-because of the lock's format. The next time its stage's lock is written, it is
-written in this format, with its listing files. A lock a newer Pivot wrote is
-read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is, its
-inline file list standing in for the listing, with one warning; `pivot track
---force <path>` converts it.
+because of how it lists a directory. The next time its stage's lock is written,
+it is written in this format, with its listing files. A lock a newer Pivot wrote
+is read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is,
+its inline file list standing in for the listing, with one warning; `pivot track
+--force <path>` converts it. Every Pivot up to 0.14.0 recorded a single file
+with no executable bit: a lock that records one runs its stage once, and a
+`.pvt` of one reads as not executable until `pivot track --force <path>`
+records its bit (see
+[Records written before Pivot recorded executable bits](caching.md#records-written-before-pivot-recorded-executable-bits)).
 
 **A team upgrades together.** Everyone who works on a project upgrades Pivot
 together. A release before this
@@ -327,11 +332,12 @@ A downstream stage takes the directory in one of two ways:
 - **One file** (`fit(parts["train.csv"])`, or `out.parts["train.csv"]` for a
   `TypedDict` field): the parameter receives that file's value, or its path
   when the producer's files are `pathlib.Path`. The consumer's lock records
-  that file's hash alone, so it reruns when that file changes and not when
+  that file's hash and executable bit, so it reruns when that file's bytes or
+  owner execute bit change and not when
   another file in the directory does. A run where the producer did not write
   the file fails the consumer with `missing deps:` naming the producer and the
   file, and a path that names a directory inside the output fails it with
-  `unreadable deps:`; `pivot status` reads the file's hash from the
+  `unreadable deps:`; `pivot status` reads the file's hash and bit from the
   producer's lock when the directory is not on disk.
 
 A key must be a relative path with an extension, with no `..`, backslash,
