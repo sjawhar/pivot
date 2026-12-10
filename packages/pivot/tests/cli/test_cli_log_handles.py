@@ -742,19 +742,31 @@ def test_console_takeover_waits_for_an_own_handle_that_holds_no_lock(
     assert pipe_result.stderr == _TAKEOVER_PIPE.encode(), pipe_result
 
 
-# Root's only handler, (a) and then (b), inside the TUI's console deferral with hold_now=True: the
-# warning logged inside is held, and printed as the block ends. (a) An own handle, no emit of its
-# own, that writes HD: and the message to its stream once its filters pass the record. (b) An own
-# handle that gives a record its filters pass to the base handle on a one-thread pool and waits at
-# most two seconds for it, so a lock held across the call raises a timeout.
+# Root's only handler, inside the TUI's console deferral with hold_now=True: _log_held logs a
+# warning inside, which is held, and printed as the block ends, once, through the handler's own
+# handle, which notes in passed each record that its filters pass.
 _HELD_AT_EXIT = r"""
-import concurrent.futures, logging, sys
+import logging, sys
 from pivot.cli import _run_common
 
-pool = concurrent.futures.ThreadPoolExecutor(1)
 passed = []  # each handler whose own handle passed a record, once per record
 
 
+def _log_held(handler):
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging():
+            root.warning(RAW)
+            assert passed == [], ('the record was not held', passed)
+        assert passed == [handler], passed
+    finally:
+        root.handlers[:] = saved
+"""
+# An own handle, no emit of its own, that writes HD: and the message to its stream once its
+# filters pass the record.
+_HELD_WRITES = r"""
 class WritesWhenPassing(logging.StreamHandler):
     def handle(self, record):
         if not self.filter(record):
@@ -762,6 +774,16 @@ class WritesWhenPassing(logging.StreamHandler):
         passed.append(self)
         self.stream.write('HD:' + record.getMessage() + '\n')
         return True
+
+
+_log_held(WritesWhenPassing(sys.stderr))
+"""
+# An own handle that gives a record its filters pass to the base handle on a one-thread pool and
+# waits at most two seconds for it, so a lock held across the call raises a timeout.
+_HELD_OFFLOADS = r"""
+import concurrent.futures
+
+pool = concurrent.futures.ThreadPoolExecutor(1)
 
 
 class Offloads(logging.StreamHandler):
@@ -774,41 +796,47 @@ class Offloads(logging.StreamHandler):
 
 offloads = Offloads(sys.stderr)
 offloads.setFormatter(logging.Formatter('E:%(message)s'))
-root = logging.getLogger()
-saved = root.handlers[:]
 try:
-    for handler in (WritesWhenPassing(sys.stderr), offloads):
-        root.handlers[:] = [handler]
-        with _run_common.defer_console_logging():
-            root.warning(RAW)
-            assert passed == [], ('the record was not held', passed)
-        assert passed == [handler], passed
-        passed.clear()
+    _log_held(offloads)
 finally:
-    root.handlers[:] = saved
     pool.shutdown(wait=True)
 """
-# (a) collected and escaped once on a terminal, as written on a pipe; (b) the native line.
-_HELD_AT_EXIT_PTY = f"HD:{_VISIBLE}\nE:{_VISIBLE}\n"
-_HELD_AT_EXIT_PIPE = f"HD:{_RAW}\nE:{_VISIBLE}\n"
+# writes: collected and escaped once on a terminal, as written on a pipe. offloads: the native
+# line, on a terminal and a pipe alike.
+_HELD_WRITES_PTY = f"HD:{_VISIBLE}\n"
+_HELD_WRITES_PIPE = f"HD:{_RAW}\n"
+_HELD_OFFLOADS_LINE = f"E:{_VISIBLE}\n"
 
 
+@pytest.mark.parametrize(
+    ("handler_source", "expected_pty", "expected_pipe"),
+    (
+        pytest.param(_HELD_WRITES, _HELD_WRITES_PTY, _HELD_WRITES_PIPE, id="writes"),
+        pytest.param(_HELD_OFFLOADS, _HELD_OFFLOADS_LINE, _HELD_OFFLOADS_LINE, id="offloads"),
+    ),
+)
 def test_console_deferral_release_collects_an_own_handles_held_record_without_a_lock(
     terminal_probe_driver: terminal_probe.Probe,
+    handler_source: str,
+    expected_pty: str,
+    expected_pipe: str,
 ) -> None:
     """The TUI's console deferral holds a warning logged while it holds, and as it ends prints
-    the record once through the handler's own ``handle``, collected, with no lock held. (a) An
-    own ``handle`` that writes to its stream: on a terminal its whole write shows escaped once,
-    and on a pipe it prints as written. (b) An own ``handle`` that hands the record to the base
-    ``handle`` on a worker thread and waits for it: the worker takes the handler's lock, which
-    the release does not hold, and prints the native line."""
+    the record once through the handler's own ``handle``, collected, with no lock held.
+    ``writes``: an own ``handle`` that writes to its stream: on a terminal its whole write shows
+    escaped once, and on a pipe it prints as written. ``offloads``: an own ``handle`` that hands
+    the record to the base ``handle`` on a worker thread and waits for it: the worker takes the
+    handler's lock, which the release does not hold, and prints the native line on a terminal
+    and a pipe alike."""
     probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(probe, "own-handle-held-at-exit", _HELD_AT_EXIT)
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-held-at-exit", _HELD_AT_EXIT + handler_source
+    )
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
 
-    assert pty_result.stderr == _HELD_AT_EXIT_PTY.encode(), pty_result
-    assert pipe_result.stderr == _HELD_AT_EXIT_PIPE.encode(), pipe_result
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
 
 # An own handle, no emit of its own, on a logger of its own; the case's stdout is the pipeline's
