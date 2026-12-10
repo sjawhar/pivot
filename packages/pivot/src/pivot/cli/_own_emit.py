@@ -71,21 +71,33 @@ _lock_holds = _LockHolds()
 
 
 def collection_for(handler: object) -> _StreamCollector | None:
-    """The collector of this handler's collecting call in the current context, while it runs.
+    """The collector of this handler's collecting call in the current context, while it runs,
+    for deciding whether a write is collected (left for the collector to escape).
 
     A context copied during the call can run on another thread. There the call counts only while
     handle_record holds the handler's lock, which _emit_collected takes to end the call; any
-    other writer on that thread is outside the call, as on any other thread.
+    other writer on that thread decides as on any other thread.
     """
+    collector = _open_collector(handler)
+    if collector is None or collector.thread == threading.get_ident():
+        return collector
+    return collector if id(handler) in _lock_holds.ids else None
+
+
+def _open_collector(handler: object) -> _StreamCollector | None:
+    """The open collecting call of this handler that the current context holds, on any thread:
+    the current thread's own call first, else one whose context this one copied."""
+    ident = threading.get_ident()
+    copied: _StreamCollector | None = None
     for collector in _active_collectors.get():
         # A context copied during a call still holds its collector after the call has ended.
-        if (
-            collector.bound_handler is handler
-            and collector.in_call
-            and (collector.thread == threading.get_ident() or id(handler) in _lock_holds.ids)
-        ):
+        if collector.bound_handler is not handler or not collector.in_call:
+            continue
+        if collector.thread == ident:
             return collector
-    return None
+        if copied is None:
+            copied = collector
+    return copied
 
 
 def listen_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
@@ -226,8 +238,10 @@ def wait_for_calls_before(handlers: Collection[logging.Handler], cutoff: int) ->
 class _StreamCollector:
     """Collect into a call of this handler on this stream, otherwise write to the bound stream.
 
-    A collector saved by an emit remains usable after that call. Every other attribute, including
-    flush, belongs to the real stream. Only finish writes and flushes the completed collection.
+    A write from a context copied during the call joins it on any thread while the call runs,
+    and goes to the bound stream unchanged after it. A collector saved by an emit remains usable
+    after that call. Every other attribute, including flush, belongs to the real stream. Only
+    finish writes and flushes the completed collection.
     """
 
     in_call: bool  # Whether the call this collector was made for still runs.
@@ -235,6 +249,8 @@ class _StreamCollector:
     _handler: logging.Handler
     _stream: TextIO
     _parts: list[str]
+    # Orders a write from a copied context on another thread against the call's end.
+    _parts_lock: threading.Lock
     # The marks that handle_record handed over, to run once finish has written the text.
     _marks: list[tuple[WriteListener, tuple[object, ...]]]
 
@@ -244,6 +260,7 @@ class _StreamCollector:
         self._handler = handler
         self._stream = stream
         self._parts = list[str]()
+        self._parts_lock = threading.Lock()
         self._marks = list[tuple[WriteListener, tuple[object, ...]]]()
 
     @property
@@ -257,14 +274,18 @@ class _StreamCollector:
         return self._stream
 
     def write(self, text: object) -> int:
-        active = collection_for(self._handler)
-        if active is None or active.bound_stream is not self._stream:
-            return self._stream.write(cast("str", text))
-        # Match a text stream's refusal inside emit, where the subclass can see it.
-        if not isinstance(text, str):
-            raise TypeError(f"write() argument must be str, not {type(text).__name__}")
-        active._parts.append(text)
-        return len(text)
+        """Append to the open call of the handler that this context holds, on any thread, while
+        it runs; otherwise write to the bound stream unchanged."""
+        active = _open_collector(self._handler)
+        if active is not None and active.bound_stream is self._stream:
+            # Match a text stream's refusal inside emit, where the subclass can see it.
+            if not isinstance(text, str):
+                raise TypeError(f"write() argument must be str, not {type(text).__name__}")
+            with active._parts_lock:
+                if active.in_call:
+                    active._parts.append(text)
+                    return len(text)
+        return self._stream.write(cast("str", text))
 
     def writelines(self, lines: Iterable[object]) -> None:
         for text in lines:
@@ -276,6 +297,12 @@ class _StreamCollector:
     def mark_after_write(self, listener: WriteListener, key: tuple[object, ...]) -> None:
         """Have ``listener`` mark ``key`` printed once finish has written this call's text."""
         self._marks.append((listener, key))
+
+    def end(self) -> None:
+        """End the call: from now on a write from a context copied during it goes to the bound
+        stream, so finish has every part written before."""
+        with self._parts_lock:
+            self.in_call = False
 
     def finish(self) -> None:
         """Escape the whole call once, keep one final LF raw, write it and flush; write nothing
@@ -313,7 +340,7 @@ class _StreamDescriptor:
         self.calls = 0
 
     def __get__(self, instance: object, owner: type[object] | None = None) -> Any:
-        active = collection_for(instance)
+        active = _open_collector(instance)
         if active is not None:
             return active
         return self.original.__get__(instance, owner)
@@ -523,17 +550,18 @@ def _emit_collected(
     finally:
         handler.acquire()
         try:
-            # A writer on another thread is part of the call only while it holds this lock in
-            # handle_record (collection_for), so it finds the stand-in and the open call together:
-            # it collects and hands its marks to this collector before the final write, or writes
-            # escaped to the stream and marks after it.
+            # A writer on another thread decides as part of the call only while it holds this
+            # lock in handle_record (collection_for), so it finds the stand-in and the open call
+            # together: it collects and hands its marks to this collector before the final write,
+            # or writes escaped to the stream and marks after it. Any other write from a copied
+            # context joins the call until end(), and goes to the stream unchanged after it.
             try:
                 if call_error is None:
                     swapped.close()
                 else:
                     swapped.__exit__(type(call_error), call_error, call_error.__traceback__)
             finally:
-                collector.in_call = False
+                collector.end()
                 try:
                     collector.finish()
                 except RecursionError:
@@ -568,11 +596,13 @@ def _collect_call(
     collection. Once the call has returned or raised, one hold of the lock puts the stand-in
     back and makes the final write. The stack that holds the stand-in spans the set-up and the
     call, so an error between them still undoes it. The call is counted for the TUI's takeover
-    to wait on. A call that two immutable classes decline runs unchanged.
+    to wait on. A call that two immutable classes decline runs unchanged. A call in a context
+    that holds an open collecting call of the handler, one copied during it on another thread
+    included, runs inside that call, with no set-up and so no lock of its own.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
-        or collection_for(handler) is not None
+        or _open_collector(handler) is not None
         or not (_runs_own_emit(handler) or (whole_handle and _runs_own_handle(handler)))
     ):
         call(record)
@@ -655,16 +685,18 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
             record = accepted
         if accepted:
             self.acquire()
-            # While this lock is held, a context copied during a collecting call of this handler
-            # on another thread writes into that call (collection_for).
-            holds = _lock_holds.ids
-            holds.append(id(self))
             try:
-                _collect_call(self, record, self.emit, whole_handle=False)
-                if call is not None:
-                    _mark_written(call, listeners)
+                # While this lock is held, a context copied during a collecting call of this
+                # handler on another thread counts as part of that call (collection_for).
+                holds = _lock_holds.ids
+                holds.append(id(self))
+                try:
+                    _collect_call(self, record, self.emit, whole_handle=False)
+                    if call is not None:
+                        _mark_written(call, listeners)
+                finally:
+                    holds.pop()
             finally:
-                holds.pop()
                 self.release()
         return accepted
     finally:
