@@ -1431,8 +1431,8 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                     except BaseException as error:
                         errors.append(error)
                     finally:
-                        # A takeover that skips the busy handler's lock returns at once, then
-                        # signals the boundary here.
+                        # On a terminal, takeover that skips the busy handler's lock returns at once,
+                        # then signals the boundary here.
                         boundary.set()
 
                 writer = threading.Thread(target=_pass_record, name='passing')
