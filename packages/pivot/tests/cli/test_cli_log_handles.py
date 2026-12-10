@@ -1881,13 +1881,13 @@ handler.setFormatter(logging.Formatter('E:%(message)s'))
 _in_deferral(handler, _raises_then_prints)
 """
 )
-# failed-write: the case's stderr, the plain handler's stream, raises on its first write, as a
-# full non-blocking pipe can, so logging's emit hands the failure to handleError; its logging
-# error report goes aside to report. The warning whose write failed, then an equal one, then
-# takeover, then an equal one during the TUI.
-_FAILED_WRITE = (
-    _MARKED_WHERE_WRITTEN
-    + r"""
+# The case's stderr, FailsOnce: once fail(name) has armed it, the next write or flush raises, as a
+# full non-blocking pipe can; every other call passes on to the real stream. _reported_aside makes
+# a handler's handleError write Python's logging error report to report instead of stderr.
+# _on_failing_stderr makes the handler on that stream and runs a scenario with it beneath the
+# deferral; _fails_once_then_twice's scenario arms the failure, logs W: twice and takes over,
+# then checks how many logging error reports were written.
+_FAILING_STDERR = r"""
 import io
 
 report = io.StringIO()
@@ -1896,22 +1896,30 @@ report = io.StringIO()
 class FailsOnce:
     def __init__(self, target):
         self.target = target
-        self.failed = False
+        self.failing = None
+
+    def fail(self, name):
+        self.failing = name
 
     def isatty(self):
         return self.target.isatty()
 
-    def write(self, text):
-        if not self.failed:
-            self.failed = True
+    def _passed_on(self, name, *args):
+        if self.failing == name:
+            self.failing = None
             raise BlockingIOError(11, 'Resource temporarily unavailable')
-        return self.target.write(text)
+        return getattr(self.target, name)(*args)
+
+    def write(self, text):
+        return self._passed_on('write', text)
 
     def flush(self):
-        self.target.flush()
+        return self._passed_on('flush')
 
 
-def _reported_aside(handle_error):
+def _reported_aside(handler):
+    handle_error = handler.handleError
+
     def handle_error_aside(record):
         saved = sys.stderr
         sys.stderr = report
@@ -1920,25 +1928,173 @@ def _reported_aside(handle_error):
         finally:
             sys.stderr = saved
 
-    return handle_error_aside
+    handler.handleError = handle_error_aside
+    return handler
 
 
-def _fails_then_prints(root, console):
+def _on_failing_stderr(make_handler, scenario):
+    previous = sys.stderr
+    sink = sys.stderr = FailsOnce(previous)
+    try:
+        handler = make_handler(sink)
+        handler.setFormatter(logging.Formatter('E:%(message)s'))
+        _in_deferral(handler, lambda root, console: scenario(root, console, sink))
+    finally:
+        sys.stderr = previous
+
+
+def _fails_once_then_twice(name, reports):
+    def scenario(root, console, sink):
+        sink.fail(name)
+        root.warning('W:' + RAW)
+        root.warning('W:' + RAW)
+        console.start_holding()
+        assert report.getvalue().count('--- Logging error ---') == reports, report.getvalue()
+
+    return scenario
+"""
+# failed-write: a plain handler's first write fails, so logging's emit hands the failure to
+# handleError; the warning whose write failed, then an equal one, then takeover, then an equal
+# one during the TUI.
+_FAILED_WRITE = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+def _fails_then_prints(root, console, sink):
+    sink.fail('write')
     root.warning('transient:' + RAW)
     assert report.getvalue().startswith('--- Logging error ---\n'), report.getvalue()
     assert 'BlockingIOError: [Errno 11] Resource temporarily unavailable' in report.getvalue()
     _twice_then_in_the_tui('transient:' + RAW)(root, console)
 
 
-previous = sys.stderr
-sink = sys.stderr = FailsOnce(previous)
-try:
-    handler = logging.StreamHandler(sink)
-    handler.setFormatter(logging.Formatter('E:%(message)s'))
-    handler.handleError = _reported_aside(handler.handleError)
-    _in_deferral(handler, _fails_then_prints)
-finally:
-    sys.stderr = previous
+_on_failing_stderr(lambda sink: _reported_aside(logging.StreamHandler(sink)), _fails_then_prints)
+"""
+)
+# tqdm-emit-write-fails: an own emit, as tqdm's logging handler has, writes to its stream, flushes
+# and hands a failure to handleError itself; the first write to the case's stderr fails.
+_TQDM_EMIT_WRITE_FAILS = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+class WritesLikeTqdm(logging.StreamHandler):
+    def emit(self, record):
+        try:
+            self.stream.write(self.format(record) + '\n')
+            self.flush()
+        except Exception:
+            self.handleError(record)
+
+
+_on_failing_stderr(
+    lambda sink: _reported_aside(WritesLikeTqdm(sink)), _fails_once_then_twice('write', 1)
+)
+"""
+)
+# base-handle-write-fails: PassesThrough, an own handle that hands the record to the base handle;
+# the first write to the case's stderr fails.
+_BASE_HANDLE_WRITE_FAILS = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+_on_failing_stderr(
+    lambda sink: _reported_aside(PassesThrough(sink)), _fails_once_then_twice('write', 1)
+)
+"""
+)
+# swallowing-handle-error: a plain emit with an own handleError that reports nothing; the first
+# write to the case's stderr fails.
+_SWALLOWED_WRITE_FAILURE = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+class SwallowsErrors(logging.StreamHandler):
+    def handleError(self, record):
+        pass
+
+
+_on_failing_stderr(SwallowsErrors, _fails_once_then_twice('write', 0))
+"""
+)
+# flush-fails: a plain handler whose first flush fails once its write has gone through.
+_FLUSH_FAILS = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+_on_failing_stderr(
+    lambda sink: _reported_aside(logging.StreamHandler(sink)), _fails_once_then_twice('flush', 1)
+)
+"""
+)
+# nested-notes: an own handle that runs its filters and then hands the record to the base handle,
+# and an own filter that, once the filter list has passed W:, logs note N through root, the next
+# N each time, except while it is logging one.
+_NOTES_LOGGED_BY_AN_OWN_FILTER = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+import itertools
+
+
+class FiltersThenLogsNotes(logging.StreamHandler):
+    notes = itertools.count(1)
+    busy = False
+
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        return super().handle(record)
+
+    def filter(self, record):
+        passed = super().filter(record)
+        if passed and record.getMessage() == 'W:' + RAW and not FiltersThenLogsNotes.busy:
+            FiltersThenLogsNotes.busy = True
+            try:
+                logging.getLogger().warning('note %d', next(FiltersThenLogsNotes.notes))
+            finally:
+                FiltersThenLogsNotes.busy = False
+        return passed
+
+
+handler = FiltersThenLogsNotes(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _twice_then_in_the_tui('W:' + RAW))
+"""
+)
+# nested-declined: as nested-notes, but the nested record is X:, marked skip, which the own handle
+# declines once its filters have passed it; W:, then X: unmarked, then takeover.
+_NESTED_RECORD_DECLINED = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+class DeclinesANestedRecord(logging.StreamHandler):
+    busy = False
+
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        if getattr(record, 'skip', False):
+            return False
+        return super().handle(record)
+
+    def filter(self, record):
+        passed = super().filter(record)
+        if passed and record.getMessage() == 'W:' + RAW and not DeclinesANestedRecord.busy:
+            DeclinesANestedRecord.busy = True
+            try:
+                logging.getLogger().warning('X:' + RAW, extra={'skip': True})
+            finally:
+                DeclinesANestedRecord.busy = False
+        return passed
+
+
+def _w_then_x(root, console):
+    root.warning('W:' + RAW)
+    root.warning('X:' + RAW)
+    console.start_holding()
+
+
+handler = DeclinesANestedRecord(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _w_then_x)
 """
 )
 # silent-emit: an own emit returns without writing on its first call, then lets the base emit
@@ -1982,6 +2138,10 @@ _MARKED_PREFIXED_PIPE = f"E:[app] prefixed:{_RAW}\n"
 _MARKED_RAISED_LINE = f"E:raised:{_VISIBLE}\n"
 _MARKED_TRANSIENT_LINE = f"E:transient:{_VISIBLE}\n"
 _MARKED_AFTER_LINE = f"E:after:{_VISIBLE}\n"
+_MARKED_W_ONCE = f"E:W:{_VISIBLE}\n"
+_MARKED_NOTES_PTY = f"E:note 1\\x0aE:note 2\\x0aE:W:{_VISIBLE}\n"
+_MARKED_NOTES_PIPE = f"E:note 1\nE:note 2\nE:W:{_VISIBLE}\n"
+_MARKED_W_THEN_X = f"E:W:{_VISIBLE}\nE:X:{_VISIBLE}\n"
 
 
 @pytest.mark.parametrize(
@@ -2050,6 +2210,26 @@ _MARKED_AFTER_LINE = f"E:after:{_VISIBLE}\n"
             _FAILED_WRITE, _MARKED_TRANSIENT_LINE, _MARKED_TRANSIENT_LINE, id="failed-write"
         ),
         pytest.param(_SILENT_IN_EMIT, _MARKED_AFTER_LINE, _MARKED_AFTER_LINE, id="silent-emit"),
+        pytest.param(_TQDM_EMIT_WRITE_FAILS, _MARKED_W_ONCE, "", id="tqdm-emit-write-fails"),
+        pytest.param(
+            _BASE_HANDLE_WRITE_FAILS, _MARKED_W_ONCE, _MARKED_W_ONCE, id="base-handle-write-fails"
+        ),
+        pytest.param(
+            _SWALLOWED_WRITE_FAILURE,
+            _MARKED_W_ONCE,
+            _MARKED_W_ONCE,
+            id="swallowing-handle-error",
+        ),
+        pytest.param(_FLUSH_FAILS, _MARKED_W_ONCE, _MARKED_W_ONCE, id="flush-fails"),
+        pytest.param(
+            _NOTES_LOGGED_BY_AN_OWN_FILTER,
+            _MARKED_NOTES_PTY,
+            _MARKED_NOTES_PIPE,
+            id="nested-notes",
+        ),
+        pytest.param(
+            _NESTED_RECORD_DECLINED, _MARKED_W_THEN_X, _MARKED_W_THEN_X, id="nested-declined"
+        ),
     ),
 )
 def test_console_deferral_marks_printed_the_warning_that_logging_writes(
@@ -2057,27 +2237,44 @@ def test_console_deferral_marks_printed_the_warning_that_logging_writes(
 ) -> None:
     """Beneath the TUI's console deferral, logging's ``Handler.handle``, Pivot's hook, opens a
     slot for each call, in which the deferral's filter notes the key that it compared and
-    passed; once emit has returned, and not through ``handleError``, that key is marked
-    printed, whatever the record became after the filter and whatever the ``handle`` around it
-    returns. (a) An own ``filter`` drops a file-only warning and an own ``handle`` returns true
-    anyway: nothing was written, and the equal console warning after it prints. (b) A filter
-    returns a redacted replacement: added before the deferral attached, on a plain handler and
-    on an own ``handle``; added after it; and an own ``filter`` that redacts after its filter
-    list. (c) A later filter edits the message in place: an own ``filter`` after its filter
-    list, and a filter added after the deferral attached. (d) An own ``handle`` returns
-    nothing. (e) A formatter edits the record's ``msg`` in place during emit, on a plain handler
-    and on an own ``handle``. In (b) to (e) the warning, logged twice before takeover and once
-    during the TUI, prints once, before the TUI, and nothing prints at release. (f) An own
-    ``filter`` prefixes ``[x] `` to a copy after its filter list: ``W`` and then ``[x] W`` are
-    two warnings, and both print. (g) An own ``emit`` raises before it writes, and (h) a native
-    write fails into ``handleError``, whose report goes aside: neither is marked, and the equal
-    warning after it prints, once. (i) An own ``emit`` that returns without writing is taken as
-    written: the equal warning after it is a repeat, and another warning prints. Lines: the
-    native line on a terminal and a pipe alike, except (e)'s formatter, no native one, whose
-    line shows escaped on a terminal and as written on a pipe. Owner:
-    ``_HoldWhileTuiRuns.mark_printed``, called from the slot that ``_own_emit.handle_record``
-    opens, where ``_own_emit.note_passed`` notes the filter's key and
-    ``_own_emit.note_write_failed``, from ``handleError``, a failed write."""
+    passed; once the write has gone through, that key is marked printed, whatever the record
+    became after the filter and whatever the ``handle`` around it returns. (a) An own ``filter``
+    drops a file-only warning and an own ``handle`` returns true anyway: nothing was written,
+    and the equal console warning after it prints. (b) A filter returns a redacted replacement:
+    added before the deferral attached, on a plain handler and on an own ``handle``; added after
+    it; and an own ``filter`` that redacts after its filter list. (c) A later filter edits the
+    message in place: an own ``filter`` after its filter list, and a filter added after the
+    deferral attached. (d) An own ``handle`` returns nothing. (e) A formatter edits the record's
+    ``msg`` in place during emit, on a plain handler and on an own ``handle``. In (b) to (e) the
+    warning, logged twice before takeover and once during the TUI, prints once, before the TUI,
+    and nothing prints at release. (f) An own ``filter`` prefixes ``[x] `` to a copy after its
+    filter list: ``W`` and then ``[x] W`` are two warnings, and both print. (g) An own ``emit``
+    raises before it writes, and (h) a native write fails into ``handleError``: neither is
+    marked, and the equal warning after it prints, once. (i) An own ``emit`` that returns
+    without writing is taken as written: the equal warning after it is a repeat, and another
+    warning prints. (j) On a terminal, an own ``emit`` that writes as tqdm's handler does, and
+    (k) an own ``handle`` that hands the record to the base ``handle``, are collected, and the
+    first collected final write fails: nothing is marked, and the equal warning after it prints
+    once. On a pipe (k) is a native write that fails, with the same result, and (j) writes
+    directly and hands its own failure to ``handleError``, which is taken as written: the equal
+    warning is a repeat, and nothing prints. (l) A native write fails into an own
+    ``handleError`` that reports nothing: the equal warning prints. (m) A native write goes
+    through and then its flush fails: the warning is marked, and the equal one is a repeat. In
+    (h) and (j) to (m) Python's logging error report goes aside to the pipeline, which checks
+    that it appears once, or, for (l), not at all. (n) An own ``filter`` logs a note once the
+    filter list has passed ``W``, in the own ``handle``'s filter run and again in logging's
+    ``Handler.handle``: each nested call notes into its own slot, so ``W``, logged twice before
+    takeover and once during the TUI, prints once, after the two notes, collected with them on
+    a terminal. (o) As (n), but the nested record is ``X``, which the own ``handle`` declines:
+    it is not marked, and ``X`` logged later prints. Lines: the native line on a terminal and a
+    pipe alike, except (e)'s formatter, no native one, whose line shows escaped on a terminal
+    and as written on a pipe. Owner: ``_HoldWhileTuiRuns.mark_printed``, called from the slot
+    that ``_own_emit.handle_record`` opens, where ``_own_emit.note_passed`` notes the filter's
+    key; ``_own_emit.note_write_failed``, from ``cli._emit_record`` and
+    ``_own_emit._StreamCollector.finish``, notes a failed write;
+    ``_StreamCollector.mark_after_write`` holds a collected call's mark until its final write;
+    ``_own_emit.hidden_write_call``, from ``_HoldWhileTuiRuns.handle_with``, keeps a nested
+    call's notes out of an outer call's slot."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "deferral-marked-where-written", source)
 
