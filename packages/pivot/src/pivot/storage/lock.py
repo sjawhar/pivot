@@ -42,16 +42,17 @@ from pivot.types import (
     DepEntry,
     DirHash,
     FileHash,
+    HashAndBit,
     HashInfo,
     LockData,
     OutEntry,
-    RecordIdentity,
     StageStatus,
     StorageLockData,
-    entry_identity,
+    entry_hash_and_bit,
     identity_from_key,
     identity_key,
     is_dir_hash,
+    recorded_bit,
 )
 
 if TYPE_CHECKING:
@@ -229,7 +230,7 @@ class _LockFile:
     identity: _LockIdentity
     _document: object | None
     _committed: CommittedLock | None
-    _output_identities: list[RecordIdentity] | None
+    _output_hashes_and_bits: list[HashAndBit] | None
     _read: bool
 
     def __init__(self, path: pathlib.Path, identity: _LockIdentity) -> None:
@@ -237,7 +238,7 @@ class _LockFile:
         self.identity = identity
         self._document = None
         self._committed = None
-        self._output_identities = None
+        self._output_hashes_and_bits = None
         self._read = False
 
     def committed(self) -> CommittedLock | None:
@@ -253,14 +254,14 @@ class _LockFile:
             if isinstance(parsed, CommittedLock):
                 self._document = document
                 self._committed = parsed
-                self._output_identities = _output_identities(parsed.data["outs"])
+                self._output_hashes_and_bits = _output_hashes_and_bits(parsed.data["outs"])
         return self._committed
 
-    def output_identities(self) -> list[RecordIdentity] | None:
-        """Return the lock's output identities (``_output_identities``), or None when it cannot
-        be read as a lock."""
+    def output_hashes_and_bits(self) -> list[HashAndBit] | None:
+        """Return the lock's outputs' hashes and bits (``_output_hashes_and_bits``), or None when
+        it cannot be read as a lock."""
         _ = self.committed()
-        return self._output_identities
+        return self._output_hashes_and_bits
 
     def valid_document(self) -> object | None:
         """Return the parsed YAML if it was a valid lock, otherwise None."""
@@ -365,9 +366,9 @@ def _answer(
             outputs = _run_cache_outputs(stage_name, mention["input_hash"], databases)
         if outputs is None:
             break
-        if outputs == primary.output_identities():
+        if outputs == primary.output_hashes_and_bits():
             return False
-        if outputs == other.output_identities():
+        if outputs == other.output_hashes_and_bits():
             return True
     newest = mentions[0]
     return newest["ran"] and newest["state_dir"] == other_state_dir
@@ -489,7 +490,7 @@ def _list_runs(
         return state_dir_mod.OrderingView(
             dirs=dirs, newest=newest, mentions=mentions, markers=markers, first_outputs=None
         )
-    first_outputs = dict[str, list[RecordIdentity] | None]()
+    first_outputs = dict[str, list[HashAndBit] | None]()
     pending = dict[str, str]()
     for name, runs in mentions.items():
         first_outputs[name] = None
@@ -498,7 +499,7 @@ def _list_runs(
         if not pending:
             break
         for (name, _input_hash), entry in database.lookup_run_cache_many(pending.items()).items():
-            first_outputs[name] = _output_identities(entry["output_hashes"])
+            first_outputs[name] = _output_hashes_and_bits(entry["output_hashes"])
             del pending[name]
     return state_dir_mod.OrderingView(
         dirs=dirs,
@@ -511,23 +512,23 @@ def _list_runs(
 
 def _run_cache_outputs(
     stage_name: str, input_hash: str, databases: list[tuple[pathlib.Path, state.StateDB]]
-) -> list[RecordIdentity] | None:
-    """Return one run-cache entry's output identities (``_output_identities``) from either state
-    database."""
+) -> list[HashAndBit] | None:
+    """Return one run-cache entry's outputs' hashes and bits (``_output_hashes_and_bits``) from
+    either state database."""
     for _state_dir, database in databases:
         entry = database.lookup_run_cache(stage_name, input_hash)
         if entry is not None:
-            return _output_identities(entry["output_hashes"])
+            return _output_hashes_and_bits(entry["output_hashes"])
     return None
 
 
-def _output_identities(outputs: Iterable[OutEntry | OutputHashEntry]) -> list[RecordIdentity]:
-    """Each output's hash and executable bit (``types.entry_identity``), sorted, so lock ordering
-    tells apart two locks whose outputs have the same bytes and other bits. The sort key puts a
-    missing bit before a known one, so None is never compared with a boolean."""
+def _output_hashes_and_bits(outputs: Iterable[OutEntry | OutputHashEntry]) -> list[HashAndBit]:
+    """Each output's hash and executable bit (``types.entry_hash_and_bit``), sorted, so lock
+    ordering tells apart two locks whose outputs have the same bytes and other bits. The sort key
+    puts a missing bit before a known one, so None is never compared with a boolean."""
     return sorted(
-        map(entry_identity, outputs),
-        key=lambda identity: (identity[0], identity[1] is not None, identity[1] is True),
+        map(entry_hash_and_bit, outputs),
+        key=lambda pair: (pair[0], pair[1] is not None, pair[1] is True),
     )
 
 
@@ -1153,11 +1154,11 @@ def _record_entry_fields(entry: DepEntry | OutEntry, hash_info: HashInfo) -> Non
     """Copy a directory's size and file count onto a lock entry, or a file's executable bit.
     A file read from a lock written before Pivot recorded the bit gets none, so a rewrite of that
     lock keeps the bit missing."""
-    if "nfiles" in hash_info:
+    if is_dir_hash(hash_info):
         entry["size"] = hash_info["size"]
         entry["nfiles"] = hash_info["nfiles"]
-    elif hash_info["isexec"] is not None:
-        entry["isexec"] = hash_info["isexec"]
+    elif (bit := recorded_bit(hash_info)) is not None:
+        entry["isexec"] = bit
 
 
 def entry_hash_info(entry: DepEntry | OutEntry) -> HashInfo:

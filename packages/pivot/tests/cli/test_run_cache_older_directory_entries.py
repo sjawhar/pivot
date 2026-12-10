@@ -128,11 +128,26 @@ def old_project(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     return root
 
 
-def _repro_reasons(root: pathlib.Path) -> dict[str, tuple[str, str]]:
+# Each stage's status and reason in one `pivot repro --jsonl`
+type _Reasons = dict[str, tuple[str, str]]
+
+
+def _repro_reasons(root: pathlib.Path) -> _Reasons:
     repro = _run(root, _PIVOT, "repro", "--jsonl")
     assert repro.returncode == 0, repro.stdout + repro.stderr
     events = [json.loads(line) for line in repro.stdout.splitlines() if line.startswith("{")]
     return {e["stage"]: (e["status"], e["reason"]) for e in events if e["type"] == "stage_complete"}
+
+
+@pytest.fixture(scope="module")
+def upgrade_reasons(
+    old_project: pathlib.Path, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[_Reasons, _Reasons]:
+    """This pivot's first and second `pivot repro` of one copy of ``old_project``."""
+    root = tmp_path_factory.mktemp("upgrade") / "w"
+    shutil.copytree(old_project, root, symlinks=True)
+    first = _repro_reasons(root)
+    return first, _repro_reasons(root)
 
 
 @pytest.mark.parametrize(
@@ -146,13 +161,9 @@ def _repro_reasons(root: pathlib.Path) -> dict[str, tuple[str, str]]:
     ],
 )
 def test_an_old_run_cache_entry_never_settles_a_stage_after_an_upgrade(
-    old_project: pathlib.Path, tmp_path: pathlib.Path, stage: str
+    upgrade_reasons: tuple[_Reasons, _Reasons], stage: str
 ) -> None:
-    root = tmp_path / "w"
-    shutil.copytree(old_project, root, symlinks=True)
-
-    first = _repro_reasons(root)
-    second = _repro_reasons(root)
+    first, second = upgrade_reasons
 
     assert first[stage][0] == "ran", first
     assert second[stage][0] == "cached", second

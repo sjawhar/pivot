@@ -22,7 +22,7 @@ from pivot.storage import cache, listing, ownership, regular_file, state, track
 from pivot.storage import lock as storage_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from pivot.types import OutEntry
 
@@ -56,24 +56,37 @@ async def _download_verified(
     recorded in the StateDB with the stat taken before the move (the same inode), so a write
     after the move is not recorded as it.
     """
+    with _temp_file_beside(data_path) as tmp_path:
+        await protocol.open_remote(remote_url).download_file(file_hash, tmp_path)
+        actual_hash, tmp_stat = cache.hash_file(tmp_path)
+        if actual_hash != file_hash:
+            raise exceptions.RemoteError(f"Hash mismatch: expected {file_hash}, got {actual_hash}")
+        _place_with_bit(tmp_path, tmp_stat.st_mode, data_path, executable)
+    state.save_file_hashes(
+        config.locate_state_dir(), [(data_path, tmp_stat, file_hash)], create=True
+    )
+    return tmp_stat.st_size
+
+
+@contextlib.contextmanager
+def _temp_file_beside(data_path: pathlib.Path) -> Iterator[pathlib.Path]:
+    """An empty temp file in ``data_path``'s directory, removed on exit unless it was moved."""
     fd, tmp_name = tempfile.mkstemp(
         dir=data_path.parent, prefix=f".{data_path.name}.", suffix=".tmp"
     )
     os.close(fd)
     tmp_path = pathlib.Path(tmp_name)
     try:
-        await protocol.open_remote(remote_url).download_file(file_hash, tmp_path)
-        actual_hash, tmp_stat = cache.hash_file(tmp_path)
-        if actual_hash != file_hash:
-            raise exceptions.RemoteError(f"Hash mismatch: expected {file_hash}, got {actual_hash}")
-        _place_with_bit(tmp_path, tmp_stat.st_mode, data_path, executable)
+        yield tmp_path
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp_path.unlink()
-    state.save_file_hashes(
-        config.locate_state_dir(), [(data_path, tmp_stat, file_hash)], create=True
-    )
-    return tmp_stat.st_size
+
+
+def _mode_with_bit(mode: int, executable: bool) -> int:
+    """The permission bits of ``mode`` with the owner execute bit set to ``executable``."""
+    kept = stat.S_IMODE(mode)
+    return kept | stat.S_IXUSR if executable else kept & ~stat.S_IXUSR
 
 
 def _place_with_bit(
@@ -81,27 +94,23 @@ def _place_with_bit(
 ) -> None:
     """Move the complete file ``tmp_path``, whose mode is ``mode``, over ``data_path``, with its
     owner execute bit set to ``executable`` and its other bits kept."""
-    kept = stat.S_IMODE(mode)
-    os.chmod(tmp_path, kept | stat.S_IXUSR if executable else kept & ~stat.S_IXUSR)
+    os.chmod(tmp_path, _mode_with_bit(mode, executable))
     os.replace(tmp_path, data_path)
 
 
 def _give_bit(data_path: pathlib.Path, data_stat: os.stat_result, executable: bool) -> None:
-    """Replace the imported file at ``data_path``, whose stat is ``data_stat``, with a copy of
-    its bytes whose owner execute bit is ``executable``. A copy, not a chmod: the file may be a
-    hardlink or a symlink to a cache object, whose mode never changes."""
-    fd, tmp_name = tempfile.mkstemp(
-        dir=data_path.parent, prefix=f".{data_path.name}.", suffix=".tmp"
-    )
-    os.close(fd)
-    tmp_path = pathlib.Path(tmp_name)
-    try:
+    """Give the imported file at ``data_path``, whose stat is ``data_stat``, the owner execute
+    bit ``executable``, its other bits kept. A regular file with one link is chmodded in place;
+    a symlink, or a file with more links (a hardlink to a cache object, whose mode never
+    changes), is replaced with a copy of its bytes."""
+    link_stat = data_path.lstat()
+    if stat.S_ISREG(link_stat.st_mode) and link_stat.st_nlink == 1:
+        os.chmod(data_path, _mode_with_bit(data_stat.st_mode, executable))
+        return
+    with _temp_file_beside(data_path) as tmp_path:
         # The copy takes data_path's mode (shutil.copystat), the mode data_stat holds
         regular_file.copy_regular_file(data_path, tmp_path)
         _place_with_bit(tmp_path, data_stat.st_mode, data_path, executable)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            tmp_path.unlink()
 
 
 def _maybe_token(repo_url: str, token: str | None) -> str | None:
@@ -488,7 +497,7 @@ async def _resolve_remote_path_with_session(
         ]
     )
 
-    matches = list[tuple[str, str, str, int, bool]]()
+    matches = list[ResolvedImport]()
     available = set[str]()
     renamed: str | None = None
 
@@ -512,10 +521,19 @@ async def _resolve_remote_path_with_session(
                         + f"e.g., '{file_example}'"
                     )
                     raise exceptions.PivotError(message)
-                # A source lock written before Pivot recorded the bit imports a file that is
-                # not executable
-                isexec = hash_info["isexec"] if hash_info["isexec"] is not None else False
-                matches.append((stage, path, entry["hash"], _entry_size(entry, identity), isexec))
+                matches.append(
+                    ResolvedImport(
+                        stage=stage,
+                        path=path,
+                        hash=entry["hash"],
+                        size=_entry_size(entry, identity),
+                        # A source lock written before Pivot recorded the bit imports a file
+                        # that is not executable
+                        isexec=bool(hash_info["isexec"]),
+                        remote_url=remote_url,
+                        rev_lock=rev_lock,
+                    )
+                )
                 continue
             if not types.is_dir_hash(hash_info):
                 continue
@@ -549,7 +567,15 @@ async def _resolve_remote_path_with_session(
                 available.add(full_path)
                 if member["relpath"] == relpath:
                     matches.append(
-                        (stage, path, member["hash"], int(member["size"]), member["isexec"])
+                        ResolvedImport(
+                            stage=stage,
+                            path=path,
+                            hash=member["hash"],
+                            size=int(member["size"]),
+                            isexec=member["isexec"],
+                            remote_url=remote_url,
+                            rev_lock=rev_lock,
+                        )
                     )
                 elif member["relpath"] == old_relpath:
                     renamed = _renamed_message(path, identity, member["relpath"], full_path)
@@ -572,22 +598,13 @@ async def _resolve_remote_path_with_session(
         )
 
     if len(matches) > 1:
-        stages = ", ".join(sorted({stage for stage, _, _, _, _ in matches}))
+        stages = ", ".join(sorted({match["stage"] for match in matches}))
         raise exceptions.PivotError(
             f"'{path}' names more than one output (of stage {stages}); "
             + "the source pipeline must rename one"
         )
 
-    stage, matched_path, hash_, size, isexec = matches[0]
-    return ResolvedImport(
-        stage=stage,
-        path=matched_path,
-        hash=hash_,
-        size=size,
-        isexec=isexec,
-        remote_url=remote_url,
-        rev_lock=rev_lock,
-    )
+    return matches[0]
 
 
 async def import_artifact(

@@ -1352,7 +1352,7 @@ def _stage_checkout(
     cache_path: pathlib.Path,
     checkout_mode: CheckoutMode,
     *,
-    executable: bool | None,
+    executable: bool,
     cache_root: CacheRoot | None,
 ) -> None:
     """Create the link or copy of cache_path at tmp_path.
@@ -1374,7 +1374,7 @@ def _checkout_from_cache(
     cache_path: pathlib.Path,
     checkout_mode: CheckoutMode,
     *,
-    executable: bool | None = None,
+    executable: bool,
     staging_path: pathlib.Path | None = None,
     before_swap: Callable[[pathlib.Path], None] | None = None,
     cache_root: CacheRoot | None = None,
@@ -1941,7 +1941,7 @@ def _checkout_with_fallback(
     cache_path: pathlib.Path,
     checkout_modes: list[CheckoutMode],
     *,
-    executable: bool | None = None,
+    executable: bool,
     staging_path: pathlib.Path | None = None,
     keep_existing_copy: bool = False,
     display_path: pathlib.Path | None = None,
@@ -1968,9 +1968,8 @@ def _checkout_with_fallback(
     cannot represent two permissions at once, so checkout falls through to the next mode; only
     COPY makes a private copy and can always re-chmod it correctly. With no mode left, the
     checkout raises ``CacheModeCollisionError`` naming the file before it changes ``path``.
-    Cache objects never change once published, so the bit read here is the bit a link or
-    symlink made after it keeps. None checks no bit: a link has the object's mode, and a copy
-    is 0o644.
+    Cache objects never change once published, so the object's bit is read once, before the
+    first mode, and is the bit a link or symlink made after it keeps.
 
     ``display_path`` names the file in a raised error when ``path`` is a restore-only staging
     location (a caller checking out into a scratch directory before an atomic swap); it
@@ -2000,24 +1999,28 @@ def _checkout_with_fallback(
         else:
             logger.debug(f"{cache_path} is in a cache this project is not registered in; copying")
             checkout_modes = copied
+    link_modes = (CheckoutMode.HARDLINK, CheckoutMode.SYMLINK)
+    cached_isexec = (
+        _cache_object_isexec(cache_path)
+        if any(mode in link_modes for mode in checkout_modes)
+        else None
+    )
     for i, mode in enumerate(checkout_modes):
         is_last = i == len(checkout_modes) - 1
         if keep_existing_copy and mode == CheckoutMode.COPY and path.exists():
             return path.stat()
-        if executable is not None and mode in (CheckoutMode.HARDLINK, CheckoutMode.SYMLINK):
-            cached_isexec = _cache_object_isexec(cache_path)
-            if cached_isexec is not None and cached_isexec != executable:
-                if is_last:
-                    cached_state = "executable" if cached_isexec else "non-executable"
-                    raise exceptions.CacheModeCollisionError(
-                        f"Cache object {cache_path} is recorded {cached_state}, but {display} "
-                        + f"needs isexec={executable}."
-                    )
-                logger.debug(
-                    f"Cache object {cache_path} is executable={cached_isexec}, "
-                    + f"need {executable}; skipping {mode.value}"
+        if mode in link_modes and cached_isexec is not None and cached_isexec != executable:
+            if is_last:
+                cached_state = "executable" if cached_isexec else "non-executable"
+                raise exceptions.CacheModeCollisionError(
+                    f"Cache object {cache_path} is recorded {cached_state}, but {display} "
+                    + f"needs isexec={executable}."
                 )
-                continue
+            logger.debug(
+                f"Cache object {cache_path} is executable={cached_isexec}, "
+                + f"need {executable}; skipping {mode.value}"
+            )
+            continue
         try:
             return _checkout_from_cache(
                 path,

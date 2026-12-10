@@ -323,19 +323,24 @@ def is_dir_hash(h: HashInfo) -> TypeGuard[DirHash]:
     return "nfiles" in h
 
 
-# A record's hash and executable bit (``record_identity``, ``entry_identity``), as readers
+# A record's hash and executable bit (``hash_and_bit``, ``entry_hash_and_bit``), as readers
 # compare records by both
-type RecordIdentity = tuple[str, bool | None]
+type HashAndBit = tuple[str, bool | None]
 
 
-def record_identity(record: HashInfo) -> RecordIdentity:
-    """A record's hash and executable bit, as a reader that compares records by both takes them:
-    a single file's ``isexec`` (None where it was recorded before Pivot recorded the bit), and
-    None for a directory, whose listing records its files' bits."""
-    return record["hash"], None if "nfiles" in record else record["isexec"]
+def recorded_bit(record: HashInfo) -> bool | None:
+    """A record's executable bit: a single file's ``isexec`` (None where it was recorded before
+    Pivot recorded the bit), and None for a directory, whose listing records its files' bits."""
+    return None if "nfiles" in record else record["isexec"]
 
 
-def entry_identity(entry: OutEntry | OutputHashEntry) -> RecordIdentity:
+def hash_and_bit(record: HashInfo) -> HashAndBit:
+    """A record's hash and executable bit (``recorded_bit``), as a reader that compares records
+    by both takes them."""
+    return record["hash"], recorded_bit(record)
+
+
+def entry_hash_and_bit(entry: OutEntry | OutputHashEntry) -> HashAndBit:
     """A stored output entry's hash and executable bit, as a lock file's ``outs`` entry or a
     run-cache row's output entry holds them: its ``isexec``, and None where it holds none (a
     directory, whose listing records its files' bits, or a file recorded before Pivot recorded

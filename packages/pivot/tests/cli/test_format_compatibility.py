@@ -77,7 +77,7 @@ with Pipeline("p") as pipeline:
 _TREE = pathlib.Path("data/p/copy/tree.dat")
 _PARTS = pathlib.Path("data/p/split/parts")
 # The reason a stage runs whose lock records a single file without its executable bit
-_NO_BITS = "Lock written before Pivot recorded executable bits"
+_NO_BITS_REASON = "Lock written before Pivot recorded executable bits"
 
 
 def _env() -> dict[str, str]:
@@ -100,11 +100,13 @@ def _git(cwd: pathlib.Path, *args: str) -> str:
     return _ok(_run(cwd, "git", "-c", "user.email=t@t", "-c", "user.name=t", *args))
 
 
-def _released(version: str) -> list[str]:
-    """The command that runs released pivot ``version``."""
+def _released(version: str, *, extra: str | None = None) -> list[str]:
+    """The command that runs released pivot ``version``, with its optional dependencies
+    ``extra`` when given. uv caches the environment of each requirement, so later runs reuse it."""
     uv = os.environ.get("PIVOT_TEST_UV") or shutil.which("uv")
     assert uv is not None, "this test runs released pivots with `uv tool run`"
-    return [uv, "tool", "run", "--quiet", "--from", f"pivot=={version}", "pivot"]
+    requirement = f"pivot=={version}" if extra is None else f"pivot[{extra}]=={version}"
+    return [uv, "tool", "run", "--quiet", "--from", requirement, "pivot"]
 
 
 def _project(root: pathlib.Path, pivot: tuple[str, ...] = (_PIVOT,)) -> pathlib.Path:
@@ -446,10 +448,10 @@ def test_an_upgrade_from_0_10_4_reruns_every_stage_once_and_changes_only_dist_ke
     assert (statuses, reasons, changes) == (
         dict.fromkeys(_UPGRADE_OUTPUTS, "stale"),
         {
-            "p/plain": _NO_BITS,
+            "p/plain": _NO_BITS_REASON,
             "p/path_global": "Code changed",
             "p/git_base": "Code changed",
-            "p/index_base": _NO_BITS,
+            "p/index_base": _NO_BITS_REASON,
         },
         {
             "p/plain": [],

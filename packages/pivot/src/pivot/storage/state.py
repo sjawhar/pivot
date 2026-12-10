@@ -426,16 +426,9 @@ def _make_key_dep_generation(stage_name: str, dep_identity: str) -> bytes:
     return _DEP_PREFIX + f"{stage_name}:{dep_identity}".encode()
 
 
-def _is_str_dict(value: object) -> typing.TypeGuard[dict[str, str]]:
+def _is_dict_of[T](value: object, kind: type[T]) -> typing.TypeGuard[dict[str, T]]:
     return isinstance(value, dict) and all(
-        isinstance(key, str) and isinstance(item, str)
-        for key, item in typing.cast("dict[object, object]", value).items()
-    )
-
-
-def _is_bool_dict(value: object) -> typing.TypeGuard[dict[str, bool]]:
-    return isinstance(value, dict) and all(
-        isinstance(key, str) and isinstance(item, bool)
+        isinstance(key, str) and isinstance(item, kind)
         for key, item in typing.cast("dict[object, object]", value).items()
     )
 
@@ -1266,10 +1259,10 @@ class StateDB:
         if record is None:
             return None
         for field in _NO_COMMIT_FIELDS:
-            if field in record and not _is_str_dict(record[field]):
+            if field in record and not _is_dict_of(record[field], str):
                 del record[field]
         for field in _NO_COMMIT_BIT_FIELDS:
-            if field in record and not _is_bool_dict(record[field]):
+            if field in record and not _is_dict_of(record[field], bool):
                 del record[field]
         if _NO_COMMIT_PARAMS in record and not isinstance(record[_NO_COMMIT_PARAMS], dict):
             del record[_NO_COMMIT_PARAMS]
@@ -1335,7 +1328,7 @@ class StateDB:
                 record = _json_object(value) or dict[str, object]()
                 pvt_members = dict[str, str]()
                 current = record.get("pvt_members")
-                if _is_str_dict(current):
+                if _is_dict_of(current, str):
                     pvt_members.update(current)
                 pvt_members.update(members)
                 record["pvt_members"] = dict(sorted(pvt_members.items()))

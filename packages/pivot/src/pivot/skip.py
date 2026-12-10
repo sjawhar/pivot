@@ -179,9 +179,8 @@ def check_stage(
             or without_bits
             or bool(code_changes or param_changes or dep_changes or out_changed),
             reason=marked_reason
-            or _first_reason(
-                code_changes, param_changes, dep_changes, out_changed, force, without_bits
-            ),
+            or _first_reason(code_changes, param_changes, dep_changes, out_changed, force)
+            or (NO_EXECUTABLE_BITS_REASON if without_bits else ""),
         )
     decision["code_changes"] = code_changes
     decision["param_changes"] = param_changes
@@ -197,16 +196,15 @@ def _unavailable_reads_decision(unavailable_reads: UnavailableReads) -> ChangeDe
     return decision
 
 
-def _first_reason(  # noqa: PLR0913 - one reading per row of the reason order
+def _first_reason(
     code_changes: list[CodeChange],
     param_changes: list[ParamChange],
     dep_changes: list[DepChange],
     out_changed: bool,
     force: bool,
-    without_bits: bool,
 ) -> str:
     # Actual changes take precedence over "forced" — force is the fallback
-    # reason when nothing else changed; a lock without executable bits gives its reason last.
+    # reason when nothing else changed.
     if code_changes:
         rewired = sorted(
             {
@@ -226,8 +224,6 @@ def _first_reason(  # noqa: PLR0913 - one reading per row of the reason order
         return "Output paths changed"
     if force:
         return "forced"
-    if without_bits:
-        return NO_EXECUTABLE_BITS_REASON
     return ""
 
 

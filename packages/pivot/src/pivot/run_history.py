@@ -18,6 +18,8 @@ from pivot.types import (
     StageStatus,
     ensure_completion_type,
     identity_key,
+    is_dir_hash,
+    recorded_bit,
 )
 
 if TYPE_CHECKING:
@@ -89,11 +91,11 @@ def output_hash_to_entry(path: str, oh: HashInfo) -> OutputHashEntry:
     """Convert internal HashInfo to serializable OutputHashEntry. A file whose bit is unknown
     (``isexec`` None) gets no ``isexec``."""
     entry = OutputHashEntry(path=path, hash=oh["hash"])
-    if "nfiles" in oh:
+    if is_dir_hash(oh):
         entry["size"] = oh["size"]
         entry["nfiles"] = oh["nfiles"]
-    elif oh["isexec"] is not None:
-        entry["isexec"] = oh["isexec"]
+    elif (bit := recorded_bit(oh)) is not None:
+        entry["isexec"] = bit
     return entry
 
 
@@ -308,8 +310,8 @@ def stage_run_key(
     for identity in {ref.identity for ref in deps}:
         hash_info = dep_hashes[identity]
         entry = DepEntry(producer=identity.producer, key=identity.key, hash=hash_info["hash"])
-        if "nfiles" not in hash_info and hash_info["isexec"] is not None:
-            entry["isexec"] = hash_info["isexec"]
+        if (bit := recorded_bit(hash_info)) is not None:
+            entry["isexec"] = bit
         dep_entries.append(entry)
     out_specs = [(identity_key(ref.identity), ref.tag is not ArtifactTag.METRIC) for ref in outs]
     return compute_run_key(code_manifest, params, dep_entries, out_specs)

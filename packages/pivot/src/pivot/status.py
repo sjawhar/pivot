@@ -75,7 +75,7 @@ from pivot.executor import worker
 from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, member_skip, track
+from pivot.storage import listing, lock, member_skip, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -97,9 +97,9 @@ from pivot.types import (
     StageExplanation,
     TrackedFileInfo,
     TrackedFileStatus,
+    hash_and_bit,
     identity_key,
     is_dir_hash,
-    record_identity,
 )
 
 if TYPE_CHECKING:
@@ -1439,16 +1439,9 @@ def get_tracked_files_status(
             # A file compares by its hash and executable bit, a `.pvt` without the bit reading as
             # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash
             try:
-                if path.is_dir():
-                    current = record_identity(
-                        cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)[
-                            "record"
-                        ]
-                    )
-                else:
-                    current = record_identity(
-                        cache.hash_file_record(path, state_db, pending=pending)
-                    )
+                current = hash_and_bit(
+                    worker.hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0]
+                )
             except FileNotFoundError:
                 results.append(
                     TrackedFileInfo(
@@ -1464,7 +1457,7 @@ def get_tracked_files_status(
                     path=rel_path,
                     status=(
                         TrackedFileStatus.MODIFIED
-                        if current != record_identity(track.pvt_to_hash_info(track_data))
+                        if current != hash_and_bit(track.pvt_to_hash_info(track_data))
                         else TrackedFileStatus.CLEAN
                     ),
                     size=track_data["size"],

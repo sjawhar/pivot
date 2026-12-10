@@ -572,9 +572,7 @@ def _restore_from_sources(
     # before Pivot recorded the bit, or a file git tracks alone, is written non-executable)
     content = git.read_file_from_revision(rel_path, rev)
     if content is not None:
-        executable = (
-            output_hash is not None and "nfiles" not in output_hash and bool(output_hash["isexec"])
-        )
+        executable = output_hash is not None and bool(types.recorded_bit(output_hash))
         try:
             written = _replace_checked(
                 dest_path,

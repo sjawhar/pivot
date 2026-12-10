@@ -27,7 +27,7 @@ _RUN = xxhash.xxh64(b"#!/bin/sh\n").hexdigest()
 _TREE_LISTING = f"{_A} 1 - a.txt\n{_RUN} 10 x bin/run.sh\n- - - empty/\n".encode()
 _OLD_FORMAT = "written by an older pivot"
 # The reason a stage runs whose lock records a single file without its executable bit
-_NO_BITS = "Lock written before Pivot recorded executable bits"
+_NO_BITS_REASON = "Lock written before Pivot recorded executable bits"
 
 
 def _env(**extra: str) -> dict[str, str]:
@@ -387,7 +387,7 @@ def test_an_old_file_lock_is_read_as_it_is_with_one_warning(tmp_path: pathlib.Pa
     assert json.loads(verified.stdout) == {
         "passed": False,
         "stages": [
-            {"name": "p/upper", "status": "failed", "reason": _NO_BITS, "missing_files": []}
+            {"name": "p/upper", "status": "failed", "reason": _NO_BITS_REASON, "missing_files": []}
         ],
     }, verified.stdout + verified.stderr
     assert verified.returncode == 1, verified.stdout + verified.stderr
@@ -422,7 +422,7 @@ def test_checkout_and_verify_read_an_old_lock_that_lists_a_directory(
         "passed": False,
         "stages": [
             {"name": "t/copy", "status": "passed", "reason": "", "missing_files": []},
-            {"name": "t/count", "status": "failed", "reason": _NO_BITS, "missing_files": []},
+            {"name": "t/count", "status": "failed", "reason": _NO_BITS_REASON, "missing_files": []},
         ],
     }, verified.stdout + verified.stderr
     assert verified.returncode == 1, verified.stdout + verified.stderr

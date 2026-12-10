@@ -14,8 +14,8 @@ and clones of ``tests/cli/test_shared_run_cache.py``. A test with a remote runs 
 (``s3``) and on fake-gcs-server (``gcs``, which needs Docker: skipped without it, run in CI). The
 tests of records an older Pivot wrote run Pivot 0.14.0 from PyPI, as
 ``tests/cli/test_format_compatibility.py`` runs older releases, and need uv (``PIVOT_TEST_UV``)
-and network access; the one that pushes a row installs 0.14.0 with its ``s3`` or ``gcs`` extra
-(``helpers.venv_pivot``).
+and network access; the one that pushes a row runs 0.14.0 with its ``s3`` or ``gcs`` extra, one
+environment per extra.
 """
 
 from __future__ import annotations
@@ -100,7 +100,7 @@ _SCRIPT = pathlib.Path("data/p/make.dat")
 _NOTES = pathlib.Path("notes.sh")
 _NOTES_PVT = pathlib.Path("notes.sh.pvt")
 # The reason a lock written before Pivot recorded executable bits gives, when nothing else differs
-_NEW_REASON = "Lock written before Pivot recorded executable bits"
+_NO_BITS_REASON = "Lock written before Pivot recorded executable bits"
 _DEFAULT_ORDER = "hardlink,symlink,copy"
 _GROUP_AND_OTHER_EXECUTE = stat.S_IXGRP | stat.S_IXOTH
 
@@ -1044,8 +1044,8 @@ def test_a_lock_pivot_0_14_0_wrote_never_settles_an_executable_input(
     second = helpers.run_pivot(root, home, "repro", "--jsonl")
     helpers.ok(second)
 
-    assert stale["p/make"] == ("stale", _NEW_REASON), stale
-    assert shared._outcomes(first.stdout)["p/make"] == ("ran", _NEW_REASON), first.stdout
+    assert stale["p/make"] == ("stale", _NO_BITS_REASON), stale
+    assert shared._outcomes(first.stdout)["p/make"] == ("ran", _NO_BITS_REASON), first.stdout
     assert {
         stage: shared._observed(outcome)
         for stage, outcome in shared._outcomes(second.stdout).items()
@@ -1087,11 +1087,13 @@ def test_a_shared_row_pivot_0_14_0_pushed_never_restores(
     (`pivot push --remote-run-cache`). Clone B, whose tool.sh has mode ``b_mode``, runs p/make:
     `pivot repro --remote-run-cache --jsonl` does not restore it from 0.14.0's row."""
     on = shared._remote_for(request, kind)
-    released = helpers.venv_pivot(tmp_path / "released", f"pivot[{kind}]==0.14.0")
+    released = compat._released("0.14.0", extra=kind)
     made = _made(tmp_path, on)
-    helpers.ok(helpers.run_cli(made.a, made.home, released, "repro", extra_env=on.env))
+    helpers.ok(helpers.run_cli(made.a, made.home, *released, "repro", extra_env=on.env))
     helpers.ok(
-        helpers.run_cli(made.a, made.home, released, "push", "--remote-run-cache", extra_env=on.env)
+        helpers.run_cli(
+            made.a, made.home, *released, "push", "--remote-run-cache", extra_env=on.env
+        )
     )
     (made.b / _TOOL).chmod(b_mode)
 

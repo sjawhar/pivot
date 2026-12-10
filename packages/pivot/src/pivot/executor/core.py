@@ -39,13 +39,14 @@ from pivot import (
     parameters,
     project,
     registry,
+    types,
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
 from pivot.storage import cache, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
-from pivot.types import OnError, OutputMessage, StageResult, StageStatus, record_identity
+from pivot.types import OnError, OutputMessage, StageResult, StageStatus
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -2082,13 +2083,13 @@ def verify_tracked_files(
                 if kind is None:
                     raise FileNotFoundError(data_path)
                 if kind == "directory":
-                    current = record_identity(
+                    current = types.hash_and_bit(
                         cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)[
                             "record"
                         ]
                     )
                 else:
-                    current = record_identity(
+                    current = types.hash_and_bit(
                         cache.hash_file_record(path, state_db, pending=pending)
                     )
             except FileNotFoundError:
@@ -2122,7 +2123,7 @@ def verify_tracked_files(
 
             # Check for a change (file exists but its content or executable bit changed; a .pvt
             # without the bit reads as not executable, ``track.pvt_to_hash_info``)
-            if current != record_identity(track.pvt_to_hash_info(track_data)):
+            if current != types.hash_and_bit(track.pvt_to_hash_info(track_data)):
                 logger.warning(
                     f"Tracked file '{data_path}' has changed since tracking. "
                     + f"Run 'pivot track --force {track_data['path']}' to update."

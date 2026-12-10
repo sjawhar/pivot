@@ -594,7 +594,7 @@ def test_read_objects_a_remote_may_hold_are_recovered_by_pull_only_beside_pullab
         assert "recovery" not in result, result
 
 
-def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_new_reason(
+def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_reason(
     tmp_path: pathlib.Path,
 ) -> None:
     """A lock Pivot 0.14.0 wrote, which records its output by its hash alone, whose output is in

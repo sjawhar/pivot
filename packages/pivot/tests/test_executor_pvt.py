@@ -329,7 +329,7 @@ def test_checkout_missing_keeps_a_tracked_file_that_lands_during_directory_resto
         cache_path: pathlib.Path,
         checkout_modes: list[cache.CheckoutMode],
         *,
-        executable: bool | None = None,
+        executable: bool,
         staging_path: pathlib.Path | None = None,
         keep_existing_copy: bool = False,
         display_path: pathlib.Path | None = None,

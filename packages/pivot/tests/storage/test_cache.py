@@ -2123,7 +2123,7 @@ def test_checkout_from_cache_idempotent_symlink(tmp_path: pathlib.Path) -> None:
     cache_path = cache.get_cache_path(cache_dir, output_hash["hash"])
 
     # Call _checkout_from_cache again - should be idempotent
-    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.SYMLINK)
+    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.SYMLINK, executable=False)
 
     assert test_file.is_symlink()
     assert test_file.read_text() == "content"
@@ -2143,7 +2143,7 @@ def test_checkout_from_cache_idempotent_hardlink(tmp_path: pathlib.Path) -> None
     original_inode = test_file.stat().st_ino
 
     # Call _checkout_from_cache again - should be idempotent
-    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.HARDLINK)
+    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.HARDLINK, executable=False)
 
     assert test_file.stat().st_ino == original_inode
 
@@ -2249,7 +2249,7 @@ def test_checkout_with_fallback_uses_first_successful_mode(tmp_path: pathlib.Pat
     target = tmp_path / "target.txt"
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.exists()
@@ -2279,7 +2279,7 @@ def test_checkout_with_fallback_falls_back_on_exdev(
     monkeypatch.setattr(os, "link", mock_link)
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.exists()
@@ -2315,7 +2315,10 @@ def test_checkout_with_fallback_raises_on_last_mode_failure(
 
     with pytest.raises(OSError) as exc_info:
         cache._checkout_with_fallback(
-            target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+            target,
+            cache_path,
+            [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
+            executable=False,
         )
 
     assert exc_info.value.errno == errno.EACCES
@@ -3235,7 +3238,7 @@ def test_hardlink_checkout_falls_through_a_link_the_filesystem_cannot_make(
     monkeypatch.setattr(os, "link", _refuse_link)
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.read_text() == "content"

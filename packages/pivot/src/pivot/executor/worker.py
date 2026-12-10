@@ -2213,9 +2213,9 @@ def _file_bits(hashes: Mapping[str, HashInfo]) -> dict[str, bool]:
     """The executable bit of each single file of ``hashes``, by its key; a directory, whose
     listing records its files' bits, and a file whose bit is unknown have none."""
     return {
-        key: hash_info["isexec"]
+        key: bit
         for key, hash_info in sorted(hashes.items())
-        if "nfiles" not in hash_info and hash_info["isexec"] is not None
+        if (bit := types.recorded_bit(hash_info)) is not None
     }
 
 

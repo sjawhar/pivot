@@ -618,10 +618,10 @@ def stage_row(
     if entry is None:
         return StageRow(run_key, None, objects, _NO_LOCAL_ROW)
     recorded = {
-        types.identity_key(identity): types.record_identity(hash_info)
+        types.identity_key(identity): types.hash_and_bit(hash_info)
         for identity, hash_info in lock_data["output_hashes"].items()
     }
-    held = {output["path"]: types.entry_identity(output) for output in entry["output_hashes"]}
+    held = {output["path"]: types.entry_hash_and_bit(output) for output in entry["output_hashes"]}
     if held != recorded:
         return StageRow(run_key, None, objects, _OTHER_OUTPUTS)
     entry_reads = entry["reads"] if "reads" in entry else []
