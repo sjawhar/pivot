@@ -4360,6 +4360,352 @@ def test_interrupt_during_drain_writes_the_rest_and_leaves_the_stream_usable(
     assert pipe_result.stderr == _INTERRUPTED_DRAIN_PIPE.encode(), pipe_result
 
 
+# A copied-context producer writes straight to the stream, not through Handler.handle. The
+# terminal's final A write waits until W0 is queued and the producer is sizing W1. W1's str
+# subclass holds __len__ until the first logging call has returned; the stream holds W0 until
+# the same event. A direct writer must register presence before sizing its text, so the ending
+# thread hands over instead of draining W0 and waiting on its own return. The handover case
+# takes the handler lock around each direct write. The takeover case takes no handler lock and
+# pauses W0 during the producer's drain, then starts TUI takeover while the queue is still busy.
+_DIRECT_PRODUCER_HANDOVER = (
+    _WATCHDOG
+    + r"""
+import contextlib, contextvars, logging
+from pivot.cli import _run_common
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+final_started = threading.Event()
+sizing_w1 = threading.Event()
+first_returned = threading.Event()
+drain_paused = threading.Event()
+release_drain = threading.Event()
+takeover_boundary = threading.Event()
+takeover_waiting = threading.Event()
+takeover_done = threading.Event()
+
+
+class HoldsTheDirectDrain:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text == 'A\n':
+            final_started.set()
+            if not sizing_w1.wait(60):
+                errors.append('the direct producer never sized W1')
+        if TERMINAL and text == 'W0\n':
+            if not first_returned.wait(60):
+                errors.append('the first logging call never returned')
+            if CHECK_TAKEOVER:
+                drain_paused.set()
+                if not release_drain.wait(60):
+                    errors.append('the direct drain was never released')
+        written = self.target.write(text)
+        if not TERMINAL and text == 'A\n':
+            final_started.set()
+        return written
+
+    def flush(self):
+        self.target.flush()
+
+
+class HoldsWhileSizingW1(str):
+    def __len__(self):
+        if TERMINAL:
+            sizing_w1.set()
+            if not first_returned.wait(60):
+                errors.append('the first logging call never returned')
+        return str.__len__(self)
+
+
+class StartsADirectProducer(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run, args=(self.produce,), daemon=True
+        )
+        self.worker.start()
+        self.stream.write('A\n')
+        return True
+
+    def produce(self):
+        if not final_started.wait(60):
+            errors.append('A never reached the stream')
+        for index in range(COUNT):
+            text = 'W' + str(index) + '\n'
+            with self.lock if LOCKED else contextlib.nullcontext():
+                self.stream.write(HoldsWhileSizingW1(text) if index == 1 else text)
+
+
+def _first_call(root):
+    root.warning('start')
+    first_returned.set()
+
+
+def _trace_takeover_wait(frame, event, arg):
+    # Observe the actual count wait, not a duration: an early return signals the same boundary
+    # in _take_over's finally, but never sets takeover_waiting.
+    if event == 'call' and frame.f_code.co_name == 'wait':
+        parent = frame.f_back
+        if parent is not None and parent.f_code.co_name == 'wait_for_calls_before':
+            if parent.f_code.co_filename.endswith(os.path.join('cli', '_own_emit.py')):
+                takeover_waiting.set()
+                takeover_boundary.set()
+    return None
+
+
+def _take_over(console):
+    sys.settrace(_trace_takeover_wait)
+    try:
+        console.start_holding()
+        takeover_done.set()
+    except BaseException as error:
+        errors.append(error)
+    finally:
+        sys.settrace(None)
+        takeover_boundary.set()
+
+
+def _direct_scenario():
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    taker = None
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            ender = threading.Thread(target=_first_call, args=(root,), daemon=True)
+            ender.start()
+            try:
+                assert first_returned.wait(60), 'the first logging call did not return'
+                if TERMINAL and CHECK_TAKEOVER:
+                    assert drain_paused.wait(60), 'the direct drain never paused'
+                    taker = threading.Thread(target=_take_over, args=(console,), daemon=True)
+                    taker.start()
+                    assert takeover_boundary.wait(20), 'takeover reached no boundary'
+                    assert takeover_waiting.is_set(), 'takeover passed the unfinished direct drain'
+                    assert not takeover_done.is_set(), 'takeover returned while the drain was paused'
+            finally:
+                release_drain.set()
+            ender.join(20)
+            handler.worker.join(20)
+            assert not ender.is_alive() and not handler.worker.is_alive(), 'a writer did not end'
+            if taker is not None:
+                taker.join(20)
+                assert not taker.is_alive() and takeover_done.is_set(), 'takeover did not end'
+    finally:
+        root.handlers[:] = saved
+    assert errors == [], errors
+
+
+previous = sys.stderr
+sys.stderr = HoldsTheDirectDrain(previous)
+try:
+    handler = StartsADirectProducer(sys.stderr)
+    _returned_or_exit(_direct_scenario)
+finally:
+    sys.stderr = previous
+"""
+)
+_DIRECT_HANDOVER = "LOCKED = True\nCHECK_TAKEOVER = False\nCOUNT = 10\n"
+_TAKEOVER_DIRECT_DRAIN = "LOCKED = False\nCHECK_TAKEOVER = True\nCOUNT = 2\n"
+_DIRECT_HANDOVER_LINES = "A\n" + "".join(f"W{index}\n" for index in range(10)) + "returned\n"
+_TAKEOVER_DIRECT_DRAIN_LINES = "A\nW0\nW1\nreturned\n"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    (
+        pytest.param(_DIRECT_HANDOVER, _DIRECT_HANDOVER_LINES, id="handover"),
+        pytest.param(_TAKEOVER_DIRECT_DRAIN, _TAKEOVER_DIRECT_DRAIN_LINES, id="takeover"),
+    ),
+)
+def test_direct_copied_context_producer_hands_over_and_takeover_waits_for_its_drain(
+    terminal_probe_driver: terminal_probe.Probe, scenario: str, expected: str
+) -> None:
+    """A copied-context producer writes directly to the stream. On a terminal its next write
+    waits until the ending logging call returns; direct writes register presence so the ending
+    thread hands over and returns rather than draining the producer's backlog. The handover
+    case takes the handler's lock around each write. The takeover case pauses the producer's
+    drain with no handler lock held and observes takeover enter its count wait, without a
+    duration assertion. The call stays counted until the queue is idle, so takeover returns
+    only after that drain is released. Under a watchdog every line prints once in order, on a
+    terminal and a pipe. Owner: ``_own_emit._StreamCollector.write`` and ``_own_emit._Writes``,
+    with the counted-call slot retained by ``_own_emit._emit_collected``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-direct-producer-handover", scenario + _DIRECT_PRODUCER_HANDOVER
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, expected.encode())
+
+
+# An own handle starts a copied-context native producer, writes A, then raises call-error. The
+# terminal's final A write waits until W is queued and the producer pauses in its flush, which
+# keeps the producer present for handover. Once the ender propagates its error, a second copy of
+# the call's context writes D directly; the producer is released, drains W then D, and restores
+# the deferred stand-in. The handler's instance dict refuses that restore. On a pipe no
+# stand-in is installed, so the writes go directly to the stream and only call-error propagates.
+_DEFERRED_RESTORE_ERROR = (
+    _WATCHDOG
+    + r"""
+import contextvars, logging
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+handle_errors = []
+final_started = threading.Event()
+producer_paused = threading.Event()
+release_producer = threading.Event()
+ender_done = threading.Event()
+producer_done = threading.Event()
+
+
+def _error(origin, error):
+    return (origin, type(error).__name__, str(error), repr(error.__context__))
+
+
+class PausesTheNativeProducer:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text == 'A\n':
+            final_started.set()
+            assert producer_paused.wait(60), 'the producer never paused in flush'
+        written = self.target.write(text)
+        if not TERMINAL and text == 'A\n':
+            final_started.set()
+        return written
+
+    def flush(self):
+        if threading.current_thread().name == 'producer' and not producer_paused.is_set():
+            producer_paused.set()
+            assert release_producer.wait(60), 'the producer was never released'
+        self.target.flush()
+
+
+class RefusesDeferredRestore(dict):
+    armed = True
+
+    def __setitem__(self, key, value):
+        if self.armed and key == 'stream' and value is sys.stderr:
+            raise RuntimeError('restore-error')
+        super().__setitem__(key, value)
+
+
+class RaisesAndHandsOver(logging.StreamHandler):
+    def handle(self, record):
+        self.direct_context = contextvars.copy_context()
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run, args=(self.produce,), name='producer',
+            daemon=True,
+        )
+        self.worker.start()
+        self.stream.write('A\n')
+        raise ValueError('call-error')
+
+    def produce(self):
+        try:
+            assert final_started.wait(60), 'A never reached the stream'
+            record = logger.makeRecord(logger.name, logging.WARNING, 'pipeline.py', 1, 'W', (), None)
+            logging.Handler.handle(self, record)
+        except BaseException as error:
+            errors.append(_error('producer', error))
+        finally:
+            producer_done.set()
+
+    def handleError(self, record):
+        handle_errors.append(_error('handleError', sys.exception()))
+
+
+def _ender():
+    try:
+        logger.warning('start')
+    except BaseException as error:
+        errors.append(_error('ender', error))
+    finally:
+        ender_done.set()
+
+
+def _restore_scenario():
+    ender = threading.Thread(target=_ender, name='ender', daemon=True)
+    ender.start()
+    assert producer_paused.wait(60), 'the producer never paused'
+    assert ender_done.wait(60), 'the ender did not hand over'
+    try:
+        handler.direct_context.run(lambda: handler.stream.write('D\n'))
+    finally:
+        release_producer.set()
+    assert producer_done.wait(60), 'the producer did not return'
+    ender.join(20)
+    handler.worker.join(20)
+    assert not ender.is_alive() and not handler.worker.is_alive(), 'a writer did not end'
+    sys.stderr.write(repr(errors) + '\nhandleError: ' + repr(handle_errors) + '\n')
+
+
+previous = sys.stderr
+sys.stderr = PausesTheNativeProducer(previous)
+try:
+    handler = RaisesAndHandsOver(sys.stderr)
+    handler.setFormatter(logging.Formatter('%(message)s'))
+    fields = RefusesDeferredRestore(vars(handler))
+    handler.__dict__ = fields
+    logger = logging.getLogger('own-handle-deferred-restore-error')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_restore_scenario)
+finally:
+    fields.armed = False
+    sys.stderr = previous
+"""
+)
+_DEFERRED_RESTORE_PTY = (
+    "A\nW\nD\n"
+    + repr(
+        [
+            ("ender", "ValueError", "call-error", "None"),
+            ("producer", "RuntimeError", "restore-error", "ValueError('call-error')"),
+        ]
+    )
+    + "\nhandleError: []\nreturned\n"
+)
+_DEFERRED_RESTORE_PIPE = (
+    "A\nW\nD\n"
+    + repr([("ender", "ValueError", "call-error", "None")])
+    + "\nhandleError: []\nreturned\n"
+)
+
+
+def test_deferred_restore_failure_propagates_with_the_originating_call_error(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """An own handle raises ValueError after writing A and starting a copied-context native
+    producer. On a terminal the ender hands the queue to that producer, which drains W and a
+    direct writer's D before the handler's dict refuses the deferred restore. RuntimeError
+    reaches the producer with the originating ValueError as its context, and handleError is
+    never called: restore errors are not sink errors. On a pipe no restore occurs and only the
+    original ValueError propagates. Under a watchdog, A, W and D each print once in order and
+    the reported errors identify both threads. Owner: ``_own_emit._Writes.keep_stand_in`` and
+    ``restore``, called outside the sink-error handling in ``take_turn``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-deferred-restore-error", _DEFERRED_RESTORE_ERROR
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _DEFERRED_RESTORE_PTY.encode(), pty_result
+    assert pipe_result.stderr == _DEFERRED_RESTORE_PIPE.encode(), pipe_result
+
+
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
 # emit of its own, that gives the record to the base handle, whose formatter writes HD: and the
 # message. The threads named chain-a and chain-b log one warning again and again, their calls in
