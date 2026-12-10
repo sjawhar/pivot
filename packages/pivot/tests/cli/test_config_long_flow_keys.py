@@ -150,12 +150,12 @@ def test_config_edit_keeps_the_base_bytes_of_a_short_flow_key(
         ),
         pytest.param(
             b"note: one two three four five six seven eight nine ten eleven twelve thirteen "
-            b"fourteen fifteen sixteen seventeen eighteen nineteen twenty\n",
+            + b"fourteen fifteen sixteen seventeen eighteen nineteen twenty\n",
             b"note: one two three four five six seven eight nine ten eleven twelve thirteen \n"
-            b"  fourteen fifteen sixteen seventeen eighteen nineteen twenty\n",
+            + b"  fourteen fifteen sixteen seventeen eighteen nineteen twenty\n",
             {
                 "note": "one two three four five six seven eight nine ten eleven twelve thirteen "
-                "fourteen fifteen sixteen seventeen eighteen nineteen twenty"
+                + "fourteen fifteen sixteen seventeen eighteen nineteen twenty"
             },
             id="long-plain-scalar",
         ),
@@ -164,19 +164,19 @@ def test_config_edit_keeps_the_base_bytes_of_a_short_flow_key(
                 "remotes:\n  origin: s3://bucket/" + "very-long-path-segment/" * 8 + "data\n"
             ).encode(),
             b"remotes:\n  origin: \n"
-            b"    s3://bucket/very-long-path-segment/very-long-path-segment/"
-            b"very-long-path-segment/very-long-path-segment/very-long-path-segment/"
-            b"very-long-path-segment/very-long-path-segment/very-long-path-segment/data\n",
+            + b"    s3://bucket/very-long-path-segment/very-long-path-segment/"
+            + b"very-long-path-segment/very-long-path-segment/very-long-path-segment/"
+            + b"very-long-path-segment/very-long-path-segment/very-long-path-segment/data\n",
             {"remotes": {"origin": "s3://bucket/" + "very-long-path-segment/" * 8 + "data"}},
             id="long-remote-url",
         ),
         pytest.param(
             ("items: [" + ", ".join(f"item_{index:03}" for index in range(30)) + "]\n").encode(),
             b"items: [item_000, item_001, item_002, item_003, item_004, item_005, item_006, \n"
-            b"    item_007, item_008, item_009, item_010, item_011, item_012, item_013, \n"
-            b"    item_014, item_015, item_016, item_017, item_018, item_019, item_020, \n"
-            b"    item_021, item_022, item_023, item_024, item_025, item_026, item_027, \n"
-            b"    item_028, item_029]\n",
+            + b"    item_007, item_008, item_009, item_010, item_011, item_012, item_013, \n"
+            + b"    item_014, item_015, item_016, item_017, item_018, item_019, item_020, \n"
+            + b"    item_021, item_022, item_023, item_024, item_025, item_026, item_027, \n"
+            + b"    item_028, item_029]\n",
             {"items": [f"item_{index:03}" for index in range(30)]},
             id="long-flow-list-value",
         ),
@@ -185,7 +185,7 @@ def test_config_edit_keeps_the_base_bytes_of_a_short_flow_key(
                 "items: {" + ", ".join(f"field_{index:03}: {index}" for index in range(10)) + "}\n"
             ).encode(),
             b"items: {field_000: 0, field_001: 1, field_002: 2, field_003: 3, field_004: 4, \n"
-            b"    field_005: 5, field_006: 6, field_007: 7, field_008: 8, field_009: 9}\n",
+            + b"    field_005: 5, field_006: 6, field_007: 7, field_008: 8, field_009: 9}\n",
             {"items": {f"field_{index:03}": index for index in range(10)}},
             id="long-flow-mapping-value",
         ),
