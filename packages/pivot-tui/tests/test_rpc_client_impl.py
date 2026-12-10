@@ -1168,7 +1168,9 @@ async def test_silent_peer_preserves_call_timeout(
             with pytest.raises(TimeoutError):
                 await deadline["client"].status()
             elapsed = time.monotonic() - started
-            assert _helper_read_request(deadline["peer"])["method"] == "status"
+            assert _helper_read_request(deadline["peer"])["method"] == "status", (
+                "the timed-out call must have sent its status request"
+            )
             with pytest.raises(BlockingIOError):
                 deadline["peer"].recv(1)  # the connection is open: no EOF, no data
             assert deadline["waits"].reports == [], deadline["waits"].reports
@@ -1181,8 +1183,9 @@ async def test_silent_peer_preserves_call_timeout(
 async def test_reply_ready_at_call_deadline_is_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The expiry is queued ahead of the reply's readiness callback: the order agronholm/anyio#1481
-    # names. In CPython's natural order the reply is read first and nothing is reported.
+    # The expiry is queued ahead of the reply's readiness callback, the order in which anyio's own
+    # wait reports InvalidStateError. In CPython's natural order the reply is read first and nothing
+    # is reported.
     monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
     with anyio.fail_after(10):
         async with _helper_deadline_client(tmp_path / "ready.sock", monkeypatch) as deadline:
@@ -1193,9 +1196,9 @@ async def test_reply_ready_at_call_deadline_is_clean(
 async def test_send_ready_at_call_deadline_is_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The expiry is queued ahead of the writability callback: the order agronholm/anyio#1481 names.
-    # In CPython's natural order a loop turn runs readiness callbacks before due timers, so the wait
-    # ends before the deadline and nothing is reported.
+    # The expiry is queued ahead of the writability callback, the order in which anyio's own wait
+    # reports InvalidStateError. In CPython's natural order a loop turn runs readiness callbacks
+    # before due timers, so the wait ends before the deadline and nothing is reported.
     monkeypatch.setattr(rpc_client_impl, "_RPC_TIMEOUT", 5.0)
     with anyio.fail_after(10):
         async with _helper_deadline_client(tmp_path / "send.sock", monkeypatch) as deadline:

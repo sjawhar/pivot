@@ -84,7 +84,7 @@ async def connect_unix(path: pathlib.Path) -> anyio.abc.SocketStream:
 
 # anyio's own stream waits register a bare Future.set_result as the socket's reader or writer, so
 # a cancel that lands in the loop turn where the socket becomes ready makes that callback raise
-# InvalidStateError into the loop's exception handler (agronholm/anyio#1481). anyio.wait_readable
+# InvalidStateError into the loop's exception handler. anyio.wait_readable
 # and anyio.wait_writable guard their set_result, so receive and send wait through them around
 # nonblocking recv and send, and end as anyio's UNIX stream ends. A descriptor closed under such a
 # wait leaves the selector and nothing wakes the wait, so aclose wakes it first. A stream these
