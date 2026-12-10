@@ -1237,83 +1237,38 @@ def test_two_stages_restoring_one_object_both_restore(
     assert _runs(clone_b) == [], "neither stage function ran in clone B"
 
 
-def test_a_remote_row_with_an_inline_directory_restores(
-    remote: _Remote,
-    clone_a: _Clone,
-    clone_b: _Clone,
-    output_queue: mp.Queue[types.OutputMessage],
-    mocker: MockerFixture,
+def test_a_remote_row_with_an_inline_directory_is_a_named_unreadable_miss(
+    remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
 ) -> None:
-    """A20: the remote row records the stage's directory output as an older pivot's rows do:
-    the hash that pivot gave the directory, and its files inline under ``manifest``. The remote
-    holds the files and no listing object. The row is read as a local one is
-    (``_run_cache_output_hash``): the listing is made from the row, the files are downloaded,
-    and the stage is restored with the lock clone A's run wrote."""
-    plain = _info(clone_a, _TREE)
-    (output,) = _row(_produce(clone_a, plain, output_queue))["output_hashes"]
-    record = run_history.entry_to_output_hash(output)
-    assert record is not None
-    assert types.is_dir_hash(record)
-    members = listing.read(None, record, clone_a.files)
-    files = sorted(member["hash"] for member in members["files"])
-    inline = {
-        "run_id": "an-older-pivots-run",
-        "output_hashes": [
-            {
-                "path": output["path"],
-                "hash": listing.legacy_digest(members),
-                "manifest": members["files"],
-            }
-        ],
-    }
-    _upload(remote, clone_a, files)
-    key = _run_key(clone_a, plain)
-    _put_row(remote, key, _json(inline))
-    calls = _record(mocker, remote)
-
-    result = _execute(clone_b, _info(clone_b, _TREE, remote=_ref(remote)), output_queue)
-
-    assert (result["status"], result["reason"]) == _REMOTE_HIT
-    assert sorted(_downloaded(calls)) == files
-    assert _tree_files(clone_b) == {"a.txt": "HELLO", "sub/b.txt": "hello"}
-    assert _lock(clone_b) == _lock(clone_a)
-    assert _lock(clone_b) is not None
-    deferred = _deferred(result)
-    assert "run_cache_input_hash" in deferred
-    assert deferred["run_cache_input_hash"] == key[:16]
-    assert _row(result)["run_id"] == _REMOTE_RUN_ID
-    assert _runs(clone_b) == []
-
-
-@pytest.mark.parametrize(
-    "member",
-    [
-        pytest.param(
-            {"manifest": [{"relpath": "\ud800.txt", "hash": "0" * 16, "size": 1}]}, id="file"
-        ),
-        pytest.param({"manifest": [], "empty_dirs": ["\ud800"]}, id="empty-directory"),
-    ],
-)
-def test_an_unencodable_inline_member_is_a_named_unreadable_miss(
-    remote: _Remote,
-    clone_b: _Clone,
-    output_queue: mp.Queue[types.OutputMessage],
-    member: dict[str, object],
-) -> None:
+    """The row at the stage's run key records its directory output as an older pivot's rows do,
+    its files inline under ``manifest``, and the remote holds those files. No pivot files such a
+    row at a key this one computes, so no restore reads it: looking it up and fetching it are an
+    unreadable miss naming the directory, and the stage runs."""
     info = _info(clone_b, _TREE, remote=_ref(remote))
     key = _run_key(clone_b, info)
     path = types.identity_key(_TREE.outs[0].identity)
+    source = clone_b.root / "raw.txt"
+    content_hash, file_stat = cache.hash_file(source)
+    asyncio.run(remote.upload_file(source, content_hash))
     _put_row(
         remote,
         key,
         _json(
             {
                 "run_id": "an-older-pivots-run",
-                "output_hashes": [{"path": path, "hash": "0" * 16, **member}],
+                "output_hashes": [
+                    {
+                        "path": path,
+                        "hash": "0" * 16,
+                        "manifest": [
+                            {"relpath": "a.txt", "hash": content_hash, "size": file_stat.st_size}
+                        ],
+                    }
+                ],
             }
         ),
     )
-    detail = f"the row cannot be read: the inline listing of the directory {path} is malformed"
+    detail = f"the row cannot be read: the directory {path} lists its files inline"
     miss = run_cache.RowMiss("unreadable", detail)
 
     assert (
@@ -1326,40 +1281,6 @@ def test_an_unencodable_inline_member_is_a_named_unreadable_miss(
     result = _execute(clone_b, info, output_queue)
     _ran_after_a_miss(result, clone_b)
     assert _miss_detail(result, remote.url, key) == detail
-
-
-def test_a_remote_row_restores_an_inline_filename_with_a_filesystem_byte_escape(
-    remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
-) -> None:
-    info = _info(clone_b, _TREE, remote=_ref(remote))
-    key = _run_key(clone_b, info)
-    source = clone_b.root / "raw.txt"
-    content_hash, file_stat = cache.hash_file(source)
-    asyncio.run(remote.upload_file(source, content_hash))
-    filename = "\udcff.txt"
-    _put_row(
-        remote,
-        key,
-        _json(
-            {
-                "run_id": "an-older-pivots-run",
-                "output_hashes": [
-                    {
-                        "path": types.identity_key(_TREE.outs[0].identity),
-                        "hash": "0" * 16,
-                        "manifest": [
-                            {"relpath": filename, "hash": content_hash, "size": file_stat.st_size}
-                        ],
-                    }
-                ],
-            }
-        ),
-    )
-
-    result = _execute(clone_b, info, output_queue)
-
-    assert (result["status"], result["reason"]) == _REMOTE_HIT, result
-    assert _tree_files(clone_b) == {filename: "hello"}
 
 
 # =============================================================================
@@ -3079,7 +3000,7 @@ _DELETE_COMMAND = {storage.S3Remote: "aws s3 rm", gcs.GCSRemote: "gcloud storage
 
 @pytest.mark.parametrize(
     "unreadable",
-    ["empty", "not-json", "not-row", "newer", "malformed-inline", "directory-without-size"],
+    ["empty", "not-json", "not-row", "newer", "inline-directory", "directory-without-size"],
 )
 def test_a_push_leaves_an_unreadable_row_and_names_it(
     remote: _Remote,
@@ -3090,10 +3011,10 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
 ) -> None:
     """B33: the row at the key is empty, not JSON, not a row, or a newer pivot's row with a field this
     pivot does not know; or it parses and its objects cannot be named, as a restore cannot read
-    it either: an older pivot's inline directory listing that is malformed, or a directory
-    record without its size. Its objects cannot be known, so the push leaves it as it is
-    (unreadable), naming the row's URL, why it cannot be read, and the command that deletes it;
-    this is not a failure."""
+    it either: a directory that an older pivot's row lists inline, or a directory record without
+    its size. Its objects cannot be known, so the push leaves it as it is (unreadable), naming
+    the row's URL, why it cannot be read, and the command that deletes it; this is not a
+    failure."""
     ran = _ran(clone_a, output_queue)
     (output,) = ran.entry["output_hashes"]
     body, why = {
@@ -3108,9 +3029,16 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
             "its keys are newer, output_hashes, run_id, not output_hashes and run_id (and "
             + "optionally reads)",
         ),
-        "malformed-inline": (
-            _json({**ran.entry, "output_hashes": [{**output, "manifest": "not a list"}]}),
-            f"the inline listing of the directory {output['path']} is malformed",
+        "inline-directory": (
+            _json(
+                {
+                    **ran.entry,
+                    "output_hashes": [
+                        {"path": output["path"], "hash": output["hash"], "manifest": list[object]()}
+                    ],
+                }
+            ),
+            f"the directory {output['path']} lists its files inline",
         ),
         "directory-without-size": (
             _json({**ran.entry, "output_hashes": [{**output, "nfiles": 2}]}),

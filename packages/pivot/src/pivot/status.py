@@ -408,8 +408,8 @@ class WalkResult(NamedTuple):
     """Each stage resolved from a row (local or remote): the lock a restore of it writes
     (``worker.restored_lock_data``)."""
     listings: dict[str, listing.DirListing]
-    """Each listing read from the remote or decoded from an inline directory row during the walk,
-    by directory hash, checked against its record."""
+    """Each listing read from the remote during the walk, by directory hash, checked against its
+    record."""
     misses: dict[str, run_cache.RowMiss]
     """Each stage whose remote row restores nothing for a cause other than there being no row
     (``run_cache.lookup_row``), with that miss."""
@@ -670,7 +670,6 @@ class _Walk:
         self.result.restored_locks[stage_name] = taken.lock_data
         self.producers.replace(stage_name, taken.lock_data)
         self.result.listings.update(listings)
-        self.result.listings.update(taken.listings)
         if taken.hit is not None:
             self.result.hits[stage_name] = taken.hit
         entries.extend(taken.file_hash_entries)

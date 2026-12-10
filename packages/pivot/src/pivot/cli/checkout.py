@@ -162,8 +162,8 @@ def _on_disk_difference(
 ) -> str | None:
     """How the entry at ``path`` differs from ``expected_hash``, as the refusal to overwrite it
     names it, or None when it matches. A single file whose bytes match and whose executable bit
-    does not is named by its bit; a record written before Pivot recorded the bit (``isexec``
-    None) compares by its bytes alone."""
+    does not (``types.bits_agree``: a record written before Pivot recorded the bit, ``isexec``
+    None, compares by its bytes alone) is named by its bit."""
     if "nfiles" in expected_hash:
         if not path.is_dir():
             return _DIFFERENT_CONTENT
@@ -174,7 +174,7 @@ def _on_disk_difference(
     actual_file = cache.hash_file_record(path, state_db, pending=pending)
     if actual_file["hash"] != expected_hash["hash"]:
         return _DIFFERENT_CONTENT
-    if expected_hash["isexec"] is None or actual_file["isexec"] == expected_hash["isexec"]:
+    if types.bits_agree(expected_hash["isexec"], actual_file["isexec"]):
         return None
     return (
         "with the recorded content but "

@@ -340,6 +340,15 @@ def hash_and_bit(record: HashInfo) -> HashAndBit:
     return record["hash"], recorded_bit(record)
 
 
+def bits_agree(one: bool | None, other: bool | None) -> bool:
+    """Whether two records of a single file agree on its executable bit: true when the bit is
+    unknown (None) on either side, or both bits are the same. A record written before Pivot
+    recorded the bit holds none, so a reader that compares hashes and then this compares such a
+    file by its hash alone: a change of its bytes still reads as a change, and a bit nothing
+    recorded never does."""
+    return one is None or other is None or one == other
+
+
 def entry_hash_and_bit(entry: OutEntry | OutputHashEntry) -> HashAndBit:
     """A stored output entry's hash and executable bit, as a lock file's ``outs`` entry or a
     run-cache row's output entry holds them: its ``isexec``, and None where it holds none (a

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from pivot import types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -341,12 +342,9 @@ def _dep_hashes_match(
 
 def _records_match(old: HashInfo, new: HashInfo) -> bool:
     """Whether a dependency's locked record ``old`` and its current record ``new`` are the same
-    input: whole records when both bits are known. A file whose executable bit is unknown on
-    either side (``isexec`` None: the lock's, in a lock written before Pivot recorded the bit, or
-    the current one, taken from such a producer lock) compares by its hash alone, so a change of
-    bytes still reads as one and an unknown bit never does."""
+    input: a directory's whole records, and a file's hash and executable bit, where a bit unknown
+    on either side (``isexec`` None: the lock's, in a lock written before Pivot recorded the bit,
+    or the current one, taken from such a producer lock) agrees with any (``types.bits_agree``)."""
     if "nfiles" in old or "nfiles" in new:
         return old == new
-    if old["isexec"] is None or new["isexec"] is None:
-        return old["hash"] == new["hash"]
-    return old == new
+    return old["hash"] == new["hash"] and types.bits_agree(old["isexec"], new["isexec"])

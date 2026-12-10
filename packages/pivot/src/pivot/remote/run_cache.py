@@ -124,26 +124,15 @@ def _named_objects(
     entry: run_history.RunCacheEntry,
 ) -> tuple[set[str], list[types.DirHash]] | RowMiss:
     """What ``entry`` names that can be known without its directories' listings: each object it
-    read, each output's object (a directory's listing among them), and each file an older
-    pivot's directory lists inline; and the record of each directory whose files its listing
-    names. Or why it cannot be read."""
+    read and each output's object (a directory's listing among them); and the record of each
+    directory whose files its listing names. Or why it cannot be read: an output is a directory
+    without its size, or an older pivot's directory that lists its files inline, which no pivot
+    files at a key this one computes."""
     named = set[str](entry["reads"] if "reads" in entry else [])
     listings = list[types.DirHash]()
     for output in entry["output_hashes"]:
-        raw = cast("Mapping[str, object]", output)
-        if "manifest" in raw:
-            # An older pivot's directory: its members inline (`worker._run_cache_output_hash`),
-            # with no empty directory when it lists none
-            try:
-                inline = listing.from_inline(raw["manifest"], raw.get("empty_dirs", []))
-            except UnicodeEncodeError:
-                inline = None
-            if inline is None:
-                return _unreadable(
-                    f"the inline listing of the directory {output['path']} is malformed"
-                )
-            named.update(member["hash"] for member in inline["files"])
-            continue
+        if "manifest" in cast("Mapping[str, object]", output):
+            return _unreadable(f"the directory {output['path']} lists its files inline")
         record = run_history.entry_to_output_hash(output)
         if record is None:
             return _unreadable(f"the directory {output['path']} has no size")
@@ -340,8 +329,7 @@ async def _checked_row(
 
     The row must parse (``parse_row``) and name exactly the stage's outputs, ``stage_outs``
     (``_read_entry``). Each directory's listing is read first, as a directory's members are known
-    only from it (an older pivot's directory lists them inline, and has no listing object on the
-    remote): each one the cache lacks is downloaded into the object root ``listings_dir``,
+    only from it: each one the cache lacks is downloaded into the object root ``listings_dir``,
     appended to ``downloaded`` and, when ``listings`` is given, put in it by its hash; each is
     checked against its record (``_members``). Then the remote must hold every other object the
     row names that the cache lacks. In each step the remote is asked for every object the cache

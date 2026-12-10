@@ -237,11 +237,7 @@ def _commit_stages(
                             claims=claims,
                         ),
                     )
-                except (
-                    exceptions.OutputOwnershipError,
-                    exceptions.UnreadableLinkError,
-                    OSError,
-                ) as exc:
+                except (exceptions.OutputOwnershipError, exceptions.CacheError, OSError) as exc:
                     logger.error(
                         "Stage '%s': %s", stage_name, _output_failure(identity_key, out_path, exc)
                     )
@@ -283,13 +279,13 @@ def _commit_stages(
                 == output_hashes_and_bits
             )
             # The run's record names these outputs: each key with its bytes and, where the record
-            # holds the bit, its executable bit
+            # holds the bit, its executable bit (``types.bits_agree``)
             run_wrote_these = (
                 run_outputs is not None
                 and run_outputs.keys() == output_hashes_and_bits.keys()
                 and all(
                     run_outputs[key][0] == content_hash
-                    and (run_outputs[key][1] is None or run_outputs[key][1] == bit)
+                    and types.bits_agree(run_outputs[key][1], bit)
                     for key, (content_hash, bit) in output_hashes_and_bits.items()
                 )
             )
@@ -439,11 +435,7 @@ def _commit_stages(
                                 )
                             )
                         )
-                    except (
-                        exceptions.OutputOwnershipError,
-                        exceptions.UnreadableLinkError,
-                        OSError,
-                    ) as exc:
+                    except (exceptions.OutputOwnershipError, exceptions.CacheError, OSError) as exc:
                         logger.error(
                             "Stage '%s': %s",
                             stage_name,
@@ -593,7 +585,7 @@ def _recorded_hashes_and_bits(
 def _output_failure(
     identity_key: str,
     out_path: pathlib.Path,
-    exc: exceptions.OutputOwnershipError | exceptions.UnreadableLinkError | OSError,
+    exc: exceptions.OutputOwnershipError | exceptions.CacheError | OSError,
 ) -> str:
     """Describe why an output cannot be committed.
 
@@ -602,7 +594,10 @@ def _output_failure(
     something stands at ``out_path`` and the path differs from ``out_path`` itself. A first
     path whose name is a restore staging name (``cache.is_restore_staging_name``, which a
     restore lock's name is not) is not named as a missing member: its gone directory may be
-    named instead. Other ``FileNotFoundError`` cases report the error and its paths.
+    named instead. Other ``FileNotFoundError`` cases report the error and its paths. A
+    ``CacheError`` other than ``UnreadableLinkError``, which names its link, is reported after the
+    output's key with its own message: a ``CacheModeCollisionError`` (no checkout mode can give a
+    file the executable bit it needs from its cache object) names the file and the object.
     """
     if isinstance(exc, FileNotFoundError):
         missing = _missing_under(exc, out_path)

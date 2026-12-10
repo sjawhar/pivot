@@ -332,8 +332,8 @@ never read
   naming the stage and why; `pivot push` names
   every such stage. A row at the key that no restore reads is left and counted
   `unreadable`, never `already on the remote` (see below): one this Pivot cannot read (it does
-  not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's inline
-  directory listing that is malformed, a directory record without its size), or one that names
+  not parse, it is over 16 MiB, or the objects it names cannot be known: a directory that an
+  older Pivot's row lists inline, a directory record without its size), or one that names
   other outputs than the stage declares.
 - `pivot push --remote-run-cache --dry-run` decides each stage's row as the push does, by the
   same rules, and writes nothing: it sends, replaces or deletes no object or row, and stores

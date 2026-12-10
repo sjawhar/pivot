@@ -109,9 +109,9 @@ class WalkListing(NamedTuple):
     from a row (``ResolvedListingLookup``)."""
 
     members: listing.DirListing | None
-    """The listing the walk read from the remote or decoded from an inline row; None when it
-    read none, and a reader takes the cache's object, which a restore of the row reads: the
-    listing file beside the producer's lock is an older lock's, which the restore replaces."""
+    """The listing the walk read from the remote; None when it read none, and a reader takes the
+    cache's object, which a restore of the row reads: the listing file beside the producer's lock
+    is an older lock's, which the restore replaces."""
 
 
 type ResolvedListingLookup = Callable[[ArtifactIdentity, str], WalkListing | None]

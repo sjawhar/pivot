@@ -1378,6 +1378,71 @@ def test_commit_rewrites_a_lock_without_bits_with_bits(
         )
 
 
+_SCRIPT_AND_NOTE_PIPELINE = """\
+from pivot import Pipeline, stage
+
+
+@stage
+def script(text: str) -> str:
+    return "#!/bin/sh\\n" + text
+
+
+@stage
+def note(text: str) -> str:
+    return text.upper()
+
+
+with Pipeline("demo") as pipeline:
+    script(pipeline.input("input.txt"))
+    note(pipeline.input("input.txt"))
+"""
+
+
+@pytest.mark.parametrize("modes", ["hardlink", "symlink"])
+def test_commit_fails_only_the_stage_whose_file_its_cache_object_cannot_link(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, modes: str
+) -> None:
+    """With no ``copy`` in the checkout mode order, the cache already holds demo/script's output
+    bytes as a non-executable object (0444), as `pivot pull` publishes one, and the output on
+    disk is executable: the commit cannot link the file to that object without taking its mode.
+    `pivot commit` fails demo/script alone, naming the file, still commits demo/note after it,
+    reports both and exits 1. demo/script's file keeps its bytes and mode and is not linked, the
+    object keeps its mode, and no lock is written for demo/script."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_SCRIPT_AND_NOTE_PIPELINE)
+        (root / ".pivot" / "config.yaml").write_text(f"cache:\n  checkout_mode: [{modes}]\n")
+        raw = root / "data" / "raw" / "input.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("echo hi\n")
+        outputs = root / "data" / "demo"
+        outputs.mkdir(parents=True)
+        script = outputs / "script.txt"
+        script.write_text("#!/bin/sh\necho hi\n")
+        script.chmod(0o755)
+        (outputs / "note.txt").write_text("ECHO HI\n")
+        cache_object = _helper_member_object(root, script)
+        cache.copy_to_cache(script, cache_object, executable=False)
+        assert stat.S_IMODE(cache_object.stat().st_mode) == 0o444
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 1, result.output
+        assert "Committed 1 stage(s):\n  demo/note\n" in result.output, result.output
+        assert "Failed 1 stage(s):\n  demo/script\n" in result.output, result.output
+        refusal = (
+            f"Stage 'demo/script': cannot commit output demo/script: Cache object {cache_object} "
+            + f"is recorded non-executable, but {script} needs isexec=True. — skipping"
+        )
+        assert refusal in " ".join(result.output.split()), result.output
+        assert not script.is_symlink()
+        assert script.stat().st_ino != cache_object.stat().st_ino
+        assert script.read_text() == "#!/bin/sh\necho hi\n"
+        assert stat.S_IMODE(script.stat().st_mode) == 0o755
+        assert stat.S_IMODE(cache_object.stat().st_mode) == 0o444
+        assert _helper_lock_bytes(root, "script") is None
+        assert _helper_lock_bytes(root, "note") is not None
+
+
 # =============================================================================
 # The run-cache row a commit files, and the prune of run history
 # =============================================================================

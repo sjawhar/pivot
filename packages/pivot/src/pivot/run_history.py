@@ -101,9 +101,10 @@ def output_hash_to_entry(path: str, oh: HashInfo) -> OutputHashEntry:
 
 def entry_to_output_hash(entry: OutputHashEntry) -> FileHash | DirHash | None:
     """Convert serialized OutputHashEntry back to internal HashInfo; None for an entry an older
-    pivot filed for a directory, which lists its files inline (the caller converts it), and for
-    a directory entry without its size, which no pivot writes. A file entry written before Pivot
-    recorded the executable bit has ``isexec`` None."""
+    pivot filed for a directory, which lists its files inline (``pivot gc`` alone reads its
+    files, ``storage.gc._row_keys``; no restore reads one), and for a directory entry without its
+    size, which no pivot writes. A file entry written before Pivot recorded the executable bit
+    has ``isexec`` None."""
     if "manifest" in cast("Mapping[str, object]", entry):
         return None
     if "nfiles" in entry:
