@@ -13,7 +13,7 @@ import types
 import weakref
 import zipfile
 import zipimport
-from typing import TYPE_CHECKING, Any, cast, final, override
+from typing import TYPE_CHECKING, Any, Self, cast, final, override
 
 import pytest
 import xxhash
@@ -381,36 +381,73 @@ def test_a_namespace_only_module_creation_filled_shows_no_earlier_run(
 @final
 class _EqualityFails:
     """A namespace key that is no string: its hash equals `__cached__`'s, and its equality fails
-    the test, so a lookup of `__cached__` that compares the two keys runs it."""
+    the test, so a lookup of `__cached__` that compares the two keys runs it. `ran` records each
+    call of its hash and its equality."""
 
     def __init__(self) -> None:
-        self.compared = False
+        self.ran = list[str]()
 
     @override
     def __hash__(self) -> int:
+        self.ran.append("__hash__")
         return hash("__cached__")
 
     @override
     def __eq__(self, other: object) -> bool:
-        self.compared = True
+        self.ran.append("__eq__")
         raise AssertionError("reading a module namespace ran a key's equality")
 
 
+@final
+class _StrSubclassEqualityFails(str):
+    """A namespace key that is a `str` subclass, so no exact string, with `__cached__`'s text and
+    hash: its equality fails the test, as `_EqualityFails`'s does, and `ran` records each call of
+    its hash and its equality."""
+
+    def __new__(cls) -> Self:
+        return super().__new__(cls, "__cached__")
+
+    def __init__(self) -> None:
+        self.ran = list[str]()
+
+    @override
+    def __hash__(self) -> int:
+        self.ran.append("__hash__")
+        return hash("__cached__")
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        self.ran.append("__eq__")
+        raise AssertionError("reading a module namespace ran a key's equality")
+
+
+@pytest.mark.parametrize(
+    "key_type",
+    [
+        pytest.param(_EqualityFails, id="non-string"),
+        pytest.param(_StrSubclassEqualityFails, id="str-subclass"),
+    ],
+)
 def test_run_evidence_runs_no_code_of_a_namespace_key(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key_type: type[_EqualityFails | _StrSubclassEqualityFails],
 ) -> None:
-    """A key that is no exact string shows a run's writes, and reading it runs none of its code:
-    the module loads, the key's equality never runs, and the earlier run counts."""
+    """A key that is no exact string, a `str` subclass included, shows a run's writes, and reading
+    it runs none of its code: the module loads, the key's hash and equality never run, and the
+    earlier run counts."""
     helper = source_races.Route(same_stat_project, "reload_helper", "project")
     helper.write(b"VALUE = 'loaded'\n")
     module = types.ModuleType(helper.name)
-    key = _EqualityFails()
+    key = key_type()
     cast("dict[object, object]", vars(module))[key] = "planted"
+    assert key.ran == ["__hash__"], "planting the key hashes it"
+    key.ran.clear()
     monkeypatch.setitem(sys.modules, helper.name, module)
 
     helper.execute(module)
 
-    assert not key.compared
+    assert key.ran == [], f"reading the namespace ran {key.ran}"
     assert module.VALUE == "loaded"
     owner = loaded_source.snapshot().owners[id(module)]
     assert (owner.executions, owner.completed) == (2, 2), owner
