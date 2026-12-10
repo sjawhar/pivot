@@ -172,14 +172,16 @@ class _HoldWhileTuiRuns(logging.Filter):
         original_handle: Callable[[logging.LogRecord], bool],
         record: logging.LogRecord,
     ) -> bool:
-        """Run the wrapped handle, holding locks only where logging's own handle would.
+        """Run the wrapped handle: an own handle with no lock, logging's own under two locks.
 
         An own handle of the handler runs with no lock held, as logging calls it, and is counted
         so that takeover waits for it. Logging's own handle, or Pivot's hook, runs under
-        handler-then-deferral locks. The handler's own lock comes first: Pivot's logging hooks
-        may already hold it, around an emit or a collected call's set-up and final write, so
-        every path takes it before this one. Either way the wrapped handle runs with the
-        handle_record call of an outer record hidden, so its filters note into its own call.
+        handler-then-deferral locks, which takeover's first phase also takes, so that no passing
+        native write or flush runs while takeover marks the TUI started. The handler's own lock
+        comes first: Pivot's hook takes it again inside, around emit, and a thread may already
+        hold it here, when an emit logs through this handler again, so every path takes it
+        before the deferral's. Either way the wrapped handle runs with the handle_record call of
+        an outer record hidden, so its filters note into its own call.
         """
         if self._own_handle:
             with _own_emit.counted_call(handler), _own_emit.hidden_write_call():
@@ -266,12 +268,13 @@ class _ConsoleDeferral:
         """Let Textual take the terminal once every write that passed before it has finished.
 
         First, under every handler's lock and then every deferral lock, so that no passing
-        native write or flush, and no collected final write and flush, is running: set "TUI
-        started" and note a cutoff under the count's lock, then let every lock go. Then, holding
-        no lock, wait until no own-handle or collecting call of these handlers that started
-        before the cutoff still runs. A later call sees "TUI started" in its filter and holds its
-        record, so it cannot keep takeover waiting, and an older call that waits on a newer one
-        cannot deadlock it.
+        native write or flush, which logging's own handle makes under both (handle_with), is
+        running: set "TUI started" and note a cutoff under the count's lock, then let every lock
+        go. Then, holding no lock, wait until no own-handle or collecting call of these handlers
+        that started before the cutoff still runs; a collecting call's final write and flush take
+        no handler lock, so this wait is what covers them. A later call sees "TUI started" in its
+        filter and holds its record, so it cannot keep takeover waiting, and an older call that
+        waits on a newer one cannot deadlock it.
         """
         handlers = [handler for handler, _, _ in self._handlers]
         with contextlib.ExitStack() as locks:
