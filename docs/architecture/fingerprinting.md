@@ -452,12 +452,17 @@ does not bypass its code-object source check.
 For a module imported before recording began, verified source captures functions through raw
 wrapper metadata, closure cells, containers and partials. Only functions whose globals are that
 module's namespace and whose code equals the code its verified bytes compile to gain its source
-authority (CPython's code equality compares bytecode, constants, names and line table). A
-function compiled from other text under the same file and first line stays unreadable. The
-identity-checked walk visits the complete finite graph, skipping exact source-free scalars, so
-unrelated data cannot hide later declarations. It does not call wrapper attribute hooks. Library
-classes, including frozen standard-library classes, need no user-source witness and add no
-unreadable-source mark.
+authority (CPython's code equality compares bytecode, constants, names and line table). A `def`
+computes its defaults outside the function's code, so such a function must also carry the
+defaults of its `def` in those bytes: the same parameters have defaults, and each default the
+`def` writes as a literal equals that literal with the same types at every level, a dict's items
+in the same order and a float's sign included. A lambda's defaults, and a default the `def` writes
+as any other expression, are read from the live function by the fingerprint, so they need not
+match. A function compiled from other text under the same file and first line, or carrying other
+defaults, stays unreadable. The identity-checked walk visits the complete finite graph, skipping
+exact source-free scalars, so unrelated data cannot hide later declarations. It does not call
+wrapper attribute hooks. Library classes, including frozen standard-library classes, need no
+user-source witness and add no unreadable-source mark.
 
 Registry reuse is invalidated by every source-authority revision, even if the old functions
 remain alive. A reload can rebind a helper that the stage reads through its module, or

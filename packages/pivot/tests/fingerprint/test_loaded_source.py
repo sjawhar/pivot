@@ -32,7 +32,7 @@ import xxhash
 from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import discovery, fingerprint, loaded_source, skip
+from pivot import discovery, exceptions, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 
@@ -543,98 +543,113 @@ def _source_or_none(function: Callable[..., object]) -> str | None:
         return None
 
 
+def _stage_outcome(function: Callable[..., object], module_name: str) -> str:
+    """How fingerprinting takes a stage of `function`: `readable`; `unreadable`, when the manifest
+    carries the native unreadable-source mark of `module_name` alone, so the stage reruns; or
+    `refused`, a `StageDefinitionError`: with no readable source, the fingerprint cannot show that
+    a list, dict or set default is a literal."""
+    try:
+        manifest = fingerprint.get_stage_fingerprint(function)
+    except exceptions.StageDefinitionError:
+        return "refused"
+    marks = skip.unreadable_source_modules(manifest)
+    return {frozenset(): "readable", frozenset({module_name}): "unreadable"}.get(
+        frozenset(marks), f"marks {sorted(marks)}"
+    )
+
+
 @pytest.mark.parametrize(
-    ("text", "other_text", "target", "readable"),
+    ("text", "other_text", "target", "stage"),
     [
         pytest.param(
             'def value(keys=("a", "b")):\n    return keys\n',
             'def value(keys=("a", "b")):\n    return keys\n',
             "value",
-            True,
+            "readable",
             id="equal-tuple",
         ),
         pytest.param(
             'def value(keys=("a", "b")):\n    return keys\n',
             'def value(keys=("x", "y", "z")):\n    return keys\n',
             "value",
-            False,
+            "unreadable",
             id="tuple-differs",
         ),
         pytest.param(
             'def value(*, keys=("a", "b")):\n    return keys\n',
             'def value(*, keys=("x",)):\n    return keys\n',
             "value",
-            False,
+            "unreadable",
             id="kwonly-differs",
         ),
         pytest.param(
             "def value(keys=(1,)):\n    return keys\n",
             "def value(keys=(True,)):\n    return keys\n",
             "value",
-            False,
+            "unreadable",
             id="type-differs",
         ),
         pytest.param(
             "def value(keys=(0.0,)):\n    return keys\n",
             "def value(keys=(-0.0,)):\n    return keys\n",
             "value",
-            False,
+            "unreadable",
             id="float-sign",
         ),
         pytest.param(
             'def value(keys={"a": [1]}):\n    return keys\n',
             'def value(keys={"a": [2]}):\n    return keys\n',
             "value",
-            False,
+            "refused",
             id="nested-differs",
         ),
         pytest.param(
             'def value(keys={"a": 1, "b": 2}):\n    return keys\n',
             'def value(keys={"b": 2, "a": 1}):\n    return keys\n',
             "value",
-            False,
+            "refused",
             id="dict-order",
         ),
         pytest.param(
             "def value(keys={1, 2}):\n    return keys\n",
             "def value(keys={1.0, 2}):\n    return keys\n",
             "value",
-            False,
+            "refused",
             id="set-member-type",
         ),
         pytest.param(
             "def value(limit=3):\n    return limit\n",
             "def value(limit=4):\n    return limit\n",
             "value",
-            False,
+            "unreadable",
             id="scalar-differs",
         ),
         pytest.param(
             'def value(keys=("a",)):\n    return keys\n',
             "def value(keys):\n    return keys\n",
             "value",
-            False,
+            "unreadable",
             id="default-missing",
         ),
         pytest.param(
             'def value(a, keys=("a",)):\n    return keys\n',
             'def value(a=1, keys=("a",)):\n    return keys\n',
             "value",
-            False,
+            "unreadable",
             id="extra-default",
         ),
         pytest.param(
             'KEYS = ("a",)\ndef value(keys=KEYS):\n    return keys\n',
             'OTHER = ("x",)\ndef value(keys=OTHER):\n    return keys\n',
             "value",
-            True,
+            "readable",
             id="non-literal",
         ),
         pytest.param(
             'class Box:\n    def value(self, keys=("a", "b")):\n        return keys\n',
             'class Box:\n    def value(self, keys=("x",)):\n        return keys\n',
             "Box.value",
-            False,
+            "unreadable",
             id="method-differs",
         ),
     ],
@@ -645,7 +660,7 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
     text: str,
     other_text: str,
     target: str,
-    readable: bool,
+    stage: str,
 ) -> None:
     """A `def` computes its defaults outside its code object, so a function compiled from other
     text can have code equal to the unchanged file's and still carry other defaults. Recording
@@ -654,7 +669,8 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
     same types at every level and a dict's items in the same order. A default the file writes as
     any other expression, such as a name, is read from the live function by the fingerprint, so
     it does not matter. A function that breaks this rule is unreadable, so a stage that uses it
-    reruns; the module's own function keeps the file's source either way."""
+    reruns, or is refused when it carries a list, dict or set default, which no readable source
+    shows to be a literal; the module's own function keeps the file's source either way."""
     path = tmp_path / "preloaded.py"
     data = text.encode()
     path.write_bytes(data)
@@ -680,14 +696,11 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
     assert loaded_source.digests()[module.__name__] == _text(path, data)
     original_source = loaded_source.getsource(original)
     assert original_source in text, original_source
-    assert not skip.unreadable_source_modules(fingerprint.get_stage_fingerprint(original))
+    assert _stage_outcome(original, module.__name__) == "readable"
     other_source = _source_or_none(other)
-    assert (other_source is not None) is readable, other_source
+    assert (other_source is not None) is (stage == "readable"), other_source
     assert other_source in (None, original_source), "a readable function shows the file's def"
-    manifest = fingerprint.get_stage_fingerprint(other)
-    unreadable = skip.unreadable_source_modules(manifest)
-    assert unreadable <= {module.__name__}, manifest
-    assert (not unreadable) is readable, manifest
+    assert _stage_outcome(other, module.__name__) == stage
 
 
 def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(

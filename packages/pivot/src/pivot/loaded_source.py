@@ -101,6 +101,7 @@ class _RawDictGet(Protocol):
 
 _DICT_GET = cast("_RawDictGet", dict.get)
 _DICT_VALUES = cast("Callable[[Any], Iterable[object]]", dict.values)
+_DICT_ITEMS = cast("Callable[[Any], Iterable[tuple[object, object]]]", dict.items)
 _TUPLE_ITER = cast("Callable[[Any], Iterator[object]]", tuple.__iter__)
 
 
@@ -1727,13 +1728,90 @@ def _compiled_from(code: types.CodeType, compiled: _CompiledCodes | None) -> boo
     return any(code == candidate for candidate in candidates)
 
 
+# The parameters of each function definition in a run's verified bytes, by the first line CPython
+# gives the function's code and its name (`_definitions`).
+type _Definitions = Mapping[tuple[int, str], ast.arguments]
+
+
+def _definitions(tree: ast.Module | None) -> _Definitions:
+    """The parameters of each `def` in `tree`, a run's parsed bytes (None when they do not parse,
+    which leaves the table empty), by its code's first line, which is its first decorator's line
+    when it has decorators, and its name."""
+    table = dict[tuple[int, str], ast.arguments]()
+    if tree is None:
+        return table
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            table[(first, node.name)] = node.args
+    return table
+
+
+def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> bool:
+    """Whether `function`, whose code is code of a run's verified bytes, carries the defaults its
+    `def` in those bytes gives (`definitions`). A `def` computes its defaults in the enclosing
+    code, so equal code says nothing of them, and the fingerprint takes a default the `def` writes
+    as a literal, unless it is a scalar, to be recorded by that text, so it never reads the live
+    value (`fingerprint._process_default_values`). So the same parameters must have defaults as in
+    the `def`, and each default it writes as a literal must equal that literal
+    (`_default_matches`). The fingerprint reads a lambda's defaults, and a default written as any
+    other expression, from the live function, so those pass. A function with no `def` in the bytes
+    passes only with no defaults. Raw tuple and dict methods read the defaults, so no method of a
+    subclass runs."""
+    code = function.__code__
+    if code.co_name == "<lambda>":
+        return True
+    defaults = function.__defaults__
+    kwdefaults = function.__kwdefaults__
+    positional = () if defaults is None else tuple(_TUPLE_ITER(defaults))
+    keyword = dict[str, object]()
+    if kwdefaults is not None:
+        for name, value in _DICT_ITEMS(kwdefaults):
+            if type(name) is not str:
+                return False
+            keyword[name] = value
+    arguments = definitions.get((code.co_firstlineno, code.co_name))
+    if arguments is None:
+        return not positional and not keyword
+    if len(positional) != len(arguments.defaults):
+        return False
+    expressions = {
+        argument.arg: default
+        for argument, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True)
+        if default is not None
+    }
+    if keyword.keys() != expressions.keys():
+        return False
+    return all(map(_default_matches, positional, arguments.defaults)) and all(
+        _default_matches(keyword[name], expression) for name, expression in expressions.items()
+    )
+
+
+def _default_matches(value: object, expression: ast.expr) -> bool:
+    """Whether `value` may be the default a `def` writes as `expression`: any value when the
+    expression is not a literal, as `fingerprint._is_literal` decides, else only a value equal to
+    that literal (`fingerprint.equals_literal`). A literal this process lacks the memory or the
+    stack to evaluate here is not trusted, since the fingerprint may still take it as a literal."""
+    try:
+        literal = ast.literal_eval(expression)
+    except (ValueError, TypeError, SyntaxError):
+        return True
+    except (MemoryError, RecursionError):
+        return False
+    return fingerprint.equals_literal(value, literal)
+
+
 def _declarations(
-    module: types.ModuleType | None, verified_code: types.CodeType | None
+    module: types.ModuleType | None,
+    verified_code: types.CodeType | None,
+    definitions: _Definitions,
 ) -> _CodesAndClasses:
     """The code objects and classes `module`'s namespace declares. With `verified_code`, the code
-    the run's bytes compile to (None when the claim verifies none), a function of the namespace or
-    a raw code object counts only when it is code of those bytes (`_compiled_from`): a function
-    compiled from other text under the same file and first line is not."""
+    the run's bytes compile to (None when the claim verifies none), a raw code object counts only
+    when it is code of those bytes (`_compiled_from`), and a function of the namespace only when
+    it is also given the defaults its `def` in those bytes gives (`_defaults_match`, over
+    `definitions`, the bytes' `def`s, read only with `verified_code`): a function compiled from
+    other text under the same file and first line, or with other defaults, is not."""
     codes = dict[int, weakref.ReferenceType[types.CodeType]]()
     classes = dict[int, weakref.ReferenceType[type]]()
     if module is None:
@@ -1749,7 +1827,11 @@ def _declarations(
             continue
         seen.add(id(value))
         if type(value) is types.FunctionType:
-            if value.__globals__ is namespace and _compiled_from(value.__code__, compiled):
+            if (
+                value.__globals__ is namespace
+                and _compiled_from(value.__code__, compiled)
+                and (compiled is None or _defaults_match(value, definitions))
+            ):
                 codes.update(source_compilation.code_refs(value.__code__))
             # Library wraps-decorators keep the user's function in metadata or a closure.
             pending.append(_DICT_GET(vars(value), "__wrapped__"))
@@ -1848,27 +1930,29 @@ def _claim(
     verified_code: types.CodeType | None = None,
 ) -> bool:
     """Prepare and publish a complete claim, rebasing after callbacks or another writer. A claim
-    that verifies bytes gives `verified_code`, the code they compile to, which selects the
-    namespace's functions its run records (`_declarations`)."""
+    that verifies bytes gives `verified_code`, the code they compile to, which with the bytes'
+    `def`s selects the namespace's functions its run records (`_declarations`)."""
     name = loaded.module
     policy = _CLAIM_POLICIES[kind]
     assert verified_code is not None or not policy.verifies or loaded.data is None
+    # The bytes are parsed once per claim, before the publication retries: the class lines and the
+    # definitions whose defaults `_declarations` checks both come from this tree.
+    tree: ast.Module | None = None
+    if loaded.data is not None and (policy.verifies or verified_code is not None):
+        with contextlib.suppress(SyntaxError, ValueError, UnicodeDecodeError):
+            tree = ast.parse(loaded.data)
     declarations = (
-        _declarations(module, verified_code)
+        _declarations(module, verified_code, _definitions(tree))
         if prepared is None and loaded.data is not None
         else None
     )
     class_lines = frozenset[int]()
-    if policy.verifies and loaded.data is not None:
-        try:
-            tree = ast.parse(loaded.data)
-            class_lines = frozenset(
-                min([node.lineno, *(item.lineno for item in node.decorator_list)])
-                for node in ast.walk(tree)
-                if isinstance(node, ast.ClassDef)
-            )
-        except (SyntaxError, ValueError, UnicodeDecodeError):
-            pass
+    if policy.verifies and tree is not None:
+        class_lines = frozenset(
+            min([node.lineno, *(item.lineno for item in node.decorator_list)])
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef)
+        )
     claim = source_types.Identity()
     new_origins = {loaded.filename, loaded.path, os.path.abspath(loaded.filename)}
     recorded_files = {loaded.filename, str(pathlib.Path(loaded.filename).absolute()), loaded.path}

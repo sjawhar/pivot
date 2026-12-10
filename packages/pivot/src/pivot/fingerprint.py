@@ -4699,6 +4699,75 @@ def _is_literal(expression: ast.expr) -> bool:
     return True
 
 
+# The exact types of a literal's scalars that `equals_literal` compares with `==`; a float or a
+# complex compares by its repr instead, which tells `0.0` from `-0.0`.
+_EQUAL_LITERAL_TYPE_IDS = frozenset(
+    map(id, (int, bool, str, bytes, types.NoneType, types.EllipsisType))
+)
+_REPR_LITERAL_TYPE_IDS = frozenset(map(id, (float, complex)))
+
+
+def equals_literal(value: object, literal: object) -> bool:
+    """Whether `value` equals `literal`, a value `ast.literal_eval` gives, with the same exact type
+    at every level: a tuple or a list item by item, a dict item by item in order, since a program
+    can observe that order, a set by its members (`_literal_set_members`), a float or a complex by
+    its repr, and any other scalar with `==`. Each type is compared before anything of `value` is
+    read, and only exact builtin types are read, so no `__eq__`, `__hash__` or `__repr__` of user
+    code runs. The recursion follows `literal`, whose depth its source bounds."""
+    kind = type(literal)
+    if type(value) is not kind:
+        return False
+    if kind is tuple or kind is list:
+        items = cast("Sequence[object]", value)
+        expected = cast("Sequence[object]", literal)
+        return len(items) == len(expected) and all(map(equals_literal, items, expected))
+    if kind is dict:
+        mapping = cast("dict[object, object]", value)
+        expected_mapping = cast("dict[object, object]", literal)
+        return (
+            len(mapping) == len(expected_mapping)
+            and all(map(equals_literal, mapping, expected_mapping))
+            and all(map(equals_literal, mapping.values(), expected_mapping.values()))
+        )
+    if kind is set:
+        members = _literal_set_members(cast("set[object]", value))
+        return members is not None and members == _literal_set_members(cast("set[object]", literal))
+    if id(kind) in _REPR_LITERAL_TYPE_IDS:
+        return repr(value) == repr(literal)
+    return id(kind) in _EQUAL_LITERAL_TYPE_IDS and value == literal
+
+
+def _literal_set_members(members: set[object]) -> set[object] | None:
+    """Each of `members` as a key of its exact type and its value (`_literal_key`), so members of
+    equal value and other types differ; None when one has a type no literal set holds, or nests
+    deeper than this process can follow."""
+    keys = set[object]()
+    try:
+        for member in members:
+            key = _literal_key(member)
+            if key is None:
+                return None
+            keys.add(key)
+    except RecursionError:
+        return None
+    return keys
+
+
+def _literal_key(member: object) -> object | None:
+    """A hashable key of `member`, a member of a set: its exact type with its value, a float's or a
+    complex's value as its repr, and a tuple's members' keys in order; None for any other type.
+    Only exact builtin types are hashed, so no `__hash__` or `__eq__` of user code runs."""
+    kind = type(member)
+    if id(kind) in _REPR_LITERAL_TYPE_IDS:
+        return (kind, repr(member))
+    if id(kind) in _EQUAL_LITERAL_TYPE_IDS:
+        return (kind, member)
+    if kind is tuple:
+        items = [_literal_key(item) for item in cast("tuple[object, ...]", member)]
+        return None if any(item is None for item in items) else (tuple, tuple(items))
+    return None
+
+
 def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     """Process a `functools.partial` read by a name: its arguments and keywords are value roots,
     recorded by their forms (`partial:<binding>.args`, `.kwargs`), whose code is walked and whose
