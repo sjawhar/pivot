@@ -209,7 +209,9 @@ and leaves as they are:
    namespace of its own, also where one message sends a function and its module as two objects
    (a task and its argument). So an initializer's write to such a module does not reach a task
    that is a function of it. A function and its module that one sent object reaches still load on
-   one dictionary, and in the worker itself such a module and its functions load on one (above).
+   one dictionary. In the worker, such a module and the functions of it that the coordinator sends
+   load on one (above), but a function of it that a pool returns to the worker gets a namespace of
+   its own, as in a pool's child.
 2. A function that pickles by reference, such as a `functools.cache` or `functools.lru_cache`
    wrapper of a project module's function, goes by its module's name and its qualified name. It
    reads the module object that the worker imports from the module's file, not the copy sent by

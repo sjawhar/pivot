@@ -1410,9 +1410,9 @@ def _module_contents(namespace: dict[str, object]) -> dict[str, object]:
 
 
 def _set_module_contents(module: _stdlib_types.ModuleType, contents: dict[str, object]) -> None:
-    """The state setter of a module ``_reduce_module`` loads as its version's module: set on
-    ``module`` each name of ``contents``, the sent module's, that its dictionary lacks as they are
-    set (``_names_not_held``), as ``_set_function_state`` does, and ``__builtins__`` as
+    """The state setter of a module ``_reduce_module_of_version`` loads as its version's module:
+    set on ``module`` each name of ``contents``, the sent module's, that its dictionary lacks as
+    they are set (``_names_not_held``), as ``_set_function_state`` does, and ``__builtins__`` as
     cloudpickle's ``dynamic_subimport`` sets it. A name the dictionary holds keeps its value: one
     that a pool's initializer set before the message, and one that a function of the version loaded
     earlier in the message added, which carries the module's value, as its sender holds the module
