@@ -67,6 +67,9 @@ class RegistryStageInfo(TypedDict):
             the module where it pickles it by value and it pickles alone, for its worker to bind
             on the package (`executor.core.prepare_worker_info`). Absent while the fingerprint is
             not computed.
+        source_evidence: Source checks and default expectations used before `ensure_fingerprint`
+            returns the fingerprint again (`fingerprint.SourceEvidence.reusable`). Identity
+            expectations retain the actual default objects. Absent before computing or in a pickle.
         instance_of: For an instance of a mapped stage (``instantiate``), that stage's name,
             which every lock and ``--no-commit`` record of the instance records; absent for
             every other stage.
@@ -333,10 +336,12 @@ class StageRegistry:
         self._cached_dag = None
 
     def ensure_fingerprint(self, stage_name: str) -> dict[str, str]:
-        """Ensure a stage fingerprint is computed and cached."""
+        """Ensure a stage fingerprint is computed and cached. Reuse requires current source and
+        each default argument still matching its recorded value, source literal or identity
+        (`fingerprint.SourceEvidence.reusable`)."""
         info = self._stages[stage_name]
         if info["fingerprint"] is None or (
-            "source_evidence" in info and not info["source_evidence"].current()
+            "source_evidence" in info and not info["source_evidence"].reusable()
         ):
             computed, evidence = fingerprint.until_current(
                 functools.partial(_compute_fingerprint, stage_name, info)

@@ -20,6 +20,17 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_determinism.py`** - Cross-process fingerprint stability tests (builtins, default_factory)
 - **`test_safe_fingerprinting.py`** - Tests for safe fingerprinting error guards (dynamic name access, unsafe fingerprinting and the run cache)
 - **`test_literal_defaults.py`** - Literal default arguments: a default whose live value no longer equals its literal with the same types (assigned after load, or mutated by its own function) is recorded by value; one that still equals it records nothing
+- **`test_registry_default_values.py`** - A retained pipeline's fingerprint memo checks only the
+  defaults the computation read, including reached helpers, loader methods and successful
+  persistent manifest-cache hits. Exact scalars compare by type and value; a default equal to
+  its source literal when memoized compares with an independent literal snapshot; every other
+  valid default compares by identity, keeping the memo until reassignment. A second in-place
+  change to an already form-recorded object is an accepted retained-`Pipeline` limit. The check
+  enumerates and indexes each function's defaults once, requires exact `str` parameter names
+  and exact defaults containers, and runs no code of their names, values or containers.
+  Identity expectations retain the actual objects, which can themselves hold code, for the
+  memo's lifetime; function ownership remains weak. Other captured module or closure state is
+  not checked.
 - **`test_fingerprint_gaps.py`** - CLI regressions for callable class members, dynamic-import spellings, and body imports
 - **`test_no_fingerprint.py`** - Worker skip/re-run behavior for `@no_fingerprint()` stages (file-level hashing)
 - **`test_fingerprint_properties.py`** - Hypothesis properties over generated stage bodies: fresh-process determinism, formatting insensitivity, one-token sensitivity, and `params.yaml` overrides vs. the run-cache key
@@ -111,8 +122,12 @@ This document exhaustively catalogs what code changes are and are not detected b
 | Function body logic change      | ✅        | `test_change_detection.py::test_function_body_change_causes_miss`     |
 | Function argument added/removed | ✅        | `test_change_detection.py::test_function_argument_change_causes_miss` |
 | Default argument value change   | ✅        | `test_change_detection.py::test_default_value_change_causes_miss`     |
-| A literal default whose live value no longer equals its literal with the same types (a `__defaults__` assigned after load, `(1.0, 2)` for the literal `(1, 2)`, a literal list the stage appends to): recorded by value, again after each change | ✅ | `test_literal_defaults.py::test_a_literal_default_reassigned_after_load_is_recorded`, `::test_a_literal_default_its_function_mutates_is_recorded_after_each_call` |
+| On a fresh fingerprint, a literal default whose live value no longer equals its literal with the same types (a `__defaults__` assigned after load, `(1.0, 2)` for the literal `(1, 2)`, a literal list the stage appends to): recorded by value, again after each change | ✅ | `test_literal_defaults.py::test_a_literal_default_reassigned_after_load_is_recorded`, `::test_a_literal_default_its_function_mutates_is_recorded_after_each_call` |
 | A literal default whose live value equals its literal with the same types (a tuple of scalars, a list, a dict holding a list and a float, a set, a set of tuples, signed zeros, a nested dict, a complex, a keyword-only tuple) | 🚫 (records nothing: the AST hash covers it) | `test_literal_defaults.py::test_an_unchanged_literal_default_records_nothing`, `test_safe_fingerprinting.py::test_literal_defaults_are_allowed` |
+| A default a retained pipeline's memo read is reassigned (positional or keyword-only, an equal value of another type), or a previously unchanged literal is first changed in place, in a helper or loader method or replayed by a persistent manifest-cache hit | ✅ (computed again) | `test_registry_default_values.py::test_registered_manifest_changes_when_reached_helper_defaults_are_reassigned`, `::test_registered_manifest_changes_when_reached_helper_literal_default_mutates_in_place`, `::test_registered_manifest_rechecks_a_reached_loader_methods_literal_default`, `::test_registered_manifest_rechecks_defaults_a_persistent_hit_replayed_in_one_pass` |
+| An unchanged literal default, or the same formed-default object, in a retained pipeline: source-bounded literal comparison or identity keeps the memo; assigning another formed-default object computes once more, without retry | 🚫 (memo kept until reassignment) | `test_registry_default_values.py::test_registered_manifest_reuses_formed_helper_default_until_reassigned`, `::test_registered_manifest_reuses_unchanged_reached_helper_defaults` |
+| A default changes to a subclass value or container that the memo cannot match safely, or uses a non-exact-`str` keyword name: recomputed once, with no code of a default, name or defaults container run by the check | ✅ (computed again) | `test_registry_default_values.py::test_registered_manifest_checks_defaults_without_running_their_code`, `::test_registered_manifest_does_not_match_a_retained_keyword_name_by_its_hook` |
+| An already form-recorded default changes in place again while a library caller retains one `Pipeline`: identity keeps the memo although an uncached walk sees the change, alongside the existing limit for other changed module or closure state | ❌ (accepted retained-pipeline limit) | `test_registry_default_values.py::test_registered_manifest_changes_when_reached_helper_literal_default_mutates_in_place` |
 | Local variable rename           | ✅        | `test_change_detection.py::test_variable_rename_causes_miss`          |
 | Parameter name change           | ✅        | `test_fingerprint.py::test_different_variable_names_different_hash`   |
 | Type annotation change          | ✅        | `test_change_detection.py::test_type_annotation_change_causes_miss`   |

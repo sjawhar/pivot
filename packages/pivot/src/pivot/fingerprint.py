@@ -41,7 +41,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict, cast
 
 import xxhash
 
@@ -135,6 +135,9 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 _CACHE_SCHEMA_VERSION = 46
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
+# The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
+# as `equals_literal` runs no code of such a value; an instance of a subclass, by identity.
+_EXACT_SCALAR_TYPE_IDS = frozenset(map(id, _SCALAR_TYPES))
 # Source-witness leaves also include complex, Decimal and bytes, unlike JSON-form scalars.
 _SOURCE_FREE_SCALAR_TYPE_IDS = frozenset(map(id, (*_SCALAR_TYPES, complex, decimal.Decimal)))
 
@@ -317,11 +320,32 @@ def render_code_owners(
             )
 
 
+@dataclasses.dataclass(slots=True, frozen=True, eq=False)
+class _ExpectedDefaults:
+    """Defaults an attempt read from one function, checked by value or identity (`_defaults_hold`).
+
+    The function is held weakly; `expected` maps each parameter to (comparison object, by identity).
+    Exact builtin scalars compare by value. So does an independent source-literal snapshot, never
+    the live container that can change in place. Every other default is the actual object the
+    computation read, held strongly to prevent identity reuse after reassignment. It may be or
+    contain code, which then stays alive while the memo retains it.
+    """
+
+    owner: weakref.ref[types.FunctionType]
+    expected: dict[str, tuple[object, bool]]
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        # Copied registries call the same functions; their identity witnesses must keep the same
+        # default objects, not deep-copy them.
+        return self
+
+
 @dataclasses.dataclass(slots=True, eq=False)
 class SourceEvidence:
     """The source evidence of one attempt (`source_evidence`). The attempt fills its dicts in place
     and sets `invalid` once a stale child or a conflicting same-subject observation makes it
-    unusable."""
+    unusable. It also keeps what a memo of its result needs of each default argument it read
+    (`reusable`), which never makes the attempt itself unusable."""
 
     revision: "source_types.Identity"
     records: "dict[str, source_provenance.SourceWitness]"
@@ -330,6 +354,13 @@ class SourceEvidence:
     files: dict[str, str | None]
     sources: dict[str, str]
     invalid: bool = False
+    # By the id of the plain function that holds the defaults (`_expect_default`).
+    defaults: dict[int, _ExpectedDefaults] = dataclasses.field(
+        default_factory=dict[int, _ExpectedDefaults]
+    )
+    # The attempt read a default that nothing a memo holds can witness: one under a name that is
+    # not an exact `str`, of an owner that is not a plain function or that died, or as two values.
+    unwitnessed_defaults: bool = False
 
     def current(self) -> bool:
         # Old subjects can stay alive after their module bindings change on reexecution.
@@ -341,6 +372,17 @@ class SourceEvidence:
                 loaded_source.file_record(path) == digest for path, digest in self.files.items()
             )
             and loaded_source.source_revision() is self.revision
+        )
+
+    def reusable(self) -> bool:
+        """Whether a memo of the attempt's result may be returned again: each default it read
+        still matches by value or identity (`_defaults_hold`), and its source is `current`.
+        `until_current` asks only `current`, so a default that cannot be witnessed prevents memo
+        reuse, not the computation that read it from returning."""
+        return (
+            not self.unwitnessed_defaults
+            and all(map(_defaults_hold, self.defaults.values()))
+            and self.current()
         )
 
 
@@ -403,6 +445,84 @@ def _record_file(evidence: SourceEvidence, path: str, digest: str | None) -> Non
         evidence.invalid = True
 
 
+def _expect_default(
+    owner: object, parameter: str, expected: object, *, literal: bool = False
+) -> None:
+    """Record the default the attempt read, or its independent literal snapshot when equal.
+
+    Exact builtin scalars and literal snapshots compare by value; every other default compares
+    by identity. A parameter name must be an exact `str` before it is retained or used as a key.
+    A subclass can run user code even when compared with an exact `str`.
+    """
+    evidence = _active_evidence.get()
+    if evidence is None:
+        return
+    function = owner.__func__ if type(owner) is types.MethodType else owner
+    if type(parameter) is not str or type(function) is not types.FunctionType:
+        evidence.unwitnessed_defaults = True
+        return
+    identity = not literal and id(type(expected)) not in _EXACT_SCALAR_TYPE_IDS
+    _record_default(evidence, function, parameter, expected, identity)
+
+
+def _record_default(
+    evidence: SourceEvidence,
+    owner: types.FunctionType,
+    parameter: str,
+    expected: object,
+    identity: bool,
+) -> None:
+    key = id(owner)
+    held = evidence.defaults.get(key)
+    if held is None:
+        evidence.defaults[key] = _ExpectedDefaults(
+            weakref.ref(owner), {parameter: (expected, identity)}
+        )
+        return
+    if held.owner() is not owner:
+        # A dead function's id was reused within the attempt.
+        evidence.unwitnessed_defaults = True
+        return
+    previous = held.expected.get(parameter)
+    if previous is None:
+        held.expected[parameter] = (expected, identity)
+        return
+    previous_expected, previous_identity = previous
+    if previous_identity != identity or not (
+        expected is previous_expected if identity else equals_literal(expected, previous_expected)
+    ):
+        # The attempt read one default as two values: no single expectation describes it.
+        evidence.unwitnessed_defaults = True
+
+
+def _defaults_hold(expectation: _ExpectedDefaults) -> bool:
+    """Check one function's defaults without running code of their names, values or containers.
+
+    Index the actual defaults once for this lookup, not once per expected parameter. Only exact
+    containers are enumerated, and only exact `str` names are hashed or compared.
+    """
+    owner = expectation.owner()
+    if owner is None:
+        return False
+    positional = owner.__defaults__
+    if positional is not None and type(positional) is not tuple:
+        return False
+    keyword = owner.__kwdefaults__
+    if keyword is not None and type(keyword) is not dict:
+        return False
+    defaults = _function_defaults(owner)
+    if any(type(parameter) is not str for parameter, _ in defaults):
+        return False
+    actual = dict(defaults)
+    for parameter, (expected, identity) in expectation.expected.items():
+        if parameter not in actual:
+            return False
+        value = actual[parameter]
+        if not (value is expected if identity else equals_literal(value, expected)):
+            return False
+    return True
+
+
 @contextlib.contextmanager
 def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
     evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
@@ -439,6 +559,15 @@ def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
         _merge_contributions(outer.contributions, evidence.contributions, prefix)
         for path, digest in evidence.files.items():
             _record_file(outer, path, digest)
+        if evidence.unwitnessed_defaults:
+            outer.unwitnessed_defaults = True
+        for expectation in evidence.defaults.values():
+            owner = expectation.owner()
+            if owner is None:
+                outer.unwitnessed_defaults = True
+                continue
+            for parameter, (expected, identity) in expectation.expected.items():
+                _record_default(outer, owner, parameter, expected, identity)
     if (sources := _active_source_map.get()) is not None:
         for path, digest in evidence.sources.items():
             _merge_source(sources, path, digest)
@@ -1193,15 +1322,30 @@ def _value_token(value: Any) -> str:
     return kind.value
 
 
-def _default_token(value: Any) -> str:
-    """Like `_value_token`, for a default argument (see `_process_default_values`): a value it
-    records by its form (`_is_formed_default`) is named by that form."""
+def _default_token(owner: Callable[..., Any], parameter: str, value: Any) -> str:
+    """Like `_value_token`, for the default `value` of `owner`'s `parameter`, decided as
+    `_process_default_values` decides it: a value it records by its form is named by that form,
+    a literal default that no longer equals its literal and has no immutable text included, so a
+    cache hit tells such a default from its unchanged literal and from its other changes. As the
+    walk does, records what a memo checks the default against (`_expect_default`)."""
     from pivot import compose
 
     if _is_formed_default(value):
+        _expect_default(owner, parameter, value)
         return f"default:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
+    if issubclass(type(value), _SCALAR_TYPES):
+        _expect_default(owner, parameter, value)
+        return _value_token(value)
     if _is_artifact_handles(value, compose.ArtifactHandle):
+        _expect_default(owner, parameter, value)
         return "handles"
+    literal = _literal_value(_default_expressions(owner).get(parameter))
+    if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
+        _expect_default(owner, parameter, literal, literal=True)
+        return _value_token(value)
+    _expect_default(owner, parameter, value)
+    if literal is not _NOT_A_LITERAL and _immutable_value_text(value) is None:
+        return f"default:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     return _value_token(value)
 
 
@@ -1444,7 +1588,7 @@ def _read_token(owner: Any, step: str) -> str:
     if step == "wr" and _is_user_class_instance(value):
         return f"wrapped:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     if step.startswith("d:"):
-        return _default_token(value)
+        return _default_token(owner, step.partition(":")[2], value)
     if step.startswith("ca:") and _is_user_enum_member(value):
         return f"enum:{_enum_member_text(value)}"
     return _value_token(value)
@@ -4508,7 +4652,8 @@ def _process_default_values(func: Callable[..., Any]) -> None:
     longer does (a `__defaults__` assigned after load, a list the function appends to), it is
     recorded by its immutable text, or else by the hash of its form, which is admitted as above,
     so a changed list, dict or set default reruns its stage instead of being refused as a
-    non-scalar capture. Any other value is treated like a captured module value.
+    non-scalar capture. Any other value is treated like a captured module value. Each decision is
+    also what a memo of the stage's fingerprint checks the default against (`_expect_default`).
     """
     defaults = _function_defaults(func)
     if not defaults:
@@ -4527,6 +4672,7 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         if scalar:
             entries[f"default:{binding_ref}"] = repr(value)
         if _is_formed_default(value):
+            _expect_default(func, parameter, value)
             form = _form(value)
             if not scalar:
                 entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
@@ -4534,15 +4680,19 @@ def _process_default_values(func: Callable[..., Any]) -> None:
                 _admit(form, binding_ref, _bound_opaque_message(binding_ref))
             continue
         if scalar:
+            _expect_default(func, parameter, value)
             continue
         if _is_artifact_handles(value, compose.ArtifactHandle):
+            _expect_default(func, parameter, value)
             continue
         if expressions is None:
             expressions = _default_expressions(func)
         expression = expressions.get(parameter)
         literal = _literal_value(expression)
         if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
+            _expect_default(func, parameter, literal, literal=True)
             continue
+        _expect_default(func, parameter, value)
         text = _immutable_value_text(value)
         if text is not None:
             entries[f"default:{binding_ref}"] = text

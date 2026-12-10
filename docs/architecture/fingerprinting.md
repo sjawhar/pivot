@@ -494,6 +494,59 @@ reexecute identical bytes and change a tracked global. Live checks of the old su
 do not prove those bindings stayed the same. Pin and transport bookkeeping do not advance
 this revision.
 
+Registry reuse also checks default arguments (`SourceEvidence.reusable`). A library caller that
+keeps one `Pipeline` object across calls can assign a function's `__defaults__` or
+`__kwdefaults__`, or change a list default in place after the first fingerprint. A `pivot`
+command builds a new pipeline, as does each engine reload, and stage code runs in workers. No
+command-line or engine path is known to change a coordinator default after the first fingerprint.
+Before returning a kept fingerprint, `StageRegistry.ensure_fingerprint` checks the defaults its
+computation read, on a cold walk, a successful manifest-cache hit or a loader-method walk:
+
+- An exact `bool`, `int`, `float`, `str`, `bytes` or `None` default compares by exact type and value
+  (`fingerprint.equals_literal`): `-0.0` does not match `0.0`, nor `True` match `1`.
+- A default that equaled its file literal when the memo was made compares with an independent
+  snapshot of that literal, with exact types at every level. The snapshot comes from
+  `ast.literal_eval`, not from the live default, so the first in-place change to a literal list
+  is detected. The source literal's size bounds the comparison work.
+- Every other valid default compares by identity (`is`) with the actual object the computation
+  read. This includes a changed literal container, a `StageParams` instance, any scalar subclass,
+  a tuple or frozenset of scalars named by the `def`, a regex, a function, a class, a module, a
+  partial, an enum member and `ArtifactHandle` wiring, including a list or tuple of handles. The
+  same object keeps the memo; assigning another object makes it compute again. No valid default
+  category requires recomputation at every lookup.
+
+The memo check runs no code of a default, a parameter name or a defaults container. A parameter
+name must be an exact `str` before the evidence retains, hashes or compares it. During a lookup,
+`__defaults__` and `__kwdefaults__` must be an exact `tuple` and `dict` before enumeration, and
+every current name must be an exact `str` before the check builds its actual-default index.
+Otherwise, or if a function has died or a default is absent or mismatches, the lookup computes
+the fingerprint again. Each function's defaults are enumerated and indexed at most once per
+memo lookup: O(D) work for D defaults, plus the source-bounded literal comparisons. The actual
+index is local to that lookup, not a persistent cache of values.
+
+The evidence holds each function weakly. For an identity comparison it holds the actual default
+object strongly, not just its id, so a replacement cannot match by reusing a dead object's id.
+That object may itself be or contain code, which then stays alive while the memo retains it.
+In-process deep copies share these expectations rather than copying the identity objects.
+
+Memo reuse is separate from source consistency. `until_current` checks only
+`SourceEvidence.current`, so an unwitnessed default prevents later memo reuse, not completion of
+the computation that read it. Default evidence merges through nested attempts; a failed
+manifest-cache candidate does not contribute it. Generic source observations do not inspect
+defaults. These checks change no manifest entry and no rule about which values are accepted.
+A successful manifest-cache hit records the same expectations as a walk; it reads the source
+literal for each default that is not a scalar, handle, `StageParams` instance or user scalar
+subclass. The function's definition is parsed once per `fingerprint_pass()`, and at each such
+read outside one.
+
+For a library caller retaining one `Pipeline`, an in-place change to an identity-compared
+default is not detected. In particular, once a list differs from its literal and the memo
+records it by identity, a second in-place change keeps that memo, although an uncached walk
+would record the changed value. This is an accepted retained-pipeline limit, alongside the
+existing limit for other captured state: a module attribute or closure cell that the caller
+changes is not checked here. The check covers default arguments only, not generic captured-value
+replay.
+
 Pickling a registry or pipeline omits live source checks and invalidates the corresponding
 fingerprint caches, including included stages and mapped templates. Definitions, parameters,
 handles and wiring remain. These serialization copies do not change the live objects;
@@ -1254,7 +1307,7 @@ fingerprint needed that downgrade is marked (`RegistryStageInfo.unsafe_fingerpri
 and neither `pivot repro` nor `pivot commit` files its result in the run cache or
 restores one from it.
 
-A default the `def` writes as a literal, such as `keys=("a", "b")` or `cols=["a", "b"]`, is skipped only while its live value equals that literal with the same types at every level (a dict's items in the same order, a float's sign included; `(1.0, 2)` does not equal the literal `(1, 2)`): the AST hash covers it, so an unchanged literal default records nothing and no manifest changes. Once the live value differs, as for a `__defaults__` assigned after load or a literal list or dict the function mutates, the default is recorded by value under `default:<function>.<parameter>`: by its text when it is a value a module-level read records by value (a tuple or frozenset of scalars, a compiled regex), else by the hash of its form. Its stage then reruns instead of reusing an output made with the old default, and such a list, dict or set is not refused as a module-level one is. A form does not record the order of a dict's keys, so once a default that is or holds a dict differs from its literal, a change in only the order of that dict's items changes no manifest. Content its form cannot read is still refused, as in any bound value (`fingerprint._admit`): a lock, a numpy `Generator` or a library proxy held in a memo dict refuses the stage.
+A default the `def` writes as a literal, such as `keys=("a", "b")` or `cols=["a", "b"]`, is skipped only while its live value equals that literal with the same types at every level (a dict's items in the same order, a float's sign included; `(1.0, 2)` does not equal the literal `(1, 2)`): the AST hash covers it, so an unchanged literal default records nothing and no manifest changes. Once the live value differs, as for a `__defaults__` assigned after load or a literal list or dict the function mutates, the default is recorded by value under `default:<function>.<parameter>`: by its text when it is a value a module-level read records by value (a tuple or frozenset of scalars, a compiled regex), else by the hash of its form. Its stage then reruns instead of reusing an output made with the old default, and such a list, dict or set is not refused as a module-level one is. A form does not record the order of a dict's keys, so once a default that is or holds a dict differs from its literal, a change in only the order of that dict's items changes no manifest. Content its form cannot read is still refused, as in any bound value (`fingerprint._admit`): a lock, a numpy `Generator` or a library proxy held in a memo dict refuses the stage. A manifest-cache hit reads each default again and names it as the walk records it, a literal default that differs from its literal by its text or the hash of its form, so a hit recorded while the default equaled its literal, or after another change, misses. A pipeline object that keeps a stage's fingerprint checks the defaults the fingerprint read before it returns it again ([Code Edited After Discovery](#code-edited-after-discovery)).
 
 ## Why AST + getclosurevars?
 
