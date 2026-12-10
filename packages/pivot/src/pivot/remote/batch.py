@@ -3,6 +3,9 @@
 A backend supplies its client context and its per-object operations; these functions own the
 rules that must not differ between backends: which existence strategy a batch uses, which keys
 are cache objects, and that a failed transfer is a ``TransferResult`` rather than an exception.
+
+It also holds the one question every push asks of a remote, which of a set of objects it lacks
+(``absent``), for the plain object transfer and for a run-cache row push alike.
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
+
+    from pivot.remote import protocol
 
 DEFAULT_CONCURRENCY = 20
 # Threshold for listing by 2-char prefix instead of one existence request per hash in
@@ -46,6 +51,25 @@ async def collect_hashes(hashes: AsyncIterator[str], metric: str) -> set[str]:
         collected.add(hash_)
     metrics.end(metric, _t)
     return collected
+
+
+async def absent(
+    remote: protocol.RemoteStorage, hashes: list[str], jobs: int
+) -> list[str] | exceptions.RemoteError:
+    """Which of ``hashes`` the remote itself says it lacks (``bulk_exists``, ``jobs`` requests
+    at once; the ``remote:`` index is never read), or the error of the request.
+
+    It is the one question every push asks of a remote, for the plain object transfer and for a
+    run-cache row push.
+    """
+    if not hashes:
+        return []
+    try:
+        held = await remote.bulk_exists(hashes, concurrency=jobs)
+    except exceptions.RemoteError as e:
+        return e
+    # A hash the answer leaves out counts as absent
+    return [content_hash for content_hash in hashes if not held.get(content_hash, False)]
 
 
 async def bulk_exists[C](
