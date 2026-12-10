@@ -308,7 +308,7 @@ class _Writes:
         self.restores = list[tuple[contextlib.ExitStack, BaseException | None]]()
 
     def idle(self) -> bool:
-        """Whether nothing is queued and no thread owns the writes, read under the lock."""
+        """Whether nothing is queued and no thread owns the writes; takes the lock."""
         with self.lock:
             return self.owner is None and not self.queued
 
@@ -426,14 +426,22 @@ class _Writes:
         has failed; return whether text was written. A failed write raises and marks both failed."""
         writer, collection, text = entry["writer"], entry["collection"], entry["text"]
         assert text is not None  # drain leaves reserved entries to their preparer.
+        started = False
         try:
+            write = self.stream.write if text else None  # Before the pop: it can run stream code.
             with self.lock:
-                self.queued.popleft()  # drain peeked it: an interrupt before here leaves it queued.
-            if text:
-                self.stream.write(text)
-        except BaseException:
+                self.queued.popleft()
+            started = True  # No eval-breaker check from here until write runs.
+            if write is not None:
+                write(text)
+        except BaseException as error:
             with self.lock:
-                if not self.queued or self.queued[0] is not entry:  # Popped: its write started.
+                if not started and not isinstance(error, Exception):  # Interrupted: keep it queued.
+                    if not self.queued or self.queued[0] is not entry:
+                        self.queued.appendleft(entry)
+                else:  # Its write or a lookup failed: drop it, so that drain moves on.
+                    if self.queued and self.queued[0] is entry:
+                        self.queued.popleft()
                     if writer is not None:
                         writer["failed"] = True
                     if collection is not None:
@@ -462,8 +470,7 @@ class _StreamCollector:
     writes; listeners take the deferral lock outside the writes lock, as handle_with requires.
     """
 
-    # Until finish ends the call; read without the lock as a hint, and checked again under it.
-    in_call: bool
+    in_call: bool  # Until finish ends the call; read unlocked as a hint, rechecked under the lock.
     thread: int  # The ident of the thread that runs the call.
     writes: _Writes
     joins: dict[int, int]  # Per other thread, how deep its handle_record calls have joined.
@@ -542,9 +549,8 @@ class _StreamCollector:
     def mark_after_write(
         self, writer: _WriteCall, listener: WriteListener, key: tuple[object, ...]
     ) -> bool:
-        """Have ``listener`` mark ``key`` printed once the text that the handle_record call
-        ``writer`` wrote here is written: with the call's collection, or behind the writes it
-        queued. False when the mark is to run now, as nothing ``writer`` wrote is held."""
+        """Have ``listener`` mark ``key`` printed once what ``writer`` wrote here is written: with
+        the call's collection or behind its queued writes; False if nothing is held, to mark now."""
         entry = _Queued(writer=writer, text="", marks=((listener, key),), collection=None)
         ident = threading.get_ident()
         writes = self.writes
@@ -570,9 +576,8 @@ class _StreamCollector:
             return True
 
     def leave(self, record: logging.LogRecord) -> None:
-        """Once a handle_record call has put this thread's joins back (_joining): if it left the
-        ended call last of its joined writers, write what they collected after the end, with
-        handleError given ``record`` if a write fails (_write_collection)."""
+        """Once _joining has put this thread's joins back: if it was the ended call's last joined
+        writer to leave, write what they collected after the end, a failed write to handleError."""
         try:
             self._write_collection(None, ending=False)
         except RecursionError:
@@ -625,8 +630,7 @@ class _StreamDescriptor:
         self.calls = 0
 
     def __get__(self, instance: object, owner: type[object] | None = None) -> Any:
-        # While the wrapper is in place, a context that holds a call of the handler, open or with
-        # writes still to come, writes through that call's collector, which orders those writes.
+        # A context holding a call, open or with writes to come, gets its collector to order writes.
         call = _context_collector(instance)
         if call is not None:
             return call
@@ -662,19 +666,17 @@ def _swap_stream_attribute(
 ) -> Generator[None]:
     """Stand a collector in for the stream attribute while any collecting call of the handler runs.
 
-    Overlapping calls share one stand-in and count. It routes each context to its collection,
-    and other writes to the bound stream. Once the last call ends and its queue is idle, a
+    Overlapping calls share one stand-in and count. Once the last call ends and its queue is idle, a
     collector Pivot installed restores what it replaced; another collector restores the first
     replaced value. A stream set by the subclass stays.
     """
     key = id(handler)
     fields = vars(handler)
     # No lock of the handler's is taken (_StreamCollector states the locks): the install and the
-    # restore are bookkeeping under _descriptor_lock, which runs no user code but a dict
-    # subclass's item methods, where the handler's __dict__ is one. A setStream on another thread
-    # that lands between the read that decided the call and the install, or during the restore,
-    # can be undone by the install or the restore. That is outside R1, in Decision 6's case for a
-    # stream another thread replaces during the call
+    # restore are bookkeeping under _descriptor_lock, which runs no user code but a dict subclass's
+    # item methods, where the handler's __dict__ is one. A setStream on another thread landing
+    # between the read that decided the call and the install, or during the restore, can be undone
+    # by either: Decision 6's case, outside R1, of a stream another thread replaces during the call
     # (dispatch://BET-2498/comment/a145c649-dcb1-4337-9e27-89e078ef2f02).
     with _descriptor_lock:
         current = fields.get("stream", _ABSENT)
@@ -763,10 +765,9 @@ def _is_native_handle(function: object) -> bool:
 
 def is_own_handle(handler: logging.Handler, handle: object) -> bool:
     """Whether ``handle`` as an instance handle is custom rather than Handler.handle or Pivot's."""
-    # Exact types, here and in _is_native_handle: isinstance, inspect.ismethod and
-    # inspect.isfunction follow a forwarded __class__, and neither type can be subclassed, so
-    # the check reads no user attribute
-    # (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py).
+    # Exact types, also in _is_native_handle: isinstance, inspect.ismethod and inspect.isfunction
+    # follow a forwarded __class__, and neither type can be subclassed, so the check reads no user
+    # attribute (uv run pytest packages/pivot/tests/cli/test_cli_log_handles.py).
     if not (type(handle) is types.MethodType and handle.__self__ is handler):
         return True
     return not _is_native_handle(handle.__func__)
@@ -775,15 +776,13 @@ def is_own_handle(handler: logging.Handler, handle: object) -> bool:
 def _runs_own_handle(handler: logging.Handler) -> bool:
     """Whether a route's call of the handler's handle runs a handle of its own.
 
-    A class's handle is its own unless it is logging's Handler.handle or Pivot's hook; an
-    instance handle is classified by ``is_own_handle``. Only the TUI's console deferral's wrapper
-    is read through, to the handle that it saved, so the wrapper alone is not an own handle.
+    A class's handle is its own unless logging's Handler.handle or Pivot's hook; ``is_own_handle``
+    classifies an instance handle, read through only the TUI deferral's wrapper to the one it saved.
     """
     fields = vars(handler)
     if "handle" not in fields:
         return not _is_native_handle(type(handler).handle)
-    # Only _run_common makes the wrapper. Importing it here would make an import cycle and load
-    # the engine at startup, so it is read from sys.modules.
+    # Only _run_common makes the wrapper; importing it here cycles and loads the engine at startup.
     beneath: Callable[[logging.Handler, object], object] | None = getattr(
         sys.modules.get("pivot.cli._run_common"), "beneath_deferral", None
     )
@@ -800,9 +799,10 @@ def _emit_collected(
 ) -> None:
     """Run emit or an own handle with collection, then apply the deferred-sink error rules. The
     collector is installed inside the try that ends it; its stand-in and counted-call slot remain
-    until the queue is idle. A sink error goes to handleError once an idle call's stand-in is back
-    (RecursionError propagates); a call error takes precedence over handleError errors. Restore
-    errors propagate, retaining the originating call error even when another thread restores."""
+    until the queue is idle. A sink error goes to handleError at once, the call still counted; the
+    stream is put back first only if the shared write queue is idle. RecursionError propagates; a
+    call error takes precedence over handleError errors. The first restore error propagates,
+    retaining the originating call error even when another thread restores."""
     call_error: BaseException | None = None
     restore_error: BaseException | None = None
     with contextlib.ExitStack() as stand_in:
@@ -835,7 +835,11 @@ def _emit_collected(
             finally:
                 origin = call_error if call_error is not None else sys.exception()
                 collector.writes.keep_stand_in(stand_in, origin)
-                collector.writes.restore()
+                try:
+                    collector.writes.restore()
+                except BaseException:
+                    if restore_error is None:
+                        raise
                 if restore_error is not None:
                     raise restore_error
 
@@ -849,13 +853,12 @@ def _collect_call(
 ) -> None:
     """Set up collection once across routes; ordinary handlers and nonterminals run unchanged.
 
-    Routes collect an own handle or emit; the accepted-emit hook collects only an own emit.
-    Only actual StreamHandler subclasses are inspected. Stream lookup, isatty and collection
-    follow _StreamCollector's lock contract; nonterminals run unchanged, and two immutable
-    classes can decline collection. Calls can overlap with separate collections, unless this
-    context already counts inside an open collection (collection_for). A new call shares any
-    ended call's pending writes on the same handler and stream. Its count lasts until those
-    writes drain, including a direct writer's turn, so TUI takeover still waits for them.
+    Routes collect an own handle or emit; the accepted-emit hook collects only an own emit. Only
+    actual StreamHandler subclasses are inspected. Stream lookup, isatty and collection follow
+    _StreamCollector's lock contract; two immutable classes can decline collection. Calls can
+    overlap with separate collections, unless this context already counts inside an open one
+    (collection_for). A new call shares any ended call's pending writes on the same handler and
+    stream, and TUI takeover waits on its count until they drain, a direct writer's turn included.
     """
     if (
         not issubclass(type(handler), logging.StreamHandler)
@@ -890,11 +893,9 @@ def collect_handle(
 def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> None:
     """Collect the entire own handle; the base handle hook collects just its accepted emit.
 
-    Logging takes any object with level and handle, one with slots or a Mock included, and a Mock
-    with a StreamHandler spec passes isinstance; only a handler whose own type is a StreamHandler
-    has its handle read, and every other one is just given its record. A handle_record call open
-    in this context is hidden, so that a failed final write of this route call's own collecting
-    call cannot mark that outer call failed.
+    Logging takes any object with level and handle (slots and Mocks too; a StreamHandler-spec Mock
+    passes isinstance), so only a handler whose own type is a StreamHandler has its handle read. An
+    open handle_record call here is hidden, so this route call's failed final write cannot fail it.
     """
     hidden = hidden_write_call() if _write_call.get() is not None else contextlib.nullcontext()
     with hidden:
@@ -909,10 +910,9 @@ def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> Non
 def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
     """Handler.handle: filter and emit under its lock, collecting an own emit on a terminal.
 
-    A listener's filter notes its key in the call slot; _mark_written marks it only after the
-    text is written successfully (a silent emit counts as written). Record changes do not
-    change that key. Copied-context handling joins an open collection, or registers presence
-    on an ended call's queue and takes its turn before releasing the handler lock.
+    A listener's filter notes its key in the call slot, unchanged by record changes; _mark_written
+    marks it only once the text is written (a silent emit counts). Copied-context handling joins an
+    open collection, or arrives on an ended call's queue and takes its turn under the handler lock.
     """
     listeners = _write_listeners.get(id(self), ())
     call: _WriteCall | None = None
