@@ -537,6 +537,34 @@ def test_overlapping_own_handle_calls_of_one_handler_each_keep_their_collection(
     assert pipe_result.stderr == _OVERLAP_PIPE.encode(), pipe_result
 
 
+# A handler's RLock that the cases below wrap, forwarding each use to it, through acquire and a
+# with statement alike; a subclass adds a case's signal or pause. A wait for the lock longer than
+# timeout, 30 seconds unless a case sets its own, raises, so a lock held across a call, or two
+# locks taken in opposite orders, fails the case instead of hanging it.
+_FORWARDING_LOCK = r"""
+class ForwardingLock:
+    timeout = 30
+
+    def __init__(self, lock):
+        self.lock = lock
+
+    def acquire(self):
+        if not self.lock.acquire(timeout=self.timeout):
+            raise RuntimeError(f'waited {self.timeout} seconds for the handler lock')
+        return True
+
+    def release(self):
+        self.lock.release()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *details):
+        self.release()
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+"""
 # Root's only handler, beneath the TUI's console deferral with hold_now=False, in two scenarios,
 # each with its own handler, process stderr and events. Takeover starts in a thread named
 # takeover while the record passing-<name> is still in a call of the handler. Once takeover has
@@ -547,7 +575,9 @@ def test_overlapping_own_handle_calls_of_one_handler_each_keep_their_collection(
 # (b) On a terminal only, where a call writes its collection after its own handle returns:
 # passing-b waits after its own handle has returned, as it next takes the handler's lock, before
 # its collected write.
-_TAKEOVER_BESIDE_OWN_HANDLE = r"""
+_TAKEOVER_BESIDE_OWN_HANDLE = (
+    _FORWARDING_LOCK
+    + r"""
 import logging, sys, threading
 from pivot.cli import _run_common
 
@@ -590,37 +620,27 @@ class Recording:
             self.order.append(kind)
 
 
-class StepLock:
-    # A handler's RLock, forwarding each use to it, through acquire and a with statement alike.
+class StepLock(ForwardingLock):
     # The thread named takeover sets takeover_released each time it lets the lock go. Once its
     # own handle has returned, the thread named passing-b sets paused and waits for resume before
     # it takes the lock. A wait of 60 seconds raises, so a missed signal fails the case; it
     # outlasts each of the main thread's waits, so a lock held across a call fails the main one.
+    timeout = 60
+
     def __init__(self, lock, steps):
-        self.lock = lock
+        super().__init__(lock)
         self.steps = steps
 
     def acquire(self):
         if threading.current_thread().name == 'passing-b' and self.steps.handled.is_set():
             self.steps.paused.set()
             assert self.steps.resume.wait(60), 'passing-b was never resumed'
-        if not self.lock.acquire(timeout=60):
-            raise RuntimeError('waited 60 seconds for the handler lock')
-        return True
+        return super().acquire()
 
     def release(self):
-        self.lock.release()
+        super().release()
         if threading.current_thread().name == 'takeover':
             self.steps.takeover_released.set()
-
-    def __enter__(self):
-        return self.acquire()
-
-    def __exit__(self, *details):
-        self.release()
-
-    def __getattr__(self, name):
-        return getattr(self.lock, name)
 
 
 class WritesWhenPassing(logging.StreamHandler):
@@ -716,6 +736,7 @@ finally:
     root.handlers[:] = saved
     sys.stderr = previous
 """
+)
 # Each line in the order it prints. On a terminal: (a) passing-a's collection once its own handle
 # returns, then probe-a and held-a at release; (b) the same. On a pipe, (a) alone: passing-a's
 # write as its own handle writes it, then probe-a and held-a at release.
@@ -1006,36 +1027,21 @@ class Recording:
     def flush(self):
         self.target.flush()
 """
-# A handler's RLock, forwarding each use to it, through acquire and a with statement alike. The
-# thread named takeover sets released as it lets the lock go, once it has marked the TUI started.
-# A wait of 30 seconds for the lock raises, so a lock held across a call fails the case.
-_SIGNALS_RELEASE = r"""
+# A ForwardingLock whose release the thread named takeover signals: it sets released as it lets
+# the lock go, once it has marked the TUI started.
+_SIGNALS_RELEASE = (
+    _FORWARDING_LOCK
+    + r"""
 released = threading.Event()
 
 
-class SignalsRelease:
-    def __init__(self, lock):
-        self.lock = lock
-
-    def acquire(self):
-        if not self.lock.acquire(timeout=30):
-            raise RuntimeError('waited 30 seconds for the handler lock')
-        return True
-
+class SignalsRelease(ForwardingLock):
     def release(self):
-        self.lock.release()
+        super().release()
         if threading.current_thread().name == 'takeover':
             released.set()
-
-    def __enter__(self):
-        return self.acquire()
-
-    def __exit__(self, *details):
-        self.release()
-
-    def __getattr__(self, name):
-        return getattr(self.lock, name)
 """
+)
 # _log_once makes a handler root's only handler and logs one warning, NAME: and the fragment,
 # beneath the TUI's console deferral with hold_now=False, before the TUI starts.
 _LOG_ONCE = r"""
@@ -1685,7 +1691,8 @@ class Prefixing(logging.Formatter):
 """
 # file-only-then-console: an own filter drops a record marked file-only once the filter list has
 # passed it, and an own handle returns True whatever the base handle did; a file-only warning,
-# then an equal console one, then takeover.
+# then an equal console one, then takeover. Nothing was written for the first, so nothing is
+# marked, and the console warning prints once.
 _DROPPED_AS_FILE_ONLY = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1711,7 +1718,8 @@ _in_deferral(handler, _file_only_then_console)
 """
 )
 # redacting-filter, redacting-filter-own-handle: Redacts, added before the deferral attached, on a
-# plain handler and on PassesThrough.
+# plain handler and on PassesThrough. The warning prints once, redacted, before the TUI, and
+# nothing prints at release.
 _REDACTED_BY_A_FILTER = r"""
 handler.addFilter(Redacts())
 handler.setFormatter(logging.Formatter('E:%(message)s'))
@@ -1726,7 +1734,8 @@ _REDACTED_ON_AN_OWN_HANDLE = (
     _MARKED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _REDACTED_BY_A_FILTER
 )
 # redacting-filter-after-attach: Redacts, added once the deferral has attached, so that it runs
-# after the deferral's filter.
+# after the deferral's filter. The warning prints once, redacted, before the TUI, and nothing
+# prints at release.
 _REDACTED_AFTER_THE_DEFERRAL = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1741,7 +1750,8 @@ _in_deferral(handler, _redacted_after_attach)
 """
 )
 # redacting-own-filter: an own filter runs the filter list, the deferral's filter included, then
-# returns Redacts' copy.
+# returns Redacts' copy. The warning prints once, redacted, before the TUI, and nothing prints at
+# release.
 _REDACTED_BY_AN_OWN_FILTER = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1757,7 +1767,8 @@ handler.setFormatter(logging.Formatter('E:%(message)s'))
 _in_deferral(handler, _twice_then_in_the_tui('token secret:' + RAW))
 """
 )
-# tagging-own-filter: an own filter runs the filter list, then edits the message in place.
+# tagging-own-filter: an own filter runs the filter list, then edits the message in place. The
+# warning prints once, tagged [console], before the TUI, and nothing prints at release.
 _TAGGED_BY_AN_OWN_FILTER = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1776,7 +1787,8 @@ _in_deferral(handler, _twice_then_in_the_tui('tagged:' + RAW))
 """
 )
 # tagging-filter-after-attach: a filter, added once the deferral has attached, that edits the
-# message in place.
+# message in place. The warning prints once, tagged [later], before the TUI, and nothing prints
+# at release.
 _TAGGED_AFTER_THE_DEFERRAL = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1798,7 +1810,8 @@ _in_deferral(handler, _tagged_after_attach)
 """
 )
 # prefixing-own-filter: an own filter runs the filter list, then returns a copy prefixed with
-# [x] ; W:, then [x] W:, a different warning, then takeover.
+# [x] ; W:, then [x] W:, a different warning, then takeover. Both print, each as its copy:
+# [x] W: and [x] [x] W:.
 _PREFIXED_BY_AN_OWN_FILTER = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1822,7 +1835,8 @@ handler.setFormatter(logging.Formatter('E:%(message)s'))
 _in_deferral(handler, _plain_then_prefixed)
 """
 )
-# returns-none: an own handle that gives the record to the base handle and returns nothing.
+# returns-none: an own handle that gives the record to the base handle and returns nothing. The
+# warning prints once, before the TUI, and nothing prints at release.
 _RETURNS_NONE = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1837,7 +1851,8 @@ _in_deferral(handler, _twice_then_in_the_tui('none:' + RAW))
 """
 )
 # mutating-formatter, mutating-formatter-own-handle: Prefixing on a plain handler and on
-# PassesThrough.
+# PassesThrough. The warning prints once, prefixed [app], before the TUI, and nothing prints at
+# release.
 _PREFIXED_BY_THE_FORMATTER = r"""
 handler.setFormatter(Prefixing('E:%(message)s'))
 _in_deferral(handler, _twice_then_in_the_tui('prefixed:' + RAW))
@@ -1851,7 +1866,8 @@ _PREFIXED_ON_AN_OWN_HANDLE = (
     _MARKED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _PREFIXED_BY_THE_FORMATTER
 )
 # emit-raises: an own emit raises before it writes on its first call, then lets the base emit
-# write; the warning that raised, then an equal one, then takeover.
+# write; the warning that raised, then an equal one, then takeover. The warning that raised is
+# not marked, so the equal one prints, once.
 _RAISED_IN_EMIT = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -1955,7 +1971,8 @@ def _fails_once_then_twice(name, reports):
 """
 # failed-write: a plain handler's first write fails, so logging's emit hands the failure to
 # handleError; the warning whose write failed, then an equal one, then takeover, then an equal
-# one during the TUI.
+# one during the TUI. The failed warning is not marked: the equal one prints, once, before the
+# TUI, and the logging error report goes aside.
 _FAILED_WRITE = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
@@ -1972,7 +1989,11 @@ _on_failing_stderr(lambda sink: _reported_aside(logging.StreamHandler(sink)), _f
 """
 )
 # tqdm-emit-write-fails: an own emit, as tqdm's logging handler has, writes to its stream, flushes
-# and hands a failure to handleError itself; the first write to the case's stderr fails.
+# and hands a failure to handleError itself; the first write to the case's stderr fails. On a
+# terminal the call is collected and its collected final write fails: nothing is marked, and the
+# equal warning prints once. On a pipe it writes directly and hands its own failure to
+# handleError, which is taken as written: the equal warning is a repeat, and nothing prints. One
+# logging error report goes aside.
 _TQDM_EMIT_WRITE_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
@@ -1992,7 +2013,9 @@ _on_failing_stderr(
 """
 )
 # base-handle-write-fails: PassesThrough, an own handle that hands the record to the base handle;
-# the first write to the case's stderr fails.
+# the first write to the case's stderr fails: the collected call's final write on a terminal, the
+# native write on a pipe. Nothing is marked, the equal warning prints once, and one logging error
+# report goes aside.
 _BASE_HANDLE_WRITE_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
@@ -2003,7 +2026,8 @@ _on_failing_stderr(
 """
 )
 # swallowing-handle-error: a plain emit with an own handleError that reports nothing; the first
-# write to the case's stderr fails.
+# write to the case's stderr fails. Nothing is marked, the equal warning prints once, and no
+# logging error report is written.
 _SWALLOWED_WRITE_FAILURE = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
@@ -2016,7 +2040,9 @@ class SwallowsErrors(logging.StreamHandler):
 _on_failing_stderr(SwallowsErrors, _fails_once_then_twice('write', 0))
 """
 )
-# flush-fails: a plain handler whose first flush fails once its write has gone through.
+# flush-fails: a plain handler whose first flush fails once its write has gone through. The
+# warning is marked: it prints once, the equal one is a repeat, and one logging error report goes
+# aside.
 _FLUSH_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
@@ -2028,7 +2054,10 @@ _on_failing_stderr(
 )
 # nested-notes: an own handle that runs its filters and then hands the record to the base handle,
 # and an own filter that, once the filter list has passed W:, logs note N through root, the next
-# N each time, except while it is logging one.
+# N each time, except while it is logging one: the own handle's filter run and logging's
+# Handler.handle each log one. Each nested call notes into its own slot, so W:, logged twice
+# before takeover and once during the TUI, prints once, after notes 1 and 2, collected with them
+# on a terminal.
 _NOTES_LOGGED_BY_AN_OWN_FILTER = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -2061,7 +2090,8 @@ _in_deferral(handler, _twice_then_in_the_tui('W:' + RAW))
 """
 )
 # nested-declined: as nested-notes, but the nested record is X:, marked skip, which the own handle
-# declines once its filters have passed it; W:, then X: unmarked, then takeover.
+# declines once its filters have passed it; W:, then X: unmarked, then takeover. The declined X:
+# is not marked, so W: prints, and the X: logged later prints too.
 _NESTED_RECORD_DECLINED = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -2102,11 +2132,15 @@ _in_deferral(handler, _w_then_x)
 # call collects, the first call is forced so that the worker's mark meets the call's end: the own
 # handle returns only once the worker, inside its emit and holding the handler's lock, has reached
 # its flush, and that flush waits until the logging thread tries the handler's lock as it ends the
-# call, which the lock, a SignalsCaller, signals. The call's final write, the first write to the
-# case's stderr after it is armed, fails. Then W: is logged again, unforced. Each worker is joined.
+# call, which the lock, a SignalsCaller, signals for any thread but a worker. The call's final
+# write, the first write to the case's stderr after it is armed, fails. Then W: is logged again,
+# unforced. Each worker is joined. The worker's mark waits for that final write and is dropped
+# with it; on a pipe the worker's own write fails. Either way nothing is marked, so the second W:
+# prints, once, and one logging error report goes aside.
 _SCHEDULED_FINAL_WRITE_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
+    + _FORWARDING_LOCK
     + r"""
 import contextvars, threading
 
@@ -2116,34 +2150,15 @@ armed = threading.Event()  # the forced call's own handle is about to return
 attempted = threading.Event()  # since then, the forced call's logging thread has tried the lock
 
 
-class SignalsCaller:
-    def __init__(self, lock, handler):
-        self.lock = lock
-        self.handler = handler
-
+class SignalsCaller(ForwardingLock):
     def acquire(self):
-        if armed.is_set() and threading.current_thread() is self.handler.caller:
+        if armed.is_set() and threading.current_thread().name != 'worker':
             attempted.set()
-        if not self.lock.acquire(timeout=30):
-            raise RuntimeError('waited 30 seconds for the handler lock')
-        return True
-
-    def release(self):
-        self.lock.release()
-
-    def __enter__(self):
-        return self.acquire()
-
-    def __exit__(self, *details):
-        self.release()
-
-    def __getattr__(self, name):
-        return getattr(self.lock, name)
+        return super().acquire()
 
 
 class SchedulesItsBaseHandle(logging.StreamHandler):
     forced = sys.stderr.isatty()
-    caller = None
     worker = None
 
     @property
@@ -2157,13 +2172,12 @@ class SchedulesItsBaseHandle(logging.StreamHandler):
     def handle(self, record):
         context = contextvars.copy_context()
         self.worker = threading.Thread(
-            target=context.run, args=(super().handle, record), daemon=True
+            target=context.run, args=(super().handle, record), name='worker', daemon=True
         )
         self.worker.start()
         if self.forced:
             if not in_flush.wait(30):
                 errors.append('the worker never reached its flush')
-            self.caller = threading.current_thread()
             armed.set()
         return True
 
@@ -2182,7 +2196,7 @@ def _joined(handler):
 
 def _scheduled_then_logged(root, console, sink):
     handler = root.handlers[0]
-    handler.lock = SignalsCaller(handler.lock, handler)
+    handler.lock = SignalsCaller(handler.lock)
     sink.fail('write')
     root.warning('W:' + RAW)
     _joined(handler)
@@ -2199,31 +2213,33 @@ _on_failing_stderr(
 )
 """
 )
-# nested-final-write-fails: PassesThrough handles a record itself, outside every route call; its
-# message, read once by the deferral's filter, logs inner: through root when it is formatted, and
-# that nested route call's write, the first to the case's stderr after it is armed, fails. Then
-# W: is logged.
+# nested-final-write-fails: PassesThrough handles W: itself, outside every route call, with a
+# formatter that, the first time it formats, logs inner: through root before it formats W:; that
+# nested route call's write, the first to the case's stderr after it is armed, fails. Then W: is
+# logged again. The nested failure stays in the nested call's slot: the outer W: is marked and the
+# equal one is a repeat, so W: prints once, and one logging error report goes aside.
+# LogsInnerOnFirstFormat is no native formatter: its line shows escaped on a terminal and as
+# written on a pipe.
 _NESTED_FINAL_WRITE_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
     + r"""
-class LogsWhenFormatted:
-    def __init__(self, text):
-        self.text = text
-        self.calls = 0
+class LogsInnerOnFirstFormat(logging.Formatter):
+    logged = False
 
-    def __str__(self):
-        self.calls += 1
-        if self.calls == 2:
+    def format(self, record):
+        if not self.logged:
+            self.logged = True
             logging.getLogger().warning('inner:' + RAW)
-        return self.text
+        return super().format(record)
 
 
 def _handled_then_logged(root, console, sink):
-    message = LogsWhenFormatted('W:' + RAW)
-    record = root.makeRecord('root', logging.WARNING, 'pipeline.py', 1, message, (), None)
+    handler = root.handlers[0]
+    handler.setFormatter(LogsInnerOnFirstFormat('E:%(message)s'))
+    record = root.makeRecord('root', logging.WARNING, 'pipeline.py', 1, 'W:' + RAW, (), None)
     sink.fail('write')
-    root.handlers[0].handle(record)
+    handler.handle(record)
     root.warning('W:' + RAW)
     console.start_holding()
     assert report.getvalue().count('--- Logging error ---') == 1, report.getvalue()
@@ -2233,7 +2249,8 @@ _on_failing_stderr(lambda sink: _reported_aside(PassesThrough(sink)), _handled_t
 """
 )
 # silent-emit: an own emit returns without writing on its first call, then lets the base emit
-# write; the warning, an equal one, then another warning, then takeover.
+# write; the warning, an equal one, then another warning, then takeover. The silent emit is taken
+# as written: the equal warning is a repeat, and only the other warning prints.
 _SILENT_IN_EMIT = (
     _MARKED_WHERE_WRITTEN
     + r"""
@@ -2260,8 +2277,8 @@ _in_deferral(handler, _silent_then_another)
 """
 )
 # Each printed warning once, in the order logged: the native line, on a terminal and a pipe
-# alike, except that Prefixing, no native formatter, shows its line escaped on a terminal and as
-# written on a pipe.
+# alike, except that Prefixing and LogsInnerOnFirstFormat, no native formatters, show their line
+# escaped on a terminal and as written on a pipe.
 _MARKED_W_LINE = f"E:w:{_VISIBLE}\n"
 _MARKED_REDACTED_LINE = f"E:token ***:{_VISIBLE}\n"
 _MARKED_CONSOLE_TAGGED_LINE = f"E:[console] tagged:{_VISIBLE}\n"
@@ -2274,6 +2291,7 @@ _MARKED_RAISED_LINE = f"E:raised:{_VISIBLE}\n"
 _MARKED_TRANSIENT_LINE = f"E:transient:{_VISIBLE}\n"
 _MARKED_AFTER_LINE = f"E:after:{_VISIBLE}\n"
 _MARKED_W_ONCE = f"E:W:{_VISIBLE}\n"
+_MARKED_W_ONCE_PIPE = f"E:W:{_RAW}\n"
 _MARKED_NOTES_PTY = f"E:note 1\\x0aE:note 2\\x0aE:W:{_VISIBLE}\n"
 _MARKED_NOTES_PIPE = f"E:note 1\nE:note 2\nE:W:{_VISIBLE}\n"
 _MARKED_W_THEN_X = f"E:W:{_VISIBLE}\nE:X:{_VISIBLE}\n"
@@ -2374,7 +2392,7 @@ _MARKED_W_THEN_X = f"E:W:{_VISIBLE}\nE:X:{_VISIBLE}\n"
         pytest.param(
             _NESTED_FINAL_WRITE_FAILS,
             _MARKED_W_ONCE,
-            _MARKED_W_ONCE,
+            _MARKED_W_ONCE_PIPE,
             id="nested-final-write-fails",
         ),
     ),
@@ -2385,45 +2403,8 @@ def test_console_deferral_marks_printed_the_warning_that_logging_writes(
     """Beneath the TUI's console deferral, logging's ``Handler.handle``, Pivot's hook, opens a
     slot for each call, in which the deferral's filter notes the key that it compared and
     passed; once the write has gone through, that key is marked printed, whatever the record
-    became after the filter and whatever the ``handle`` around it returns. (a) An own ``filter``
-    drops a file-only warning and an own ``handle`` returns true anyway: nothing was written,
-    and the equal console warning after it prints. (b) A filter returns a redacted replacement:
-    added before the deferral attached, on a plain handler and on an own ``handle``; added after
-    it; and an own ``filter`` that redacts after its filter list. (c) A later filter edits the
-    message in place: an own ``filter`` after its filter list, and a filter added after the
-    deferral attached. (d) An own ``handle`` returns nothing. (e) A formatter edits the record's
-    ``msg`` in place during emit, on a plain handler and on an own ``handle``. In (b) to (e) the
-    warning, logged twice before takeover and once during the TUI, prints once, before the TUI,
-    and nothing prints at release. (f) An own ``filter`` prefixes ``[x] `` to a copy after its
-    filter list: ``W`` and then ``[x] W`` are two warnings, and both print. (g) An own ``emit``
-    raises before it writes, and (h) a native write fails into ``handleError``: neither is
-    marked, and the equal warning after it prints, once. (i) An own ``emit`` that returns
-    without writing is taken as written: the equal warning after it is a repeat, and another
-    warning prints. (j) On a terminal, an own ``emit`` that writes as tqdm's handler does, and
-    (k) an own ``handle`` that hands the record to the base ``handle``, are collected, and the
-    first collected final write fails: nothing is marked, and the equal warning after it prints
-    once. On a pipe (k) is a native write that fails, with the same result, and (j) writes
-    directly and hands its own failure to ``handleError``, which is taken as written: the equal
-    warning is a repeat, and nothing prints. (l) A native write fails into an own
-    ``handleError`` that reports nothing: the equal warning prints. (m) A native write goes
-    through and then its flush fails: the warning is marked, and the equal one is a repeat. In
-    (h) and (j) to (m) Python's logging error report goes aside to the pipeline, which checks
-    that it appears once, or, for (l), not at all. (n) An own ``filter`` logs a note once the
-    filter list has passed ``W``, in the own ``handle``'s filter run and again in logging's
-    ``Handler.handle``: each nested call notes into its own slot, so ``W``, logged twice before
-    takeover and once during the TUI, prints once, after the two notes, collected with them on
-    a terminal. (o) As (n), but the nested record is ``X``, which the own ``handle`` declines:
-    it is not marked, and ``X`` logged later prints. (p) An own ``handle``, whose stream is a
-    property, starts the base ``handle`` on a worker in a copy of its context and returns. On a
-    terminal the worker writes into the call's collection and is held, with the handler's lock,
-    until the logging thread tries that lock to end the call, whose final write then fails: the
-    worker's mark waits for that write and is dropped, and the equal warning after it prints. On
-    a pipe the worker's own write fails, with the same result. (q) A record handled directly,
-    outside every route call, logs ``inner`` when its message is formatted, and that nested
-    route call's final write fails: the outer warning is still marked, and the equal warning
-    after it is a repeat. In (p) and (q) the logging error report appears once. Lines: the
-    native line on a terminal and a pipe alike, except (e)'s formatter, no native one, whose
-    line shows escaped on a terminal and as written on a pipe. Owner:
+    became after the filter and whatever the ``handle`` around it returns. The comment above
+    each case's source names its id, what it logs and what prints. Owner:
     ``_HoldWhileTuiRuns.mark_printed``, called from the slot that ``_own_emit.handle_record``
     opens, where ``_own_emit.note_passed`` notes the filter's key and
     ``_own_emit._mark_written`` marks it; ``_own_emit.note_write_failed``, from
@@ -2564,7 +2545,9 @@ def test_console_deferral_prints_each_of_its_two_named_repeats_twice(
 # to take the handler's lock. Decider's own handle then waits at the gate; once setStream has
 # returned, a third thread logs C: and ends, and the gate opens. Then the handler's stream is the
 # new one, and the main thread writes the new stream's text to stderr as written.
-_SET_WHILE_DECIDING = r"""
+_SET_WHILE_DECIDING = (
+    _FORWARDING_LOCK
+    + r"""
 import io, logging, sys, threading
 
 errors = []
@@ -2591,32 +2574,15 @@ class Gated:
         self.target.flush()
 
 
-class SignalingLock:
-    # A handler's RLock, forwarding each use to it, through acquire and a with statement alike.
-    # The thread named setter sets attempted as it starts to take the lock. A wait of 30 seconds
-    # raises, so two threads that take two locks in opposite orders fail the case, not hang it.
-    def __init__(self, lock):
-        self.lock = lock
-        self.attempted = threading.Event()
+attempted = threading.Event()  # setter has started to take the handler's lock
 
+
+class SignalingLock(ForwardingLock):
+    # The thread named setter sets attempted as it starts to take the lock.
     def acquire(self):
         if threading.current_thread().name == 'setter':
-            self.attempted.set()
-        if not self.lock.acquire(timeout=30):
-            raise RuntimeError('waited 30 seconds for the handler lock')
-        return True
-
-    def release(self):
-        self.lock.release()
-
-    def __enter__(self):
-        return self.acquire()
-
-    def __exit__(self, *details):
-        self.release()
-
-    def __getattr__(self, name):
-        return getattr(self.lock, name)
+            attempted.set()
+        return super().acquire()
 
 
 inside = threading.Event()  # decider's own handle runs
@@ -2668,7 +2634,7 @@ try:
         threads['decider'] = _started('decider', _log, 'D')
         assert gated.asked.wait(30), ('the decider never asked its stream', errors)
         threads['setter'] = _started('setter', _set_stream, log_file)
-        assert handler.lock.attempted.wait(30), ('setStream never tried the lock', errors)
+        assert attempted.wait(30), ('setStream never tried the lock', errors)
         gated.let_go.set()
         assert inside.wait(30), ("the decider's own handle never ran", errors)
         threads['setter'].join(30)
@@ -2688,6 +2654,7 @@ assert errors == [], errors
 assert vars(handler)['stream'] is log_file, ('the handler ends on', vars(handler)['stream'])
 sys.stderr.write(log_file.getvalue())
 """
+)
 # The new stream's text, on a terminal and a pipe alike: the third call's line, the formatter's
 # text as written, since that stream is no process stream. The old stream gets nothing.
 _SET_WHILE_DECIDING_LINE = f"E:C:{_RAW}\n"
