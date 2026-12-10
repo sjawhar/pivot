@@ -2097,6 +2097,141 @@ handler.setFormatter(logging.Formatter('E:%(message)s'))
 _in_deferral(handler, _w_then_x)
 """
 )
+# scheduled-final-write-fails: an own handle, whose stream is its class's property, starts the
+# base handle on a worker thread in a copy of its context and returns. On a terminal, where the
+# call collects, the first call is forced so that the worker's mark meets the call's end: the own
+# handle returns only once the worker, inside its emit and holding the handler's lock, has reached
+# its flush, and that flush waits until the logging thread tries the handler's lock as it ends the
+# call, which the lock, a SignalsCaller, signals. The call's final write, the first write to the
+# case's stderr after it is armed, fails. Then W: is logged again, unforced. Each worker is joined.
+_SCHEDULED_FINAL_WRITE_FAILS = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+import contextvars, threading
+
+errors = []
+in_flush = threading.Event()  # the forced call's worker is in its flush, inside its emit
+armed = threading.Event()  # the forced call's own handle is about to return
+attempted = threading.Event()  # since then, the forced call's logging thread has tried the lock
+
+
+class SignalsCaller:
+    def __init__(self, lock, handler):
+        self.lock = lock
+        self.handler = handler
+
+    def acquire(self):
+        if armed.is_set() and threading.current_thread() is self.handler.caller:
+            attempted.set()
+        if not self.lock.acquire(timeout=30):
+            raise RuntimeError('waited 30 seconds for the handler lock')
+        return True
+
+    def release(self):
+        self.lock.release()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *details):
+        self.release()
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+
+
+class SchedulesItsBaseHandle(logging.StreamHandler):
+    forced = sys.stderr.isatty()
+    caller = None
+    worker = None
+
+    @property
+    def stream(self):
+        return self.__dict__['real_stream']
+
+    @stream.setter
+    def stream(self, value):
+        self.__dict__['real_stream'] = value
+
+    def handle(self, record):
+        context = contextvars.copy_context()
+        self.worker = threading.Thread(
+            target=context.run, args=(super().handle, record), daemon=True
+        )
+        self.worker.start()
+        if self.forced:
+            if not in_flush.wait(30):
+                errors.append('the worker never reached its flush')
+            self.caller = threading.current_thread()
+            armed.set()
+        return True
+
+    def flush(self):
+        super().flush()
+        if self.forced and threading.current_thread() is self.worker:
+            in_flush.set()
+            if not attempted.wait(30):
+                errors.append('the logging thread never tried the handler lock')
+
+
+def _joined(handler):
+    handler.worker.join(30)
+    assert not handler.worker.is_alive(), 'a worker did not end'
+
+
+def _scheduled_then_logged(root, console, sink):
+    handler = root.handlers[0]
+    handler.lock = SignalsCaller(handler.lock, handler)
+    sink.fail('write')
+    root.warning('W:' + RAW)
+    _joined(handler)
+    handler.forced = False
+    root.warning('W:' + RAW)
+    _joined(handler)
+    console.start_holding()
+    assert errors == [], errors
+    assert report.getvalue().count('--- Logging error ---') == 1, report.getvalue()
+
+
+_on_failing_stderr(
+    lambda sink: _reported_aside(SchedulesItsBaseHandle(sink)), _scheduled_then_logged
+)
+"""
+)
+# nested-final-write-fails: PassesThrough handles a record itself, outside every route call; its
+# message, read once by the deferral's filter, logs inner: through root when it is formatted, and
+# that nested route call's write, the first to the case's stderr after it is armed, fails. Then
+# W: is logged.
+_NESTED_FINAL_WRITE_FAILS = (
+    _MARKED_WHERE_WRITTEN
+    + _FAILING_STDERR
+    + r"""
+class LogsWhenFormatted:
+    def __init__(self, text):
+        self.text = text
+        self.calls = 0
+
+    def __str__(self):
+        self.calls += 1
+        if self.calls == 2:
+            logging.getLogger().warning('inner:' + RAW)
+        return self.text
+
+
+def _handled_then_logged(root, console, sink):
+    message = LogsWhenFormatted('W:' + RAW)
+    record = root.makeRecord('root', logging.WARNING, 'pipeline.py', 1, message, (), None)
+    sink.fail('write')
+    root.handlers[0].handle(record)
+    root.warning('W:' + RAW)
+    console.start_holding()
+    assert report.getvalue().count('--- Logging error ---') == 1, report.getvalue()
+
+
+_on_failing_stderr(lambda sink: _reported_aside(PassesThrough(sink)), _handled_then_logged)
+"""
+)
 # silent-emit: an own emit returns without writing on its first call, then lets the base emit
 # write; the warning, an equal one, then another warning, then takeover.
 _SILENT_IN_EMIT = (
@@ -2230,6 +2365,18 @@ _MARKED_W_THEN_X = f"E:W:{_VISIBLE}\nE:X:{_VISIBLE}\n"
         pytest.param(
             _NESTED_RECORD_DECLINED, _MARKED_W_THEN_X, _MARKED_W_THEN_X, id="nested-declined"
         ),
+        pytest.param(
+            _SCHEDULED_FINAL_WRITE_FAILS,
+            _MARKED_W_ONCE,
+            _MARKED_W_ONCE,
+            id="scheduled-final-write-fails",
+        ),
+        pytest.param(
+            _NESTED_FINAL_WRITE_FAILS,
+            _MARKED_W_ONCE,
+            _MARKED_W_ONCE,
+            id="nested-final-write-fails",
+        ),
     ),
 )
 def test_console_deferral_marks_printed_the_warning_that_logging_writes(
@@ -2266,15 +2413,26 @@ def test_console_deferral_marks_printed_the_warning_that_logging_writes(
     ``Handler.handle``: each nested call notes into its own slot, so ``W``, logged twice before
     takeover and once during the TUI, prints once, after the two notes, collected with them on
     a terminal. (o) As (n), but the nested record is ``X``, which the own ``handle`` declines:
-    it is not marked, and ``X`` logged later prints. Lines: the native line on a terminal and a
-    pipe alike, except (e)'s formatter, no native one, whose line shows escaped on a terminal
-    and as written on a pipe. Owner: ``_HoldWhileTuiRuns.mark_printed``, called from the slot
-    that ``_own_emit.handle_record`` opens, where ``_own_emit.note_passed`` notes the filter's
-    key; ``_own_emit.note_write_failed``, from ``cli._emit_record`` and
-    ``_own_emit._StreamCollector.finish``, notes a failed write;
-    ``_StreamCollector.mark_after_write`` holds a collected call's mark until its final write;
-    ``_own_emit.hidden_write_call``, from ``_HoldWhileTuiRuns.handle_with``, keeps a nested
-    call's notes out of an outer call's slot."""
+    it is not marked, and ``X`` logged later prints. (p) An own ``handle``, whose stream is a
+    property, starts the base ``handle`` on a worker in a copy of its context and returns. On a
+    terminal the worker writes into the call's collection and is held, with the handler's lock,
+    until the logging thread tries that lock to end the call, whose final write then fails: the
+    worker's mark waits for that write and is dropped, and the equal warning after it prints. On
+    a pipe the worker's own write fails, with the same result. (q) A record handled directly,
+    outside every route call, logs ``inner`` when its message is formatted, and that nested
+    route call's final write fails: the outer warning is still marked, and the equal warning
+    after it is a repeat. In (p) and (q) the logging error report appears once. Lines: the
+    native line on a terminal and a pipe alike, except (e)'s formatter, no native one, whose
+    line shows escaped on a terminal and as written on a pipe. Owner:
+    ``_HoldWhileTuiRuns.mark_printed``, called from the slot that ``_own_emit.handle_record``
+    opens, where ``_own_emit.note_passed`` notes the filter's key and
+    ``_own_emit._mark_written`` marks it; ``_own_emit.note_write_failed``, from
+    ``cli._emit_record`` and ``_own_emit._StreamCollector.finish``, notes a failed write;
+    ``_StreamCollector.mark_after_write`` holds a collected call's mark until its final write,
+    which ``_own_emit._emit_collected`` starts under the handler's lock;
+    ``_own_emit.hidden_write_call``, from ``_HoldWhileTuiRuns.handle_with`` and
+    ``_own_emit._dispatch_handle``, keeps a nested call's notes and failures out of an outer
+    call's slot."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "deferral-marked-where-written", source)
 
