@@ -32,6 +32,7 @@ import anyio
 import click
 
 from pivot import config, discovery, display, hooks
+from pivot.cli import _own_emit
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.engine import engine, sinks
@@ -114,29 +115,42 @@ class _HoldWhileTuiRuns(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         """Before and after the TUI, pass each record but a warning or error equal to one
         already accepted; during it, hold new warning-or-higher records."""
-        printing = self._released or not self._tui_started.is_set()
         # A record with a traceback (--verbose logs a failed stage's at DEBUG) is held for after
         # the TUI like a warning; any other sub-warning record prints only outside the TUI.
-        if record.levelno < logging.WARNING and record.exc_info is None:
-            return printing
-        if record.name.partition(".")[0] == "pivot_tui":
-            return printing
-        key = self._key(record)
-        if printing:
-            # The wrapper remembers an accepted record before dropping the handler's lock.
-            return key not in self._printed
-        if key not in self._printed:
-            self._held.setdefault(key, record)
-        return False
+        keyed = (
+            record.levelno >= logging.WARNING or record.exc_info is not None
+        ) and record.name.partition(".")[0] != "pivot_tui"
+        # The key runs the record's own code, which can log through another handler, so no such
+        # call runs under this lock without the handler's lock first.
+        key = self._key(record) if keyed else None
+        # An own handle runs its filter with no deferral lock held, perhaps on another thread,
+        # while release reads the held records, so the decision takes the lock itself.
+        with self._lock:
+            printing = self._released or not self._tui_started.is_set()
+            if key is None:
+                return printing
+            if printing:
+                # The wrapper remembers an accepted record before takeover can start the TUI.
+                return key not in self._printed
+            if key not in self._printed:
+                self._held.setdefault(key, record)
+            return False
 
     def _remember_printed(self, record: logging.LogRecord) -> None:
         """Remember an accepted warning before the TUI starts."""
-        if (
-            not self._released
-            and not self._tui_started.is_set()
-            and record.levelno >= logging.WARNING
-        ):
-            self._printed.add(self._key(record))
+        if record.levelno < logging.WARNING or self._released or self._tui_started.is_set():
+            return
+        # The key runs the record's own code, which can log through another handler, so no such
+        # call runs under this lock without the handler's lock first.
+        key = self._key(record)
+        with self._lock:
+            if not self._released and not self._tui_started.is_set():
+                self._printed.add(key)
+
+    def _still_current(self, record: logging.LogRecord, conditions: Mapping[str, object]) -> bool:
+        """Whether a held record still describes the engine state at TUI exit."""
+        condition = self._condition(record)
+        return condition is None or conditions.get(condition[0], condition[1]) == condition[1]
 
     def handle_with(
         self,
@@ -144,12 +158,20 @@ class _HoldWhileTuiRuns(logging.Filter):
         original_handle: Callable[[logging.LogRecord], bool],
         record: logging.LogRecord,
     ) -> bool:
-        """Run the wrapped handler under handler-then-deferral locks.
+        """Run the wrapped handle, holding locks only where logging's own handle would.
 
-        The handler's own lock comes first: Pivot's logging hooks may already hold it, around a
-        collected call of a handler with its own ``emit`` or ``handle``, so every path takes it
-        before this one.
+        An own handle of the handler runs with no lock held, as logging calls it, and is counted
+        so that takeover waits for it. Logging's own handle, or Pivot's hook, runs under
+        handler-then-deferral locks. The handler's own lock comes first: Pivot's logging hooks
+        may already hold it, around an emit or a collected call's final write, so every path
+        takes it before this one.
         """
+        if _own_emit.is_own_handle(handler, beneath_deferral(handler, original_handle)):
+            with _own_emit.counted_call(handler):
+                handled = original_handle(record)
+                if handled:
+                    self._remember_printed(record)
+                return handled
         handler.acquire()
         try:
             with self._lock:
@@ -171,18 +193,30 @@ class _HoldWhileTuiRuns(logging.Filter):
         original_handle: Callable[[logging.LogRecord], bool],
         conditions: Mapping[str, object],
     ) -> None:
-        """Print held records that still describe the engine state at TUI exit, taking the
-        handler's lock before this one as ``handle_with`` does."""
+        """Print held records that still describe the engine state at TUI exit.
+
+        An own handle prints each collected, with no lock held, as ``handle_with`` runs it.
+        Logging's own handle, or Pivot's hook, prints under handler-then-deferral locks, the
+        handler's first, as ``handle_with`` takes them.
+        """
+        if _own_emit.is_own_handle(handler, beneath_deferral(handler, original_handle)):
+            with self._lock:
+                self._released = True
+                records = [
+                    record
+                    for record in self._held.values()
+                    if self._still_current(record, conditions)
+                ]
+                self._held.clear()
+            for record in records:
+                _own_emit.collect_handle(handler, record, original_handle)
+            return
         handler.acquire()
         try:
             with self._lock:
                 self._released = True
                 for record in self._held.values():
-                    condition = self._condition(record)
-                    if (
-                        condition is None
-                        or conditions.get(condition[0], condition[1]) == condition[1]
-                    ):
+                    if self._still_current(record, conditions):
                         original_handle(record)
                 self._held.clear()
         finally:
@@ -204,7 +238,7 @@ class _ConsoleDeferral:
         ]()
 
     def attach(self) -> None:
-        """Wrap each console handler so its filter decision and terminal write share one lock."""
+        """Wrap each console handler so that starting the Textual TUI waits for its writes."""
         for handler in logging.getLogger().handlers:
             if not isinstance(handler, logging.StreamHandler):
                 continue
@@ -221,16 +255,27 @@ class _ConsoleDeferral:
             self._handlers.append((stream_handler, hold, original_handle))
 
     def start_holding(self) -> None:
-        """Wait for every passing write and flush, then let Textual take the terminal."""
-        with contextlib.ExitStack() as locks:
-            # A collector of an own emit or handle can outlive handle_with, but keeps the handler's
-            # lock through its final write and flush. Take all handler locks before any hold lock.
-            for handler, _, _ in self._handlers:
-                handler.acquire()
-                locks.callback(handler.release)
-            for _, hold, _ in self._handlers:
-                locks.enter_context(hold.filter_lock)
-            self._tui_started.set()
+        """Wait for every passing write and flush, then let Textual take the terminal.
+
+        Takeover takes every handler's lock, then every deferral lock, so a passing native write
+        and flush, and a collected write and flush, finish first. An own-handle call and a
+        collecting call hold no lock, so takeover also waits until none of its handlers has one
+        running, and sets "TUI started" atomically with every such call's start; it waits with no
+        lock held.
+        """
+        handlers = [handler for handler, _, _ in self._handlers]
+        while True:
+            with contextlib.ExitStack() as locks:
+                # A collected write and flush keep the handler's lock from their start to their
+                # end. Take all handler locks before any hold lock, as every other path does.
+                for handler in handlers:
+                    handler.acquire()
+                    locks.callback(handler.release)
+                for _, hold, _ in self._handlers:
+                    locks.enter_context(hold.filter_lock)
+                if _own_emit.run_when_idle(handlers, self._tui_started.set):
+                    return
+            _own_emit.wait_until_idle(handlers)
 
     def release(self) -> None:
         """Flush held records, then restore the console handlers exactly as they were."""
