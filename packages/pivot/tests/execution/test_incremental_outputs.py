@@ -5,6 +5,8 @@ import stat
 import tempfile
 from typing import Any
 
+import yaml
+
 from pivot import loaders, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock
@@ -353,3 +355,49 @@ def test_incremental_directory_copy_restore_preserves_executable_mode(
 
     assert result["status"] is types.StageStatus.RAN
     assert output_path.joinpath("script.sh").stat().st_mode & stat.S_IXUSR
+
+
+def test_an_incremental_stage_with_a_lock_without_bits_runs_from_its_previous_output(
+    worker_env: pathlib.Path,
+    tmp_path: pathlib.Path,
+    output_queue: Any,
+) -> None:
+    """A lock Pivot 0.14.0 wrote records the incremental file output by its hash alone, so the
+    stage runs once though its code and inputs match. It runs from the output the lock carries,
+    restored from the cache, never from the loader's empty value, and the next run is cached."""
+    output = _output_ref("carried", loaders.JSON[dict[str, int]]())
+    output_path = _output_path(tmp_path, "carried")
+    output_path.parent.mkdir(parents=True)
+    output_path.write_text('{"count": 5}')
+    output_hash = cache.save_to_cache(output_path, worker_env)
+    cache.remove_output(output_path)
+    stage_lock = lock.StageLock("incremental/carried", lock.get_stages_dir(tmp_path / ".pivot"))
+    stage_lock.path.parent.mkdir(parents=True, exist_ok=True)
+    stage_lock.path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 3,
+                "code_manifest": {"self:test": "abc123"},
+                "params": {},
+                "deps": [],
+                "outs": [
+                    {
+                        "key": None,
+                        "hash": output_hash["hash"],
+                        "path": "data/incremental/carried.json",
+                    }
+                ],
+            }
+        )
+    )
+    info = _worker_info(_increment, tmp_path, output)
+
+    first = worker.execute_stage("incremental/carried", info, worker_env, output_queue)
+    second = worker.execute_stage("incremental/carried", info, worker_env, output_queue)
+
+    assert (first["status"], first["reason"]) == (
+        types.StageStatus.RAN,
+        "Lock written before Pivot recorded executable bits",
+    )
+    assert second["status"] is types.StageStatus.CACHED
+    assert loaders.JSON[dict[str, int]]().load(output_path) == {"count": 6}

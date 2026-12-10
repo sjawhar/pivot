@@ -109,9 +109,9 @@ class WalkListing(NamedTuple):
     from a row (``ResolvedListingLookup``)."""
 
     members: listing.DirListing | None
-    """The listing the walk read from the remote or decoded from an inline row; None when it
-    read none, and a reader takes the cache's object, which a restore of the row reads: the
-    listing file beside the producer's lock is an older lock's, which the restore replaces."""
+    """The listing the walk read from the remote; None when it read none, and a reader takes the
+    cache's object, which a restore of the row reads: the listing file beside the producer's lock
+    is an older lock's, which the restore replaces."""
 
 
 type ResolvedListingLookup = Callable[[ArtifactIdentity, str], WalkListing | None]
@@ -216,7 +216,7 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         for entry in members["files"]:
             file_identity = types.directory_file_identity(directory, entry["relpath"])
             if file_identity in files:
-                hashes[file_identity] = types.FileHash(hash=entry["hash"])
+                hashes[file_identity] = types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
     return hashes
 
 
@@ -297,7 +297,7 @@ def find_tracked_hash(
     relpath = str(dep.relative_to(tracked_path))
     for entry in members["files"]:
         if entry["relpath"] == relpath:
-            return types.FileHash(hash=entry["hash"])
+            return types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
 
     return None  # Path not found in the listing
 
@@ -324,21 +324,17 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
     file_hash_entries: list[FileHashEntry] | None,
-    hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
 ) -> DependencyHashes:
     """The hash of each of a stage's dependencies, as its explanation takes them
     (``get_stage_explanation``) and the run-cache walk keys its row by them
     (``status.walk_run_cache``): ``known``'s for a dependency it holds, the disk's for every
-    other (``worker.hash_dependencies``, with ``state_db`` and ``hashed_dirs``), and, for one
+    other (``worker.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
     ``file_hash_entries``, when given, receives the file-hash entry of every file read."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
     str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
-        pending_deps,
-        store,
-        state_db,
-        hashed_dirs=hashed_dirs,
+        pending_deps, store, state_db
     )
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)

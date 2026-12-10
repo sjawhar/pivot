@@ -4,16 +4,21 @@ import asyncio
 import os
 import pathlib
 import shutil
+import stat
+from typing import TYPE_CHECKING
 
 import click.testing
 import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, types
+from pivot import cli, discovery, types
 from pivot.cli import checkout as checkout_mod
-from pivot.storage import cache, lock, track
+from pivot.storage import cache, lock, store, track
 from tests import helpers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _EMPTY_PIPELINE = (
     "from pivot.compose import Pipeline\n\nwith Pipeline('test') as pipeline:\n    pass\n"
@@ -668,6 +673,90 @@ def test_checkout_force_overwrites(runner: click.testing.CliRunner, tmp_path: pa
         assert result.exit_code == 0, f"Failed: {result.output}"
         assert "Restored" in result.output
         assert data_file.read_text() == "original content"
+
+
+_TOOL_CONTENT = "#!/bin/sh\necho hi\n"
+
+
+def _helper_track_executable_file(runner: click.testing.CliRunner) -> pathlib.Path:
+    """Track tool.sh, written executable, with the real `pivot track`; return its path."""
+    _setup_test_project()
+    tool = pathlib.Path("tool.sh")
+    tool.write_text(_TOOL_CONTENT)
+    tool.chmod(0o755)
+    tracked = runner.invoke(cli.cli, ["track", str(tool)])
+    assert tracked.exit_code == 0, tracked.output
+    return tool
+
+
+def _helper_commit_executable_output(runner: click.testing.CliRunner) -> pathlib.Path:
+    """Write stage test/process's single-file output executable, commit it as a run does
+    (``helpers.commit_output``) and write a lock recording it, without running the stage;
+    return its path relative to the project root."""
+    _setup_stage_project(_PROCESS_PIPELINE)
+    root = pathlib.Path.cwd()
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None
+    ref = pipeline.get_stage("test/process")["outs"][0]
+    workspace = store.WorkspaceStore(
+        project_root=root,
+        pipeline_name=pipeline.name,
+        input_bindings=pipeline.input_bindings,
+        cache_dir=root / ".pivot" / "cache" / "files",
+    )
+    output = workspace.prepare_output(ref)
+    output.write_text(_TOOL_CONTENT)
+    output.chmod(0o755)
+    record = helpers.commit_output(workspace, ref, output)
+    lock.StageLock("test/process", lock.get_stages_dir(root / ".pivot")).write(
+        types.LockData(
+            code_manifest={}, params={}, dep_hashes={}, output_hashes={ref.identity: record}
+        )
+    )
+    return output.relative_to(root)
+
+
+@pytest.mark.parametrize(
+    "record_executable",
+    [
+        pytest.param(_helper_track_executable_file, id="tracked-file"),
+        pytest.param(_helper_commit_executable_output, id="stage-output"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("flags", "exit_code", "shown", "executable_after"),
+    [
+        pytest.param((), 1, "executable bit", False, id="default-refuses"),
+        pytest.param(("--force",), 0, "Restored", True, id="force-restores-the-recorded-bit"),
+        pytest.param(("--only-missing",), 0, "Skipped", False, id="only-missing-skips"),
+    ],
+)
+def test_checkout_of_a_file_whose_bit_differs(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    record_executable: Callable[[click.testing.CliRunner], pathlib.Path],
+    flags: tuple[str, ...],
+    exit_code: int,
+    shown: str,
+    executable_after: bool,
+) -> None:
+    """A tracked file or a stage output recorded executable, on disk with those bytes but
+    without its owner execute bit: the default refuses, naming the executable bit rather than
+    different content, and leaves the file as it is; --force restores the recorded bit;
+    --only-missing skips the file."""
+    with isolated_pivot_dir(runner, tmp_path):
+        path = record_executable(runner)
+        path.unlink()
+        path.write_text(_TOOL_CONTENT)
+        path.chmod(0o644)
+
+        result = runner.invoke(cli.cli, ["checkout", *flags, str(path)])
+
+        assert result.exit_code == exit_code, result.output
+        assert shown in result.output
+        assert "different content" not in result.output
+        assert path.read_text() == _TOOL_CONTENT
+        assert bool(path.stat().st_mode & stat.S_IXUSR) is executable_after
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["links_allowed", "links_refused"])

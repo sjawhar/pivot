@@ -23,12 +23,13 @@ inside what goes by value, at the character its sender had read to, as a copy wh
 splits its text as the file's own ``readline()`` does from its start and from that character; and
 a ``functools.partial`` inside what goes by value keeps its attributes. A function it sends with
 one version of its module's code loads, in a pool's child, into the one namespace that process
-keeps for that version, and a module it sends with that version loads as that namespace's module,
-with its own values over the stale ones its functions carry, whichever of them one message loads
-first. In a worker, while a job runs, the function loads into the globals of the job's own code
-of that version, found in the stage info the coordinator sent (``executor.core._code_reached``),
-and the module as the job's own copy of it, else into a namespace and as a module made for the
-job, and the job's end drops them.
+keeps for that version, and a module it sends with that version loads as that namespace's module.
+Each sets only the globals that namespace lacks, so a value set there before, as by a pool's
+initializer, stays, and the two read one value whichever of them one message loads first. In a
+worker, while a job runs, the function loads into the globals of the job's own code of that
+version, found in the stage info the coordinator sent (``executor.core._code_reached``), and the
+module as the job's own copy of it, else into a namespace and as a module made for the job, and
+the job's end drops them.
 Those tests run in this process and start no other.
 
 Unless a stop reached its stage, a job ends only once the process pools and child processes the
@@ -1547,14 +1548,12 @@ def _helper_send(
 def _helper_held_module(
     monkeypatch: pytest.MonkeyPatch, source: str, name: str
 ) -> types.ModuleType:
-    """A copy of module ``name`` run from ``source``, as cloudpickle hands a worker a module of
-    the root it sends by value: a module object that ``sys.modules`` does not hold."""
-    module = _helper_imported_module(monkeypatch, source, name)
-    cloudpickle.register_pickle_by_value(module)
-    try:
-        copy = pickle.loads(cloudpickle.dumps(module))
-    finally:
-        cloudpickle.unregister_pickle_by_value(module)
+    """A copy of module ``name`` run from ``source``, as a worker holds a module of the root that
+    the coordinator sends by value: pickled with ``executor_core.Pickler``, as loky sends a call
+    (``_helper_sent_by_the_coordinator``), it is a module object that ``sys.modules`` does not
+    hold, and the copy and its functions arrive on one dictionary, the copy's."""
+    with _helper_project_module(monkeypatch, source, name) as module:
+        copy = _helper_sent_by_the_coordinator(module)
     monkeypatch.delitem(sys.modules, name)
     return copy
 
@@ -1796,24 +1795,6 @@ def test_a_project_module_loads_as_the_one_module_of_its_version(
     assert get_model.__globals__ is first.__dict__, "its function should load into the module"
 
 
-@pytest.mark.usefixtures("override_with_no_module_versions")
-def test_a_project_module_loads_with_its_own_values_over_its_functions_stale_globals(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A worker holds a copy of a project module and copies of its functions whose globals are
-    another dictionary, so a global the stage sets on the module leaves its functions' value of it
-    stale: the module loads with the value it holds, not the one its function carries, and the
-    function, loaded into the module's dictionary, reads it."""
-    shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
-    vars(shared)["MODEL"] = 5
-    assert shared.get_model() == 0, "the function's globals should hold a stale value"
-
-    loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
-
-    assert loaded.MODEL == 5, "the module should load with its own value"
-    assert loaded.get_model() == 5, "its function should read the module's value"
-
-
 # A task that reads `wp_shared`'s model through the module's function, then through the module,
 # which its globals hold as `get_model` and `wp_shared`: cloudpickle pickles a function's globals
 # in the order its code names them, so the function loads first.
@@ -1827,12 +1808,14 @@ def task():
 def test_a_project_module_a_task_holds_after_its_function_loads_with_its_own_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A task whose globals hold a copy of a project module and a copy of its function, and whose
-    code names the function first, loads the function first, which adds its stale globals to the
-    module before the module loads: the module still loads with the value it holds, and both read
-    it."""
+    """A task whose globals hold a copy of a project module and a copy of its function, which
+    arrived on the module's dictionary, and whose code names the function first, loads the
+    function first, which adds the globals it carries, the module's values, to their version's
+    namespace before the module loads: the module then sets only the names that namespace lacks,
+    and both read the module's value."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     vars(shared)["MODEL"] = 5
+    assert shared.get_model() == 5, "the copy and its function should arrive on one dictionary"
     copies = _helper_held_copies(monkeypatch, _FUNCTION_FIRST_TASK, "wp_task")
     copies.update(get_model=shared.get_model, wp_shared=shared)
 
@@ -1845,12 +1828,14 @@ def test_a_project_module_a_task_holds_after_its_function_loads_with_its_own_val
 def test_a_project_module_sent_after_its_function_in_one_message_loads_with_its_own_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A copy of a project function and a copy of its module, sent in one message, as a pool sends
-    a task and its arguments, go by value as two objects that load one after the other, the
-    function first: the module still loads with the value it holds, over the stale one the
-    function added, and the function reads it."""
+    """A copy of a project function and a copy of its module, which arrived on one dictionary,
+    sent in one message, as a pool sends a task and its arguments, go by value as two objects
+    that load one after the other, the function first: the function adds the module's value it
+    carries to their version's namespace, the module then sets only the names that namespace
+    lacks, and both read the module's value."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     vars(shared)["MODEL"] = 5
+    assert shared.get_model() == 5, "the copy and its function should arrive on one dictionary"
 
     get_model, loaded = _helper_send(monkeypatch, (shared.get_model, shared), {"wp_shared": "v1"})
 
@@ -1994,15 +1979,13 @@ def get_both():
 
 
 def _helper_job_function(monkeypatch: pytest.MonkeyPatch, name: str) -> Any:
-    """A copy of function ``name`` of module ``wp_job`` run from ``_JOB_GLOBALS``, as cloudpickle
-    hands a worker a job's code: its globals are a new dictionary that holds only the globals its
-    code reads."""
-    module = _helper_imported_module(monkeypatch, _JOB_GLOBALS, "wp_job")
-    cloudpickle.register_pickle_by_value(module)
-    try:
-        return pickle.loads(cloudpickle.dumps(getattr(module, name)))
-    finally:
-        cloudpickle.unregister_pickle_by_value(module)
+    """A copy of function ``name`` of module ``wp_job`` run from ``_JOB_GLOBALS``, as a worker
+    holds a job's code: pickled with ``executor_core.Pickler``, as loky sends a call
+    (``_helper_sent_by_the_coordinator``), its globals are the dictionary of the module made at
+    load for its module's, on which a copy of that module sent in the same call would arrive too,
+    and they hold only the globals its code reads."""
+    with _helper_project_module(monkeypatch, _JOB_GLOBALS, "wp_job") as module:
+        return _helper_sent_by_the_coordinator(getattr(module, name))
 
 
 @pytest.mark.usefixtures("override_with_no_module_versions")
@@ -2866,6 +2849,463 @@ def test_cloudpickle_reduces_a_function_it_sends_by_value_in_the_form_pivot_read
 def _tuple_items(value: object) -> tuple[object, ...]:
     """``value``'s items where it is a tuple, else none."""
     return cast("tuple[object, ...]", value) if isinstance(value, tuple) else ()
+
+
+# A module a test owns, run afresh for each test, so no test loads a class another test's load
+# left in cloudpickle's class tracker: a global, functions that read and set it, and a class whose
+# method reads it.
+_LIMITS_MODULE = """\
+LIMIT = 10
+
+
+def limit():
+    return LIMIT
+
+
+def set_limit(value):
+    global LIMIT
+    LIMIT = value
+
+
+class Box:
+    def get(self):
+        return LIMIT
+"""
+
+
+@contextlib.contextmanager
+def _helper_project_module(
+    monkeypatch: pytest.MonkeyPatch, source: str, name: str
+) -> Generator[types.ModuleType]:
+    """Module ``name`` run from ``source``, which ``sys.modules`` holds and which is registered by
+    value until the block ends, as the coordinator holds a module of the project while discovery
+    has registered it (``discovery._track_root_modules``)."""
+    module = _helper_imported_module(monkeypatch, source, name)
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        yield module
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
+def _helper_run_time_module(source: str, name: str) -> types.ModuleType:
+    """Module ``name`` run from ``source``, which ``sys.modules`` does not hold, as a stage's code
+    makes a module at run time (``types.ModuleType``)."""
+    module = types.ModuleType(name)
+    exec(source, vars(module))  # noqa: S102 - a module made in the test
+    return module
+
+
+def _helper_sent_by_the_coordinator(obj: object) -> Any:
+    """``obj`` pickled with ``executor_core.Pickler``, as loky pickles a stage's call for a worker,
+    and loaded with ``pickle.loads``, as the worker loads the call."""
+    buffer = io.BytesIO()
+    executor_core.Pickler(buffer).dump(obj)
+    return pickle.loads(buffer.getvalue())
+
+
+def _helper_assert_on_one_dictionary(module: Any, limit: Callable[[], int]) -> None:
+    """``module``, loaded from ``_LIMITS_MODULE``, and ``limit``, its function loaded in the same
+    pickle, have one dictionary: the module's is the function's globals and the globals of its
+    class's method, so a value set through the module is the one its functions read, and one its
+    function sets is the one the module holds."""
+    assert limit.__globals__ is vars(module), "the function should load on the module's dictionary"
+    assert module.Box.get.__globals__ is vars(module), "its class's method should load on it too"
+    module.LIMIT = 2
+    assert (limit(), module.Box().get()) == (2, 2), "its functions should read the module's value"
+    module.set_limit(3)
+    assert module.LIMIT == 3, "the module should hold the value its function set"
+
+
+# The two orders in which one pickle can reach a module and its function.
+_MODULE_AND_FUNCTION_ORDERS = [
+    pytest.param(("module", "function"), id="module-first"),
+    pytest.param(("function", "module"), id="function-first"),
+]
+
+
+@pytest.mark.parametrize("order", _MODULE_AND_FUNCTION_ORDERS)
+def test_the_coordinator_sends_a_module_and_its_functions_on_one_dictionary(
+    monkeypatch: pytest.MonkeyPatch, order: tuple[str, str]
+) -> None:
+    """A module of the project and its function, which the coordinator sends in one call in either
+    order, load on one dictionary (``_helper_assert_on_one_dictionary``). In this process the
+    module's class loads as the class the sender holds (``_make_class_once``), with the loaded
+    method set on it."""
+    with _helper_project_module(monkeypatch, _LIMITS_MODULE, "wp_one_dictionary") as module:
+        parts = {"module": module, "function": module.limit}
+        loaded = _helper_sent_by_the_coordinator({name: parts[name] for name in order})
+
+    assert loaded["module"].Box is module.Box, "the class should load as the sender's"
+    _helper_assert_on_one_dictionary(loaded["module"], loaded["function"])
+
+
+@pytest.mark.parametrize("order", _MODULE_AND_FUNCTION_ORDERS)
+def test_a_module_made_at_run_time_and_its_function_load_on_one_dictionary(
+    order: tuple[str, str],
+) -> None:
+    """A module a stage made at run time, which ``sys.modules`` does not hold, and its function,
+    which the coordinator sends in one call in either order, load on one dictionary
+    (``_helper_assert_on_one_dictionary``)."""
+    module = _helper_run_time_module(_LIMITS_MODULE, "wp_made_at_run_time")
+    parts = {"module": module, "function": module.limit}
+
+    loaded = _helper_sent_by_the_coordinator({name: parts[name] for name in order})
+
+    _helper_assert_on_one_dictionary(loaded["module"], loaded["function"])
+
+
+# A module of the project whose function reads one global and not the lock the module also holds,
+# which cloudpickle cannot pickle; it holds the four module attributes cloudpickle sends with a
+# function.
+_HOLDS_A_LOCK = """\
+import threading
+
+__file__ = "wp_holds_a_lock.py"
+__path__ = []
+LOCK = threading.Lock()
+VALUE = 3
+
+
+def get_value():
+    return VALUE
+"""
+
+
+def test_a_function_sent_without_its_module_carries_only_the_globals_it_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A function of a module of the project, which the coordinator sends without the module,
+    carries only the globals its code reads and the module attributes cloudpickle sends with a
+    function (``__package__``, ``__name__``, ``__path__``, ``__file__``), beside the
+    ``__builtins__`` each function gets as it loads: nothing else of its module, so a lock the
+    module holds and the function does not read leaves it free to load and run."""
+    with _helper_project_module(monkeypatch, _HOLDS_A_LOCK, "wp_holds_a_lock") as module:
+        get_value = _helper_sent_by_the_coordinator(module.get_value)
+
+    assert get_value() == 3, "the function should load and run"
+    assert set(get_value.__globals__) - {"__builtins__"} == {
+        "__package__",
+        "__name__",
+        "__path__",
+        "__file__",
+        "VALUE",
+    }, get_value.__globals__
+
+
+def test_a_function_whose_globals_name_is_not_a_string_loads() -> None:
+    """A function whose globals' ``__name__`` is not a ``str``, as a stage can build one, which
+    cloudpickle sends by value, loads from the coordinator's pickle with that name and runs."""
+    loaded = _helper_sent_by_the_coordinator(_helper_function_whose_globals_are_named(5))
+
+    assert loaded(4) == 8, "the function should load and run"
+    assert loaded.__globals__["__name__"] == 5, loaded.__globals__
+
+
+# The rule below runs on a module of one global and its function, held four ways.
+_BY_VALUE_RULE_MODULE = """\
+VALUE = 1
+
+
+def get_value():
+    return VALUE
+"""
+
+
+def _helper_registered_rule_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> contextlib.AbstractContextManager[types.ModuleType]:
+    """A module that ``sys.modules`` holds and that is registered by value, as a module of the
+    project (``_helper_project_module``)."""
+    return _helper_project_module(monkeypatch, _BY_VALUE_RULE_MODULE, "wp_by_value_rule")
+
+
+def _helper_imported_rule_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> contextlib.AbstractContextManager[types.ModuleType]:
+    """A module that ``sys.modules`` holds and that is not registered by value, as a library."""
+    module = _helper_imported_module(monkeypatch, _BY_VALUE_RULE_MODULE, "wp_by_value_rule")
+    return contextlib.nullcontext(module)
+
+
+def _helper_run_time_rule_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> contextlib.AbstractContextManager[types.ModuleType]:
+    """A module that ``sys.modules`` does not hold (``_helper_run_time_module``)."""
+    return contextlib.nullcontext(
+        _helper_run_time_module(_BY_VALUE_RULE_MODULE, "wp_by_value_rule")
+    )
+
+
+@contextlib.contextmanager
+def _helper_submodule_rule_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[types.ModuleType]:
+    """A module that ``sys.modules`` holds and that is not registered by value, of a package that
+    it holds and that is registered by value until the block ends: cloudpickle's rule walks up to
+    the package (its private ``_is_registered_pickle_by_value``)."""
+    package = _helper_imported_module(monkeypatch, "__path__ = []\n", "wp_by_value_rule_package")
+    module = _helper_imported_module(
+        monkeypatch, _BY_VALUE_RULE_MODULE, "wp_by_value_rule_package.wp_by_value_rule"
+    )
+    cloudpickle.register_pickle_by_value(package)
+    try:
+        yield module
+    finally:
+        cloudpickle.unregister_pickle_by_value(package)
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        pytest.param(_helper_registered_rule_module, id="registered-and-imported"),
+        pytest.param(_helper_imported_rule_module, id="imported"),
+        pytest.param(_helper_run_time_rule_module, id="not-imported"),
+        pytest.param(_helper_submodule_rule_module, id="submodule-of-a-registered-package"),
+    ],
+)
+def test_pivot_sends_a_module_by_value_where_cloudpickle_does(
+    monkeypatch: pytest.MonkeyPatch,
+    held: Callable[[pytest.MonkeyPatch], contextlib.AbstractContextManager[types.ModuleType]],
+) -> None:
+    """The coordinator's pickler sends a module by value, which loads as another module, exactly
+    where cloudpickle's own rule (its private ``_should_pickle_by_reference``) sends it by value:
+    for a module registered by value that ``sys.modules`` holds, one not registered that it holds,
+    one it does not hold, and one not registered that it holds whose package is registered by
+    value. A module it sends by reference loads as the one ``sys.modules`` holds. Either way the
+    module and its function, sent in one pickle, load on one dictionary. So a cloudpickle release
+    that changes that rule for any of these four modules fails here, and so does a Pivot rule that
+    misses a module cloudpickle sends by value: Pivot then leaves the module to cloudpickle's
+    reduce, which sends it by value on a dictionary of its own."""
+    with held(monkeypatch) as module:
+        cloudpickle_by_value = not cloudpickle_module._should_pickle_by_reference(module)  # pyright: ignore[reportAttributeAccessIssue] - typings/cloudpickle declares only what executor.core reads
+        loaded, get_value = _helper_sent_by_the_coordinator((module, module.get_value))
+
+    assert (loaded is not module) == cloudpickle_by_value, (
+        f"cloudpickle's rule sends it by value: {cloudpickle_by_value}; Pivot should agree"
+    )
+    assert get_value.__globals__ is vars(loaded), (
+        "the module and its function should load on one dictionary"
+    )
+
+
+def _helper_reduce_of_another_form(
+    _pickler: cloudpickle.Pickler, _func: types.FunctionType
+) -> tuple[object, ...]:
+    """A reduce of a function sent by value in another form than ``_FunctionReduce``, as a
+    cloudpickle release could give: the value ``int(1)``."""
+    return int, (1,)
+
+
+def test_a_function_reduce_of_another_form_is_refused_with_the_supported_cloudpickle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where cloudpickle's reduce of a function it sends by value (its private
+    ``_dynamic_function_reduce``) takes a form Pivot does not read, the coordinator's pickle of the
+    function raises ``pickle.PicklingError`` naming the installed cloudpickle and the range Pivot
+    supports, so nothing reaches the worker."""
+    function = _helper_run_time_module(_LIMITS_MODULE, "wp_another_form").limit
+    monkeypatch.setattr(
+        cloudpickle.Pickler, "_dynamic_function_reduce", _helper_reduce_of_another_form
+    )
+
+    with pytest.raises(pickle.PicklingError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(function)
+
+    assert executor_core._SUPPORTED_CLOUDPICKLE in str(raised.value), raised.value
+    assert f"cloudpickle {cloudpickle.__version__}" in str(raised.value), raised.value
+
+
+# A task whose globals hold a module and that module's function, as a stage's task holds a module
+# the stage made at run time; its code names the function first.
+_TASK_HOLDING_A_MODULE = """\
+def task():
+    return limit, wp_pool_module
+"""
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_function_and_its_module_without_a_version_load_on_one_dictionary_from_a_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task without a module version, whose globals hold a module without one, as a module a
+    stage made at run time has none, and that module's function, sent by a stage's pool as one
+    object, loads with the module and the function on one dictionary: a value set through the
+    module is the one the function reads."""
+    module = _helper_run_time_module(_LIMITS_MODULE, "wp_pool_module")
+    copies = _helper_held_copies(monkeypatch, _TASK_HOLDING_A_MODULE, "wp_pool_task")
+    copies.update(limit=module.limit, wp_pool_module=module)
+
+    limit, loaded_module = _helper_send(monkeypatch, copies["task"], {})()
+
+    assert limit.__globals__ is vars(loaded_module), "the function should load on the module's"
+    loaded_module.LIMIT = 2
+    assert limit() == 2, "the function should read the value set through the module"
+
+
+# A base and its subclass, which a test reaches from the base only through a module copy.
+_PROBED_CLASSES = """\
+class Base:
+    pass
+
+
+class Child(Base):
+    pass
+"""
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_the_class_probe_finds_a_subclass_reached_only_through_a_versioned_module_sys_modules_names(
+    monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """A class sent by value whose dictionary reaches its subclass, also sent by value, only
+    through a module copy that has a module version, whose name ``sys.modules`` holds for another
+    module, has its state set in two steps when a stage's pool sends it: the probe
+    (``executor_core._class_state_in_two_steps``) pickles that copy as the pool's pickler does, by
+    value with its contents (``_JobPickler``'s dispatch table), not by its name, as cloudpickle's
+    own reduce of a module would. In this process the classes load as the sender's, on which the
+    loaded attributes are set."""
+    classes = _helper_held_copies(monkeypatch, _PROBED_CLASSES, "wp_probed")
+    _helper_imported_module(monkeypatch, "", "wp_probe_registry")
+    registry = types.ModuleType("wp_probe_registry")
+    vars(registry)["Child"] = classes["Child"]
+    classes["Base"].registry = registry
+    two_steps = mocker.spy(executor_core, "_class_state_in_two_steps")
+
+    loaded = _helper_send(monkeypatch, classes["Base"], {"wp_probe_registry": "v1"})
+
+    found = [
+        result
+        for call, result in zip(two_steps.call_args_list, two_steps.spy_return_list, strict=True)
+        if call.args[0] is classes["Base"]
+    ]
+    assert found and found[0] is not None, "the probe should find the subclass through the copy"
+    assert loaded is classes["Base"], "the base should load as the sender's"
+    assert loaded.registry.Child is classes["Child"], "the copy should load holding the subclass"
+
+
+def _helper_pickle_outcome(pickler: type[pickle.Pickler], obj: object) -> bytes | type[Exception]:
+    """The bytes ``pickler`` writes for ``obj``, or the type of the error it raises instead."""
+    buffer = io.BytesIO()
+    try:
+        pickler(buffer).dump(obj)
+    except Exception as error:  # noqa: BLE001 - the error's type is the outcome compared
+        return type(error)
+    return buffer.getvalue()
+
+
+class _ModuleSubclass(types.ModuleType):
+    """A ``ModuleType`` subclass of this test module, as the class of a lazy module is one."""
+
+
+def test_a_module_subclass_instance_pickles_as_cloudpickle_pickles_it() -> None:
+    """An instance of a ``ModuleType`` subclass, which ``sys.modules`` does not hold, pickles with
+    the coordinator's pickler as with cloudpickle's: the same bytes, or an error of the same
+    type."""
+    module = _ModuleSubclass("wp_module_subclass")
+    vars(module)["VALUE"] = 1
+
+    assert _helper_pickle_outcome(executor_core.Pickler, module) == _helper_pickle_outcome(
+        cloudpickle.Pickler, module
+    ), "both picklers should give the same outcome"
+
+
+def _helper_module_whose_name_is_deleted() -> types.ModuleType:
+    """A module made at run time, then its ``__name__`` deleted."""
+    module = types.ModuleType("wp_unnamed")
+    del module.__name__
+    return module
+
+
+def _helper_module_whose_name_is_an_int() -> types.ModuleType:
+    """A module made at run time, then its ``__name__`` set to an ``int``."""
+    module = types.ModuleType("wp_unnamed")
+    vars(module)["__name__"] = 5
+    return module
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_helper_module_whose_name_is_deleted, id="name-deleted"),
+        pytest.param(_helper_module_whose_name_is_an_int, id="name-not-a-string"),
+    ],
+)
+def test_a_module_without_a_string_name_goes_as_cloudpickle_sends_it(
+    make: Callable[[], types.ModuleType],
+) -> None:
+    """A module whose ``__name__`` was deleted or set to something other than a ``str`` pickles
+    with the coordinator's pickler exactly as with cloudpickle's: the same bytes, or an error of
+    the same type."""
+    module = make()
+
+    assert _helper_pickle_outcome(executor_core.Pickler, module) == _helper_pickle_outcome(
+        cloudpickle.Pickler, module
+    ), "both picklers should give the same outcome"
+
+
+# Two functions that each read a global, whose code the tests below run over globals of their own.
+_READERS = """\
+def read_value():
+    return VALUE
+
+
+def read_other():
+    return OTHER
+"""
+
+
+def _helper_reader_over(namespace: dict[str, object], name: str) -> types.FunctionType:
+    """Function ``name`` of ``_READERS`` made over ``namespace`` as its globals, as a stage can build
+    a function (``types.FunctionType``)."""
+    readers = dict[str, Any]()
+    exec(_READERS, readers)  # noqa: S102 - code made in the test
+    return types.FunctionType(readers[name].__code__, namespace)
+
+
+def test_functions_made_over_one_plain_dictionary_share_it_after_a_load() -> None:
+    """Two functions made over one plain dictionary that no module holds, which the coordinator
+    sends in one call, load on one dictionary, which holds the globals each reads."""
+    plain: dict[str, object] = {"__name__": "wp_plain_globals", "VALUE": 1, "OTHER": 2}
+    read_value, read_other = _helper_sent_by_the_coordinator(
+        (_helper_reader_over(plain, "read_value"), _helper_reader_over(plain, "read_other"))
+    )
+
+    assert read_value.__globals__ is read_other.__globals__, "both should load on one dictionary"
+    assert (read_value(), read_other()) == (1, 2), "each should read its global"
+
+
+def test_a_function_whose_globals_have_no_name_loads() -> None:
+    """A function whose globals hold no ``__name__``, so no module holds it, loads from the
+    coordinator's pickle and runs, and its loaded globals hold no ``__name__`` either."""
+    loaded = _helper_sent_by_the_coordinator(_helper_reader_over({"VALUE": 4}, "read_value"))
+
+    assert loaded() == 4, "the function should load and run"
+    assert "__name__" not in loaded.__globals__, loaded.__globals__
+
+
+# A function that reads its module's one global, which a test runs in two modules of one name.
+_TWIN = """\
+def get():
+    return VALUE
+"""
+
+
+def test_two_modules_of_one_name_load_as_two_modules() -> None:
+    """Two modules of one name with two dictionaries, made at run time, and a function of each,
+    which the coordinator sends in one call, load as two modules, each function on its own
+    module's dictionary."""
+    first = _helper_run_time_module("VALUE = 1\n" + _TWIN, "wp_twin")
+    second = _helper_run_time_module("VALUE = 2\n" + _TWIN, "wp_twin")
+
+    loaded_first, first_get, loaded_second, second_get = _helper_sent_by_the_coordinator(
+        (first, first.get, second, second.get)
+    )
+
+    assert loaded_first is not loaded_second, "two modules should load"
+    assert first_get.__globals__ is vars(loaded_first), "the first function should load on its own"
+    assert second_get.__globals__ is vars(loaded_second), "the second should load on its own"
+    assert (first_get(), second_get()) == (1, 2), "each should read its own module's value"
 
 
 def _class_name(cls: type[object]) -> str:

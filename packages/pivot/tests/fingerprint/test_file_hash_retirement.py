@@ -665,7 +665,6 @@ def _helper_lifetime_worker_tiers(
             code_manifest=dict(manifest),
             params={},
             dep_hashes={},
-            hashed_dirs={},
             lock_data=None,
             instance_of=None,
         )

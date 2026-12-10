@@ -14,7 +14,13 @@ from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
 from pivot.storage import cache, listing, track
 from pivot.storage import state as state_mod
-from pivot.types import OnError, Recovery, StageExplanation
+from pivot.types import (
+    OnError,
+    Recovery,
+    StageExplanation,
+    TrackedFileInfo,
+    TrackedFileStatus,
+)
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -478,6 +484,33 @@ def test_tracked_files_modified(set_project_root: pathlib.Path) -> None:
     assert len(results) == 1
     assert results[0]["path"] == "data.txt"
     assert results[0]["status"] == "modified"
+
+
+@pytest.mark.parametrize(
+    ("tracked_mode", "changed_mode"),
+    [
+        pytest.param(0o644, 0o755, id="made-executable"),
+        pytest.param(0o755, 0o644, id="made-non-executable"),
+    ],
+)
+def test_tracked_files_modified_by_mode_alone(
+    mock_discovery: Pipeline,
+    runner: click.testing.CliRunner,
+    tracked_mode: int,
+    changed_mode: int,
+) -> None:
+    """A tracked file with the bytes `pivot track` recorded but another owner execute bit reads
+    modified, as a content change does."""
+    data_file = mock_discovery.root / "data.txt"
+    data_file.write_text("content")
+    data_file.chmod(tracked_mode)
+    tracking = runner.invoke(cli.cli, ["track", "data.txt"])
+    assert tracking.exit_code == 0, tracking.output
+    data_file.chmod(changed_mode)
+
+    results = status.get_tracked_files_status(mock_discovery.root)
+
+    assert results == [TrackedFileInfo(path="data.txt", status=TrackedFileStatus.MODIFIED, size=7)]
 
 
 def test_tracked_files_missing(set_project_root: pathlib.Path) -> None:

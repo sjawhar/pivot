@@ -72,7 +72,9 @@ def test_lock_file_read(set_project_root: Path) -> None:
     """Lock file contents can be read back."""
     cache_dir = set_project_root / ".cache"
     stage_lock = lock.StageLock("train", cache_dir)
-    dep_hashes: dict[ArtifactIdentity, HashInfo] = {_id("input"): {"hash": "0123456789abcdef"}}
+    dep_hashes: dict[ArtifactIdentity, HashInfo] = {
+        _id("input"): {"hash": "0123456789abcdef", "isexec": False}
+    }
     data = LockData(
         code_manifest={"self:train": "def456", "func:helper": "ghi789"},
         params={"learning_rate": 0.01},
@@ -547,6 +549,21 @@ def _listed(*outs: dict[str, object]) -> dict[str, object]:
             "deps", {"deps": [_DEP], **_listed(_DIR_OUT)}, id="records-beside-top-level-entries"
         ),
         pytest.param("records", {"records": {"outs": [_DIR_OUT]}}, id="records-without-deps"),
+        pytest.param(
+            "deps[0].isexec", {"deps": [{**_DEP, "isexec": "true"}]}, id="string-dep-isexec"
+        ),
+        pytest.param("deps[0].isexec", {"deps": [{**_DEP, "isexec": 1}]}, id="number-dep-isexec"),
+        pytest.param("deps[0].isexec", {"deps": [{**_DEP, "isexec": None}]}, id="null-dep-isexec"),
+        pytest.param(
+            "outs[0].isexec", {"outs": [{**_OUT, "isexec": "false"}]}, id="string-out-isexec"
+        ),
+        pytest.param("outs[0].isexec", {"outs": [{**_OUT, "isexec": 0}]}, id="number-out-isexec"),
+        pytest.param("outs[0].isexec", {"outs": [{**_OUT, "isexec": None}]}, id="null-out-isexec"),
+        pytest.param(
+            "records.deps[0].isexec",
+            {"records": {"deps": [{**_DEP, "isexec": "yes"}], "outs": [_DIR_OUT]}},
+            id="string-isexec-of-a-file-beside-a-directory",
+        ),
         pytest.param("records", {"records": [_DIR_OUT]}, id="records-not-a-mapping"),
         pytest.param(
             "records.deps[0].producer",
@@ -583,7 +600,8 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An older pivot's lock is read in place: its inline listing becomes the record of its
-    listing, which goes into the cache; one warning names the file."""
+    listing, which goes into the cache, and each single file it records by its hash alone reads
+    with no executable bit (``isexec`` None); one warning names the file."""
     stage_lock = lock.StageLock("p/stage", tmp_path / "stages")
     stage_lock.path.parent.mkdir(parents=True)
     files = [{"relpath": "a.txt", "hash": "0123456789abcdef", "size": 3, "isexec": False}]
@@ -613,9 +631,9 @@ def test_old_schema_lock_is_read_as_it_is_with_one_warning_naming_it(
     assert first is not None and first == second
     assert first["output_hashes"] == {
         _id("p/stage"): record,
-        _id("p/stage", "o"): {"hash": "fedcba9876543210"},
+        _id("p/stage", "o"): FileHash(hash="fedcba9876543210", isexec=None),
     }
-    assert first["dep_hashes"] == {_id("p/a"): {"hash": "0123456789abcdef"}}
+    assert first["dep_hashes"] == {_id("p/a"): FileHash(hash="0123456789abcdef", isexec=None)}
     assert listing.read(None, record, cache_dir) == members
     (warning,) = caplog.records
     assert str(stage_lock.path) in warning.getMessage()
@@ -645,8 +663,8 @@ def _instance_lock_data() -> LockData:
     return LockData(
         code_manifest={"self:pack": "h"},
         params={"n": 1},
-        dep_hashes={_id("p/plan", "a.yaml"): {"hash": "0123456789abcdef"}},
-        output_hashes={identity: {"hash": "fedcba9876543210"}},
+        dep_hashes={_id("p/plan", "a.yaml"): {"hash": "0123456789abcdef", "isexec": False}},
+        output_hashes={identity: {"hash": "fedcba9876543210", "isexec": False}},
         output_paths={identity: "data/p/pack@a.yaml"},
     )
 
@@ -720,6 +738,29 @@ def test_record_instance_of_leaves_a_lock_an_older_pivot_wrote(tmp_path: Path) -
     stage_lock.record_instance_of(data, "p/pack")
 
     assert stage_lock.path.read_bytes() == before
+
+
+def test_record_instance_of_keeps_a_missing_bit_missing(tmp_path: Path) -> None:
+    """A lock Pivot 0.14.0 wrote for an instance records its single files with no executable
+    bit. Recording the instance's membership changes only that field: each file entry still has
+    no bit, never a null or a false one, so the lock still reads as written before Pivot
+    recorded bits."""
+    stage_lock = lock.StageLock("p/pack@a", tmp_path)
+    stage_lock.path.parent.mkdir(parents=True)
+    document: dict[str, object] = {
+        "schema_version": 3,
+        "code_manifest": {"self:pack": "h"},
+        "params": {"n": 1},
+        "deps": [{"producer": "p/plan", "key": "a.yaml", "hash": "0123456789abcdef"}],
+        "outs": [{"key": None, "hash": "fedcba9876543210", "path": "data/p/pack@a.yaml"}],
+    }
+    stage_lock.path.write_text(yaml.safe_dump(document))
+    data = stage_lock.read()
+    assert data is not None
+
+    stage_lock.record_instance_of(data, "p/pack")
+
+    assert yaml.safe_load(stage_lock.path.read_text()) == {**document, "instance_of": "p/pack"}
 
 
 def test_record_instance_of_logs_a_failed_write_and_raises_nothing(
@@ -921,23 +962,25 @@ def test_lock_read_accepts_every_written_field(tmp_path: Path) -> None:
 
 
 def test_written_lock_outs_record_key_and_hash_only(tmp_path: Path) -> None:
-    """Outs carry no constant `tag`; the pipeline, not the lock, knows an output's kind."""
+    """Outs carry no constant `tag`; the pipeline, not the lock, knows an output's kind. A file
+    entry records its key, its hash and its executable bit."""
     stage_lock = lock.StageLock("p/stage", tmp_path)
-    stage_lock.write(
-        LockData(
-            code_manifest={"self:stage": "h"},
-            params={},
-            dep_hashes={_id("raw.csv"): {"hash": "0123456789abcdef"}},
-            output_hashes={_id("p/stage", "m"): {"hash": "fedcba9876543210"}},
-        )
+    data = LockData(
+        code_manifest={"self:stage": "h"},
+        params={},
+        dep_hashes={_id("raw.csv"): FileHash(hash="0123456789abcdef", isexec=False)},
+        output_hashes={_id("p/stage", "m"): FileHash(hash="fedcba9876543210", isexec=True)},
     )
+    stage_lock.write(data)
 
     document = yaml.safe_load(stage_lock.path.read_text())
 
     assert document["schema_version"] == lock.SCHEMA_VERSION
-    assert document["outs"] == [{"key": "m", "hash": "fedcba9876543210"}]
-    assert document["deps"] == [{"producer": "raw.csv", "key": None, "hash": "0123456789abcdef"}]
-    assert stage_lock.read() is not None
+    assert document["outs"] == [{"key": "m", "hash": "fedcba9876543210", "isexec": True}]
+    assert document["deps"] == [
+        {"producer": "raw.csv", "key": None, "hash": "0123456789abcdef", "isexec": False}
+    ]
+    assert stage_lock.read() == data
 
 
 def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> None:
@@ -949,7 +992,7 @@ def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> No
             code_manifest={"self:stage": "h"},
             params={},
             dep_hashes={},
-            output_hashes={identity: {"hash": "fedcba9876543210"}},
+            output_hashes={identity: FileHash(hash="fedcba9876543210", isexec=False)},
             output_paths={identity: "data/p/stage/m.txt"},
         )
     )
@@ -958,7 +1001,7 @@ def test_written_lock_records_project_relative_output_path(tmp_path: Path) -> No
     parsed = stage_lock.read()
 
     assert document["outs"] == [
-        {"key": "m", "hash": "fedcba9876543210", "path": "data/p/stage/m.txt"}
+        {"key": "m", "hash": "fedcba9876543210", "isexec": False, "path": "data/p/stage/m.txt"}
     ]
     assert parsed is not None
     assert "output_paths" in parsed
@@ -1033,7 +1076,7 @@ def test_lock_read_ignores_display_fields(set_project_root: Path) -> None:
     result = stage_lock.read()
 
     assert result is not None
-    assert result["dep_hashes"] == {_id("input"): {"hash": "0123456789abcdef"}}
+    assert result["dep_hashes"] == {_id("input"): FileHash(hash="0123456789abcdef", isexec=None)}
     assert result["output_hashes"] == {
         _id("dir_out_stage", "results"): DirHash(hash="0e0e0e0e0e0e0e0e", size=100, nfiles=1)
     }
@@ -1076,12 +1119,12 @@ def test_pipeline_prefixed_stage_name_creates_subdirectory(tmp_path: Path) -> No
 def test_lock_roundtrip_identity_keys(tmp_path: Path) -> None:
     """LockData dep_hashes and output_hashes use ArtifactIdentity keys through roundtrip."""
     dep_hashes: dict[ArtifactIdentity, HashInfo] = {
-        _id("input"): {"hash": "aaaaaaaaaaaaaaaa"},
-        _id("features", "embeddings"): {"hash": "bbbbbbbbbbbbbbbb"},
+        _id("input"): {"hash": "aaaaaaaaaaaaaaaa", "isexec": False},
+        _id("features", "embeddings"): {"hash": "bbbbbbbbbbbbbbbb", "isexec": False},
     }
     output_hashes: dict[ArtifactIdentity, HashInfo] = {
-        _id("train"): {"hash": "cccccccccccccccc"},
-        _id("train", "metrics"): {"hash": "dddddddddddddddd"},
+        _id("train"): {"hash": "cccccccccccccccc", "isexec": False},
+        _id("train", "metrics"): {"hash": "dddddddddddddddd", "isexec": False},
     }
     data = LockData(
         code_manifest={"self:train": "fp1"},
@@ -1237,26 +1280,22 @@ def test_a_lock_that_records_only_files_keeps_them_where_older_pivots_read_them(
     """Only a lock that records a directory moves its entries under ``records``; a released
     pivot reads a file-only lock's ``deps`` and ``outs`` as before."""
     stage_lock = lock.StageLock("p/stage", tmp_path)
-    stage_lock.write(
-        LockData(
-            code_manifest={},
-            params={},
-            dep_hashes={_id("p/a"): FileHash(hash="0123456789abcdef")},
-            output_hashes={_id("p/stage", "o"): FileHash(hash="fedcba9876543210")},
-        )
+    data = LockData(
+        code_manifest={},
+        params={},
+        dep_hashes={_id("p/a"): FileHash(hash="0123456789abcdef", isexec=False)},
+        output_hashes={_id("p/stage", "o"): FileHash(hash="fedcba9876543210", isexec=True)},
     )
+    stage_lock.write(data)
 
     document = yaml.safe_load(stage_lock.path.read_text())
 
     assert "records" not in document
-    assert document["deps"] == [{"producer": "p/a", "key": None, "hash": "0123456789abcdef"}]
-    assert document["outs"] == [{"key": "o", "hash": "fedcba9876543210"}]
-    assert stage_lock.read() == LockData(
-        code_manifest={},
-        params={},
-        dep_hashes={_id("p/a"): FileHash(hash="0123456789abcdef")},
-        output_hashes={_id("p/stage", "o"): FileHash(hash="fedcba9876543210")},
-    )
+    assert document["deps"] == [
+        {"producer": "p/a", "key": None, "hash": "0123456789abcdef", "isexec": False}
+    ]
+    assert document["outs"] == [{"key": "o", "hash": "fedcba9876543210", "isexec": True}]
+    assert stage_lock.read() == data
 
 
 def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
@@ -1302,13 +1341,23 @@ def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
     [
         pytest.param(
             OutEntry(key=None, hash="fedcba9876543210"),
-            FileHash(hash="fedcba9876543210"),
+            FileHash(hash="fedcba9876543210", isexec=None),
             id="file",
         ),
         pytest.param(
             OutEntry(key=None, hash="fedcba9876543210", size=1),
-            FileHash(hash="fedcba9876543210"),
+            FileHash(hash="fedcba9876543210", isexec=None),
             id="file-with-size",
+        ),
+        pytest.param(
+            OutEntry(key=None, hash="fedcba9876543210", isexec=True),
+            FileHash(hash="fedcba9876543210", isexec=True),
+            id="executable-file",
+        ),
+        pytest.param(
+            DepEntry(producer="p/a", key=None, hash="fedcba9876543210", isexec=False),
+            FileHash(hash="fedcba9876543210", isexec=False),
+            id="file-without-the-bit",
         ),
         pytest.param(
             OutEntry(key=None, hash="fedcba9876543210", size=1, nfiles=1),
@@ -1325,7 +1374,9 @@ def test_lock_keeps_its_old_listing_when_lock_serialization_fails(
 def test_entry_hash_info_uses_file_count_to_identify_a_directory(
     entry: DepEntry | OutEntry, expected: HashInfo
 ) -> None:
-    """Only nfiles identifies a directory entry; its members are in its listing."""
+    """Only nfiles identifies a directory entry; its members are in its listing. A file entry's
+    executable bit reads as it is recorded, and as None for an entry that records none (a lock
+    written before Pivot recorded the bit)."""
     assert lock.entry_hash_info(entry) == expected
 
 

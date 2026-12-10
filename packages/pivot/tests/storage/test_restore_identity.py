@@ -80,7 +80,7 @@ def test_resolve_targets_stage_matches_lock_entries_by_identity_key(
 
     assert len(targets) == 1
     assert targets[0]["hashes"] == {
-        "data/train.csv": {"hash": "1111111111111111"},
+        "data/train.csv": {"hash": "1111111111111111", "isexec": None},
         "data/train/model": directory_record,
     }
     assert targets[0]["members"] == {"data/train/model": directory_members}

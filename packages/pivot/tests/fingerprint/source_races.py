@@ -834,7 +834,6 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
             code_manifest=dict(manifest),
             params={},
             dep_hashes={},
-            hashed_dirs={},
             lock_data=lock,
             instance_of=None,
         ),

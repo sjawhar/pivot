@@ -1420,7 +1420,7 @@ WORKER_STAGE = "skip/consume"
 # The code manifest WORKER_STAGE runs with
 WORKER_FINGERPRINT = {"self:consume": "0123456789abcdef"}
 # The output hash the lock of a `GenerationCase` records
-WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface")
+WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface", isexec=False)
 
 
 def registry_stage_info(func: object) -> registry.RegistryStageInfo:
@@ -1591,13 +1591,13 @@ class GenerationCase:
         self.raw.write_text("input-v1")
         self.dep = artifact_ref("raw", tag=types.ArtifactTag.INPUT)
         self.out = artifact_ref(WORKER_STAGE)
-        dep_hash, _ = cache.hash_file(self.raw, state_db)
+        dep_hash = cache.hash_file_record(self.raw, state_db)
         generation = state_db.increment_generation("raw")
         state_db.record_dep_generations(WORKER_STAGE, {"raw": generation})
         self.lock_data = types.LockData(
             code_manifest=dict(WORKER_FINGERPRINT),
             params={},
-            dep_hashes={self.dep.identity: types.FileHash(hash=dep_hash)},
+            dep_hashes={self.dep.identity: dep_hash},
             output_hashes={self.out.identity: WORKER_OUTPUT_HASH},
         )
 

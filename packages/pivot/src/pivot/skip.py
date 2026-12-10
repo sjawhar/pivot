@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from pivot import types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -51,6 +52,10 @@ _RERUN_MARK_REASONS = {
         "Current fingerprint uses modules whose source pivot cannot read",
     ),
 }
+
+# The reason a lock gives that records a single file with no executable bit, when nothing else
+# makes its stage changed (``records_no_executable_bits``)
+NO_EXECUTABLE_BITS_REASON = "Lock written before Pivot recorded executable bits"
 
 
 def _is_rerun_mark(key: str) -> bool:
@@ -140,6 +145,18 @@ def carry_rerun_marks(previous: dict[str, str] | None, manifest: dict[str, str])
     return {**manifest, **markers}
 
 
+def records_no_executable_bits(lock_data: LockData) -> bool:
+    """Whether ``lock_data`` records a single file, a dependency or an output, with no
+    executable bit (``isexec`` None): a lock written before Pivot recorded the bit. It cannot say
+    whether its files had the bit, so it never settles its stage. A directory's listing records
+    its files' bits, so a lock that records only directories is not one."""
+    return any(
+        "nfiles" not in hash_info and hash_info["isexec"] is None
+        for hashes in (lock_data["dep_hashes"], lock_data["output_hashes"])
+        for hash_info in hashes.values()
+    )
+
+
 def check_stage(
     lock_data: LockData | None,
     fingerprint: dict[str, str],
@@ -165,6 +182,10 @@ def check_stage(
     the cache nor the remote (``reads.unavailable``), or is None. Such a stage cannot be run again
     as it ran, so it is changed, with that reason when nothing else changed; then, when a usable
     remote may hold the objects, ``recovery`` says ``pivot pull`` fetches them.
+
+    A lock that records a single file with no executable bit (``records_no_executable_bits``)
+    is changed, with ``NO_EXECUTABLE_BITS_REASON`` only when no other reason applies: ``force``,
+    code or a rerun mark, params, a dependency, output paths and unavailable reads each win.
 
     Callers are responsible for:
     - Tier 1 (generation check via can_skip_via_generation) before calling this
@@ -193,6 +214,8 @@ def check_stage(
             return ChangeDecision(changed=True, reason="Output paths changed")
         if unavailable_reads is not None:
             return _unavailable_reads_decision(unavailable_reads)
+        if records_no_executable_bits(lock_data):
+            return ChangeDecision(changed=True, reason=NO_EXECUTABLE_BITS_REASON)
         return ChangeDecision(changed=False, reason="")
 
     # Explain path: full diffs for all categories.
@@ -202,6 +225,7 @@ def check_stage(
 
     locked_out_paths = sorted(lock_data["output_hashes"].keys())
     out_changed = sorted(out_paths) != locked_out_paths
+    without_bits = records_no_executable_bits(lock_data)
 
     if not (code_changes or param_changes or dep_changes or out_changed) and (
         unavailable_reads is not None
@@ -209,9 +233,12 @@ def check_stage(
         decision = _unavailable_reads_decision(unavailable_reads)
     else:
         decision = ChangeDecision(
-            changed=force or bool(code_changes or param_changes or dep_changes or out_changed),
+            changed=force
+            or without_bits
+            or bool(code_changes or param_changes or dep_changes or out_changed),
             reason=marked_reason
-            or _first_reason(code_changes, param_changes, dep_changes, out_changed, force),
+            or _first_reason(code_changes, param_changes, dep_changes, out_changed, force)
+            or (NO_EXECUTABLE_BITS_REASON if without_bits else ""),
         )
     if current_mark is not None:
         decision["changed"] = True
@@ -358,7 +385,7 @@ def diff_dep_hashes(
                 )
             )
         else:
-            if old[key] != new[key]:
+            if not _records_match(old[key], new[key]):
                 changes.append(
                     DepChange(
                         identity=key,
@@ -373,4 +400,14 @@ def diff_dep_hashes(
 def _dep_hashes_match(
     old: dict[ArtifactIdentity, HashInfo], new: dict[ArtifactIdentity, HashInfo]
 ) -> bool:
-    return old == new
+    return old.keys() == new.keys() and all(_records_match(old[key], new[key]) for key in old)
+
+
+def _records_match(old: HashInfo, new: HashInfo) -> bool:
+    """Whether a dependency's locked record ``old`` and its current record ``new`` are the same
+    input: a directory's whole records, and a file's hash and executable bit, where a bit unknown
+    on either side (``isexec`` None: the lock's, in a lock written before Pivot recorded the bit,
+    or the current one, taken from such a producer lock) agrees with any (``types.bits_agree``)."""
+    if "nfiles" in old or "nfiles" in new:
+        return old == new
+    return old["hash"] == new["hash"] and types.bits_agree(old["isexec"], new["isexec"])

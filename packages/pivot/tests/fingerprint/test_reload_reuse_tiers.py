@@ -469,7 +469,9 @@ def test_current_untrusted_source_keeps_explain_diffs_and_vetoes_pull_recovery()
         code_manifest=dict(marked),
         params={"alpha": 1},
         dep_hashes={},
-        output_hashes={pivot_types.ArtifactIdentity("s", "out"): pivot_types.FileHash(hash="111")},
+        output_hashes={
+            pivot_types.ArtifactIdentity("s", "out"): pivot_types.FileHash(hash="111", isexec=False)
+        },
     )
     explained = skip.check_stage(
         lock_data,

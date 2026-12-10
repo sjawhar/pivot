@@ -84,8 +84,12 @@ def test_get_target_hashes_resolves_identity_key(tmp_path: pathlib.Path) -> None
         stage_name,
         tmp_path,
         output_hashes={
-            types.ArtifactIdentity(stage_name, "model"): types.FileHash(hash="abc1230000000000"),
-            types.ArtifactIdentity(stage_name, "metrics"): types.FileHash(hash="def4560000000000"),
+            types.ArtifactIdentity(stage_name, "model"): types.FileHash(
+                hash="abc1230000000000", isexec=False
+            ),
+            types.ArtifactIdentity(stage_name, "metrics"): types.FileHash(
+                hash="def4560000000000", isexec=False
+            ),
         },
     )
 
@@ -106,7 +110,7 @@ def test_get_target_hashes_resolves_bare_stage_name_and_key(tmp_path: pathlib.Pa
     _write_stage_lock(
         stage_name,
         tmp_path,
-        output_hashes={data_ref.identity: types.FileHash(hash="aabbccddeeff0011")},
+        output_hashes={data_ref.identity: types.FileHash(hash="aabbccddeeff0011", isexec=False)},
     )
 
     bare_stage_hashes = sync.get_target_hashes(
@@ -133,7 +137,9 @@ def test_get_file_hash_from_stages_matches_identity_key(tmp_path: pathlib.Path) 
         stage_name,
         tmp_path,
         output_hashes={
-            types.ArtifactIdentity(stage_name, "model"): types.FileHash(hash="abc1230000000000"),
+            types.ArtifactIdentity(stage_name, "model"): types.FileHash(
+                hash="abc1230000000000", isexec=False
+            ),
         },
     )
 
@@ -163,7 +169,9 @@ def test_get_target_hashes_skips_metric_outputs(tmp_path: pathlib.Path) -> None:
         stage_name,
         tmp_path,
         output_hashes={
-            types.ArtifactIdentity(stage_name, "score"): types.FileHash(hash="3e7c123000000000"),
+            types.ArtifactIdentity(stage_name, "score"): types.FileHash(
+                hash="3e7c123000000000", isexec=False
+            ),
         },
     )
 
@@ -188,8 +196,12 @@ def test_get_target_hashes_multiple_outputs_per_stage(tmp_path: pathlib.Path) ->
         stage_name,
         tmp_path,
         output_hashes={
-            types.ArtifactIdentity(stage_name, "model"): types.FileHash(hash="da7a123000000000"),
-            types.ArtifactIdentity(stage_name, "loss"): types.FileHash(hash="3e7c456000000000"),
+            types.ArtifactIdentity(stage_name, "model"): types.FileHash(
+                hash="da7a123000000000", isexec=False
+            ),
+            types.ArtifactIdentity(stage_name, "loss"): types.FileHash(
+                hash="3e7c456000000000", isexec=False
+            ),
         },
     )
 
@@ -213,7 +225,9 @@ def test_get_target_hashes_identity_key_target(tmp_path: pathlib.Path) -> None:
         stage_name,
         tmp_path,
         output_hashes={
-            types.ArtifactIdentity(stage_name, "model"): types.FileHash(hash="abc1230000000000"),
+            types.ArtifactIdentity(stage_name, "model"): types.FileHash(
+                hash="abc1230000000000", isexec=False
+            ),
         },
     )
 
@@ -240,10 +254,14 @@ def test_get_target_hashes_names_reads_but_no_dependency(tmp_path: pathlib.Path)
             code_manifest={},
             params={},
             dep_hashes={
-                types.ArtifactIdentity("source", None): types.FileHash(hash="de45600000000000"),
+                types.ArtifactIdentity("source", None): types.FileHash(
+                    hash="de45600000000000", isexec=False
+                ),
             },
             output_hashes={
-                types.ArtifactIdentity(stage_name, None): types.FileHash(hash="0123000000000000"),
+                types.ArtifactIdentity(stage_name, None): types.FileHash(
+                    hash="0123000000000000", isexec=False
+                ),
             },
             reads=["7ead000000000000"],
         )

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
-from pivot import cli, discovery, run_history, skip, status, types
+from pivot import cli, discovery, skip, status, types
 from pivot.engine import graph as engine_graph
 from pivot.remote import keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state
@@ -909,107 +909,6 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     assert not temporary.parents[1].exists(), "lookup must remove its whole temporary directory"
 
 
-def _inline_directory_row(
-    clone_a: pathlib.Path, stage_name: str
-) -> tuple[dict[str, object], types.DirHash, listing.DirListing]:
-    """An older pivot's run-cache row for ``stage_name``'s one directory output in ``clone_a``,
-    listing its files inline under ``manifest``."""
-    ((identity, record),) = shared._lock_data(clone_a, stage_name)["output_hashes"].items()
-    assert types.is_dir_hash(record)
-    members = listing.read(None, record, clone_a / ".pivot" / "cache" / "files")
-    inline: dict[str, object] = {
-        "run_id": "an-older-pivots-run",
-        "output_hashes": [
-            {
-                "path": types.identity_key(identity),
-                "hash": listing.legacy_digest(members),
-                "manifest": members["files"],
-            }
-        ],
-    }
-    return inline, record, members
-
-
-def test_walk_a_remote_row_with_an_inline_directory_writes_no_cache_file(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
-) -> None:
-    """A read-only walk over a remote row whose directory output is in the older inline format
-    writes nothing under ``.pivot/cache/files/`` and still reports the producer, a stage reading
-    one file of that directory, and a mapped template over it as remote hits."""
-    url = bucket.remote.url
-    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as clone_a:
-        _invoke(runner, "repro", "--push")
-        names = [row["name"] for row in _status_rows(runner)]
-    inline, record, _ = _inline_directory_row(clone_a, "p/plan")
-    key = shared._run_key(clone_a, "p/plan")
-    bucket.client.put_object(
-        Bucket=bucket.name,
-        Key=keys.run_cache_key(shared._PREFIX, "p/plan", key),
-        Body=json.dumps(inline).encode(),
-    )
-    bucket.client.delete_object(
-        Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, record["hash"])
-    )
-    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
-        before = shared._cache_objects(root)
-        walked = _walk_rows(runner)
-        after = shared._cache_objects(root)
-
-    assert before == set()
-    assert after == set(), f"walk wrote into the cache: {after}"
-    assert walked == [_hit(name) for name in names]
-
-
-def test_walk_a_local_row_with_an_inline_directory_writes_no_cache_file(
-    runner: click.testing.CliRunner,
-    tmp_path: pathlib.Path,
-    bucket: shared._Bucket,
-) -> None:
-    """A read-only walk over a local row whose directory output is in the older inline format
-    writes no listing object under ``.pivot/cache/files/`` and still reports the producer, a
-    stage reading one file of that directory, and a mapped template over it as cached."""
-    url = bucket.remote.url
-    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as clone_a:
-        _invoke(runner, "repro", "--push")
-        names = [row["name"] for row in _status_rows(runner)]
-    inline, record, members = _inline_directory_row(clone_a, "p/plan")
-    plan_key = shared._run_key(clone_a, "p/plan")
-    with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as root:
-        files_dir = root / ".pivot" / "cache" / "files"
-        for member in members["files"]:
-            src = cache.get_cache_path(clone_a / ".pivot" / "cache" / "files", member["hash"])
-            dst = cache.get_cache_path(files_dir, member["hash"])
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-        with state.StateDB(root / ".pivot") as db:
-            db.apply_deferred_writes(
-                "p/plan",
-                [],
-                types.DeferredWrites(
-                    run_cache_input_hash=run_history.local_run_cache_key(plan_key),
-                    run_cache_entry=inline,  # pyright: ignore[reportArgumentType] - older pivot's inline directory row
-                ),
-            )
-        before = shared._cache_objects(root)
-        assert record["hash"] not in before
-        walked = _walk_rows(runner)
-        after = shared._cache_objects(root)
-
-    assert after == before, f"walk wrote into the cache: {after - before}"
-    assert walked == [
-        {
-            "name": "p/plan",
-            "status": "cached",
-            "reason": status.LOCAL_RUN_CACHE_REASON,
-            "upstream_stale": [],
-            "source": "local",
-        },
-        *[_hit(name) for name in names if name != "p/plan"],
-    ]
-
-
 def test_pull_walks_the_run_cache_tiers_once(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
@@ -1388,11 +1287,15 @@ def test_walk_takes_the_remote_listing_over_an_older_committed_one(
     assert walked == [_hit(name) for name in names]
 
 
-def test_repro_runs_after_a_remote_row_with_an_unencodable_filename(
+def test_repro_runs_after_a_remote_row_with_an_inline_directory(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     bucket: shared._Bucket,
 ) -> None:
+    """The remote's row at p/plan's run key lists its directory's files inline, as an older
+    pivot's rows do, and the remote holds those files. No pivot files such a row at a key this
+    one computes, so no restore reads it: `pivot repro --remote-run-cache` names the miss and runs
+    the stage."""
     url = bucket.remote.url
     with _clone(runner, tmp_path, url, _TREE_PIPELINE, _TREE_FILES) as pushed:
         _invoke(runner, "repro", "--push", "p/plan")
@@ -1408,11 +1311,7 @@ def test_repro_runs_after_a_remote_row_with_an_unencodable_filename(
             {
                 "run_id": "inline-directory",
                 "output_hashes": [
-                    {
-                        "path": path,
-                        "hash": listing.legacy_digest(members),
-                        "manifest": [{**members["files"][0], "relpath": "\ud800.txt"}],
-                    }
+                    {"path": path, "hash": record["hash"], "manifest": members["files"]}
                 ],
             }
         ),
@@ -1421,7 +1320,7 @@ def test_repro_runs_after_a_remote_row_with_an_unencodable_filename(
         result = _invoke(runner, "repro", "--remote-run-cache", "p/plan")
         assert (root / "data" / "p" / "plan" / "a.yaml").read_text() == "value: 1\n"
 
-    detail = f"the row cannot be read: the inline listing of the directory {path} is malformed"
+    detail = f"the row cannot be read: the directory {path} lists its files inline"
     assert _miss_lines(result.stderr) == [_miss_line(url, "p/plan", key, detail)]
 
 

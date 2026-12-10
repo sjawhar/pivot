@@ -377,11 +377,11 @@ def default_process_read_file() -> str:
 
 
 # Row 26: the stage sets an attribute of helpers.py through the module object, and each task
-# compares what predict, a function of helpers.py, returns with it. In the worker, predict's
-# globals still hold the value helpers.py gave the attribute, and cloudpickle sends a task's
-# globals in the order its code names them, here predict before helpers.py's module: each result
-# compares with the stage's value only where the child's module keeps its own value over the
-# stale one predict carries
+# compares what predict, a function of helpers.py, returns with it. cloudpickle sends a task's
+# globals in the order its code names them, here predict before helpers.py's module, and in the
+# child the first of them to load sets the value the other keeps: each result compares with the
+# stage's value only where predict's globals in the worker are the dictionary of the job's copy
+# of helpers.py, so predict carries the stage's value as the module does
 @stage
 def spawn_threshold_predict_first() -> str:
     helpers.THRESHOLD = 2
@@ -458,9 +458,9 @@ def fork_initializer() -> str:
 
 
 # Row 39 again: the initializer sets an attribute of helpers.py through the module object, and
-# each task, a function of pipeline.py, reads it through that same module object, not through a
-# function of helpers.py, whose globals a `fork` child can hold apart from the module's own
-# dictionary (docs/architecture/execution.md)
+# each task, a function of pipeline.py, reads it through that same module object, the job's copy
+# of helpers.py, which the child copied from the worker (`fork_module_write_function_read` below
+# reads it through a function of helpers.py)
 @stage
 def fork_module_attribute() -> str:
     with concurrent.futures.ProcessPoolExecutor(
@@ -468,6 +468,34 @@ def fork_module_attribute() -> str:
     ) as pool:
         results = list(pool.map(model_through_module, range(4), timeout=60))
     return ",".join(str(v) for v in results)
+
+
+# Row 11 of the module-value rows (`test_stage_module_values.py`), which start a pool, so they run
+# here: the initializer, a function of pipeline.py, sets an attribute of helpers.py through the
+# module object, and each task is helpers.py's own function, sent itself, which reads it as its
+# module global. A `fork` child copies the job's copy of helpers.py and its functions from the
+# worker, so the tasks read the initializer's value only where those share one dictionary
+@stage
+def fork_module_write_function_read() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2, mp_context=multiprocessing.get_context("fork"), initializer=set_model, initargs=(5,)
+    ) as pool:
+        futures = [pool.submit(helpers.model) for _ in range(4)]
+        return ",".join(str(future.result(timeout=60)) for future in futures)
+
+
+# Row 11 again: the initializer is helpers.py's own function, which sets its module global, and
+# each task, a function of pipeline.py, reads it through the module object
+@stage
+def fork_global_write_module_read() -> str:
+    with concurrent.futures.ProcessPoolExecutor(
+        2,
+        mp_context=multiprocessing.get_context("fork"),
+        initializer=helpers.set_model,
+        initargs=(5,),
+    ) as pool:
+        futures = [pool.submit(model_through_module, x) for x in range(4)]
+        return ",".join(str(future.result(timeout=60)) for future in futures)
 
 
 with Pipeline("pools") as pipeline:
@@ -499,10 +527,13 @@ with Pipeline("pools") as pipeline:
     spawn_limit()
     fork_initializer()
     fork_module_attribute()
+    fork_module_write_function_read()
+    fork_global_write_module_read()
 """
 
-# The project's own module helpers.py beside pipeline.py (rows 15, 22, 26 and 39), not this test
-# package's `helpers`. Each row's cases write it, so every row loads the same project.
+# The project's own module helpers.py beside pipeline.py (rows 15, 22, 26 and 39, and the two
+# `fork` rows of row 11), not this test package's `helpers`. Each row's cases write it, so every
+# row loads the same project.
 # predict names THRESHOLD, so cloudpickle sends THRESHOLD among predict's globals, but it returns
 # x for every non-None THRESHOLD, so row 26's tasks compare x with the THRESHOLD helpers.py's
 # module holds.
@@ -519,6 +550,15 @@ def helper_square(x: int) -> tuple[int, str]:
 
 def read_model(_: int) -> int:
     return MODEL
+
+
+def model() -> int:
+    return MODEL
+
+
+def set_model(value: int) -> None:
+    global MODEL
+    MODEL = value
 
 
 def predict(x: int) -> int:
@@ -574,6 +614,16 @@ def predict(x: int) -> int:
         pytest.param("spawn_limit", "T,F,F False | T,T,F True", id="row30-spawn_limit"),
         pytest.param("fork_initializer", "0,5,10,15", id="row39-fork_initializer"),
         pytest.param("fork_module_attribute", "5,5,5,5", id="row39-fork_module_attribute"),
+        pytest.param(
+            "fork_module_write_function_read",
+            "5,5,5,5",
+            id="row11-fork_module_write_function_read",
+        ),
+        pytest.param(
+            "fork_global_write_module_read",
+            "5,5,5,5",
+            id="row11-fork_global_write_module_read",
+        ),
     ],
 )
 def test_stage_that_starts_a_process_pool_writes_what_its_tasks_returned(

@@ -118,8 +118,11 @@ class Console:
         key_field: str,
         old_field: str,
         new_field: str,
+        *,
+        same_values: str | None = None,
     ) -> None:
-        """Print a list of changes with consistent formatting."""
+        """Print a list of changes with consistent formatting. ``same_values`` is printed, with
+        the value, in place of the two values of a modified change whose values are equal."""
         if not changes:
             return
 
@@ -135,7 +138,10 @@ class Console:
 
             self._echo(f"    {display.escape_control(str(key))}")
 
-            if change_type == "modified":
+            if change_type == "modified" and same_values is not None and old_val == new_val:
+                same = display.escape_control(str(new_val))
+                self._echo(f"      {self._color(same_values, 'yellow')} {same}")
+            elif change_type == "modified":
                 old_text = display.escape_control(str(old_val) if old_val is not None else "N/A")
                 new_text = display.escape_control(str(new_val) if new_val is not None else "N/A")
                 self._echo(f"      Old: {self._color(old_text, 'red')}")
@@ -175,8 +181,15 @@ class Console:
         self._print_changes(
             "Param Changes:", explanation["param_changes"], "key", "old_value", "new_value"
         )
+        # A file dependency whose bytes are the same and whose executable bit changed is modified
+        # with two equal hashes (``skip.diff_dep_hashes``), as the RPC's ``DepChange`` keeps them
         self._print_changes(
-            "Dependency Changes:", explanation["dep_changes"], "identity", "old_hash", "new_hash"
+            "Dependency Changes:",
+            explanation["dep_changes"],
+            "identity",
+            "old_hash",
+            "new_hash",
+            same_values="(executable bit changed)",
         )
 
     def explain_row(self, row: ExplainRow) -> None:
