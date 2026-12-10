@@ -3,8 +3,7 @@
 Each test drives installed CLIs: this checkout's pivot (``_PIVOT``) and a released pivot
 (``uv tool run``; uv named by PIVOT_TEST_UV, else found on PATH). The story is the same in each:
 this pivot builds a project, a teammate on an older release works in it, and this pivot reads
-what the teammate left. From the PR #523 round-2 recheck (slice ``mix``), whose base (#516,
-with 0.5.10's lock reader) passed each test as that recheck wrote it.
+what the teammate left.
 """
 
 from __future__ import annotations

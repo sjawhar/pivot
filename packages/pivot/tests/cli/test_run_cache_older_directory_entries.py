@@ -6,8 +6,8 @@ Pivot 0.5.10 filed each entry under its own run key, with each directory depende
 the JSON of its inline file list. This pivot's run key also records each file dependency's
 executable bit, under a marker no older pivot's key holds, and this pivot looks an entry up
 under no other key, so it reads no entry an older pivot filed: the first run after the upgrade
-runs each stage, and the following run is cached. From the PR #523 round-2 recheck (slice
-``cip``); needs uv (``PIVOT_TEST_UV``) and PyPI, like tests/cli/test_format_compatibility.py.
+runs each stage, and the following run is cached. Needs uv (``PIVOT_TEST_UV``) and PyPI, like
+tests/cli/test_format_compatibility.py.
 """
 
 from __future__ import annotations

@@ -409,8 +409,8 @@ otherwise ([File Change Detection](#file-change-detection)). A directory's entry
 
 ### Records written before Pivot recorded executable bits
 
-Pivot 0.14.0 and every earlier release recorded a single file by its hash alone. This Pivot
-reads what they wrote as follows:
+Earlier releases of Pivot recorded a single file by its hash alone, so their records of a single
+file hold no `isexec`. This Pivot reads what they wrote as follows:
 
 | Record an earlier Pivot wrote | What this Pivot does with it |
 |-------------------------------|------------------------------|

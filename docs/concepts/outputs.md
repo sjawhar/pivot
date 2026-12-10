@@ -215,8 +215,8 @@ because of how it lists a directory. The next time its stage's lock is written,
 it is written in this format, with its listing files. A lock a newer Pivot wrote
 is read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is,
 its inline file list standing in for the listing, with one warning; `pivot track
---force <path>` converts it. Every Pivot up to 0.14.0 recorded a single file
-with no executable bit: a lock that records one runs its stage once, and a
+--force <path>` converts it. A lock or `.pvt` an earlier Pivot wrote may record a single
+file with no executable bit: a lock that records one runs its stage once, and a
 `.pvt` of one reads as not executable until `pivot track --force <path>`
 records its bit (see
 [Records written before Pivot recorded executable bits](caching.md#records-written-before-pivot-recorded-executable-bits)).

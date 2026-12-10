@@ -303,8 +303,9 @@ A row is a JSON object at `<prefix>/ac/<stage>/<run key>.json`, beside `<prefix>
 example `s3://team-bucket/pivot-cache/ac/p/first/38fe83ea…48bfe.json`. The run key is 64 hex
 characters, the whole SHA-256 of the stage's inputs; the local run cache files its rows under
 its first 16 characters. The key holds each single-file input's executable bit and a marker of
-this key format, so it differs from the key Pivot 0.14.0 or an earlier release computed for the
-same inputs, a stage with no file input included: a row an earlier Pivot pushed is never read
+this key format, so it differs from the key an earlier Pivot, which recorded no executable bits,
+computed for the same inputs, a stage with no file input included: a row such a Pivot pushed is
+never read
 ([Records written before Pivot recorded executable bits](../concepts/caching.md#records-written-before-pivot-recorded-executable-bits)).
 
 ### How a push writes a row
