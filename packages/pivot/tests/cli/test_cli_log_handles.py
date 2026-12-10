@@ -848,8 +848,9 @@ def test_console_deferral_release_collects_an_own_handles_held_record_without_a_
     the record to the base ``handle`` on a worker thread and waits for it: the worker takes the
     handler's lock, which the release does not hold, and prints the native line on a terminal
     and a pipe alike. ``returns-true``: an own ``handle`` that returns true although the base
-    ``handle`` held the record: nothing was written, so nothing was counted, and the native line
-    prints at release, on a terminal and a pipe alike. Owner: ``_HoldWhileTuiRuns.release``."""
+    ``handle`` held the record: nothing was written, so nothing was marked printed, and the
+    native line prints at release, on a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.release``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe, "own-handle-held-at-exit", _HELD_AT_EXIT + handler_source
@@ -1165,12 +1166,13 @@ def test_console_deferral_prints_a_warning_filtered_twice_in_its_call_once(
     terminal_probe_driver: terminal_probe.Probe, source: str, expected: str
 ) -> None:
     """Beneath the TUI's console deferral, before the TUI starts, an own ``handle`` filters its
-    warning and gives it to the base ``handle``, which filters it again. A warning counts as
-    printed only where logging's ``Handler.handle`` writes it, so the first filter run counts
+    warning and gives it to the base ``handle``, which filters it again. A warning is marked
+    printed only where logging's ``Handler.handle`` writes it, so the first filter run marks
     nothing and the second accepts it, whether it runs on the logging thread, on a pool thread
     that the call waits on, with the first one on that pool thread too, on a replacing filter's
     copy or on a copy that the ``handle`` makes: each prints its warning once, on a terminal and
-    a pipe alike. Owner: ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``."""
+    a pipe alike. Owner: ``_HoldWhileTuiRuns.mark_printed``, called from the slot that
+    ``_own_emit.handle_record`` opens for each call."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "own-handle-deferral-filtered-twice", source)
 
@@ -1291,9 +1293,9 @@ def test_console_deferral_holds_a_warning_filtered_again_after_takeover_and_prin
     """Beneath the TUI's console deferral, an own ``handle``'s filters accept a warning before
     takeover, and the base ``handle`` filters it again after takeover has marked the TUI
     started, given the record, a copy of it, or the record on a pool thread: nothing was written
-    before the TUI, so nothing was counted, the second filter run holds the warning, and it
-    prints once, at release, on a terminal and a pipe alike. Owner:
-    ``_HoldWhileTuiRuns.prepare_written``, which counts only a written warning, then
+    before the TUI, so nothing was marked printed, the second filter run holds the warning, and
+    it prints once, at release, on a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.mark_printed``, which marks only a written warning, then
     ``_HoldWhileTuiRuns.release``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "own-handle-deferral-refiltered", source)
@@ -1415,10 +1417,10 @@ _SCHEDULED_ONCE = f"E:scheduled:{_VISIBLE}\n"
         pytest.param(_SCHEDULED_AFTER_ITS_FILTERS, id="filtered-then-scheduled"),
     ),
 )
-def test_console_deferral_counts_a_scheduled_or_direct_handling_where_it_writes(
+def test_console_deferral_marks_a_scheduled_or_direct_handling_printed_where_it_writes(
     terminal_probe_driver: terminal_probe.Probe, source: str
 ) -> None:
-    """Beneath the TUI's console deferral, before the TUI starts, a warning counts as printed
+    """Beneath the TUI's console deferral, before the TUI starts, a warning is marked printed
     where logging's ``Handler.handle`` writes it, on whichever thread and in whichever context,
     whatever the own ``handle`` around it returns, so an own ``handle`` that schedules the base
     ``handle`` on another thread and returns true at once neither loses the warning nor prints
@@ -1426,9 +1428,10 @@ def test_console_deferral_counts_a_scheduled_or_direct_handling_where_it_writes(
     later direct handling of an equal record on another thread is a repeat. (b) A direct
     handling prints, and the wrapped call's scheduled handling of an equal warning is a repeat.
     (c) An own ``handle`` whose filters pass the record before it schedules the base ``handle``
-    counts nothing itself, and the scheduled handling prints. Each prints the warning once,
-    before the TUI, on a terminal and a pipe alike. Owner:
-    ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``."""
+    marks nothing itself, since its filter run is in no ``Handler.handle`` call, and the
+    scheduled handling prints. Each prints the warning once, before the TUI, on a terminal and
+    a pipe alike. Owner: ``_HoldWhileTuiRuns.mark_printed``, called from the slot that
+    ``_own_emit.handle_record`` opens for each call."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "own-handle-deferral-scheduled", source)
 
@@ -1515,12 +1518,13 @@ def test_console_deferral_prints_once_a_warning_whose_first_handling_did_not_pri
     terminal_probe_driver: terminal_probe.Probe, source: str, expected: str
 ) -> None:
     """On a plain root ``StreamHandler`` beneath the TUI's console deferral, a warning whose
-    first handling the deferral accepted but that wrote nothing is not counted as printed, so
-    it still prints, once: (a) a filter added after the deferral attached drops the first of
-    two equal warnings, and the second prints; (b) inside a nested deferral whose takeover has
-    run, the inner deferral holds the warning, and it prints at the inner release, through the
-    outer deferral, which had accepted it. On a terminal and a pipe alike. Owner:
-    ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``."""
+    first handling the deferral accepted but that wrote nothing is not marked printed, so it
+    still prints, once: (a) a filter added after the deferral attached drops the first of two
+    equal warnings, and the second prints; (b) inside a nested deferral whose takeover has run,
+    the inner deferral holds the warning, and it prints at the inner release, through the outer
+    deferral, which had accepted it. On a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.mark_printed``, called from the slot that ``_own_emit.handle_record``
+    opens for each call."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "plain-handler-deferral-unprinted", source)
 
@@ -1616,13 +1620,13 @@ _SEQUENTIAL_LINE = f"HD:sequential:{_VISIBLE}\n"
 def test_console_deferral_prints_an_equal_warning_after_a_written_one_only_once(
     terminal_probe_driver: terminal_probe.Probe, source: str
 ) -> None:
-    """Beneath the TUI's console deferral, a warning that logging's ``Handler.handle`` writes
-    counts as printed once its emit returns, so an equal warning after it does not print again:
+    """Beneath the TUI's console deferral, a warning that logging's ``Handler.handle`` writes is
+    marked printed once its emit returns, so an equal warning after it does not print again:
     (a) logged again before takeover; (b) logged during the TUI, after a first call that wrote
     its warning before takeover returned only once takeover had marked the TUI started: the
-    write still counts, the equal warning is not held, and it does not print at release either.
-    The warning prints once, before the TUI, on a terminal and a pipe alike. Owner:
-    ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``, beside
+    write is still marked, the equal warning is not held, and it does not print at release
+    either. The warning prints once, before the TUI, on a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.mark_printed``, called from ``_own_emit.handle_record``, beside
     ``_ConsoleDeferral.start_holding``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "own-handle-deferral-sequential", source)
@@ -1635,7 +1639,7 @@ def test_console_deferral_prints_an_equal_warning_after_a_written_one_only_once(
 # once during the TUI. PassesThrough, an own handle, returns the base handle's answer; Redacts, a
 # filter, returns a replacement record (Python 3.12+) with its secret redacted; Prefixing, a
 # formatter, edits the record's msg in place as it formats it.
-_COUNTED_WHERE_WRITTEN = r"""
+_MARKED_WHERE_WRITTEN = r"""
 import copy, logging, sys
 from pivot.cli import _run_common
 
@@ -1683,7 +1687,7 @@ class Prefixing(logging.Formatter):
 # passed it, and an own handle returns True whatever the base handle did; a file-only warning,
 # then an equal console one, then takeover.
 _DROPPED_AS_FILE_ONLY = (
-    _COUNTED_WHERE_WRITTEN
+    _MARKED_WHERE_WRITTEN
     + r"""
 class DropsFileOnlyRecords(logging.StreamHandler):
     def filter(self, record):
@@ -1714,16 +1718,113 @@ handler.setFormatter(logging.Formatter('E:%(message)s'))
 _in_deferral(handler, _twice_then_in_the_tui('token secret:' + RAW))
 """
 _REDACTED_ON_A_PLAIN_HANDLER = (
-    _COUNTED_WHERE_WRITTEN
+    _MARKED_WHERE_WRITTEN
     + "\nhandler = logging.StreamHandler(sys.stderr)\n"
     + _REDACTED_BY_A_FILTER
 )
 _REDACTED_ON_AN_OWN_HANDLE = (
-    _COUNTED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _REDACTED_BY_A_FILTER
+    _MARKED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _REDACTED_BY_A_FILTER
+)
+# redacting-filter-after-attach: Redacts, added once the deferral has attached, so that it runs
+# after the deferral's filter.
+_REDACTED_AFTER_THE_DEFERRAL = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+def _redacted_after_attach(root, console):
+    handler.addFilter(Redacts())
+    _twice_then_in_the_tui('token secret:' + RAW)(root, console)
+
+
+handler = logging.StreamHandler(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _redacted_after_attach)
+"""
+)
+# redacting-own-filter: an own filter runs the filter list, the deferral's filter included, then
+# returns Redacts' copy.
+_REDACTED_BY_AN_OWN_FILTER = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+class RedactsAfterItsFilters(logging.StreamHandler):
+    def filter(self, record):
+        if not super().filter(record):
+            return False
+        return Redacts().filter(record)
+
+
+handler = RedactsAfterItsFilters(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _twice_then_in_the_tui('token secret:' + RAW))
+"""
+)
+# tagging-own-filter: an own filter runs the filter list, then edits the message in place.
+_TAGGED_BY_AN_OWN_FILTER = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+class TagsAfterItsFilters(logging.StreamHandler):
+    def filter(self, record):
+        if not super().filter(record):
+            return False
+        if not str(record.msg).startswith('[console] '):
+            record.msg = '[console] ' + str(record.msg)
+        return True
+
+
+handler = TagsAfterItsFilters(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _twice_then_in_the_tui('tagged:' + RAW))
+"""
+)
+# tagging-filter-after-attach: a filter, added once the deferral has attached, that edits the
+# message in place.
+_TAGGED_AFTER_THE_DEFERRAL = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+class TagsInPlace(logging.Filter):
+    def filter(self, record):
+        if not str(record.msg).startswith('[later] '):
+            record.msg = '[later] ' + str(record.msg)
+        return True
+
+
+def _tagged_after_attach(root, console):
+    handler.addFilter(TagsInPlace())
+    _twice_then_in_the_tui('tagged:' + RAW)(root, console)
+
+
+handler = logging.StreamHandler(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _tagged_after_attach)
+"""
+)
+# prefixing-own-filter: an own filter runs the filter list, then returns a copy prefixed with
+# [x] ; W:, then [x] W:, a different warning, then takeover.
+_PREFIXED_BY_AN_OWN_FILTER = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+class PrefixesAfterItsFilters(logging.StreamHandler):
+    def filter(self, record):
+        if not super().filter(record):
+            return False
+        replaced = copy.copy(record)
+        replaced.msg = '[x] ' + str(replaced.msg)
+        return replaced
+
+
+def _plain_then_prefixed(root, console):
+    root.warning('W:' + RAW)
+    root.warning('[x] W:' + RAW)
+    console.start_holding()
+
+
+handler = PrefixesAfterItsFilters(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _plain_then_prefixed)
+"""
 )
 # returns-none: an own handle that gives the record to the base handle and returns nothing.
 _RETURNS_NONE = (
-    _COUNTED_WHERE_WRITTEN
+    _MARKED_WHERE_WRITTEN
     + r"""
 class ReturnsNothing(logging.StreamHandler):
     def handle(self, record):
@@ -1742,17 +1843,17 @@ handler.setFormatter(Prefixing('E:%(message)s'))
 _in_deferral(handler, _twice_then_in_the_tui('prefixed:' + RAW))
 """
 _PREFIXED_ON_A_PLAIN_HANDLER = (
-    _COUNTED_WHERE_WRITTEN
+    _MARKED_WHERE_WRITTEN
     + "\nhandler = logging.StreamHandler(sys.stderr)\n"
     + _PREFIXED_BY_THE_FORMATTER
 )
 _PREFIXED_ON_AN_OWN_HANDLE = (
-    _COUNTED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _PREFIXED_BY_THE_FORMATTER
+    _MARKED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _PREFIXED_BY_THE_FORMATTER
 )
 # emit-raises: an own emit raises before it writes on its first call, then lets the base emit
 # write; the warning that raised, then an equal one, then takeover.
 _RAISED_IN_EMIT = (
-    _COUNTED_WHERE_WRITTEN
+    _MARKED_WHERE_WRITTEN
     + r"""
 class RaisesOnce(logging.StreamHandler):
     raised = False
@@ -1780,69 +1881,205 @@ handler.setFormatter(logging.Formatter('E:%(message)s'))
 _in_deferral(handler, _raises_then_prints)
 """
 )
-# Each warning once: the native line, on a terminal and a pipe alike, except that Prefixing, no
-# native formatter, shows its line escaped on a terminal and as written on a pipe.
-_COUNTED_W_LINE = f"E:w:{_VISIBLE}\n"
-_COUNTED_REDACTED_LINE = f"E:token ***:{_VISIBLE}\n"
-_COUNTED_NONE_LINE = f"E:none:{_VISIBLE}\n"
-_COUNTED_PREFIXED_PTY = f"E:[app] prefixed:{_VISIBLE}\n"
-_COUNTED_PREFIXED_PIPE = f"E:[app] prefixed:{_RAW}\n"
-_COUNTED_RAISED_LINE = f"E:raised:{_VISIBLE}\n"
+# failed-write: the case's stderr, the plain handler's stream, raises on its first write, as a
+# full non-blocking pipe can, so logging's emit hands the failure to handleError; its logging
+# error report goes aside to report. The warning whose write failed, then an equal one, then
+# takeover, then an equal one during the TUI.
+_FAILED_WRITE = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+import io
+
+report = io.StringIO()
+
+
+class FailsOnce:
+    def __init__(self, target):
+        self.target = target
+        self.failed = False
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if not self.failed:
+            self.failed = True
+            raise BlockingIOError(11, 'Resource temporarily unavailable')
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+def _reported_aside(handle_error):
+    def handle_error_aside(record):
+        saved = sys.stderr
+        sys.stderr = report
+        try:
+            handle_error(record)
+        finally:
+            sys.stderr = saved
+
+    return handle_error_aside
+
+
+def _fails_then_prints(root, console):
+    root.warning('transient:' + RAW)
+    assert report.getvalue().startswith('--- Logging error ---\n'), report.getvalue()
+    assert 'BlockingIOError: [Errno 11] Resource temporarily unavailable' in report.getvalue()
+    _twice_then_in_the_tui('transient:' + RAW)(root, console)
+
+
+previous = sys.stderr
+sink = sys.stderr = FailsOnce(previous)
+try:
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    handler.handleError = _reported_aside(handler.handleError)
+    _in_deferral(handler, _fails_then_prints)
+finally:
+    sys.stderr = previous
+"""
+)
+# silent-emit: an own emit returns without writing on its first call, then lets the base emit
+# write; the warning, an equal one, then another warning, then takeover.
+_SILENT_IN_EMIT = (
+    _MARKED_WHERE_WRITTEN
+    + r"""
+class SilentOnce(logging.StreamHandler):
+    silenced = False
+
+    def emit(self, record):
+        if not SilentOnce.silenced:
+            SilentOnce.silenced = True
+            return
+        super().emit(record)
+
+
+def _silent_then_another(root, console):
+    root.warning('silent:' + RAW)
+    root.warning('silent:' + RAW)
+    root.warning('after:' + RAW)
+    console.start_holding()
+
+
+handler = SilentOnce(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _silent_then_another)
+"""
+)
+# Each printed warning once, in the order logged: the native line, on a terminal and a pipe
+# alike, except that Prefixing, no native formatter, shows its line escaped on a terminal and as
+# written on a pipe.
+_MARKED_W_LINE = f"E:w:{_VISIBLE}\n"
+_MARKED_REDACTED_LINE = f"E:token ***:{_VISIBLE}\n"
+_MARKED_CONSOLE_TAGGED_LINE = f"E:[console] tagged:{_VISIBLE}\n"
+_MARKED_LATER_TAGGED_LINE = f"E:[later] tagged:{_VISIBLE}\n"
+_MARKED_X_PREFIXED_LINES = f"E:[x] W:{_VISIBLE}\nE:[x] [x] W:{_VISIBLE}\n"
+_MARKED_NONE_LINE = f"E:none:{_VISIBLE}\n"
+_MARKED_PREFIXED_PTY = f"E:[app] prefixed:{_VISIBLE}\n"
+_MARKED_PREFIXED_PIPE = f"E:[app] prefixed:{_RAW}\n"
+_MARKED_RAISED_LINE = f"E:raised:{_VISIBLE}\n"
+_MARKED_TRANSIENT_LINE = f"E:transient:{_VISIBLE}\n"
+_MARKED_AFTER_LINE = f"E:after:{_VISIBLE}\n"
 
 
 @pytest.mark.parametrize(
     ("source", "expected_pty", "expected_pipe"),
     (
         pytest.param(
-            _DROPPED_AS_FILE_ONLY, _COUNTED_W_LINE, _COUNTED_W_LINE, id="file-only-then-console"
+            _DROPPED_AS_FILE_ONLY, _MARKED_W_LINE, _MARKED_W_LINE, id="file-only-then-console"
         ),
         pytest.param(
             _REDACTED_ON_A_PLAIN_HANDLER,
-            _COUNTED_REDACTED_LINE,
-            _COUNTED_REDACTED_LINE,
+            _MARKED_REDACTED_LINE,
+            _MARKED_REDACTED_LINE,
             id="redacting-filter",
         ),
         pytest.param(
             _REDACTED_ON_AN_OWN_HANDLE,
-            _COUNTED_REDACTED_LINE,
-            _COUNTED_REDACTED_LINE,
+            _MARKED_REDACTED_LINE,
+            _MARKED_REDACTED_LINE,
             id="redacting-filter-own-handle",
         ),
-        pytest.param(_RETURNS_NONE, _COUNTED_NONE_LINE, _COUNTED_NONE_LINE, id="returns-none"),
+        pytest.param(
+            _REDACTED_AFTER_THE_DEFERRAL,
+            _MARKED_REDACTED_LINE,
+            _MARKED_REDACTED_LINE,
+            id="redacting-filter-after-attach",
+        ),
+        pytest.param(
+            _REDACTED_BY_AN_OWN_FILTER,
+            _MARKED_REDACTED_LINE,
+            _MARKED_REDACTED_LINE,
+            id="redacting-own-filter",
+        ),
+        pytest.param(
+            _TAGGED_BY_AN_OWN_FILTER,
+            _MARKED_CONSOLE_TAGGED_LINE,
+            _MARKED_CONSOLE_TAGGED_LINE,
+            id="tagging-own-filter",
+        ),
+        pytest.param(
+            _TAGGED_AFTER_THE_DEFERRAL,
+            _MARKED_LATER_TAGGED_LINE,
+            _MARKED_LATER_TAGGED_LINE,
+            id="tagging-filter-after-attach",
+        ),
+        pytest.param(
+            _PREFIXED_BY_AN_OWN_FILTER,
+            _MARKED_X_PREFIXED_LINES,
+            _MARKED_X_PREFIXED_LINES,
+            id="prefixing-own-filter",
+        ),
+        pytest.param(_RETURNS_NONE, _MARKED_NONE_LINE, _MARKED_NONE_LINE, id="returns-none"),
         pytest.param(
             _PREFIXED_ON_A_PLAIN_HANDLER,
-            _COUNTED_PREFIXED_PTY,
-            _COUNTED_PREFIXED_PIPE,
+            _MARKED_PREFIXED_PTY,
+            _MARKED_PREFIXED_PIPE,
             id="mutating-formatter",
         ),
         pytest.param(
             _PREFIXED_ON_AN_OWN_HANDLE,
-            _COUNTED_PREFIXED_PTY,
-            _COUNTED_PREFIXED_PIPE,
+            _MARKED_PREFIXED_PTY,
+            _MARKED_PREFIXED_PIPE,
             id="mutating-formatter-own-handle",
         ),
-        pytest.param(_RAISED_IN_EMIT, _COUNTED_RAISED_LINE, _COUNTED_RAISED_LINE, id="emit-raises"),
+        pytest.param(_RAISED_IN_EMIT, _MARKED_RAISED_LINE, _MARKED_RAISED_LINE, id="emit-raises"),
+        pytest.param(
+            _FAILED_WRITE, _MARKED_TRANSIENT_LINE, _MARKED_TRANSIENT_LINE, id="failed-write"
+        ),
+        pytest.param(_SILENT_IN_EMIT, _MARKED_AFTER_LINE, _MARKED_AFTER_LINE, id="silent-emit"),
     ),
 )
-def test_console_deferral_counts_the_warning_that_logging_writes_once(
+def test_console_deferral_marks_printed_the_warning_that_logging_writes(
     terminal_probe_driver: terminal_probe.Probe, source: str, expected_pty: str, expected_pipe: str
 ) -> None:
-    """Beneath the TUI's console deferral, a warning counts as printed where logging's
-    ``Handler.handle`` writes it: by the key of the record that its filters passed, a
-    replacement included, taken before emit, once emit has returned, whatever the ``handle``
-    around it returns. (a) An own ``filter`` drops a file-only warning and an own ``handle``
-    returns true anyway: nothing was written, and the equal console warning after it prints.
-    (b) A filter returns a redacted replacement, on a plain handler and on an own ``handle``.
-    (c) An own ``handle`` returns nothing. (d) A formatter edits the record's ``msg`` in place
-    during emit, on a plain handler and on an own ``handle``. (e) An own ``emit`` raises before
-    it writes: nothing is counted, and the equal warning after it prints. In (b) to (d) the
-    warning, logged twice before takeover and once during the TUI, prints once, before the TUI,
-    and nothing prints at release. Each prints once: the native line on a terminal and a pipe
-    alike, except (d)'s formatter, no native one, whose line shows escaped on a terminal and as
-    written on a pipe. Owner: ``_HoldWhileTuiRuns.prepare_written``, from
-    ``_own_emit.handle_record``."""
+    """Beneath the TUI's console deferral, logging's ``Handler.handle``, Pivot's hook, opens a
+    slot for each call, in which the deferral's filter notes the key that it compared and
+    passed; once emit has returned, and not through ``handleError``, that key is marked
+    printed, whatever the record became after the filter and whatever the ``handle`` around it
+    returns. (a) An own ``filter`` drops a file-only warning and an own ``handle`` returns true
+    anyway: nothing was written, and the equal console warning after it prints. (b) A filter
+    returns a redacted replacement: added before the deferral attached, on a plain handler and
+    on an own ``handle``; added after it; and an own ``filter`` that redacts after its filter
+    list. (c) A later filter edits the message in place: an own ``filter`` after its filter
+    list, and a filter added after the deferral attached. (d) An own ``handle`` returns
+    nothing. (e) A formatter edits the record's ``msg`` in place during emit, on a plain handler
+    and on an own ``handle``. In (b) to (e) the warning, logged twice before takeover and once
+    during the TUI, prints once, before the TUI, and nothing prints at release. (f) An own
+    ``filter`` prefixes ``[x] `` to a copy after its filter list: ``W`` and then ``[x] W`` are
+    two warnings, and both print. (g) An own ``emit`` raises before it writes, and (h) a native
+    write fails into ``handleError``, whose report goes aside: neither is marked, and the equal
+    warning after it prints, once. (i) An own ``emit`` that returns without writing is taken as
+    written: the equal warning after it is a repeat, and another warning prints. Lines: the
+    native line on a terminal and a pipe alike, except (e)'s formatter, no native one, whose
+    line shows escaped on a terminal and as written on a pipe. Owner:
+    ``_HoldWhileTuiRuns.mark_printed``, called from the slot that ``_own_emit.handle_record``
+    opens, where ``_own_emit.note_passed`` notes the filter's key and
+    ``_own_emit.note_write_failed``, from ``handleError``, a failed write."""
     probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(probe, "deferral-counted-where-written", source)
+    root = probe_helpers.pipeline_project(probe, "deferral-marked-where-written", source)
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
 
@@ -1952,9 +2189,10 @@ def test_console_deferral_prints_each_of_its_two_named_repeats_twice(
     calls of an own ``handle`` in flight at once, both past the deferral's filter before either
     writes, each print an equal warning: the native line twice, on a terminal and a pipe alike.
     (2) A warning that an own ``handle`` writes to its stream itself, without logging's
-    ``Handler.handle``, is not counted, so logged twice it prints twice: collected and escaped
-    on a terminal, as written on a pipe. Owner: ``_HoldWhileTuiRuns.prepare_written``, which
-    counts only what logging's ``Handler.handle`` has written."""
+    ``Handler.handle``, is not marked printed, so logged twice it prints twice: collected and
+    escaped on a terminal, as written on a pipe. Owner: ``_HoldWhileTuiRuns.mark_printed``,
+    called only from the slot that ``_own_emit.handle_record`` opens once that call has
+    written."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(probe, "own-handle-deferral-repeats", source)
 
