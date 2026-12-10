@@ -806,18 +806,33 @@ try:
 finally:
     pool.shutdown(wait=True)
 """
-# writes: collected and escaped once on a terminal, as written on a pipe. offloads: the native
-# line, on a terminal and a pipe alike.
+# An own handle that gives the record to the base handle, which holds it during the TUI, and
+# returns True whatever the base handle did.
+_HELD_RETURNS_TRUE = r"""
+class ReturnsTrue(logging.StreamHandler):
+    def handle(self, record):
+        if super().handle(record):
+            passed.append(self)
+        return True
+
+
+handler = ReturnsTrue(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_log_held(handler)
+"""
+# writes: collected and escaped once on a terminal, as written on a pipe. offloads and
+# returns-true: the native line, on a terminal and a pipe alike.
 _HELD_WRITES_PTY = f"HD:{_VISIBLE}\n"
 _HELD_WRITES_PIPE = f"HD:{_RAW}\n"
-_HELD_OFFLOADS_LINE = f"E:{_VISIBLE}\n"
+_HELD_NATIVE_LINE = f"E:{_VISIBLE}\n"
 
 
 @pytest.mark.parametrize(
     ("handler_source", "expected_pty", "expected_pipe"),
     (
         pytest.param(_HELD_WRITES, _HELD_WRITES_PTY, _HELD_WRITES_PIPE, id="writes"),
-        pytest.param(_HELD_OFFLOADS, _HELD_OFFLOADS_LINE, _HELD_OFFLOADS_LINE, id="offloads"),
+        pytest.param(_HELD_OFFLOADS, _HELD_NATIVE_LINE, _HELD_NATIVE_LINE, id="offloads"),
+        pytest.param(_HELD_RETURNS_TRUE, _HELD_NATIVE_LINE, _HELD_NATIVE_LINE, id="returns-true"),
     ),
 )
 def test_console_deferral_release_collects_an_own_handles_held_record_without_a_lock(
@@ -832,7 +847,9 @@ def test_console_deferral_release_collects_an_own_handles_held_record_without_a_
     escaped once, and on a pipe it prints as written. ``offloads``: an own ``handle`` that hands
     the record to the base ``handle`` on a worker thread and waits for it: the worker takes the
     handler's lock, which the release does not hold, and prints the native line on a terminal
-    and a pipe alike."""
+    and a pipe alike. ``returns-true``: an own ``handle`` that returns true although the base
+    ``handle`` held the record: nothing was written, so nothing was counted, and the native line
+    prints at release, on a terminal and a pipe alike. Owner: ``_HoldWhileTuiRuns.release``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe, "own-handle-held-at-exit", _HELD_AT_EXIT + handler_source
@@ -951,22 +968,111 @@ def test_overlapping_calls_restore_the_stream_that_an_own_handle_sets_away_and_b
     assert pipe_result.stderr == _AWAY_AND_BACK_PIPE.encode(), pipe_result
 
 
-# Root's only handler, beneath the TUI's console deferral with hold_now=False, one deferral for
-# each of two handlers. Each own handle filters its record, then gives it to the base handle,
-# which filters it again: on the logging thread for here:, and on a one-thread pool for pooled:,
-# waited for at most 30 seconds.
-_FILTERED_TWICE = r"""
-import concurrent.futures, logging, sys
+# Pieces of the deferral cases below. _THREAD_HELPERS: the errors raised on a case's threads, and
+# a named thread that notes what its target raises.
+_THREAD_HELPERS = r"""
+import threading
+
+errors = []
+
+
+def _started(name, target, *args):
+    thread = threading.Thread(target=_noting, args=(target, *args), name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _noting(target, *args):
+    try:
+        target(*args)
+    except BaseException as error:
+        errors.append(error)
+"""
+# The process's stderr for a case: it keeps each write and passes it on to the real stream.
+_RECORDING = r"""
+class Recording:
+    def __init__(self, target):
+        self.target = target
+        self.writes = []
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        self.writes.append(text)
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+"""
+# A handler's RLock, forwarding each use to it, through acquire and a with statement alike. The
+# thread named takeover sets released as it lets the lock go, once it has marked the TUI started.
+# A wait of 30 seconds for the lock raises, so a lock held across a call fails the case.
+_SIGNALS_RELEASE = r"""
+released = threading.Event()
+
+
+class SignalsRelease:
+    def __init__(self, lock):
+        self.lock = lock
+
+    def acquire(self):
+        if not self.lock.acquire(timeout=30):
+            raise RuntimeError('waited 30 seconds for the handler lock')
+        return True
+
+    def release(self):
+        self.lock.release()
+        if threading.current_thread().name == 'takeover':
+            released.set()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *details):
+        self.release()
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+"""
+# _log_once makes a handler root's only handler and logs one warning, NAME: and the fragment,
+# beneath the TUI's console deferral with hold_now=False, before the TUI starts.
+_LOG_ONCE = r"""
+import concurrent.futures, copy, logging, sys
 from pivot.cli import _run_common
 
-pool = concurrent.futures.ThreadPoolExecutor(1)
 
-
-class FiltersHere(logging.StreamHandler):
+def _log_once(handler, name):
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False):
+            root.warning(name + ':' + RAW)
+    finally:
+        root.handlers[:] = saved
+"""
+# Each own handle below filters its record and gives it to the base handle, which filters it
+# again. here: both on the logging thread.
+_FILTERED_HERE = (
+    _LOG_ONCE
+    + r"""
+class FiltersThenHandles(logging.StreamHandler):
     def handle(self, record):
         if not self.filter(record):
             return False
         return super().handle(record)
+
+
+_log_once(FiltersThenHandles(sys.stderr), 'here')
+"""
+)
+# pooled: the base handle on a one-thread pool, waited for at most 30 seconds.
+_FILTERED_THEN_POOLED = (
+    _LOG_ONCE
+    + r"""
+pool = concurrent.futures.ThreadPoolExecutor(1)
 
 
 class FiltersThenPools(logging.StreamHandler):
@@ -976,104 +1082,886 @@ class FiltersThenPools(logging.StreamHandler):
         return pool.submit(super().handle, record).result(timeout=30)
 
 
-root = logging.getLogger()
-saved = root.handlers[:]
 try:
-    for name, handler_class in (('here', FiltersHere), ('pooled', FiltersThenPools)):
-        handler = handler_class(sys.stderr)
-        handler.setFormatter(logging.Formatter('E:%(message)s'))
-        root.handlers[:] = [handler]
-        with _run_common.defer_console_logging(hold_now=False):
-            root.warning(name + ':' + RAW)
+    _log_once(FiltersThenPools(sys.stderr), 'pooled')
 finally:
-    root.handlers[:] = saved
     pool.shutdown(wait=True)
 """
-# Root's only handler, beneath the TUI's console deferral with hold_now=False: its own handle lets
-# the base handle filter and emit the record, and then the call on the thread named first waits
-# at the gate. The thread named second logs an equal warning, a record of its own, while first's
-# call waits.
-_OVERLAPPING_EQUAL_WARNINGS = r"""
-import logging, sys, threading
-from pivot.cli import _run_common
-
-inside = threading.Event()  # first's call has emitted its record and waits
-gate = threading.Event()  # lets first's call return
+)
+# whole-on-pool: both filter runs on a one-thread pool, waited for at most 30 seconds.
+_FILTERED_ON_POOL = (
+    _LOG_ONCE
+    + r"""
+pool = concurrent.futures.ThreadPoolExecutor(1)
 
 
-class WaitsAfterEmitting(logging.StreamHandler):
+class FiltersOnPool(logging.StreamHandler):
+    def _filter_then_handle(self, record):
+        if not self.filter(record):
+            return False
+        return super().handle(record)
+
     def handle(self, record):
-        handled = super().handle(record)
-        if threading.current_thread().name == 'first':
-            inside.set()
-            assert gate.wait(60), 'the gate was never opened'
-        return handled
+        return pool.submit(self._filter_then_handle, record).result(timeout=30)
 
 
-handler = WaitsAfterEmitting(sys.stderr)
-handler.setFormatter(logging.Formatter('E:%(message)s'))
-root = logging.getLogger()
-saved = root.handlers[:]
-errors = []
-
-
-def _log_from_thread():
-    try:
-        root.warning('same:' + RAW)
-    except BaseException as error:
-        errors.append(error)
-
-
-threads = {
-    name: threading.Thread(target=_log_from_thread, name=name, daemon=True)
-    for name in ('first', 'second')
-}
-root.handlers[:] = [handler]
 try:
-    with _run_common.defer_console_logging(hold_now=False):
-        try:
-            threads['first'].start()
-            assert inside.wait(30), ('first never emitted its record', errors)
-            threads['second'].start()
-            threads['second'].join(30)
-            assert not threads['second'].is_alive(), 'second did not end while first waited'
-        finally:
-            gate.set()
-            for thread in threads.values():
-                if thread.ident is not None:
-                    thread.join(30)
+    _log_once(FiltersOnPool(sys.stderr), 'whole-on-pool')
 finally:
-    root.handlers[:] = saved
-assert not any(thread.is_alive() for thread in threads.values()), 'a thread did not end'
-assert errors == [], errors
+    pool.shutdown(wait=True)
 """
-# Each warning once, on a terminal and a pipe alike.
-_FILTERED_TWICE_LINES = f"E:here:{_VISIBLE}\nE:pooled:{_VISIBLE}\n"
-_EQUAL_WARNING_LINE = f"E:same:{_VISIBLE}\n"
+)
+# replacing-filter: as here, behind a first filter that returns a copy of the record, which stands
+# in for it (Python 3.12+), so each of the two filter runs sees a new copy.
+_FILTERED_THROUGH_A_REPLACING_FILTER = (
+    _LOG_ONCE
+    + r"""
+class ReplacesRecord(logging.Filter):
+    def filter(self, record):
+        return copy.copy(record)
+
+
+class FiltersThenHandles(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        return super().handle(record)
+
+
+handler = FiltersThenHandles(sys.stderr)
+handler.addFilter(ReplacesRecord())
+_log_once(handler, 'replaced')
+"""
+)
+# copying-handle: the base handle is given a copy of the record that the filters passed.
+_FILTERED_THEN_COPIED = (
+    _LOG_ONCE
+    + r"""
+class CopiesThenHandles(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        return super().handle(copy.copy(record))
+
+
+_log_once(CopiesThenHandles(sys.stderr), 'copied')
+"""
+)
 
 
 @pytest.mark.parametrize(
     ("source", "expected"),
     (
-        pytest.param(_FILTERED_TWICE, _FILTERED_TWICE_LINES, id="filtered-twice"),
-        pytest.param(_OVERLAPPING_EQUAL_WARNINGS, _EQUAL_WARNING_LINE, id="overlapping-equal"),
+        pytest.param(_FILTERED_HERE, f"E:here:{_VISIBLE}\n", id="here"),
+        pytest.param(_FILTERED_THEN_POOLED, f"E:pooled:{_VISIBLE}\n", id="pooled"),
+        pytest.param(_FILTERED_ON_POOL, f"E:whole-on-pool:{_VISIBLE}\n", id="whole-on-pool"),
+        pytest.param(
+            _FILTERED_THROUGH_A_REPLACING_FILTER, f"E:replaced:{_VISIBLE}\n", id="replacing-filter"
+        ),
+        pytest.param(_FILTERED_THEN_COPIED, f"E:copied:{_VISIBLE}\n", id="copying-handle"),
     ),
 )
-def test_console_deferral_prints_a_twice_filtered_or_overlapping_equal_warning_once(
+def test_console_deferral_prints_a_warning_filtered_twice_in_its_call_once(
     terminal_probe_driver: terminal_probe.Probe, source: str, expected: str
 ) -> None:
-    """Beneath the TUI's console deferral, before the TUI starts, a warning that its filter
-    accepts is claimed for its record there and then. (a) An own ``handle`` that filters its
-    record and then lets the base ``handle`` filter it again, on the same thread or on a
-    one-thread pool, prints the warning once: the second filter accepts the claiming record
-    itself. (b) Two overlapping calls of the handler's own ``handle``, from two threads, with
-    two distinct but equal warning records: the first call emits and waits, and the second
-    call's record, filtered while the first call still runs, is a repeat, so the warning prints
-    once. On a terminal and a pipe alike."""
+    """Beneath the TUI's console deferral, before the TUI starts, an own ``handle`` filters its
+    warning and gives it to the base ``handle``, which filters it again. A warning counts as
+    printed only where logging's ``Handler.handle`` writes it, so the first filter run counts
+    nothing and the second accepts it, whether it runs on the logging thread, on a pool thread
+    that the call waits on, with the first one on that pool thread too, on a replacing filter's
+    copy or on a copy that the ``handle`` makes: each prints its warning once, on a terminal and
+    a pipe alike. Owner: ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``."""
     probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-claims", source)
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-filtered-twice", source)
 
     probe_helpers._helper_assert_matching_pair(probe, root, expected.encode())
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False; the process's
+# stderr keeps each write, and the handler's lock is a SignalsRelease. On the thread named first,
+# the own handle's filters accept the record before takeover, then the handle waits until
+# takeover has marked the TUI started and let the lock go, and gives the record to the base
+# handle, which filters it again: super, the record; copy, a copy of it; pool, the record on a
+# one-thread pool, waited for at most 30 seconds. Nothing prints before release.
+_REFILTER_STEPS = (
+    _THREAD_HELPERS
+    + _RECORDING
+    + _SIGNALS_RELEASE
+    + r"""
+import concurrent.futures, copy, logging, sys
+from pivot.cli import _run_common
+
+pool = concurrent.futures.ThreadPoolExecutor(1)
+filtered = threading.Event()  # first's own filter run has accepted its record
+
+
+def _filtered_before_takeover(handler, record):
+    if not handler.filter(record):
+        return False
+    if threading.current_thread().name == 'first':
+        filtered.set()
+        assert released.wait(30), 'takeover never let the handler lock go'
+    return True
+
+
+def _refiltered_after_takeover(handler_class):
+    previous = sys.stderr
+    sink = sys.stderr = Recording(previous)
+    handler = handler_class(sink)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    handler.lock = SignalsRelease(handler.lock)
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            threads = [_started('first', root.warning, 'refiltered:' + RAW)]
+            try:
+                assert filtered.wait(30), ('first never passed its own filter', errors)
+                threads.append(_started('takeover', console.start_holding))
+                for thread in threads:
+                    thread.join(30)
+            finally:
+                released.set()
+                for thread in threads:
+                    thread.join(30)
+            assert not any(thread.is_alive() for thread in threads), 'a thread did not end'
+            assert errors == [], errors
+            assert sink.writes == [], ('printed during the TUI', sink.writes)
+    finally:
+        root.handlers[:] = saved
+        sys.stderr = previous
+        pool.shutdown(wait=True)
+"""
+)
+_REFILTERED_BY_SUPER = (
+    _REFILTER_STEPS
+    + r"""
+class Refilters(logging.StreamHandler):
+    def handle(self, record):
+        if not _filtered_before_takeover(self, record):
+            return False
+        return super().handle(record)
+
+
+_refiltered_after_takeover(Refilters)
+"""
+)
+_REFILTERED_AS_A_COPY = (
+    _REFILTER_STEPS
+    + r"""
+class Refilters(logging.StreamHandler):
+    def handle(self, record):
+        if not _filtered_before_takeover(self, record):
+            return False
+        return super().handle(copy.copy(record))
+
+
+_refiltered_after_takeover(Refilters)
+"""
+)
+_REFILTERED_ON_A_POOL = (
+    _REFILTER_STEPS
+    + r"""
+class Refilters(logging.StreamHandler):
+    def handle(self, record):
+        if not _filtered_before_takeover(self, record):
+            return False
+        return pool.submit(super().handle, record).result(timeout=30)
+
+
+_refiltered_after_takeover(Refilters)
+"""
+)
+# The held record at release: the native line, on a terminal and a pipe alike.
+_REFILTERED_LINE = f"E:refiltered:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        pytest.param(_REFILTERED_BY_SUPER, id="super"),
+        pytest.param(_REFILTERED_AS_A_COPY, id="copy"),
+        pytest.param(_REFILTERED_ON_A_POOL, id="pool"),
+    ),
+)
+def test_console_deferral_holds_a_warning_filtered_again_after_takeover_and_prints_it_once(
+    terminal_probe_driver: terminal_probe.Probe, source: str
+) -> None:
+    """Beneath the TUI's console deferral, an own ``handle``'s filters accept a warning before
+    takeover, and the base ``handle`` filters it again after takeover has marked the TUI
+    started, given the record, a copy of it, or the record on a pool thread: nothing was written
+    before the TUI, so nothing was counted, the second filter run holds the warning, and it
+    prints once, at release, on a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.prepare_written``, which counts only a written warning, then
+    ``_HoldWhileTuiRuns.release``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-refiltered", source)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _REFILTERED_LINE.encode())
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False, before the TUI
+# starts: an own handle that puts the base handle's call for its record on a new thread, not yet
+# started, and returns True at once; _ran starts and joins such a thread. _direct calls the base
+# handle with a record equal to the logged one, outside every wrapped call. After the scenario,
+# takeover runs and the deferral ends.
+_SCHEDULING_STEPS = r"""
+import contextvars, logging, sys, threading
+from pivot.cli import _run_common
+
+MESSAGE = 'scheduled:' + RAW
+later = []  # each scheduled handling's thread, not yet started
+
+
+class SchedulesHandling(logging.StreamHandler):
+    def handle(self, record):
+        later.append(_schedule(self, record))
+        return True
+
+
+def _ran(thread):
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive(), 'a handling did not end'
+
+
+def _direct(handler):
+    record = logging.makeLogRecord({'name': 'root', 'levelno': logging.WARNING, 'msg': MESSAGE})
+    logging.StreamHandler.handle(handler, record)
+
+
+def _in_deferral(scenario):
+    handler = SchedulesHandling(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            scenario(root, handler)
+            assert len(later) == 1, later
+            console.start_holding()
+    finally:
+        root.handlers[:] = saved
+"""
+# copied-context: the scheduled handling runs in a copy of the wrapped call's context; then a
+# direct handling runs on another thread.
+_SCHEDULED_IN_A_COPIED_CONTEXT = (
+    _SCHEDULING_STEPS
+    + r"""
+def _schedule(handler, record):
+    context = contextvars.copy_context()
+    handle = logging.StreamHandler.handle
+    return threading.Thread(target=context.run, args=(handle, handler, record), daemon=True)
+
+
+def _scenario(root, handler):
+    root.warning(MESSAGE)
+    _ran(later[0])
+    _ran(threading.Thread(target=_direct, args=(handler,), daemon=True))
+
+
+_in_deferral(_scenario)
+"""
+)
+# direct-then-scheduled: a direct handling runs on the main thread; then the wrapped call
+# schedules its handling of an equal warning, which runs on a new thread.
+_SCHEDULED_AFTER_A_DIRECT_HANDLING = (
+    _SCHEDULING_STEPS
+    + r"""
+def _schedule(handler, record):
+    handle = logging.StreamHandler.handle
+    return threading.Thread(target=handle, args=(handler, record), daemon=True)
+
+
+def _scenario(root, handler):
+    _direct(handler)
+    root.warning(MESSAGE)
+    _ran(later[0])
+
+
+_in_deferral(_scenario)
+"""
+)
+# filtered-then-scheduled: the own handle's filters pass the record on the logging thread
+# before it schedules the base handle's call.
+_SCHEDULED_AFTER_ITS_FILTERS = (
+    _SCHEDULING_STEPS
+    + r"""
+def _schedule(handler, record):
+    assert handler.filter(record), 'the filters rejected the record'
+    handle = logging.StreamHandler.handle
+    return threading.Thread(target=handle, args=(handler, record), daemon=True)
+
+
+def _scenario(root, handler):
+    root.warning(MESSAGE)
+    _ran(later[0])
+
+
+_in_deferral(_scenario)
+"""
+)
+# The warning's native line once, before the TUI, on a terminal and a pipe alike.
+_SCHEDULED_ONCE = f"E:scheduled:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        pytest.param(_SCHEDULED_IN_A_COPIED_CONTEXT, id="copied-context"),
+        pytest.param(_SCHEDULED_AFTER_A_DIRECT_HANDLING, id="direct-then-scheduled"),
+        pytest.param(_SCHEDULED_AFTER_ITS_FILTERS, id="filtered-then-scheduled"),
+    ),
+)
+def test_console_deferral_counts_a_scheduled_or_direct_handling_where_it_writes(
+    terminal_probe_driver: terminal_probe.Probe, source: str
+) -> None:
+    """Beneath the TUI's console deferral, before the TUI starts, a warning counts as printed
+    where logging's ``Handler.handle`` writes it, on whichever thread and in whichever context,
+    whatever the own ``handle`` around it returns, so an own ``handle`` that schedules the base
+    ``handle`` on another thread and returns true at once neither loses the warning nor prints
+    it twice. (a) The scheduled handling, run in a copy of the call's context, prints, and a
+    later direct handling of an equal record on another thread is a repeat. (b) A direct
+    handling prints, and the wrapped call's scheduled handling of an equal warning is a repeat.
+    (c) An own ``handle`` whose filters pass the record before it schedules the base ``handle``
+    counts nothing itself, and the scheduled handling prints. Each prints the warning once,
+    before the TUI, on a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-scheduled", source)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _SCHEDULED_ONCE.encode())
+
+
+# A plain StreamHandler, root's only handler, whose stream is the case's stderr, a Recording:
+# _with_plain_handler runs a scenario with it.
+_PLAIN_HANDLER_STEPS = (
+    _RECORDING
+    + r"""
+import logging, sys
+from pivot.cli import _run_common
+
+
+def _with_plain_handler(scenario):
+    previous = sys.stderr
+    sink = sys.stderr = Recording(previous)
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        scenario(root, handler, sink)
+    finally:
+        root.handlers[:] = saved
+        sys.stderr = previous
+"""
+)
+# late-filter: beneath the TUI's console deferral with hold_now=False, a filter added to the
+# handler after the deferral attached drops the first record it sees, as a rate limiter or a gate
+# not yet open might; then two equal warnings.
+_DROPPED_BY_A_LATE_FILTER = (
+    _PLAIN_HANDLER_STEPS
+    + r"""
+class DropsFirst(logging.Filter):
+    def __init__(self):
+        super().__init__()
+        self.seen = 0
+
+    def filter(self, record):
+        self.seen += 1
+        return self.seen > 1
+
+
+def _scenario(root, handler, sink):
+    with _run_common.defer_console_logging(hold_now=False):
+        handler.addFilter(DropsFirst())
+        root.warning('late:' + RAW)
+        root.warning('late:' + RAW)
+
+
+_with_plain_handler(_scenario)
+"""
+)
+# nested-deferral: two console deferrals with hold_now=False, one inside the other; once the
+# inner one's takeover has run, a warning is logged, which the inner one holds until it ends.
+_HELD_BY_AN_INNER_DEFERRAL = (
+    _PLAIN_HANDLER_STEPS
+    + r"""
+def _scenario(root, handler, sink):
+    with _run_common.defer_console_logging(hold_now=False):
+        with _run_common.defer_console_logging(hold_now=False) as inner:
+            inner.start_holding()
+            root.warning('nested:' + RAW)
+            assert sink.writes == [], ('printed during the inner TUI', sink.writes)
+        assert sink.writes != [], 'the inner release printed nothing'
+
+
+_with_plain_handler(_scenario)
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    (
+        pytest.param(_DROPPED_BY_A_LATE_FILTER, f"E:late:{_VISIBLE}\n", id="late-filter"),
+        pytest.param(_HELD_BY_AN_INNER_DEFERRAL, f"E:nested:{_VISIBLE}\n", id="nested-deferral"),
+    ),
+)
+def test_console_deferral_prints_once_a_warning_whose_first_handling_did_not_print(
+    terminal_probe_driver: terminal_probe.Probe, source: str, expected: str
+) -> None:
+    """On a plain root ``StreamHandler`` beneath the TUI's console deferral, a warning whose
+    first handling the deferral accepted but that wrote nothing is not counted as printed, so
+    it still prints, once: (a) a filter added after the deferral attached drops the first of
+    two equal warnings, and the second prints; (b) inside a nested deferral whose takeover has
+    run, the inner deferral holds the warning, and it prints at the inner release, through the
+    outer deferral, which had accepted it. On a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "plain-handler-deferral-unprinted", source)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, expected.encode())
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False; its lock is a
+# SignalsRelease, and its formatter writes HD: and the message. An own handle gives the record
+# to the base handle, which filters and writes it; on the thread named first, the handle then
+# waits until takeover has marked the TUI started and let the lock go, and only then returns.
+_SEQUENTIAL_STEPS = (
+    _THREAD_HELPERS
+    + _SIGNALS_RELEASE
+    + r"""
+import logging, sys
+from pivot.cli import _run_common
+
+MESSAGE = 'sequential:' + RAW
+inside = threading.Event()  # first's call has written its record
+
+
+class PassesThenWaits(logging.StreamHandler):
+    def handle(self, record):
+        handled = super().handle(record)
+        if threading.current_thread().name == 'first':
+            inside.set()
+            assert released.wait(30), 'takeover never let the handler lock go'
+        return handled
+
+
+def _in_deferral(scenario):
+    handler = PassesThenWaits(sys.stderr)
+    handler.setFormatter(logging.Formatter('HD:%(message)s'))
+    handler.lock = SignalsRelease(handler.lock)
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            scenario(root, console)
+            assert errors == [], errors
+    finally:
+        root.handlers[:] = saved
+"""
+)
+# before-takeover: the warning, then an equal one, then takeover.
+_EQUAL_BEFORE_TAKEOVER = (
+    _SEQUENTIAL_STEPS
+    + r"""
+def _scenario(root, console):
+    root.warning(MESSAGE)
+    root.warning(MESSAGE)
+    console.start_holding()
+
+
+_in_deferral(_scenario)
+"""
+)
+# across-takeover: first's call writes its record before takeover and returns after takeover's
+# first phase; once takeover has returned, an equal warning is logged during the TUI.
+_EQUAL_AFTER_A_CALL_ACROSS_TAKEOVER = (
+    _SEQUENTIAL_STEPS
+    + r"""
+def _scenario(root, console):
+    threads = [_started('first', root.warning, MESSAGE)]
+    try:
+        assert inside.wait(30), ('first never wrote its record', errors)
+        threads.append(_started('takeover', console.start_holding))
+        for thread in threads:
+            thread.join(30)
+    finally:
+        released.set()
+        for thread in threads:
+            thread.join(30)
+    assert not any(thread.is_alive() for thread in threads), 'a thread did not end'
+    root.warning(MESSAGE)
+
+
+_in_deferral(_scenario)
+"""
+)
+# The warning's native line once, before the TUI, on a terminal and a pipe alike.
+_SEQUENTIAL_LINE = f"HD:sequential:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        pytest.param(_EQUAL_BEFORE_TAKEOVER, id="before-takeover"),
+        pytest.param(_EQUAL_AFTER_A_CALL_ACROSS_TAKEOVER, id="across-takeover"),
+    ),
+)
+def test_console_deferral_prints_an_equal_warning_after_a_written_one_only_once(
+    terminal_probe_driver: terminal_probe.Probe, source: str
+) -> None:
+    """Beneath the TUI's console deferral, a warning that logging's ``Handler.handle`` writes
+    counts as printed once its emit returns, so an equal warning after it does not print again:
+    (a) logged again before takeover; (b) logged during the TUI, after a first call that wrote
+    its warning before takeover returned only once takeover had marked the TUI started: the
+    write still counts, the equal warning is not held, and it does not print at release either.
+    The warning prints once, before the TUI, on a terminal and a pipe alike. Owner:
+    ``_HoldWhileTuiRuns.prepare_written``, from ``_own_emit.handle_record``, beside
+    ``_ConsoleDeferral.start_holding``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-sequential", source)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _SEQUENTIAL_LINE.encode())
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False: _in_deferral runs
+# a scenario with it. _twice_then_in_the_tui's scenario logs a warning twice before takeover and
+# once during the TUI. PassesThrough, an own handle, returns the base handle's answer; Redacts, a
+# filter, returns a replacement record (Python 3.12+) with its secret redacted; Prefixing, a
+# formatter, edits the record's msg in place as it formats it.
+_COUNTED_WHERE_WRITTEN = r"""
+import copy, logging, sys
+from pivot.cli import _run_common
+
+
+def _in_deferral(handler, scenario):
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            scenario(root, console)
+    finally:
+        root.handlers[:] = saved
+
+
+def _twice_then_in_the_tui(message):
+    def scenario(root, console):
+        root.warning(message)
+        root.warning(message)
+        console.start_holding()
+        root.warning(message)
+
+    return scenario
+
+
+class PassesThrough(logging.StreamHandler):
+    def handle(self, record):
+        return super().handle(record)
+
+
+class Redacts(logging.Filter):
+    def filter(self, record):
+        record = copy.copy(record)
+        record.msg = str(record.msg).replace('secret', '***')
+        return record
+
+
+class Prefixing(logging.Formatter):
+    def format(self, record):
+        if not str(record.msg).startswith('[app] '):
+            record.msg = '[app] ' + str(record.msg)
+        return super().format(record)
+"""
+# file-only-then-console: an own filter drops a record marked file-only once the filter list has
+# passed it, and an own handle returns True whatever the base handle did; a file-only warning,
+# then an equal console one, then takeover.
+_DROPPED_AS_FILE_ONLY = (
+    _COUNTED_WHERE_WRITTEN
+    + r"""
+class DropsFileOnlyRecords(logging.StreamHandler):
+    def filter(self, record):
+        passed = super().filter(record)
+        return passed if getattr(record, 'console', True) else False
+
+    def handle(self, record):
+        super().handle(record)
+        return True
+
+
+def _file_only_then_console(root, console):
+    root.warning('w:' + RAW, extra={'console': False})
+    root.warning('w:' + RAW)
+    console.start_holding()
+
+
+handler = DropsFileOnlyRecords(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _file_only_then_console)
+"""
+)
+# redacting-filter, redacting-filter-own-handle: Redacts, added before the deferral attached, on a
+# plain handler and on PassesThrough.
+_REDACTED_BY_A_FILTER = r"""
+handler.addFilter(Redacts())
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _twice_then_in_the_tui('token secret:' + RAW))
+"""
+_REDACTED_ON_A_PLAIN_HANDLER = (
+    _COUNTED_WHERE_WRITTEN
+    + "\nhandler = logging.StreamHandler(sys.stderr)\n"
+    + _REDACTED_BY_A_FILTER
+)
+_REDACTED_ON_AN_OWN_HANDLE = (
+    _COUNTED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _REDACTED_BY_A_FILTER
+)
+# returns-none: an own handle that gives the record to the base handle and returns nothing.
+_RETURNS_NONE = (
+    _COUNTED_WHERE_WRITTEN
+    + r"""
+class ReturnsNothing(logging.StreamHandler):
+    def handle(self, record):
+        super().handle(record)
+
+
+handler = ReturnsNothing(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _twice_then_in_the_tui('none:' + RAW))
+"""
+)
+# mutating-formatter, mutating-formatter-own-handle: Prefixing on a plain handler and on
+# PassesThrough.
+_PREFIXED_BY_THE_FORMATTER = r"""
+handler.setFormatter(Prefixing('E:%(message)s'))
+_in_deferral(handler, _twice_then_in_the_tui('prefixed:' + RAW))
+"""
+_PREFIXED_ON_A_PLAIN_HANDLER = (
+    _COUNTED_WHERE_WRITTEN
+    + "\nhandler = logging.StreamHandler(sys.stderr)\n"
+    + _PREFIXED_BY_THE_FORMATTER
+)
+_PREFIXED_ON_AN_OWN_HANDLE = (
+    _COUNTED_WHERE_WRITTEN + "\nhandler = PassesThrough(sys.stderr)\n" + _PREFIXED_BY_THE_FORMATTER
+)
+# emit-raises: an own emit raises before it writes on its first call, then lets the base emit
+# write; the warning that raised, then an equal one, then takeover.
+_RAISED_IN_EMIT = (
+    _COUNTED_WHERE_WRITTEN
+    + r"""
+class RaisesOnce(logging.StreamHandler):
+    raised = False
+
+    def emit(self, record):
+        if not RaisesOnce.raised:
+            RaisesOnce.raised = True
+            raise OSError('the first write failed')
+        super().emit(record)
+
+
+def _raises_then_prints(root, console):
+    try:
+        root.warning('raised:' + RAW)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('the first emit did not raise')
+    root.warning('raised:' + RAW)
+    console.start_holding()
+
+
+handler = RaisesOnce(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+_in_deferral(handler, _raises_then_prints)
+"""
+)
+# Each warning once: the native line, on a terminal and a pipe alike, except that Prefixing, no
+# native formatter, shows its line escaped on a terminal and as written on a pipe.
+_COUNTED_W_LINE = f"E:w:{_VISIBLE}\n"
+_COUNTED_REDACTED_LINE = f"E:token ***:{_VISIBLE}\n"
+_COUNTED_NONE_LINE = f"E:none:{_VISIBLE}\n"
+_COUNTED_PREFIXED_PTY = f"E:[app] prefixed:{_VISIBLE}\n"
+_COUNTED_PREFIXED_PIPE = f"E:[app] prefixed:{_RAW}\n"
+_COUNTED_RAISED_LINE = f"E:raised:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_pty", "expected_pipe"),
+    (
+        pytest.param(
+            _DROPPED_AS_FILE_ONLY, _COUNTED_W_LINE, _COUNTED_W_LINE, id="file-only-then-console"
+        ),
+        pytest.param(
+            _REDACTED_ON_A_PLAIN_HANDLER,
+            _COUNTED_REDACTED_LINE,
+            _COUNTED_REDACTED_LINE,
+            id="redacting-filter",
+        ),
+        pytest.param(
+            _REDACTED_ON_AN_OWN_HANDLE,
+            _COUNTED_REDACTED_LINE,
+            _COUNTED_REDACTED_LINE,
+            id="redacting-filter-own-handle",
+        ),
+        pytest.param(_RETURNS_NONE, _COUNTED_NONE_LINE, _COUNTED_NONE_LINE, id="returns-none"),
+        pytest.param(
+            _PREFIXED_ON_A_PLAIN_HANDLER,
+            _COUNTED_PREFIXED_PTY,
+            _COUNTED_PREFIXED_PIPE,
+            id="mutating-formatter",
+        ),
+        pytest.param(
+            _PREFIXED_ON_AN_OWN_HANDLE,
+            _COUNTED_PREFIXED_PTY,
+            _COUNTED_PREFIXED_PIPE,
+            id="mutating-formatter-own-handle",
+        ),
+        pytest.param(_RAISED_IN_EMIT, _COUNTED_RAISED_LINE, _COUNTED_RAISED_LINE, id="emit-raises"),
+    ),
+)
+def test_console_deferral_counts_the_warning_that_logging_writes_once(
+    terminal_probe_driver: terminal_probe.Probe, source: str, expected_pty: str, expected_pipe: str
+) -> None:
+    """Beneath the TUI's console deferral, a warning counts as printed where logging's
+    ``Handler.handle`` writes it: by the key of the record that its filters passed, a
+    replacement included, taken before emit, once emit has returned, whatever the ``handle``
+    around it returns. (a) An own ``filter`` drops a file-only warning and an own ``handle``
+    returns true anyway: nothing was written, and the equal console warning after it prints.
+    (b) A filter returns a redacted replacement, on a plain handler and on an own ``handle``.
+    (c) An own ``handle`` returns nothing. (d) A formatter edits the record's ``msg`` in place
+    during emit, on a plain handler and on an own ``handle``. (e) An own ``emit`` raises before
+    it writes: nothing is counted, and the equal warning after it prints. In (b) to (d) the
+    warning, logged twice before takeover and once during the TUI, prints once, before the TUI,
+    and nothing prints at release. Each prints once: the native line on a terminal and a pipe
+    alike, except (d)'s formatter, no native one, whose line shows escaped on a terminal and as
+    written on a pipe. Owner: ``_HoldWhileTuiRuns.prepare_written``, from
+    ``_own_emit.handle_record``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "deferral-counted-where-written", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False, before the TUI.
+# in-flight: two calls of an own handle that gives its record to the base handle log equal
+# warnings; a filter added after the deferral's makes the call on the thread named first wait,
+# past the deferral's filter, until the call on the thread named second has written its warning.
+_TWO_CALLS_IN_FLIGHT = (
+    _THREAD_HELPERS
+    + r"""
+import logging, sys
+from pivot.cli import _run_common
+
+MESSAGE = 'same:' + RAW
+inside = threading.Event()  # first's record has passed the deferral's filter
+written = threading.Event()  # second's call has written its warning
+
+
+class WaitsAfterTheDeferral(logging.Filter):
+    def filter(self, record):
+        if threading.current_thread().name == 'first':
+            inside.set()
+            if not written.wait(30):
+                errors.append('second never wrote its warning')
+        return True
+
+
+class PassesThrough(logging.StreamHandler):
+    def handle(self, record):
+        return super().handle(record)
+
+
+handler = PassesThrough(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+root = logging.getLogger()
+saved = root.handlers[:]
+root.handlers[:] = [handler]
+try:
+    with _run_common.defer_console_logging(hold_now=False):
+        handler.addFilter(WaitsAfterTheDeferral())
+        threads = [_started('first', root.warning, MESSAGE)]
+        try:
+            assert inside.wait(30), ("first's record never passed the deferral's filter", errors)
+            threads.append(_started('second', root.warning, MESSAGE))
+            threads[1].join(30)
+            assert not threads[1].is_alive(), 'second did not end while first waited'
+        finally:
+            written.set()
+            for thread in threads:
+                thread.join(30)
+        assert not any(thread.is_alive() for thread in threads), 'a call did not end'
+        assert errors == [], errors
+finally:
+    root.handlers[:] = saved
+"""
+)
+# written-by-the-handle: an own handle writes W: and the message to its stream itself once its
+# filters pass the record, with no Handler.handle; the warning is logged twice.
+_WRITTEN_BY_THE_HANDLE = r"""
+import logging, sys
+from pivot.cli import _run_common
+
+
+class WritesItself(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        self.stream.write('W:' + record.getMessage() + '\n')
+        return True
+
+
+root = logging.getLogger()
+saved = root.handlers[:]
+root.handlers[:] = [WritesItself(sys.stderr)]
+try:
+    with _run_common.defer_console_logging(hold_now=False):
+        root.warning('self:' + RAW)
+        root.warning('self:' + RAW)
+finally:
+    root.handlers[:] = saved
+"""
+# in-flight: the native line twice, on a terminal and a pipe alike. written-by-the-handle: the
+# handle's write twice, collected and escaped on a terminal, as written on a pipe.
+_IN_FLIGHT_TWICE = f"E:same:{_VISIBLE}\nE:same:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_pty", "expected_pipe"),
+    (
+        pytest.param(_TWO_CALLS_IN_FLIGHT, _IN_FLIGHT_TWICE, _IN_FLIGHT_TWICE, id="in-flight"),
+        pytest.param(
+            _WRITTEN_BY_THE_HANDLE,
+            f"W:self:{_VISIBLE}\nW:self:{_VISIBLE}\n",
+            f"W:self:{_RAW}\nW:self:{_RAW}\n",
+            id="written-by-the-handle",
+        ),
+    ),
+)
+def test_console_deferral_prints_each_of_its_two_named_repeats_twice(
+    terminal_probe_driver: terminal_probe.Probe, source: str, expected_pty: str, expected_pipe: str
+) -> None:
+    """The two repeats that the TUI's console deferral keeps, before the TUI starts. (1) Two
+    calls of an own ``handle`` in flight at once, both past the deferral's filter before either
+    writes, each print an equal warning: the native line twice, on a terminal and a pipe alike.
+    (2) A warning that an own ``handle`` writes to its stream itself, without logging's
+    ``Handler.handle``, is not counted, so logged twice it prints twice: collected and escaped
+    on a terminal, as written on a pipe. Owner: ``_HoldWhileTuiRuns.prepare_written``, which
+    counts only what logging's ``Handler.handle`` has written."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-repeats", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
 
 # A handler on a logger of its own, whose stream is the case's stderr, Gated, and whose lock is a
@@ -1229,163 +2117,89 @@ def test_set_stream_made_while_an_own_handle_call_decides_on_its_stream_is_kept(
     probe_helpers._helper_assert_matching_pair(probe, root, _SET_WHILE_DECIDING_LINE.encode())
 
 
-# An own-handle handler whose own handle gives a record that its filters passed to the base
-# handle, which filters it again. A filter may return a LogRecord to stand in for the one it was
-# given (Python 3.12+). (a) Its first filter returns a copy of the record, so each of the two
-# filter runs sees a new copy.
-_REPLACING_FILTER = r"""
-import copy, logging, sys
-
-
-class ReplacesRecord(logging.Filter):
-    def filter(self, record):
-        return copy.copy(record)
-
-
-class FiltersThenHandles(logging.StreamHandler):
-    def handle(self, record):
-        if not self.filter(record):
-            return False
-        return super().handle(record)
-
-
-handler = FiltersThenHandles(sys.stderr)
-handler.addFilter(ReplacesRecord())
-name = 'replaced'
-"""
-# (b) Its own handle gives the base handle a copy of the record that its filters passed.
-_COPYING_HANDLE = r"""
-import copy, logging, sys
-
-
-class CopiesThenHandles(logging.StreamHandler):
-    def handle(self, record):
-        if not self.filter(record):
-            return False
-        return super().handle(copy.copy(record))
-
-
-handler = CopiesThenHandles(sys.stderr)
-name = 'copied'
-"""
-# The handler as root's only handler, a warning logged once beneath the TUI's console deferral
-# with hold_now=False.
-_LOGGED_ONCE_THROUGH_DEFERRAL = r"""
+# Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
+# emit of its own, that gives the record to the base handle, whose formatter writes HD: and the
+# message. The threads named chain-a and chain-b log one warning again and again, their calls in
+# a chain: a call begins, which lets the call before it, on the other thread, return; it hands
+# its record on only once that call has returned to its thread; and it returns only once the
+# next call has begun. So a chained call runs at every moment, and only the first one's record
+# is written: every later one is a repeat. Once 100 calls have begun, takeover starts in a
+# thread named takeover and must return within 30 seconds while the chain still runs. Then the
+# chain stops, and held:, logged after takeover, is held and prints at release.
+_TAKEOVER_BESIDE_CHAINED_CALLS = (
+    _THREAD_HELPERS
+    + r"""
+import logging, sys
 from pivot.cli import _run_common
 
-handler.setFormatter(logging.Formatter('E:%(message)s'))
+chain = threading.Condition()  # guards begun and returned; notified whenever either grows
+begun = 0  # chained calls whose handle has begun
+returned = 0  # chained calls that have returned to their thread
+running = threading.Event()  # 100 chained calls have begun
+stop = threading.Event()  # lets the chain stop
+written = []  # each message that the own handle wrote, in order
+
+
+def _wait_for(predicate, what):
+    # With chain held: wait at most 30 seconds until predicate holds or stop is set.
+    if not chain.wait_for(lambda: predicate() or stop.is_set(), 30):
+        errors.append('waited 30 seconds for ' + what)
+
+
+class Chained(logging.StreamHandler):
+    def handle(self, record):
+        global begun
+        chained = threading.current_thread().name.startswith('chain-')
+        if chained:
+            with chain:
+                index = begun
+                begun += 1
+                if begun == 100:
+                    running.set()
+                chain.notify_all()
+                _wait_for(lambda: returned >= index, 'the call before ' + str(index))
+        passed = super().handle(record)
+        if passed:
+            written.append(record.getMessage())
+        if chained:
+            with chain:
+                _wait_for(lambda: begun > index + 1, 'the call after ' + str(index))
+        return bool(passed)
+
+
+def _keep_logging(root):
+    global returned
+    while not stop.is_set():
+        root.warning('same:' + RAW)
+        with chain:
+            returned += 1
+            chain.notify_all()
+
+
+handler = Chained(sys.stderr)
+handler.setFormatter(logging.Formatter('HD:%(message)s'))
 root = logging.getLogger()
 saved = root.handlers[:]
 root.handlers[:] = [handler]
 try:
-    with _run_common.defer_console_logging(hold_now=False):
-        root.warning(name + ':' + RAW)
-finally:
-    root.handlers[:] = saved
-"""
-# Each warning once, on a terminal and a pipe alike.
-_REPLACED_LINE = f"E:replaced:{_VISIBLE}\n"
-_COPIED_LINE = f"E:copied:{_VISIBLE}\n"
-
-
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    (
-        pytest.param(_REPLACING_FILTER, _REPLACED_LINE, id="replacing-filter"),
-        pytest.param(_COPYING_HANDLE, _COPIED_LINE, id="copying-handle"),
-    ),
-)
-def test_console_deferral_claim_admits_a_replaced_or_copied_record_of_the_same_call(
-    terminal_probe_driver: terminal_probe.Probe, source: str, expected: str
-) -> None:
-    """Beneath the TUI's console deferral, before the TUI starts, a warning that its filter
-    accepts is claimed for the wrapped call that runs, not for one record object, so the same
-    call's filter accepts it again in another record: (a) a filter that returns a copy in the
-    record's place, so that the own ``handle``'s filter and the base ``handle``'s each see a
-    new copy, and (b) an own ``handle`` that gives the base ``handle`` a copy of the record its
-    filters passed. Each prints its warning once, on a terminal and a pipe alike."""
-    probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(
-        probe, "own-handle-deferral-copies", source + _LOGGED_ONCE_THROUGH_DEFERRAL
-    )
-
-    probe_helpers._helper_assert_matching_pair(probe, root, expected.encode())
-
-
-# Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
-# emit of its own, that writes HD: and the message to its stream once its filters pass the
-# record, and then, in every call, waits up to a millisecond for stop, holding no lock, as a
-# handle that waits on I/O does. The thread named logger logs one warning again and again, with
-# no gap between calls, until stop is set: only the first passes the filters, and every later one
-# is a repeat. Once logger has logged 100, takeover starts in a thread named takeover and must
-# return within 30 seconds while logger still logs. Then logger stops, and held:, logged after
-# takeover, is held and prints at release.
-_TAKEOVER_BESIDE_SUSTAINED_LOGGING = r"""
-import logging, sys, threading
-from pivot.cli import _run_common
-
-running = threading.Event()  # logger has logged 100 records
-stop = threading.Event()  # lets logger stop
-written = []  # each message that the own handle wrote, in order
-errors = []
-
-
-class WritesThenWaits(logging.StreamHandler):
-    def handle(self, record):
-        passed = self.filter(record)
-        if passed:
-            written.append(record.getMessage())
-            self.stream.write('HD:' + record.getMessage() + '\n')
-        # Each call blocks briefly with no lock held, as a handle doing I/O does, so calls
-        # follow each other with none free between them; takeover must not wait for that.
-        stop.wait(0.001)
-        return bool(passed)
-
-
-def _keep_logging():
-    try:
-        logged = 0
-        while not stop.is_set():
-            root.warning('same:' + RAW)
-            logged += 1
-            if logged == 100:
-                running.set()
-    except BaseException as error:
-        errors.append(error)
-
-
-def _take_over(console):
-    try:
-        console.start_holding()
-    except BaseException as error:
-        errors.append(error)
-
-
-def _started(name, target, *args):
-    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
-    thread.start()
-    return thread
-
-
-root = logging.getLogger()
-saved = root.handlers[:]
-root.handlers[:] = [WritesThenWaits(sys.stderr)]
-try:
     with _run_common.defer_console_logging(hold_now=False) as console:
-        logger = _started('logger', _keep_logging)
+        chain_threads = [_started(name, _keep_logging, root) for name in ('chain-a', 'chain-b')]
         takeover = None
         try:
-            assert running.wait(30), ('logger never logged 100 records', errors)
-            takeover = _started('takeover', _take_over, console)
+            assert running.wait(30), ('the chain never reached 100 calls', errors)
+            takeover = _started('takeover', console.start_holding)
             takeover.join(30)
-            assert not takeover.is_alive(), 'takeover did not return while logger kept logging'
-            assert logger.is_alive(), ('logger stopped before takeover returned', errors)
+            assert not takeover.is_alive(), 'takeover did not return while the chain ran'
+            assert all(thread.is_alive() for thread in chain_threads), ('chain stopped', errors)
         finally:
-            stop.set()
-            logger.join(30)
+            with chain:
+                stop.set()
+                chain.notify_all()
+            for thread in chain_threads:
+                thread.join(30)
             if takeover is not None:
                 takeover.join(30)
-        assert not logger.is_alive(), 'logger did not end'
+        assert not any(thread.is_alive() for thread in chain_threads), 'the chain did not end'
         assert errors == [], errors
         assert written == ['same:' + RAW], written
         root.warning('held:' + RAW)
@@ -1393,28 +2207,24 @@ try:
 finally:
     root.handlers[:] = saved
 """
-# The first warning, then held: at release: collected and escaped once on a terminal, as
-# written on a pipe.
-_SUSTAINED_PTY = f"HD:same:{_VISIBLE}\nHD:held:{_VISIBLE}\n"
-_SUSTAINED_PIPE = f"HD:same:{_RAW}\nHD:held:{_RAW}\n"
+)
+# The first warning, then held: at release: the native line, on a terminal and a pipe alike.
+_CHAINED_LINES = f"HD:same:{_VISIBLE}\nHD:held:{_VISIBLE}\n"
 
 
-def test_console_takeover_returns_while_a_thread_keeps_logging_through_an_own_handle(
+def test_console_takeover_returns_while_chained_calls_keep_an_own_handle_running(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """Beneath the TUI's console deferral, takeover returns within 30 seconds while another
-    thread keeps logging through the root handler's own ``handle``, with no gap between calls,
-    each call waiting with no lock held: takeover waits only for the calls that started before
-    it marked the TUI started, and every later call's filter sees the TUI started. The repeated
-    warning prints once, before the TUI, and a warning logged after takeover is held and prints
-    at release: on a terminal each is collected and escaped once, and on a pipe each prints as
-    written."""
+    """Beneath the TUI's console deferral, two threads log through the root handler's own
+    ``handle`` in a chain: each call returns only once the next call, on the other thread, has
+    begun, so a call runs at every moment. Takeover marks the TUI started and waits only for
+    the calls that were running then, which end as the chain goes on, so it returns within 30
+    seconds while the chain still runs. The repeated warning prints once, before the TUI, and a
+    warning logged after takeover is held and prints at release, each the native line, on a
+    terminal and a pipe alike. Owner: ``_ConsoleDeferral.start_holding``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
-        probe, "own-handle-sustained-takeover", _TAKEOVER_BESIDE_SUSTAINED_LOGGING
+        probe, "own-handle-chained-takeover", _TAKEOVER_BESIDE_CHAINED_CALLS
     )
 
-    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
-
-    assert pty_result.stderr == _SUSTAINED_PTY.encode(), pty_result
-    assert pipe_result.stderr == _SUSTAINED_PIPE.encode(), pipe_result
+    probe_helpers._helper_assert_matching_pair(probe, root, _CHAINED_LINES.encode())
