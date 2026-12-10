@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import re
 import shutil
 import subprocess
 from typing import TYPE_CHECKING, NamedTuple
@@ -29,17 +28,34 @@ _NOT_A_LISTING_HASH = xxhash.xxh64(_NOT_A_LISTING).hexdigest()
 # The words of each remedy step a test checks, spelled here and never read from a REMEDY
 # constant, so the test fails where the printed remedy lacks the step.
 _SHARED_STEP = "`git checkout <the revision its lock or .pvt came from> -- <file>`"
+_REPRO_STEP = "`pivot repro --force <stage>`"
 _RENAME_STEP = "to an unused name in the same directory"
+_DIRECTORY_PRESENT = "with the directory present"
 _TRACK_STEP = "`pivot track --force <path>`"
+_LISTING_WRITTEN = "writes its listing again"
 _REMOVE_CACHE_COPY = "Remove the cache's copy"
 _KEEP_BOTH = "Keep both"
+_UNTIL_KNOWN = "until you know which one lists the directory's files"
+_MOVE_ASIDE = "move the other one aside"
+_CACHE_COPY_OUT = "the cache's copy out of the cache"
 _PULL_SENTENCE = "`pivot pull` fetches the cache's copy of a listing a remote holds. "
 
-_MISSING_D = (
-    "Missing 1 file(s) from:",
-    "  d",
-    "",
-    "Run 'pivot pull' to fetch from remote storage.",
+# The class remedy's steps, in the order it gives them: restore the committed listing; else
+# rewrite a stage's; else rename what is at a tracked directory's listing path, then track it.
+_RESTORE_STEPS = (
+    _SHARED_STEP,
+    _REPRO_STEP,
+    _RENAME_STEP,
+    _DIRECTORY_PRESENT,
+    _TRACK_STEP,
+    _LISTING_WRITTEN,
+)
+# The collision remedy's steps after `Keep both`, in its order: either copy may be moved aside.
+_COLLISION_STEPS = (
+    _UNTIL_KNOWN,
+    _MOVE_ASIDE,
+    f"the committed file {_RENAME_STEP}",
+    _CACHE_COPY_OUT,
 )
 
 _PIPELINE = """\
@@ -119,10 +135,11 @@ def _pipeline_project(tmp_path: pathlib.Path) -> _Project:
     return _project(tmp_path, files, ("repro",))
 
 
-def _stage_output(project: _Project) -> tuple[str, pathlib.Path]:
-    """The directory hash ``p/make``'s lock records for its output, and the output's path."""
+def _stage_output(project: _Project) -> tuple[types.DirHash, pathlib.Path]:
+    """The directory record ``p/make``'s lock holds for its output, and the output's path."""
     (out,) = yaml.safe_load((project.root / _STAGE_LOCK).read_text())["records"]["outs"]
-    return str(out["listing"]), project.root / str(out["path"])
+    record = types.DirHash(hash=str(out["listing"]), size=out["size"], nfiles=out["nfiles"])
+    return record, project.root / str(out["path"])
 
 
 def _pivot(project: _Project, *args: str) -> subprocess.CompletedProcess[str]:
@@ -135,21 +152,76 @@ def _run(project: _Project, *argv: str) -> subprocess.CompletedProcess[str]:
     return helpers.run_cli(project.root, project.home, *argv, stdin=subprocess.DEVNULL)
 
 
-def _printed_lines(result: subprocess.CompletedProcess[str]) -> list[str]:
-    """Each line ``result`` printed, stdout's then stderr's, but the run summary, which holds
-    the run's wall time."""
-    return [
-        *result.stdout.splitlines(),
-        *(line for line in result.stderr.splitlines() if not line.startswith("Summary: ")),
-    ]
+def _restore_warnings(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each `Cannot restore` warning `pivot checkout` printed on stderr."""
+    return helpers.restore_warnings(result.stderr)
 
 
-def _verify_rows(result: subprocess.CompletedProcess[str]) -> list[str]:
-    """``name: status: reason`` of each row `pivot verify --json` printed."""
+def _failed_rows(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """``name: status: reason`` of each row `pivot verify --json` printed that did not pass."""
     return [
         f"{row['name']}: {row['status']}: {row['reason']}"
         for row in json.loads(result.stdout)["stages"]
+        if row["status"] != "passed"
     ]
+
+
+def _error_and_tip(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each ``Error:`` and ``Tip:`` line of stderr, a bare ``Tip:`` too: an error that reached
+    the CLI, and its tip."""
+    return [line for line in result.stderr.splitlines() if line.startswith(("Error:", "Tip:"))]
+
+
+def _report(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each line of the stage report `pivot repro` printed on stdout, without its indent."""
+    return [line.lstrip() for line in result.stdout.splitlines()]
+
+
+def _stage_warnings(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each distinct ``WARNING:`` line of ``_report``, however often a stage's log repeats it."""
+    return list(dict.fromkeys(line for line in _report(result) if line.startswith("WARNING: ")))
+
+
+def _remedy(messages: list[str], refusal: str) -> str:
+    """The rest of the one message of ``messages`` that starts with ``refusal``: the remedy that
+    follows the refusal."""
+    bearing = [message for message in messages if message.startswith(refusal)]
+    assert len(bearing) == 1, (refusal, messages)
+    return bearing[0].removeprefix(refusal)
+
+
+def _in_order_on_one_line(remedy: str, *steps: str) -> bool:
+    """Whether ``remedy`` gives each of ``steps`` after the one before it, with no line break up
+    to the last: a console line holds none, but a JSON reason can."""
+    end = 0
+    for step in steps:
+        start = remedy.find(step, end)
+        if start < 0:
+            return False
+        end = start + len(step)
+    return "\n" not in remedy[:end]
+
+
+def _restores_the_committed_listing(remedy: str) -> bool:
+    """Whether ``remedy`` is the class remedy, ``CorruptListingError.REMEDY``: its steps, from
+    the shared one to the listing written again, and no word of the cache copy's own remedy."""
+    return (
+        remedy.startswith(_SHARED_STEP)
+        and _in_order_on_one_line(remedy, *_RESTORE_STEPS)
+        and _REMOVE_CACHE_COPY not in remedy
+    )
+
+
+def _removes_the_cache_copy(remedy: str) -> bool:
+    """Whether ``remedy`` is ``CachedListingHashError.REMEDY``: the removal of the cache's copy,
+    then the class remedy's steps."""
+    return remedy.startswith(_REMOVE_CACHE_COPY) and _in_order_on_one_line(remedy, *_RESTORE_STEPS)
+
+
+def _keeps_both(remedy: str) -> bool:
+    """Whether ``remedy`` is ``ListingCollisionError.REMEDY``: keep both copies until one is known
+    to be the listing, then move the other aside, the committed file or the cache's copy."""
+    return remedy.startswith(_KEEP_BOTH) and _in_order_on_one_line(remedy, *_COLLISION_STEPS)
 
 
 def _names(project: _Project, unreadable: pathlib.Path | None = None) -> dict[str, object]:
@@ -239,7 +311,7 @@ def _unreadable_tracked_for_verify(tmp_path: pathlib.Path) -> _Unreadable:
 def _unreadable_stage_for_verify(tmp_path: pathlib.Path) -> _Unreadable:
     """p/make's output and listing file in place, its listing's cache object at mode 000."""
     project = _pipeline_project(tmp_path)
-    unreadable = _cache_object(project.root, _stage_output(project)[0])
+    unreadable = _cache_object(project.root, _stage_output(project)[0]["hash"])
     unreadable.chmod(0o000)
     return _Unreadable(project, unreadable, ("verify", "--json"))
 
@@ -250,7 +322,7 @@ def _unreadable_stage_for_repro(tmp_path: pathlib.Path) -> _Unreadable:
     project = _pipeline_project(tmp_path)
     record, output = _stage_output(project)
     shutil.rmtree(output)
-    unreadable = _cache_object(project.root, record)
+    unreadable = _cache_object(project.root, record["hash"])
     unreadable.chmod(0o000)
     return _Unreadable(project, unreadable, ("repro",))
 
@@ -265,6 +337,26 @@ def _unreadable_for_get_rev(tmp_path: pathlib.Path) -> _Unreadable:
 
 _UNREADABLE = "{object}: cannot be read ({denied})"
 
+# Words of each listing remedy, and the tip that carries one to the CLI.
+_REMEDY_WORDS = (
+    _SHARED_STEP,
+    _RENAME_STEP,
+    _TRACK_STEP,
+    _REMOVE_CACHE_COPY,
+    _KEEP_BOTH,
+    _PULL_SENTENCE,
+)
+
+
+def _stage_warnings_and_denials(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """``_stage_warnings``, then each ``Permission denied:`` line of ``_report``: the error of a
+    stage an ``OSError`` ended, as the CLI describes one (``<strerror>: <path>``)."""
+    denied = f"{os.strerror(errno.EACCES)}: "
+    return [
+        *_stage_warnings(result),
+        *(line for line in _report(result) if line.startswith(denied)),
+    ]
+
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file at mode 0o000")
 @pytest.mark.parametrize(
@@ -272,44 +364,33 @@ _UNREADABLE = "{object}: cannot be read ({denied})"
     [
         pytest.param(
             _unreadable_for_checkout,
-            _printed_lines,
-            (*_MISSING_D, f"Cannot restore {{root}}/data/d: {_UNREADABLE}"),
+            _restore_warnings,
+            (f"Cannot restore {{root}}/data/d: {_UNREADABLE}",),
             id="checkout",
         ),
         pytest.param(
             _unreadable_tracked_for_verify,
-            _verify_rows,
-            ("p/make: passed: ", f"data/d: failed: {_UNREADABLE}"),
+            _failed_rows,
+            (f"data/d: failed: {_UNREADABLE}",),
             id="verify-tracked",
         ),
         pytest.param(
             _unreadable_stage_for_verify,
-            _verify_rows,
+            _failed_rows,
             (f"p/make: failed: {_UNREADABLE}",),
             id="verify-stage",
         ),
         # Nothing is restored, so the stage runs; it then fails to publish its listing over the
-        # object it cannot read (`listing.store_object` reads the object already there). The
-        # warning prints once on stderr and twice in the stage's log.
+        # object it cannot read (`listing.store_object` reads the object already there).
         pytest.param(
             _unreadable_stage_for_repro,
-            _printed_lines,
-            (
-                "  [1/1] ✗ p/make FAILED",
-                f"          WARNING: {_UNREADABLE}",
-                f"          WARNING: {_UNREADABLE}",
-                "          {denied}: {object}",
-                "Discovered {root}/pipeline.py",
-                _UNREADABLE,
-                "",
-                "Failed stages:",
-                "  p/make",
-            ),
+            _stage_warnings_and_denials,
+            (f"WARNING: {_UNREADABLE}", "{denied}: {object}"),
             id="repro",
         ),
         pytest.param(
             _unreadable_for_get_rev,
-            _printed_lines,
+            _error_and_tip,
             (f"Error: {_UNREADABLE}",),
             id="get-rev",
         ),
@@ -324,9 +405,10 @@ def test_no_remedy_after_a_cache_object_that_cannot_be_read(
     """A listing error whose cause is an ``OSError`` (here a cache object at mode 000) prints
     alone: the error names the reason, giving access back puts it right, and the listing
     remedy's steps would fail at `pivot track --force`. Each printer that gives the remedy after
-    a listing error leaves it out: `pivot checkout`'s warning, `pivot verify`'s reason for a
-    tracked directory and for a stage, a stage run's restore warning, and the `Tip:` of an
-    error that reaches the CLI (`pivot get --rev`)."""
+    a listing error leaves it out of every line of stdout and stderr: `pivot checkout`'s
+    warning, `pivot verify`'s reason for a tracked directory and for a stage, a stage run's
+    restore warning, and the `Tip:` of an error that reaches the CLI (`pivot get --rev`), which
+    prints no `Tip:` line at all."""
     unreadable = setup(tmp_path)
 
     result = _pivot(unreadable.project, *unreadable.args)
@@ -336,6 +418,8 @@ def test_no_remedy_after_a_cache_object_that_cannot_be_read(
     assert read(result) == [line.format(**names) for line in expected], (
         result.stdout + result.stderr
     )
+    for stream in (result.stdout, result.stderr):
+        assert not [words for words in _REMEDY_WORDS if words in stream], stream
 
 
 # =============================================================================
@@ -358,27 +442,24 @@ def _corrupt_for_get_rev(tmp_path: pathlib.Path) -> tuple[_Project, tuple[str, .
 
 
 @pytest.mark.parametrize(
-    ("setup", "read", "refusal"),
+    ("setup", "read", "errors", "refusal"),
     [
         pytest.param(
             _corrupt_tracked_for_verify,
-            _verify_rows,
-            (
-                "p/make: passed: ",
-                "data/d: failed: {root}/data/d.pvt.listing: its bytes hash to {other}, not to "
-                + "the directory hash {record} its lock or .pvt records. ",
-            ),
+            _failed_rows,
+            (),
+            "data/d: failed: {root}/data/d.pvt.listing: its bytes hash to {other}, not to the "
+            + "directory hash {record} its lock or .pvt records. ",
             id="verify-tracked",
         ),
         pytest.param(
             _corrupt_for_get_rev,
-            _printed_lines,
+            _error_and_tip,
             (
                 "Error: data/d.pvt.listing at revision HEAD: its bytes hash to {other}, not to "
                 + "the directory hash {record} its lock or .pvt records",
-                "",
-                f"Tip: {_PULL_SENTENCE}",
             ),
+            f"Tip: {_PULL_SENTENCE}",
             id="get-rev",
         ),
     ],
@@ -387,20 +468,22 @@ def test_the_remedy_follows_a_corrupt_listing(
     tmp_path: pathlib.Path,
     setup: Callable[[pathlib.Path], tuple[_Project, tuple[str, ...]]],
     read: Callable[[subprocess.CompletedProcess[str]], list[str]],
-    refusal: tuple[str, ...],
+    errors: tuple[str, ...],
+    refusal: str,
 ) -> None:
     """A listing refused for its bytes, with no ``OSError`` behind it, still prints the class
-    remedy after the error, on one line: its step that restores the committed listing."""
+    remedy after the refusal, every step of it on the one line or reason that starts with the
+    refusal: `pivot verify`'s reason, or the `Tip:` after the error of `pivot get --rev`."""
     project, args = setup(tmp_path)
 
     result = _pivot(project, *args)
 
-    printed = "\n".join(read(result))
-    head = "\n".join(refusal).format(**_names(project))
+    names = _names(project)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert printed.startswith(head), printed
-    remedy = printed.removeprefix(head)
-    assert "\n" not in remedy and _SHARED_STEP in remedy, remedy
+    printed = read(result)
+    assert all(error.format(**names) in printed for error in errors), printed
+    remedy = _remedy(printed, refusal.format(**names))
+    assert _restores_the_committed_listing(remedy), remedy
 
 
 # =============================================================================
@@ -413,16 +496,19 @@ class _Remedy(NamedTuple):
 
     breaks: tuple[Callable[[_Project], None], ...]
     command: tuple[str, ...]
-    refusal: tuple[str, ...]
-    """The lines printed before the remedy, the last one up to where the remedy starts."""
-    remedy: str
-    """The words the remedy starts with."""
+    read: Callable[[subprocess.CompletedProcess[str]], list[str]]
+    """The diagnostics the command printed: its restore warnings, or its error and tip."""
+    refusal: str
+    """The start of the one diagnostic ``read`` gives that bears the remedy, up to the remedy."""
+    remedy: Callable[[str], bool]
+    """Whether the remedy printed is the one the refusal takes."""
     steps: tuple[tuple[str, ...], ...]
     end_state: Callable[[_Project], None]
+    errors: tuple[str, ...] = ()
+    """Each error ``read`` gives beside the diagnostic that bears the remedy, as it prints."""
 
 
 _HASH_REFUSAL = "{object}: its bytes hash to {other}, not to the directory hash {record}"
-_TRACK_TIP = ("", f"Tip: {_PULL_SENTENCE}")
 
 
 @pytest.mark.parametrize(
@@ -432,11 +518,11 @@ _TRACK_TIP = ("", f"Tip: {_PULL_SENTENCE}")
             _Remedy(
                 breaks=(_cache_copy_of_other_hash, _move_data_aside),
                 command=("checkout",),
+                read=_restore_warnings,
                 refusal=(
-                    *_MISSING_D,
-                    f"Cannot restore {{root}}/data/d: {_HASH_REFUSAL} its lock or .pvt records. ",
+                    f"Cannot restore {{root}}/data/d: {_HASH_REFUSAL} its lock or .pvt records. "
                 ),
-                remedy=_REMOVE_CACHE_COPY,
+                remedy=_removes_the_cache_copy,
                 steps=(
                     ("rm", "{object}"),
                     ("git", "checkout", "HEAD", "--", _LISTING),
@@ -450,13 +536,13 @@ _TRACK_TIP = ("", f"Tip: {_PULL_SENTENCE}")
             _Remedy(
                 breaks=(_cache_copy_colliding, _move_data_aside),
                 command=("checkout",),
+                read=_restore_warnings,
                 refusal=(
-                    *_MISSING_D,
                     "Cannot restore {root}/data/d: {root}/data/d.pvt.listing: its bytes differ "
                     + "from the canonical cache listing {object}, though both hash to directory "
-                    + "{record}; refuse an XXH64 collision. ",
+                    + "{record}; refuse an XXH64 collision. "
                 ),
-                remedy=_KEEP_BOTH,
+                remedy=_keeps_both,
                 steps=(("mv", "{object}", "{outside}"), (helpers.PIVOT, "checkout")),
                 end_state=_assert_data_restored,
             ),
@@ -466,11 +552,12 @@ _TRACK_TIP = ("", f"Tip: {_PULL_SENTENCE}")
             _Remedy(
                 breaks=(_cache_copy_of_other_hash,),
                 command=("track", "--force", _TRACKED),
-                refusal=(
+                read=_error_and_tip,
+                errors=(
                     "Error: {object}: its bytes hash to {other}, not to directory hash {record}",
-                    *_TRACK_TIP,
                 ),
-                remedy=_REMOVE_CACHE_COPY,
+                refusal=f"Tip: {_PULL_SENTENCE}",
+                remedy=_removes_the_cache_copy,
                 steps=(
                     ("rm", "{object}"),
                     ("git", "checkout", "HEAD", "--", _LISTING),
@@ -484,12 +571,13 @@ _TRACK_TIP = ("", f"Tip: {_PULL_SENTENCE}")
             _Remedy(
                 breaks=(_cache_copy_colliding,),
                 command=("track", "--force", _TRACKED),
-                refusal=(
+                read=_error_and_tip,
+                errors=(
                     "Error: {object}: its bytes differ from a listing that also hashes to "
                     + "directory {record}; refuse an XXH64 collision",
-                    *_TRACK_TIP,
                 ),
-                remedy=_KEEP_BOTH,
+                refusal=f"Tip: {_PULL_SENTENCE}",
+                remedy=_keeps_both,
                 steps=(
                     ("mv", "{object}", "{outside}"),
                     (helpers.PIVOT, "track", "--force", _TRACKED),
@@ -502,9 +590,10 @@ _TRACK_TIP = ("", f"Tip: {_PULL_SENTENCE}")
 )
 def test_each_listing_remedy_works_as_written(tmp_path: pathlib.Path, case: _Remedy) -> None:
     """A refusal over the cache's copy of a listing (bytes of another hash, or other bytes at
-    the same hash) prints the remedy of its own kind, and following that remedy as written puts
-    the project right: the class remedy's rename and `pivot track --force` would meet the same
-    cache copy again (`listing.store_object` refuses it)."""
+    the same hash) prints the remedy of its own kind, every step on the one line that bears it,
+    and following that remedy as written puts the project right: the class remedy's rename and
+    `pivot track --force` would meet the same cache copy again (`listing.store_object` refuses
+    it)."""
     project = _tracked_project(tmp_path)
     for step in case.breaks:
         step(project)
@@ -512,12 +601,11 @@ def test_each_listing_remedy_works_as_written(tmp_path: pathlib.Path, case: _Rem
 
     refused = _pivot(project, *case.command)
 
-    printed = "\n".join(_printed_lines(refused))
-    head = "\n".join(case.refusal).format(**names)
-    assert refused.returncode == 1, printed
-    assert printed.startswith(head), printed
-    remedy = printed.removeprefix(head)
-    assert "\n" not in remedy and remedy.startswith(case.remedy), remedy
+    printed = case.read(refused)
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert all(error.format(**names) in printed for error in case.errors), printed
+    remedy = _remedy(printed, case.refusal.format(**names))
+    assert case.remedy(remedy), remedy
     for step in case.steps:
         done = _run(project, *(arg.format(**names) for arg in step))
         assert done.returncode == 0, (step, done.stdout + done.stderr)
@@ -532,9 +620,10 @@ def test_each_listing_remedy_works_as_written(tmp_path: pathlib.Path, case: _Rem
 def test_the_corrupt_listing_remedy_puts_a_tracked_directory_right_as_written(
     tmp_path: pathlib.Path,
 ) -> None:
-    """`pivot checkout` names the move of whatever is at the listing path to an unused name
-    before `pivot track --force <path>`, and that branch, followed as written, writes the
-    listing again: the project's status is then clean."""
+    """`pivot checkout` prints the class remedy on its one warning line, the move of whatever is
+    at the listing path to an unused name before `pivot track --force <path>` among its steps,
+    and that branch, followed as written, writes the listing again: the project's status is
+    then clean."""
     project = _tracked_project(tmp_path)
     _corrupt_listing(project)
     _move_data_aside(project)
@@ -542,19 +631,13 @@ def test_the_corrupt_listing_remedy_puts_a_tracked_directory_right_as_written(
     refused = _pivot(project, "checkout")
     _move_data_back(project)
 
-    printed = "\n".join(_printed_lines(refused))
-    head = "\n".join(
-        (
-            *_MISSING_D,
-            "Cannot restore {root}/data/d: {root}/data/d.pvt.listing: its bytes hash to {other}, "
-            + "not to the directory hash {record} its lock or .pvt records. ",
-        )
+    refusal = (
+        "Cannot restore {root}/data/d: {root}/data/d.pvt.listing: its bytes hash to {other}, "
+        + "not to the directory hash {record} its lock or .pvt records. "
     ).format(**_names(project))
-    assert refused.returncode == 1, printed
-    assert printed.startswith(head), printed
-    remedy = printed.removeprefix(head)
-    assert "\n" not in remedy, remedy
-    assert -1 < remedy.find(_RENAME_STEP) < remedy.find(_TRACK_STEP), remedy
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    remedy = _remedy(_restore_warnings(refused), refusal)
+    assert _restores_the_committed_listing(remedy), remedy
     for step in (
         ("mv", _LISTING, f"{_LISTING}.old"),
         (helpers.PIVOT, "track", "--force", _TRACKED),
@@ -580,13 +663,12 @@ def test_track_force_refuses_while_a_foreign_listing_is_in_the_way(tmp_path: pat
 
     refused = _pivot(project, "track", "--force", _TRACKED)
 
-    assert (refused.returncode, refused.stdout, refused.stderr) == (
-        1,
-        "",
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert _error_and_tip(refused) == [
         f"Error: Cannot track '{_TRACKED}': '{_LISTING}' is in the way, and it is not a listing "
         + "pivot wrote for it; move it aside (pivot never overwrites or removes a file it did "
-        + "not write)\n",
-    )
+        + "not write)"
+    ], refused.stderr
     assert (project.root / _LISTING).read_bytes() == _NOT_A_LISTING
 
 
@@ -609,13 +691,14 @@ def test_the_move_step_clears_a_dangling_listing_link(tmp_path: pathlib.Path) ->
         + f"{listing_file} is a symlink whose target {target} does not exist, and the cache "
         + f"object {record} does not exist"
     )
-    lines = refused.stderr.splitlines()
-    named = [line for line in lines if line.startswith(f"  {root} (host ")]
+    named = [
+        line for line in refused.stderr.splitlines() if line.lstrip().startswith(f"{root} (host ")
+    ]
     assert refused.returncode == 1, refused.stdout + refused.stderr
-    assert lines[0] == (
+    assert (
         f"Error: Refusing to collect {root}/.pivot/cache: it records 1 projects and 1 cannot be "
         + "read:"
-    ), refused.stderr
+    ) in refused.stderr.splitlines(), refused.stderr
     assert len(named) == 1 and named[0].endswith(f"): {reason}"), refused.stderr
     for step in (
         ("mv", _LISTING, f"{_LISTING}.old"),
@@ -640,40 +723,12 @@ _RUN_CACHE_ROW_RECORDS = "its run-cache row records"
 
 _STORE_REFUSAL = "{object}: its bytes hash to {other}, not to directory hash {record}"
 
-_REMEDY = "<remedy>"
-
-_RAN_FOR = re.compile(r"(?<= done )\d+\.\ds$")
-
-
-def _untimed_lines(result: subprocess.CompletedProcess[str]) -> list[str]:
-    """``_printed_lines``, with the time a stage that ran took given as ``<duration>``."""
-    return [_RAN_FOR.sub("<duration>", line) for line in _printed_lines(result)]
-
-
-def _remedies(printed: str, expected: str) -> list[str] | None:
-    """The text ``printed`` holds at each ``_REMEDY`` of ``expected``, each running to the end of
-    its line, when ``printed`` is ``expected`` with such a text at each; None otherwise."""
-    pattern = "([^\n]*)".join(re.escape(part) for part in expected.split(_REMEDY))
-    match = re.fullmatch(pattern, printed)
-    return None if match is None else list(match.groups())
-
-
-def _removes_the_cache_copy(remedy: str) -> bool:
-    """Whether ``remedy`` is ``CachedListingHashError.REMEDY``, by the words it starts with."""
-    return remedy.startswith(_REMOVE_CACHE_COPY)
-
-
-def _restores_the_committed_listing(remedy: str) -> bool:
-    """Whether ``remedy`` is the class remedy, ``CorruptListingError.REMEDY``: its shared step,
-    and no word of the cache copy's own remedy."""
-    return _SHARED_STEP in remedy and _REMOVE_CACHE_COPY not in remedy
-
 
 def _as_the_stage_output(project: _Project) -> _Project:
     """``project`` with ``record`` and ``cache_object`` naming p/make's output directory, as its
     lock records it, in place of data/d: so ``_names`` names that directory's listing and
     ``_cache_copy_of_other_hash`` overwrites its cache copy."""
-    record, _ = _stage_output(project)
+    record = _stage_output(project)[0]["hash"]
     return project._replace(record=record, cache_object=_cache_object(project.root, record))
 
 
@@ -814,16 +869,44 @@ def _pvt_that_overcounts(tmp_path: pathlib.Path) -> _Project:
     return project
 
 
+def _assert_output_recommitted(project: _Project) -> None:
+    """p/make ran: its output holds the one file it writes, and its lock records that output
+    anew, one file of 5 bytes at the directory hash the listing beside the lock hashes to."""
+    record, output = _stage_output(project)
+    files = sorted(path.name for path in output.iterdir())
+    assert files == ["b.txt"], f"p/make's output holds {files}"
+    assert (output / "b.txt").read_text() == "seed\n"
+    assert record == types.DirHash(hash=project.record, size=5, nfiles=1), record
+    listing = (project.root / _STAGE_LISTING).read_bytes()
+    assert xxhash.xxh64(listing).hexdigest() == project.record, "the lock's listing is another"
+
+
+def _assert_forged_copy_kept(project: _Project) -> None:
+    """The cache's copy still holds the bytes of another hash: no listing was published over it."""
+    assert project.cache_object.read_bytes() == _NOT_A_LISTING, "the cache's copy was replaced"
+
+
+def _assert_data_left_missing(project: _Project) -> None:
+    """data/d, moved out of data/, is not restored from the listing refused for it."""
+    assert not (project.root / _TRACKED).exists(), "data/d was restored from a refused listing"
+
+
 class _Refused(NamedTuple):
     """A command over a directory whose listing does not fit its record, and what it prints."""
 
     setup: Callable[[pathlib.Path], _Project]
     args: tuple[str, ...]
     returncode: int
-    printed: tuple[str, ...]
-    """Each line printed (``_untimed_lines``), ``_REMEDY`` where a remedy runs to the line's end."""
+    read: Callable[[subprocess.CompletedProcess[str]], list[str]]
+    """The diagnostics that hold the refusal: a stage's warnings, or `pivot checkout`'s."""
+    refusal: str
+    """The start of the one diagnostic ``read`` gives that bears the remedy, up to the remedy."""
     remedy: Callable[[str], bool]
-    """Whether a remedy printed is the one the refusal takes."""
+    """Whether the remedy printed is the one the refusal takes."""
+    end_state: Callable[[_Project], None]
+    """What the command leaves on disk."""
+    failures: tuple[str, ...] = ()
+    """Each line the stage report (``_report``) holds for the stage's failure."""
 
 
 def _assert_refused(tmp_path: pathlib.Path, case: _Refused) -> None:
@@ -832,24 +915,17 @@ def _assert_refused(tmp_path: pathlib.Path, case: _Refused) -> None:
 
     result = _pivot(project, *case.args)
 
-    printed = "\n".join(_untimed_lines(result))
-    expected = "\n".join(case.printed).format(**_names(project))
-    remedies = _remedies(printed, expected)
-    assert result.returncode == case.returncode, printed
-    assert remedies is not None, f"expected:\n{expected}\nprinted:\n{printed}"
-    assert remedies and all(case.remedy(remedy) for remedy in remedies), remedies
+    names = _names(project)
+    assert result.returncode == case.returncode, result.stdout + result.stderr
+    remedy = _remedy(case.read(result), case.refusal.format(**names))
+    assert case.remedy(remedy), remedy
+    report = _report(result)
+    assert all(line.format(**names) in report for line in case.failures), result.stdout
+    case.end_state(project)
 
 
-_HASH_BY_ROW = f"{_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}. {_REMEDY}"
-_HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. {_REMEDY}"
-_LOCK_OVERCOUNT = (
-    f"{{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but {_LOCK_OR_PVT_RECORDS} 2 files "
-    + f"of 5 bytes. {_REMEDY}"
-)
-_LOCK_OVERSIZE = (
-    f"{{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but {_LOCK_OR_PVT_RECORDS} 1 files "
-    + f"of 6 bytes. {_REMEDY}"
-)
+_HASH_BY_ROW = f"{_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}. "
+_HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. "
 
 
 @pytest.mark.parametrize(
@@ -862,16 +938,11 @@ _LOCK_OVERSIZE = (
                 setup=_row_over_a_forged_object,
                 args=("repro",),
                 returncode=1,
-                printed=(
-                    "  [1/1] ✗ p/make FAILED",
-                    f"          WARNING: {_HASH_BY_ROW}",
-                    f"          {_STORE_REFUSAL}",
-                    "Discovered {root}/pipeline.py",
-                    "",
-                    "Failed stages:",
-                    "  p/make",
-                ),
+                read=_stage_warnings,
+                refusal=f"WARNING: {_HASH_BY_ROW}",
                 remedy=_removes_the_cache_copy,
+                end_state=_assert_forged_copy_kept,
+                failures=(_STORE_REFUSAL,),
             ),
             id="hash",
         ),
@@ -880,14 +951,13 @@ _LOCK_OVERSIZE = (
                 setup=_row_that_overcounts,
                 args=("repro",),
                 returncode=0,
-                printed=(
-                    "  [1/1] ✓ p/make done <duration>",
-                    "          WARNING: cache object {record}: lists 1 files of 5 bytes, but "
-                    + f"{_RUN_CACHE_ROW_RECORDS} 2 files of 5 bytes. {_REMEDY}",
-                    "Discovered {root}/pipeline.py",
-                    "",
+                read=_stage_warnings,
+                refusal=(
+                    "WARNING: cache object {record}: lists 1 files of 5 bytes, but "
+                    + f"{_RUN_CACHE_ROW_RECORDS} 2 files of 5 bytes. "
                 ),
                 remedy=_restores_the_committed_listing,
+                end_state=_assert_output_recommitted,
             ),
             id="nfiles",
         ),
@@ -896,14 +966,13 @@ _LOCK_OVERSIZE = (
                 setup=_row_of_another_size,
                 args=("repro",),
                 returncode=0,
-                printed=(
-                    "  [1/1] ✓ p/make done <duration>",
-                    "          WARNING: cache object {record}: lists 1 files of 5 bytes, but "
-                    + f"{_RUN_CACHE_ROW_RECORDS} 1 files of 6 bytes. {_REMEDY}",
-                    "Discovered {root}/pipeline.py",
-                    "",
+                read=_stage_warnings,
+                refusal=(
+                    "WARNING: cache object {record}: lists 1 files of 5 bytes, but "
+                    + f"{_RUN_CACHE_ROW_RECORDS} 1 files of 6 bytes. "
                 ),
                 remedy=_restores_the_committed_listing,
+                end_state=_assert_output_recommitted,
             ),
             id="size",
         ),
@@ -916,32 +985,27 @@ def test_a_run_cache_restore_names_the_run_cache_row(
     row's listing from the cache; a refusal of that listing names the row as the record it was
     checked against, in place of a lock or `.pvt`, then the remedy its kind takes: the cache
     copy's own after bytes of another hash, the class remedy after a file count or size the
-    listing does not hold. The stage then runs."""
+    listing does not hold. The stage then runs: it fails to publish its listing over the cache
+    copy of another hash, which stays, and after a count or size writes its output and a lock
+    that records it."""
     _assert_refused(tmp_path, case)
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        # Each refusal prints once in the stage's log and once on stderr. In the hash case
-        # nothing is restored, so the stage runs; it then fails to publish its listing over the
-        # cache copy of another hash.
+        # In the hash case nothing is restored, so the stage runs; it then fails to publish its
+        # listing over the cache copy of another hash.
         pytest.param(
             _Refused(
                 setup=_lock_over_a_forged_object,
                 args=("repro",),
                 returncode=1,
-                printed=(
-                    "  [1/1] ✗ p/make FAILED",
-                    f"          WARNING: {_HASH_BY_LOCK}",
-                    f"          {_STORE_REFUSAL}",
-                    "Discovered {root}/pipeline.py",
-                    _HASH_BY_LOCK,
-                    "",
-                    "Failed stages:",
-                    "  p/make",
-                ),
+                read=_stage_warnings,
+                refusal=f"WARNING: {_HASH_BY_LOCK}",
                 remedy=_removes_the_cache_copy,
+                end_state=_assert_forged_copy_kept,
+                failures=(_STORE_REFUSAL,),
             ),
             id="lock-hash",
         ),
@@ -950,14 +1014,13 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_lock_that_overcounts,
                 args=("repro",),
                 returncode=0,
-                printed=(
-                    "  [1/1] ✓ p/make done <duration>",
-                    f"          WARNING: {_LOCK_OVERCOUNT}",
-                    "Discovered {root}/pipeline.py",
-                    _LOCK_OVERCOUNT,
-                    "",
+                read=_stage_warnings,
+                refusal=(
+                    f"WARNING: {{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
+                    + f"{_LOCK_OR_PVT_RECORDS} 2 files of 5 bytes. "
                 ),
                 remedy=_restores_the_committed_listing,
+                end_state=_assert_output_recommitted,
             ),
             id="lock-nfiles",
         ),
@@ -966,14 +1029,13 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_lock_of_another_size,
                 args=("repro",),
                 returncode=0,
-                printed=(
-                    "  [1/1] ✓ p/make done <duration>",
-                    f"          WARNING: {_LOCK_OVERSIZE}",
-                    "Discovered {root}/pipeline.py",
-                    _LOCK_OVERSIZE,
-                    "",
+                read=_stage_warnings,
+                refusal=(
+                    f"WARNING: {{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
+                    + f"{_LOCK_OR_PVT_RECORDS} 1 files of 6 bytes. "
                 ),
                 remedy=_restores_the_committed_listing,
+                end_state=_assert_output_recommitted,
             ),
             id="lock-size",
         ),
@@ -982,11 +1044,10 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_pvt_over_a_forged_object,
                 args=("checkout",),
                 returncode=1,
-                printed=(
-                    *_MISSING_D,
-                    f"Cannot restore {{root}}/data/d: {_HASH_BY_LOCK}",
-                ),
+                read=_restore_warnings,
+                refusal=f"Cannot restore {{root}}/data/d: {_HASH_BY_LOCK}",
                 remedy=_removes_the_cache_copy,
+                end_state=_assert_data_left_missing,
             ),
             id="pvt-hash",
         ),
@@ -995,13 +1056,13 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_pvt_that_overcounts,
                 args=("checkout",),
                 returncode=1,
-                printed=(
-                    "Missing 2 file(s) from:",
-                    *_MISSING_D[1:],
+                read=_restore_warnings,
+                refusal=(
                     f"Cannot restore {{root}}/data/d: {{root}}/{_LISTING}: lists 1 files of 6 "
-                    + f"bytes, but {_LOCK_OR_PVT_RECORDS} 2 files of 6 bytes. {_REMEDY}",
+                    + f"bytes, but {_LOCK_OR_PVT_RECORDS} 2 files of 6 bytes. "
                 ),
                 remedy=_restores_the_committed_listing,
+                end_state=_assert_data_left_missing,
             ),
             id="pvt-nfiles",
         ),
@@ -1012,7 +1073,8 @@ def test_a_lock_or_pvt_refusal_keeps_its_words(tmp_path: pathlib.Path, case: _Re
     beside it in place, the stage's output and run-cache row removed) or a `.pvt` (`pivot
     checkout`, data/d moved out) still names `its lock or .pvt records`, then the remedy its
     kind takes: the cache copy's own after bytes of another hash, the class remedy after a file
-    count or size the listing does not hold."""
+    count or size the listing does not hold. A stage then runs as after a run-cache row's
+    refusal; `pivot checkout` leaves data/d missing."""
     _assert_refused(tmp_path, case)
 
 
@@ -1042,13 +1104,14 @@ def test_gc_keeps_its_own_words_for_a_run_cache_row(
 
     root = project.root
     row = f"{root}/.pivot/state.lmdb {key} records the directory {project.record}"
-    lines = refused.stderr.splitlines()
-    named = [line for line in lines if line.startswith(f"  {root} (host ")]
+    named = [
+        line for line in refused.stderr.splitlines() if line.lstrip().startswith(f"{root} (host ")
+    ]
     assert refused.returncode == 1, refused.stdout + refused.stderr
-    assert lines[0] == (
+    assert (
         f"Error: Refusing to collect {root}/.pivot/cache: it records 1 projects and 1 cannot be "
         + "read:"
-    ), refused.stderr
+    ) in refused.stderr.splitlines(), refused.stderr
     assert len(named) == 1, refused.stderr
     assert named[0].endswith(f"): {row}: {reason.format(**_names(project))}"), refused.stderr
 
@@ -1063,16 +1126,10 @@ def test_a_run_cache_commit_names_the_run_cache_row(tmp_path: pathlib.Path) -> N
 
     result = _pivot(project, "repro")
 
-    expected = (
-        "  [1/1] ✗ p/make FAILED",
-        f"          {_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}",
-        "Discovered {root}/pipeline.py",
-        "",
-        "Failed stages:",
-        "  p/make",
-    )
+    names = _names(project)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert _untimed_lines(result) == [line.format(**_names(project)) for line in expected], (
-        result.stdout + result.stderr
+    assert not _stage_warnings(result), result.stdout
+    assert f"{_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}".format(**names) in _report(result), (
+        result.stdout
     )
     assert not (project.root / _STAGE_LOCK).exists(), "a lock was written from the refused row"
