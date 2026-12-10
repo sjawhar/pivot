@@ -248,8 +248,7 @@ def start_after(action: Callable[[], object]) -> int:
 
 
 def _calls_before(handlers: Collection[logging.Handler], cutoff: int) -> bool:
-    """Whether one of the handlers has a counted call numbered below ``cutoff``; the caller holds
-    the count's lock."""
+    """Whether a handler has a counted call numbered below ``cutoff``; the count's lock is held."""
     return any(
         number < cutoff
         for handler in handlers
@@ -258,8 +257,7 @@ def _calls_before(handlers: Collection[logging.Handler], cutoff: int) -> bool:
 
 
 def wait_for_calls_before(handlers: Collection[logging.Handler], cutoff: int) -> None:
-    """Wait, holding no other lock, until none of the handlers has a counted call numbered below
-    ``cutoff``; calls that start later are not waited for."""
+    """Wait, holding no other lock, until no handler has a counted call below ``cutoff``."""
     with _calls_changed:
         while _calls_before(handlers, cutoff):
             _calls_changed.wait()
@@ -274,8 +272,7 @@ class _Queued(TypedDict):
     writer: _WriteCall | None  # A failed write marks it failed; its later marks are then dropped.
     text: str | None  # Escaped collected text, or None while it is prepared outside the lock.
     marks: tuple[_Mark, ...]  # Run once the text is written.
-    # The call whose collected text this is: a failed write marks it failed, as writer.
-    collection: _StreamCollector | None
+    collection: _StreamCollector | None  # Its collecting call: a failed write fails it, as writer.
 
 
 def _collected_text(parts: list[str]) -> str:
@@ -298,7 +295,7 @@ class _Writes:
     queued: collections.deque[_Queued]
     owner: int | None  # The ident of the thread that writes the queue, _HANDED_OVER, or None.
     present: dict[int, int]  # Per thread: calls that can take over before returning.
-    producers: set[int]  # Threads that queued since the queue was last empty.
+    producers: set[int]  # Threads that queued since drain last reached the last queued entry.
     restores: list[tuple[contextlib.ExitStack, BaseException | None]]
 
     def __init__(self, stream: TextIO) -> None:
@@ -311,12 +308,12 @@ class _Writes:
         self.restores = list[tuple[contextlib.ExitStack, BaseException | None]]()
 
     def idle(self) -> bool:
-        """Whether nothing is queued and no thread owns the writes."""
-        return self.owner is None and not self.queued
+        """Whether nothing is queued and no thread owns the writes, read under the lock."""
+        with self.lock:
+            return self.owner is None and not self.queued
 
     def queue(self, entry: _Queued, ident: int) -> bool:
-        """Queue ``entry``, under the lock; True when the writes had no owner, so that the
-        thread ``ident`` now owns them and is to drain them."""
+        """Queue ``entry`` under the lock; True when ``ident`` takes the unowned writes to drain."""
         self.queued.append(entry)
         self.producers.add(ident)
         if self.owner is not None:
@@ -341,8 +338,8 @@ class _Writes:
 
     def drain(self) -> bool:
         """Drain in order, handing over to present producers. Continue after errors, then raise
-        the first; failed entries leave their marks unrun. An interrupt finishes the queue first."""
-        ident = threading.get_ident()
+        the first; failed entries leave their marks unrun. On interruption, hand over to a
+        present producer or resume draining before propagating."""
         failure: BaseException | None = None
         wrote = handing = False
         try:
@@ -354,8 +351,8 @@ class _Writes:
                     if self.queued[0]["text"] is None:
                         self.owner = _HANDED_OVER  # Its preparer takes over once it is ready.
                         break
-                    entry = self.queued.popleft()
-                    if not self.queued:
+                    entry = self.queued[0]  # Queued until its write starts (_write_then_mark).
+                    if len(self.queued) == 1:
                         self.producers.clear()
                 handing = True
                 try:
@@ -364,7 +361,7 @@ class _Writes:
                     failure = error if failure is None else failure
         finally:
             with self.lock:
-                left = self.owner == ident  # Interrupted between two writes.
+                left = self.owner == threading.get_ident()  # Interrupted between two writes.
                 if left and (not self.queued or self._producer_present()):
                     self.owner = _HANDED_OVER if self.queued else None
                     left = False
@@ -377,7 +374,7 @@ class _Writes:
         return wrote
 
     def _producer_present(self) -> bool:
-        """Whether a present call queued since the queue was last empty; the lock is held."""
+        """Whether a present call is one of the producers; the lock is held."""
         return not self.present.keys().isdisjoint(self.producers)
 
     def restore(self) -> None:
@@ -425,20 +422,22 @@ class _Writes:
             self.restore()
 
     def _write_then_mark(self, entry: _Queued) -> bool:
-        """Write the entry's text, if any, then run its marks unless its writer or collection has
-        failed; return whether text was written. A failed write raises and marks both failed."""
-        writer, collection = entry["writer"], entry["collection"]
-        text = entry["text"]
+        """Pop the head entry, write any text, then run its marks unless its writer or collection
+        has failed; return whether text was written. A failed write raises and marks both failed."""
+        writer, collection, text = entry["writer"], entry["collection"], entry["text"]
         assert text is not None  # drain leaves reserved entries to their preparer.
         try:
+            with self.lock:
+                self.queued.popleft()  # drain peeked it: an interrupt before here leaves it queued.
             if text:
                 self.stream.write(text)
         except BaseException:
             with self.lock:
-                if writer is not None:
-                    writer["failed"] = True
-                if collection is not None:
-                    collection.final_failed = True
+                if not self.queued or self.queued[0] is not entry:  # Popped: its write started.
+                    if writer is not None:
+                        writer["failed"] = True
+                    if collection is not None:
+                        collection.final_failed = True
             raise
         with self.lock:
             failed = writer is not None and writer["failed"]
@@ -799,17 +798,17 @@ def _emit_collected(
     swap: contextlib.AbstractContextManager[None],
     call: Callable[[logging.LogRecord], object],
 ) -> None:
-    """Run emit or an own handle with collection, then apply the deferred-sink error rules.
-
-    The collector is installed inside the try that ends it. Its stand-in and counted-call slot
-    remain until the queue is idle. Sink errors go to handleError (RecursionError propagates);
-    an existing call error takes precedence over handleError errors. Restore errors propagate,
-    retaining the originating call error even when another thread restores.
-    """
+    """Run emit or an own handle with collection, then apply the deferred-sink error rules. The
+    collector is installed inside the try that ends it; its stand-in and counted-call slot remain
+    until the queue is idle. A sink error goes to handleError once an idle call's stand-in is back
+    (RecursionError propagates); a call error takes precedence over handleError errors. Restore
+    errors propagate, retaining the originating call error even when another thread restores."""
     call_error: BaseException | None = None
+    restore_error: BaseException | None = None
     with contextlib.ExitStack() as stand_in:
         stand_in.enter_context(counted_call(handler))
-        stand_in.enter_context(swap)
+        swapped = stand_in.enter_context(contextlib.ExitStack())
+        swapped.enter_context(swap)
         token: contextvars.Token[tuple[_StreamCollector, ...]] | None = None
         try:
             token = _active_collectors.set((*_active_collectors.get(), collector))
@@ -826,15 +825,19 @@ def _emit_collected(
                 except RecursionError:
                     raise
                 except Exception:
-                    if call_error is not None:
-                        with contextlib.suppress(Exception):
-                            handler.handleError(record)
-                    else:
+                    try:  # handleError sees the stream unless queued writes need the stand-in.
+                        if collector.writes.idle():
+                            swapped.close()
+                    except BaseException as raised:
+                        restore_error = raised  # Raised below, outside this handler.
+                    with contextlib.suppress(*(() if call_error is None else (Exception,))):
                         handler.handleError(record)
             finally:
                 origin = call_error if call_error is not None else sys.exception()
                 collector.writes.keep_stand_in(stand_in, origin)
                 collector.writes.restore()
+                if restore_error is not None:
+                    raise restore_error
 
 
 def _collect_call(
