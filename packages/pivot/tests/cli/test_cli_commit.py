@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import functools
 import json
+import os
 import pathlib
+import shutil
 import stat
 import time
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import anyio
 import pytest
@@ -17,9 +21,15 @@ from pivot import cli, compose, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
+from pivot.storage import store as store_mod
+from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import click.testing
+
+    from pivot.storage import listing, ownership
 
 
 # =============================================================================
@@ -196,6 +206,7 @@ def test_commit_errors_on_missing_output(
 
     assert result.exit_code == 1, f"Expected exit code 1, got: {result.exit_code}\n{result.output}"
     assert "Failed 1 stage(s)" in result.output
+    assert "output missing: test/process" in " ".join(result.output.split()), result.output
 
     # Verify no lock was written
     assert not _process_lock(mock_discovery).path.exists(), (
@@ -524,6 +535,452 @@ def test_commit_refuses_a_no_commit_run_of_a_directory_output_whose_input_change
         assert result.exit_code == 1, result.output
         assert _helper_refusal("demo/tree", "input.txt") in " ".join(result.output.split())
         assert _helper_lock_bytes(root, "tree") == lock_before
+
+
+def _helper_tree_output(root: pathlib.Path, modes: str = "symlink, hardlink, copy") -> pathlib.Path:
+    """demo/tree over the input "alpha", its output written by hand, with ``modes`` setting the
+    checkout order (``symlink`` first by default); return the output."""
+    (root / "pipeline.py").write_text(_TREE_PIPELINE)
+    (root / ".pivot" / "config.yaml").write_text(f"cache:\n  checkout_mode: [{modes}]\n")
+    raw = root / "data" / "raw" / "input.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("alpha")
+    out = root / "data" / "demo" / "tree"
+    out.mkdir(parents=True)
+    (out / "value.txt").write_text("ALPHA")
+    return out
+
+
+def _helper_member_object(root: pathlib.Path, member: pathlib.Path) -> pathlib.Path:
+    """The cache object that holds ``member``'s bytes in ``root``'s project cache."""
+    return cache.get_cache_path(
+        (root / ".pivot" / "cache" / "files").resolve(), cache.hash_file(member)[0]
+    )
+
+
+def _helper_commit_tree(runner: click.testing.CliRunner, root: pathlib.Path) -> pathlib.Path:
+    """``_helper_tree_output`` committed, which publishes and marks its tree and links the
+    output to it; return the tree."""
+    out = _helper_tree_output(root)
+    first = runner.invoke(cli.cli, ["commit"])
+    assert first.exit_code == 0, first.output
+    assert out.is_symlink(), "the first commit links the output to its published tree"
+    return out.resolve()
+
+
+def _helper_write_tree_output(root: pathlib.Path) -> pathlib.Path:
+    """demo/tree's output, in place of its link to the tree, written again as a directory that
+    holds the bytes its listing records; return the output."""
+    out = root / "data" / "demo" / "tree"
+    out.unlink()
+    out.mkdir()
+    (out / "value.txt").write_text("ALPHA")
+    return out
+
+
+@pytest.mark.parametrize(
+    "member_name",
+    [
+        pytest.param("value.txt", id="ordinary"),
+        pytest.param(".pivot_restore_lock_user", id="restore-lock-like"),
+    ],
+)
+def test_commit_reports_a_missing_member_of_a_directory_output(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    member_name: str,
+) -> None:
+    """A member removed before its copy into the cache fails the commit of its directory output,
+    whose directory stays on disk: the commit reports the output missing, naming the member that
+    is gone, and writes no lock. A user's member named like a restore lock is named the same
+    way, never taken for a staging file."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root)
+        member = (out / "value.txt").rename(out / member_name)
+        removed = helpers.remove_before(monkeypatch, cache, "copy_to_cache", member)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [member], "the member was not removed at its copy"
+        assert out.is_dir(), "the directory itself remains on disk"
+        output = " ".join(result.output.split())
+        assert "output missing: demo/tree" in output, result.output
+        assert f"output missing: demo/tree ({member} is gone) — skipping" in output, result.output
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_reports_an_output_whose_parent_disappears_between_commit_phases(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkout cannot place its link when the output's parent directory is gone."""
+    _register_process(mock_discovery)
+    output = mock_discovery.root / _OUTPUT_REL
+    output.parent.mkdir(parents=True)
+    output.write_text("done")
+    finish_commit = store_mod.WorkspaceStore.finish_commit
+
+    def remove_parent_then_finish(
+        self: store_mod.WorkspaceStore,
+        ref: types.ArtifactRef,
+        path: pathlib.Path,
+        hashed: types.FileHash | listing.HashedDirectory,
+        *,
+        state_dir: pathlib.Path | None = None,
+        claims: ownership.StageClaims | None = None,
+        written: ownership.StageMembers | None = None,
+    ) -> types.HashInfo:
+        shutil.rmtree(output.parent)
+        return finish_commit(
+            self, ref, path, hashed, state_dir=state_dir, claims=claims, written=written
+        )
+
+    monkeypatch.setattr(store_mod.WorkspaceStore, "finish_commit", remove_parent_then_finish)
+
+    result = runner.invoke(cli.cli, ["commit", "test/process"])
+
+    assert result.exit_code == 1, result.output
+    assert not output.parent.exists(), "the parent directory was not removed"
+    assert "output missing: test/process" in " ".join(result.output.split()), result.output
+    assert not _process_lock(mock_discovery).path.exists()
+
+
+def test_commit_names_the_fifo_it_refuses_in_a_directory_output_whose_tree_exists(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes its whole tree. The output is
+    then written again with the same file and a FIFO, which its listing leaves out, so its tree
+    exists: the commit refuses before it removes the output, and its message names the FIFO and
+    its kind, which is the one thing the user must remove. The output stays a directory holding
+    its FIFO, and the lock is not written again."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_commit_tree(runner, root)
+        out = _helper_write_tree_output(root)
+        os.mkfifo(out / "pipe")
+        lock_before = _helper_lock_bytes(root, "tree")
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert f"Is a FIFO, not a regular file: {out / 'pipe'}" in " ".join(
+            result.output.split()
+        ), result.output
+        assert not out.is_symlink()
+        assert (out / "pipe").is_fifo()
+        assert _helper_lock_bytes(root, "tree") == lock_before
+
+
+def test_commit_names_the_link_error_that_fails_a_tree_publish(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes its whole tree, and the link
+    of value.txt to its cache object fails with ENOSPC, an errno outside the set that makes a
+    private copy: the commit fails, and its message names that error and the object, where the
+    user must clear it. No tree is published and no lock is written."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root)
+        cache_object = _helper_member_object(root, out / "value.txt")
+        helpers.refuse_links_to(monkeypatch, cache_object, errno.ENOSPC)
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        assert result.exit_code == 1, result.output
+        output = " ".join(result.output.split())
+        assert os.strerror(errno.ENOSPC) in output, result.output
+        assert str(cache_object) in output, result.output
+        assert not out.is_symlink()
+        trees = root / ".pivot" / "cache" / "trees"
+        assert [p for p in trees.glob("*/*") if cache.is_valid_hash(p.parent.name + p.name)] == []
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_names_the_object_gone_at_a_tree_repairs_link(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes and marks its tree. The tree
+    then loses its mark and its member value.txt, and the output is written again: the commit's
+    repair finds value.txt's cache object, which is removed outside Pivot before its link. The
+    output is on disk, so the commit fails naming that error and the object, never a missing
+    output."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        tree = _helper_commit_tree(runner, root)
+        cache_object = _helper_member_object(root, tree / "value.txt")
+        cache._tree_layout_marker(tree).unlink()
+        with helpers.writable_directory(tree):
+            (tree / "value.txt").unlink()
+        _helper_write_tree_output(root)
+        helpers.remove_before(monkeypatch, os, "link", cache_object)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        output = " ".join(result.output.split())
+        assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
+        assert "output missing" not in output, result.output
+
+
+def test_commit_names_the_object_gone_at_a_directory_members_hardlink(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``hardlink`` first, `pivot commit` of demo/tree publishes value.txt's cache object,
+    then links the member to it through a staging name inside the output; the object is removed
+    outside Pivot before that link. The output and its member are on disk, so the commit fails
+    naming that error and the object, never a missing output, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        member = out / "value.txt"
+        cache_object = _helper_member_object(root, member)
+        removed = helpers.remove_before(monkeypatch, os, "link", cache_object)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [cache_object], "the object was not removed at the member's link"
+        output = " ".join(result.output.split())
+        assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
+        assert "output missing" not in output, result.output
+        assert member.read_text() == "ALPHA", "the output and its member stay on disk"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_names_the_staging_source_gone_at_a_directory_members_rename(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hardlink-first commit loses its staged source just before the real rename over a
+    directory member. The output and member remain, so the failure names the staging source
+    and member with the OS error, never a missing output, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        member = out / "value.txt"
+        cache_object = _helper_member_object(root, member)
+        staging = cache.restore_staging_path(member)
+        removed = helpers.remove_before(monkeypatch, pathlib.Path, "replace", staging)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [staging], "the staging source was not removed at its rename"
+        output = " ".join(result.output.split())
+        error = f"{os.strerror(errno.ENOENT)}: {staging} -> {member}"
+        assert f"cannot commit output demo/tree: {error} — skipping" in output, result.output
+        assert "output missing" not in output, result.output
+        assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
+        assert member.read_bytes() == b"ALPHA", "the member keeps its bytes"
+        assert cache_object.read_bytes() == b"ALPHA", "the cache object keeps its bytes"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_names_the_staging_file_gone_before_a_directory_members_stat(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A staged hard link lost before its stat is not a missing output or member."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        member = out / "value.txt"
+        cache_object = _helper_member_object(root, member)
+        staging = cache.restore_staging_path(member)
+        removed = helpers.remove_before(monkeypatch, cache, "_fstat_staged", staging)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [staging], "the staged hard link was not removed before its stat"
+        output = " ".join(result.output.split())
+        error = f"{os.strerror(errno.ENOENT)}: {staging}"
+        assert f"cannot commit output demo/tree: {error} — skipping" in output, result.output
+        assert "output missing" not in output, result.output
+        assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
+        assert member.read_bytes() == b"ALPHA", "the member keeps its bytes"
+        assert cache_object.read_bytes() == b"ALPHA", "the cache object keeps its bytes"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_names_the_object_gone_at_a_directory_members_symlink_fallback(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``hardlink`` first, `pivot commit` of demo/tree publishes value.txt's cache object,
+    then links the member to it through a staging name inside the output. The hard link is
+    refused with EXDEV, so the member falls back to a symlink, and the object is removed outside
+    Pivot before it: the symlink is made all the same and cannot be followed. The output and its
+    member are on disk, so the commit fails naming that error and the object, never a missing
+    output, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, symlink, copy")
+        member = out / "value.txt"
+        cache_object = _helper_member_object(root, member)
+        helpers.refuse_links_to(monkeypatch, cache_object, errno.EXDEV)
+        removed = helpers.remove_before(monkeypatch, os, "symlink", cache_object)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert removed == [cache_object], "the object was not removed at the member's symlink"
+        output = " ".join(result.output.split())
+        assert f"{os.strerror(errno.ENOENT)}: {cache_object}" in output, result.output
+        assert "output missing" not in output, result.output
+        assert member.read_text() == "ALPHA", "the output and its member stay on disk"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_reports_output_missing_when_a_members_directory_vanishes_at_its_hardlink(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``hardlink`` first, `pivot commit` of demo/tree publishes sub/value.txt's cache
+    object, then links the member to it through a staging name in sub, which is removed before
+    that link: the link fails naming the object, which is there, and the staging name, whose
+    directory is gone. The output's directory is on disk, so the commit reports the output
+    missing, naming sub as the directory that is gone, never the object, and writes no lock."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        sub = out / "sub"
+        sub.mkdir()
+        member = (out / "value.txt").rename(sub / "value.txt")
+        cache_object = _helper_member_object(root, member)
+        real_link = os.link
+
+        def remove_sub_then_link(source: str, dest: str, **kwargs: Any) -> None:
+            if pathlib.Path(source) == cache_object and sub.exists():
+                shutil.rmtree(sub)
+            real_link(source, dest, **kwargs)
+
+        monkeypatch.setattr(os, "link", remove_sub_then_link)
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert not sub.exists(), "sub was not removed at its member's link"
+        assert out.is_dir(), "the output's directory stays on disk"
+        assert cache_object.exists(), "the object the link names is there"
+        output = " ".join(result.output.split())
+        assert "output missing: demo/tree" in output, result.output
+        assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def _helper_remove_directory_then_stat(
+    directory: pathlib.Path,
+    staging: pathlib.Path,
+    real_stat: Callable[[pathlib.Path], os.stat_result],
+    path: pathlib.Path,
+) -> os.stat_result:
+    if path == staging:
+        assert path.is_file(), "the hard link must be staged before its directory is removed"
+        shutil.rmtree(directory)
+    return real_stat(path)
+
+
+def test_commit_reports_output_missing_when_a_members_directory_vanishes_before_its_stat(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member's directory lost after its staged hard link is missing, not the staging name."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        out = _helper_tree_output(root, "hardlink, copy")
+        sub = out / "sub"
+        sub.mkdir()
+        member = (out / "value.txt").rename(sub / "value.txt")
+        standing = out / "standing.txt"
+        standing.write_bytes(b"kept")
+        cache_object = _helper_member_object(root, member)
+        staging = cache.restore_staging_path(member)
+        monkeypatch.setattr(
+            cache,
+            "_fstat_staged",
+            functools.partial(
+                _helper_remove_directory_then_stat, sub, staging, cache._fstat_staged
+            ),
+        )
+
+        result = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert result.exit_code == 1, result.output
+        assert not sub.exists(), "sub was not removed before its staged member's stat"
+        output = " ".join(result.output.split())
+        assert f"output missing: demo/tree ({sub} is gone) — skipping" in output, result.output
+        assert ".pivot_restore_" not in output, result.output
+        assert out.is_dir() and not out.is_symlink(), "the output stays a directory on disk"
+        assert standing.read_bytes() == b"kept", "the surviving member keeps its bytes"
+        assert cache_object.read_bytes() == b"ALPHA", "the removed member's cache bytes remain"
+        assert _helper_lock_bytes(root, "tree") is None
+
+
+def test_commit_refused_at_a_tree_it_cannot_repair_gives_the_commands_that_remove_it(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes and marks its tree. The
+    tree then loses its mark and its member value.txt, whose cache object then holds other bytes
+    of the same size (changed in place outside Pivot), and the output is written again with the
+    bytes its listing records: the commit's repair cannot make the tree whole, so the commit
+    fails, naming the tree, saying to remove it and giving the three commands that do, and
+    leaves the output as written and the lock as it was. Each command exits 0; the next commit
+    then links the output to the tree it publishes again, and the object keeps its bytes."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        tree = _helper_commit_tree(runner, root)
+        cache_object = _helper_member_object(root, tree / "value.txt")
+        cache._tree_layout_marker(tree).unlink()
+        with helpers.writable_directory(tree):
+            (tree / "value.txt").unlink()
+        cache_object.chmod(0o644)
+        cache_object.write_text("OMEGA")
+        cache_object.chmod(0o444)
+        out = _helper_write_tree_output(root)
+        lock_before = _helper_lock_bytes(root, "tree")
+
+        refused = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert refused.exit_code == 1, refused.output
+        refusal = " ".join(refused.output.split())
+        assert str(tree) in refusal, refused.output
+        assert "remove the tree" in refusal, refused.output
+        assert not out.is_symlink()
+        assert (out / "value.txt").read_text() == "ALPHA"
+        assert _helper_lock_bytes(root, "tree") == lock_before
+        helpers.run_refusal_commands(refused.output, tree)
+        assert cache_object.read_text() == "OMEGA"
+
+        again = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert again.exit_code == 0, again.output
+        assert out.resolve() == tree
+        assert (out / "value.txt").read_text() == "ALPHA"
+        assert cache_object.read_text() == "OMEGA"
+
+
+def test_commit_refused_at_a_tree_marked_for_another_listing_gives_the_commands_that_remove_it(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """With ``symlink`` first, `pivot commit` of demo/tree publishes its tree and marks it with
+    its listing's bytes. The marker then holds another listing's bytes, as a listing whose hash
+    is the same leaves it, and the output is written again: the commit fails, naming the tree,
+    saying it is marked for another listing and giving the three commands that remove the tree
+    and its marker, and leaves the output as written and the lock as it was. Each command exits
+    0; the next commit then links the output to the tree it publishes again, marked with the
+    output's own listing's bytes."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        tree = _helper_commit_tree(runner, root)
+        marker = cache._tree_layout_marker(tree)
+        own = marker.read_bytes()
+        helpers.mark_for_another_listing(tree)
+        out = _helper_write_tree_output(root)
+        lock_before = _helper_lock_bytes(root, "tree")
+
+        refused = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert refused.exit_code == 1, refused.output
+        refusal = " ".join(refused.output.split())
+        assert str(tree) in refusal, refused.output
+        assert "marked for another listing" in refusal, refused.output
+        assert not out.is_symlink()
+        assert _helper_lock_bytes(root, "tree") == lock_before
+        helpers.run_refusal_commands(refused.output, tree)
+
+        again = runner.invoke(cli.cli, ["commit", "demo/tree"])
+
+        assert again.exit_code == 0, again.output
+        assert out.resolve() == tree
+        assert marker.read_bytes() == own
 
 
 _CHAIN_PIPELINE = """\
