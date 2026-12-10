@@ -435,15 +435,9 @@ def deep_merge(
     the line where ``override``'s top-level value that holds them starts
     (``config_files.value_line``), and so are top-level keys of both too deep to compare, at the
     line where ``override`` starts; with no file the error goes on."""
-    try:
+    # `_merged` refuses a nested merge's overflow itself; this one is of the top-level keys
+    with config_files.refusing_too_deep(source, config_files.value_line(override)):
         return _merged(base, override, dict[tuple[int, int], dict[str, Any]](), source)
-    except RecursionError:
-        # `_merged` refuses a nested merge's overflow itself; this one is of the top-level keys
-        if source is None:
-            raise
-        raise config_files.unbuildable_value_error(
-            source, config_files.value_line(override)
-        ) from None
 
 
 def _merged(
@@ -464,15 +458,11 @@ def _merged(
             nested_override = cast("dict[str, Any]", val)
             pair = (id(nested_base), id(nested_override))
             if pair not in merged:
-                try:
+                # Only the top-level call has the file, where the stack has unwound to word it
+                with config_files.refusing_too_deep(
+                    source, config_files.value_line(nested_override)
+                ):
                     merged[pair] = _merged(nested_base, nested_override, merged, None)
-                except RecursionError:
-                    # Only the top-level call has the file, where the stack has unwound to word it
-                    if source is None:
-                        raise
-                    raise config_files.unbuildable_value_error(
-                        source, config_files.value_line(nested_override)
-                    ) from None
             result[key] = merged[pair]
         else:
             result[key] = val
@@ -715,13 +705,9 @@ def _kept_entries(
                 continue
             held = cast("dict[object, object]", mapping)
             # Assigning a key the merged mapping holds keeps its place, as the merge's does
-            try:
+            with config_files.refusing_too_deep(file.path, config_files.value_line(held)):
                 for key, value in held.items():
                     merged[key] = (value, source)
-            except RecursionError:
-                raise config_files.unbuildable_value_error(
-                    file.path, config_files.value_line(held)
-                ) from None
         named = dict[str, tuple[object, models.ConfigSource]]()
         for key, entry in merged.items():
             name = models.entry_name(field, key)

@@ -1168,7 +1168,8 @@ failed starts (an alias's value starts at its anchor). A mapping key that aliase
 1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each `i` up to
 1,000) fails with these words each `config list` that shows it, with `--local` or `--global`,
 plain or `--json`; `<n>` is the line where the value of the top-level key that holds it starts,
-or any line of the file for a key that is itself a top-level key. The merged `config list`, plain
+or, for a key that is itself a top-level key, the line where its value starts (line 1 for a value
+that is neither a mapping nor a list). The merged `config list`, plain
 or `--json`, and the commands that check the merged configuration with the config model, such as
 `status` and `remote list`, fail so too where the config model reads such a key (under
 `resources`), naming the file that sets it, and where the merge compares such keys of the two

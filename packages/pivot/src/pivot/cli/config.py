@@ -1,5 +1,4 @@
 import collections.abc
-import contextlib
 import pathlib
 from typing import Any, cast
 
@@ -14,6 +13,10 @@ from pivot.remote import config as remote_config
 
 # The key path of `core.state_dir` in a config file.
 _STATE_DIR_PATH = ("core", "state_dir")
+
+# A mapping entry as `_json_text_entry` gives it: (the key's text, whether the key is a text key
+# equal to its text, the key, the value)
+type _JsonTextEntry = tuple[str, bool, object, Any]
 
 
 def _format_value(value: Any) -> str:
@@ -59,7 +62,7 @@ def _json_key_text(key: object) -> str:
     return display.redact_config_key(text)
 
 
-def _json_text_entry(key: object, value: Any) -> tuple[str, bool, object, Any]:
+def _json_text_entry(key: object, value: Any) -> _JsonTextEntry:
     """An entry of a mapping as ``_json_written_entries`` numbers it: (the key's
     ``_json_key_text``, whether the key is a text key equal to its text, the key, the value)."""
     text = _json_key_text(key)
@@ -72,9 +75,7 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     return _json_written_entries([_json_text_entry(key, value) for key, value in mapping.items()])
 
 
-def _json_written_entries(
-    texts: list[tuple[str, bool, object, Any]],
-) -> list[tuple[str, object, Any]]:
+def _json_written_entries(texts: list[_JsonTextEntry]) -> list[tuple[str, object, Any]]:
     """Each entry of a mapping, as ``_json_text_entry`` gives it, in order, as (the key JSON
     writes, the key, the value).
 
@@ -146,29 +147,12 @@ def _keys_as_text(
         if file is None:
             item = _keys_as_text(item, copies, lines)
         else:
-            with _refusing_too_deep(file, config_files.value_line(item)):
+            with config_files.refusing_too_deep(file, config_files.value_line(item)):
                 item = _keys_as_text(item, copies, lines)
         read[str(key) if as_text else key] = item
     copies[id(original)] = read
     lines[id(read)] = config_files.value_line(original)
     return read
-
-
-@contextlib.contextmanager
-def _refusing_too_deep(file: pathlib.Path | None, line: int) -> collections.abc.Generator[None]:
-    """Refuse a walk in the block that passes Python's recursion limit, of a value of the config
-    file ``file`` that starts at ``line`` or of a key of the entry whose value starts there, in
-    the words ``config_files.parse_yaml`` refuses a value it cannot build with
-    (``config_files.unbuildable_value_error``): each walk that shows or writes a value or a key
-    takes a frame for each level, and lists or keys that aliases nest about 1,000 levels deep
-    pass the limit. With no file (a value of the validated model, which holds none that deep)
-    the error goes on."""
-    try:
-        yield
-    except RecursionError:
-        if file is None:
-            raise
-        raise config_files.unbuildable_value_error(file, line) from None
 
 
 def _merged_value_file(source: config.ConfigSource) -> pathlib.Path | None:
@@ -348,13 +332,13 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # Encode each top-level entry alone: its key's text, the value conversion and the JSON
         # encoder walk it, and each can pass Python's recursion limit. Keep the line of that
         # entry's value for each failure, then join the entries without walking them again.
-        texts = list[tuple[str, bool, object, Any]]()
+        texts = list[_JsonTextEntry]()
         for key, value in data.items():
-            with _refusing_too_deep(file, lines.get(id(value), 1)):
+            with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
                 texts.append(_json_text_entry(key, value))
         shown = list[str]()
         for written, key, value in _json_written_entries(texts):
-            with _refusing_too_deep(file, lines.get(id(value), 1)):
+            with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
                 converted = (
                     _redact_remotes(value, raw_listing=files is None)
                     if config_files.key_text(key) == "remotes"
@@ -366,15 +350,14 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         click.echo("{\n" + ",\n".join(shown) + "\n}" if shown else "{}")
         return
 
-    # Each row as (the key text it shows, its key path, its value, the line where its top-level
-    # entry's value starts): the entry's flattening and the rendering of each of its key paths
-    # walk it, and either can pass Python's recursion limit, refused at that line.
-    flat = list[tuple[str, tuple[Any, ...], Any, int]]()
+    # Each row as (the key text it shows, its key path, its value): the flattening of a top-level
+    # entry and the rendering of each of its key paths walk it, and either can pass Python's
+    # recursion limit, refused at the line where that entry's value starts.
+    flat = list[tuple[str, tuple[Any, ...], Any]]()
     for key, value in data.items():
-        line = lines.get(id(value), 1)
-        with _refusing_too_deep(file, line):
+        with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
             flat += [
-                (_render_key(path), path, item, line)
+                (_render_key(path), path, item)
                 for path, item in _flatten_config({key: value}).items()
             ]
 
@@ -392,14 +375,14 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # whatever that value's type, is ignored: a mapping there flattens to several rows.
     global_state_dir_ignored = (
         use_global
-        and any(_starts_at_state_dir(path) for _, path, _, _ in flat)
+        and any(_starts_at_state_dir(path) for _, path, _ in flat)
         and state_dir_mod.report_ignored_global_state_dir()
     )
     # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
     # rows that show one text keep their file order (the sort is stable). Each is written before
     # any is printed, so a key or value too deep to show leaves no row printed.
     rows = list[str]()
-    for key, path, value, line in sorted(flat, key=lambda row: row[0]):
+    for key, path, value in sorted(flat, key=lambda row: row[0]):
         if key == "remotes" and isinstance(value, dict):
             # YAML can read a remote's key as an integer, a boolean, null, a date or a complex key;
             # the row renders it as text, as `_render_key` renders every other segment, and the
@@ -413,7 +396,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     _, source = config.get_path_value(("remotes", cast("str", remote_name)), files)
                 else:
                     source = scope_source
-                with _refusing_too_deep(file, line):
+                with config_files.refusing_too_deep(file, lines.get(id(remotes_dict), 1)):
                     name = display.redact_remote_name(
                         remote_name, position=position if files is None else None
                     )
@@ -434,7 +417,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
-            with _refusing_too_deep(
+            with config_files.refusing_too_deep(
                 value_file, lines.get(id(value), config_files.value_line(value))
             ):
                 shown_value = _format_value(value)
@@ -526,7 +509,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
     elif key == "default_remote":
         value = _redact_default_remote(value)
 
-    with _refusing_too_deep(file, line):
+    with config_files.refusing_too_deep(file, line):
         if output_json:
             text = display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
         else:

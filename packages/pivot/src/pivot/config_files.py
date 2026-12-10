@@ -532,6 +532,22 @@ def unbuildable_value_error(source: object, line: int) -> exceptions.ConfigError
     return exceptions.ConfigError(f"Invalid YAML in {source}: {_BuildError(line)}")
 
 
+@contextlib.contextmanager
+def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
+    """Refuse a walk in the block that passes Python's recursion limit, of a value of the config
+    file ``file`` that starts at ``line`` or of a key of the entry whose value starts there, in
+    the words ``parse_yaml`` refuses a value it cannot build with (``unbuildable_value_error``):
+    each walk that shows, writes, merges or compares a value or a key takes a frame for each
+    level, and lists or keys that aliases nest about 1,000 levels deep pass the limit. With no
+    file to name the error goes on, for the caller to refuse or let through."""
+    try:
+        yield
+    except RecursionError:
+        if file is None:
+            raise
+        raise unbuildable_value_error(file, line) from None
+
+
 def value_line(value: object, *, fallback: object = None) -> int:
     """The line from 1 where ``value`` starts, or ``fallback`` when the value has no record.
 

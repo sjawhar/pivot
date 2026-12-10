@@ -1052,7 +1052,6 @@ def test_every_config_reader_refuses_a_mapping_or_list_that_holds_itself(
     assert path.read_bytes() == raw_config, "Inspection rewrote config"
 
 
-@pytest.mark.parametrize("reader", ["scoped-config-list", "merged-config-list", "status"])
 @pytest.mark.parametrize("scope", ["local", "global"])
 @pytest.mark.parametrize(
     ("raw_config", "exit_status", "words"),
@@ -1072,7 +1071,6 @@ def test_every_config_reader_refuses_a_mapping_or_list_that_holds_itself(
 )
 def test_an_anchor_name_shows_escaped_once_in_every_reader(
     tmp_path: pathlib.Path,
-    reader: str,
     scope: str,
     raw_config: str,
     exit_status: int,
@@ -1090,10 +1088,12 @@ def test_an_anchor_name_shows_escaped_once_in_every_reader(
     text = raw_config.format(name=name).encode()
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: text})
 
-    proc = helpers.run_pivot(root, home, *config_file_cases.config_readers(scope)[reader])
+    commands = config_file_cases.config_readers(scope)
+    for reader in ("scoped-config-list", "merged-config-list", "status"):
+        proc = helpers.run_pivot(root, home, *commands[reader])
 
-    output = proc.stdout + proc.stderr
-    assert proc.returncode == exit_status, output
-    assert proc.stderr.count(f"{words} {shown}") == 1, proc.stderr
-    assert [part for part in absent if part in output] == [], output
-    assert paths[scope].read_bytes() == text, "The read rewrote config"
+        output = proc.stdout + proc.stderr
+        assert proc.returncode == exit_status, f"{reader}: {output}"
+        assert proc.stderr.count(f"{words} {shown}") == 1, f"{reader}: {proc.stderr}"
+        assert [part for part in absent if part in output] == [], f"{reader}: {output}"
+        assert paths[scope].read_bytes() == text, f"{reader}: the read rewrote config"

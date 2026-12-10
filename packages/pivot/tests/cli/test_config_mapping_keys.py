@@ -6,6 +6,7 @@ import itertools
 import json
 import re
 import subprocess
+import textwrap
 import traceback
 from typing import TYPE_CHECKING, Any, cast
 
@@ -145,9 +146,7 @@ def _p3(text: str) -> str:
 
 def _chain_under(key: str, n: int) -> str:
     """Row 1's chain of ``n`` levels as the value of the top-level key ``key``: `k0` on line 2."""
-    return f"{key}:\n  k0: &k0 {{flag: true}}\n" + "".join(
-        f"  k{i}: &k{i} {{? *k{i - 1} : 1}}\n" for i in range(1, n + 1)
-    )
+    return f"{key}:\n" + textwrap.indent(_row1(n), "  ")
 
 
 def _row14(layout: str, n: int) -> dict[str, str]:
@@ -166,6 +165,12 @@ def _row14(layout: str, n: int) -> dict[str, str]:
             return {"local": _chain_under("x", n)}
         case "d":
             return {"local": _chain_under("x", n) + deep_top_level_key}
+        case "d-list":
+            # (d) with the chain's anchors as the items of a list under `x:`: a listing walks a
+            # list's items only after it renders every top-level key, so it meets the top-level
+            # deep key first
+            items = "".join(f"- &k{i} {{? *k{i - 1} : 1}}\n" for i in range(1, n + 1))
+            return {"local": "x:\n- &k0 {flag: true}\n" + items + deep_top_level_key}
         case "e":
             return {"local": _row1(n), "global": _row1(n)}
         case "g":
@@ -326,43 +331,26 @@ _LIBRARY_READERS: dict[str, collections.abc.Callable[[pathlib.Path], object]] = 
     "completion": _helper_completed_config_keys,
     "state-dir-is-configured": _helper_state_dir_is_configured,
 }
-# Every reader of the inventory: the library's, the commands', and `pivot import <source>
-# some/path` of a source repository whose `.pivot/config.yaml` is the file (`source`)
-_READERS = (*_LIBRARY_READERS, *_cli_readers("local"), "pivot-import")
+# Every reader of the inventory: the library's and the commands'. `pivot import <source>
+# some/path` reads the config of a source repository, not of the project, and has cases of its own
+_READERS = (*_LIBRARY_READERS, *_cli_readers("local"))
 # The readers that write a config file
 _WRITERS = ("config-set", "config-unset", "add-remote", "remove-remote")
 # The readers of the project file alone: `parse_yaml` of its text (the same text in the global
 # file parses the same) and `state_dir_is_configured`
 _PROJECT_FILE_READERS = ("parse-yaml", "state-dir-is-configured")
-# The readers whose run is the same whichever file holds the keys: the merged readers, the
-# remote calls of the project file, and completion, which reads both files
-_SCOPE_FREE_READERS = (
-    "merged-config-get",
-    "merged-config-get-json",
-    "merged-config-get-resources",
-    "merged-config-get-resources-json",
-    "merged-config-list",
-    "merged-config-list-json",
-    "status",
-    "remote-list",
-    "add-remote",
-    "remove-remote",
-    "completion",
-)
 
 
 def _scope_readers(scope: str) -> tuple[str, ...]:
-    """The readers of the inventory that read the config file of ``scope``: every reader but
-    `pivot import` for the project file, and those but the project file's own for the global
-    file. `pivot import` reads the file of the scope `source` alone."""
-    readers = tuple(reader for reader in _READERS if reader != "pivot-import")
+    """The readers of the inventory that read the config file of ``scope``: every reader for the
+    project file, and every reader but the project file's own for the global file."""
     match scope:
         case "local":
-            return readers
+            return _READERS
         case "global":
-            return tuple(reader for reader in readers if reader not in _PROJECT_FILE_READERS)
+            return tuple(reader for reader in _READERS if reader not in _PROJECT_FILE_READERS)
         case _:
-            return ("pivot-import",)
+            raise ValueError(scope)
 
 
 def _helper_write_files(
@@ -1224,6 +1212,7 @@ _BASE_ROW14_N2_GETS: dict[str, dict[tuple[str, str], _Outcome]] = {
     },
     "c": {},
     "d": {},
+    "d-list": {},
     "e": {},
     "g": {},
     "h": {
@@ -1619,8 +1608,8 @@ def _base_output_params() -> list[Any]:
 # those whose deep keys stand under one top-level key, so the scoped listing names line 2, where
 # that key's value starts
 _DEPTH = 1000
-_ROW14_LAYOUTS = ("a", "a-prime", "b", "c", "d", "e", "g", "h", "i", "j1", "j2")
-_ROW14_LISTED = ("a", "a-prime", "b", "c", "d", "e", "g")
+_ROW14_LAYOUTS = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g", "h", "i", "j1", "j2")
+_ROW14_LISTED = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g")
 _ROW14_MERGED = ("a", "a-prime", "b", "e", "h", "i", "j1", "j2")
 _ROW14_AT_LINE_2 = ("c", "g")
 _MERGED_LISTINGS = ("merged-config-list", "merged-config-list-json")
@@ -1676,7 +1665,7 @@ def _row14_cases() -> list[tuple[str, dict[str, str], str, str, tuple[_Outcome, 
                 normal = gets.get((scope, reader), _BASE_SHARED[scope][reader])
                 cases.append((layout, files, reader, scope, (normal,), any_line))
         if layout in _ROW14_MERGED:
-            for reader in (*_MERGED_LISTINGS, "status", "remote-list"):
+            for reader in _MODEL_READERS:
                 cases.append((layout, files, reader, first, *_row14_merged(layout, files, reader)))
         for reader in ("merged-config-get", "merged-config-get-resources"):
             if (layout, reader) == _ROW14_GET_AT_FIELD:
@@ -1703,7 +1692,7 @@ def _r4_params() -> list[Any]:
         for scope in files:
             for reader in _scope_readers(scope):
                 if (layout, reader, scope) in asserted or (
-                    reader in _SCOPE_FREE_READERS and scope != first
+                    reader in _BASE_SCOPE_FREE and scope != first
                 ):
                     continue
                 read = _with_origin(layout, files) if reader == "remove-remote" else files
@@ -2064,14 +2053,15 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     normal: tuple[_Outcome, ...],
     refusals: _Refusals,
 ) -> None:
-    """Row 14: on row 1's chain 1,000 deep, in either file or both, under a top-level key, under
-    `resources:` or `remotes:`, or used as a top-level key or a remote name, the scoped listings,
-    plain and `--json`, refuse with the one stderr line `Error: Invalid YAML in <file>: cannot
-    build the value at line <n>`, n the line where the deep key's top-level value starts (2 for
-    a chain under a top-level key) or any line of the file; the merged readers end as the base
-    ends at n = 2 where one file holds keys the model ignores, and otherwise refuse so, naming
-    the project file; `config get` ends as at n = 2 at the base or refuses so. No output says
-    `Unexpected`, no command ends with a traceback, and no file changes."""
+    """Row 14: on row 1's chain 1,000 deep, in either file or both, under a top-level key or as
+    the items of a list under one, under `resources:` or `remotes:`, or used as a top-level key
+    or a remote name, the scoped listings, plain and `--json`, refuse with the one stderr line
+    `Error: Invalid YAML in <file>: cannot build the value at line <n>`, n the line where the
+    deep key's top-level value starts (2 for a chain under a top-level key) or any line of the
+    file; the merged readers end as the base ends at n = 2 where one file holds keys the model
+    ignores, and otherwise refuse so, naming the project file; `config get` ends as at n = 2 at
+    the base or refuses so. No output says `Unexpected`, no command ends with a traceback, and no
+    file changes."""
     paths = _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
