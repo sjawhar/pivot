@@ -16,7 +16,7 @@ pytestmark = [
 ]
 
 # Project source, not imported test functions: the installed CLI discovers these modules and
-# sends their code by value. The explicit Parallel call comes from dcacee07's red regression.
+# sends their code by value.
 _PROJECT_TASK = """\
 def square_and_pid(x: int) -> tuple[int, int, int, str, str]:
     parent = multiprocessing.parent_process()
