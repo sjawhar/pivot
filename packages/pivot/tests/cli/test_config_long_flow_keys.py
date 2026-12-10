@@ -26,8 +26,6 @@ _EDITS = [
     ),
 ]
 
-# Captured at 0edf9c16 with the installed CLI through helpers.run_pivot:
-# pivot config set cache.dir y [--global]; pivot config unset cache.dir [--global].
 _CACHE_BYTES = {"set": b"cache:\n  dir: y\n", "unset": b""}
 _SHORT_KEY_BYTES = (
     b"k:\n  {field_000: 0, field_001: 1, field_002: 2, field_003: 3, field_004: 4}: kept\n"

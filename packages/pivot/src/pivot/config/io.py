@@ -57,12 +57,11 @@ _ConfigRepresenter.add_representer(config_files.Pairs, _ConfigRepresenter.repres
 
 
 class _ExplicitKeyEmitter(ruamel.yaml.emitter.RoundTripEmitter):
-    """ruamel's emitter, writing each mapping key and list key as an explicit key (``? <key>``).
-    ruamel writes such a key as an implicit key (``<key>: <value>``) however long it is, and
-    wraps it at the line width, but YAML reads an implicit key only on one line of at most
-    1,024 characters, so the text of a long key does not read back; an explicit key may span
-    lines at any length. A scalar key and an alias keep ruamel's own check, which already
-    writes a long scalar key as an explicit key."""
+    """YAML implicit keys must occupy one line of at most 1,024 characters.
+
+    ruamel treats flow collections as implicit keys regardless of their length and moves a
+    commented collection key's value colon outside its mapping. Explicit collection keys permit
+    wrapping and keep the colon inside the mapping."""
 
     @override
     def check_simple_key(self) -> bool:
@@ -124,7 +123,6 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
 def _yaml_text(
     data: dict[str, Any], header: str, emitter: type[ruamel.yaml.emitter.RoundTripEmitter]
 ) -> str:
-    """``header`` then ``data`` as YAML, written by ``emitter`` at ruamel's line width."""
     yaml = ruamel.yaml.YAML(typ="rt")
     yaml.Representer = _ConfigRepresenter
     yaml.Emitter = emitter
@@ -136,31 +134,21 @@ def _yaml_text(
 
 
 def _read_back(text: str, path: pathlib.Path) -> object:
-    """``config_files.parse_yaml`` of ``text``, written for the config file ``path``, warning of
-    nothing: the read of the file gave each warning for an anchor given twice, which the text
-    gives again."""
+    """The file's original read already reported each reused-anchor warning."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
         return config_files.parse_yaml(text, path, as_dict=False)
 
 
 def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
-    """``header`` then ``data`` as YAML, the text a save of ``data`` writes to the config file
-    ``path``, once that whole text reads back through ``config_files.parse_yaml`` as ``data``
-    means (``round_trip.same_meaning``). The text is ruamel's own when it reads back so. When the
-    read refuses ruamel's text, or reads it as other data, ``data`` is written once more, each
-    mapping key and list key as an explicit key (``_ExplicitKeyEmitter``), and that second text
-    must read back as ``data`` means: ruamel writes a long such key wrapped over lines, and a
-    commented one with its value's colon at the start of the next line, outside its mapping. A
-    second text the read refuses or reads as other data, and an error of the writer, are refused
-    with ``Cannot write <path> without changing what it means; the file is unchanged``: ruamel
-    writes an alias used as a key of a flow mapping as an alias of another name (``{*k: 2}``, the
-    alias ``k:``) both times. So is text the writer, the read or the comparison cannot walk
-    within Python's recursion limit: the writer writes a mapping key or list key whole, each
-    alias in it expanded, so a key that aliases nest about 1,000 levels deep passes it. Pairs
-    (``!!pairs``, ``config_files.Pairs``) are written as lists with aliases intact, so the
-    read-back check refuses their changed YAML kind, even when empty, without expanding a shared
-    graph into ruamel's error text."""
+    """Serialize config data only when its YAML meaning survives a read-back.
+
+    ruamel spells an alias used as a flow-mapping key as another alias name (``{*k: 2}`` uses
+    alias ``k:``), even with explicit collection keys. Its representer expands aliases inside
+    collection keys, so key chains can exceed Python's recursion limit. Pairs (``!!pairs``,
+    ``config_files.Pairs``) are written as lists with aliases intact, so the read-back check
+    refuses their changed YAML kind, even when empty, without expanding a shared graph into
+    ruamel's error text."""
     with contextlib.suppress(ruamel.yaml.YAMLError, exceptions.ConfigError, RecursionError):
         for emitter in (ruamel.yaml.emitter.RoundTripEmitter, _ExplicitKeyEmitter):
             text = _yaml_text(data, header, emitter)

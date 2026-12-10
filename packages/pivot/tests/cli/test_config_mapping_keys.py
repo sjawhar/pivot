@@ -1196,9 +1196,6 @@ _BASE_P3_N12_WRITES: dict[str, tuple[_Outcome, str]] = {
     ),
     "remove-remote": ((0, "None", ""), "cache:\n  dir: x\n"),
 }
-# The refusal of a write whose text does not read back, in `_written_text`'s words, which it
-# raises after its `with` statement, so with no cause or context: what row 15's writes give,
-# which no test runs at the base, as the base reads no file that deep in a test's time
 _CANNOT_WRITE = (
     "Cannot write <tmp>/.pivot/config.yaml without changing what it means; the file is unchanged"
 )
