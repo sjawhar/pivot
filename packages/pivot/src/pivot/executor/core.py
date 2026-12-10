@@ -745,8 +745,12 @@ def _forking_reducer_override(
     child sends back loads as the class the worker holds; a function sent by value that has a
     module version loads into the namespace of that version in the loading process
     (``_JobPickler._dynamic_function_reduce``), and a module sent by value that has one loads as
-    the module of that version there (``_reduce_module``). The C pickler sends a function to
-    ``save_global`` before it reads any dispatch table, so a reducer override is the only hook.
+    the module of that version there (``_JobPickler._module_object_reduce``). Each object the
+    dump sends by value goes in a pickle of its own (``_dumps_by_value``), so a function and its
+    module that have no version, such as those of a module made at run time, load on one
+    dictionary where one object reaches both, and on two where they go as two objects, such as a
+    task and its argument. The C pickler sends a function to ``save_global`` before it reads any
+    dispatch table, so a reducer override is the only hook.
 
     Under loky's start method, which a worker has until ``_init_worker`` sets ``spawn``, a stage's
     default-context ``Queue``, ``SimpleQueue`` and ``Process`` pickled with loky's
@@ -874,10 +878,10 @@ class _Reached(TypedDict):
 # The module this process keeps for each module version where it is not a worker
 # (``_kept_module``), as in a pool's child: its dictionary is the namespace that the version's
 # functions sent by value load into (``_make_function_in_namespace``), and the version's module
-# sent by value loads as it (``_reduce_module``). Per process, as ``sys.modules`` is, rather than a
-# context variable or a parameter: a pool's child loads its initializer and each of its tasks in a
-# separate unpickle, and nothing but the process links them, as nothing but ``sys.modules`` links
-# two imports of one module.
+# sent by value loads as it (``_module_of_version``). Per process, as ``sys.modules`` is, rather
+# than a context variable or a parameter: a pool's child loads its initializer and each of its
+# tasks in a separate unpickle, and nothing but the process links them, as nothing but
+# ``sys.modules`` links two imports of one module.
 _MODULES: Final = dict[_ModuleVersion, _stdlib_types.ModuleType]()
 
 
@@ -890,9 +894,9 @@ class _Job:
     does not find); else a module made for the job, whose dictionary is the version's namespace
     where the job's code holds no function of the version. So what a stage's pool returns reads
     the stage's current module values, and so does an instance the stage built once the methods
-    of its class load back. cloudpickle loaded the job's code with two dictionaries for a module,
-    its copy's and its functions', and ``ModuleType.__dict__`` cannot be replaced, so the two stay
-    apart."""
+    of its class load back. The coordinator's ``Pickler`` loads the job's copy of a module and the
+    functions of it that the job's code holds on one dictionary, so where both are found, the
+    version's namespace is the dictionary of its module."""
 
     def __init__(self, stage_info: Mapping[str, object]) -> None:
         self._stage_info = stage_info
@@ -931,7 +935,10 @@ class _Job:
 # before the job ends; unowned daemon children are terminated, then joined. Its four limits are
 # documented in docs/architecture/execution.md. Within those limits, each such load belongs to
 # the job that runs. A pool's ``fork`` child copies the job and never runs its end, so for its
-# life what it loads goes into that job's namespaces and modules.
+# life what it loads goes into that job's namespaces and modules, which hold a module copy and
+# its functions on one dictionary (``_Job``). A function of a module without a version, such as
+# one made at run time, loads into none of them but into a namespace of its own at each load
+# (docs/architecture/execution.md, "Module globals in a stage's pool").
 _job: _Job | None = None
 
 
@@ -1300,10 +1307,10 @@ def _module_of_version(version: _ModuleVersion) -> _stdlib_types.ModuleType:
 
 def _names_not_held(sent: dict[str, object], held: Container[str]) -> dict[str, object]:
     """The entries of ``sent``, what a load carries for its module version's namespace, whose names
-    are not in ``held``, the names whose values the load must keep; each caller says which set it
-    passes. A load sets only these, so a global that an earlier message added, or that a function
-    has set since, as a pool's initializer sets one its tasks read, keeps its value, as in an
-    imported module, rather than take the value the sender held."""
+    are not in ``held``, that namespace itself, as each caller passes it. A load sets only these,
+    so a global that an earlier load added, or that a function has set since, as a pool's
+    initializer sets one its tasks read, keeps its value, as in an imported module, rather than
+    take the value the sender held."""
     return {name: value for name, value in sent.items() if name not in held}
 
 
@@ -1353,14 +1360,18 @@ def _set_function_state(func: _stdlib_types.FunctionType, state: _FunctionState)
 # ``tuple[Any, ...]``, as for ``_reduce_text_file``: typeshed declares no dispatch table's reduce
 # value with a state setter.
 def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
-    """``_JobPickler``'s reduce of ``module``: cloudpickle's (``_module_reduce``), which sends by
-    name a module whose name ``sys.modules`` holds and makes any other a new module at each load,
-    except where ``module`` has a module version (``_module_version``). Then it goes by value even
-    where ``sys.modules`` holds another module of its name (one a stage body imported), and loads
-    as the module of that version in the loading process (``_module_of_version``): in a pool's
-    child, the one whose dictionary the version's functions load into, so an initializer and a
-    task sent apart whose globals hold a project module read and set one module, as in an imported
-    program; during a worker's job, the job's own copy of it. Its contents go in the state for
+    """The reduce of ``module`` in ``_JobPickler``'s dispatch table, which ``_SubclassProbe``
+    pickles with (``_JobPickler`` itself takes an exact module in ``_module_object_reduce`` before
+    its table, and its docstring says why the entry stays): cloudpickle's (``_module_reduce``),
+    which sends a module by name or by value by the rule ``_module_sent_by_value`` restates and
+    makes a new module at each load of one it sends by value, except where ``module`` has a
+    module version (``_module_version``). Then it gives the form ``_JobPickler`` gives such a
+    module (``_reduce_module_of_version``): it goes by value even where ``sys.modules`` holds
+    another module of its name (one a stage body imported), and loads as the module of that
+    version in the loading process (``_module_of_version``): in a pool's child, the one whose
+    dictionary the version's functions load into, so an initializer and a task sent apart whose
+    globals hold a project module read and set one module, as in an imported program; during a
+    worker's job, the job's own copy of it. Its contents go in the state for
     ``_set_module_contents`` to set once they have unpickled, as pickle memoizes the module before
     its state, so a reference among them to the module loads as it."""
     namespace = _MODULE_DICT(module)

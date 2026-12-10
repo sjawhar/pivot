@@ -25,11 +25,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `pd.Timestamp.now` pickles no other way.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
-  cloudpickle's, except for a class sent by value: the worker builds every such class only where
-  it does not hold it yet, and a class whose dictionary reaches one of its subclasses also sent by
-  value gets its state in two steps. An `__init_subclass__` registry is one way to reach a
-  subclass; a classmethod whose code names the subclass, or a class variable that holds it, are
-  others.
+  cloudpickle's, except for a function, a module and a class sent by value. Its function hook
+  (`_dynamic_function_reduce`, which overrides cloudpickle's private method) and its module hook
+  (`_module_object_reduce`, which `reducer_override` calls for an exact `ModuleType`) load a
+  function sent by value and the module it belongs to on one dictionary: one pickle makes one
+  module at load for each sender dictionary it reaches, as a function's globals or as a module's
+  `__dict__`, whether it reaches the function or the module first. The worker builds every class
+  sent by value only where it does not hold it yet, and a class whose dictionary reaches one of
+  its subclasses also sent by value gets its state in two steps. An `__init_subclass__` registry
+  is one way to reach a subclass; a classmethod whose code names the subclass, or a class
+  variable that holds it, are others.
   - A class whose dictionary reaches such a subclass gets its state in two steps
     (`core._class_state_in_two_steps`): every attribute that reaches no such subclass, then those
     that do, with its `__init_subclass__` and `__pydantic_init_subclass__`. In one step the worker
@@ -70,8 +75,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
   `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep
   `core._SUPPORTED_CLOUDPICKLE` in step); check each before widening it.
-  `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal or a
-  function's reduce, and its control fails on one that builds such a class by itself.
+  `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
+  function's reduce or its rule for which module goes by value, and its control fails on one that
+  builds such a class by itself.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and
@@ -83,7 +89,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     reads `__class__` as cloudpickle does, which no test pins. `core.py` reads the dictionary of
     each module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
   - `core._JobPickler` subclasses `core.Pickler`, so a change to `core.Pickler` changes both what
-    the coordinator sends and what a worker's pools send by value.
+    the coordinator sends and what a worker's pools send by value. It overrides both hooks: a
+    function or a module with a module version (`core._module_version`) keeps the versioned path
+    and loads into the version's namespace or module in the loading process; one without takes
+    `core.Pickler`'s. Keep the `ModuleType: core._reduce_module` entry of its dispatch table,
+    although its `reducer_override` takes every exact module first: `core._SubclassProbe` pickles
+    with the sending pickler's dispatch table, and its own `reducer_override` leaves a module to
+    that table.
   - Each type of `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of
     its own type, but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a
     text file open for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the

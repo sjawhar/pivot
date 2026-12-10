@@ -377,11 +377,11 @@ def default_process_read_file() -> str:
 
 
 # Row 26: the stage sets an attribute of helpers.py through the module object, and each task
-# compares what predict, a function of helpers.py, returns with it. In the worker, predict's
-# globals still hold the value helpers.py gave the attribute, and cloudpickle sends a task's
-# globals in the order its code names them, here predict before helpers.py's module: each result
-# compares with the stage's value only where the child's module keeps its own value over the
-# stale one predict carries
+# compares what predict, a function of helpers.py, returns with it. cloudpickle sends a task's
+# globals in the order its code names them, here predict before helpers.py's module, and in the
+# child the first of them to load sets the value the other keeps: each result compares with the
+# stage's value only where predict's globals in the worker are the dictionary of the job's copy
+# of helpers.py, so predict carries the stage's value as the module does
 @stage
 def spawn_threshold_predict_first() -> str:
     helpers.THRESHOLD = 2
@@ -458,9 +458,9 @@ def fork_initializer() -> str:
 
 
 # Row 39 again: the initializer sets an attribute of helpers.py through the module object, and
-# each task, a function of pipeline.py, reads it through that same module object, not through a
-# function of helpers.py, whose globals a `fork` child can hold apart from the module's own
-# dictionary (docs/architecture/execution.md)
+# each task, a function of pipeline.py, reads it through that same module object, the job's copy
+# of helpers.py, which the child copied from the worker (row 11 below reads it through a function
+# of helpers.py)
 @stage
 def fork_module_attribute() -> str:
     with concurrent.futures.ProcessPoolExecutor(
