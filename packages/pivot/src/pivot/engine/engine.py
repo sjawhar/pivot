@@ -459,8 +459,9 @@ def _split_project_writes(
 ) -> tuple[types.DeferredWrites, types.DeferredWrites | None]:
     """Split off the remote index entries for what a stage's reads fetched when the stage keeps
     its records outside the project's state directory (a pipeline included from another root):
-    ``reads.unavailable``, ``pivot pull`` and ``pivot push`` read the index in the project's.
-    Returns the writes for the stage's state directory and those for the project's, or None."""
+    the remote index lives in the project's, where ``reads.unavailable`` reads it and
+    ``pivot push``, ``pull``, ``fetch`` and ``status --remote`` write it. Returns the writes for
+    the stage's state directory and those for the project's, or None."""
     if "remote_hashes" not in writes or stage_state_dir == project_state_dir:
         return writes, None
     stage_writes = writes.copy()

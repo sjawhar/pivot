@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
 from pivot import config, exceptions, expansion, metrics, names, project, registry, types
 from pivot import state_dir as state_dir_mod
-from pivot.remote import blobs, protocol
+from pivot.remote import batch, blobs, protocol
 from pivot.remote import config as remote_config
 from pivot.remote import run_cache as run_cache_mod
 from pivot.storage import cache, listing, lock, member_skip, track
@@ -449,20 +449,23 @@ async def compare_status(
     state_db: state_mod.StateDB,
     remote_name: str,
 ) -> RemoteStatus:
-    """Compare the local cache with the remote, listing the remote's objects.
+    """Compare the local cache with the remote's listing, then correct the remote's whole index
+    to that listing.
 
-    ``local_only`` holds what an untargeted push uploads: the cached objects neither the remote
-    index nor the listing holds. ``remote_only`` holds the remote's objects the cache lacks, of
-    which an untargeted pull downloads those the checkout references (``pull_dry_run``'s
-    ``listed``). Each cached object the listing shows on the remote is recorded in the index, as
-    a push records it.
+    An object counts as on the remote only when the listing holds it, whatever the index records:
+    ``common`` holds the cached objects the listing holds; ``local_only`` the other cached
+    objects, which an untargeted push uploads; ``remote_only`` the listed objects the cache lacks,
+    of which an untargeted pull downloads those the checkout references (``pull_dry_run``'s
+    ``listed``). Then each of the remote's index entries the listing lacks is dropped, also for
+    an object the cache lacks, and each object of ``common`` is recorded. A listing that fails
+    raises before the index is read or written.
     """
     _t = metrics.start()
-    indexed = state_db.remote_hashes_intersection(remote_name, local_hashes)
     remote_hashes = await remote.list_hashes()
-    listed = local_hashes & remote_hashes
-    state_db.remote_hashes_add(remote_name, listed - indexed)
-    common = indexed | listed
+    entries = state_db.remote_hashes_all(remote_name)
+    common = local_hashes & remote_hashes
+    state_db.remote_hashes_remove(remote_name, entries - remote_hashes)
+    state_db.remote_hashes_add(remote_name, common - entries)
     metrics.end("sync.compare_status", _t)
     return RemoteStatus(
         local_only=local_hashes - common,
@@ -472,12 +475,12 @@ async def compare_status(
 
 
 class _PushPlan(TypedDict):
-    """What a push of a set of cache objects does."""
+    """What a push of a set of cache objects does, by the remote's own answer."""
 
     upload: list[tuple[pathlib.Path, str]]  # (cache file, hash) of each object it uploads
-    on_remote: set[str]  # the objects the remote holds already
+    on_remote: set[str]  # the objects the remote says it holds
     unavailable: list[str]  # the objects the remote lacks and the cache does not hold
-    found: set[str]  # the objects on the remote that the index did not record
+    absent: set[str]  # the objects the remote says it lacks
 
 
 def _push_hashes(
@@ -511,27 +514,26 @@ def _push_hashes(
 
 
 async def _plan_push(
-    cache_dir: pathlib.Path,
-    hashes: set[str],
-    remote: protocol.RemoteStorage,
-    indexed: set[str],
-    jobs: int,
+    cache_dir: pathlib.Path, hashes: set[str], remote: protocol.RemoteStorage, jobs: int
 ) -> _PushPlan:
-    """What pushing ``hashes`` does: the remote holds the ``indexed`` ones and those it reports
-    holding; each other one is uploaded from the cache, or is unavailable when the configured
-    and legacy caches hold no regular file for it."""
-    unknown = hashes - indexed
-    found = set[str]()
-    if unknown:
-        existence = await remote.bulk_exists(sorted(unknown), concurrency=jobs)
-        found = {hash_ for hash_, exists in existence.items() if exists}
-    on_remote = (hashes & indexed) | found
+    """What pushing ``hashes`` does, by what the remote itself says of every one of them
+    (``batch.absent``, ``jobs`` requests at once; the ``remote:`` index is never read): each one
+    it lacks is uploaded from the cache, or is unavailable when the configured and legacy caches
+    hold no regular file for it; it holds each other one.
+
+    Raises:
+        RemoteError: The remote could not answer.
+    """
+    lacked = await batch.absent(remote, sorted(hashes), jobs)
+    if isinstance(lacked, exceptions.RemoteError):
+        raise lacked
+    absent = set(lacked)
 
     files_dir = cache_dir / "files"
     other_files_dir = state_dir_mod.other_cache_files_dir_for(files_dir)
     upload = list[tuple[pathlib.Path, str]]()
     unavailable = list[str]()
-    for hash_ in sorted(hashes - on_remote):
+    for hash_ in lacked:
         cache_path = cache.get_cache_path(files_dir, hash_)
         if not cache_path.is_file() and other_files_dir is not None:
             other_path = cache.get_cache_path(other_files_dir, hash_)
@@ -542,7 +544,9 @@ async def _plan_push(
             upload.append((cache_path, hash_))
         else:
             unavailable.append(hash_)
-    return _PushPlan(upload=upload, on_remote=on_remote, unavailable=unavailable, found=found)
+    return _PushPlan(
+        upload=upload, on_remote=hashes - absent, unavailable=unavailable, absent=absent
+    )
 
 
 def _unavailable_errors(remote_name: str, unavailable: list[str]) -> list[str]:
@@ -719,7 +723,10 @@ async def _push_objects(
     all_stages: dict[str, RegistryStageInfo] | None,
     templates: Mapping[str, MapTemplate] | None,
 ) -> TransferSummary:
-    """Push cache files to remote (async implementation)."""
+    """Push the objects of ``targets``, or every cached object, that the remote itself says it
+    lacks (``_plan_push``). Before any upload, the index entry of each object considered is made
+    to agree with the remote's answer; then each object sent is recorded, none whose upload failed.
+    """
     _t = metrics.start()
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates)
     if not hashes:
@@ -727,10 +734,12 @@ async def _push_objects(
         return TransferSummary(transferred=0, skipped=0, failed=0, errors=[])
 
     check_remote_url(state_db, remote_name, remote)
-    plan = await _plan_push(
-        cache_dir, hashes, remote, state_db.remote_hashes_intersection(remote_name, hashes), jobs
-    )
-    state_db.remote_hashes_add(remote_name, plan["found"])
+    # Read only to write what the remote's answer changes: it decides nothing
+    indexed = state_db.remote_hashes_intersection(remote_name, hashes)
+    plan = await _plan_push(cache_dir, hashes, remote, jobs)
+    # Before any upload, so a push that stops part way leaves listed only what the remote held
+    state_db.remote_hashes_remove(remote_name, plan["absent"] & indexed)
+    state_db.remote_hashes_add(remote_name, plan["on_remote"] - indexed)
     results = (
         await remote.upload_batch(plan["upload"], concurrency=jobs, callback=callback)
         if plan["upload"]
@@ -810,13 +819,14 @@ def push(
     templates: Mapping[str, MapTemplate] | None = None,
     run_cache: bool = False,
 ) -> PushSummary:
-    """Push the objects of ``targets``, or every cached object, that the remote lacks. An
-    object the remote lacks and the cache does not hold fails, naming it. ``templates`` are
-    the pipeline's mapped stages (``get_target_hashes``).
+    """Push the objects of ``targets``, or every cached object, that the remote lacks, asking the
+    remote itself about every one (``_push_objects``) and trusting no index entry. An object the
+    remote lacks and the cache does not hold fails, naming it. ``templates`` are the pipeline's
+    mapped stages (``get_target_hashes``).
 
     With ``run_cache`` (`pivot push --remote-run-cache`), then push the row of each stage of
-    ``targets`` (every stage of ``all_stages`` with none) that has a lock: its objects, which
-    the remote itself confirms (this transfer reads the ``remote:`` index), then its row
+    ``targets`` (every stage of ``all_stages`` with none) that has a lock: its objects, which the
+    remote itself confirms again, trusting no index entry either, then its row
     (``run_cache.push_stage``); ``rows`` holds each stage's outcome."""
     return asyncio.run(
         _push_async(
@@ -839,7 +849,6 @@ def push_dry_run(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
     remote: protocol.RemoteStorage,
-    state_db: state_mod.StateDB | None,
     remote_name: str,
     targets: list[str] | None = None,
     jobs: int | None = None,
@@ -848,19 +857,18 @@ def push_dry_run(
     templates: Mapping[str, MapTemplate] | None = None,
     run_cache: bool = False,
 ) -> PushDryRunSummary:
-    """What ``push`` would do, uploading nothing and leaving the remote index as it is:
+    """What ``push`` would do, uploading nothing and reading or writing no remote index entry:
     ``transferred`` counts the objects it would upload, ``failed`` and ``errors`` the objects
     it could not send, and, with ``run_cache``, ``rows`` the stages whose rows it would push and
     each whose row push would fail or leave the remote's row unreadable (``_rows_to_push``).
 
-    ``state_db`` is read only, None when the project has none. Its index answers for the
-    remote as it does for ``push``'s object transfer: unless it records another URL for this
-    remote, which ``push`` would clear first. The row step asks the remote itself, as ``push``'s
-    does, and reads the row already at each stage's key. A directory listing ``push`` would store
-    in the cache from its committed file before sending it is not stored, and counts as the
-    cache's; the row step keeps its bytes in memory to check a row that names it. Reading a lock
-    an older pivot wrote stores the listings it holds inline in the cache, creating the cache
-    directory when there is none, as every command that reads such a lock does.
+    It asks the remote itself about every object, as ``push`` does (``_plan_push``). The row step
+    asks the remote itself too, as ``push``'s does, and reads the row already at each stage's key.
+    A directory listing ``push`` would store in the cache from its committed file before sending
+    it is not stored, and counts as the cache's; the row step keeps its bytes in memory to check a
+    row that names it. Reading a lock an older pivot wrote stores the listings it holds inline in
+    the cache, creating the cache directory when there is none, as every command that reads such
+    a lock does.
     """
     # Only the row step reads the listings the dry run leaves out of the cache, so only it keeps
     # their bytes; without it, their hashes alone
@@ -869,16 +877,9 @@ def push_dry_run(
     hashes = _push_hashes(cache_dir, state_dir, targets, all_stages, templates, unstored)
     summary = PushDryRunSummary(transferred=0, skipped=0, failed=0, errors=[])
     if hashes:
-        indexed = set[str]()
-        if state_db is not None and state_db.remote_get_url(remote_name) in (None, remote.url):
-            indexed = state_db.remote_hashes_intersection(remote_name, hashes)
         plan = asyncio.run(
             _plan_push(
-                cache_dir,
-                hashes,
-                remote,
-                indexed,
-                jobs if jobs is not None else config.get_remote_jobs(),
+                cache_dir, hashes, remote, jobs if jobs is not None else config.get_remote_jobs()
             )
         )
         unavailable = [hash_ for hash_ in plan["unavailable"] if hash_ not in unstored]

@@ -580,6 +580,29 @@ def test_remote_hashes_intersection_no_matches(tmp_path: pathlib.Path) -> None:
     assert result == set()
 
 
+def test_remote_hashes_all_returns_only_the_named_remotes_entries(tmp_path: pathlib.Path) -> None:
+    """Every entry of the named remote; none of a remote whose name begins with its name or
+    begins its name, and not its URL record."""
+    with state.StateDB(tmp_path) as db:
+        db.remote_hashes_add("origin", ["hash1", "hash2"])
+        db.remote_hashes_add("origin2", ["hash2", "hash3"])
+        db.remote_hashes_add("orig", ["hash4"])
+        db.remote_set_url("origin", "s3://bucket/prefix")
+
+        assert db.remote_hashes_all("origin") == {"hash1", "hash2"}
+        assert db.remote_hashes_all("origin2") == {"hash2", "hash3"}
+        assert db.remote_hashes_all("orig") == {"hash4"}
+
+
+def test_remote_hashes_all_of_an_empty_index_is_empty(tmp_path: pathlib.Path) -> None:
+    """A remote with no entry, in a database with none or with another remote's, has none."""
+    with state.StateDB(tmp_path) as db:
+        assert db.remote_hashes_all("origin") == set()
+        db.remote_hashes_add("origin2", ["hash1"])
+
+        assert db.remote_hashes_all("origin") == set()
+
+
 def test_remote_hashes_remove(tmp_path: pathlib.Path) -> None:
     """Removed hashes no longer exist."""
     db_path = tmp_path
