@@ -148,9 +148,9 @@ whose copies the worker holds with the coordinator's record of it (`core._MODULE
 sent by value loads into it and a module object sent by value loads as its module, so a pool's
 initializer and per-child state in module globals work as in a plain `multiprocessing` program;
 without a record each load gets its own. A `fork` child differs (below). In the worker, a
-version's namespace is the job's own for the length of the job
-(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
-into the globals the stage's own code of that module runs in, found in the stage info the
+version's namespace is the job's own for the length of the job (`core.execute_stage_as_job`, as
+which the `core.StageCall` the engine submits for each stage loads there): what a pool returns
+loads into the globals the stage's own code of that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
 their instances, bound methods, static and class methods and properties, partials, and dict,
 list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
@@ -182,16 +182,20 @@ hashes the type of what the override leaves to it once, as without the override.
 dictionary of each module it keeps for a version, makes for a job or sends through `ModuleType`'s
 own `__dict__` descriptor, since a task can change a kept module's class. Code of what a stage
 hands over still runs in these places: the pickle of what goes by value, which runs the reducers
-of what it reaches, as cloudpickle's does; the text-file rule above, which reads a file's `mode`
-and `name`; the error that names an object whose pickle by value failed; and two reads that Pivot
-accepts as a limit, although plain `ForkingPickler` or plain Python can succeed where they fail.
+of what it reaches, as cloudpickle's does, and reads the `__qualname__`, then the `__module__`, of
+an object that is no function, class or module by its own type, through the object's own
+attribute lookup (`core._function_metadata`, see the next section); the text-file rule above,
+which reads a file's `mode` and `name`; the error that names an object whose pickle by value
+failed; and two reads that Pivot accepts as a limit, although plain `ForkingPickler` or plain
+Python can succeed where they fail.
 To decide whether a function, a class or a `TypeVar` goes by value, in the override, and for a
-class or an instance's class in the search, `core._sent_by_value` reads its `__module__`, its
-`__qualname__` or `__name__` and its `__class__` through its metaclass, and calls the methods of
-the strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only
-a class's `__module__` and `__qualname__`. A lookup of `__name__`, `__dict__` or `__slots__` in a
-dictionary a stage handed over (a function's globals, a class's namespace) compares a stored key
-of the same hash by that key's own `__eq__`.
+class or an instance's class in the search, `core._sent_by_value` reads its `__module__` and its
+`__qualname__` or `__name__`, a class's through its metaclass, and calls the methods of the
+strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only a
+class's `__module__` and `__qualname__`; it tells a `TypeVar` by its type alone (`core._of_type`).
+A lookup of `__name__`, `__dict__` or `__slots__` in a dictionary a stage handed over (a
+function's globals, a class's namespace) compares a stored key of the same hash by that key's own
+`__eq__`.
 
 A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
 so for its life what it loads goes into that job's namespaces and modules, not into ones of its
@@ -216,6 +220,77 @@ and leaves as they are:
    wrapper of a project module's function, goes by its module's name and its qualified name. It
    reads the module object that the worker imports from the module's file, not the copy sent by
    value, so a value the stage sets on that copy does not reach it.
+
+### Library wrappers and values Pivot cannot send
+
+The coordinator pickles each stage's call with `core.Pickler`, which sorts what it pickles by the
+object's own type (`type(obj)`), never by the `__class__` the object reports. cloudpickle's own
+hook takes an object for a function by `isinstance`, which reads that `__class__`, and a `wrapt`
+wrapper reports there the class of the function it wraps. A function, a class or a module by its
+own type goes as cloudpickle sends it, with Pivot's changes for one sent by value
+(`core.Pickler`). `core._reduce_other_object` decides for every other object that reaches the hook
+(`reducer_override`) of `core.Pickler` or of `core._SubclassProbe`, which pickles a class's state
+to find its subclasses:
+
+- **By reference.** An object that advertises a module and a qualified name as a function does
+  (each an exact, non-empty `str`) goes by reference, whatever its own type, where the worker can
+  import it by them as the same object: the qualified name names no function's local, neither
+  the module nor a package of it is registered for pickling by value, and the module holds the
+  object itself under that dotted name. The worker imports the module and reads each part of the
+  name (`core._load_reference`). So a function of an installed library behind a `wrapt` decorator
+  runs as in plain Python however the stage holds it: as a global, under another name, as a
+  default, a closure variable or a partial's function, in a class's namespace or in a list. So
+  does a wrapped static method that the stage reads by its dotted name (`Holder.static_square`),
+  where each read of it on the class gives the same object.
+- **By its own type, or refused.** Any other object that advertises such a name, and any value
+  that a function the coordinator sends by value reads directly, as a global, a positional or
+  keyword-only default, or a closure variable, once the pickle has reached that function, goes
+  with the reduce of its own type: the pickler's dispatch table entry for the type, else the
+  object's `__reduce_ex__`. For a module sent whole, Pivot takes the reads of each of its
+  functions, and of each plain, static and class method of its classes, before any of its
+  attributes, so the order of the module's definitions does not change the outcome. Where that
+  reduce succeeds, the object goes as it says: a `functools.cache` wrapper of a project module's
+  function goes by its name (the second limit above). Where it raises, the stage fails before
+  anything of it runs, with one error, `exceptions.UnsendableValueError`, that names the binding
+  through which the stage reaches the object (where it finds none, it says that a value the stage
+  reads holds the object), the object's own type, the module and qualified name it advertises, if
+  any, and the fix, as in the example below. Pivot never sends, in place of a wrapper it refuses,
+  the function that the wrapper wraps.
+- **Pickle's error.** Any other object that pickle cannot send, reached only inside another value
+  (a lock in a list global, or in a module sent whole that nothing in it reads), keeps pickle's
+  own error, which loky gives as `Could not pickle the task to send it to the workers.`
+
+For `W = wlib.runtime()`, a wrapper of `wlib.plain_square` that a library `wlib` makes at run
+time, which a stage reads as a global, the stage fails with:
+
+```text
+Pivot cannot send 'W' to the worker: it is a FunctionWrapper standing for wlib.plain_square, which the worker cannot import as the same object and which its own type cannot pickle. Make it inside the stage's code.
+```
+
+So is a `wrapt` wrapper of a function of the project, whose modules go by value; the new bound
+wrapper that each read gives of a `wrapt` decorator applied over `@staticmethod`, held as a global
+(`sq = wlib.ReboundHolder.static_square`); and, under `PIVOT_UNSAFE_FINGERPRINTING=1`, a
+`threading.Lock` that the stage reads as a global. Making the object inside the stage's code,
+which runs in the worker, sends nothing of it: a stage whose body calls
+`ReboundHolder.static_square(3)` runs as in plain Python.
+
+A stage's process pools pickle what goes by value with `core._JobPickler`, a subclass of
+`core.Pickler`: an object that advertises a module and a qualified name goes as above, but a
+value read directly keeps pickle's own error.
+
+loky pickles each call in its feeder thread, and where that pickle raises, it fails the call's
+future with its own `PicklingError`, `Could not pickle the task to send it to the workers.`, whose
+cause holds the refusal only as formatted traceback text. So the engine submits for each stage a
+new `core.StageCall` with the arguments `core.execute_stage_as_job` takes. Its pickle is a
+reference that loads as `execute_stage_as_job` in the worker, so its `refusal` slot never leaves
+the coordinator. While the feeder pickles the call, `core.Pickler.dump` finds that `StageCall` in
+loky's queued call (`_CallItem.fn`) and records in it the message of the first refusal. Once the
+future fails, the engine takes the stage's error from `StageCall.refusal_for`: the recorded
+refusal where there is one and the future's error is a `pickle.PicklingError`, else the future's
+own error. The stage fails with that error as any stage whose call fails does: one log line names
+the stage and the refusal, its reason (the `stage_complete` event's under `--json`) is the
+refusal's line, its dependents are blocked, and the run's error mode decides whether other stages
+start.
 
 ### Waiting for a stage's pools and children
 

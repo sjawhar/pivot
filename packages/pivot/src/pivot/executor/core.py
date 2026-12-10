@@ -342,7 +342,8 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # sends by reference and ``_JobPickler``'s dispatch table for a module that has no module version
 # (``_reduce_module``), and the names of the globals a code object reads
 # (``_extract_code_globals``), whose values it sends with a function by value, which
-# ``_Bindings.add_module`` takes for each function of a module sent whole.
+# ``_Bindings.add_module`` takes for each function of a module sent whole before any attribute
+# of the module pickles, so the order of the module's definitions does not decide R1's refusal.
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
     _MAKE_FUNCTION: Final = cloudpickle_module._make_function  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
@@ -1354,8 +1355,9 @@ def execute_stage_as_job(
     cache_dir: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
 ) -> StageResult:
-    """What the engine submits to a worker for each stage: ``worker.execute_stage``, run as a job
-    of the worker whose sent stage info is ``stage_info`` (``_job_scope``)."""
+    """What a worker runs for each stage, which the engine submits as a ``StageCall`` that loads as
+    this function there: ``worker.execute_stage``, run as a job of the worker whose sent stage info
+    is ``stage_info`` (``_job_scope``)."""
     with _job_scope(stage_info):
         return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
 
@@ -2478,11 +2480,11 @@ def create_fresh_executor(
     return _get_executor(max_workers, idle_timeout_s=idle_timeout_s, kill_workers=True)
 
 
-# The trial pickle's result for each module cloudpickle pickles by value that a stage reads
-# through its package (`_pickles_alone`), by module object, kept for one engine run: the engine
-# makes one for each run (`Engine._orchestrate_execution`), so a module that many stages read, as a
-# matrix's do, is tried once in a run, and a later run, whose module may hold other values, or be
-# another object after a reload, tries again.
+# Whether the coordinator sends each module cloudpickle pickles by value that a stage reads through
+# its package, as its trial pickle with `Pickler` decides (`_pickles_alone`), by module object,
+# kept for one engine run: the engine makes one for each run (`Engine._orchestrate_execution`), so
+# a module that many stages read, as a matrix's do, is tried once in a run, and a later run, whose
+# module may hold other values, or be another object after a reload, tries again.
 type PickleTrials = dict[_stdlib_types.ModuleType, bool]
 
 

@@ -25,7 +25,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `pd.Timestamp.now` pickles no other way.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
-  cloudpickle's, except for a function, a module and a class sent by value. Its function hook
+  cloudpickle's, except for a function, a module and a class sent by value, and for an object
+  that is none of these by its own type (next item). Its function hook
   (`_dynamic_function_reduce`, which overrides cloudpickle's private method) and its module hook
   (`_module_object_reduce`, which `reducer_override` calls for an exact `ModuleType`) load a
   function sent by value and the module it belongs to on one dictionary: one pickle makes one
@@ -71,10 +72,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   class, which any other form leaves alone, and its private class tracker
   `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import, refusing a release without it
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
-  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for the internals of a
+  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them, for the internals of a
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
-  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep
-  `core._SUPPORTED_CLOUDPICKLE` in step); check each before widening it.
+  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for the names of
+  the globals it sends with a function by value (`core._CODE_GLOBALS`); keep
+  `core._SUPPORTED_CLOUDPICKLE` in step, and check each before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
   function's reduce or whether a module of the four kinds that
   `test_pivot_sends_a_module_by_value_where_cloudpickle_does` lists goes by value, and its control
@@ -82,16 +84,38 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
+- `core.Pickler.reducer_override` and `core._SubclassProbe.reducer_override` share one
+  actual-type policy and one resolver: an object that is no function, class or module by its own
+  type goes through `core._reduce_other_object`, by reference where the module it advertises holds
+  it as the same object (`core._sent_by_reference`, `core._load_reference`); any other object with
+  function metadata (`core._function_metadata`), and a value read directly (`core._Bindings`), go
+  with their own type's reduce, whose failure raises `exceptions.UnsendableValueError`; the rest go
+  as pickle sends them. A change to one hook is a change to both, and to `core._JobPickler`, which
+  inherits it with `_refuses_unsendable_reads` off. How it reads to a user:
+  `docs/architecture/execution.md`, "Library wrappers and values Pivot cannot send". Rules an
+  agent would miss:
+  - Never send a refused wrapper as the function it wraps: a `wrapt` wrapper reports that
+    function's class as its `__class__`, which cloudpickle's `isinstance` takes for a function.
+  - `core._Bindings` holds a function's direct reads before pickle reaches them: in
+    `core._cloudpickle_function_reduce`, and, for a module sent whole, in `_Bindings.add_module`,
+    for each function and method it carries (`core._functions_carried`, `core._CODE_GLOBALS`),
+    before any attribute. Otherwise the module's definition order decides whether a value is
+    refused.
+  - The refusal reaches the engine through `core.StageCall`, one per submission:
+    `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), since
+    loky's feeder replaces the error with its generic `PicklingError`, and the engine reads
+    `StageCall.refusal_for` once the future fails. `StageCall.__reduce__` sends only a reference
+    that loads as `core.execute_stage_as_job`, never the slot.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and
   `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Their tests:
   `tests/execution/test_worker_pickling.py` and `tests/integration/test_stage_process_pools.py`.
   Rules an agent would miss:
-  - The override and the job-code search (`core._code_reached`) sort an object by `type(obj)`
-    alone (`core._of_type`), but `core._sent_by_value`, which the coordinator's pickler shares,
-    reads `__class__` as cloudpickle does, which no test pins. `core.py` reads the dictionary of
-    each module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
+  - The override, the job-code search (`core._code_reached`), `core._sent_by_value` and the
+    `reducer_override` of `core.Pickler` and `core._SubclassProbe` sort an object by `type(obj)`
+    alone (`core._of_type`), never by its `__class__`. `core.py` reads the dictionary of each
+    module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
   - `core._JobPickler` subclasses `core.Pickler`, so a change to `core.Pickler` changes both what
     the coordinator sends and what a worker's pools send by value. It overrides both hooks: a
     function or a module with a module version (`core._module_version`) keeps the versioned path
