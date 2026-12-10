@@ -3704,8 +3704,8 @@ def test_copied_context_writes_beside_the_calls_end_stay_in_order(
     finds its call ended waits for that final write before it goes to the stream, so on a
     terminal D2 follows the call's one final write, D1 and A escaped once as a whole, even with
     the final write held back to let D2 pass. On a pipe each line prints in the order written.
-    Owner: ``_own_emit._StreamCollector.write``, which waits on the order lock that
-    ``_own_emit._StreamCollector.finish`` holds."""
+    Owner: ``_own_emit._StreamCollector.write``, which queues the late write, and
+    ``_own_emit._Writes.drain``, which writes it after the call's final write."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe, "own-handle-writes-beside-the-calls-end", _WRITES_BESIDE_THE_CALLS_END
@@ -3837,7 +3837,7 @@ def test_joined_writer_waiting_for_a_lock_the_logging_thread_holds_does_not_hang
 # write, says it has started and waits at most 60 seconds until the worker's base handle has
 # returned, then goes through. A logger's only handler, with an own handle that writes A: and the
 # message, starts a worker in a copy of its context and returns; the worker, on a terminal once
-# the final write has started, gives the record to the base handle.
+# the final write has started, gives the record to the base handle, with its native or own emit.
 _EMIT_BESIDE_THE_FINAL_WRITE = r"""
 import contextvars, logging, sys, threading
 
@@ -3885,11 +3885,21 @@ class WritesThenHandsOn(logging.StreamHandler):
         finally:
             handled.set()
 
-
+"""
+_NATIVE_EMIT_BESIDE_THE_FINAL_WRITE = r"""
+Ordering = WritesThenHandsOn
+"""
+_OWN_EMIT_BESIDE_THE_FINAL_WRITE = r"""
+class Ordering(WritesThenHandsOn):
+    def emit(self, record):
+        self.stream.write(self.format(record) + self.terminator)
+        self.flush()
+"""
+_LOGGED_BESIDE_THE_FINAL_WRITE = r"""
 previous = sys.stderr
 sys.stderr = HoldsTheALine(previous)
 try:
-    handler = WritesThenHandsOn(sys.stderr)
+    handler = Ordering(sys.stderr)
     handler.setFormatter(logging.Formatter('E:%(message)s'))
     logger = logging.getLogger('own-handle-emit-beside-the-final-write')
     logger.propagate = False
@@ -3910,20 +3920,29 @@ _EMIT_BESIDE_THE_FINAL_WRITE_PTY = f"A:{_VISIBLE}\nE:{_VISIBLE}\n"
 _EMIT_BESIDE_THE_FINAL_WRITE_PIPE = f"A:{_RAW}\nE:{_VISIBLE}\n"
 
 
+@pytest.mark.parametrize(
+    "emit_kind",
+    (
+        pytest.param(_NATIVE_EMIT_BESIDE_THE_FINAL_WRITE, id="native"),
+        pytest.param(_OWN_EMIT_BESIDE_THE_FINAL_WRITE, id="own"),
+    ),
+)
 def test_base_handle_emit_arriving_during_the_final_write_prints_after_it(
-    terminal_probe_driver: terminal_probe.Probe,
+    terminal_probe_driver: terminal_probe.Probe, emit_kind: str
 ) -> None:
     """An own ``handle`` writes its A: line, then gives the record to the base ``handle`` on a
-    worker in a copy of its context and returns. On a terminal the worker's emit arrives while
-    the call's final write, which holds the A: line, is held back until that emit has returned:
-    ``handle_record``, which holds the handler's lock, does not wait for the final write, and
-    queues its write behind it instead of passing it, so the A: line prints before the worker's,
-    each once, escaped. On a pipe each line prints as its call writes it. Owner:
-    ``_own_emit._StreamCollector.write``, which queues the write, and
-    ``_own_emit._StreamCollector.finish``, which writes the queue after the final write."""
+    worker in a copy of its context and returns. On a terminal the worker's native or own emit
+    arrives while the call's final write, which holds the A: line, waits for that emit to return.
+    The native emit queues its write; an own emit opens a collecting call whose final write
+    follows the pending writes of the ended call in its context. Neither waits for that final
+    write while holding the handler's lock. A: prints before E:, each once, escaped. On a pipe
+    each line prints as its call writes it. Owner: ``_own_emit._collect_call`` and
+    ``_own_emit._StreamCollector.write``, through the shared ``_own_emit._Writes`` queue."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
-        probe, "own-handle-emit-beside-the-final-write", _EMIT_BESIDE_THE_FINAL_WRITE
+        probe,
+        "own-handle-emit-beside-the-final-write",
+        _EMIT_BESIDE_THE_FINAL_WRITE + emit_kind + _LOGGED_BESIDE_THE_FINAL_WRITE,
     )
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
@@ -4019,6 +4038,326 @@ def test_interrupt_right_after_a_copied_context_writer_joins_the_call_leaves_it(
 
     assert pty_result.stderr == _INTERRUPTED_AFTER_THE_JOIN_PTY.encode(), pty_result
     assert pipe_result.stderr == _INTERRUPTED_AFTER_THE_JOIN_PIPE.encode(), pipe_result
+
+
+# A logger's only handler writes A:first and starts a copied-context producer. On a terminal
+# the final write waits until the producer has queued w0 and is formatting w1; that formatter
+# holds w1 until the first logging call has returned. The stream holds w0 until the same event.
+# The ending thread must therefore hand the remaining queue to the producer rather than drain
+# w0 itself. The producer then emits the rest of its ten records, and the case joins it before
+# _returned_or_exit writes returned. On a pipe neither stream gate is needed.
+_PRODUCER_TAKES_THE_DRAIN = (
+    _WATCHDOG
+    + r"""
+import contextvars, logging
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+final_started = threading.Event()
+producer_present = threading.Event()
+first_returned = threading.Event()
+
+
+class HoldsTheProducersFirstLine:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text.startswith('A:'):
+            final_started.set()
+            if not producer_present.wait(60):
+                errors.append('the producer never formatted w1')
+        if TERMINAL and text.startswith('E:w0'):
+            if not first_returned.wait(60):
+                errors.append('the first logging call never returned')
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class HoldsTheSecondRecord(logging.Formatter):
+    def format(self, record):
+        if TERMINAL and record.getMessage() == 'w1':
+            producer_present.set()
+            if not first_returned.wait(60):
+                errors.append('the first logging call never returned')
+        return super().format(record)
+
+
+class StartsAProducer(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        self.stream.write('A:' + record.getMessage() + '\n')
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run, args=(self.produce,), daemon=True
+        )
+        self.worker.start()
+        return True
+
+    def produce(self):
+        if TERMINAL and not final_started.wait(60):
+            errors.append('the final write never started')
+        for index in range(10):
+            record = logger.makeRecord(logger.name, logging.WARNING, 'pipeline.py', 1,
+                                       'w%d', (index,), None)
+            logging.Handler.handle(self, record)
+
+
+def _logged_then_joined():
+    logger.warning('first')
+    first_returned.set()
+    handler.worker.join(20)
+    assert not handler.worker.is_alive(), 'the producer did not end'
+    assert errors == [], errors
+
+
+previous = sys.stderr
+sys.stderr = HoldsTheProducersFirstLine(previous)
+try:
+    handler = StartsAProducer(sys.stderr)
+    handler.setFormatter(HoldsTheSecondRecord('E:%(message)s'))
+    logger = logging.getLogger('own-handle-producer-takes-the-drain')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_logged_then_joined)
+finally:
+    sys.stderr = previous
+"""
+)
+_PRODUCER_LINES = "A:first\n" + "".join(f"E:w{index}\n" for index in range(10)) + "returned\n"
+
+
+def test_ending_call_hands_the_drain_to_a_producer_before_the_producer_finishes(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """An own handle starts a copied-context producer that emits ten records through
+    ``Handler.handle``. On a terminal, w0 is queued behind the held final write and the producer
+    holds w1 until the first logging call has returned; the stream also holds w0 until then.
+    The ending thread must hand over the remaining drain and return while the producer is
+    still emitting, rather than write w0 and wait on itself. Under a watchdog, with no duration
+    assertion, the call returns and every producer line prints once in order. On a pipe every
+    line prints directly, also in order. Owner: ``_own_emit._Writes.drain`` and ``take_turn``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-producer-takes-the-drain", _PRODUCER_TAKES_THE_DRAIN
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _PRODUCER_LINES.encode())
+
+
+# The terminal's final BODY write waits until a copied-context worker holds the handler's lock,
+# then takes that lock itself. The worker writes late through its stream while holding the lock
+# manually, outside Handler.handle. It must queue and release the lock, not wait for the final
+# write. On a pipe the worker waits until BODY has reached the stream, then writes directly.
+_MANUAL_LOCK_HOLDER_WRITES_LATE = (
+    _WATCHDOG
+    + r"""
+import contextvars, logging
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+body_written = threading.Event()
+final_started = threading.Event()
+worker_holds = threading.Event()
+
+
+class TakesTheHandlerLock:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text.startswith('BODY'):
+            final_started.set()
+            if not worker_holds.wait(60):
+                errors.append('the worker never took the handler lock')
+            with handler.lock:
+                pass
+        written = self.target.write(text)
+        if text.startswith('BODY'):
+            body_written.set()
+        return written
+
+    def flush(self):
+        self.target.flush()
+
+
+class WritesUnderItsLock(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run, args=(self.late,), daemon=True
+        )
+        self.worker.start()
+        self.stream.write('BODY\n')
+        return True
+
+    def late(self):
+        reached = final_started if TERMINAL else body_written
+        if not reached.wait(60):
+            errors.append('the BODY write never reached the stream')
+        with self.lock:
+            worker_holds.set()
+            self.stream.write('late\n')
+
+
+def _logged_then_joined():
+    logger.warning('x')
+    handler.worker.join(20)
+    assert not handler.worker.is_alive(), 'the worker did not end'
+    assert errors == [], errors
+
+
+previous = sys.stderr
+sys.stderr = TakesTheHandlerLock(previous)
+try:
+    handler = WritesUnderItsLock(sys.stderr)
+    logger = logging.getLogger('own-handle-manual-lock-holder-writes-late')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_logged_then_joined)
+finally:
+    sys.stderr = previous
+"""
+)
+_MANUAL_LOCK_HOLDER_LINES = "BODY\nlate\nreturned\n"
+
+
+def test_manual_handler_lock_holder_writing_after_the_call_queues_without_waiting(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A copied-context worker holds the handler's lock manually and writes after the call
+    ended, while the final write's stream code tries that lock. No writer waits for the final
+    write: the worker queues its text and releases the lock, so the final write can finish.
+    Under a watchdog the call returns, BODY prints before late, and each prints once, on a
+    terminal and a pipe. Owner: ``_own_emit._StreamCollector.write`` and ``_own_emit._Writes``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-manual-lock-holder-writes-late", _MANUAL_LOCK_HOLDER_WRITES_LATE
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _MANUAL_LOCK_HOLDER_LINES.encode())
+
+
+# Two copied-context writers, C1 then C2, call Handler.handle while the terminal's final A:
+# write waits for both to return, so both records queue behind it. No producer is still inside
+# Handler.handle when A: proceeds, so the ending thread drains both. The stream interrupts C1's
+# write on that thread; C2 must still print. After catching the interrupt the caller logs after
+# through the same handler. On a pipe A:, C1 and C2 write directly, without an interrupt.
+_INTERRUPTED_DRAIN_CONTINUES = (
+    _WATCHDOG
+    + r"""
+import contextvars, logging
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+interrupts = []
+final_started = threading.Event()
+c1_done = threading.Event()
+c2_done = threading.Event()
+
+
+class InterruptsTheFirstQueuedLine:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and text.startswith('A:'):
+            final_started.set()
+            if not c2_done.wait(60):
+                errors.append('both writers never returned')
+        if TERMINAL and text.startswith('E:C1') and threading.current_thread().name == 'caller':
+            raise KeyboardInterrupt
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class StartsTwoWriters(logging.StreamHandler):
+    def handle(self, record):
+        if record.getMessage() == 'after':
+            self.stream.write('B:after\n')
+            return True
+        self.stream.write('A:first\n')
+        self.workers = []
+        for name in ('C1', 'C2'):
+            worker = threading.Thread(
+                target=contextvars.copy_context().run, args=(self.write_late, name), daemon=True
+            )
+            self.workers.append(worker)
+            worker.start()
+        return True
+
+    def write_late(self, name):
+        if TERMINAL and not final_started.wait(60):
+            errors.append('the final write never started')
+        if name == 'C2' and not c1_done.wait(60):
+            errors.append('C1 never returned')
+        record = logger.makeRecord(logger.name, logging.WARNING, 'pipeline.py', 1, name, (), None)
+        logging.Handler.handle(self, record)
+        (c1_done if name == 'C1' else c2_done).set()
+
+
+def _logged_then_reused():
+    try:
+        logger.warning('first')
+    except KeyboardInterrupt:
+        interrupts.append('during drain')
+        sys.stderr.write('interrupted\n')
+    for worker in handler.workers:
+        worker.join(20)
+        assert not worker.is_alive(), 'a writer did not end'
+    assert interrupts == (['during drain'] if TERMINAL else []), interrupts
+    assert errors == [], errors
+    logger.warning('after')
+
+
+previous = sys.stderr
+sys.stderr = InterruptsTheFirstQueuedLine(previous)
+try:
+    handler = StartsTwoWriters(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    logger = logging.getLogger('own-handle-interrupted-drain-continues')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_logged_then_reused)
+finally:
+    sys.stderr = previous
+"""
+)
+_INTERRUPTED_DRAIN_PTY = "A:first\nE:C2\ninterrupted\nB:after\nreturned\n"
+_INTERRUPTED_DRAIN_PIPE = "A:first\nE:C1\nE:C2\nB:after\nreturned\n"
+
+
+def test_interrupt_during_drain_writes_the_rest_and_leaves_the_stream_usable(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """Two records queue behind a held final write. The stream raises ``KeyboardInterrupt``
+    before writing C1 on the ending thread. The drain keeps writing after a per-entry
+    ``BaseException``: C2 prints once, then the interrupt reaches the caller, which can log a
+    later record through the same handler. A watchdog guards hangs. On a pipe no line queues
+    and neither writer is interrupted. Owner: ``_own_emit._Writes.drain``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-interrupted-drain-continues", _INTERRUPTED_DRAIN_CONTINUES
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _INTERRUPTED_DRAIN_PTY.encode(), pty_result
+    assert pipe_result.stderr == _INTERRUPTED_DRAIN_PIPE.encode(), pipe_result
 
 
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
