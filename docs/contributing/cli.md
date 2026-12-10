@@ -392,8 +392,8 @@ formatting or writing fails where Pivot makes the write (in its `StreamHandler.e
 collecting call's final write; a flush that fails after the write still marks), once the deferral
 is released, or while an equal record is held for release. Only a written warning is marked, so a
 warning equal to one marked printed has already printed and is not printed again. An own `emit`
-is taken as written once it returns, also when it wrote nothing, or wrote to its stream directly
-and handled that write's failure itself, as logging's `Handler.handle` reports it handled. Without
+that returns is taken as written, also when it wrote nothing, or wrote to its stream directly and
+handled that write's failure itself, as logging's `Handler.handle` reports it handled. Without
 Pivot's logging hooks, which every CLI invocation installs, nothing is marked. Two repeats remain.
 Two calls in flight at once, before either writes, can each print an equal warning, as two
 threads logging through a plain handler can, since logging runs its filters before it takes the
