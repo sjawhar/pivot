@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import pathlib
 import queue
+import re
 import shutil
 import stat
 import time
@@ -673,7 +674,7 @@ def test_restore_from_cache_missing(tmp_path: pathlib.Path) -> None:
     """restore_from_cache returns False if cache entry missing."""
     test_file = tmp_path / "file.txt"
     cache_dir = tmp_path / "cache"
-    missing_hash: FileHash = {"hash": "0" * 16}
+    missing_hash: FileHash = {"hash": "0" * 16, "isexec": False}
 
     restored = cache.restore_from_cache(test_file, missing_hash, cache_dir)
 
@@ -1630,7 +1631,7 @@ def _helper_commit_same_new_outputs_at_barrier(
         if kind == "file":
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(content)
-            output_hash = FileHash(hash=cache.hash_file(out)[0])
+            output_hash = FileHash(hash=cache.hash_file(out)[0], isexec=False)
         else:
             (out / "sub").mkdir(parents=True)
             (out / "sub" / "tool").write_text(content)
@@ -2122,7 +2123,7 @@ def test_checkout_from_cache_idempotent_symlink(tmp_path: pathlib.Path) -> None:
     cache_path = cache.get_cache_path(cache_dir, output_hash["hash"])
 
     # Call _checkout_from_cache again - should be idempotent
-    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.SYMLINK)
+    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.SYMLINK, executable=False)
 
     assert test_file.is_symlink()
     assert test_file.read_text() == "content"
@@ -2142,7 +2143,7 @@ def test_checkout_from_cache_idempotent_hardlink(tmp_path: pathlib.Path) -> None
     original_inode = test_file.stat().st_ino
 
     # Call _checkout_from_cache again - should be idempotent
-    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.HARDLINK)
+    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.HARDLINK, executable=False)
 
     assert test_file.stat().st_ino == original_inode
 
@@ -2248,7 +2249,7 @@ def test_checkout_with_fallback_uses_first_successful_mode(tmp_path: pathlib.Pat
     target = tmp_path / "target.txt"
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.exists()
@@ -2278,7 +2279,7 @@ def test_checkout_with_fallback_falls_back_on_exdev(
     monkeypatch.setattr(os, "link", mock_link)
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.exists()
@@ -2314,7 +2315,10 @@ def test_checkout_with_fallback_raises_on_last_mode_failure(
 
     with pytest.raises(OSError) as exc_info:
         cache._checkout_with_fallback(
-            target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+            target,
+            cache_path,
+            [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
+            executable=False,
         )
 
     assert exc_info.value.errno == errno.EACCES
@@ -2758,31 +2762,121 @@ def test_directory_output_restore_isexec_mismatch_without_copy_fallback_raises(
         )
 
 
-def test_single_file_output_unaffected_by_directory_entry_sharing_its_bytes(
+_SHARED_SCRIPT = "#!/bin/sh\necho hi\n"
+
+
+@pytest.mark.parametrize(
+    ("first_mode", "first_bit", "second_mode", "second_bit", "object_mode"),
+    [
+        pytest.param(0o755, True, 0o644, False, 0o555, id="executable-first"),
+        pytest.param(0o644, False, 0o755, True, 0o444, id="non-executable-first"),
+    ],
+)
+def test_single_files_with_the_same_bytes_and_other_bits_each_keep_their_bit(
     tmp_path: pathlib.Path,
+    first_mode: int,
+    first_bit: bool,
+    second_mode: int,
+    second_bit: bool,
+    object_mode: int,
 ) -> None:
-    """A single-file output (``FileHash``, no ``isexec`` field) must not be forced through
-    the directory exec-bit guard just because another file with identical bytes is tracked
-    as executable in some directory listing. A single file's mode is never part of any hash,
-    so there is no wrong result for the guard to prevent: under a restrictive checkout_modes
-    with no COPY, it must still hardlink rather than raise ``CacheModeCollisionError``."""
+    """Two single files with the same bytes and other owner execute bits, saved in the default
+    mode order: each record holds its own file's bit and each file keeps it. The first file
+    publishes the object with its bit and is linked to it; the second, needing the other bit, is
+    a copy, and the object keeps its mode."""
     cache_dir = tmp_path / "cache"
-    content = "#!/bin/sh\necho hi\n"
+    first, second = tmp_path / "first.sh", tmp_path / "second.sh"
+    for path, mode in ((first, first_mode), (second, second_mode)):
+        path.write_text(_SHARED_SCRIPT)
+        path.chmod(mode)
+    file_hash = xxhash.xxh64(_SHARED_SCRIPT.encode()).hexdigest()
+    object_path = cache.get_cache_path(cache_dir, file_hash)
 
-    exec_dir = tmp_path / "exec_dir"
-    exec_dir.mkdir()
-    (exec_dir / "shared.sh").write_text(content)
-    (exec_dir / "shared.sh").chmod(0o755)
-    cache.save_to_cache(exec_dir, cache_dir, checkout_modes=[cache.CheckoutMode.HARDLINK])
+    first_record = cache.save_to_cache(first, cache_dir)
+    second_record = cache.save_to_cache(second, cache_dir)
 
-    single_file = tmp_path / "shared.sh"
-    single_file.write_text(content)
-    cache.save_to_cache(single_file, cache_dir, checkout_modes=[cache.CheckoutMode.HARDLINK])
-
-    assert single_file.stat().st_ino == (exec_dir / "shared.sh").stat().st_ino, (
-        "a single-file output sharing bytes with an executable directory entry must still "
-        "hardlink to the shared cache object, not fall back to a private copy"
+    assert (first_record, second_record) == (
+        {"hash": file_hash, "isexec": first_bit},
+        {"hash": file_hash, "isexec": second_bit},
     )
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+    assert first.stat().st_ino == object_path.stat().st_ino, "the first file links the object"
+    assert stat.S_IMODE(first.stat().st_mode) == object_mode
+    assert not second.is_symlink()
+    assert second.stat().st_ino != object_path.stat().st_ino, "the second file is a copy"
+    assert stat.S_IMODE(second.stat().st_mode) == second_mode
+    assert second.read_text() == _SHARED_SCRIPT
+
+
+@pytest.mark.parametrize(
+    "mode", [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK], ids=["hardlink", "symlink"]
+)
+@pytest.mark.parametrize(
+    ("first_mode", "first_bit", "second_mode", "object_mode"),
+    [
+        pytest.param(0o755, True, 0o644, 0o555, id="executable-object"),
+        pytest.param(0o644, False, 0o755, 0o444, id="non-executable-object"),
+    ],
+)
+def test_a_single_file_needing_another_bit_than_its_object_raises_without_copy(
+    tmp_path: pathlib.Path,
+    mode: cache.CheckoutMode,
+    first_mode: int,
+    first_bit: bool,
+    second_mode: int,
+    object_mode: int,
+) -> None:
+    """With no COPY in the mode order, a single file whose bytes already have an object of the
+    other owner execute bit cannot be linked to it without taking that object's mode: saving it
+    raises ``CacheModeCollisionError`` naming the file, and leaves the file as it stood."""
+    cache_dir = tmp_path / "cache"
+    first, second = tmp_path / "first.sh", tmp_path / "second.sh"
+    for path, path_mode in ((first, first_mode), (second, second_mode)):
+        path.write_text(_SHARED_SCRIPT)
+        path.chmod(path_mode)
+    file_hash = xxhash.xxh64(_SHARED_SCRIPT.encode()).hexdigest()
+    object_path = cache.get_cache_path(cache_dir, file_hash)
+
+    first_record = cache.save_to_cache(first, cache_dir, checkout_modes=[mode])
+
+    assert first_record == {"hash": file_hash, "isexec": first_bit}
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+    with pytest.raises(exceptions.CacheModeCollisionError, match=re.escape(str(second))):
+        cache.save_to_cache(second, cache_dir, checkout_modes=[mode])
+    assert not second.is_symlink()
+    assert second.stat().st_ino != object_path.stat().st_ino
+    assert stat.S_IMODE(second.stat().st_mode) == second_mode
+    assert second.read_text() == _SHARED_SCRIPT
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+
+
+@pytest.mark.parametrize(
+    ("file_mode", "isexec", "object_mode"),
+    [
+        pytest.param(0o755, True, 0o555, id="executable"),
+        pytest.param(0o644, False, 0o444, id="non-executable"),
+    ],
+)
+def test_save_to_cache_of_a_link_to_its_object_keeps_the_bit(
+    tmp_path: pathlib.Path, file_mode: int, isexec: bool, object_mode: int
+) -> None:
+    """A SYMLINK save of an output that is already a symlink to its cache object, as a second
+    commit in symlink mode finds it, records the owner execute bit of that object."""
+    cache_dir = tmp_path / "cache"
+    out = tmp_path / "run.sh"
+    out.write_text(_SHARED_SCRIPT)
+    out.chmod(file_mode)
+    modes = [cache.CheckoutMode.SYMLINK]
+    file_hash = xxhash.xxh64(_SHARED_SCRIPT.encode()).hexdigest()
+    object_path = cache.get_cache_path(cache_dir, file_hash)
+    cache.save_to_cache(out, cache_dir, checkout_modes=modes)
+    assert out.is_symlink()
+
+    record = cache.save_to_cache(out, cache_dir, checkout_modes=modes)
+
+    assert record == {"hash": file_hash, "isexec": isexec}
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+    assert out.resolve() == object_path.resolve()
 
 
 # === _resolve_checkout_modes Tests ===
@@ -3144,7 +3238,7 @@ def test_hardlink_checkout_falls_through_a_link_the_filesystem_cannot_make(
     monkeypatch.setattr(os, "link", _refuse_link)
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.read_text() == "content"
@@ -3298,7 +3392,10 @@ def test_commit_keeps_a_written_output_whose_cache_object_is_at_the_hard_link_li
     helpers.refuse_links_to(monkeypatch, cache.get_cache_path(cache_dir, output_hash), errno.EMLINK)
 
     cache.store_hashed_output(
-        output, FileHash(hash=output_hash), cache_dir, state_dir=tmp_path / ".pivot"
+        output,
+        FileHash(hash=output_hash, isexec=False),
+        cache_dir,
+        state_dir=tmp_path / ".pivot",
     )
 
     kept = os.lstat(output)
@@ -3937,7 +4034,7 @@ def test_hardlink_no_op_check_compares_the_device_too(
     recorded = list[tuple[pathlib.Path, os.stat_result, str]]()
     assert cache.restore_from_cache(
         out,
-        FileHash(hash=file_hash),
+        FileHash(hash=file_hash, isexec=False),
         cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
         recorded=recorded,

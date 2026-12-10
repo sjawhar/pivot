@@ -38,10 +38,11 @@ from pivot import (
     parameters,
     project,
     registry,
+    types,
 )
 from pivot import state_dir as state_dir_mod
 from pivot.executor import admission, tracked_restore, worker
-from pivot.storage import cache, naming, ownership, track
+from pivot.storage import naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import OnError, OutputMessage, StageResult, StageStatus
@@ -2208,8 +2209,8 @@ def verify_tracked_files(
     outputs: Mapping[pathlib.Path, str] | None = None,
     tolerate_failed_restore: bool | None = None,
 ) -> ownership.MissingTracked:
-    """Verify all .pvt tracked files exist and warn on hash mismatches. A tracked path is
-    missing unless it holds a regular file or a directory, symlinks followed
+    """Verify all .pvt tracked files exist and warn on a mismatch of hash or executable bit. A
+    tracked path is missing unless it holds a regular file or a directory, symlinks followed
     (``track.present_kind``).
 
     Args:
@@ -2279,17 +2280,15 @@ def verify_tracked_files(
         for data_path, track_data in tracked_files.items():
             path = pathlib.Path(data_path)
 
-            # Try to hash the file - handles race conditions where file disappears
+            # Try to hash the file - handles race conditions where file disappears. A path is
+            # missing unless a regular file or a directory stands there (``track.present_kind``);
+            # a present one is hashed as `pivot status` hashes it (``worker.hash_output``).
             try:
-                kind = track.present_kind(path)
-                if kind is None:
+                if track.present_kind(path) is None:
                     raise FileNotFoundError(data_path)
-                if kind == "directory":
-                    current_hash = cache.hash_directory(
-                        path, state_db, cache_dir=cache_dir, pending=pending
-                    )["record"]["hash"]
-                else:
-                    current_hash, _ = cache.hash_file(path, state_db, pending=pending)
+                current = types.hash_and_bit(
+                    worker.hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0]
+                )
             except FileNotFoundError:
                 if checkout_missing:
                     if not registered:
@@ -2319,8 +2318,9 @@ def verify_tracked_files(
                     missing.append(data_path)
                 continue
 
-            # Check hash mismatch (file exists but content changed)
-            if current_hash != track_data["hash"]:
+            # Check for a change (file exists but its content or executable bit changed; a .pvt
+            # without the bit reads as not executable, ``track.pvt_to_hash_info``)
+            if current != types.hash_and_bit(track.pvt_to_hash_info(track_data)):
                 logger.warning(
                     f"Tracked file '{data_path}' has changed since tracking. "
                     + f"Run 'pivot track --force {track_data['path']}' to update."

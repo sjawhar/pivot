@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, cast
@@ -32,7 +33,13 @@ from pivot.engine.agent_rpc import (
 from pivot.engine.engine import Engine
 from pivot.engine.types import EventSource, InputEvent, RunRequested, StageStarted
 from pivot.storage import cache, state
-from pivot.types import ChangeType, DataDiffResult, OnError, StageExplanation
+from pivot.types import (
+    ChangeType,
+    DataDiffResult,
+    DepChange,
+    OnError,
+    StageExplanation,
+)
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -2169,6 +2176,48 @@ def test_handler_explain_saves_the_file_hashes_it_read(
     assert cast("StageExplanation", explanation)["will_run"] is False
     with state.StateDB(set_project_root / ".pivot", readonly=True) as state_db:
         assert state_db.get(data, data.stat()) == cache.hash_file(data)[0]
+
+
+def test_explain_reports_a_bit_only_input_change(
+    set_project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    test_pipeline: PipelineLike,
+) -> None:
+    """A `chmod` that gives the stage's input its executable bit, its bytes the same: the RPC
+    `explain` names the stage stale with `Input dependencies changed`, and its `DepChange` keeps
+    its fields, the input's equal old and new hashes."""
+    monkeypatch.chdir(set_project_root)
+    (set_project_root / ".git").mkdir(exist_ok=True)
+    data = set_project_root / "input.txt"
+    data.write_text("data")
+    helpers.register_test_stage(
+        _helper_explained_stage, name="explained", deps={"input_file": "input.txt"}
+    )
+    executor.run(pipeline=test_pipeline)
+    data_hash, _ = cache.hash_file(data)
+    data.chmod(data.stat().st_mode | stat.S_IXUSR)
+    (dep,) = test_pipeline.get_stage("test/explained")["deps"].values()
+
+    async def _explain() -> QueryResult:
+        async with Engine(pipeline=test_pipeline) as eng:
+            return await AgentRpcHandler(engine=eng).handle_query(
+                "explain", {"stage": "test/explained"}
+            )
+
+    explanation = cast("StageExplanation", anyio.run(_explain))
+
+    assert (explanation["will_run"], explanation["reason"]) == (
+        True,
+        "Input dependencies changed",
+    )
+    assert explanation["dep_changes"] == [
+        DepChange(
+            identity=dep.identity,
+            old_hash=data_hash,
+            new_hash=data_hash,
+            change_type=ChangeType.MODIFIED,
+        )
+    ]
 
 
 @pytest.mark.anyio

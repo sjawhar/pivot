@@ -32,7 +32,8 @@ hash still applies, so a link re-pointed at another file no longer matches. Gene
 the artifact identity, so they stay the same wherever an output's path points.
 
 A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
-hashes and params), its output hashes and paths and its `reads`, for `pivot commit`, and the
+hashes and params), its output hashes and paths, each single file's executable bit among its
+inputs and outputs (`dep_isexec`, `output_isexec`), and its `reads`, for `pivot commit`, and the
 `*.pvt` members Pivot wrote (`pvt_members`). An instance's record also names its mapped stage
 (`instance_of`); [instance cleanup](../concepts/outputs.md#one-stage-per-file-pipelinemap) uses
 that membership, never the name alone. Each writer replaces only its own keys, in one write
@@ -40,7 +41,8 @@ transaction; a run replaces all of its keys, so an earlier run's `reads` or `ins
 stays beside a later run's outputs. A committed run that skips a stage gives each of its records
 the `instance_of` it gives the lock (`worker.record_membership`), changing no other key. A
 `--no-commit` run of an older Pivot replaces only the keys it knows, so after switching versions,
-run the stage again with this Pivot before `pivot commit`. The reader validates each key on its
+run the stage again with this Pivot before `pivot commit`; a record with no bit maps is an older
+Pivot's, and `pivot commit` refuses its stage. The reader validates each key on its
 own and drops only a malformed one. A written lock (`DeferredWrites.clear_no_commit_record`) or
 removal of the instance removes the record.
 
@@ -152,7 +154,15 @@ says its order of forms and questions.
   (`lock._from_document`, `lock._to_document`). A lock that records a directory keeps every entry
   under `records` and leaves `deps` and `outs` empty (`lock._shaped`), so a released pivot reads
   it as recording nothing. Run-cache keys hold `run_history._DIRECTORY_RECORD` for the same
-  reason; an older entry is found under `worker.older_pivot_input_hash`.
+  reason.
+- A single file's lock entry, `.pvt`, run-cache output entry and `nocommit:` bit maps hold its
+  executable bit, `isexec` (`stat.S_IXUSR` of the stat `cache.hash_file` takes; a directory's
+  listing holds each file's). A lock entry of a file with no `isexec` marks a lock an older Pivot
+  wrote: `lock.SCHEMA_VERSION` stays 3, the entry reads as `isexec: None`, and `skip.check_stage`
+  calls the stage changed with the reason `Lock written before Pivot recorded executable bits`
+  when no other reason applies. A `.pvt` with no `isexec` reads as `false`. Every run key holds
+  each file dependency's bit and a marker of this key format (`run_history.compute_run_key`), so
+  no local entry or remote row an older Pivot wrote is read.
 - A lock whose `schema_version` is below `lock.SCHEMA_VERSION` is read as it is, with one warning
   per process; a newer pivot's lock reads as missing.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot

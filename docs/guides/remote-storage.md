@@ -234,9 +234,10 @@ A target that is not a stage, stage output or tracked path fails, naming it. A p
 A pull restores a stage's outputs only where a committed lock file names them. A stage's
 [run-cache](../concepts/caching.md#three-tier-skip-algorithm) row names the outputs one run of the
 stage wrote, filed under the stage's run key: a hash of its code fingerprint, params, input hashes
-and output specs. With `--remote-run-cache`, the remote holds these rows beside the cache objects,
-so in a clone at any path, a stage that no lock file matches is restored with no run when its
-code, params and inputs are the ones a run on another machine had.
+(each single file's with its executable bit) and output specs. With `--remote-run-cache`, the
+remote holds these rows beside the cache objects, so in a clone at any path, a stage that no lock
+file matches is restored with no run when its code, params and inputs are the ones a run on
+another machine had.
 
 On the machine that ran the pipeline, push each stage's objects, then its row:
 
@@ -308,7 +309,11 @@ A row restored from the remote is kept in the local run cache with the run id `_
 A row is a JSON object at `<prefix>/ac/<stage>/<run key>.json`, beside `<prefix>/files/`, for
 example `s3://team-bucket/pivot-cache/ac/p/first/38fe83ea…48bfe.json`. The run key is 64 hex
 characters, the whole SHA-256 of the stage's inputs; the local run cache files its rows under
-its first 16 characters.
+its first 16 characters. The key holds each single-file input's executable bit and a marker of
+this key format, so it differs from the key an earlier Pivot, which recorded no executable bits,
+computed for the same inputs, a stage with no file input included: a row such a Pivot pushed is
+never read
+([Records written before Pivot recorded executable bits](../concepts/caching.md#records-written-before-pivot-recorded-executable-bits)).
 
 ### How a push writes a row
 
@@ -326,14 +331,16 @@ its first 16 characters.
   of three attempts fails the push, naming the row.
 - A stage pushed with no row to send, for example no local row at its lock's run key, a local
   row there that names other outputs or reads than the lock (the push confirms only the lock's
-  objects), a lock that records no hash of a dependency added since the stage last ran, or a
-  metric output, counts as `without a row`. A request for the row that fails, an object in
-  neither the local cache nor the remote, or a lock, a directory listing it records or a local
-  row that cannot be read fails the push (exit 1), naming the stage and why; `pivot push` names
+  objects; an output's executable bit counts), a lock that records no hash of a dependency added
+  since the stage last ran, a lock that records a single file with no executable bit (an earlier
+  Pivot wrote it; the push says so), or a metric output, counts as `without a row`. A request
+  for the row that fails, an object in neither the local cache nor the remote, or a lock, a
+  directory listing it records or a local row that cannot be read fails the push (exit 1),
+  naming the stage and why; `pivot push` names
   every such stage. A row at the key that no restore reads is left and counted
   `unreadable`, never `already on the remote` (see below): one this Pivot cannot read (it does
-  not parse, it is over 16 MiB, or the objects it names cannot be known: an older Pivot's inline
-  directory listing that is malformed, a directory record without its size), or one that names
+  not parse, it is over 16 MiB, or the objects it names cannot be known: a directory that an
+  older Pivot's row lists inline, a directory record without its size), or one that names
   other outputs than the stage declares.
 - `pivot push --remote-run-cache --dry-run` decides each stage's row as the push does, by the
   same rules, and writes nothing: it sends, replaces or deletes no object or row, and stores

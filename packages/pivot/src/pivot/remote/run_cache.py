@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import yaml
 
-from pivot import display, exceptions, run_history, types, yaml_config
+from pivot import display, exceptions, run_history, skip, types, yaml_config
 from pivot.remote import batch, blobs, keys
 from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
@@ -124,26 +124,15 @@ def _named_objects(
     entry: run_history.RunCacheEntry,
 ) -> tuple[set[str], list[types.DirHash]] | RowMiss:
     """What ``entry`` names that can be known without its directories' listings: each object it
-    read, each output's object (a directory's listing among them), and each file an older
-    pivot's directory lists inline; and the record of each directory whose files its listing
-    names. Or why it cannot be read."""
+    read and each output's object (a directory's listing among them); and the record of each
+    directory whose files its listing names. Or why it cannot be read: an output is a directory
+    without its size, or an older pivot's directory that lists its files inline, which no pivot
+    files at a key this one computes."""
     named = set[str](entry["reads"] if "reads" in entry else [])
     listings = list[types.DirHash]()
     for output in entry["output_hashes"]:
-        raw = cast("Mapping[str, object]", output)
-        if "manifest" in raw:
-            # An older pivot's directory: its members inline (`worker._run_cache_output_hash`),
-            # with no empty directory when it lists none
-            try:
-                inline = listing.from_inline(raw["manifest"], raw.get("empty_dirs", []))
-            except UnicodeEncodeError:
-                inline = None
-            if inline is None:
-                return _unreadable(
-                    f"the inline listing of the directory {output['path']} is malformed"
-                )
-            named.update(member["hash"] for member in inline["files"])
-            continue
+        if "manifest" in cast("Mapping[str, object]", output):
+            return _unreadable(f"the directory {output['path']} lists its files inline")
         record = run_history.entry_to_output_hash(output)
         if record is None:
             return _unreadable(f"the directory {output['path']} has no size")
@@ -325,8 +314,7 @@ async def _checked_row(
 
     The row must parse (``parse_row``) and name exactly the stage's outputs, ``stage_outs``
     (``_read_entry``). Each directory's listing is read first, as a directory's members are known
-    only from it (an older pivot's directory lists them inline, and has no listing object on the
-    remote): each one the cache lacks is downloaded into the object root ``listings_dir``,
+    only from it: each one the cache lacks is downloaded into the object root ``listings_dir``,
     appended to ``downloaded`` and, when ``listings`` is given, put in it by its hash; each is
     checked against its record (``_members``). Then the remote must hold every other object the
     row names that the cache lacks. In each step the remote is asked for every object the cache
@@ -469,6 +457,10 @@ _WRITE_ATTEMPTS = 3
 _NO_LOCAL_ROW = "the local run cache holds no row at its lock's run key"
 _METRIC_OUTPUT = "the stage has a metric output, and no restore reads the row of such a stage"
 _OTHER_OUTPUTS = "the local row at the lock's run key names other outputs than the lock"
+_NO_EXECUTABLE_BITS = (
+    "the lock records no executable bits (an older Pivot wrote it), so the stage runs again "
+    + "before it has a row to push"
+)
 _OTHER_READS = "the local row at the lock's run key names other reads than the lock"
 # The command that deletes an object, per backend
 _DELETE_COMMANDS = {
@@ -556,9 +548,11 @@ def stage_row(
     dependency hashes with the stage's declared ``deps`` and ``outs`` (the key the worker computed
     in the run that wrote the lock); its objects (``blobs.stage_objects``, at ``cache_dir``, the
     object root; ``unstored`` as there); and its local row at that key. A stage with a metric
-    output has no row to push: no restore reads one. Nor has a stage whose local row at that key
-    names outputs or reads other than its lock's: the push confirms the lock's objects alone, so
-    that row would name objects the remote may lack.
+    output has no row to push: no restore reads one. Nor has a stage whose lock records a single
+    file with no executable bit (``skip.records_no_executable_bits``): its next run runs it. Nor
+    has a stage whose local row at that key names outputs (each by its hash and executable bit)
+    or reads other than its lock's: the push confirms the lock's objects alone, so that row would
+    name objects the remote may lack, or restore an output with another bit than the lock's.
 
     None when the stage has no lock: nothing of it is pushed. A ``failed`` push, naming what and
     why, when its lock, a directory listing it records or its local row cannot be read."""
@@ -585,6 +579,8 @@ def stage_row(
     )
     if not run_history.run_cache_restores(outs):
         return StageRow(run_key, None, objects, _METRIC_OUTPUT)
+    if skip.records_no_executable_bits(lock_data):
+        return StageRow(run_key, None, objects, _NO_EXECUTABLE_BITS)
     input_hash = run_history.local_run_cache_key(run_key)
     with state.open_readonly(state_dir, create=False) as db:
         try:
@@ -595,10 +591,11 @@ def stage_row(
     if entry is None:
         return StageRow(run_key, None, objects, _NO_LOCAL_ROW)
     recorded = {
-        types.identity_key(identity): hash_info["hash"]
+        types.identity_key(identity): types.hash_and_bit(hash_info)
         for identity, hash_info in lock_data["output_hashes"].items()
     }
-    if {output["path"]: output["hash"] for output in entry["output_hashes"]} != recorded:
+    held = {output["path"]: types.entry_hash_and_bit(output) for output in entry["output_hashes"]}
+    if held != recorded:
         return StageRow(run_key, None, objects, _OTHER_OUTPUTS)
     entry_reads = entry["reads"] if "reads" in entry else []
     if set(entry_reads) != set(lock_data["reads"] if "reads" in lock_data else []):

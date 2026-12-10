@@ -181,7 +181,8 @@ def _get_while_checkout_restores(
 
 
 def test_parse_lock_data_from_bytes_valid() -> None:
-    """Parses valid lock file content."""
+    """Parses valid lock file content: each file entry as written, its executable bit
+    included."""
     content = b"""
 schema_version: 3
 code_manifest:
@@ -192,16 +193,18 @@ deps:
   - producer: source
     key: data.csv
     hash: de4560000000000f
+    isexec: false
 outs:
   - key: null
     hash: 0789000000000000
+    isexec: true
 """
     result = restore._parse_lock_data_from_bytes(content)
 
     assert result is not None
     assert result.listings == {}
     out_entry = cast("dict[str, object]", cast("object", result.data["outs"][0]))
-    assert out_entry == {"key": None, "hash": "0789000000000000"}
+    assert out_entry == {"key": None, "hash": "0789000000000000", "isexec": True}
 
 
 def test_parse_lock_data_from_bytes_invalid() -> None:
@@ -484,7 +487,7 @@ def test_resolve_targets_as_stage(git_repo: GitRepo, monkeypatch: pytest.MonkeyP
     assert targets[0]["target_type"] == "stage"
     assert targets[0]["original_target"] == "train"
     assert targets[0]["paths"] == ["data/train.pkl"]
-    assert targets[0]["hashes"] == {"data/train.pkl": {"hash": "de45600000000000"}}
+    assert targets[0]["hashes"] == {"data/train.pkl": {"hash": "de45600000000000", "isexec": None}}
 
 
 def test_resolve_targets_stage_without_lock_at_revision(
@@ -1218,7 +1221,7 @@ def test_get_waits_for_checkout_restore_on_shared_cache(tmp_path: pathlib.Path) 
     cache_path.write_text("cached content")
     target = project_root / "data" / "out.txt"
     target.parent.mkdir(parents=True)
-    output_hash = FileHash(hash=file_hash)
+    output_hash = FileHash(hash=file_hash, isexec=False)
 
     ctx = multiprocessing.get_context("spawn")
     started = ctx.Event()
@@ -1285,13 +1288,13 @@ def test_restore_file_force_keeps_existing_output_until_cache_swap(
 
     result = restore.restore_file(
         rel_path="data/out.txt",
-        output_hash=FileHash(hash=file_hash),
+        output_hash=FileHash(hash=file_hash, isexec=False),
         rev="HEAD",
         dest_path=target,
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.COPY],
         force=True,
-        target=_own_restore(target, FileHash(hash=file_hash)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
         remote_factory=_helper_unused_remote,
     )
 
@@ -1720,13 +1723,13 @@ def test_restore_file_labels_a_retried_cache_restore_from_cache(
 
     result = restore.restore_file(
         rel_path="data/out.txt",
-        output_hash=FileHash(hash=file_hash),
+        output_hash=FileHash(hash=file_hash, isexec=False),
         rev="HEAD",
         dest_path=target,
         cache_dir=cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK],
         force=False,
-        target=_own_restore(target, FileHash(hash=file_hash)),
+        target=_own_restore(target, FileHash(hash=file_hash, isexec=False)),
         remote_factory=_helper_unused_remote,
     )
 

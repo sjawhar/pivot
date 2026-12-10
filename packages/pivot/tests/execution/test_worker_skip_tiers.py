@@ -14,6 +14,7 @@ import typing
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import yaml
 
 from pivot import loaders, run_history, skip, types
 from pivot.executor import worker
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 
 _STAGE = "skip/consume"
 _FINGERPRINT = {"self:consume": "0123456789abcdef"}
-_OUTPUT_HASH = FileHash(hash="feedfacefeedface")
+_OUTPUT_HASH = FileHash(hash="feedfacefeedface", isexec=False)
 
 
 def _ref(
@@ -97,7 +98,7 @@ class _GenerationCase:
         self.lock_data = LockData(
             code_manifest=dict(_FINGERPRINT),
             params={},
-            dep_hashes={self.dep.identity: FileHash(hash=dep_hash)},
+            dep_hashes={self.dep.identity: FileHash(hash=dep_hash, isexec=False)},
             output_hashes={self.out.identity: _OUTPUT_HASH},
         )
 
@@ -206,6 +207,99 @@ def test_generation_tier_defers_to_full_check_when_anything_changed(
             raise AssertionError(change)
 
 
+@pytest.mark.parametrize(
+    ("output_entry", "skips"),
+    [
+        pytest.param({"key": None, "hash": "feedfacefeedface"}, False, id="without-bits"),
+        pytest.param(
+            {"key": None, "hash": "feedfacefeedface", "isexec": False}, True, id="with-bits"
+        ),
+    ],
+)
+def test_generation_tier_declines_a_lock_without_executable_bits(
+    project: pathlib.Path,
+    state_db: state.StateDB,
+    output_entry: dict[str, object],
+    skips: bool,
+) -> None:
+    """A lock Pivot 0.14.0 wrote records the stage's single-file output by its hash alone. The
+    generation tier never skips such a stage, not even one with no dependency, which it
+    otherwise skips once its code, params and outputs match: the lock comparison decides it,
+    and names why. The same lock with the output's bit is skipped."""
+    stage_lock = lock.StageLock(_STAGE, project / ".pivot" / "stages")
+    stage_lock.path.parent.mkdir(parents=True)
+    stage_lock.path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 3,
+                "code_manifest": dict(_FINGERPRINT),
+                "params": {},
+                "deps": [],
+                "outs": [output_entry],
+            }
+        )
+    )
+    lock_data = stage_lock.read()
+    assert lock_data is not None
+
+    skipped = worker.can_skip_via_generation(
+        _STAGE,
+        dict(_FINGERPRINT),
+        {},
+        [_STAGE],
+        {},
+        lock_data,
+        state_db,
+        _workspace(project, {}),
+    )
+
+    assert skipped is skips
+
+
+@pytest.mark.parametrize(
+    ("mode", "skips"),
+    [pytest.param(0o744, False, id="owner-bit"), pytest.param(0o654, True, id="group-bit")],
+)
+def test_generation_tier_declines_an_owner_bit_change_of_a_dependency(
+    project: pathlib.Path, state_db: state.StateDB, mode: int, skips: bool
+) -> None:
+    """A `chmod` of another stage's output that this stage read keeps the output's generation
+    and its hash-cache entry: its bytes and its mtime are the same. Its owner execute bit is part
+    of its identity, so the generation tier declines the stage when that bit changed, from the
+    stat it already takes; a group bit is not, and the stage is skipped."""
+    store = _workspace(project, {})
+    produced = _ref("skip/produce")
+    path = store.resolve_display_path(produced)
+    path.parent.mkdir(parents=True)
+    path.write_text("produced")
+    path.chmod(0o644)
+    dep_hash = store.hash_artifact(produced, state_db)
+    generation_key = types.identity_key(produced.identity)
+    generation = state_db.increment_generation(generation_key)
+    state_db.record_dep_generations(_STAGE, {generation_key: generation})
+    lock_data = LockData(
+        code_manifest=dict(_FINGERPRINT),
+        params={},
+        dep_hashes={produced.identity: dep_hash},
+        output_hashes={_ref(_STAGE).identity: FileHash(hash="feedfacefeedface", isexec=False)},
+    )
+
+    path.chmod(mode)
+
+    assert state_db.get(path, path.stat()) == dep_hash["hash"], "the hash-cache entry matches"
+    skipped = worker.can_skip_via_generation(
+        _STAGE,
+        dict(_FINGERPRINT),
+        {"data": produced},
+        [_STAGE],
+        {},
+        lock_data,
+        state_db,
+        store,
+    )
+    assert skipped is skips
+
+
 # =============================================================================
 # Verifying and restoring recorded outputs
 # =============================================================================
@@ -245,7 +339,7 @@ def _cached_output(
     path = store.prepare_output(ref)
     path.write_text(content)
     output_hash = helpers.commit_output(store, ref, path)
-    assert not types.is_dir_hash(output_hash)
+    assert "nfiles" not in output_hash
     return path, output_hash
 
 
@@ -380,7 +474,9 @@ def test_restore_reports_output_missing_from_cache_unavailable(
     file_hash, _ = cache.hash_file(path, None)
     path.unlink()
 
-    result = _restore(store, [ref], {ref.identity: FileHash(hash=file_hash)}, state_db)
+    result = _restore(
+        store, [ref], {ref.identity: FileHash(hash=file_hash, isexec=False)}, state_db
+    )
 
     assert result == worker.OutputRestoreResult(
         available=False,
@@ -432,10 +528,13 @@ def test_check_lists_every_unavailable_output_and_writes_nothing(
     restorable_path.unlink()
     uncached_path = store.prepare_output(uncached)
     uncached_path.write_text("never cached")
-    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0])
+    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0], isexec=False)
     uncached_path.unlink()
     outs = [unrecorded, restorable, uncached]
-    hashes = {restorable.identity: restorable_hash, uncached.identity: uncached_hash}
+    hashes: dict[types.ArtifactIdentity, HashInfo] = {
+        restorable.identity: restorable_hash,
+        uncached.identity: uncached_hash,
+    }
 
     checked = worker.restore_outputs_to_hashes(
         store, outs, hashes, state_db, restore=False, report_changes=True
@@ -470,7 +569,7 @@ def test_restore_keeps_checking_outputs_after_restoring_one(
     restorable_path.unlink()
     uncached_path = store.prepare_output(uncached)
     uncached_path.write_text("never cached")
-    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0])
+    uncached_hash = FileHash(hash=cache.hash_file(uncached_path, None)[0], isexec=False)
     uncached_path.unlink()
 
     result = _restore(
@@ -723,7 +822,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         outs=[data_out, metric_out],
         no_commit=True,
     )
-    dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef")}
+    dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef", isexec=False)}
 
     _, _, input_hash = worker._check_skip_or_run(info, None, dict(_FINGERPRINT), {}, dep_hashes)
 
@@ -731,77 +830,10 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         run_history.compute_run_key(
             dict(_FINGERPRINT),
             {},
-            [DepEntry(producer="raw", key=None, hash="0123456789abcdef")],
+            [DepEntry(producer="raw", key=None, hash="0123456789abcdef", isexec=False)],
             [(f"{_STAGE}:table", True), (f"{_STAGE}:score", False)],
         )
     )
-
-
-def test_run_cache_reads_an_older_pivots_entry_under_its_unmarked_key(
-    project: pathlib.Path, state_db: state.StateDB
-) -> None:
-    """An entry an older pivot filed lists a directory's files inline, under the key without
-    the directory marker; it is read in memory, so an upgrade reruns nothing it restored."""
-    store = _workspace(project, {})
-    ref = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
-    directory = store.prepare_output(ref)
-    (directory / "a.txt").write_text("a")
-    output_hash = helpers.commit_output(store, ref, directory)
-    file_hash, _ = cache.hash_file(directory / "a.txt", None)
-    assert types.is_dir_hash(output_hash)
-    assert store.cache_contains(ref, output_hash)
-    (directory / "a.txt").unlink()
-    directory.rmdir()
-
-    legacy_document: object = {
-        "run_id": "__legacy__",
-        "output_hashes": [
-            {
-                "path": types.identity_key(ref.identity),
-                "hash": output_hash["hash"],
-                "manifest": [
-                    types.DirManifestEntry(
-                        relpath="a.txt",
-                        hash=file_hash,
-                        size=1,
-                        isexec=False,
-                    )
-                ],
-            }
-        ],
-    }
-    legacy_entry = cast("run_history.RunCacheEntry", cast("object", legacy_document))
-    state_db.apply_deferred_writes(
-        _STAGE,
-        [],
-        types.DeferredWrites(run_cache_input_hash="legacy-manifest", run_cache_entry=legacy_entry),
-    )
-
-    entry = worker._run_cache_row(state_db, _STAGE, "marked-key-miss", "legacy-manifest")
-    assert entry is not None, "the row is found at the older pivot's key"
-    result = worker._try_skip_via_run_cache_with_store(
-        entry, [ref], store, state_db, state_dir=project / ".pivot"
-    )
-
-    assert result is not None
-    assert result["output_hashes"] == {types.identity_key(ref.identity): output_hash}
-    assert (directory / "a.txt").read_text() == "a"
-
-
-def test_run_cache_keys_differ_from_an_older_pivots_so_it_never_misreads_one() -> None:
-    """Pivot 0.5.10 and earlier read a run-cache directory entry that lists no files inline as
-    one file; every entry this pivot files is under a key they never compute."""
-    deps = [DepEntry(producer="raw", key=None, hash="0123456789abcdef")]
-    out_specs = [(f"{_STAGE}:table", True)]
-
-    marked = run_history.local_run_cache_key(
-        run_history.compute_run_key(dict(_FINGERPRINT), {}, deps, out_specs)
-    )
-    unmarked = run_history.local_run_cache_key(
-        run_history.compute_run_key(dict(_FINGERPRINT), {}, deps, out_specs, marked=False)
-    )
-
-    assert marked != unmarked
 
 
 @pytest.mark.parametrize("marked", [False, True], ids=["code-changed", "rerun-mark"])
@@ -819,7 +851,7 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
     path.write_text("OUT")
     output_hash = helpers.commit_output(store, out, path)
     path.unlink()
-    dep_hash = FileHash(hash="0123456789abcdef")
+    dep_hash = FileHash(hash="0123456789abcdef", isexec=False)
     key = run_history.stage_input_hash(
         dict(_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
     )
@@ -864,7 +896,6 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
             code_manifest=dict(_FINGERPRINT),
             params={},
             dep_hashes={"raw": dep_hash},
-            hashed_dirs={},
             lock_data=lock_data,
             instance_of=None,
         ),
@@ -965,7 +996,7 @@ def test_output_check_hands_back_the_files_it_read(project: pathlib.Path) -> Non
         restoration = worker.restore_outputs_to_hashes(
             store,
             [out],
-            {out.identity: FileHash(hash=output_hash)},
+            {out.identity: FileHash(hash=output_hash, isexec=False)},
             readonly_db,
             restore=False,
             report_changes=True,
