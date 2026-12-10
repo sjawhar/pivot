@@ -102,6 +102,25 @@ def note_write_failed(handler: logging.Handler) -> None:
         call["failed"] = True
 
 
+def _mark_written(
+    handler: logging.Handler, call: _WriteCall, listeners: tuple[WriteListener, ...]
+) -> None:
+    """Have each listener mark printed the key its filter noted in ``call``, unless the call's
+    write failed. Inside an open collecting call of the handler the write is that call's final
+    write, after the handle_record call, so its collector marks the keys once the write has gone
+    through."""
+    if call["failed"]:
+        return
+    outer = collection_for(handler)
+    for listener in listeners:
+        if (key := call["passed"].get(listener)) is None:
+            continue
+        if outer is None:
+            listener(key)
+        else:
+            outer.mark_after_write(listener, key)
+
+
 @contextlib.contextmanager
 def hidden_write_call() -> Generator[None]:
     """Hide the handle_record call open in this context, so that a route's call of a handle made
@@ -479,10 +498,13 @@ def _emit_collected(
             finally:
                 _active_collectors.reset(token)
     finally:
-        # From now on, a write from a context copied during the call goes on to the stream.
-        collector.in_call = False
         handler.acquire()
         try:
+            # From now on, a write from a context copied during the call goes on to the stream.
+            # A handle_record call in such a context holds this lock from its emit to its marks,
+            # so it hands them to this collector before the final write, or writes and marks
+            # after it.
+            collector.in_call = False
             collector.finish()
         except RecursionError:
             raise
@@ -560,14 +582,18 @@ def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> Non
 
     Logging takes any object with level and handle, one with slots or a Mock included, and a Mock
     with a StreamHandler spec passes isinstance; only a handler whose own type is a StreamHandler
-    has its handle read, and every other one is just given its record.
+    has its handle read, and every other one is just given its record. A handle_record call open
+    in this context is hidden, so that a failed final write of this route call's own collecting
+    call cannot mark that outer call failed.
     """
-    if issubclass(type(handler), logging.StreamHandler) and (
-        "handle" in vars(handler) or type(handler).handle is not vars(logging.Handler)["handle"]
-    ):
-        _collect_call(handler, record, handler.handle, whole_handle=True)
-    else:
-        handler.handle(record)
+    hidden = hidden_write_call() if _write_call.get() is not None else contextlib.nullcontext()
+    with hidden:
+        if issubclass(type(handler), logging.StreamHandler) and (
+            "handle" in vars(handler) or type(handler).handle is not vars(logging.Handler)["handle"]
+        ):
+            _collect_call(handler, record, handler.handle, whole_handle=True)
+        else:
+            handler.handle(record)
 
 
 def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
@@ -576,11 +602,9 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
     This hook is where the TUI's console deferral marks a warning printed. For a handler with
     write listeners, the call opens a slot in which the deferral's filter notes the key that it
     passed; once emit has returned, and its write did not fail, each listener marks its own
-    noted key printed, under the handler's lock. Inside an open collecting call of the handler
-    the write is that call's final write, after this call, so its collector marks the keys once
-    the write has gone through. The key is the one the filter compared, however the record
-    changes after it; an own emit that returns without writing is taken as written. Without
-    Pivot's logging hooks, nothing is marked printed.
+    noted key printed, under the handler's lock (``_mark_written``). The key is the one the
+    filter compared, however the record changes after it; an own emit that returns without
+    writing is taken as written. Without Pivot's logging hooks, nothing is marked printed.
     """
     listeners = _write_listeners.get(id(self), ())
     call: _WriteCall | None = None
@@ -603,15 +627,8 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
             self.acquire()
             try:
                 _collect_call(self, record, self.emit, whole_handle=False)
-                if call is not None and not call["failed"]:
-                    outer = collection_for(self)
-                    for listener in listeners:
-                        if (key := call["passed"].get(listener)) is None:
-                            continue
-                        if outer is None:
-                            listener(key)
-                        else:
-                            outer.mark_after_write(listener, key)
+                if call is not None:
+                    _mark_written(self, call, listeners)
             finally:
                 self.release()
         return accepted
