@@ -1169,7 +1169,10 @@ failed starts (an alias's value starts at its anchor). A mapping key that aliase
 1,000) fails with these words each `config list` that shows it, with `--local` or `--global`,
 plain or `--json`; `<n>` is the line where the value of the top-level key that holds it starts,
 or, for a key that is itself a top-level key, the line where its value starts (line 1 for a value
-that is neither a mapping nor a list). The merged `config list`, plain
+that is neither a mapping nor a list). In a plain scoped listing, though, such a key inside a
+value that a row shows (a list, a `!!pairs` value or a `remotes` mapping) is refused at the line
+where that value starts, as a value too deep is. The read records no line for a `!!pairs` value,
+so `<n>` is 1 in place of the line where such a value starts. The merged `config list`, plain
 or `--json`, and the commands that check the merged configuration with the config model, such as
 `status` and `remote list`, fail so too where the config model reads such a key (under
 `resources`), naming the file that sets it, and where the merge compares such keys of the two

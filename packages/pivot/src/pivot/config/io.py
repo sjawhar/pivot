@@ -631,7 +631,7 @@ def _format_config_validation_error(
         path, held = project_path, _held_value(project_data, location)
         if held is config_files.NOT_FOUND:
             path, held = global_path, _held_value(global_data, location)
-        try:
+        with config_files.refusing_too_deep(path, config_files.value_line(value, fallback=held)):
             if location[:1] == ("remotes",):
                 shown = _shown_remote(value)
             elif location == ("default_remote",):
@@ -642,10 +642,6 @@ def _format_config_validation_error(
                 shown = display.remote_value_kind(value)
             else:
                 shown = display.config_value_repr(value)
-        except RecursionError:
-            raise config_files.unbuildable_value_error(
-                path, config_files.value_line(value, fallback=held)
-            ) from None
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)

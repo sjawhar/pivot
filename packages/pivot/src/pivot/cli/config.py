@@ -14,10 +14,6 @@ from pivot.remote import config as remote_config
 # The key path of `core.state_dir` in a config file.
 _STATE_DIR_PATH = ("core", "state_dir")
 
-# A mapping entry as `_json_text_entry` gives it: (the key's text, whether the key is a text key
-# equal to its text, the key, the value)
-type _JsonTextEntry = tuple[str, bool, object, Any]
-
 
 def _format_value(value: Any) -> str:
     """Format a config value for display: None (no value) as ``(not set)``, a list as its items'
@@ -62,22 +58,9 @@ def _json_key_text(key: object) -> str:
     return display.redact_config_key(text)
 
 
-def _json_text_entry(key: object, value: Any) -> _JsonTextEntry:
-    """An entry of a mapping as ``_json_written_entries`` numbers it: (the key's
-    ``_json_key_text``, whether the key is a text key equal to its text, the key, the value)."""
-    text = _json_key_text(key)
-    return text, isinstance(key, str) and text == key, key, value
-
-
-def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
-    """Each entry of ``mapping``, in order, as (the key JSON writes, the key, the value)
-    (``_json_written_entries``)."""
-    return _json_written_entries([_json_text_entry(key, value) for key, value in mapping.items()])
-
-
-def _json_written_entries(texts: list[_JsonTextEntry]) -> list[tuple[str, object, Any]]:
-    """Each entry of a mapping, as ``_json_text_entry`` gives it, in order, as (the key JSON
-    writes, the key, the value).
+def _json_entries(texts: list[tuple[str, object, Any]]) -> list[tuple[str, object, Any]]:
+    """Each entry of a mapping, given in order in ``texts`` as (its key's text, the key, the
+    value), as (the key JSON writes, the key, the value).
 
     A key's text is ``_json_key_text``'s. A text key equal to its text is written as it is. Any
     other key (a text key ``display.redact_config_key`` changes, or a key that is not text) is
@@ -85,13 +68,17 @@ def _json_written_entries(texts: list[_JsonTextEntry]) -> list[tuple[str, object
     that text, as the text followed by ``:<n>``: the smallest ``n`` from 1 that gives a key none
     of them holds.
     """
-    # A text key written as it is holds its text wherever it stands in the mapping
-    taken = {text for text, as_written, _, _ in texts if as_written}
+    # Each entry's text, and whether it is a text key written as it is: such a key holds its
+    # text wherever it stands in the mapping
+    marked = [
+        (text, isinstance(key, str) and text == key, key, value) for text, key, value in texts
+    ]
+    taken = {text for text, as_written, _, _ in marked if as_written}
     # Per text, where its last search stopped: every `n` below it is taken, and a key once taken
     # stays taken, so the next search for that text starts there and the work stays linear.
     next_number = dict[str, int]()
     entries = list[tuple[str, object, Any]]()
-    for base, as_written, key, value in texts:
+    for base, as_written, key, value in marked:
         if as_written:
             entries.append((base, key, value))
             continue
@@ -188,7 +175,8 @@ def _json_value(value: Any) -> Any:
         return [_json_value(item) for item in items]
     if isinstance(value, dict):
         mapping = cast("dict[object, Any]", value)
-        return {shown: _json_value(item) for shown, _, item in _json_entries(mapping)}
+        entries = _json_entries([(_json_key_text(key), key, item) for key, item in mapping.items()])
+        return {shown: _json_value(item) for shown, _, item in entries}
     if isinstance(value, tuple):
         key, item = cast("tuple[object, object]", value)
         return [_json_key_text(key), _json_value(item)]
@@ -332,12 +320,12 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # Encode each top-level entry alone: its key's text, the value conversion and the JSON
         # encoder walk it, and each can pass Python's recursion limit. Keep the line of that
         # entry's value for each failure, then join the entries without walking them again.
-        texts = list[_JsonTextEntry]()
+        texts = list[tuple[str, object, Any]]()
         for key, value in data.items():
             with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
-                texts.append(_json_text_entry(key, value))
+                texts.append((_json_key_text(key), key, value))
         shown = list[str]()
-        for written, key, value in _json_written_entries(texts):
+        for written, key, value in _json_entries(texts):
             with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
                 converted = (
                     _redact_remotes(value, raw_listing=files is None)
