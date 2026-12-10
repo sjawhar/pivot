@@ -133,50 +133,170 @@ _RESOURCE_KEY_REFUSAL = (
 
 
 @pytest.mark.parametrize(
-    ("command", "returncode", "stdout", "stderr"),
+    ("files", "scope", "command", "returncode", "stdout", "stderr"),
     [
-        pytest.param(("config", "list"), 1, "", _RESOURCE_KEY_REFUSAL, id="list-plain"),
-        pytest.param(("config", "list", "--json"), 1, "", _RESOURCE_KEY_REFUSAL, id="list-json"),
         pytest.param(
-            ("config", "get", "cache.dir"),
-            0,
-            "cache.dir = .pivot/cache (default)\n",
-            "",
-            id="get-cache-plain",
-        ),
+            {"global": _KEYS_30, "local": _KEYS_30},
+            "local",
+            command,
+            returncode,
+            stdout,
+            stderr,
+            id=case_id,
+        )
+        for case_id, command, returncode, stdout, stderr in [
+            ("list-plain", ("config", "list"), 1, "", _RESOURCE_KEY_REFUSAL),
+            ("list-json", ("config", "list", "--json"), 1, "", _RESOURCE_KEY_REFUSAL),
+            (
+                "get-cache-plain",
+                ("config", "get", "cache.dir"),
+                0,
+                "cache.dir = .pivot/cache (default)\n",
+                "",
+            ),
+            (
+                "get-cache-json",
+                ("config", "get", "--json", "cache.dir"),
+                0,
+                '{"key": "cache.dir", "value": ".pivot/cache", "source": "default"}\n',
+                "",
+            ),
+            (
+                "get-resources-plain",
+                ("config", "get", "resources"),
+                0,
+                "resources = {(a mapping): 1} (local)\n",
+                "",
+            ),
+            (
+                "get-resources-json",
+                ("config", "get", "--json", "resources"),
+                0,
+                '{"key": "resources", "value": {"(a mapping)": 1}, "source": "local"}\n',
+                "",
+            ),
+            ("status", ("status",), 1, "", _RESOURCE_KEY_REFUSAL),
+        ]
+    ]
+    + [
         pytest.param(
-            ("config", "get", "--json", "cache.dir"),
-            0,
-            '{"key": "cache.dir", "value": ".pivot/cache", "source": "default"}\n',
-            "",
-            id="get-cache-json",
-        ),
+            {scope: _KEYS_14},
+            scope,
+            command,
+            returncode,
+            stdout,
+            stderr,
+            id=f"keys14-{scope}-{case_id}",
+        )
+        for scope in ("local", "global")
+        for case_id, command, returncode, stdout, stderr in [
+            (
+                "merged-list-plain",
+                ("config", "list"),
+                1,
+                "",
+                _RESOURCE_KEY_REFUSAL.rstrip("\n")
+                + ". "
+                + _RESOURCE_KEY_REFUSAL.removeprefix("Error: "),
+            ),
+            (
+                "merged-list-json",
+                ("config", "list", "--json"),
+                1,
+                "",
+                _RESOURCE_KEY_REFUSAL.rstrip("\n")
+                + ". "
+                + _RESOURCE_KEY_REFUSAL.removeprefix("Error: "),
+            ),
+            (
+                "merged-get-plain",
+                ("config", "get", "resources"),
+                0,
+                f"resources = {{(a mapping): 7, (a mapping): 8}} ({scope})\n",
+                "",
+            ),
+            (
+                "merged-get-json",
+                ("config", "get", "--json", "resources"),
+                0,
+                '{"key": "resources", "value": {"(a mapping)": 7, "(a mapping):1": 8}, '
+                + f'"source": "{scope}"}}\n',
+                "",
+            ),
+            (
+                "status",
+                ("status",),
+                1,
+                "",
+                _RESOURCE_KEY_REFUSAL.rstrip("\n")
+                + ". "
+                + _RESOURCE_KEY_REFUSAL.removeprefix("Error: "),
+            ),
+        ]
+    ]
+    + [
         pytest.param(
-            ("config", "get", "resources"),
-            0,
-            "resources = {(a mapping): 1} (local)\n",
-            "",
-            id="get-resources-plain",
-        ),
-        pytest.param(
-            ("config", "get", "--json", "resources"),
-            0,
-            '{"key": "resources", "value": {"(a mapping)": 1}, "source": "local"}\n',
-            "",
-            id="get-resources-json",
-        ),
-        pytest.param(("status",), 1, "", _RESOURCE_KEY_REFUSAL, id="status"),
+            {scope: config_file_cases.DOUBLING_CHAIN_AT_CACHE_DIR},
+            scope,
+            command,
+            returncode,
+            stdout,
+            stderr,
+            id=f"cache-dir-{scope}-{case_id}",
+        )
+        for scope in ("local", "global")
+        for case_id, command, returncode, stdout, stderr in [
+            (
+                "scoped-list-plain",
+                ("config", "list", f"--{scope}"),
+                0,
+                f"cache.dir = a list ({scope})\n",
+                "",
+            ),
+            (
+                "scoped-list-json",
+                ("config", "list", f"--{scope}", "--json"),
+                0,
+                '{\n  "cache": {\n    "dir": "a list"\n  }\n}\n',
+                "",
+            ),
+            (
+                "merged-list-plain",
+                ("config", "list"),
+                1,
+                "",
+                "Error: Invalid config cache.dir in <file>: a list; "
+                + "expected Input should be a valid string\n",
+            ),
+            (
+                "merged-list-json",
+                ("config", "list", "--json"),
+                1,
+                "",
+                "Error: Invalid config cache.dir in <file>: a list; "
+                + "expected Input should be a valid string\n",
+            ),
+            (
+                "status",
+                ("status",),
+                1,
+                "",
+                "Error: Invalid config cache.dir in <file>: a list; "
+                + "expected Input should be a valid string\n",
+            ),
+        ]
     ],
 )
 def test_merged_reads_compare_separate_doubled_keys_and_refuse_by_kind_within_ten_seconds(
     tmp_path: pathlib.Path,
+    files: dict[str, bytes],
+    scope: str,
     command: tuple[str, ...],
     returncode: int,
     stdout: str,
     stderr: str,
 ) -> None:
-    """Row 2: equal keys from separate files merge and locate their local refusal in time."""
-    files = {"global": _KEYS_30, "local": _KEYS_30}
+    """Merged and scoped inventory: every doubled key or value stays bounded in either file."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
     proc = _helper_timed_read(root, home, command)
@@ -184,7 +304,7 @@ def test_merged_reads_compare_separate_doubled_keys_and_refuse_by_kind_within_te
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         returncode,
         stdout,
-        stderr.replace("<file>", str(paths["local"])),
+        stderr.replace("<file>", str(paths[scope])),
     )
     assert {scope: paths[scope].read_bytes() for scope in files} == files, "The read rewrote config"
 
