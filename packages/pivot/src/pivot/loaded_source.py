@@ -240,9 +240,9 @@ def _authority(
     owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]] | None = None,
     **changes: Any,
 ) -> source_types.Payload:
-    """A new source-authority revision after its bounded share of retirement work: the items
-    of `priority`, with more steps for each of the `evidence_count` weak references and markers
-    a claim records, then the oldest slots.
+    """A new source-authority revision after its bounded share of retirement work, which
+    `source_retirement.retire` sizes from `priority` and `evidence_count`, the weak references
+    and markers a claim records.
 
     Retirement reads the owner records this revision publishes, so the payload is built once,
     after it, from those records, `changes` and the roots retirement left."""

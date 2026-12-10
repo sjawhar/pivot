@@ -24,9 +24,10 @@ _SOURCE = "def value():\n    return 7\n\n\nclass Worker:\n    VALUE = 7\n"
 _FUNCTION = "def value():\n    return 7\n"
 _CLASS = "class Worker:\n    VALUE = 7\n"
 _SIZES = (0, 128, 1024)
-# Fixed budgets for the work one update attempt may do beyond the same attempt beside no
-# unrelated record. They bound only the work the observer counts, in the forms `source_work`
-# names; a bounded retirement step fits within them.
+# Fixed budgets for the work, in the forms `source_work` counts, that one update attempt may do
+# beyond the same attempt beside no unrelated record. A bounded retirement step fits within them;
+# a counted copy or scan of every one of 1024 unrelated records, or a probe of every one of 128
+# unrelated markers, does not.
 _ENTRY_ALLOWANCE = 256
 _PROBE_ALLOWANCE = 64
 

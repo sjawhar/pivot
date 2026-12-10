@@ -25,9 +25,8 @@ from pivot import loaded_source
 # `str.join`, `collections.deque` or `copy.copy`.
 #
 # Constructors and builtins that copy every entry of a sized positional argument. The observer
-# also counts the copying methods and instructions below, and reports each of these copy forms
-# whose size it cannot read (`Work.unmeasured`), such as one that takes a builtin iterator's
-# entries, rather than counting it as zero.
+# reports each of these copy forms whose size it cannot read (`Work.unmeasured`), such as one that
+# takes a builtin iterator's entries, rather than counting it as zero.
 _COPYING_BUILTINS = (dict, list, tuple, set, frozenset, sorted, immutables.Map)
 # Builtin methods of these collections that copy or visit every entry of each sized positional
 # argument: the updating ones into their receiver, the combining ones into a new collection that
