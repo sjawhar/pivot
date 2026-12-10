@@ -4502,9 +4502,13 @@ def _process_default_values(func: Callable[..., Any]) -> None:
     form of either, when it is a user class's instance (`_is_formed_default`), is then admitted
     (`_admit`): its class's code is walked and its unreadable state refuses the stage. An
     ArtifactHandle default, or a list or tuple of them, is skipped: the pipeline wires it as a
-    real input, which is hashed as a dependency. Any other value is treated like a captured
-    module value, unless its default is a literal that the function's AST hash already
-    records, such as `keys=("a", "b")`.
+    real input, which is hashed as a dependency. A default the `def` writes as a literal, such as
+    `keys=("a", "b")`, is skipped while its value equals that literal with the same types at
+    every level (`equals_literal`): the function's AST hash records the literal. Once it no
+    longer does (a `__defaults__` assigned after load, a list the function appends to), it is
+    recorded by its immutable text, or else by the hash of its form, which is admitted as above,
+    so a changed list, dict or set default reruns its stage instead of being refused as a
+    non-scalar capture. Any other value is treated like a captured module value.
     """
     defaults = _function_defaults(func)
     if not defaults:
@@ -4536,11 +4540,18 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         if expressions is None:
             expressions = _default_expressions(func)
         expression = expressions.get(parameter)
-        if expression is not None and _is_literal(expression):
+        literal = _NOT_A_LITERAL if expression is None else _literal_value(expression)
+        if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
             continue
         text = _immutable_value_text(value)
         if text is not None:
             entries[f"default:{binding_ref}"] = text
+            continue
+        if literal is not _NOT_A_LITERAL:
+            form = _form(value)
+            entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+            with _walking(step):
+                _admit(form, binding_ref, _bound_opaque_message(binding_ref))
             continue
         source = ast.unparse(expression) if expression is not None else parameter
         with _walking(step):
@@ -4625,9 +4636,10 @@ def manifest_value(key: str, obj: Any) -> str | None:
             return None
         return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
     # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
-    # form, handles and a literal the code hash records by nothing, anything else by its
-    # immutable text. A decorated function's defaults are keyed under the function it wraps,
-    # a wrapper's own under its `<binding>.<wrapper>` key.
+    # form, handles and a literal default its value still equals by nothing, any other literal
+    # default by its immutable text or else the digest of its form, anything else by its
+    # immutable text. A decorated function's defaults are keyed under the function it wraps, a
+    # wrapper's own under its `<binding>.<wrapper>` key.
     wrapper_key = ref.rpartition(".")[0].endswith(".<wrapper>")
     owner = obj if wrapper_key else unwrap(obj)
     defaults = dict(_function_defaults(owner))
@@ -4643,9 +4655,13 @@ def manifest_value(key: str, obj: Any) -> str | None:
     if _is_artifact_handles(value, compose.ArtifactHandle):
         return None
     expression = _default_expressions(owner).get(name)
-    if expression is not None and _is_literal(expression):
+    literal = _NOT_A_LITERAL if expression is None else _literal_value(expression)
+    if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
         return None
-    return _immutable_value_text(value)
+    text = _immutable_value_text(value)
+    if text is None and literal is not _NOT_A_LITERAL:
+        return xxhash.xxh64(_form(value).text.encode()).hexdigest()
+    return text
 
 
 def _default_expressions(func: Callable[..., Any]) -> dict[str, ast.expr]:
@@ -4690,13 +4706,18 @@ def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunc
         return None
 
 
-def _is_literal(expression: ast.expr) -> bool:
-    """Return whether `expression` is a Python literal, fully recorded by the AST."""
+# What `_literal_value` gives for an expression that is not a Python literal.
+_NOT_A_LITERAL = object()
+
+
+def _literal_value(expression: ast.expr) -> object:
+    """The value of `expression` when it is a Python literal, which the AST records in full;
+    `_NOT_A_LITERAL` when it is not, or when this process lacks the memory or the stack to
+    evaluate it."""
     try:
-        ast.literal_eval(expression)
+        return ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-        return False
-    return True
+        return _NOT_A_LITERAL
 
 
 # The exact types of a literal's scalars that `equals_literal` compares with `==`; a float or a

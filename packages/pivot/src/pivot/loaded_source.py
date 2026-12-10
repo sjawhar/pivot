@@ -1750,14 +1750,14 @@ def _definitions(tree: ast.Module | None) -> _Definitions:
 def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> bool:
     """Whether `function`, whose code is code of a run's verified bytes, carries the defaults its
     `def` in those bytes gives (`definitions`). A `def` computes its defaults in the enclosing
-    code, so equal code says nothing of them, and the fingerprint takes a default the `def` writes
-    as a literal, unless it is a scalar, to be recorded by that text, so it never reads the live
-    value (`fingerprint._process_default_values`). So the same parameters must have defaults as in
-    the `def`, and each default it writes as a literal must equal that literal
-    (`_default_matches`). The fingerprint reads a lambda's defaults, and a default written as any
-    other expression, from the live function, so those pass. A function with no `def` in the bytes
-    passes only with no defaults. Raw tuple and dict methods read the defaults, so no method of a
-    subclass runs."""
+    code, so equal code says nothing of them. So the same parameters must have defaults as in the
+    `def`, and each default it writes as a literal must equal that literal (`_default_matches`):
+    the bytes give that default's whole value, and a function that carries another one did not
+    get it from them. The fingerprint also compares each such default's live value with its
+    literal, and records one that differs by value (`fingerprint._process_default_values`). The
+    fingerprint reads a lambda's defaults, and a default written as any other expression, from
+    the live function, so those pass. A function with no `def` in the bytes passes only with no
+    defaults. Raw tuple and dict methods read the defaults, so no method of a subclass runs."""
     code = function.__code__
     if code.co_name == "<lambda>":
         return True
@@ -1789,8 +1789,8 @@ def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> 
 
 def _default_matches(value: object, expression: ast.expr) -> bool:
     """Whether `value` may be the default a `def` writes as `expression`: any value when the
-    expression is not a literal, as `fingerprint._is_literal` decides, else only a value equal to
-    that literal (`fingerprint.equals_literal`). A literal this process lacks the memory or the
+    expression is not a literal, as `fingerprint._literal_value` decides, else only a value equal
+    to that literal (`fingerprint.equals_literal`). A literal this process lacks the memory or the
     stack to evaluate here is not trusted, since the fingerprint may still take it as a literal."""
     try:
         literal = ast.literal_eval(expression)

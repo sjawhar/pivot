@@ -163,7 +163,9 @@ def manifest_value(key: str, obj: Any) -> str | None:
     None where Pivot records no such text for ``obj``: a list as a constant, a dataclass field
     with no default, with a default factory (whose code is walked instead) or that a base class
     declares (its key is that base's), and a parameter default the source spells as a literal
-    (the code hash covers it); the walk records no ``default:`` key for any of them. Raises
+    while its live value equals that literal with the same types at every level (the code hash
+    covers it; one whose value differs is its text as above, or else the digest of its form); the
+    walk records no ``default:`` key for any of them. Raises
     ``LookupError`` for a ``default:`` key whose function has no default of that name or whose
     dataclass has no field of that name, and ``ValueError`` for a key this function does not
     compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``, ``owner:``,
