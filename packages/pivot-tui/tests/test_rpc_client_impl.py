@@ -943,9 +943,10 @@ class _Deadline(TypedDict):
     """A client connected to a raw peer socket under the recorder, with its deadline's handles."""
 
     client: RpcPivotClient
+    stream: anyio.abc.SocketStream
     peer: socket.socket
     waits: socket_waits.SocketWaits
-    raw_waits: list[str]
+    raw_waits: list[tuple[object, str]]
     scopes: list[anyio.CancelScope]
 
 
@@ -955,15 +956,15 @@ def _helper_enter_raw_wait(
     *,
     original: Callable[..., asyncio.Future[Any]],
     name: str,
-    entered: list[str],
+    entered: list[tuple[object, str]],
 ) -> asyncio.Future[Any]:
-    entered.append(name)
+    entered.append((owner, name))
     return original(owner, loop)
 
 
-def _helper_spy_raw_waits(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """List each entry into anyio's own raw-socket waits, whose readiness callback is unguarded."""
-    entered = list[str]()
+def _helper_spy_raw_waits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, str]]:
+    """List each stream's entry into anyio's own raw-socket waits, whose callback is unguarded."""
+    entered = list[tuple[object, str]]()
     for name in ("_wait_until_readable", "_wait_until_writable"):
         original = getattr(backend._RawSocketMixin, name)
         spy = functools.partialmethod(
@@ -1005,10 +1006,14 @@ async def _helper_deadline_client(
         async with await anyio.create_unix_listener(path) as listener:
             client = RpcPivotClient()
             await client.connect(path)
+            # Kept here: the client's own stream, which disconnect later takes from the client.
+            stream = client._conn
+            assert stream is not None, "connect must leave the client a stream"
             try:
                 async with await listener.accept() as peer:
                     yield _Deadline(
                         client=client,
+                        stream=stream,
                         peer=peer.extra(anyio.abc.SocketAttribute.raw_socket),
                         waits=waits,
                         raw_waits=raw_waits,
@@ -1068,9 +1073,17 @@ async def _helper_time_out_when_ready(
     with pytest.raises(TimeoutError):
         await call
     handler = loop.get_exception_handler()
-    raw_waits = deadline["raw_waits"][raw_waits_before:]
-    assert deadline["waits"].reports == [], deadline["waits"].reports
-    assert raw_waits == [], f"the call waited in anyio's own raw-socket waits: {raw_waits}"
+    reports = deadline["waits"].reports
+    raw_waits = [
+        name
+        for owner, name in deadline["raw_waits"][raw_waits_before:]
+        if owner is deadline["stream"]
+    ]
+    # One assertion, since the first failing one ends the run: its message shows both.
+    assert (reports, raw_waits) == ([], []), (
+        f"loop reports: {reports!r}; the client's entries into anyio's raw-socket waits: "
+        f"{raw_waits!r}"
+    )
     assert handler is socket_waits._record_report, (
         f"the call replaced the recorder's loop exception handler with {handler!r}"
     )
