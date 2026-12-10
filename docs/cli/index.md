@@ -407,7 +407,7 @@ pivot status [STAGES...] [OPTIONS]
 | `--stages-only` | Show only pipeline status |
 | `--tracked-only` | Show only tracked files |
 | `--remote-only` | Show only remote status |
-| `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload (it lists the remote), and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds |
+| `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload, and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds. It lists the remote: a file counts as on the remote only when the listing holds it, whatever the remote index records. It then drops from the remote index each entry the listing lacks, and records each cached file the listing holds |
 | `--check-imports` | Check for import updates (requires network). JSON adds an `imports` field. |
 | `--remote-run-cache` / `--no-remote-run-cache` | Decide each stage as `pivot repro --remote-run-cache` would: a stage that no lock matches and that a local run-cache row, or the default remote's, would restore is cached (reason `local run cache` or `remote run cache`), and JSON names its source (`"source": "local"` or `"remote"`); nothing is restored and nothing from the remote enters the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Default: the `remote.run_cache` config key |
 | `--all` | Show status across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
@@ -996,14 +996,14 @@ pivot push [TARGETS...] [OPTIONS]
 
 - `TARGETS` - Stage names or file paths to push (optional, pushes all if not specified). A target sends what `pivot pull` of the same target fetches: the stage's outputs and the objects its lock lists under `reads`, or the file's or tracked path's objects. A mapped stage's instance also sends the producer listing a clone needs to expand it. Push fetches nothing, so a mapped stage whose producer listing is neither committed nor cached cannot expand, and a push of it or of an instance, by name or output path, fails saying so. A target that is not a stage, stage output or tracked path fails, naming it.
 
-A file the remote lacks and the local cache does not hold fails the push (exit 1), naming its hash.
+Before it skips a file, the push asks the remote whether it holds it: it asks about every file it considers, in one batch, whatever the remote index records ([Push Outputs](../guides/remote-storage.md#push-outputs)). A file deleted from the remote is sent again from the local cache. A file the remote lacks and the local cache does not hold fails the push (exit 1), naming its hash.
 
 **Options:**
 
 | Option | Description |
 |--------|-------------|
 | `--remote` / `-r NAME` | Remote name (uses default if not specified) |
-| `--dry-run` / `-n` | Show how many files a push would upload, asking the remote which it holds; fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does |
+| `--dry-run` / `-n` | Show how many files a push would upload, asking the remote about every file as the push does; it reads and writes no remote index entry, and fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does |
 | `--jobs` / `-j N` | Parallel upload jobs (default: 20) |
 | `--remote-run-cache` / `--no-remote-run-cache` | Also push the run-cache row of each stage pushed that has a lock and a local row at its key, once the remote itself holds every object the row names, and print how many rows had each outcome; a row push that fails fails the push (exit 1), and each stage whose row push failed is named on stderr, as is each stage whose row was left because the remote's row at its key cannot be read (it does not parse, or the objects it names cannot be known) or names other outputs than the stage declares. With `--dry-run`, the dry run decides each stage's row push by the push's own rules and, beyond the inline listings `--dry-run` says a lock read stores, writes nothing on the remote, in the cache or in the remote index. It asks the remote itself which of each stage's objects it holds, counting a committed listing the push would store in the cache as the cache's without storing it; then it reads the row already at the stage's key, its bytes alone, and checks it as the push does. A directory listing that row names and the cache lacks is taken from such a committed listing, else read from the remote when the remote holds it, through a temporary directory that it removes, and each listing is checked against the row's file count and size for its directory. It names on stderr, in the push's words, each stage whose lock, a directory listing its lock records, or local row cannot be read; each stage with a lock, with or without a row to push, one of whose objects is in neither the local cache nor the remote; and each stage whose row on the remote cannot be read or checked, or is an unreadable row the push leaves in place. It exits 1 for each of these but an unreadable row left in place, and names each other stage with a row to push as one whose row it would push. It foresees no later upload or write failing and no row another writer changes meanwhile, and its requests keep to the push's limit on requests at once. With `--remote NAME`, the rows go to that remote. Default: the `remote.run_cache` config key ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
 | `--all` | Push all stages (ignore target filtering) |
@@ -1221,7 +1221,24 @@ the reason. A file nested too deep to read, such as block mappings 400 levels de
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
 a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
 deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
-failed starts (an alias's value starts at its anchor).
+failed starts (an alias's value starts at its anchor). A mapping key that aliases nest about
+1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each `i` up to
+1,000) fails with these words each `config list` that shows it, with `--local` or `--global`,
+plain or `--json`; `<n>` is the line where the value of the top-level key that holds it starts,
+or, for a key that is itself a top-level key, the line where its value starts (line 1 for a value
+that is neither a mapping nor a list). In a plain scoped listing, though, such a key inside a
+value that a row shows (a list, a `!!pairs` value or a `remotes` mapping) is refused at the line
+where that value starts, as a value too deep is. The read records no line for a `!!pairs` value,
+so `<n>` is 1 in place of the line where such a value starts. The merged `config list`, plain
+or `--json`, and the commands that check the merged configuration with the config model, such as
+`status` and `remote list`, fail so too where the config model reads such a key (under
+`resources`), naming the file that sets it, and where the merge compares such keys of the two
+files, naming the project file.
+`config set`, and `config unset` of a key the file holds, write such a key whole, each alias in
+it expanded, so they exit 1 with
+`Error: Cannot write <file> without changing what it means; the file is unchanged` and leave the
+file as it is; lists that aliases nest as deep are written once each, their aliases naming them,
+and such a write succeeds.
 Scoped commands first normalize the file's mappings and lists. This preparation can refuse
 another entry before `config get` selects its requested value. A plain scoped listing then
 flattens each top-level entry into rows and formats each row's value. A JSON listing converts
@@ -1230,7 +1247,8 @@ A merged read also refuses a value too deep to show in the config model's refusa
 The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
-the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
+the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`), which
+escapes a control character once (`'a\u202eb'` for U+202E). A config
 file in which a mapping or list holds itself through an alias, directly or through other mappings
 and lists (`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands
 in one line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every

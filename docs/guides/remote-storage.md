@@ -114,6 +114,13 @@ Output:
 Pushed to 'origin': 3 transferred, 0 skipped, 0 failed
 ```
 
+Before `pivot push` skips a file, it asks the remote itself whether it holds it, not its local
+record of what the remote holds. It asks about every file the push considers in one batch: below
+50 files, one existence request per file; from 50 files, one listing of each two-character prefix
+their hashes start with (`<prefix>/files/ab/`), which ends once it has found every file of the
+push under that prefix. A file deleted from the remote is therefore sent again from the local
+cache. `pivot push --dry-run` asks the same way and sends nothing.
+
 ### Selective Push
 
 ```bash
@@ -155,7 +162,7 @@ Restored 3 file(s)
 
 After pulling, `pivot repro` skips stages whose outputs are already present and match their lock file hashes.
 
-Every downloaded file is checked against the hash it is stored under before it enters the local cache. A file that does not match is discarded and counted as failed (`Hash mismatch: expected …, got …`), and `pivot pull` exits without restoring anything. To repair the remote, delete that object from it, then run `pivot push` on a machine whose cache has a good copy and has not run `pivot push`, `pivot pull`, `pivot fetch`, or `pivot status --remote` against this remote for this object, nor completed a stage whose `pivot.read_by_hash` downloaded it from this remote. Pivot records hashes those commands upload, download, or find, and those a stage's reads downloaded when the stage completes (not when it fails), then skips recorded hashes. If every machine with a good copy has recorded it, delete `<state dir>/state.lmdb/` before pushing; this also clears run history and local caches. The check catches corruption in storage or transfer. It does not authenticate who wrote the file.
+Every downloaded file is checked against the hash it is stored under before it enters the local cache. A file that does not match is discarded and counted as failed (`Hash mismatch: expected …, got …`), and `pivot pull` exits without restoring anything. To repair the remote, delete that object from it, then run `pivot push` on a machine whose cache has a good copy: that push finds the object missing and sends it again. The check catches corruption in storage or transfer. It does not authenticate who wrote the file.
 
 ### Selective Pull
 

@@ -109,11 +109,13 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
     means (``round_trip.same_meaning``). Text that the read refuses, or reads as other data, is
     refused with ``Cannot write <path> without changing what it means; the file is unchanged``:
     ruamel writes an alias used as a key of a flow mapping as an alias of another name
-    (``{*k: 2}``, the alias ``k:``). Pairs (``!!pairs``, ``config_files.Pairs``) are written as
-    lists with aliases intact, so the read-back check refuses their changed YAML kind, even
-    when empty, without expanding a shared graph into ruamel's error text. The read back warns of
-    nothing: the read of the file gave each warning for an anchor given twice, which the text
-    gives again."""
+    (``{*k: 2}``, the alias ``k:``). So is text the writer, the read or the comparison cannot
+    walk within Python's recursion limit: the writer writes a mapping key or list key whole, each
+    alias in it expanded, so a key that aliases nest about 1,000 levels deep passes it. Pairs
+    (``!!pairs``, ``config_files.Pairs``) are written as lists with aliases intact, so the
+    read-back check refuses their changed YAML kind, even when empty, without expanding a shared
+    graph into ruamel's error text. The read back warns of nothing: the read of the file gave
+    each warning for an anchor given twice, which the text gives again."""
     yaml = ruamel.yaml.YAML(typ="rt")
     yaml.Representer = _ConfigRepresenter
     yaml.default_flow_style = False
@@ -125,7 +127,7 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
             warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
             written = config_files.parse_yaml(stream.getvalue(), path, as_dict=False)
         reads_back = round_trip.same_meaning(data, written)
-    except (ruamel.yaml.YAMLError, exceptions.ConfigError):
+    except (ruamel.yaml.YAMLError, exceptions.ConfigError, RecursionError):
         reads_back = False
     # Raised after the `try` statement, so neither ruamel's error nor the read's, whose text can
     # hold a value of the file, is the refusal's cause or context
@@ -429,10 +431,13 @@ def deep_merge(
     changes the merged config, which the model validates into values of its own, and a copy of a
     value that aliases nest hundreds of levels deep would pass Python's recursion limit. Mappings
     both hold that nest too deep to merge pass it too: given ``source``, the config file
-    ``override`` was read from, they are refused as ``config_files.unbuildable_value_error`` at
-    the line where ``override``'s top-level value that holds them starts
-    (``config_files.value_line``); with no file the error goes on."""
-    return _merged(base, override, dict[tuple[int, int], dict[str, Any]](), source)
+    ``override`` was read from, they are refused by ``config_files.refusing_too_deep`` at the
+    line where ``override``'s top-level value that holds them starts
+    (``config_files.value_line``), and so are top-level keys of both too deep to compare, at the
+    line where ``override`` starts; with no file the error goes on."""
+    # `_merged` refuses a nested merge's overflow itself; this one is of the top-level keys
+    with config_files.refusing_too_deep(source, config_files.value_line(override)):
+        return _merged(base, override, dict[tuple[int, int], dict[str, Any]](), source)
 
 
 def _merged(
@@ -441,10 +446,11 @@ def _merged(
     merged: dict[tuple[int, int], dict[str, Any]],
     source: pathlib.Path | None,
 ) -> dict[str, Any]:
-    """``deep_merge(base, override, source=source)`` with ``merged``, the new dict of each pair
-    of mappings both hold that this merge has merged, keyed by the ids of the pair's mapping of
-    ``base``, then of ``override``. Each id stays unique while the merge runs, as both inputs
-    keep their mappings alive."""
+    """The merge ``deep_merge(base, override, source=source)`` makes, with ``merged``, the new
+    dict of each pair of mappings both hold that this merge has merged, keyed by the ids of the
+    pair's mapping of ``base``, then of ``override``. Each id stays unique while the merge runs,
+    as both inputs keep their mappings alive. An overflow in comparing the two's own keys goes on
+    to the caller, which refuses it (``deep_merge`` for the top-level call)."""
     result = dict(base)
     for key, val in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(val, dict):
@@ -452,15 +458,11 @@ def _merged(
             nested_override = cast("dict[str, Any]", val)
             pair = (id(nested_base), id(nested_override))
             if pair not in merged:
-                try:
+                # Only the top-level call has the file, where the stack has unwound to word it
+                with config_files.refusing_too_deep(
+                    source, config_files.value_line(nested_override)
+                ):
                     merged[pair] = _merged(nested_base, nested_override, merged, None)
-                except RecursionError:
-                    # Only the top-level call has the file, where the stack has unwound to word it
-                    if source is None:
-                        raise
-                    raise config_files.unbuildable_value_error(
-                        source, config_files.value_line(nested_override)
-                    ) from None
             result[key] = merged[pair]
         else:
             result[key] = val
@@ -602,7 +604,7 @@ def _format_config_validation_error(
     (``display.holds_a_container_twice``), as aliases share one: its text writes the shared one
     each time. A value that repeats only a scalar does not, and shows it at each alias. Any
     other value shows as ``display.config_value_repr`` gives it. A refused value or key too deep
-    to show on Python's stack is refused as ``config_files.unbuildable_value_error``, naming the
+    to show on Python's stack is refused by ``config_files.refusing_too_deep``, naming the
     selected file and its own recorded start line. If merging lost that record, the selected
     file's value supplies the line (``_held_value``, ``config_files.value_line``). A remote's
     rule shows a refused URL as ``display.redact_remote_url`` gives it
@@ -629,7 +631,7 @@ def _format_config_validation_error(
         path, held = project_path, _held_value(project_data, location)
         if held is config_files.NOT_FOUND:
             path, held = global_path, _held_value(global_data, location)
-        try:
+        with config_files.refusing_too_deep(path, config_files.value_line(value, fallback=held)):
             if location[:1] == ("remotes",):
                 shown = _shown_remote(value)
             elif location == ("default_remote",):
@@ -640,10 +642,6 @@ def _format_config_validation_error(
                 shown = display.remote_value_kind(value)
             else:
                 shown = display.config_value_repr(value)
-        except RecursionError:
-            raise config_files.unbuildable_value_error(
-                path, config_files.value_line(value, fallback=held)
-            ) from None
         clauses.append(
             f"Invalid config {_config_key(location)} in {path}: {shown}; "
             + display.escape_control(rule)
@@ -671,7 +669,7 @@ class ConfigFiles(NamedTuple):
 
 
 def _kept_entries(
-    global_data: dict[str, Any], project_data: dict[str, Any]
+    global_file: ConfigFile, project_file: ConfigFile
 ) -> dict[str, dict[str, tuple[object, models.ConfigSource]]]:
     """For each of the model's mapping fields, each name the model gives a key of the field's
     merged mapping, with the value of the entry the model keeps under it, as the file holds it,
@@ -681,23 +679,31 @@ def _kept_entries(
     each key only the project file holds, in its order, and the project file's value replaces the
     global file's under a key both hold; a value that is not a mapping replaces the field whole.
     The model gives each key its name (``models.entry_name``) in that order, and the last entry of
-    a name stands, so a global key after the key the project file overrides keeps its name."""
+    a name stands, so a global key after the key the project file overrides keeps its name.
+
+    Placing a key compares it with each key already placed whose hash is equal, so the project
+    file's keys are compared with the global file's. Keys too deep to compare within Python's
+    recursion limit are refused as ``deep_merge`` refuses mappings too deep to merge
+    (``config_files.refusing_too_deep``), naming the file of the key placed and the line
+    where that file's value of the field starts."""
     entries = dict[str, dict[str, tuple[object, models.ConfigSource]]]()
     for field in _MAPPING_FIELDS:
         merged = dict[object, tuple[object, models.ConfigSource]]()
-        for source, data in (
-            (models.ConfigSource.GLOBAL, global_data),
-            (models.ConfigSource.LOCAL, project_data),
+        for source, file in (
+            (models.ConfigSource.GLOBAL, global_file),
+            (models.ConfigSource.LOCAL, project_file),
         ):
-            if field not in data:
+            if field not in file.data:
                 continue
-            mapping = data[field]
+            mapping = file.data[field]
             if not isinstance(mapping, dict):
                 merged.clear()
                 continue
+            held = cast("dict[object, object]", mapping)
             # Assigning a key the merged mapping holds keeps its place, as the merge's does
-            for key, value in cast("dict[object, object]", mapping).items():
-                merged[key] = (value, source)
+            with config_files.refusing_too_deep(file.path, config_files.value_line(held)):
+                for key, value in held.items():
+                    merged[key] = (value, source)
         named = dict[str, tuple[object, models.ConfigSource]]()
         for key, entry in merged.items():
             name = models.entry_name(field, key)
@@ -720,11 +726,10 @@ def read_config_files() -> ConfigFiles:
     global file first, as ``get_merged_config`` reads them: one read for the listing's model
     (``merged_config``) and the value and source of each of its rows (``get_path_value``). The
     state directory's resolution and notices read the files on their own. Nothing caches them:
-    they last while the caller holds them."""
+    they last while the caller holds them. Keys of a mapping field of the model that both files
+    hold too deep to compare are refused (``_kept_entries``)."""
     global_file, project_file = _read_config_files(project.get_project_root())
-    return ConfigFiles(
-        global_file, project_file, _kept_entries(global_file.data, project_file.data)
-    )
+    return ConfigFiles(global_file, project_file, _kept_entries(global_file, project_file))
 
 
 def _without_state_dir(data: dict[str, Any]) -> dict[str, Any]:
@@ -743,8 +748,9 @@ def merged_config(global_file: ConfigFile, project_file: ConfigFile) -> models.P
     """The merged config of the two files: defaults < global < project, with the global file's
     ``core.state_dir`` left out, so the merged config is the one in effect; neither file's data
     changes. A value the model refuses raises ``ConfigValidationError``
-    (``_format_config_validation_error``), and mappings both files hold too deep to merge a
-    ``ConfigError`` (``deep_merge``). Nothing caches it (``get_merged_config`` caches its own)."""
+    (``_format_config_validation_error``), and mappings or top-level keys both files hold too
+    deep to merge a ``ConfigError`` (``deep_merge``). Nothing caches it (``get_merged_config``
+    caches its own)."""
     defaults = models.PivotConfig.get_default().model_dump()
     del defaults["cache"]["dir"]
     global_path, global_data = global_file.path, _without_state_dir(global_file.data)

@@ -1,5 +1,4 @@
 import collections.abc
-import contextlib
 import pathlib
 from typing import Any, cast
 
@@ -59,8 +58,9 @@ def _json_key_text(key: object) -> str:
     return display.redact_config_key(text)
 
 
-def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
-    """Each entry of ``mapping``, in order, as (the key JSON writes, the key, the value).
+def _json_entries(texts: list[tuple[str, object, Any]]) -> list[tuple[str, object, Any]]:
+    """Each entry of a mapping, given in order in ``texts`` as (its key's text, the key, the
+    value), as (the key JSON writes, the key, the value).
 
     A key's text is ``_json_key_text``'s. A text key equal to its text is written as it is. Any
     other key (a text key ``display.redact_config_key`` changes, or a key that is not text) is
@@ -70,16 +70,15 @@ def _json_entries(mapping: dict[object, Any]) -> list[tuple[str, object, Any]]:
     """
     # Each entry's text, and whether it is a text key written as it is: such a key holds its
     # text wherever it stands in the mapping
-    texts = list[tuple[str, bool, object, Any]]()
-    for key, value in mapping.items():
-        text = _json_key_text(key)
-        texts.append((text, isinstance(key, str) and text == key, key, value))
-    taken = {text for text, as_written, _, _ in texts if as_written}
+    marked = [
+        (text, isinstance(key, str) and text == key, key, value) for text, key, value in texts
+    ]
+    taken = {text for text, as_written, _, _ in marked if as_written}
     # Per text, where its last search stopped: every `n` below it is taken, and a key once taken
     # stays taken, so the next search for that text starts there and the work stays linear.
     next_number = dict[str, int]()
     entries = list[tuple[str, object, Any]]()
-    for base, as_written, key, value in texts:
+    for base, as_written, key, value in marked:
         if as_written:
             entries.append((base, key, value))
             continue
@@ -135,28 +134,12 @@ def _keys_as_text(
         if file is None:
             item = _keys_as_text(item, copies, lines)
         else:
-            with _refusing_too_deep(file, config_files.value_line(item)):
+            with config_files.refusing_too_deep(file, config_files.value_line(item)):
                 item = _keys_as_text(item, copies, lines)
         read[str(key) if as_text else key] = item
     copies[id(original)] = read
     lines[id(read)] = config_files.value_line(original)
     return read
-
-
-@contextlib.contextmanager
-def _refusing_too_deep(file: pathlib.Path | None, line: int) -> collections.abc.Generator[None]:
-    """Refuse a walk in the block that passes Python's recursion limit, of a value of the config
-    file ``file`` that starts at ``line``, in the words ``config_files.parse_yaml`` refuses a
-    value it cannot build with (``config_files.unbuildable_value_error``): each walk that shows
-    or writes a value takes a frame for each level, and lists that aliases nest about 1,000
-    levels deep pass the limit. With no file (a value of the validated model, which holds none
-    that deep) the error goes on."""
-    try:
-        yield
-    except RecursionError:
-        if file is None:
-            raise
-        raise config_files.unbuildable_value_error(file, line) from None
 
 
 def _merged_value_file(source: config.ConfigSource) -> pathlib.Path | None:
@@ -192,7 +175,8 @@ def _json_value(value: Any) -> Any:
         return [_json_value(item) for item in items]
     if isinstance(value, dict):
         mapping = cast("dict[object, Any]", value)
-        return {shown: _json_value(item) for shown, _, item in _json_entries(mapping)}
+        entries = _json_entries([(_json_key_text(key), key, item) for key, item in mapping.items()])
+        return {shown: _json_value(item) for shown, _, item in entries}
     if isinstance(value, tuple):
         key, item = cast("tuple[object, object]", value)
         return [_json_key_text(key), _json_value(item)]
@@ -333,12 +317,16 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             data[name] = _redact_default_remote(data[name])
 
     if output_json:
-        # Encode each top-level entry alone: both the value conversion and the JSON encoder walk
-        # it, and either can pass Python's recursion limit. Keep the line of that entry's value
-        # for either failure, then join the entries without walking them again.
+        # Encode each top-level entry alone: its key's text, the value conversion and the JSON
+        # encoder walk it, and each can pass Python's recursion limit. Keep the line of that
+        # entry's value for each failure, then join the entries without walking them again.
+        texts = list[tuple[str, object, Any]]()
+        for key, value in data.items():
+            with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
+                texts.append((_json_key_text(key), key, value))
         shown = list[str]()
-        for written, key, value in _json_entries(cast("dict[object, Any]", data)):
-            with _refusing_too_deep(file, lines.get(id(value), 1)):
+        for written, key, value in _json_entries(texts):
+            with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
                 converted = (
                     _redact_remotes(value, raw_listing=files is None)
                     if config_files.key_text(key) == "remotes"
@@ -350,10 +338,16 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         click.echo("{\n" + ",\n".join(shown) + "\n}" if shown else "{}")
         return
 
-    flat = dict[tuple[Any, ...], Any]()
+    # Each row as (the key text it shows, its key path, its value): the flattening of a top-level
+    # entry and the rendering of each of its key paths walk it, and either can pass Python's
+    # recursion limit, refused at the line where that entry's value starts.
+    flat = list[tuple[str, tuple[Any, ...], Any]]()
     for key, value in data.items():
-        with _refusing_too_deep(file, lines.get(id(value), 1)):
-            flat.update(_flatten_config({key: value}))
+        with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
+            flat += [
+                (_render_key(path), path, item)
+                for path, item in _flatten_config({key: value}).items()
+            ]
 
     if not flat:
         click.echo("No configuration set")
@@ -369,20 +363,19 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # whatever that value's type, is ignored: a mapping there flattens to several rows.
     global_state_dir_ignored = (
         use_global
-        and any(_starts_at_state_dir(path) for path in flat)
+        and any(_starts_at_state_dir(path) for _, path, _ in flat)
         and state_dir_mod.report_ignored_global_state_dir()
     )
     # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
     # rows that show one text keep their file order (the sort is stable). Each is written before
-    # any is printed, so a value too deep to show leaves no row printed.
+    # any is printed, so a key or value too deep to show leaves no row printed.
     rows = list[str]()
-    for path in sorted(flat, key=_render_key):
-        key = _render_key(path)
-        value = flat[path]
+    for key, path, value in sorted(flat, key=lambda row: row[0]):
         if key == "remotes" and isinstance(value, dict):
             # YAML can read a remote's key as an integer, a boolean, null, a date or a complex key;
             # the row renders it as text, as `_render_key` renders every other segment, and the
-            # remote name rule hides it in place of the config key rule
+            # remote name rule hides it in place of the config key rule. A complex key nested too
+            # deep to render is refused at the line where the `remotes` value starts.
             remotes_dict = cast("dict[object, Any]", value)
             for position, (remote_name, remote_url) in enumerate(remotes_dict.items(), start=1):
                 if files is not None:
@@ -391,9 +384,10 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     _, source = config.get_path_value(("remotes", cast("str", remote_name)), files)
                 else:
                     source = scope_source
-                name = display.redact_remote_name(
-                    remote_name, position=position if files is None else None
-                )
+                with config_files.refusing_too_deep(file, lines.get(id(remotes_dict), 1)):
+                    name = display.redact_remote_name(
+                        remote_name, position=position if files is None else None
+                    )
                 shown_value = _format_value(_redact_remote_value(remote_url))
                 rows.append(f"remotes.{name} = {shown_value} ({source})")
         else:
@@ -411,7 +405,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
                     source = config.ConfigSource.GLOBAL_IGNORED
             if key == "remotes":
                 value = _redact_remote_value(value)
-            with _refusing_too_deep(
+            with config_files.refusing_too_deep(
                 value_file, lines.get(id(value), config_files.value_line(value))
             ):
                 shown_value = _format_value(value)
@@ -503,7 +497,7 @@ def config_get(key: str, use_global: bool, use_local: bool, output_json: bool) -
     elif key == "default_remote":
         value = _redact_default_remote(value)
 
-    with _refusing_too_deep(file, line):
+    with config_files.refusing_too_deep(file, line):
         if output_json:
             text = display.to_json({"key": key, "value": _json_value(value), "source": str(source)})
         else:

@@ -577,12 +577,12 @@ def push(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run uploads nothing and leaves the remote index as it is; it locates the cache and
-    # state directories without creating them. Reading a lock an older pivot wrote stores the
-    # listings it holds inline in the cache, creating the cache directory when there is none, as
-    # every command that reads such a lock does. Expanding the mapped stages (Pipeline.map) its
-    # targets name opens the state database, which creates state.lmdb in the state directory
-    # when it has none.
+    # A dry run uploads nothing and reads or writes no remote index entry, as it asks the remote
+    # itself; it locates the cache and state directories without creating them. Reading a lock an
+    # older pivot wrote stores the listings it holds inline in the cache, creating the cache
+    # directory when there is none, as every command that reads such a lock does. Expanding the
+    # mapped stages (Pipeline.map) its targets name opens the state database, which creates
+    # state.lmdb in the state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     # The rows go where the objects go, with -r NAME too: the remote the resolver opened
@@ -612,19 +612,17 @@ def push(
     # Under --remote-run-cache alone, what it says of its rows
     rows: _RowReport | None = None
     if dry_run:
-        with state.open_readonly(state_dir, create=False) as readonly_db:
-            would_push = transfer.push_dry_run(
-                cache_dir,
-                state_dir,
-                remote_storage,
-                readonly_db,
-                resolved_name,
-                targets_list,
-                jobs,
-                all_stages=all_stages,
-                templates=templates,
-                run_cache=rows_on,
-            )
+        would_push = transfer.push_dry_run(
+            cache_dir,
+            state_dir,
+            remote_storage,
+            resolved_name,
+            targets_list,
+            jobs,
+            all_stages=all_stages,
+            templates=templates,
+            run_cache=rows_on,
+        )
         if "rows" in would_push:
             rows = _dry_run_row_report(would_push["rows"], shown)
         result = would_push

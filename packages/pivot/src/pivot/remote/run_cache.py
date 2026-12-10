@@ -179,28 +179,13 @@ def uncached(cache_dir: pathlib.Path, hashes: Iterable[str]) -> list[str]:
     return [content_hash for content_hash in hashes if _cached(cache_dir, content_hash) is None]
 
 
-async def _absent(
-    remote: protocol.RemoteStorage, hashes: list[str], jobs: int
-) -> list[str] | exceptions.RemoteError:
-    """Which of ``hashes`` the remote itself says it lacks (``bulk_exists``, ``jobs`` requests
-    at once; the ``remote:`` index is never read), or the error of the request."""
-    if not hashes:
-        return []
-    try:
-        held = await remote.bulk_exists(hashes, concurrency=jobs)
-    except exceptions.RemoteError as e:
-        return e
-    # A hash the answer leaves out counts as absent
-    return [content_hash for content_hash in hashes if not held.get(content_hash, False)]
-
-
 async def _held(
     remote: protocol.RemoteStorage, hashes: list[str], cache_dir: pathlib.Path, jobs: int
 ) -> list[str] | RowMiss:
     """Each of ``hashes`` the cache at ``cache_dir`` lacks, once the remote itself says it holds
-    every one (``_absent``, ``jobs`` requests at once); else the miss."""
+    every one (``batch.absent``, ``jobs`` requests at once); else the miss."""
     lacking = uncached(cache_dir, hashes)
-    absent = await _absent(remote, lacking, jobs)
+    absent = await batch.absent(remote, lacking, jobs)
     if isinstance(absent, exceptions.RemoteError):
         return _request_miss(absent)
     if absent:
@@ -630,9 +615,9 @@ def row_url(url: str, stage_name: str, run_key: str) -> str:
 async def _lacking(
     remote: protocol.RemoteStorage, hashes: list[str], jobs: int, whose: str
 ) -> list[str] | str:
-    """Which of ``hashes`` the remote itself says it lacks (``_absent``), or why it could not
-    say; ``whose`` names the objects."""
-    absent = await _absent(remote, hashes, jobs)
+    """Which of ``hashes`` the remote itself says it lacks (``batch.absent``), or why it could
+    not say; ``whose`` names the objects."""
+    absent = await batch.absent(remote, hashes, jobs)
     if isinstance(absent, exceptions.RemoteError):
         why = exceptions.describe_error(absent)
         return safe_detail(f"the remote could not say which of {whose} it holds: {why}")

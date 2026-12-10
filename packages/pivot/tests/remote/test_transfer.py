@@ -336,36 +336,45 @@ def test_get_target_hashes_refuses_every_unknown_target(lock_project: Path) -> N
 async def test_compare_status_counts_every_remote_object_for_an_empty_cache(
     lock_project: Path, mocker: MockerFixture
 ) -> None:
-    """With nothing cached (a fresh clone), every object on the remote is one the cache lacks."""
+    """With nothing cached (a fresh clone), every object on the remote is one the cache lacks;
+    the index keeps each entry the listing holds and drops each one it lacks."""
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_remote.list_hashes = mocker.AsyncMock(return_value={"abc123def4567890"})
-    mock_state = mocker.Mock(spec=state_mod.StateDB)
-    mock_state.remote_hashes_intersection.return_value = set()
+    with state_mod.StateDB(lock_project / ".pivot") as state_db:
+        state_db.remote_hashes_add("origin", {"abc123def4567890", "0123456789abcdef"})
 
-    result = await transfer.compare_status(set(), mock_remote, mock_state, "origin")
+        result = await transfer.compare_status(set(), mock_remote, state_db, "origin")
+        index = state_db.remote_hashes_intersection(
+            "origin", {"abc123def4567890", "0123456789abcdef"}
+        )
 
     assert result == RemoteStatus(local_only=set(), remote_only={"abc123def4567890"}, common=set())
+    assert index == {"abc123def4567890"}, "an entry the listing lacks is dropped"
 
 
-async def test_compare_status_trusts_the_index_as_push_does(
+async def test_compare_status_counts_only_what_the_listing_holds(
     lock_project: Path, mocker: MockerFixture
 ) -> None:
-    """An object the index records counts as on the remote, as push skips it, even when the
-    listing no longer shows it; one the listing shows is recorded in the index."""
+    """An object counts as on the remote only when the listing holds it, whatever the index
+    records: an indexed object the listing lacks is one to push, and its entry is dropped; a
+    cached object the listing holds is recorded in the index."""
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_remote.list_hashes = mocker.AsyncMock(
         return_value={"def456abc7890123", "fedcba9876543210"}
     )
-    mock_state = mocker.Mock(spec=state_mod.StateDB)
     local_hashes = {"abc123def4567890", "def456abc7890123", "111222333444555a"}
-    mock_state.remote_hashes_intersection.return_value = {"abc123def4567890"}
+    with state_mod.StateDB(lock_project / ".pivot") as state_db:
+        state_db.remote_hashes_add("origin", {"abc123def4567890"})
 
-    result = await transfer.compare_status(local_hashes, mock_remote, mock_state, "origin")
+        result = await transfer.compare_status(local_hashes, mock_remote, state_db, "origin")
+        index = state_db.remote_hashes_intersection("origin", local_hashes | {"fedcba9876543210"})
 
-    assert result["local_only"] == {"111222333444555a"}
-    assert result["remote_only"] == {"fedcba9876543210"}
-    assert result["common"] == {"abc123def4567890", "def456abc7890123"}
-    mock_state.remote_hashes_add.assert_called_once_with("origin", {"def456abc7890123"})
+    assert result == RemoteStatus(
+        local_only={"abc123def4567890", "111222333444555a"},
+        remote_only={"fedcba9876543210"},
+        common={"def456abc7890123"},
+    )
+    assert index == {"def456abc7890123"}, "the listing's answer replaces the index's"
 
 
 # -----------------------------------------------------------------------------
@@ -389,7 +398,8 @@ async def test_push_async_no_local_hashes(lock_project: Path, mocker: MockerFixt
 
 
 async def test_push_async_all_already_on_remote(lock_project: Path, mocker: MockerFixture) -> None:
-    """Push when all files on remote returns skipped count."""
+    """An object the index lists is skipped only once the remote says it holds it: the push asks
+    the remote about it, in one batch, and counts it skipped."""
 
     cache_dir = lock_project / ".pivot" / "cache"
     state_dir = lock_project / ".pivot"
@@ -400,14 +410,15 @@ async def test_push_async_all_already_on_remote(lock_project: Path, mocker: Mock
     (files_dir / "ab" / ("c" * 14)).write_text("content1")
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
+    # Set explicitly: an unset answer is a truthy MagicMock for every hash
+    mock_remote.bulk_exists = mocker.AsyncMock(return_value={hash1: True})
     mock_state = mocker.Mock(spec=state_mod.StateDB)
     mock_state.remote_hashes_intersection.return_value = {hash1}
 
     result = await transfer._push_async(cache_dir, state_dir, mock_remote, mock_state, "origin")
 
-    assert result["transferred"] == 0
-    assert result["skipped"] == 1
-    assert result["failed"] == 0
+    mock_remote.bulk_exists.assert_awaited_once_with([hash1], concurrency=mocker.ANY)
+    assert (result["transferred"], result["skipped"], result["failed"]) == (0, 1, 0)
 
 
 async def test_push_async_uploads_missing(lock_project: Path, mocker: MockerFixture) -> None:

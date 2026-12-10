@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import multiprocessing
@@ -18,6 +19,7 @@ from pivot.storage import cache, state
 from pivot.types import DeferredWrites, NoCommitRun
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from threading import Barrier
 
 
@@ -578,6 +580,29 @@ def test_remote_hashes_intersection_no_matches(tmp_path: pathlib.Path) -> None:
     assert result == set()
 
 
+def test_remote_hashes_all_returns_only_the_named_remotes_entries(tmp_path: pathlib.Path) -> None:
+    """Every entry of the named remote; none of a remote whose name begins with its name or
+    begins its name, and not its URL record."""
+    with state.StateDB(tmp_path) as db:
+        db.remote_hashes_add("origin", ["hash1", "hash2"])
+        db.remote_hashes_add("origin2", ["hash2", "hash3"])
+        db.remote_hashes_add("orig", ["hash4"])
+        db.remote_set_url("origin", "s3://bucket/prefix")
+
+        assert db.remote_hashes_all("origin") == {"hash1", "hash2"}
+        assert db.remote_hashes_all("origin2") == {"hash2", "hash3"}
+        assert db.remote_hashes_all("orig") == {"hash4"}
+
+
+def test_remote_hashes_all_of_an_empty_index_is_empty(tmp_path: pathlib.Path) -> None:
+    """A remote with no entry, in a database with none or with another remote's, has none."""
+    with state.StateDB(tmp_path) as db:
+        assert db.remote_hashes_all("origin") == set()
+        db.remote_hashes_add("origin2", ["hash1"])
+
+        assert db.remote_hashes_all("origin") == set()
+
+
 def test_remote_hashes_remove(tmp_path: pathlib.Path) -> None:
     """Removed hashes no longer exist."""
     db_path = tmp_path
@@ -589,6 +614,40 @@ def test_remote_hashes_remove(tmp_path: pathlib.Path) -> None:
         assert db.remote_hash_exists("origin", "hash1")
         assert not db.remote_hash_exists("origin", "hash2")
         assert db.remote_hash_exists("origin", "hash3")
+
+
+class _FullTransaction:
+    """A write transaction of a database at its size limit: each write raises LMDB's error."""
+
+    def put(self, key: bytes, value: bytes) -> bool:
+        raise lmdb.MapFullError("mdb_put: MDB_MAP_FULL: Environment mapsize limit reached")
+
+    def delete(self, key: bytes) -> bool:
+        raise lmdb.MapFullError("mdb_del: MDB_MAP_FULL: Environment mapsize limit reached")
+
+
+@contextlib.contextmanager
+def _full_write_transaction(
+    db: state.StateDB, timeout: float = 30.0
+) -> Generator[_FullTransaction]:
+    """``StateDB._write_transaction`` of a database at its size limit."""
+    yield _FullTransaction()
+
+
+def test_remote_hashes_remove_on_a_full_database_raises_database_full_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A remove whose write finds the database full raises the DatabaseFullError naming the
+    database that remote_hashes_add raises there, not LMDB's own error."""
+    with state.StateDB(tmp_path) as db:
+        db.remote_hashes_add("origin", ["hash1"])
+        monkeypatch.setattr(state.StateDB, "_write_transaction", _full_write_transaction)
+        with pytest.raises(state.DatabaseFullError) as added:
+            db.remote_hashes_add("origin", ["hash2"])
+        with pytest.raises(state.DatabaseFullError) as removed:
+            db.remote_hashes_remove("origin", ["hash1"])
+
+    assert str(removed.value) == str(added.value)
 
 
 def test_remote_index_clear(tmp_path: pathlib.Path) -> None:
