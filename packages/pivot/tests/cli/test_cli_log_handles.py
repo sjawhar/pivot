@@ -809,3 +809,388 @@ def test_console_deferral_release_collects_an_own_handles_held_record_without_a_
 
     assert pty_result.stderr == _HELD_AT_EXIT_PTY.encode(), pty_result
     assert pipe_result.stderr == _HELD_AT_EXIT_PIPE.encode(), pipe_result
+
+
+# An own handle, no emit of its own, on a logger of its own; the case's stdout is the pipeline's
+# own, a terminal exactly when stderr is one. A's call writes A1: on its stream, sets the stream to
+# stdout with setStream, writes A2: there and waits at the gate. B's call starts while stdout is
+# in place, writes B: on the stream as it finds it and ends. A's call sets the stream back to what
+# setStream returned, writes A3: and ends. Then the handler's stream is stderr, its __dict__ has
+# the same keys and values as before, and the main thread writes stdout's text to stderr as
+# written.
+_SETS_STREAM_AWAY_AND_BACK = r"""
+import io, logging, sys, threading
+
+TERMINAL = sys.stderr.isatty()
+
+
+class Away(io.StringIO):
+    def isatty(self):
+        return TERMINAL
+
+
+inside = threading.Event()  # A's call has set its stream to stdout and written there
+gate = threading.Event()  # lets A's call set its stream back
+
+
+class SetsAwayAndBack(logging.StreamHandler):
+    def handle(self, record):
+        if record.getMessage() != 'A':
+            self.stream.write('B:' + RAW + '\n')
+            return True
+        self.stream.write('A1:' + RAW + '\n')
+        old = self.setStream(sys.stdout)
+        self.stream.write('A2:' + RAW + '\n')
+        inside.set()
+        assert gate.wait(60), 'the gate was never opened'
+        self.setStream(old)
+        self.stream.write('A3:' + RAW + '\n')
+        return True
+
+
+handler = SetsAwayAndBack(sys.stderr)
+logger = logging.getLogger('own-handle-away-and-back')
+logger.propagate = False
+logger.handlers[:] = [handler]
+entries = dict(vars(handler))
+errors = []
+
+
+def _log_from_thread(message):
+    try:
+        logger.warning(message)
+    except BaseException as error:
+        errors.append(error)
+
+
+threads = {
+    name: threading.Thread(target=_log_from_thread, args=(name,), daemon=True)
+    for name in ('A', 'B')
+}
+previous = sys.stdout
+away = sys.stdout = Away()
+try:
+    threads['A'].start()
+    assert inside.wait(30), ('A never set its stream to stdout', errors)
+    threads['B'].start()
+    threads['B'].join(30)
+    assert not threads['B'].is_alive(), 'B did not end while A waited'
+finally:
+    gate.set()
+    for thread in threads.values():
+        if thread.ident is not None:
+            thread.join(30)
+    sys.stdout = previous
+assert not any(thread.is_alive() for thread in threads.values()), 'a thread did not end'
+assert errors == [], errors
+after = dict(vars(handler))
+assert after.get('stream') is sys.stderr, ('the handler ends on', after.get('stream'))
+assert set(after) == set(entries), (sorted(after), sorted(entries))
+changed = [key for key, value in entries.items() if after[key] is not value]
+assert not changed, changed
+sys.stderr.write(away.getvalue())
+"""
+# On a terminal, A's writes on stderr collected and escaped once as a whole, then stdout's text:
+# A's write there as written, since A set that stream itself, and B's call collected and escaped
+# on it. On a pipe, every write as written.
+_AWAY_AND_BACK_PTY = f"A1:{_VISIBLE}\\x0aA3:{_VISIBLE}\nA2:{_RAW}\nB:{_VISIBLE}\n"
+_AWAY_AND_BACK_PIPE = f"A1:{_RAW}\nA3:{_RAW}\nA2:{_RAW}\nB:{_RAW}\n"
+
+
+def test_overlapping_calls_restore_the_stream_that_an_own_handle_sets_away_and_back(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A call of a handler's own ``handle`` sets the handler's stream to another process stream
+    with ``setStream``, and later back to the stream that ``setStream`` returned, while a second
+    call of the same handler starts on the other stream and ends. After both calls the handler's
+    stream is the one it started on, and its ``__dict__`` is as before. On a terminal the first
+    call's writes on that stream are collected and escaped once as a whole, its write on the other
+    stream prints as written, and the second call's collection goes to the other stream; on a
+    pipe each write prints as written."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-away-and-back", _SETS_STREAM_AWAY_AND_BACK
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _AWAY_AND_BACK_PTY.encode(), pty_result
+    assert pipe_result.stderr == _AWAY_AND_BACK_PIPE.encode(), pipe_result
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False, one deferral for
+# each of two handlers. Each own handle filters its record, then gives it to the base handle,
+# which filters it again: on the logging thread for here:, and on a one-thread pool for pooled:,
+# waited for at most 30 seconds.
+_FILTERED_TWICE = r"""
+import concurrent.futures, logging, sys
+from pivot.cli import _run_common
+
+pool = concurrent.futures.ThreadPoolExecutor(1)
+
+
+class FiltersHere(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        return super().handle(record)
+
+
+class FiltersThenPools(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        return pool.submit(super().handle, record).result(timeout=30)
+
+
+root = logging.getLogger()
+saved = root.handlers[:]
+try:
+    for name, handler_class in (('here', FiltersHere), ('pooled', FiltersThenPools)):
+        handler = handler_class(sys.stderr)
+        handler.setFormatter(logging.Formatter('E:%(message)s'))
+        root.handlers[:] = [handler]
+        with _run_common.defer_console_logging(hold_now=False):
+            root.warning(name + ':' + RAW)
+finally:
+    root.handlers[:] = saved
+    pool.shutdown(wait=True)
+"""
+# Root's only handler, beneath the TUI's console deferral with hold_now=False: its own handle lets
+# the base handle filter and emit the record, and then the call on the thread named first waits
+# at the gate. The thread named second logs an equal warning, a record of its own, while first's
+# call waits.
+_OVERLAPPING_EQUAL_WARNINGS = r"""
+import logging, sys, threading
+from pivot.cli import _run_common
+
+inside = threading.Event()  # first's call has emitted its record and waits
+gate = threading.Event()  # lets first's call return
+
+
+class WaitsAfterEmitting(logging.StreamHandler):
+    def handle(self, record):
+        handled = super().handle(record)
+        if threading.current_thread().name == 'first':
+            inside.set()
+            assert gate.wait(60), 'the gate was never opened'
+        return handled
+
+
+handler = WaitsAfterEmitting(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+root = logging.getLogger()
+saved = root.handlers[:]
+errors = []
+
+
+def _log_from_thread():
+    try:
+        root.warning('same:' + RAW)
+    except BaseException as error:
+        errors.append(error)
+
+
+threads = {
+    name: threading.Thread(target=_log_from_thread, name=name, daemon=True)
+    for name in ('first', 'second')
+}
+root.handlers[:] = [handler]
+try:
+    with _run_common.defer_console_logging(hold_now=False):
+        try:
+            threads['first'].start()
+            assert inside.wait(30), ('first never emitted its record', errors)
+            threads['second'].start()
+            threads['second'].join(30)
+            assert not threads['second'].is_alive(), 'second did not end while first waited'
+        finally:
+            gate.set()
+            for thread in threads.values():
+                if thread.ident is not None:
+                    thread.join(30)
+finally:
+    root.handlers[:] = saved
+assert not any(thread.is_alive() for thread in threads.values()), 'a thread did not end'
+assert errors == [], errors
+"""
+# Each warning once, on a terminal and a pipe alike.
+_FILTERED_TWICE_LINES = f"E:here:{_VISIBLE}\nE:pooled:{_VISIBLE}\n"
+_EQUAL_WARNING_LINE = f"E:same:{_VISIBLE}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    (
+        pytest.param(_FILTERED_TWICE, _FILTERED_TWICE_LINES, id="filtered-twice"),
+        pytest.param(_OVERLAPPING_EQUAL_WARNINGS, _EQUAL_WARNING_LINE, id="overlapping-equal"),
+    ),
+)
+def test_console_deferral_prints_a_twice_filtered_or_overlapping_equal_warning_once(
+    terminal_probe_driver: terminal_probe.Probe, source: str, expected: str
+) -> None:
+    """Beneath the TUI's console deferral, before the TUI starts, a warning that its filter
+    accepts is claimed for its record there and then. (a) An own ``handle`` that filters its
+    record and then lets the base ``handle`` filter it again, on the same thread or on a
+    one-thread pool, prints the warning once: the second filter accepts the claiming record
+    itself. (b) Two overlapping calls of the handler's own ``handle``, from two threads, with
+    two distinct but equal warning records: the first call emits and waits, and the second
+    call's record, filtered while the first call still runs, is a repeat, so the warning prints
+    once. On a terminal and a pipe alike."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral-claims", source)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, expected.encode())
+
+
+# A handler on a logger of its own, whose stream is the case's stderr, Gated, and whose lock is a
+# SignalingLock. The call on the thread named decider takes the handler's lock to read the stream
+# that decides the call; the first time decider asks the stream's isatty, it waits to be let go,
+# which happens once the thread named setter, calling setStream with an io.StringIO, has started
+# to take the handler's lock. Decider's own handle then waits at the gate; once setStream has
+# returned, a third thread logs C: and ends, and the gate opens. Then the handler's stream is the
+# new one, and the main thread writes the new stream's text to stderr as written.
+_SET_WHILE_DECIDING = r"""
+import io, logging, sys, threading
+
+errors = []
+
+
+class Gated:
+    # The process's stderr for the case: it passes each write and flush on to the real stream.
+    def __init__(self, target):
+        self.target = target
+        self.asked = threading.Event()
+        self.let_go = threading.Event()
+
+    def isatty(self):
+        if threading.current_thread().name == 'decider' and not self.asked.is_set():
+            self.asked.set()
+            if not self.let_go.wait(60):
+                errors.append('the decider was never let go')
+        return self.target.isatty()
+
+    def write(self, text):
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class SignalingLock:
+    # A handler's RLock, forwarding each use to it, through acquire and a with statement alike.
+    # The thread named setter sets attempted as it starts to take the lock. A wait of 30 seconds
+    # raises, so two threads that take two locks in opposite orders fail the case, not hang it.
+    def __init__(self, lock):
+        self.lock = lock
+        self.attempted = threading.Event()
+
+    def acquire(self):
+        if threading.current_thread().name == 'setter':
+            self.attempted.set()
+        if not self.lock.acquire(timeout=30):
+            raise RuntimeError('waited 30 seconds for the handler lock')
+        return True
+
+    def release(self):
+        self.lock.release()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *details):
+        self.release()
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+
+
+inside = threading.Event()  # decider's own handle runs
+gate = threading.Event()  # lets decider's own handle return
+
+
+class WaitsWhenDeciding(logging.StreamHandler):
+    # An own handle: decider's call waits at the gate; any other call goes to the base handle.
+    def handle(self, record):
+        if threading.current_thread().name == 'decider':
+            inside.set()
+            assert gate.wait(60), 'the gate was never opened'
+            return True
+        return super().handle(record)
+
+
+def _started(name, target, *args):
+    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _log(message):
+    try:
+        logger.warning(message)
+    except BaseException as error:
+        errors.append(error)
+
+
+def _set_stream(stream):
+    try:
+        handler.setStream(stream)
+    except BaseException as error:
+        errors.append(error)
+
+
+previous = sys.stderr
+gated = sys.stderr = Gated(previous)
+log_file = io.StringIO()
+threads = {}
+try:
+    handler = WaitsWhenDeciding(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    handler.lock = SignalingLock(handler.lock)
+    logger = logging.getLogger('own-handle-set-while-deciding')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    try:
+        threads['decider'] = _started('decider', _log, 'D')
+        assert gated.asked.wait(30), ('the decider never asked its stream', errors)
+        threads['setter'] = _started('setter', _set_stream, log_file)
+        assert handler.lock.attempted.wait(30), ('setStream never tried the lock', errors)
+        gated.let_go.set()
+        assert inside.wait(30), ("the decider's own handle never ran", errors)
+        threads['setter'].join(30)
+        assert not threads['setter'].is_alive(), 'setStream did not return'
+        threads['third'] = _started('third', _log, 'C:' + RAW)
+        threads['third'].join(30)
+        assert not threads['third'].is_alive(), 'the third call did not end'
+    finally:
+        gated.let_go.set()
+        gate.set()
+        for thread in threads.values():
+            thread.join(30)
+finally:
+    sys.stderr = previous
+assert not any(thread.is_alive() for thread in threads.values()), 'a thread did not end'
+assert errors == [], errors
+assert vars(handler)['stream'] is log_file, ('the handler ends on', vars(handler)['stream'])
+sys.stderr.write(log_file.getvalue())
+"""
+# The new stream's text, on a terminal and a pipe alike: the third call's line, the formatter's
+# text as written, since that stream is no process stream. The old stream gets nothing.
+_SET_WHILE_DECIDING_LINE = f"E:C:{_RAW}\n"
+
+
+def test_set_stream_made_while_an_own_handle_call_decides_on_its_stream_is_kept(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A call of a handler's own ``handle`` reads the stream that decides the call, makes its
+    collector and puts its stand-in in place in one step under the handler's lock, so a
+    ``setStream`` from another thread, made while that read runs the stream's ``isatty``, waits
+    for the lock and lands after the stand-in is in place. It is not lost: a record that a third
+    thread logs while the call still runs goes to the new stream, not the old one, and the
+    handler ends on the new stream, on a terminal and a pipe alike."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-set-while-deciding", _SET_WHILE_DECIDING
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _SET_WHILE_DECIDING_LINE.encode())
