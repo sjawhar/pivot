@@ -282,12 +282,12 @@ def test_gc_refuses_and_names_the_register_entry_whose_root_is_absent(
 def test_gc_summary_states_the_grace_it_applied(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:
-    """A grace under 0.05 h prints as "the last 0.0h", which reads as no grace at all."""
+    """A grace under 0.05 h would print as "the 0.0h grace" with one decimal, suggesting none."""
     _helper_publish(workspace, "young")
 
     result = _helper_run(runner, "--dry-run", "--grace-hours", "0.01")
 
-    assert "published in the last 0.01h" in result.output, result.output
+    assert "by the 0.01h grace" in result.output, result.output
 
 
 # =============================================================================
@@ -327,14 +327,20 @@ def test_gc_reports_a_lock_it_cannot_parse_as_a_pivot_error(
 def test_gc_collects_nothing_in_a_project_that_has_never_cached_anything(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:
-    """`pivot init` creates no cache directory, and `gc` opens `<cache>/gc.lock` without
-    creating its parent, so the first `pivot gc` of a fresh checkout exits 1 with "cannot
-    open …/gc.lock (No such file or directory). Collecting a cache needs write access to
-    it" — which blames permissions for an empty cache. A cache with no objects is a
-    collection of nothing, not a failure.
-    """
+    """A project with no cache reports no objects and creates no cache while collecting."""
     shutil.rmtree(workspace["cache_dir"])
 
     result = _helper_run(runner, "--dry-run")
 
     assert result.exit_code == 0, result.output
+
+    json_result = _helper_run(runner, "--dry-run", "--json")
+
+    assert json_result.exit_code == 0, json_result.output
+    document = json.loads(json_result.stdout)
+    assert document["scanned"] == {"objects": 0, "bytes": 0}, document
+    assert document["kept"]["objects"] == 0, document
+    assert document["kept"]["bytes"] == 0, document
+    assert all(count == 0 for count in document["kept"]["by"].values()), document
+    assert document["removed"] == {"objects": 0, "bytes": 0}, document
+    assert not workspace["cache_dir"].exists(), "collecting created an empty cache"

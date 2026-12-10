@@ -4,11 +4,15 @@ trees and a cache register on a read-only mount, git projects that the installed
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
 repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
-swapped once its lookup found it, a copy that must not go through userspace, values that fail the
-test when they are turned into text, values whose text holds a line feed or whose conversion
-raises, a YAML alias chain that doubles at each level, the characters that reorder or break a line,
-a module imported before Pivot's import recorder is installed, venvs that CI-only tests install
-with uv, and an edit a file watcher sees as one change."""
+swapped once its lookup found it, a path removed before a call reads it, a copy that must not go
+through userspace, hard links to one cache object refused, failed or filled to the filesystem's
+limit, a directory made writable for a block, a tree member or every member of a tree made a
+private copy, a tree marked for another listing, the commands that delete a project or a tree a
+commit refused, values that fail the test when they are turned into text, values whose text
+holds a line feed or whose conversion raises, a YAML alias chain that doubles at each level, the
+characters that reorder or break a line, a module imported before Pivot's import recorder is
+installed, venvs that CI-only tests install with uv, and an edit a file watcher sees as one
+change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -26,6 +30,8 @@ import logging
 import os
 import pathlib
 import re
+import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -39,9 +45,9 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 import anyio
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, project, stage_def
+from pivot import cli, compose, discovery, exceptions, project, stage_def, types
 from pivot import names as stage_names
-from pivot.storage import cache, naming, state, store, track
+from pivot.storage import cache, listing, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
@@ -52,9 +58,8 @@ if TYPE_CHECKING:
 
     import click.testing
 
-    from pivot import types
     from pivot.registry import PipelineLike
-    from pivot.storage import listing, ownership
+    from pivot.storage import ownership
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -551,6 +556,155 @@ def no_userspace_copy(*args: object, **kwargs: object) -> None:
     """Stands for ``shutil.copyfileobj`` where a copy must go through the kernel
     (``storage.regular_file.copy_regular_file``): a call fails the test."""
     raise AssertionError("the bytes were copied through userspace")
+
+
+def refuse_links_to(
+    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path, link_errno: int
+) -> None:
+    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path,
+    naming that object and the link as os.link names them."""
+    real_link = os.link
+
+    def _link(source: str, dest: str, **kwargs: Any) -> None:
+        if pathlib.Path(source) == cache_path:
+            raise OSError(link_errno, os.strerror(link_errno), source, None, dest)
+        real_link(source, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
+
+
+def remove_before(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, path: pathlib.Path
+) -> list[pathlib.Path]:
+    """Wrap ``owner.name`` so its first call whose first argument is ``path`` records and
+    removes it, then makes the real call: a path removed after the caller found it.
+    Every other call, a later one with ``path`` included, is the real function's alone.
+    Return the record."""
+    real = getattr(owner, name)
+    removed = list[pathlib.Path]()
+
+    def _remove_then_call(first: str | os.PathLike[str], *args: Any, **kwargs: Any) -> Any:
+        if not removed and pathlib.Path(first) == path:
+            removed.append(path)
+            path.unlink()
+        return real(first, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, _remove_then_call)
+    return removed
+
+
+# Above ext4's limit of 65,000 hard links per file.
+_LINK_LIMIT_PROBE = 70_000
+
+
+def fill_hard_links(target: pathlib.Path, scratch: pathlib.Path) -> None:
+    """Hard-link ``target`` from ``scratch`` until the filesystem refuses another link with
+    EMLINK; skip the test on a filesystem that allows more than _LINK_LIMIT_PROBE links."""
+    scratch.mkdir()
+    for i in range(_LINK_LIMIT_PROBE):
+        try:
+            os.link(target, scratch / str(i))
+        except OSError as e:
+            if e.errno != errno.EMLINK:
+                raise
+            return
+    pytest.skip(f"{target}'s filesystem allows more than {_LINK_LIMIT_PROBE} hard links")
+
+
+@contextlib.contextmanager
+def writable_directory(directory: pathlib.Path) -> Generator[None]:
+    """Give the owner write on ``directory`` for the block, a cache tree's read-only one
+    included, then put its mode back. Directories only: a file there may be a hard link of a
+    cache object, which a chmod would change too."""
+    mode = stat.S_IMODE(os.lstat(directory).st_mode)
+    os.chmod(directory, mode | stat.S_IWUSR)
+    try:
+        yield
+    finally:
+        os.chmod(directory, mode)
+
+
+def copy_tree_member(member: pathlib.Path, mode: int) -> None:
+    """Make the file ``member`` of a whole-directory cache tree a private copy with ``mode``, as
+    pivot 0.12.8's ``copytree`` left every member: its bytes copied beside it, given ``mode``,
+    and renamed over it (``writable_directory``). A member that was a hard link of its cache
+    object no longer shares it, and the object keeps its mode and bytes."""
+    staged = member.with_name(f".{member.name}.private-copy")
+    with writable_directory(member.parent):
+        shutil.copyfile(member, staged)
+        os.chmod(staged, mode)
+        os.replace(staged, member)
+
+
+def copy_tree_members(tree: pathlib.Path, hashed: listing.HashedDirectory) -> None:
+    """Give the whole-directory cache tree ``tree`` of ``hashed`` the form pivot 0.12.8
+    published: each member a private copy with the mode of its listed bit
+    (``copy_tree_member``)."""
+    for entry in hashed["listing"]["files"]:
+        copy_tree_member(tree / entry["relpath"], 0o555 if entry["isexec"] else 0o444)
+
+
+def mark_for_another_listing(tree: pathlib.Path) -> listing.DirListing:
+    """Overwrite the marker of the marked whole-directory cache tree ``tree`` with the bytes of
+    another listing, as a listing whose hash is the same leaves it; return that listing."""
+    marker = cache._tree_layout_marker(tree)
+    other = listing.DirListing(
+        files=[
+            types.DirManifestEntry(
+                relpath="other.txt", hash="0123456789abcdef", size=6, isexec=False
+            )
+        ],
+        empty_dirs=[],
+    )
+    other_bytes = listing.encode(other)
+    assert other_bytes != marker.read_bytes()
+    cache._mark_tree(tree, other_bytes)
+    assert marker.read_bytes() == other_bytes
+    return other
+
+
+# The page, and the section of it, whose one ``sh`` block ``delete_commands`` reads
+_CACHING_DOC = pathlib.Path(__file__).parents[3] / "docs" / "concepts" / "caching.md"
+_DELETE_HEADING = re.compile(r"^(#+) Deleting a project\n", re.MULTILINE)
+_SH_BLOCK = re.compile(r"^```sh\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+
+
+def delete_commands(path: pathlib.Path) -> list[str]:
+    """Each command of the one ``sh`` block in the section "Deleting a project" of
+    ``docs/concepts/caching.md``, in order, with ``<project>`` replaced by ``path`` quoted for
+    ``sh`` (``shlex.quote``)."""
+    text = _CACHING_DOC.read_text()
+    heading = _DELETE_HEADING.search(text)
+    assert heading is not None, f'{_CACHING_DOC} has no heading "Deleting a project"'
+    section = text[heading.end() :]
+    following = re.search(rf"^#{{1,{len(heading[1])}}} ", section, re.MULTILINE)
+    if following is not None:
+        section = section[: following.start()]
+    blocks = _SH_BLOCK.findall(section)
+    assert len(blocks) == 1, f'"Deleting a project" in {_CACHING_DOC} holds {len(blocks)} sh blocks'
+    quoted = shlex.quote(str(path))
+    return [line.replace("<project>", quoted) for line in blocks[0].splitlines() if line.strip()]
+
+
+def run_commands(commands: list[str]) -> None:
+    """Run each of ``commands`` with ``sh -c``, in order: each exits 0."""
+    for command in commands:
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
+
+
+def run_refusal_commands(message: str, tree: pathlib.Path) -> None:
+    """Run (``run_commands``) the commands a commit refused at the tree ``tree`` gives, which
+    must be the first ``message`` gives in backticks once its whitespace is joined (the CLI's
+    output wraps): the commands of "Deleting a project" given the tree (``delete_commands``),
+    then an ``rm -f`` of its marker. The tree and its marker are then gone."""
+    marker = cache._tree_layout_marker(tree)
+    expected = [*delete_commands(tree), f"rm -f {shlex.quote(str(marker))}"]
+    spans = re.findall(r"`([^`]+)`", " ".join(message.split()))
+    assert spans[: len(expected)] == expected, message
+    run_commands(expected)
+    assert not os.path.lexists(tree)
+    assert not os.path.lexists(marker)
 
 
 # The 11 characters Pivot treats as control characters besides Unicode category Cc: the

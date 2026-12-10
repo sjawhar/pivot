@@ -61,22 +61,46 @@ def _summary_lines(
 ) -> list[str]:
     """The two lines every collection prints before saying what it removed.
 
-    ``.pvt`` files name objects exactly as a lock does and are counted with the locks.
+    ``.pvt`` files name objects exactly as a lock does and are counted with the locks. A run
+    whose ``unfollowed`` count is not zero prints its unfollowed-link reason in place of the
+    per-reason counts. A keep-everything run of a cache that holds no objects counts none as
+    unfollowed, so it prints the per-reason counts, each reason keeping 0 objects.
     """
     kept = result["kept"]
     by = kept["by"]
     counts = roots["counts"]
+    reasons = (
+        "every object was kept because a symlink this run could not follow may hide records"
+        if by["unfollowed"]
+        else (
+            f"{by['locks'] + by['run_cache']:,} named by {counts['locks']:,} locks and "
+            + f"{counts['rows']:,} run-cache entries in {len(scopes)} projects,\n"
+            + f"  {by['links']:,} by {counts['links']:,} workspace links, "
+            + f"{by['grace']:,} by the {_format_grace(grace_hours)}h grace, "
+            + f"{by['hardlinked']:,} still hardlinked elsewhere"
+        )
+    )
     return [
         f"Scanned {result['scanned']['objects']:,} objects "
         + f"({gc.format_bytes(result['scanned']['bytes'])}) in "
         + f"{display.escape_control(str(object_root))}.",
-        f"Kept {kept['objects']:,} objects ({gc.format_bytes(kept['bytes'])}): "
-        + f"{by['locks'] + by['run_cache']:,} named by {counts['locks']:,} locks and "
-        + f"{counts['rows']:,} run-cache entries in {len(scopes)} projects,\n"
-        + f"  {by['links']:,} by {counts['links']:,} workspace links, "
-        + f"{by['grace']:,} published in the last {_format_grace(grace_hours)}h, "
-        + f"{by['hardlinked']:,} still hardlinked elsewhere.",
+        f"Kept {kept['objects']:,} objects ({gc.format_bytes(kept['bytes'])}): " + f"{reasons}.",
     ]
+
+
+def _warn_unfollowed(roots: Roots) -> None:
+    """Warn that unfollowed symlinks keep every cache object (``Roots.outward_dirs``)."""
+    _echo(
+        "Warning: could not follow symlinked directories that leave the project, "
+        + "classify a symlink as a cache object, or follow a symlink whose target is "
+        + "missing: "
+        + ", ".join(display.escape_control(d) for d in roots["outward_dirs"])
+        + ". The records under them are invisible, so this run keeps every cache "
+        + "object and removes nothing. Move the directory inside the project, point "
+        + "the link at a path inside the project, repair the link, or mount its "
+        + "target. Nothing was removed.",
+        to_stderr=True,
+    )
 
 
 def _linked_disclosure(plan: Plan) -> str:
@@ -85,7 +109,8 @@ def _linked_disclosure(plan: Plan) -> str:
     return (
         f"--remove-linked: {linked['objects']:,} of the {len(plan['doomed']):,} objects to "
         + f"remove ({gc.format_bytes(linked['bytes'])}) are still hardlinked outside this "
-        + "cache; removing them frees nothing until that other entry goes."
+        + "cache or in a tree this run keeps; removing them frees nothing until that other "
+        + "entry goes."
     )
 
 
@@ -138,12 +163,18 @@ def _confirm(plan: Plan, object_root: pathlib.Path, *, assume_yes: bool) -> None
     type=click.FloatRange(min=0),
     default=gc.DEFAULT_GRACE_HOURS,
     show_default=True,
-    help="Keep every object published in the last N hours, named or not.",
+    help=(
+        "Keep every object published, or whose hard links changed, in the last N hours, named "
+        "or not."
+    ),
 )
 @click.option(
     "--remove-linked",
     is_flag=True,
-    help="Also remove objects a directory entry outside the cache still hardlinks.",
+    help=(
+        "Also remove objects a directory entry outside the cache, or a tree this run keeps, "
+        "still hardlinks."
+    ),
 )
 @click.option(
     "--json",
@@ -165,9 +196,10 @@ def gc_cmd(
 
     Pivot keeps every object named by a stage lock, a `.pvt` file, a run-cache row or a
     workspace link, in this project and in every project the cache records;
-    every object published in the last --grace-hours; and every object a directory entry
-    outside the cache still hardlinks. It removes the rest, and first prunes this project's
-    run history to core.run_history_retention, as every pipeline run does.
+    every object published, or whose hard links changed, in the last --grace-hours; and every
+    object a directory entry outside the cache, or a file of a tree this run keeps, still
+    hardlinks. It removes the rest, and first prunes this project's run history to
+    core.run_history_retention, as every pipeline run does.
 
     A cache outside the project root may hold another project's outputs, whose records this
     project cannot read. Pivot records each project that uses a cache under <cache>/projects/
@@ -193,18 +225,13 @@ def gc_cmd(
         naming.register_project(cache_dir, project_root, state_dir, layout=snapshot.layout)
 
     if not cache_dir.is_dir():
-        # N4: a cache that has never stored anything has nothing to collect. Pivot does not
-        # create it just to lock it; it reports nothing to remove and exits 0.
-        empty = gc.GcResult(
-            cache=str(cache_dir),
-            scanned=gc.ObjectCount(objects=0, bytes=0),
-            kept=gc.Kept(
-                objects=0,
-                bytes=0,
-                by=gc.KeptBy(locks=0, run_cache=0, links=0, grace=0, hardlinked=0),
-            ),
-            removed=gc.ObjectCount(objects=0, bytes=0),
-            projects=[str(scope["root"]) for scope in scopes],
+        # A cache that has never stored anything has nothing to collect. Pivot does not create
+        # it just to lock it; it reports nothing to remove and exits 0.
+        empty = gc.result_document(
+            cache_dir,
+            gc.empty_plan(),
+            gc.ObjectCount(objects=0, bytes=0),
+            scopes,
             dry_run=dry_run,
         )
         if output_json:
@@ -223,9 +250,7 @@ def gc_cmd(
     with gc.collection_lock(snapshot):
         # The plan and the prompt stay OUTSIDE the naming lock, so a dry run and a prompted
         # user do not block writers. The confirmed non-dry path takes the naming lock
-        # exclusively to re-read the register, prune, collect roots and delete — while it
-        # holds the lock, no writer can name a cache object, so the plan it builds is correct
-        # by construction and needs no re-read in execute_plan.
+        # exclusively to re-read the register, prune, collect roots and delete.
         try:
             roots = gc.collect_roots(
                 scopes,
@@ -235,17 +260,7 @@ def gc_cmd(
             )
             keep_all = bool(roots["outward_dirs"])
             if roots["outward_dirs"]:
-                _echo(
-                    "Warning: could not follow symlinked directories that leave the project, "
-                    + "classify a symlink as a cache object, or follow a symlink whose target is "
-                    + "missing: "
-                    + ", ".join(display.escape_control(d) for d in roots["outward_dirs"])
-                    + ". The records under them are invisible, so this run keeps every cache "
-                    + "object and removes nothing. Move the directory inside the project, point "
-                    + "the link at a path inside the project, repair the link, or mount its "
-                    + "target. Nothing was removed.",
-                    to_stderr=True,
-                )
+                _warn_unfollowed(roots)
             plan = gc.build_plan(
                 snapshot, roots, grace_hours=grace_hours, remove_linked=remove_linked
             )
@@ -271,9 +286,12 @@ def gc_cmd(
                 with gc.naming_exclusive(snapshot):
                     scopes = gc.resolve_scopes(snapshot, project_root, state_dir, project_paths)
                     roots = gc.collect_roots(scopes, snapshot)
-                    keep_all = bool(roots["outward_dirs"])
                     removed = gc.ObjectCount(objects=0, bytes=0)
-                    if not keep_all:
+                    if roots["outward_dirs"]:
+                        if not keep_all:
+                            _warn_unfollowed(roots)
+                        plan = gc.keep_everything(plan["scanned"])
+                    else:
                         pruned = _apply_prune(state_dir, retention)
                         if pruned:
                             _echo(
@@ -283,13 +301,7 @@ def gc_cmd(
                             )
                             gc.reread_run_cache(roots, scopes, snapshot)
                         if plan["doomed"]:
-                            removed = gc.execute_plan(
-                                plan,
-                                snapshot=snapshot,
-                                roots=roots,
-                                grace_hours=grace_hours,
-                                remove_linked=remove_linked,
-                            )
+                            removed = gc.execute_plan(plan, snapshot=snapshot, roots=roots)
         except gc.ProjectUnreadableError as e:
             raise exceptions.CacheCollectionRefusedError(
                 gc.refusal_unreadable(
