@@ -1757,13 +1757,19 @@ def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> 
     """Whether `function`, whose code is code of a run's verified bytes, carries the defaults its
     `def` in those bytes gives (`definitions`). A `def` computes its defaults in the enclosing
     code, so equal code says nothing of them. So the same parameters must have defaults as in the
-    `def`, and each default it writes as a literal must equal that literal (`_default_matches`):
-    the bytes give that default's whole value, and a function that carries another one did not
-    get it from them. The fingerprint also compares each such default's live value with its
-    literal, and records one that differs by value (`fingerprint._process_default_values`). The
-    fingerprint reads a lambda's defaults, and a default written as any other expression, from
-    the live function, so those pass. A function with no `def` in the bytes passes only with no
-    defaults. Raw tuple and dict methods read the defaults, so no method of a subclass runs."""
+    `def`, and each default it writes as a literal must match that literal (`_default_matches`):
+    a scalar or a tuple by value and exact type, since the bytes give its whole value and a
+    function that carries another one did not get it from them; a list, a dict or a set by its
+    exact type alone, also inside a tuple. That is safe because the fingerprint compares each
+    literal default's live value with its literal and records one that differs
+    (`fingerprint._process_default_values`), so a container default from other text, or one the
+    module filled before Pivot recorded its file (a memo dict, a registry list), still changes
+    the manifest. A check of a container's items here would make a preloaded module's own memo
+    or registry function unreadable, and a container default of an unreadable function makes its
+    stage fail. The fingerprint reads a lambda's defaults, and a default written as any other
+    expression, from the live function, so those pass. A function with no `def` in the bytes
+    passes only with no defaults. Raw tuple and dict methods read the defaults, so no method of a
+    subclass runs."""
     code = function.__code__
     if code.co_name == "<lambda>":
         return True
@@ -1795,15 +1801,39 @@ def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> 
 
 def _default_matches(value: object, expression: ast.expr) -> bool:
     """Whether `value` may be the default a `def` writes as `expression`: any value when
-    `ast.literal_eval` finds no literal in the expression, else only a value equal to that literal
-    (`fingerprint.equals_literal`). A literal this process lacks the memory or the stack to
-    evaluate here is not trusted, since the fingerprint may still take it as a literal."""
+    `ast.literal_eval` finds no literal in the expression, else only a value that matches that
+    literal (`_matches_literal`): a scalar or a tuple by value and exact type, a list, a dict or a
+    set by its exact type alone, also inside a tuple, since the fingerprint records a literal
+    default whose live value differs (`_defaults_match`). A literal this process lacks the memory
+    or the stack to evaluate here is not trusted, since the fingerprint may still take it as a
+    literal."""
     try:
         literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):
         return True
     except (MemoryError, RecursionError):
         return False
+    return _matches_literal(value, literal)
+
+
+def _matches_literal(value: object, literal: object) -> bool:
+    """Whether `value` matches `literal`, a value `ast.literal_eval` gives: a list, a dict or a
+    set by its exact type alone; a tuple by its exact type, its length and each item by this same
+    rule; any other literal by value and exact type (`fingerprint.equals_literal`). Each type is
+    compared with `is` before anything of `value` is read, and a tuple's items are read with the
+    raw tuple method, so no code of a subclass runs. The recursion follows `literal`, whose depth
+    its source bounds."""
+    kind = type(literal)
+    if kind is list or kind is dict or kind is set:
+        return type(value) is kind
+    if kind is tuple:
+        items = cast("tuple[object, ...]", value)
+        expected = cast("tuple[object, ...]", literal)
+        return (
+            type(value) is tuple
+            and len(items) == len(expected)
+            and all(map(_matches_literal, _TUPLE_ITER(items), expected))
+        )
     return fingerprint.equals_literal(value, literal)
 
 

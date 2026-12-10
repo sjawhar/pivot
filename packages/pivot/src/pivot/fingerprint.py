@@ -4733,10 +4733,11 @@ _REPR_LITERAL_TYPE_IDS = frozenset(map(id, (float, complex)))
 def equals_literal(value: object, literal: object) -> bool:
     """Whether `value` equals `literal`, a value `ast.literal_eval` gives, with the same exact type
     at every level: a tuple or a list item by item, a dict item by item in order, since a program
-    can observe that order, a set by its members (`_literal_set_members`), a float or a complex by
-    its repr, and any other scalar with `==`. Each type is compared before anything of `value` is
-    read, and only exact builtin types are read, so no `__eq__`, `__hash__` or `__repr__` of user
-    code runs. The recursion follows `literal`, whose depth its source bounds."""
+    can observe that order, a set by its size and then its members (`_literal_set_members`), a
+    float or a complex by its repr, and any other scalar with `==`. Each type is compared before
+    anything of `value` is read, and only exact builtin types are read, so no `__eq__`, `__hash__`
+    or `__repr__` of user code runs. The recursion follows `literal`, whose depth its source
+    bounds."""
     kind = type(literal)
     if type(value) is not kind:
         return False
@@ -4753,8 +4754,12 @@ def equals_literal(value: object, literal: object) -> bool:
             and all(map(equals_literal, mapping.values(), expected_mapping.values()))
         )
     if kind is set:
-        members = _literal_set_members(cast("set[object]", value))
-        return members is not None and members == _literal_set_members(cast("set[object]", literal))
+        members = cast("set[object]", value)
+        expected_members = cast("set[object]", literal)
+        if len(members) != len(expected_members):
+            return False
+        keys = _literal_set_members(members)
+        return keys is not None and keys == _literal_set_members(expected_members)
     if id(kind) in _REPR_LITERAL_TYPE_IDS:
         return repr(value) == repr(literal)
     return id(kind) in _EQUAL_LITERAL_TYPE_IDS and value == literal

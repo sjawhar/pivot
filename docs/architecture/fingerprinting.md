@@ -455,17 +455,22 @@ module's namespace and whose code equals the code its verified bytes compile to 
 authority (CPython's code equality compares bytecode, constants, names and line table). A `def`
 computes its defaults outside the function's code, so such a function must also carry the
 defaults of its `def` in those bytes: the same parameters have defaults, and each default the
-`def` writes as a literal equals that literal with the same types at every level, a dict's items
-in the same order and a float's sign included. The bytes give such a default's whole value, so a
-function that carries another one did not get it from them. The fingerprint also compares each
-literal default's live value with its literal and records one that differs by value (see
-[Module-Level Values](#module-level-values)). A lambda's defaults, and a default the `def` writes
-as any other expression, are read from the live function by the fingerprint, so they need not
-match. A function compiled from other text under the same file and first line, or carrying other
-defaults, stays unreadable. The identity-checked walk visits the complete finite graph, skipping
-exact source-free scalars, so unrelated data cannot hide later declarations. It does not call
-wrapper attribute hooks. Library classes, including frozen standard-library classes, need no
-user-source witness and add no unreadable-source mark.
+`def` writes as a literal matches that literal. A scalar matches by value and exact type, a
+float's sign included, and a tuple by its exact type, its length and each item: the bytes give
+such a value whole, so a function that carries another one did not get it from them. A list, a
+dict or a set, also one inside a tuple, matches by its exact type alone. That is safe because the
+fingerprint compares each literal default's live value with its literal and records one that
+differs by value (see [Module-Level Values](#module-level-values)), so a container default from
+other text, or one the module filled before Pivot recorded its file (a memo dict, a registry
+list), still changes the stage's manifest. A check of a container's items would make a preloaded
+module's own memo or registry function unreadable, and a container default of an unreadable
+function makes its stage fail. A lambda's defaults, and a default the `def` writes as any other
+expression, are read from the live function by the fingerprint, so they need not match. A
+function compiled from other text under the same file and first line, or carrying defaults that
+do not match its `def`'s, stays unreadable. The identity-checked walk visits the complete finite
+graph, skipping exact source-free scalars, so unrelated data cannot hide later declarations. It
+does not call wrapper attribute hooks. Library classes, including frozen standard-library
+classes, need no user-source witness and add no unreadable-source mark.
 
 Limits of this authority, which arise only when other text compiled under a preloaded module's
 file name gives a function the same code as the file's:
@@ -474,6 +479,11 @@ file name gives a function the same code as the file's:
   function.
 - The bounds and constraints of such a function's type parameters are read from the file's text,
   not from the function.
+- A `dict` default of such a function that holds the items of the file's literal in another
+  order is recorded by its form, which does not record the order of a dict's keys: the manifest
+  shows that the default differs from the literal, but a change from one such order to another
+  changes no manifest. It is the same for a mutated `dict` default in a module imported after
+  the recorder.
 
 An ordinary edit of an annotation or a bound changes the file's bytes, so the stages that use the
 file rerun. Even for such a function, other annotations, bounds or constraints change behavior
@@ -1246,7 +1256,7 @@ fingerprint needed that downgrade is marked (`RegistryStageInfo.unsafe_fingerpri
 and neither `pivot repro` nor `pivot commit` files its result in the run cache or
 restores one from it.
 
-A default the `def` writes as a literal, such as `keys=("a", "b")` or `cols=["a", "b"]`, is skipped only while its live value equals that literal with the same types at every level (a dict's items in the same order, a float's sign included; `(1.0, 2)` does not equal the literal `(1, 2)`): the AST hash covers it, so an unchanged literal default records nothing and no manifest changes. Once the live value differs, as for a `__defaults__` assigned after load or a literal list or dict the function mutates, the default is recorded by value under `default:<function>.<parameter>`: by its text when it is a value a module-level read records by value (a tuple or frozenset of scalars, a compiled regex), else by the hash of its form. Its stage then reruns instead of reusing an output made with the old default, and such a list, dict or set is not refused as a module-level one is.
+A default the `def` writes as a literal, such as `keys=("a", "b")` or `cols=["a", "b"]`, is skipped only while its live value equals that literal with the same types at every level (a dict's items in the same order, a float's sign included; `(1.0, 2)` does not equal the literal `(1, 2)`): the AST hash covers it, so an unchanged literal default records nothing and no manifest changes. Once the live value differs, as for a `__defaults__` assigned after load or a literal list or dict the function mutates, the default is recorded by value under `default:<function>.<parameter>`: by its text when it is a value a module-level read records by value (a tuple or frozenset of scalars, a compiled regex), else by the hash of its form. Its stage then reruns instead of reusing an output made with the old default, and such a list, dict or set is not refused as a module-level one is. Content its form cannot read is still refused, as in any bound value (`fingerprint._admit`): a lock, a numpy `Generator` or a library proxy held in a memo dict refuses the stage.
 
 ## Why AST + getclosurevars?
 

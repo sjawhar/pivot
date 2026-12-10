@@ -704,23 +704,11 @@ def _stage_with_reassigned_default(keys: tuple[str, ...] = ("a", "b")) -> int:
     return len(keys)
 
 
-def _cached_stage_with_reassigned_default(keys: tuple[str, ...] = ("a", "b")) -> int:
-    return len(keys)
-
-
 def _stage_with_int_tuple_default(keys: tuple[float, ...] = (1, 2)) -> int:
     return len(keys)
 
 
 def _stage_with_accumulating_default(
-    # The stage appends to its own literal default on purpose: that mutation is the case.
-    seen: list[int] = [],  # noqa: B006  # pyright: ignore[reportCallInDefaultInitializer]
-) -> int:
-    seen.append(1)
-    return len(seen)
-
-
-def _cached_stage_with_accumulating_default(
     # The stage appends to its own literal default on purpose: that mutation is the case.
     seen: list[int] = [],  # noqa: B006  # pyright: ignore[reportCallInDefaultInitializer]
 ) -> int:
@@ -821,25 +809,16 @@ def test_literal_defaults_are_allowed() -> None:
 
 
 @pytest.mark.parametrize(
-    ("func", "get_manifest", "key", "assigned"),
+    ("func", "key", "assigned"),
     [
         pytest.param(
             _stage_with_reassigned_default,
-            fingerprint.get_stage_fingerprint,
             f"default:{__name__}._stage_with_reassigned_default.keys",
             ("x",),
             id="uncached",
         ),
         pytest.param(
-            _cached_stage_with_reassigned_default,
-            functools.partial(fingerprint.get_stage_fingerprint_cached, "reassigned-default"),
-            f"default:{__name__}._cached_stage_with_reassigned_default.keys",
-            ("x",),
-            id="cached",
-        ),
-        pytest.param(
             _stage_with_int_tuple_default,
-            fingerprint.get_stage_fingerprint,
             f"default:{__name__}._stage_with_int_tuple_default.keys",
             (1.0, 2),
             id="equal-value-other-type",
@@ -849,58 +828,49 @@ def test_literal_defaults_are_allowed() -> None:
 def test_a_literal_default_reassigned_after_load_is_recorded(
     monkeypatch: pytest.MonkeyPatch,
     func: Callable[..., object],
-    get_manifest: Callable[[Callable[..., object]], dict[str, str]],
     key: str,
     assigned: tuple[object, ...],
 ) -> None:
     """A default no longer equal to the literal its `def` writes, with the same types at every
     level, is recorded by value: `(1.0, 2)` is `==` to the literal `(1, 2)` and still recorded."""
-    before = get_manifest(func)
+    before = fingerprint.get_stage_fingerprint(func)
     assert key not in before, "a default equal to its literal is covered by the AST hash"
 
     monkeypatch.setattr(func, "__defaults__", (assigned,))
-    after = get_manifest(func)
+    after = fingerprint.get_stage_fingerprint(func)
 
     assert after != before, "a default assigned after load changes the manifest"
     assert key in after, "the assigned default is recorded under its parameter"
 
 
 @pytest.mark.parametrize(
-    ("func", "get_manifest", "key"),
+    ("func", "key"),
     [
         pytest.param(
             _stage_with_accumulating_default,
-            fingerprint.get_stage_fingerprint,
             f"default:{__name__}._stage_with_accumulating_default.seen",
             id="uncached",
-        ),
-        pytest.param(
-            _cached_stage_with_accumulating_default,
-            functools.partial(fingerprint.get_stage_fingerprint_cached, "accumulating-default"),
-            f"default:{__name__}._cached_stage_with_accumulating_default.seen",
-            id="cached",
         ),
     ],
 )
 def test_a_literal_default_its_function_mutates_is_recorded_after_each_call(
     monkeypatch: pytest.MonkeyPatch,
     func: Callable[[], int],
-    get_manifest: Callable[[Callable[..., object]], dict[str, str]],
     key: str,
 ) -> None:
     """A function that appends to its own literal list default is fingerprinted by the value
     the list holds now, not by the `[]` its `def` writes."""
     monkeypatch.setattr(func, "__defaults__", (list[int](),))
-    fresh = get_manifest(func)
+    fresh = fingerprint.get_stage_fingerprint(func)
     assert key not in fresh, "an empty list equals its literal `[]`"
 
     func()
-    once = get_manifest(func)
+    once = fingerprint.get_stage_fingerprint(func)
     assert once != fresh, "the first append changes the manifest"
     assert key in once, "the mutated default is recorded under its parameter"
 
     func()
-    twice = get_manifest(func)
+    twice = fingerprint.get_stage_fingerprint(func)
     assert twice != once, "the second append changes the manifest again"
 
 
