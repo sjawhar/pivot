@@ -122,6 +122,12 @@ All commands support:
   swap a handler's stream from another thread while it logs); and a call whose stream
   descriptor's defining class and handler class are both immutable. That last call runs
   unchanged.
+  Collection also costs a stall where a stream's `flush()` waits for another thread's write to
+  it: when a thread started in a context copied during a collecting call on a terminal logs
+  through the handler and then waits in that `flush()` for a third thread's write straight to the
+  handler's stream, Pivot queues that write behind the waiting thread's text, so the `flush()`
+  waits until it gives up, or for ever if it never does; a terminal's, a file's or a pipe's
+  `flush()` never waits on another writer.
   `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
   Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
   filename, function name and source text. Their raw stack text and caller metadata stay unchanged.

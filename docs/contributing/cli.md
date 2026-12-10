@@ -462,6 +462,16 @@ Pivot reads and writes that attribute without the handler's lock (do not swap a 
 from another thread while that handler logs under Pivot); and a call whose stream descriptor's
 defining class and handler class are both immutable. That last call runs unchanged. An immutable
 handler class with a stream instance attribute is still collected.
+One more cost is a stall that plain logging does not have. It needs a collecting call on a
+terminal and three threads: the call writes to the handler's stream; a thread started in a
+context copied during the call logs through the same handler and then waits in the stream's
+`flush()` until another thread writes to that stream; and a third thread writes straight to the
+handler's stream. Pivot queues the third thread's text behind the second thread's to keep the
+writes in order, so that `flush()` waits until it gives up, and waits for ever if it never does.
+The `flush()` of a terminal, a file or a pipe never waits on another writer, and on a file or a
+pipe Pivot collects nothing, so the case cannot arise there. A run that bounded that wait at
+0.5 s saw it run out and all three lines then print in order, where plain logging's `flush()`
+saw the third thread's write; the wait for ever is read from the code, not run.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes
 through its own Rich console, and a claim needs the `c-richhandler` check of its actual output.
 
