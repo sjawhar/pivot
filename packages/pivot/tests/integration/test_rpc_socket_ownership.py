@@ -1509,9 +1509,16 @@ async def test_bind_failure_releases_claim_and_preserves_replacement(
     assert reclaimed == "claimed", f"the failed start kept its lock: {reclaimed}"
 
 
-async def _helper_hand_over_and_serve(socket_path: pathlib.Path) -> None:
+# A claim that a command's check hands to the source it builds
+
+
+@pytest.mark.anyio
+async def test_a_handed_claim_is_held_from_the_check_until_the_source_stops(
+    set_project_root: pathlib.Path,
+) -> None:
     """A claim handed to a source that serves: the lock is held before the source binds, while
     it serves and until it stops, then free, although the hander's ``with`` is still open."""
+    socket_path = set_project_root / serve_test_support.SOCKET
     lock = _helper_lock_path(socket_path)
     with agent_rpc.claim_socket(socket_path) as claim:
         before = _helper_claim_outcome(socket_path)
@@ -1531,9 +1538,13 @@ async def _helper_hand_over_and_serve(socket_path: pathlib.Path) -> None:
     assert stopped == "claimed", f"the stopped source kept the handed lock: {stopped}"
 
 
-async def _helper_hand_over_to_a_late_listener(socket_path: pathlib.Path) -> None:
+@pytest.mark.anyio
+async def test_a_source_handed_a_claim_refuses_a_listener_that_took_the_path_after_the_check(
+    set_project_root: pathlib.Path,
+) -> None:
     """A listener takes the path after the hander's check: the source's own check, under the
     handed lock, refuses it, and the source releases the lock."""
+    socket_path = set_project_root / serve_test_support.SOCKET
     with agent_rpc.claim_socket(socket_path) as claim, _helper_listener(socket_path):
         ready = threading.Event()
         source = agent_rpc.AgentRpcSource(socket_path=socket_path, ready=ready, claim=claim)
@@ -1547,9 +1558,13 @@ async def _helper_hand_over_to_a_late_listener(socket_path: pathlib.Path) -> Non
     assert released == "acquired", f"the refused source kept the handed lock: {released}"
 
 
-async def _helper_hander_exits_first(socket_path: pathlib.Path) -> None:
+@pytest.mark.anyio
+async def test_a_handed_claim_outlives_its_handers_block_while_the_source_serves(
+    set_project_root: pathlib.Path,
+) -> None:
     """The hander's ``with`` exits while the source serves, as watch mode's does: the source
     keeps the lock until it stops."""
+    socket_path = set_project_root / serve_test_support.SOCKET
     with contextlib.ExitStack() as hander:
         claim = hander.enter_context(agent_rpc.claim_socket(socket_path))
         async with serve_test_support.serving(socket_path, claim=claim):
@@ -1563,9 +1578,13 @@ async def _helper_hander_exits_first(socket_path: pathlib.Path) -> None:
     assert stopped == "claimed", f"the stopped source kept the handed lock: {stopped}"
 
 
-async def _helper_hand_over_a_released_claim(socket_path: pathlib.Path) -> None:
+@pytest.mark.anyio
+async def test_a_source_handed_a_released_claim_raises_and_binds_nothing(
+    set_project_root: pathlib.Path,
+) -> None:
     """A source handed a claim that its hander already released refuses to start and binds
     nothing."""
+    socket_path = set_project_root / serve_test_support.SOCKET
     with agent_rpc.claim_socket(socket_path) as claim:
         pass
     ready = threading.Event()
@@ -1579,25 +1598,6 @@ async def _helper_hand_over_a_released_claim(socket_path: pathlib.Path) -> None:
         "The claim of .pivot/agent.sock was released, so no source may serve on it."
     ), refusal
     assert not os.path.lexists(socket_path), "the refused source left a socket at the path"
-
-
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        pytest.param(_helper_hand_over_and_serve, id="serve"),
-        pytest.param(_helper_hand_over_to_a_late_listener, id="late-listener"),
-        pytest.param(_helper_hander_exits_first, id="hander-exits-first"),
-        pytest.param(_helper_hand_over_a_released_claim, id="released-before-adoption"),
-    ],
-)
-@pytest.mark.anyio
-async def test_a_handed_claim_is_checked_again_and_kept(
-    set_project_root: pathlib.Path, scenario: Callable[[pathlib.Path], Awaitable[None]]
-) -> None:
-    """A claim that a command's check hands to the source it builds: the source checks the path
-    again under that hold and keeps the lock, without a gap, until it stops, while the hander's
-    ``with`` releases only a claim that no source took over."""
-    await scenario(set_project_root / serve_test_support.SOCKET)
 
 
 @pytest.mark.anyio
