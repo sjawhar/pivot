@@ -32,7 +32,7 @@ import xxhash
 from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import discovery, fingerprint, loaded_source, skip
+from pivot import discovery, exceptions, fingerprint, loaded_source, skip
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 
@@ -548,12 +548,13 @@ def _stage_outcome(function: Callable[..., object], module_name: str) -> str:
 
 def _record_preloaded_file_beside_other_text(
     path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, text: str, other_text: str, target: str
-) -> tuple[types.ModuleType, types.FunctionType, types.FunctionType]:
+) -> tuple[types.ModuleType, types.FunctionType, types.FunctionType, str]:
     """Write `text` to `path` and import it before the recorder; run `other_text`, compiled under
     the same file name, in the module's namespace, and check that its `target` has code equal to
     the file's. Then bind the first name of `target` to the file's object again and `other` to the
-    other text's, record the unchanged file and edit it. Return the module, the file's `target`
-    and the other text's `target`."""
+    other text's, record the unchanged file and edit it, and check that the record holds the
+    file's text and that the file's `target` keeps its source and a readable stage. Return the
+    module, the file's `target`, the other text's `target` and the source of the file's one."""
     path.write_bytes(text.encode())
     module = helpers.import_before_recorder(path, monkeypatch)
     namespace = vars(module)
@@ -572,7 +573,12 @@ def _record_preloaded_file_beside_other_text(
     _started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     path.write_text('EDITED = "after the record"\n')
-    return module, original, other
+
+    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
+    original_source = loaded_source.getsource(original)
+    assert original_source in text, original_source
+    assert _stage_outcome(original, module.__name__) == "readable"
+    return module, original, other, original_source
 
 
 @pytest.mark.parametrize(
@@ -606,15 +612,10 @@ def test_a_function_whose_defaults_match_an_unchanged_preloaded_files_def_keeps_
     type alone. A default the file writes as any other expression, such as a name, may differ,
     since the fingerprint reads it from the live function. Recording the file keeps both the
     module's own function and this one readable, and a stage of either is readable."""
-    path = tmp_path / "preloaded.py"
-    module, original, other = _record_preloaded_file_beside_other_text(
-        path, monkeypatch, text, other_text, target
+    module, _, other, original_source = _record_preloaded_file_beside_other_text(
+        tmp_path / "preloaded.py", monkeypatch, text, other_text, target
     )
 
-    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
-    original_source = loaded_source.getsource(original)
-    assert original_source in text, original_source
-    assert _stage_outcome(original, module.__name__) == "readable"
     assert loaded_source.getsource(other) == original_source
     assert _stage_outcome(other, module.__name__) == "readable"
 
@@ -669,16 +670,11 @@ def test_a_function_with_other_container_defaults_keeps_an_unchanged_preloaded_f
     source, and its stage is readable. The fingerprint compares that default with the file's
     literal and records it by value, so the stage's manifest differs from that of the module's
     own function, whose default equals the literal and records nothing."""
-    path = tmp_path / "preloaded.py"
-    module, original, other = _record_preloaded_file_beside_other_text(
-        path, monkeypatch, text, other_text, target
+    module, original, other, original_source = _record_preloaded_file_beside_other_text(
+        tmp_path / "preloaded.py", monkeypatch, text, other_text, target
     )
     key = f"default:{module.__name__}.{target}.keys"
 
-    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
-    original_source = loaded_source.getsource(original)
-    assert original_source in text, original_source
-    assert _stage_outcome(original, module.__name__) == "readable"
     assert loaded_source.getsource(other) == original_source
     assert _stage_outcome(other, module.__name__) == "readable"
     original_manifest = fingerprint.get_stage_fingerprint(original)
@@ -813,20 +809,37 @@ def test_an_unchanged_preloaded_file_does_not_authorize_a_function_with_other_de
     the file leaves such a function unreadable when a parameter has a default the file's `def`
     lacks, or lacks one the `def` gives, or when a default the file writes as a literal differs
     from that literal in value, in a float's sign or in type at any level, where a list, a dict
-    or a set counts by its exact type alone. A stage that uses it reruns; the module's own
-    function keeps the file's source either way."""
-    path = tmp_path / "preloaded.py"
-    module, original, other = _record_preloaded_file_beside_other_text(
-        path, monkeypatch, text, other_text, target
+    or a set counts by its exact type alone. Here the function carries no list, dict or set
+    default, so a stage that uses it reruns; the module's own function keeps the file's source
+    either way."""
+    module, _, other, _ = _record_preloaded_file_beside_other_text(
+        tmp_path / "preloaded.py", monkeypatch, text, other_text, target
     )
 
-    assert loaded_source.digests()[module.__name__] == _text(path, text.encode())
-    original_source = loaded_source.getsource(original)
-    assert original_source in text, original_source
-    assert _stage_outcome(original, module.__name__) == "readable"
     with pytest.raises(OSError):
         loaded_source.getsource(other)
     assert _stage_outcome(other, module.__name__) == "unreadable"
+
+
+def test_a_list_default_of_a_function_the_preloaded_file_does_not_authorize_refuses_its_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A function compiled from other text, with code equal to the unchanged file's and a list
+    default where the file's `def` writes a tuple, is unreadable. With no source, the fingerprint
+    has no literal to compare that list with and takes it as a captured non-scalar value, so a
+    stage that uses the function is refused with a `StageDefinitionError` instead of rerun."""
+    _, _, other, _ = _record_preloaded_file_beside_other_text(
+        tmp_path / "preloaded.py",
+        monkeypatch,
+        'def value(keys=("a",)):\n    return keys\n',
+        'def value(keys=["a"]):\n    return keys\n',
+        "value",
+    )
+
+    with pytest.raises(OSError):
+        loaded_source.getsource(other)
+    with pytest.raises(exceptions.StageDefinitionError, match="parameter 'keys'"):
+        fingerprint.get_stage_fingerprint(other)
 
 
 def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(

@@ -815,7 +815,7 @@ def test_literal_defaults_are_allowed() -> None:
             _stage_with_reassigned_default,
             f"default:{__name__}._stage_with_reassigned_default.keys",
             ("x",),
-            id="uncached",
+            id="other-value",
         ),
         pytest.param(
             _stage_with_int_tuple_default,
@@ -843,34 +843,23 @@ def test_a_literal_default_reassigned_after_load_is_recorded(
     assert key in after, "the assigned default is recorded under its parameter"
 
 
-@pytest.mark.parametrize(
-    ("func", "key"),
-    [
-        pytest.param(
-            _stage_with_accumulating_default,
-            f"default:{__name__}._stage_with_accumulating_default.seen",
-            id="uncached",
-        ),
-    ],
-)
 def test_a_literal_default_its_function_mutates_is_recorded_after_each_call(
     monkeypatch: pytest.MonkeyPatch,
-    func: Callable[[], int],
-    key: str,
 ) -> None:
     """A function that appends to its own literal list default is fingerprinted by the value
     the list holds now, not by the `[]` its `def` writes."""
-    monkeypatch.setattr(func, "__defaults__", (list[int](),))
-    fresh = fingerprint.get_stage_fingerprint(func)
+    key = f"default:{__name__}._stage_with_accumulating_default.seen"
+    monkeypatch.setattr(_stage_with_accumulating_default, "__defaults__", (list[int](),))
+    fresh = fingerprint.get_stage_fingerprint(_stage_with_accumulating_default)
     assert key not in fresh, "an empty list equals its literal `[]`"
 
-    func()
-    once = fingerprint.get_stage_fingerprint(func)
+    _stage_with_accumulating_default()
+    once = fingerprint.get_stage_fingerprint(_stage_with_accumulating_default)
     assert once != fresh, "the first append changes the manifest"
     assert key in once, "the mutated default is recorded under its parameter"
 
-    func()
-    twice = fingerprint.get_stage_fingerprint(func)
+    _stage_with_accumulating_default()
+    twice = fingerprint.get_stage_fingerprint(_stage_with_accumulating_default)
     assert twice != once, "the second append changes the manifest again"
 
 

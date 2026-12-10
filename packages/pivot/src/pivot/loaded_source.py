@@ -1757,19 +1757,16 @@ def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> 
     """Whether `function`, whose code is code of a run's verified bytes, carries the defaults its
     `def` in those bytes gives (`definitions`). A `def` computes its defaults in the enclosing
     code, so equal code says nothing of them. So the same parameters must have defaults as in the
-    `def`, and each default it writes as a literal must match that literal (`_default_matches`):
-    a scalar or a tuple by value and exact type, since the bytes give its whole value and a
-    function that carries another one did not get it from them; a list, a dict or a set by its
-    exact type alone, also inside a tuple. That is safe because the fingerprint compares each
-    literal default's live value with its literal and records one that differs
-    (`fingerprint._process_default_values`), so a container default from other text, or one the
-    module filled before Pivot recorded its file (a memo dict, a registry list), still changes
-    the manifest. A check of a container's items here would make a preloaded module's own memo
-    or registry function unreadable, and a container default of an unreadable function makes its
-    stage fail. The fingerprint reads a lambda's defaults, and a default written as any other
-    expression, from the live function, so those pass. A function with no `def` in the bytes
-    passes only with no defaults. Raw tuple and dict methods read the defaults, so no method of a
-    subclass runs."""
+    `def`, and each default it writes as a literal must match that literal (`_default_matches`,
+    by the rule in `_matches_literal`). That rule does not check the items of a list, a dict or a
+    set: such a check would make a preloaded module's own memo or registry function unreadable,
+    and a list, dict or set default of an unreadable function makes its stage fail. The
+    fingerprint records a literal default whose live value differs
+    (`fingerprint._process_default_values`), so such a default from other text, or one the module
+    filled before Pivot recorded its file, still changes the manifest. The fingerprint reads a
+    lambda's defaults, and a default written as any other expression, from the live function, so
+    those pass. A function with no `def` in the bytes passes only with no defaults. Raw tuple and
+    dict methods read the defaults, so no method of a subclass runs."""
     code = function.__code__
     if code.co_name == "<lambda>":
         return True
@@ -1802,11 +1799,8 @@ def _defaults_match(function: types.FunctionType, definitions: _Definitions) -> 
 def _default_matches(value: object, expression: ast.expr) -> bool:
     """Whether `value` may be the default a `def` writes as `expression`: any value when
     `ast.literal_eval` finds no literal in the expression, else only a value that matches that
-    literal (`_matches_literal`): a scalar or a tuple by value and exact type, a list, a dict or a
-    set by its exact type alone, also inside a tuple, since the fingerprint records a literal
-    default whose live value differs (`_defaults_match`). A literal this process lacks the memory
-    or the stack to evaluate here is not trusted, since the fingerprint may still take it as a
-    literal."""
+    literal (`_matches_literal`). A literal this process lacks the memory or the stack to evaluate
+    here is not trusted, since the fingerprint may still take it as a literal."""
     try:
         literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):

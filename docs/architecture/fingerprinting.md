@@ -479,11 +479,9 @@ file name gives a function the same code as the file's:
   function.
 - The bounds and constraints of such a function's type parameters are read from the file's text,
   not from the function.
-- A `dict` default of such a function that holds the items of the file's literal in another
-  order is recorded by its form, which does not record the order of a dict's keys: the manifest
-  shows that the default differs from the literal, but a change from one such order to another
-  changes no manifest. It is the same for a mutated `dict` default in a module imported after
-  the recorder.
+- Such a function and the file's own function of the same qualified name take the same manifest
+  key. When one stage reaches both, the manifest keeps the entries of the one it reaches first,
+  so a later change to a default of the other changes no manifest.
 
 An ordinary edit of an annotation or a bound changes the file's bytes, so the stages that use the
 file rerun. Even for such a function, other annotations, bounds or constraints change behavior
@@ -1256,7 +1254,7 @@ fingerprint needed that downgrade is marked (`RegistryStageInfo.unsafe_fingerpri
 and neither `pivot repro` nor `pivot commit` files its result in the run cache or
 restores one from it.
 
-A default the `def` writes as a literal, such as `keys=("a", "b")` or `cols=["a", "b"]`, is skipped only while its live value equals that literal with the same types at every level (a dict's items in the same order, a float's sign included; `(1.0, 2)` does not equal the literal `(1, 2)`): the AST hash covers it, so an unchanged literal default records nothing and no manifest changes. Once the live value differs, as for a `__defaults__` assigned after load or a literal list or dict the function mutates, the default is recorded by value under `default:<function>.<parameter>`: by its text when it is a value a module-level read records by value (a tuple or frozenset of scalars, a compiled regex), else by the hash of its form. Its stage then reruns instead of reusing an output made with the old default, and such a list, dict or set is not refused as a module-level one is. Content its form cannot read is still refused, as in any bound value (`fingerprint._admit`): a lock, a numpy `Generator` or a library proxy held in a memo dict refuses the stage.
+A default the `def` writes as a literal, such as `keys=("a", "b")` or `cols=["a", "b"]`, is skipped only while its live value equals that literal with the same types at every level (a dict's items in the same order, a float's sign included; `(1.0, 2)` does not equal the literal `(1, 2)`): the AST hash covers it, so an unchanged literal default records nothing and no manifest changes. Once the live value differs, as for a `__defaults__` assigned after load or a literal list or dict the function mutates, the default is recorded by value under `default:<function>.<parameter>`: by its text when it is a value a module-level read records by value (a tuple or frozenset of scalars, a compiled regex), else by the hash of its form. Its stage then reruns instead of reusing an output made with the old default, and such a list, dict or set is not refused as a module-level one is. A form does not record the order of a dict's keys, so once a default that is or holds a dict differs from its literal, a change in only the order of that dict's items changes no manifest. Content its form cannot read is still refused, as in any bound value (`fingerprint._admit`): a lock, a numpy `Generator` or a library proxy held in a memo dict refuses the stage.
 
 ## Why AST + getclosurevars?
 
