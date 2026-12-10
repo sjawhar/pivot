@@ -795,6 +795,7 @@ class Engine:
     _worker_pool: worker_pool_mod.WorkerPool | None
     _effective_max_workers: int
     _worker_idle_timeout_s: float | None
+    _exit_on_completion: bool
     # Workers the run's first submission starts: the run's resource width
     # (Scheduler.resource_width). Zero once that submission is made.
     _first_submission_workers: int
@@ -940,6 +941,7 @@ class Engine:
         self._worker_pool = None
         self._effective_max_workers = 1
         self._worker_idle_timeout_s = None
+        self._exit_on_completion = True
         self._first_submission_workers = 0
 
         # Run state machine (Task 10/11)
@@ -1286,6 +1288,7 @@ class Engine:
         self._worker_idle_timeout_s = (
             executor_core.ONE_SHOT_WORKER_IDLE_TIMEOUT_S if exit_on_completion else None
         )
+        self._exit_on_completion = exit_on_completion
 
         async with anyio.create_task_group() as tg:
             self._run_task_group = tg
@@ -1773,6 +1776,10 @@ class Engine:
                     remote_run_cache=event["remote_run_cache"],
                     push=event["push"],
                 )
+        except exceptions.HiddenDependencyError as exc:
+            if self._exit_on_completion:
+                raise
+            _logger.error("%s", exc)
         finally:
             self._running_request = None
             replays = (
@@ -2458,6 +2465,7 @@ class Engine:
         run_push = await self._start_pushes(push, cache_dir, no_commit=no_commit)
         self._run_push = run_push
 
+        child_refusal: exceptions.HiddenDependencyError | None = None
         try:
             # Ensure default StateDB exists before skip checks
             _get_state_db(default_state_dir)
@@ -2694,6 +2702,30 @@ class Engine:
             if self._cancel_event.is_set():
                 await self._finalize_cancelled_stages(results, run_id)
 
+        except exceptions.HiddenDependencyError as exc:
+            # A one-shot command reports the refusal once, as its Error, with no stage line.
+            if self._exit_on_completion:
+                raise
+            child_refusal = exc
+            # Pool admission failed before submission. A persistent session records it as the
+            # run's failure through ordinary failed-stage completion and fail-fast events, so
+            # sinks, the scheduler and run history agree on the result.
+            for name, state in list(self._scheduler.stage_states.items()):
+                if state == StageExecutionState.PREPARING:
+                    result = StageResult(
+                        status=StageStatus.FAILED,
+                        reason=str(exc),
+                        display_reason="",
+                        input_hash=None,
+                        output_lines=[],
+                    )
+                    stage_durations[name] = await self._handle_stage_completion(
+                        name, result, time.perf_counter(), default_state_dir, run_id=run_id
+                    )
+                    results[name] = executor_core.ExecutionSummary(
+                        status=StageStatus.FAILED, reason=str(exc), input_hash=None
+                    )
+            await self._apply_fail_fast(results, run_id)
         finally:
             # Close StateDBs first, then release this run's output queue after its drain exits.
             with anyio.CancelScope(shield=True):
@@ -2735,6 +2767,8 @@ class Engine:
             state_dir=default_state_dir,
         )
         self._warn_ignored_committed_files(committed_before, project_root)
+        if child_refusal is not None:
+            raise child_refusal
         return results
 
     def _wait_for_futures_snapshot(
@@ -2957,17 +2991,41 @@ class Engine:
         """Check whether a ready stage has all requested resources available."""
         return self._scheduler.can_start(stage_name)
 
-    def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
-        """Lazily begin this run's worker pool on first worker dispatch."""
+    async def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
+        """Lazily begin this run's worker pool on first worker dispatch. Its check of the
+        children's imports runs off this event loop (``WorkerPool.start``)."""
         if self._worker_pool is None:
             self._worker_pool = worker_pool_mod.WorkerPool()
         if not self._worker_pool.in_run:
-            self._worker_pool.start(
+            await self._worker_pool.start(
                 max_workers=self._effective_max_workers,
+                loader_modules=registry.loader_modules(self._require_pipeline()),
                 idle_timeout_s=self._worker_idle_timeout_s,
                 track_remote_unreachable=self._run_remote_run_cache is not None,
             )
         return self._worker_pool
+
+    async def _cancel_unsubmitted(
+        self,
+        stage_name: str,
+        results: dict[str, executor_core.ExecutionSummary],
+        run_id: str,
+    ) -> bool:
+        """End ``stage_name``, admitted but not yet submitted, as cancelled when this run is
+        cancelled, releasing its resources. A cancel can arrive while the coordinator's skip
+        check or the pool's start awaited; no stage goes to the pool after it."""
+        if not self._cancel_event.is_set():
+            return False
+        self._scheduler.release_resources(stage_name)
+        await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
+        await self._emit_terminal_stage(
+            stage_name,
+            StageStatus.CANCELLED,
+            "cancelled",
+            results,
+            run_id=run_id,
+        )
+        return True
 
     async def _start_ready_stages(
         self,
@@ -3055,23 +3113,21 @@ class Engine:
                     skipped = False
                 if skipped:
                     continue
+                # The skip check leaves the stage WAITING_ON_LOCK when the lock vanished under its
+                # artifact locks or the check raised. Unsubmitted, it is PREPARING: the state whose
+                # stages a refused pool start completes as failed (_orchestrate_execution). Only
+                # that state is restored, so no other state the check left is rewound.
+                if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:
+                    await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
                 # A watch event may cancel this run while its coordinator skip check awaited.
-                # Do not submit a stage to the pool after cancellation stopped admissions.
-                if self._cancel_event.is_set():
-                    self._scheduler.release_resources(stage_name)
-                    await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
-                    await self._emit_terminal_stage(
-                        stage_name,
-                        StageStatus.CANCELLED,
-                        "cancelled",
-                        results,
-                        run_id=run_id,
-                    )
+                if await self._cancel_unsubmitted(stage_name, results, run_id):
                     continue
 
                 # Stage must run — lazily create pool on first dispatch
                 started += 1
-                pool = self._ensure_worker_pool()
+                pool = await self._ensure_worker_pool()
+                if await self._cancel_unsubmitted(stage_name, results, run_id):
+                    continue
                 worker_info = executor_core.prepare_worker_info(
                     stage_info,
                     pipeline,
@@ -4500,8 +4556,15 @@ class Engine:
                     self._worker_pool = worker_pool_mod.WorkerPool()
                 worker_pool = self._worker_pool
                 try:
-                    await anyio.to_thread.run_sync(lambda: worker_pool.restart(max_workers=width))
+                    await anyio.to_thread.run_sync(
+                        lambda: worker_pool.restart(
+                            max_workers=width,
+                            loader_modules=registry.loader_modules(self._require_pipeline()),
+                        )
+                    )
                     _logger.info("Worker pool restarted for code reload")
+                except exceptions.HiddenDependencyError as exc:
+                    _logger.warning("Failed to restart worker pool: %s", exc)
                 except Exception:
                     _logger.warning(
                         "Failed to restart worker pool - the next run starts new workers",

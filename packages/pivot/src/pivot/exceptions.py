@@ -732,6 +732,11 @@ class PipelineNotFoundError(PivotError):
         return "Create pipeline.py to define your pipeline"
 
 
+class HiddenDependencyError(PivotError):
+    """A project module would hide a module imported by Pivot's child processes
+    (``executor.admission.refuse_hidden_dependencies``)."""
+
+
 def describe_error(error: BaseException) -> str:
     """The text a user reads for ``error``, never a Python repr.
 

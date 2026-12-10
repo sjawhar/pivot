@@ -114,6 +114,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   and replace a pool's executor only through `WorkerPool._replace_executor`, which stops the held
   executor first. loky 3.7 keeps one reusable executor per thread, and a watch reload restarts
   from an anyio worker thread.
+- `WorkerPool.start` is async: its check of what the run's child processes import
+  (`admission.refuse_hidden_dependencies`), which can wait for probe interpreters, runs on a
+  worker thread, and the executor is acquired after it on the caller's thread. The Engine checks
+  the cancel event again after that await, before it submits a stage.
 - Keep `reuse=False if kill_workers else "auto"`. loky replaces a live pool whose creation
   arguments differ; `core._init_worker`'s arguments carry the digests of the loaded user code,
   so a worker never runs an edited module's old code.

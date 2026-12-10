@@ -25,6 +25,7 @@ from typing import cast, final, override
 
 import pytest
 import xxhash
+from tests import helpers
 
 from pivot import discovery, loaded_source
 from pivot.executor import core as executor_core
@@ -392,20 +393,6 @@ class _TransformingLoader(importlib.machinery.SourceFileLoader):
     """A source loader subclass, as a tool that rewrites source before compiling it has."""
 
 
-def _import_before_recorder(
-    path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> types.ModuleType:
-    """Import `path` as a plain `sys.path` import does, with CPython's source file loader and no
-    recorder installed: what `sitecustomize` or a `.pth` import line does before Pivot starts."""
-    name = f"unseen_{uuid.uuid4().hex}"
-    spec = discovery._original_spec_from_file_location(name, path)
-    assert spec is not None and type(spec.loader) is importlib.machinery.SourceFileLoader
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, name, module)
-    spec.loader.exec_module(module)
-    return module
-
-
 def _started_now(monkeypatch: pytest.MonkeyPatch) -> None:
     """Have this process start now, so every file written before counts as unchanged since."""
     started = time.time_ns() + loaded_source._CHANGE_TIME_SLACK_NS
@@ -434,7 +421,7 @@ def test_a_module_imported_before_the_recorder_is_recorded_from_its_unchanged_fi
     path = tmp_path / "preloaded.py"
     data = b'def value():\n    return "v1"\n'
     path.write_bytes(data)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     _started_now(monkeypatch)
 
     loaded_source.record_unseen_modules()
@@ -452,7 +439,7 @@ def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     never reused, and the reason is logged once per process, not once per stage."""
     path = tmp_path / "preloaded.py"
     path.write_text('def value():\n    return "v1"\n')
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     name = module.__name__
 
     loaded_source.record_unseen_modules()
@@ -955,7 +942,7 @@ def test_stale_bytecode_the_import_ran_makes_the_module_unreadable(
     though Python's own check accepts the bytecode for it."""
     path = tmp_path / "stale.py"
     _leave_stale_bytecode(path)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     assert module.value() == "alpha", "the import ran the earlier bytecode"
     _started_now(monkeypatch)
 
@@ -988,7 +975,7 @@ def test_bytecode_written_after_the_process_started(
     started = time.time_ns()
     monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
     py_compile.compile(str(path), invalidation_mode=mode)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
 
     loaded_source.record_unseen_modules()
 
@@ -1016,8 +1003,8 @@ def test_a_module_imported_without_bytecode_is_recorded_unless_bytecode_was_remo
     monkeypatch.setattr(loaded_source, "_process_start_ns", lambda: started)
     pathlib.Path(importlib.util.cache_from_source(str(removed))).unlink()
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
-    kept_module = _import_before_recorder(kept, monkeypatch)
-    removed_module = _import_before_recorder(removed, monkeypatch)
+    kept_module = helpers.import_before_recorder(kept, monkeypatch)
+    removed_module = helpers.import_before_recorder(removed, monkeypatch)
 
     loaded_source.record_unseen_modules()
 
@@ -1034,7 +1021,7 @@ def test_prune_forgets_what_record_unseen_modules_recorded(
     session forgets its record, though the module stays loaded."""
     path = tmp_path / "preloaded.py"
     path.write_text("VALUE = 1\n")
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     _started_now(monkeypatch)
     loaded_source.record_unseen_modules()
     assert module.__name__ in loaded_source.digests()
@@ -1097,7 +1084,7 @@ def test_a_forward_clock_step_after_an_edit_cannot_show_the_edit_came_before_the
     path = tmp_path / "stepped.py"
     path.write_text('def value():\n    return "v1"\n')
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
-    module = _import_before_recorder(path, monkeypatch)
+    module = helpers.import_before_recorder(path, monkeypatch)
     path.write_text('def value():\n    return "v2, edited"\n')
     edited = max(path.stat().st_ctime_ns, path.lstat().st_ctime_ns)
     started = edited - 100_000_000 + 1_900_000_000
