@@ -668,3 +668,105 @@ def test_small_non_doubled_controls_keep_existing_command_bytes(
         assert (proc.returncode, proc.stdout, proc.stderr) == outcome, command
 
     assert paths[scope].read_bytes() == raw_config, "The reads rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("format_args", "stdout"),
+    [
+        pytest.param(
+            (),
+            "foo.left.remotes = {'v': 1} (<scope>)\n" + "foo.right.remotes = {'v': 1} (<scope>)\n",
+            id="plain",
+        ),
+        pytest.param(
+            ("--json",),
+            json.dumps(
+                {"foo": {"left": {"remotes": {"v": 1}}, "right": {"remotes": {"v": 1}}}},
+                indent=2,
+            )
+            + "\n",
+            id="json",
+        ),
+    ],
+)
+def test_listings_keep_shared_nested_remotes_as_separate_leaves(
+    tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...], stdout: str
+) -> None:
+    """A nested remotes mapping is a displayed leaf, not a repeated branch to flatten."""
+    raw_config = b"foo: {left: {remotes: &m {v: 1}}, right: {remotes: *m}}\n"
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("command", "stdout"),
+    [
+        pytest.param(
+            ("config", "list"),
+            "cache.dir = a list (<scope>)\n",
+            id="list-plain",
+        ),
+        pytest.param(
+            ("config", "list", "--json"),
+            '{\n  "cache": {\n    "dir": "a list"\n  }\n}\n',
+            id="list-json",
+        ),
+        pytest.param(
+            ("config", "get", "cache.dir"),
+            "cache.dir = a list (<scope>)\n",
+            id="get-plain",
+        ),
+        pytest.param(
+            ("config", "get", "--json", "cache.dir"),
+            '{"key": "cache.dir", "value": "a list", "source": "<scope>"}\n',
+            id="get-json",
+        ),
+    ],
+)
+def test_scoped_reads_judge_mixed_pair_repetition_on_the_original_graph(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
+) -> None:
+    """A list shared directly and through a pair still repeats inside one displayed value."""
+    raw_config = b"cache:\n  dir: [&a [x], !!pairs [{k: *a}]]\n"
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            ("config", "get", "<scope>", "--json", "resources"),
+            id="scoped",
+        ),
+        pytest.param(("config", "get", "--json", "resources"), id="merged"),
+    ],
+)
+def test_pair_values_keep_non_doubled_tagged_key_collision_precedence(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
+) -> None:
+    """Pair values keep their tagged keys, so the date retains the unsuffixed JSON key."""
+    raw_config = b"resources: !!pairs [{k: {2026-01-01: first, !custom 2026-01-01: second}}]\n"
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
+
+    proc = _helper_timed_read(root, home, scoped_command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        0,
+        '{"key": "resources", "value": [["k", {"2026-01-01": "first", '
+        + f'"2026-01-01:1": "second"}}]], "source": "{scope}"}}\n',
+        "",
+    )
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
