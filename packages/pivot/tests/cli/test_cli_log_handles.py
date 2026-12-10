@@ -2800,6 +2800,202 @@ def test_base_handle_scheduled_beside_a_collecting_calls_end_writes_its_line_esc
     probe_helpers._helper_assert_matching_pair(probe, root, _SCHEDULED_BESIDE_END_LINE.encode())
 
 
+# An own handle that filters and emits itself, without Handler.handle and so without the
+# handler's lock. On the logging thread it starts a thread named worker, in a copy of its
+# context, and waits until the worker's emit has decided how it writes, which
+# WaitsForTheCallsEnd signals as it formats; then it returns. On the worker the formatter then
+# waits until the logging call has returned, so the worker writes only after that call has ended.
+# _on_the_worker, from the writer kind, is what the worker runs; Unlocked, from the stream kind,
+# is the handler's class.
+_UNLOCKED_WRITER = r"""
+import contextvars, logging, sys, threading
+
+errors = []
+decided = threading.Event()  # the worker's emit has decided how it writes and is formatting
+returned = threading.Event()  # the logging call has returned
+
+
+class WaitsForTheCallsEnd(logging.Formatter):
+    def format(self, record):
+        text = super().format(record)
+        if threading.current_thread().name == 'worker':
+            decided.set()
+            if not returned.wait(30):
+                errors.append('the logging call never returned')
+        return text
+
+
+class EmitsItself(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        if threading.current_thread().name == 'worker':
+            if self.filter(record):
+                self.emit(record)
+            return True
+        context = contextvars.copy_context()
+        self.worker = threading.Thread(
+            target=context.run, args=(_on_the_worker, self, record), name='worker', daemon=True
+        )
+        self.worker.start()
+        if not decided.wait(30):
+            errors.append("the worker's emit never decided")
+        return True
+"""
+# Unlocked's stream is the instance attribute that StreamHandler.__init__ sets.
+_UNLOCKED_ATTRIBUTE_STREAM = r"""
+Unlocked = EmitsItself
+"""
+# Unlocked's stream is its class's property over an instance field.
+_UNLOCKED_PROPERTY_STREAM = r"""
+class Unlocked(EmitsItself):
+    @property
+    def stream(self):
+        return self._target
+
+    @stream.setter
+    def stream(self, value):
+        self._target = value
+"""
+# direct-emit: the worker filters the record and emits it itself.
+_UNLOCKED_DIRECT_EMIT = r"""
+def _on_the_worker(handler, record):
+    if handler.filter(record):
+        handler.emit(record)
+"""
+# route-call: the worker logs the record's message again through the same logger, whose call of
+# the own handle, on the worker, filters and emits it.
+_UNLOCKED_ROUTE_CALL = r"""
+def _on_the_worker(handler, record):
+    logger.warning(record.getMessage())
+"""
+# An Unlocked on the case's stderr, a logger's only handler, logs U: and the fragment; then the
+# worker is let go, if the logging call has not let it go, and joined.
+_LOGGED_BY_AN_UNLOCKED_WRITER = r"""
+handler = Unlocked(sys.stderr)
+handler.setFormatter(WaitsForTheCallsEnd('E:%(message)s'))
+logger = logging.getLogger('own-handle-unlocked-writer')
+logger.propagate = False
+logger.handlers[:] = [handler]
+try:
+    logger.warning('U:' + RAW)
+finally:
+    returned.set()
+    if handler.worker is not None:
+        handler.worker.join(30)
+assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
+assert errors == [], errors
+"""
+# The worker's line once: escaped on a terminal and as written on a pipe, since
+# WaitsForTheCallsEnd is no native formatter.
+_UNLOCKED_PTY = f"E:U:{_VISIBLE}\n"
+_UNLOCKED_PIPE = f"E:U:{_RAW}\n"
+
+
+@pytest.mark.parametrize(
+    ("stream_kind", "writer"),
+    (
+        pytest.param(_UNLOCKED_ATTRIBUTE_STREAM, _UNLOCKED_DIRECT_EMIT, id="attribute-direct-emit"),
+        pytest.param(_UNLOCKED_ATTRIBUTE_STREAM, _UNLOCKED_ROUTE_CALL, id="attribute-route-call"),
+        pytest.param(_UNLOCKED_PROPERTY_STREAM, _UNLOCKED_DIRECT_EMIT, id="property-direct-emit"),
+        pytest.param(_UNLOCKED_PROPERTY_STREAM, _UNLOCKED_ROUTE_CALL, id="property-route-call"),
+    ),
+)
+def test_unlocked_writer_in_a_copied_context_writes_its_line_escaped_once(
+    terminal_probe_driver: terminal_probe.Probe, stream_kind: str, writer: str
+) -> None:
+    """An own ``handle`` that filters and emits itself starts a worker in a copy of its context
+    and returns once the worker's emit has decided how it writes; the worker, holding no handler
+    lock, writes only after the logging call has returned, by a direct emit or by a route call
+    through the same logger, whether the stream is an instance attribute or a class's property.
+    On another thread a copied context counts as inside the collecting call only while
+    ``handle_record`` holds the handler's lock there, so the worker's emit decides as outside
+    the call: a direct emit escapes its text itself, and the route call opens its own collecting
+    call. The line shows once, escaped on a terminal, never left unescaped as collected for a
+    call that has ended, and as written on a pipe. Owner: ``_own_emit.collection_for``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-unlocked-writer",
+        _UNLOCKED_WRITER + stream_kind + writer + _LOGGED_BY_AN_UNLOCKED_WRITER,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _UNLOCKED_PTY.encode(), pty_result
+    assert pipe_result.stderr == _UNLOCKED_PIPE.encode(), pipe_result
+
+
+# An own handle that writes H: and the message to its stream, then raises ValueError. Once armed,
+# the handler's __dict__, a RefusesRestore, refuses to have the case's stderr put back as its
+# stream, so on a terminal, where a collecting call stands a stand-in in for the stream attribute,
+# Pivot's restore of that attribute raises RuntimeError. The handler, a logger's only handler,
+# logs R: and the fragment; the case writes the error that leaves the logging call, and that
+# error's __context__, to stderr.
+_RESTORE_REFUSED = r"""
+import logging, sys
+
+
+class RefusesRestore(dict):
+    armed = False
+
+    def __setitem__(self, key, value):
+        if key == 'stream' and value is sys.stderr and self.armed:
+            raise RuntimeError('restore refused')
+        super().__setitem__(key, value)
+
+
+class WritesThenRaises(logging.StreamHandler):
+    def handle(self, record):
+        self.stream.write('H:' + record.getMessage() + '\n')
+        raise ValueError("the call's own error")
+
+
+def _named(error):
+    return 'None' if error is None else type(error).__name__ + ': ' + str(error)
+
+
+handler = WritesThenRaises(sys.stderr)
+fields = RefusesRestore(vars(handler))
+handler.__dict__ = fields
+logger = logging.getLogger('own-handle-restore-refused')
+logger.propagate = False
+logger.handlers[:] = [handler]
+fields.armed = True
+try:
+    logger.warning('R:' + RAW)
+except Exception as error:
+    sys.stderr.write(_named(error) + '; context: ' + _named(error.__context__) + '\n')
+finally:
+    fields.armed = False
+"""
+# On a terminal the handle's collected write, escaped once, then the restore's error with the
+# handle's own error as its context; on a pipe, with no collecting call, the handle's write as
+# written, then its own error.
+_RESTORE_REFUSED_PTY = (
+    f"H:R:{_VISIBLE}\nRuntimeError: restore refused; context: ValueError: the call's own error\n"
+)
+_RESTORE_REFUSED_PIPE = f"H:R:{_RAW}\nValueError: the call's own error; context: None\n"
+
+
+def test_failed_stream_restore_keeps_the_own_handles_error_as_its_context(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """An own ``handle`` writes to its stream and raises, and on a terminal Pivot's restore of
+    the stream attribute, for which its collecting call stood a stand-in in, then fails too. The
+    call still ends and its collected write prints, escaped once, and the restore's error leaves
+    the logging call with the handle's own error as its ``__context__``, so neither error is
+    lost. On a pipe, with no collecting call and so no restore, the handle's write prints as
+    written and its own error leaves the call. Owner: ``_own_emit._emit_collected``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-restore-refused", _RESTORE_REFUSED)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _RESTORE_REFUSED_PTY.encode(), pty_result
+    assert pipe_result.stderr == _RESTORE_REFUSED_PIPE.encode(), pipe_result
+
+
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
 # emit of its own, that gives the record to the base handle, whose formatter writes HD: and the
 # message. The threads named chain-a and chain-b log one warning again and again, their calls in
