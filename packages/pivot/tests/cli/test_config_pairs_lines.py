@@ -20,9 +20,7 @@ def _helper_pair_entries() -> str:
 
 
 _NESTED_PAIRS = ("z: 1\na:\n  b: !!pairs\n" + _helper_pair_entries()).encode()
-_PAIRS_AFTER_ANOTHER_VALUE = (
-    "z: 1\na:\n  c: 1\n  b: !!pairs\n" + _helper_pair_entries()
-).encode()
+_PAIRS_AFTER_ANOTHER_VALUE = ("z: 1\na:\n  c: 1\n  b: !!pairs\n" + _helper_pair_entries()).encode()
 _SEPARATE_TAG_PAIRS = ("z: 1\np:\n  !!pairs\n" + _helper_pair_entries()).encode()
 _CACHE_DIR_PAIRS = ("cache:\n  dir: !!pairs\n" + _helper_pair_entries()).encode()
 _ALIASED_CACHE_DIR_PAIRS = (
@@ -182,8 +180,8 @@ def test_ignored_global_state_dir_pairs_keep_their_line_and_warning(tmp_path: pa
         *(
             pytest.param(
                 scope,
-                _SEPARATE_TAG_PAIRS.replace(b"  !!pairs\n", b"", 1),
-                {"scoped-config-list": 3, "scoped-config-list-json": 3},
+                _SEPARATE_TAG_PAIRS.replace(b"!!pairs", b"", 1),
+                {"scoped-config-list": 4, "scoped-config-list-json": 4},
                 id=f"row7-row3-ordinary-list-{scope}",
             )
             for scope in ("local", "global")
@@ -223,21 +221,21 @@ def test_ordinary_lists_keep_their_first_entry_line(
 
 # Captured from unchanged source at 0edf9c16: these are the CLI's full shallow-pairs outputs,
 # not renderings computed from the parsed value or the intended line-recording implementation.
+@pytest.mark.parametrize(("scope", "edit_options"), [("local", ()), ("global", ("--global",))])
 @pytest.mark.parametrize(
-    ("scope", "edit_options"), [("local", ()), ("global", ("--global",))]
-)
-@pytest.mark.parametrize(
-    ("raw_config", "listed", "listed_json"),
+    ("raw_config", "key", "listed", "listed_json"),
     [
         pytest.param(
             b"foo: !!pairs\n- a: 1\n- a: 2\ncache:\n  dir: x\n",
+            "foo",
             "cache.dir = x ({scope})\nfoo = ('a', 1), ('a', 2) ({scope})\n",
             '{\n  "foo": [\n    [\n      "a",\n      1\n    ],\n'
-            '    [\n      "a",\n      2\n    ]\n  ],\n  "cache": {\n    "dir": "x"\n  }\n}\n',
+            + '    [\n      "a",\n      2\n    ]\n  ],\n  "cache": {\n    "dir": "x"\n  }\n}\n',
             id="row8-repeated-foo-pairs",
         ),
         pytest.param(
             b"remotes: !!pairs\n- origin: s3://b/x\n- origin: s3://b/y\ncache:\n  dir: x\n",
+            "remotes",
             "cache.dir = x ({scope})\nremotes = a list ({scope})\n",
             '{\n  "remotes": "a list",\n  "cache": {\n    "dir": "x"\n  }\n}\n',
             id="row8-repeated-remotes-pairs",
@@ -249,13 +247,14 @@ def test_shallow_repeated_pairs_keep_base_output_and_refuse_edits_without_changi
     scope: str,
     edit_options: tuple[str, ...],
     raw_config: bytes,
+    key: str,
     listed: str,
     listed_json: str,
 ) -> None:
     """Pair order, duplicate keys, presentation and set/unset refusals stay as at the base."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     path = paths[scope]
-    readers = config_file_cases.config_readers(scope, "cache.dir")
+    readers = config_file_cases.config_readers(scope, key)
     commands = {
         reader: readers[reader]
         for reader in (
@@ -264,6 +263,7 @@ def test_shallow_repeated_pairs_keep_base_output_and_refuse_edits_without_changi
             "scoped-config-get",
             "scoped-config-get-json",
             "merged-config-get",
+            "merged-config-get-json",
         )
     }
     commands["set"] = ("config", "set", "core.max_workers", "2", *edit_options)
@@ -276,16 +276,14 @@ def test_shallow_repeated_pairs_keep_base_output_and_refuse_edits_without_changi
         assert path.read_bytes() == raw_config, f"{reader} changed the pairs file"
 
     refusal = f"Error: Cannot write {path} without changing what it means; the file is unchanged\n"
+    get_refusal = f"Error: Unknown config key: '{key}'\n"
     assert got == {
         "scoped-config-list": (0, listed.format(scope=scope), ""),
         "scoped-config-list-json": (0, listed_json, ""),
-        "scoped-config-get": (0, f"cache.dir = x ({scope})\n", ""),
-        "scoped-config-get-json": (
-            0,
-            f'{{"key": "cache.dir", "value": "x", "source": "{scope}"}}\n',
-            "",
-        ),
-        "merged-config-get": (0, f"cache.dir = x ({scope})\n", ""),
+        "scoped-config-get": (1, "", get_refusal),
+        "scoped-config-get-json": (1, "", get_refusal),
+        "merged-config-get": (1, "", get_refusal),
+        "merged-config-get-json": (1, "", get_refusal),
         "set": (1, "", refusal),
         "unset": (1, "", refusal),
     }

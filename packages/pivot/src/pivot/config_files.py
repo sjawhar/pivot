@@ -39,6 +39,9 @@ class Pairs(list[tuple[Any, Any]]):
     builds pairs as a plain ``list``, which an empty one shares with an empty list; built as this
     class, pairs keep the kind YAML reads, with no pair or with many (``round_trip``)."""
 
+    # ruamel's position attributes also affect mapping keys and writing; keep ours separate.
+    source_line: int | None = None
+
 
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
     """A key a mapping or set of a config file holds twice, in the words ``parse_yaml`` shows:
@@ -222,6 +225,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         builder = super().construct_yaml_pairs(node)
         built = next(builder)
         pairs = Pairs()
+        pairs.source_line = node.start_mark.line + 1
         yield pairs
         for _ in builder:
             pass
@@ -544,11 +548,13 @@ def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
 def value_line(value: object, *, fallback: object = None) -> int:
     """The line from 1 where ``value`` starts, or ``fallback`` when the value has no record.
 
-    ruamel records the starting line on its containers, at the anchor for an alias. A merge
-    can create a plain dict with no record, so its original source value supplies the fallback.
-    If neither value has a recorded line, return 1.
+    ruamel records the starting line on its containers; Pairs records its YAML node's start.
+    Aliases keep their node's line. A merge can create a plain dict with no record, so its
+    original source value supplies the fallback. If neither value has a recorded line, return 1.
     """
     for item in (value, fallback):
+        if isinstance(item, Pairs) and item.source_line is not None:
+            return item.source_line
         if isinstance(item, ruamel.yaml.comments.CommentedBase) and item.lc.line is not None:
             return item.lc.line + 1
     return 1
