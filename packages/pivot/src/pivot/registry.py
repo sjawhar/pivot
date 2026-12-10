@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import inspect
+import itertools
 import json
 import logging
 import pathlib
@@ -403,6 +404,24 @@ class PipelineLike(Protocol):
     def snapshot(self) -> dict[str, RegistryStageInfo]: ...
 
     def include(self, other: PipelineLike) -> None: ...
+
+
+def loader_modules(pipeline: PipelineLike) -> frozenset[str]:
+    """The first-use imports of every stage's loaders, in the directions the pipeline uses."""
+    infos = itertools.chain(
+        (pipeline.get_stage(name) for name in pipeline.list_stages()),
+        (pipeline.get_template(name)["info"] for name in pipeline.list_templates()),
+    )
+    modules = set[str]()
+    for info in infos:
+        for dependency in info["deps"].values():
+            modules.update(dependency.format.imports_on_load)
+        previous = set(info["incremental_inputs"].values())
+        for output in info["outs"]:
+            modules.update(output.format.imports_on_save)
+            if output.identity in previous:
+                modules.update(output.format.imports_on_load)
+    return frozenset(modules)
 
 
 def map_instance_keys(file_keys: Iterable[str]) -> list[tuple[str, str]]:
