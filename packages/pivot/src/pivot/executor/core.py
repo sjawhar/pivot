@@ -38,6 +38,7 @@ from typing import (
 import cloudpickle
 import loky
 import loky.backend.resource_tracker
+import loky.process_executor
 import loky.reusable_executor
 from cloudpickle import cloudpickle as cloudpickle_module
 
@@ -404,6 +405,20 @@ class Pickler(cloudpickle.Pickler):
         # function's globals.
         self._made_modules = dict[int, _MadeModuleRecord]()
         self._bindings = _Bindings(self._refuses_unsendable_reads)
+
+    @override
+    def dump(self, obj: object) -> None:
+        receiver: StageCall | None = None
+        if type(obj) is loky.process_executor._CallItem and type(obj.fn) is StageCall:  # pyright: ignore[reportPrivateUsage] - loky's feeder keeps the submitted callable here
+            receiver = cast("StageCall", obj.fn)
+        try:
+            super().dump(obj)
+        except exceptions.UnsendableValueError as error:
+            if receiver is not None and receiver.refusal is None:
+                receiver.refusal = str(error)
+            raise
+        finally:
+            receiver = None
 
     # Its actual-type probe: `pytest packages/pivot/tests/execution/test_worker_pickling.py::
     # test_pickler_preserves_actual_object_type`.
@@ -1343,6 +1358,35 @@ def execute_stage_as_job(
     of the worker whose sent stage info is ``stage_info`` (``_job_scope``)."""
     with _job_scope(stage_info):
         return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
+
+
+@final
+class StageCall:
+    """Keep one submission's sending refusal in the parent, never in the worker's pickle."""
+
+    __slots__ = ("refusal",)
+
+    def __init__(self) -> None:
+        self.refusal: str | None = None
+
+    def __call__(
+        self,
+        stage_name: str,
+        stage_info: worker.WorkerStageInfo,
+        cache_dir: pathlib.Path,
+        output_queue: mp.Queue[OutputMessage],
+    ) -> StageResult:
+        return execute_stage_as_job(stage_name, stage_info, cache_dir, output_queue)
+
+    @override
+    def __reduce__(self) -> tuple[typing.Callable[..., object], tuple[str, str]]:
+        return _load_reference, (__name__, execute_stage_as_job.__qualname__)
+
+    def refusal_for(self, error: Exception) -> Exception:
+        """Select this submission's refusal only for a sending pickle failure."""
+        if isinstance(error, pickle.PicklingError) and self.refusal is not None:
+            return exceptions.UnsendableValueError(self.refusal)
+        return error
 
 
 def _of_type[T](obj: object, kind: type[T]) -> typing.TypeIs[T]:

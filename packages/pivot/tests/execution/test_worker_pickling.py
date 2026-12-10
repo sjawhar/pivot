@@ -92,10 +92,11 @@ import pydantic
 import pytest
 from cloudpickle import cloudpickle as cloudpickle_module
 
-from pivot import exceptions, loaded_source, stage_def
+from pivot import compose, exceptions, loaded_source, parameters, project, stage_def
 from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.executor import worker
+from pivot.storage import store as store_mod
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -7064,3 +7065,261 @@ def test_job_end_wait_process_leaves_the_workers_of_joblib_on_loky_alive() -> No
     finally:
         if executor is not None:
             _helper_bounded_wait(functools.partial(executor.shutdown, wait=True, kill_workers=True))
+
+
+@compose.stage
+def _helper_submission_stage() -> str:
+    return "transported"
+
+
+def _helper_submission_info(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> worker.WorkerStageInfo:
+    (tmp_path / ".pivot").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    with compose.Pipeline("transport", root=tmp_path) as pipeline:
+        _helper_submission_stage()
+    return executor_core.prepare_worker_info(
+        pipeline.get_stage("transport/_helper_submission_stage"),
+        pipeline,
+        parameters.ParamsOverrides(),
+        "transport-run",
+        True,
+        True,
+        tmp_path,
+        default_state_dir=tmp_path / ".pivot",
+        store_spec=store_mod.StoreSpec(
+            cache_dir=str(tmp_path / ".pivot" / "cache" / "files"),
+            project_root=str(tmp_path),
+            pipeline_name=pipeline.name,
+            input_bindings=pipeline.input_bindings,
+            checkout_modes=[],
+        ),
+        pickle_trials={},
+    )
+
+
+@final
+class _HelperReductionCounter(queue.Queue[pivot_types.OutputMessage]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reductions = 0
+
+    @override
+    def __reduce__(self) -> tuple[type[_HelperReductionCounter], tuple[()]]:
+        self.reductions += 1
+        return type(self), ()
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return type(other) is type(self)
+
+
+def test_stage_submission_preserves_worker_behavior(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """The envelope loads as the original entry, with one pickle memo and no reducer replay."""
+    info = _helper_submission_info(tmp_path, monkeypatch)
+    call = executor_core.StageCall()
+    call.refusal = "A parent-only diagnostic from an earlier failed dump."
+    counter = _HelperReductionCounter()
+    arguments = ("transport/_helper_submission_stage", info, tmp_path / ".pivot" / "cache", counter)
+    item = loky.process_executor._CallItem(1, call, arguments, {})
+    completed = pivot_types.StageResult(
+        status=pivot_types.StageStatus.RAN,
+        reason="completed",
+        input_hash=None,
+        output_lines=[],
+    )
+    execute = mocker.patch.object(worker, "execute_stage", autospec=True, return_value=completed)
+
+    loaded = _helper_sent_by_the_coordinator(item)
+
+    assert loaded.fn is executor_core.execute_stage_as_job, (
+        "the worker should receive the unchanged entry, not the parent envelope or its state"
+    )
+    assert loaded.args[0] == arguments[0], "the stage name should keep its position"
+    assert loaded.args[2:] == arguments[2:], "cache and queue arguments should keep their positions"
+    assert loaded.kwargs == {}, "the call should acquire no worker-side keyword"
+    loaded_info = cast("worker.WorkerStageInfo", loaded.args[1])
+    assert {key: value for key, value in loaded_info.items() if key not in {"func", "outs"}} == {
+        key: value for key, value in info.items() if key not in {"func", "outs"}
+    }, "the decoded stage info should keep every non-code value"
+    assert loaded_info["func"]() == info["func"]() == "transported", (
+        "the stage's code sent by value should keep its behavior"
+    )
+    assert [
+        (out.identity, type(out.format), out.python_type, out.tag, out.directory)
+        for out in loaded_info["outs"]
+    ] == [
+        (out.identity, type(out.format), out.python_type, out.tag, out.directory)
+        for out in info["outs"]
+    ], "the stage should keep its output declarations and loader types"
+    assert counter.reductions == 1, "submission must not preflight or replay user reductions"
+    assert loaded.fn(*loaded.args, **loaded.kwargs) is completed, (
+        "the decoded call should return the unchanged entry's result"
+    )
+    execute.assert_called_once_with(*loaded.args, **loaded.kwargs)
+    assert call(*loaded.args, **loaded.kwargs) is completed, (
+        "calling the envelope directly should invoke the same entry with the same arguments"
+    )
+    assert execute.call_count == 2, "each call should invoke the worker entry exactly once"
+    assert call.refusal == "A parent-only diagnostic from an earlier failed dump.", (
+        "successful transport should leave the parent's diagnostic alone"
+    )
+
+
+def test_real_loky_failure_keeps_the_matching_wrapper_refusal(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real feeder records one refusal; another stage still executes through core's pool."""
+    info = _helper_submission_info(tmp_path, monkeypatch)
+    _helper_wrapt_library(monkeypatch)
+    refused_info = info.copy()
+    refused_info["func"] = _helper_held_copies(
+        monkeypatch,
+        "import wp_wlib\n\nW = wp_wlib.runtime()\n\n\ndef call():\n    return W(3)\n",
+        "wp_submission",
+    )["call"]
+    refused_call = executor_core.StageCall()
+    ordinary_call = executor_core.StageCall()
+    with (
+        executor_core.create_manager() as manager,
+        executor_core.create_executor(1) as pool,
+    ):
+        output_queue = manager.Queue()
+        refused = executor_core.submit(
+            pool, 1, refused_call, "transport/refused", refused_info, tmp_path, output_queue
+        )
+        ordinary = executor_core.submit(
+            pool,
+            1,
+            ordinary_call,
+            "transport/_helper_submission_stage",
+            info,
+            tmp_path / ".pivot" / "cache",
+            output_queue,
+        )
+        with pytest.raises(pickle.PicklingError) as raised:
+            refused.result(timeout=60)
+        selected = refused_call.refusal_for(raised.value)
+        result = ordinary.result(timeout=60)
+
+    assert (type(raised.value), str(raised.value)) == (
+        pickle.PicklingError,
+        "Could not pickle the task to send it to the workers.",
+    ), "loky should keep its own feeder exception"
+    assert (type(selected), str(selected)) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'W'", kind=_RUNTIME_WRAPPER),
+    ), "only the matching envelope should recover the real pickler's refusal"
+    assert ordinary_call.refusal is None, "a different submission should record no refusal"
+    assert result["status"] == pivot_types.StageStatus.RAN, "the ordinary stage should still run"
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path, pipeline_name="transport", input_bindings={}
+    )
+    assert store.resolve_display_path(info["outs"][0]).read_text().strip() == "transported", (
+        "the worker should execute the original stage and write its actual result"
+    )
+
+
+def test_a_submission_keeps_only_its_first_refusal() -> None:
+    call = executor_core.StageCall()
+    first = _HelperRefusingProxy(_square, _PROXIED)
+    second = _HelperRefusingProxy(_square, {**_PROXIED, "__qualname__": "other"})
+    ordinary_error = RuntimeError("worker error")
+    generic = pickle.PicklingError("loky error")
+    assert call.refusal_for(generic) is generic, "an empty envelope should keep the original error"
+    failures = list[str]()
+    for value in (first, second):
+        item = loky.process_executor._CallItem(1, call, (value,), {})
+        with pytest.raises(exceptions.UnsendableValueError) as raised:
+            executor_core.Pickler(io.BytesIO()).dump(item)
+        failures.append(str(raised.value))
+
+    assert failures[0] != failures[1], "the two real dumps should refuse different objects"
+    assert call.refusal == failures[0], "a later failing dump must not overwrite the first refusal"
+    assert type(call.refusal) is str, "the envelope should keep text, not an exception or traceback"
+    selected = call.refusal_for(generic)
+    assert (type(selected), str(selected)) == (exceptions.UnsendableValueError, failures[0]), (
+        "the matching pickle failure should select the first recorded diagnostic"
+    )
+    assert selected.__cause__ is None and selected.__traceback__ is None, (
+        "the selected diagnostic must not retain the original reducer's traceback"
+    )
+    assert call.refusal_for(ordinary_error) is ordinary_error, (
+        "a worker-body error should keep its identity even beside a recorded refusal"
+    )
+    assert (first.reductions, second.reductions) == (1, 1), "failing dumps must not replay reducers"
+
+
+@pytest.mark.parametrize(
+    "enclosed", [pytest.param(False, id="ordinary-value"), pytest.param(True, id="enclosed-call")]
+)
+def test_only_the_top_level_call_item_records_a_refusal(enclosed: bool) -> None:
+    call = executor_core.StageCall()
+    value = _HelperRefusingProxy(_square, _PROXIED)
+    obj = [loky.process_executor._CallItem(1, call, (value,), {})] if enclosed else value
+
+    with pytest.raises(exceptions.UnsendableValueError):
+        executor_core.Pickler(io.BytesIO()).dump(obj)
+
+    assert call.refusal is None, (
+        "a refusal outside the top-level stage call should have no receiver"
+    )
+
+
+@final
+class _HelperLoadReference:
+    def __init__(self, module_name: str, qualname: str) -> None:
+        self.module_name = module_name
+        self.qualname = qualname
+
+    @override
+    def __reduce__(self) -> tuple[Callable[..., object], tuple[str, str]]:
+        return executor_core._load_reference, (self.module_name, self.qualname)
+
+
+def _helper_reference_body(_reference: object, sentinel: pathlib.Path) -> None:
+    sentinel.write_text("stage body ran")
+
+
+@pytest.mark.parametrize(
+    ("module_name", "qualname", "error_type"),
+    [
+        pytest.param("wp_absent_library", "square", "ModuleNotFoundError", id="missing-module"),
+        pytest.param("math", "wp_absent_square", "AttributeError", id="missing-attribute"),
+    ],
+)
+def test_reference_load_failure_does_not_run_stage(
+    tmp_path: pathlib.Path, module_name: str, qualname: str, error_type: str
+) -> None:
+    sentinel = tmp_path / "body-ran"
+    item = loky.process_executor._CallItem(
+        1, _helper_reference_body, (_HelperLoadReference(module_name, qualname), sentinel), {}
+    )
+    buffer = io.BytesIO()
+    executor_core.Pickler(buffer).dump(item)
+    payload = tmp_path / "call.pickle"
+    payload.write_bytes(buffer.getvalue())
+
+    loaded = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, pickle, sys; "
+            + "call = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes()); call()",
+            str(payload),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert loaded.returncode == 1, "a missing reference should fail the loading interpreter"
+    assert loaded.stderr.splitlines()[-1].startswith(f"{error_type}:"), (
+        f"the reference loader should keep {error_type}, not introduce another decode boundary"
+    )
+    assert not sentinel.exists(), "reference load failure must happen before the stage body runs"

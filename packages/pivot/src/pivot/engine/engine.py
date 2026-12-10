@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import anyio
 import anyio.from_thread
@@ -140,6 +140,11 @@ class _SkipOutcome(Enum):
     RUN = "run"  # dispatch the stage to a worker
     SKIPPED = "skipped"  # recorded cached; its outputs already match the lock
     NEEDS_RESTORE = "needs_restore"  # cached, but outputs must first be written from the cache
+
+
+class _PendingStage(NamedTuple):
+    stage_name: str
+    call: executor_core.StageCall
 
 
 @dataclass(slots=True)
@@ -791,7 +796,7 @@ class Engine:
     _stage_indices: dict[str, tuple[int, int]]
     _deferred_events: dict[str, list[InputEvent]]
     # Execution orchestration state
-    _futures: dict[concurrent.futures.Future[StageResult], str]
+    _futures: dict[concurrent.futures.Future[StageResult], _PendingStage]
     _worker_pool: worker_pool_mod.WorkerPool | None
     _effective_max_workers: int
     _worker_idle_timeout_s: float | None
@@ -937,7 +942,7 @@ class Engine:
         self._stage_indices = dict[str, tuple[int, int]]()
         self._deferred_events = collections.defaultdict(list)
 
-        self._futures = dict[concurrent.futures.Future[StageResult], str]()
+        self._futures = dict[concurrent.futures.Future[StageResult], _PendingStage]()
         self._worker_pool = None
         self._effective_max_workers = 1
         self._worker_idle_timeout_s = None
@@ -2532,7 +2537,8 @@ class Engine:
                             )
 
                             for future in done:
-                                stage_name = self._futures.pop(future)
+                                pending = self._futures.pop(future)
+                                stage_name = pending.stage_name
                                 start_time = stage_start_times.get(stage_name, time.perf_counter())
 
                                 try:
@@ -2603,13 +2609,14 @@ class Engine:
                                     # TerminatedWorkerError so a deliberate stop is not logged
                                     # as a stage failure.
                                     await anyio.lowlevel.checkpoint_if_cancelled()
+                                    error = pending.call.refusal_for(e)
                                     # One line names the stage and why; --verbose shows the
-                                    # traceback. The reason recorded below stays str(e), and the
+                                    # traceback. The reason records the selected error, and the
                                     # console prints no second copy under the stage line.
                                     _logger.error(
                                         "Stage %s failed: %s",
                                         stage_name,
-                                        exceptions.describe_error(e),
+                                        exceptions.describe_error(error),
                                     )
                                     _logger.debug(
                                         "Traceback of stage %s's failure", stage_name, exc_info=True
@@ -2618,7 +2625,7 @@ class Engine:
                                     failed_result = StageResult(
                                         display_reason="",
                                         status=StageStatus.FAILED,
-                                        reason=str(e),
+                                        reason=str(error),
                                         input_hash=None,
                                         output_lines=[],
                                     )
@@ -2632,7 +2639,7 @@ class Engine:
                                     stage_durations[stage_name] = duration_ms
                                     results[stage_name] = executor_core.ExecutionSummary(
                                         status=StageStatus.FAILED,
-                                        reason=str(e),
+                                        reason=str(error),
                                         input_hash=None,
                                     )
 
@@ -3157,15 +3164,16 @@ class Engine:
                     active_after_parent + direct_consumers, self._first_submission_workers
                 )
                 self._first_submission_workers = 0
+                call = executor_core.StageCall()
                 future = pool.submit(
-                    executor_core.execute_stage_as_job,
+                    call,
                     stage_name,
                     worker_info,
                     cache_dir,
                     pool.output_queue(),
                     prestart_target=prestart_target,
                 )
-                self._futures[future] = stage_name
+                self._futures[future] = _PendingStage(stage_name, call)
                 pool.keep_consumers_warm(stage_name, direct_consumers)
 
                 stage_start_times[stage_name] = time.perf_counter()
