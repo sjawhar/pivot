@@ -23,6 +23,7 @@ UTF-8; an empty directory's ``/`` goes inside the quotes. The listing is always 
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import functools
 import json
@@ -34,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict, cast
 
 import xxhash
 
-from pivot import exceptions
+from pivot import display, exceptions
 from pivot.storage import cache
 from pivot.types import ArtifactIdentity, DirHash, DirManifestEntry
 
@@ -432,6 +433,38 @@ def _warn_stale(problem: str) -> None:
     )
 
 
+_DIRECTORY_IN_THE_WAY = (
+    "a directory where pivot keeps a listing file; move anything in it aside and remove it "
+    + "before anything else (a stage run refuses it, and `git checkout` deletes what it holds)"
+)
+
+
+def _unreadable_reason(
+    path: pathlib.Path, error: OSError, *, removal: OSError | None = None
+) -> str:
+    """The message for the entry at ``path``, a listing path or a cache object, whose read
+    raised ``error``. A directory there is named as one, and a symlink to a directory as a link,
+    with its target as ``os.readlink`` gives it; any other entry by the operating system's
+    reason (``strerror``, else the error's words). An entry ``os.readlink`` refuses, a directory
+    or a link changed since the read, is named as a directory. ``removal`` is the error that
+    ``rmdir`` of the entry raised (``write``): its reason follows a directory's text, never a
+    link's, since ``rmdir`` of a link fails whatever it points to. Each path, target and reason
+    prints escaped (``display.escape_control``), so the message stays on one line."""
+    shown = display.escape_control(str(path))
+    if not isinstance(error, IsADirectoryError):
+        return f"{shown}: cannot be read ({display.escape_control(error.strerror or str(error))})"
+    with contextlib.suppress(OSError):
+        target = display.escape_control(os.readlink(path))
+        return (
+            f"{shown}: a symlink to the directory {target}, where pivot keeps a listing file; "
+            + "move the link aside before anything else"
+        )
+    directory = f"{shown}: {_DIRECTORY_IN_THE_WAY}"
+    if removal is None:
+        return directory
+    return f"{directory} ({display.escape_control(removal.strerror or str(removal))})"
+
+
 class _CachedListing(NamedTuple):
     """The cache's listing object at a record's hash (``_read_cached``)."""
 
@@ -445,10 +478,10 @@ def _read_cached(
 ) -> _CachedListing | None:
     """The cache's listing object at ``record``'s hash (``cache.resolve_cache_object_path``),
     its bytes checked against ``record`` (``check``), or None with no cache or no such object.
-    The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is,
-    as 0.10.4 raised it. An object that cannot be read raises ``ListingUnavailableError`` from
-    the ``OSError``, with the message 0.10.4's ``CorruptListingError`` gave. An object whose
-    bytes do not hash to ``record`` raises ``CachedListingHashError``, with ``check``'s
+    The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is.
+    An object that cannot be read raises ``ListingUnavailableError`` from the ``OSError``,
+    naming the object and the operating system's reason (``_unreadable_reason``). An object
+    whose bytes do not hash to ``record`` raises ``CachedListingHashError``, with ``check``'s
     message."""
     if cache_dir is None:
         return None
@@ -461,7 +494,7 @@ def _read_cached(
         # Removed since it was found
         return None
     except OSError as e:
-        raise exceptions.ListingUnavailableError(f"{cached}: cannot be read ({e})") from e
+        raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e)) from e
     try:
         checked = check(data, record, cached)
     except exceptions.CorruptListingError as e:
@@ -477,6 +510,7 @@ def _resolve(
     *,
     on_stale: OnStale,
     problem: exceptions.CorruptListingError | None = None,
+    dangling_target: str | None = None,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """The checked bytes of ``record``'s listing and the name ``parse`` gives where they came
     from, by the one rule every reader follows.
@@ -490,6 +524,12 @@ def _resolve(
     input listing that a later run of another stage moved on, a lock reverted without its
     listing, a merge, or a run interrupted between writing the listing and the lock. Only when
     the cache lacks that object too is the committed file refused.
+
+    ``dangling_target`` is the target ``os.readlink`` gave for a symlink at ``source`` whose
+    target does not exist. Such a link gives no bytes, as when no file is there: it is never a
+    ``problem``, so under every ``on_stale`` the cache's object is taken in its place with no
+    warning. Only the ``ListingMissingError`` raised when no place gives the listing uses it,
+    naming the link and its target where it would say ``source`` does not exist.
 
     With a cache (``cache_dir``), a refusal where the cache could not give the listing is a
     ``ListingUnavailableError`` (whose docstring says where); without one, the committed file's
@@ -529,23 +569,27 @@ def _resolve(
         if cache_dir is None:
             raise problem
         raise exceptions.ListingUnavailableError(str(problem)) from problem
-    # Each place the listing could have come from, all of them missing
-    where = list[str]() if source is None else [str(source)]
-    if cache_dir is not None:
-        where.append(f"the cache object {record['hash']}")
-    if not where:
-        reason = "no listing file and no cache"
-    elif len(where) == 1:
-        reason = f"{where[0]} does not exist"
+    cache_object = None if cache_dir is None else f"the cache object {record['hash']}"
+    if dangling_target is not None:
+        # The link itself exists, so "neither <source> nor ..." would send its reader looking
+        # for an entry that is there; what is missing is its target
+        link = display.escape_control(str(source))
+        target = display.escape_control(dangling_target)
+        reason = f"{link} is a symlink whose target {target} does not exist"
+        if cache_object is not None:
+            reason += f", and {cache_object} does not exist"
     else:
-        reason = f"neither {' nor '.join(where)} exists"
+        # Each place the listing could have come from, all of them missing
+        where = list[str]() if source is None else [str(source)]
+        if cache_object is not None:
+            where.append(cache_object)
+        if not where:
+            reason = "no listing file and no cache"
+        elif len(where) == 1:
+            reason = f"{where[0]} does not exist"
+        else:
+            reason = f"neither {' nor '.join(where)} exists"
     raise exceptions.ListingMissingError(f"No listing for directory {record['hash']}: {reason}")
-
-
-_DIRECTORY_IN_THE_WAY = (
-    "a directory where pivot keeps a listing file; move anything in it aside and remove it "
-    + "before anything else (a stage run refuses it, and `git checkout` deletes what it holds)"
-)
 
 
 def _read_located(
@@ -555,23 +599,33 @@ def _read_located(
     *,
     on_stale: OnStale = OnStale.WARN,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
-    """``_resolve`` for the listing file at ``committed`` in the workspace. A path that cannot
-    be read (a directory, no permission) is treated as a file that does not hash to its record,
-    naming the path."""
+    """``_resolve`` for the listing file at ``committed`` in the workspace. An entry there that
+    cannot give its bytes (a directory or a symlink to one, a file this user cannot read, a
+    symlink loop) is treated as a file that does not hash to its record, named by
+    ``_unreadable_reason``. A symlink whose target does not exist is read as no entry there;
+    ``_resolve`` names it, with its target, only when no place gives the listing."""
     found: bytes | None = None
     problem: exceptions.CorruptListingError | None = None
+    dangling_target: str | None = None
     if committed is not None:
         try:
             found = committed.read_bytes()
         except FileNotFoundError:
-            pass
-        except IsADirectoryError:
-            problem = exceptions.CorruptListingError(f"{committed}: {_DIRECTORY_IN_THE_WAY}")
+            # No entry, or a symlink whose target is gone: only the link has a target to name.
+            # One removed, or replaced by a file, since the read leaves the plain message
+            with contextlib.suppress(OSError):
+                dangling_target = os.readlink(committed)
         except OSError as e:
-            problem = exceptions.CorruptListingError(
-                f"{committed}: cannot be read ({e.strerror or e})"
-            )
-    return _resolve(found, committed, record, cache_dir, on_stale=on_stale, problem=problem)
+            problem = exceptions.CorruptListingError(_unreadable_reason(committed, e))
+    return _resolve(
+        found,
+        committed,
+        record,
+        cache_dir,
+        on_stale=on_stale,
+        problem=problem,
+        dangling_target=dangling_target,
+    )
 
 
 def read_bytes(
@@ -588,15 +642,19 @@ def read_bytes(
 def read_bytes_if_matching(
     committed: pathlib.Path, record: DirHash, cache_dir: pathlib.Path | None
 ) -> CheckedBytes | None:
-    """The bytes of the listing file at ``committed`` when they hash to ``record``, else None;
-    a file that cannot be read, or bytes that do not hash, is logged at debug level only.
-    Matching bytes still go through ``_resolve``: bytes that differ from the cache's object at
-    the same hash raise ``CorruptListingError`` (an XXH64 collision), and its cache lookup may
-    report the legacy state directory."""
+    """The bytes of the listing file at ``committed`` when they hash to ``record``, else None.
+    A path whose read fails (no entry, a symlink whose target does not exist, a directory, no
+    permission), or whose bytes do not hash, is passed over with one debug record naming it and
+    why, a failed read as ``_unreadable_reason`` names it. Matching bytes still go through
+    ``_resolve``: bytes that differ from the cache's object at the same hash raise
+    ``CorruptListingError`` (an XXH64 collision), and its cache lookup may report the legacy
+    state directory."""
     try:
         found = committed.read_bytes()
     except OSError as e:
-        logger.debug("%s: cannot be read (%s); passed over", committed, e.strerror or e)
+        # The reason for a directory costs an os.readlink, which only debug output needs
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("%s; passed over", _unreadable_reason(committed, e))
         return None
     if digest(found) != record["hash"]:
         logger.debug("%s: does not hash to directory %s; passed over", committed, record["hash"])
@@ -666,21 +724,23 @@ def write(path: pathlib.Path, data: bytes) -> None:
     """Write a committed listing file atomically, leaving one that holds ``data`` untouched.
 
     No listing name is ever a directory of pivot's (a stage name holds no ``=``), so an empty
-    directory at ``path`` is replaced; one that holds anything is refused, naming it
-    (CorruptListingError). A file that cannot be read is replaced.
+    directory at ``path`` is replaced. One that holds anything, or a symlink to a directory, is
+    refused (CorruptListingError, raised from ``rmdir``'s error), as ``_unreadable_reason``
+    names it: a directory with ``rmdir``'s reason, a link as a link, with its target. A file
+    that cannot be read is replaced.
     """
     try:
         if path.read_bytes() == data:
             return
     except FileNotFoundError:
         pass
-    except IsADirectoryError:
+    except IsADirectoryError as e:
         try:
             path.rmdir()
-        except OSError as e:
+        except OSError as removal:
             raise exceptions.CorruptListingError(
-                f"{path}: {_DIRECTORY_IN_THE_WAY} ({e.strerror or e})"
-            ) from e
+                _unreadable_reason(path, e, removal=removal)
+            ) from removal
     except OSError:
         pass
 

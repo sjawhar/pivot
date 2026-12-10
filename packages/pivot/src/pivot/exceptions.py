@@ -419,14 +419,15 @@ class CorruptListingError(CacheError):
 
 class ListingUnavailableError(CorruptListingError):
     """A directory's listing is unavailable, though a cache was read for it: the committed
-    listing file is refused (stale, empty or unreadable) and the cache holds no copy of it to
-    fall back on (the listing is lost, as in a fresh clone), or the cache's listing object
-    cannot be read (``__cause__`` is the ``OSError``). ``storage.listing`` raises it at those two
-    sites alone, with the message a ``CorruptListingError`` gave there in 0.10.4. A read with no
-    cache raises the committed file's own refusal, and a prefix directory of the cache that
-    cannot be searched raises its ``OSError``, as in 0.10.4. A restore in leave-out mode leaves
-    such a directory missing (``executor.tracked_restore``); every other reader takes it as any
-    ``CorruptListingError``."""
+    listing file is refused (stale, empty or unreadable, or a directory or a symlink to one in
+    its place) and the cache holds no copy of it to fall back on (the listing is lost, as in a
+    fresh clone), when the message is that refusal's and ``__cause__`` the refusal; or the
+    cache's listing object cannot be read, when the message names the object with the operating
+    system's reason and ``__cause__`` is the ``OSError``. ``storage.listing`` raises it at those
+    two sites alone. A read with no cache raises the committed file's own refusal, and a prefix
+    directory of the cache that cannot be searched raises its ``OSError`` as it is. A restore in
+    leave-out mode leaves such a directory missing (``executor.tracked_restore``); every other
+    reader takes it as any ``CorruptListingError``."""
 
 
 class ListingCollisionError(CorruptListingError):
