@@ -112,20 +112,26 @@ def _joining(handler: logging.Handler, record: logging.LogRecord) -> Generator[N
         return
     joins = collector.joins
     depth = joins.get(ident, 0)
-    try:
-        with contextlib.ExitStack() as stand_in:
-            if collector.join() and (swap := _stream_swap(collector.bound_handler, collector)):
-                stand_in.enter_context(swap)
+    joined = False
+    with contextlib.ExitStack() as stand_in:
+        try:
             try:
+                joined = collector.join()
+                if joined:
+                    stand_in.enter_context(counted_call(collector.bound_handler))
+                    if swap := _stream_swap(collector.bound_handler, collector):
+                        stand_in.enter_context(swap)
                 yield
             finally:
+                if depth:
+                    joins[ident] = depth
+                else:
+                    joins.pop(ident, None)
+                collector.leave(record)
+        finally:  # After leave queued its late parts, so takeover also waits for their drain.
+            if joined:
                 collector.writes.keep_stand_in(stand_in, sys.exception())
-    finally:
-        if depth:
-            joins[ident] = depth
-        else:
-            joins.pop(ident, None)
-        collector.leave(record)
+            collector.writes.restore()
 
 
 def listen_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
@@ -172,10 +178,7 @@ def note_write_failed(handler: logging.Handler) -> None:
 
 
 def _mark_written(call: _WriteCall, listeners: tuple[WriteListener, ...]) -> None:
-    """Have each listener mark printed the key its filter noted in ``call``, unless the call's
-    write failed. Where this context's text is still held, in a collecting call's collection or
-    queued behind its final write, the collector runs the mark once that text is written
-    (_StreamCollector.mark_after_write); otherwise the mark runs now."""
+    """Mark each listener's noted key printed once its text is written, unless writing failed."""
     collector = _context_collector(call["handler"])
     # Read after the collector: a queued write's failure is noted before its writes go idle.
     if call["failed"]:
@@ -189,9 +192,7 @@ def _mark_written(call: _WriteCall, listeners: tuple[WriteListener, ...]) -> Non
 
 @contextlib.contextmanager
 def hidden_write_call() -> Generator[None]:
-    """Hide the handle_record call open in this context, so that a nested call's notes and failed
-    writes stay out of that outer call's slot. _HoldWhileTuiRuns.handle_with hides it around the
-    handle it wraps, and _dispatch_handle around a route's call."""
+    """Hide an outer handle_record slot so nested calls track their own notes and failures."""
     token = _write_call.set(None)
     try:
         yield
@@ -200,12 +201,7 @@ def hidden_write_call() -> Generator[None]:
 
 
 def process_stream(handler: logging.Handler) -> TextIO | None:
-    """The handler's process stream, using the original stream during a collecting call.
-
-    A collector in place of the stream, another overlapping call's or one the handler kept,
-    stands for the stream it is bound to, so a call that starts meanwhile, and a native emit on
-    another thread, decide on the real stream.
-    """
+    """The handler's process stream, resolving any stand-in collector to its bound stream."""
     if not isinstance(handler, logging.StreamHandler):
         return None
     stream_handler = cast("logging.StreamHandler[TextIO]", handler)
@@ -294,14 +290,15 @@ _HANDED_OVER = 0  # An owner of writes that no thread is yet: thread idents are 
 
 class _Writes:
     """Ordered writes shared by calls on the same handler and stream. One thread drains; others
-    queue without waiting. Handling calls and direct writes register presence until returning,
-    allowing the owner to hand off after a write rather than draining a producer's backlog."""
+    queue without waiting. Handling calls and direct writes are present until they return, so
+    the owner hands off after a write to a present producer rather than draining its backlog."""
 
     lock: threading.RLock  # Guards the queue and the state of every call that shares it.
     stream: TextIO
     queued: collections.deque[_Queued]
     owner: int | None  # The ident of the thread that writes the queue, _HANDED_OVER, or None.
     present: dict[int, int]  # Per thread: calls that can take over before returning.
+    producers: set[int]  # Threads that queued since the queue was last empty.
     restores: list[tuple[contextlib.ExitStack, BaseException | None]]
 
     def __init__(self, stream: TextIO) -> None:
@@ -310,6 +307,7 @@ class _Writes:
         self.queued = collections.deque[_Queued]()
         self.owner = None
         self.present = dict[int, int]()
+        self.producers = set[int]()
         self.restores = list[tuple[contextlib.ExitStack, BaseException | None]]()
 
     def idle(self) -> bool:
@@ -320,6 +318,7 @@ class _Writes:
         """Queue ``entry``, under the lock; True when the writes had no owner, so that the
         thread ``ident`` now owns them and is to drain them."""
         self.queued.append(entry)
+        self.producers.add(ident)
         if self.owner is not None:
             return False
         self.owner = ident
@@ -341,21 +340,23 @@ class _Writes:
                 self.restores.append((stand_in.pop_all(), error))
 
     def drain(self) -> bool:
-        """Drain in order, handing over to present calls. Continue after errors, then raise the
-        first; failed entries leave their marks unrun."""
+        """Drain in order, handing over to present producers. Continue after errors, then raise
+        the first; failed entries leave their marks unrun. An interrupt finishes the queue first."""
         ident = threading.get_ident()
         failure: BaseException | None = None
         wrote = handing = False
         try:
             while True:
                 with self.lock:
-                    if not self.queued or (handing and self.present):
+                    if not self.queued or (handing and self._producer_present()):
                         self.owner = _HANDED_OVER if self.queued else None
                         break
                     if self.queued[0]["text"] is None:
                         self.owner = _HANDED_OVER  # Its preparer takes over once it is ready.
                         break
                     entry = self.queued.popleft()
+                    if not self.queued:
+                        self.producers.clear()
                 handing = True
                 try:
                     wrote = self._write_then_mark(entry) or wrote
@@ -363,11 +364,21 @@ class _Writes:
                     failure = error if failure is None else failure
         finally:
             with self.lock:
-                if self.owner == ident:  # An interrupt between two writes.
-                    self.owner = None
+                left = self.owner == ident  # Interrupted between two writes.
+                if left and (not self.queued or self._producer_present()):
+                    self.owner = _HANDED_OVER if self.queued else None
+                    left = False
+            if left:
+                with contextlib.suppress(Exception):
+                    if self.drain():
+                        self.stream.flush()
         if failure is not None:
             raise failure
         return wrote
+
+    def _producer_present(self) -> bool:
+        """Whether a present call queued since the queue was last empty; the lock is held."""
+        return not self.present.keys().isdisjoint(self.producers)
 
     def restore(self) -> None:
         """Restore outside sink-error handlers, supplying each originating exception."""
@@ -398,11 +409,7 @@ class _Writes:
                 self.present[ident] = depth
             else:
                 del self.present[ident]
-            if (
-                self.owner not in (None, _HANDED_OVER)
-                or not self.queued
-                or (record is None and self.present)
-            ):
+            if self.owner not in (None, _HANDED_OVER) or not self.queued:
                 return
             self.owner = ident
         try:
@@ -515,7 +522,8 @@ class _StreamCollector:
                 return self._stream.write(text)
             if own:
                 try:
-                    writes.drain()
+                    if writes.drain():
+                        writes.stream.flush()
                 finally:
                     writes.restore()
             elif present:
@@ -700,11 +708,7 @@ def _swap_stream_attribute(
 
 @contextlib.contextmanager
 def _use_stream_wrapper(holder: type[object], original: Any) -> Generator[None]:
-    """Count one call's use of the holder's wrapper; the first use installs it, the last restores.
-
-    The holder's entry is read again under the lock, since an overlapping call may have installed
-    or removed the wrapper after this call was prepared.
-    """
+    """Count one call's use of the holder's wrapper; first installs it, last restores it."""
     with _descriptor_lock:
         wrapper = vars(holder).get("stream")
         if not isinstance(wrapper, _StreamDescriptor):
@@ -726,12 +730,7 @@ def _use_stream_wrapper(holder: type[object], original: Any) -> Generator[None]:
 def _stream_swap(
     handler: logging.StreamHandler[TextIO], collector: _StreamCollector
 ) -> contextlib.AbstractContextManager[None] | None:
-    """How a call puts the collector in place of the handler's stream, or None to decline it.
-
-    Only a stream data descriptor whose defining class and handler class are both immutable
-    declines. Nothing changes before the call enters the returned manager, which undoes its
-    temporary changes.
-    """
+    """Return the stand-in manager for ``handler``, or None if two immutable classes decline."""
     cls = type(handler)
     with _descriptor_lock:
         defining = next((base for base in cls.__mro__ if "stream" in vars(base)), cls)
@@ -764,12 +763,7 @@ def _is_native_handle(function: object) -> bool:
 
 
 def is_own_handle(handler: logging.Handler, handle: object) -> bool:
-    """Whether ``handle``, as the handler's instance handle, runs a handle of its own.
-
-    A method bound to the handler counts as that method's function, as when the TUI's console
-    deferral saves the handle and puts it back: Handler.handle as logging defines it, and Pivot's
-    hook, installed or not, are not its own. Any other object, an unrelated partial included, is.
-    """
+    """Whether ``handle`` as an instance handle is custom rather than Handler.handle or Pivot's."""
     # Exact types, here and in _is_native_handle: isinstance, inspect.ismethod and
     # inspect.isfunction follow a forwarded __class__, and neither type can be subclassed, so
     # the check reads no user attribute
@@ -827,17 +821,20 @@ def _emit_collected(
             if token is not None:
                 _active_collectors.reset(token)
             try:
-                collector.finish()
-            except RecursionError:
-                raise
-            except Exception:
-                if call_error is not None:
-                    with contextlib.suppress(Exception):
+                try:
+                    collector.finish()
+                except RecursionError:
+                    raise
+                except Exception:
+                    if call_error is not None:
+                        with contextlib.suppress(Exception):
+                            handler.handleError(record)
+                    else:
                         handler.handleError(record)
-                else:
-                    handler.handleError(record)
-            collector.writes.keep_stand_in(stand_in, call_error)
-            collector.writes.restore()
+            finally:
+                origin = call_error if call_error is not None else sys.exception()
+                collector.writes.keep_stand_in(stand_in, origin)
+                collector.writes.restore()
 
 
 def _collect_call(
