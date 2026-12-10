@@ -1341,3 +1341,41 @@ def test_terminal_handler_runs_no_subclass_hook_of_the_handler_class(
     visible = cases.VISIBLE_FRAGMENT
     expected = f"FINAL:{visible}\nFINAL:{visible}\n"
     assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "bash", "zsh", "fish"))
+def test_terminal_handler_collects_an_own_handle_that_writes_to_its_stream(
+    terminal_probe_driver: terminal_probe.Probe,
+    completion_click_path: tuple[str, str],
+    mode: str,
+) -> None:
+    """A ``StreamHandler`` subclass with its own ``handle`` but no ``emit`` of its own writes the
+    record to its terminal stream itself, then lets the base ``handle`` emit it: the whole
+    ``handle`` call is collected and shows escaped once, as with an own ``emit``."""
+    probe = terminal_probe_driver
+    _version, path = completion_click_path
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-writes-itself",
+        r"""
+        import logging, sys
+
+        class WritesInHandle(logging.StreamHandler):
+            def handle(self, record):
+                self.stream.write('HD:' + record.getMessage() + '\n')
+                return super().handle(record)
+
+        handler = WritesInHandle(sys.stderr)
+        handler.setFormatter(logging.Formatter('E:%(message)s'))
+        logger = logging.getLogger('own-handle-writes')
+        logger.propagate = False
+        logger.handlers[:] = [handler]
+        logger.warning(RAW)
+        """,
+    )
+
+    result, stdout = _helper_invoke_on_terminal(probe, root, mode, path)
+
+    visible = cases.VISIBLE_FRAGMENT
+    expected = f"HD:{visible}\\x0aE:{visible}\n"
+    assert result == terminal_probe.Capture(0, stdout, expected.encode()), result
