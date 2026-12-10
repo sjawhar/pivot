@@ -97,18 +97,25 @@ git records, and keeps every object that any of these names:
 | `--no-commit` record | `.pivot/state.lmdb/` | the objects an uncommitted run read by hash, which `pivot commit` writes into the lock |
 | Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/`, which keeps the tree, its listing and each file object its listing names |
 
-A directory's members are read from its listing: the cache's object at the directory's hash,
-or, when the cache has lost it (a fresh clone), the listing file committed beside the lock or
-`.pvt`. A recorded directory whose listing is in neither place refuses the collection, naming
-the record: its files are unknown, so none of them may be removed. The refusal gives the steps
-for its kind of record (a stage lock, a run-cache row or a `.pvt`): how to bring the listing
-back and, for a lock or a `.pvt` with no copy left, the last way out. A listing whose bytes hash
-to the directory but that does not fit the record (another file count or size, or bytes this
-pivot cannot decode) refuses too, and its steps replace or remove the record, never the
-listing alone: the listing can be the directory's. Two copies of a `.pvt`'s listing that both
-hash to the directory and hold other bytes refuse until the user moves aside the one that does
-not list the directory's files. A tree a workspace link names is read by its key the same way,
-and one whose listing is in neither place refuses the collection, naming the link. A `.pvt`
+A directory's members are read from its listing, in an order that depends on the record. For a
+`.pvt`, it is the `.pvt.listing` committed beside it when that file's bytes hash to the
+directory hash and the cache's object at that hash, when there is one, holds the same bytes;
+otherwise it is the cache's object. For a stage lock or a run-cache row, it is the cache's
+object at the directory's hash first, and only when the cache has none (a fresh clone) a
+listing file committed in the project or a state directory whose bytes hashed to the directory
+hash when the collection first read it. For either kind, a cache object that cannot be read, or
+whose bytes hash to another value, refuses the collection; for a stage lock or a run-cache row,
+no committed file is tried then. A recorded directory whose listing is in neither place refuses
+the collection, naming the record: its files are unknown, so none of them may be removed. The
+refusal gives the steps for its kind of record (a stage lock, a run-cache row or a `.pvt`): how
+to bring the listing back and, for a lock or a `.pvt` with no copy left, the last way out. A
+listing whose bytes hash to the directory but that does not fit the record (another file count
+or size, or bytes this pivot cannot decode) refuses too, and its steps replace or remove the
+record, never the listing alone: the listing can be the directory's. Two copies of a `.pvt`'s
+listing that both hash to the directory and hold other bytes refuse until the user moves aside
+the one that does not list the directory's files. A tree a workspace link names is read by its
+key as a stage lock's directory is, and one whose listing is in neither place refuses the
+collection, naming the link. A `.pvt`
 that a stage wrote into its own directory output is the stage's data, not a record; its objects
 are kept, but a listing it lacks or cannot use does not refuse; only a cache prefix directory
 that cannot be searched does. A
