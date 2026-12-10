@@ -234,14 +234,15 @@ def _authority(
     roots: source_retirement.EvidenceRoots | None = None,
     *,
     priority: tuple[tuple[source_types.SlotKey, ...], ...] = (),
-    extra: int = 0,
+    evidence_count: int = 0,
     history: immutables.Map[source_types.Identity, source_types.Owner] | None = None,
     owners: immutables.Map[int, source_types.Owner] | None = None,
     owner_refs: immutables.Map[int, weakref.ReferenceType[types.ModuleType]] | None = None,
     **changes: Any,
 ) -> source_types.Payload:
     """A new source-authority revision after its bounded share of retirement work: the items
-    of `priority`, with `extra` steps beyond their fixed allowance, then the oldest slots.
+    of `priority`, with more steps for each of the `evidence_count` weak references and markers
+    a claim records, then the oldest slots.
 
     Retirement reads the owner records this revision publishes, so the payload is built once,
     after it, from those records, `changes` and the roots retirement left."""
@@ -251,7 +252,7 @@ def _authority(
         state.owner_refs if owner_refs is None else owner_refs,
     )
     work = source_retirement.evidence_roots(state) if roots is None else roots
-    source_retirement.retire(work, ownership, priority, extra)
+    source_retirement.retire(work, ownership, priority, evidence_count)
     return source_retirement.with_roots(
         state,
         work,
@@ -875,23 +876,7 @@ def prune() -> None:
             | {active.owner for active in state.active.values()}
         )
         history = {key: value for key, value in state.history.items() if key in used_owners}
-        work = source_retirement.EvidenceRoots(
-            immutables.Map[str, source_types.RunBucket](runs),
-            code_ids.finish(),
-            immutables.Map[int, source_types.ClassMarker](markers),
-            immutables.Map[str, immutables.Map[int, None]](),
-            immutables.Map[int, source_types.Slot](),
-            immutables.Map[source_types.SlotKey, int](),
-            0,
-            0,
-            state.serial,
-        )
-        for path, bucket in runs.items():
-            for serial in bucket.runs:
-                source_retirement.enqueue(work, (path, serial))
-        for address, entry in markers.items():
-            source_retirement.index_marker(work, address, entry.loaded)
-            source_retirement.enqueue(work, (None, address))
+        work = source_retirement.rebuilt_roots(runs, code_ids.finish(), markers, state.serial)
         change.candidate = source_retirement.with_roots(
             dataclasses.replace(
                 state,
@@ -1808,10 +1793,7 @@ def _claim(
     if evidence is not None:
         run_codes, run_classes = evidence
     refs: source_types.Evidence = (*run_codes.values(), *run_classes.values())
-    # The retirement work a claim may add for its owner's earlier items grows with what it records.
-    extra = source_retirement.EVIDENCE_STEPS * (
-        len(refs) + (0 if prepared is None else len(prepared.markers))
-    )
+    evidence_count = len(refs) + (0 if prepared is None else len(prepared.markers))
     for change in _update():
         state = change.state
         resident = sys.modules.get(name)
@@ -1945,7 +1927,9 @@ def _claim(
         # Only an owner with a module object can claim or finish an execution again.
         if added and module is not None:
             updates["recent"] = state.recent.set(owner.identity, (added, *priority[:1]))
-        change.candidate = _authority(state, roots, priority=priority, extra=extra, **updates)
+        change.candidate = _authority(
+            state, roots, priority=priority, evidence_count=evidence_count, **updates
+        )
     return True
 
 

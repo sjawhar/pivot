@@ -3,9 +3,10 @@ claim records wait in a slot queue, and each source-authority revision spends a 
 steps turning dead runs into byte-free tombstones and dropping dead markers.
 
 `loaded_source` copies the roots out of the payload it captured (`evidence_roots`) and passes
-them in, with the owner records the revision publishes (`Ownership`). Nothing here reads the
-current payload or publishes: `loaded_source` builds the revision from the roots retirement left
-(`with_roots`) and publishes it.
+them in, with the owner records the revision publishes (`Ownership`). Its `prune` selects the
+live runs and markers, and the roots and queue are rebuilt from them here (`rebuilt_roots`).
+Nothing here reads the current payload or publishes: `loaded_source` builds the revision from the
+roots retirement left (`with_roots`) and publishes it.
 """
 
 from __future__ import annotations
@@ -33,8 +34,9 @@ _SERVICE_STEPS = 1
 # The newest group goes first, so many classes may defer a replaced generation's release until
 # a later claim, ordinary retirement or prune.
 _PRIORITY_STEPS = 16
-# Further priority steps a claim earns for each weak reference and marker it records.
-EVIDENCE_STEPS = 4
+# Further priority steps a claim earns for each weak reference and marker it records, so the
+# retirement work it may do on its owner's earlier items grows with what it records.
+_EVIDENCE_STEPS = 4
 
 
 @dataclasses.dataclass(slots=True)
@@ -94,7 +96,7 @@ def with_roots(
     )
 
 
-def enqueue(work: EvidenceRoots, key: source_types.SlotKey) -> None:
+def _enqueue(work: EvidenceRoots, key: source_types.SlotKey) -> None:
     if key not in work.positions:
         work.slots = work.slots.set(work.tail, source_types.Slot(key))
         work.positions = work.positions.set(key, work.tail)
@@ -105,12 +107,13 @@ def retire(
     work: EvidenceRoots,
     ownership: Ownership,
     priority: tuple[tuple[source_types.SlotKey, ...], ...],
-    extra: int,
+    evidence_count: int,
 ) -> None:
-    """Spend one revision's share of retirement work: the items of `priority`, with `extra`
-    steps beyond their fixed allowance, then the oldest slots."""
+    """Spend one revision's share of retirement work: the items of `priority`, with more steps
+    for each of the `evidence_count` weak references and markers its claim records, then the
+    oldest slots."""
     if priority:
-        work.budget = _PRIORITY_STEPS + extra
+        work.budget = _PRIORITY_STEPS + _EVIDENCE_STEPS * evidence_count
         _retire_recent(work, ownership, priority)
     work.budget = _SERVICE_STEPS
     _retire_oldest(work, ownership)
@@ -245,7 +248,7 @@ def _tombstoned(
     )
 
 
-def index_marker(work: EvidenceRoots, address: int, loaded: source_types.Loaded) -> None:
+def _index_marker(work: EvidenceRoots, address: int, loaded: source_types.Loaded) -> None:
     for name in dict.fromkeys((loaded.filename, loaded.path)):
         addresses = work.marker_files.get(name, immutables.Map[int, None]())
         work.marker_files = work.marker_files.set(name, addresses.set(address, None))
@@ -280,6 +283,34 @@ def indexed_bucket(runs: dict[int, source_types.Run]) -> source_types.RunBucket:
         immutables.Map[source_types.RunKey, int](declared),
         immutables.Map[source_types.RunKey, int](tombstones),
     )
+
+
+def rebuilt_roots(
+    runs: dict[str, source_types.RunBucket],
+    code_ids: immutables.Map[int, None],
+    markers: dict[int, source_types.ClassMarker],
+    serial: int,
+) -> EvidenceRoots:
+    """Roots of only the runs and markers `prune` kept, each scheduled in a new queue: every run
+    in the order of `runs` and of its bucket, then every marker in the order of `markers`."""
+    work = EvidenceRoots(
+        immutables.Map[str, source_types.RunBucket](runs),
+        code_ids,
+        immutables.Map[int, source_types.ClassMarker](markers),
+        immutables.Map[str, immutables.Map[int, None]](),
+        immutables.Map[int, source_types.Slot](),
+        immutables.Map[source_types.SlotKey, int](),
+        0,
+        0,
+        serial,
+    )
+    for path, bucket in runs.items():
+        for item in bucket.runs:
+            _enqueue(work, (path, item))
+    for address, entry in markers.items():
+        _index_marker(work, address, entry.loaded)
+        _enqueue(work, (None, address))
+    return work
 
 
 def append_run(
@@ -327,7 +358,7 @@ def append_run(
             ),
         )
         slot: source_types.SlotKey = (file, work.serial)
-        enqueue(work, slot)
+        _enqueue(work, slot)
         added.append(slot)
     if added:
         work.serial += 1
@@ -352,8 +383,8 @@ def register_markers(
             address,
             source_types.ClassMarker(constant.marker, prepared.loaded, owner, constant.original),
         )
-        index_marker(work, address, prepared.loaded)
+        _index_marker(work, address, prepared.loaded)
         slot: source_types.SlotKey = (None, address)
-        enqueue(work, slot)
+        _enqueue(work, slot)
         added.append(slot)
     return tuple(added)
