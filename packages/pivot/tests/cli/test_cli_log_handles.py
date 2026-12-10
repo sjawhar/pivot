@@ -403,3 +403,409 @@ def test_console_deferral_collects_the_own_handle_that_it_wraps(
 
     assert pty_result.stderr == _HANDLE_PTY.encode(), pty_result
     assert pipe_result.stderr == _HANDLE_PIPE.encode(), pipe_result
+
+
+# =============================================================================
+# No lock across a StreamHandler subclass's own handle: overlapping calls of one handler, the TUI's
+# takeover beside a running own handle, and the console deferral's release of an own handle's
+# held record
+# =============================================================================
+
+# An own handle, no emit of its own, whose call for a record named N (its message's text before
+# the first colon) writes N1: and the fragment, waits at N's gate, then writes 2 and a LF. Its
+# wait outlasts each of the main thread's, so a lock held across a call fails the main thread's.
+_TWO_PART_HANDLE = r"""
+import logging, sys, threading
+
+# By record name: the event its call sets after its first write, and the gate it waits at.
+inside = {'A': threading.Event(), 'B': threading.Event()}
+gates = {'A': threading.Event(), 'B': threading.Event()}
+
+
+class WritesInTwoParts(logging.StreamHandler):
+    def handle(self, record):
+        name = record.getMessage().partition(':')[0]
+        self.stream.write(name + '1:' + RAW)
+        inside[name].set()
+        assert gates[name].wait(60), 'the gate of ' + name + ' was never opened'
+        self.stream.write('2\n')
+        return True
+"""
+# Overlapping's stream is the instance attribute that StreamHandler.__init__ sets.
+_ATTRIBUTE_STREAM = r"""
+Overlapping = WritesInTwoParts
+
+
+def _assert_stream_restored(handler):
+    assert vars(handler)['stream'] is sys.stderr, vars(handler).get('stream')
+"""
+# Overlapping's stream is its class's property over an instance field, which
+# StreamHandler.__init__ sets through the setter.
+_PROPERTY_STREAM = r"""
+class Overlapping(WritesInTwoParts):
+    @property
+    def stream(self):
+        return self._target
+
+    @stream.setter
+    def stream(self, value):
+        self._target = value
+
+
+def _assert_stream_restored(handler):
+    assert 'stream' not in vars(handler), sorted(vars(handler))
+    assert vars(handler)['_target'] is sys.stderr, vars(handler)['_target']
+"""
+# A's call writes its first part and waits; B's call on the same handler, from another thread,
+# writes its first part and waits; A's call ends; the main thread writes X, the fragment and a LF
+# through the handler's stream, outside every collecting call; B's call ends. Then the handler's
+# stream is as before, and its class's __dict__ has the same keys and values as before.
+_OVERLAPPING_CALLS = r"""
+handler = Overlapping(sys.stderr)
+logger = logging.getLogger('own-handle-overlap')
+logger.propagate = False
+logger.handlers[:] = [handler]
+entries = dict(vars(Overlapping))
+errors = []
+
+
+def _log_from_thread(message):
+    try:
+        logger.warning(message)
+    except BaseException as error:
+        errors.append(error)
+
+
+threads = {
+    name: threading.Thread(target=_log_from_thread, args=(name + ':' + RAW,), daemon=True)
+    for name in ('A', 'B')
+}
+try:
+    threads['A'].start()
+    assert inside['A'].wait(30), ('A never wrote its first part', errors)
+    threads['B'].start()
+    assert inside['B'].wait(30), ('B never wrote its first part while A ran', errors)
+    gates['A'].set()
+    threads['A'].join(30)
+    assert not threads['A'].is_alive(), 'A did not end'
+    handler.stream.write('X' + RAW + '\n')
+    handler.stream.flush()
+finally:
+    for name, thread in threads.items():
+        gates[name].set()
+        if thread.ident is not None:
+            thread.join(30)
+assert not any(thread.is_alive() for thread in threads.values()), 'a thread did not end'
+assert errors == [], errors
+_assert_stream_restored(handler)
+after = dict(vars(Overlapping))
+assert set(after) == set(entries), (sorted(after), sorted(entries))
+changed = [key for key, value in entries.items() if after[key] is not value]
+assert not changed, changed
+"""
+# On a terminal, each call escaped once as a whole when it returns, and the main thread's write
+# between them as written; on a pipe, every write as written, in the order written.
+_OVERLAP_PTY = f"A1:{_VISIBLE}2\nX{_RAW}\nB1:{_VISIBLE}2\n"
+_OVERLAP_PIPE = f"A1:{_RAW}B1:{_RAW}2\nX{_RAW}\n2\n"
+
+
+@pytest.mark.parametrize(
+    "stream_kind",
+    (
+        pytest.param(_ATTRIBUTE_STREAM, id="attribute"),
+        pytest.param(_PROPERTY_STREAM, id="property"),
+    ),
+)
+def test_overlapping_own_handle_calls_of_one_handler_each_keep_their_collection(
+    terminal_probe_driver: terminal_probe.Probe, stream_kind: str
+) -> None:
+    """Two calls of one handler's own ``handle``, from two threads, overlap, whether its stream
+    is an instance attribute or a class's property: Pivot holds no lock across either call. On a
+    terminal each call is collected and escaped once, as a whole, when it returns; the main
+    thread's write between them, outside every collecting call, reaches the real stream as
+    written while the second call still collects; and only after the last call are the
+    handler's stream and its class's ``__dict__`` as before. On a pipe each write prints as
+    written."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-overlap", _TWO_PART_HANDLE + stream_kind + _OVERLAPPING_CALLS
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _OVERLAP_PTY.encode(), pty_result
+    assert pipe_result.stderr == _OVERLAP_PIPE.encode(), pipe_result
+
+
+# Root's only handler, beneath the TUI's console deferral with hold_now=False, in two scenarios,
+# each with its own handler, process stderr and events. Takeover starts in a thread named
+# takeover while the record passing-<name> is still in a call of the handler; probe-<name>, logged
+# once takeover has let the handler's lock go, must print at once; takeover ends only after the
+# passing record's collected write and flush; held-<name>, logged after takeover, prints at
+# release. (a) passing-a waits inside its own handle. (b) On a terminal only, where a call writes
+# its collection after its own handle returns: passing-b waits after its own handle has returned,
+# as it next takes the handler's lock, before its collected write.
+_TAKEOVER_BESIDE_OWN_HANDLE = r"""
+import logging, sys, threading
+from pivot.cli import _run_common
+
+TERMINAL = sys.stderr.isatty()
+
+
+class Steps:
+    # The events that order one scenario's threads; each wait on one is bounded.
+    def __init__(self):
+        self.inside = threading.Event()  # passing-a's own handle has written and waits
+        self.gate = threading.Event()  # lets passing-a's own handle return
+        self.handled = threading.Event()  # passing-b's own handle returns
+        self.paused = threading.Event()  # passing-b waits before it takes the handler's lock
+        self.resume = threading.Event()  # lets passing-b take it
+        self.takeover_released = threading.Event()  # takeover has let the handler's lock go
+
+
+class Recording:
+    # The process's stderr for a scenario: it keeps each write and passes it on to the real
+    # stream, and notes in order each write and flush of a thread named passing-*.
+    def __init__(self, target):
+        self.target = target
+        self.writes = []
+        self.order = []
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        self._note('write')
+        self.writes.append(text)
+        return self.target.write(text)
+
+    def flush(self):
+        self._note('flush')
+        self.target.flush()
+
+    def _note(self, kind):
+        if threading.current_thread().name.startswith('passing-'):
+            self.order.append(kind)
+
+
+class StepLock:
+    # A handler's RLock, forwarding each use to it, through acquire and a with statement alike.
+    # The thread named takeover sets takeover_released each time it lets the lock go. Once its
+    # own handle has returned, the thread named passing-b sets paused and waits for resume before
+    # it takes the lock. A wait of 60 seconds raises, so a missed signal fails the case; it
+    # outlasts each of the main thread's waits, so a lock held across a call fails the main one.
+    def __init__(self, lock, steps):
+        self.lock = lock
+        self.steps = steps
+
+    def acquire(self):
+        if threading.current_thread().name == 'passing-b' and self.steps.handled.is_set():
+            self.steps.paused.set()
+            assert self.steps.resume.wait(60), 'passing-b was never resumed'
+        if not self.lock.acquire(timeout=60):
+            raise RuntimeError('waited 60 seconds for the handler lock')
+        return True
+
+    def release(self):
+        self.lock.release()
+        if threading.current_thread().name == 'takeover':
+            self.steps.takeover_released.set()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *details):
+        self.release()
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+
+
+class WritesWhenPassing(logging.StreamHandler):
+    # An own handle, no emit of its own: once its filters pass a record, it writes HD: and the
+    # message to its stream; passing-a's call then waits at the gate, passing-b's returns.
+    def __init__(self, stream, steps):
+        super().__init__(stream)
+        self.lock = StepLock(self.lock, steps)
+        self.steps = steps
+
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        message = record.getMessage()
+        self.stream.write('HD:' + message + '\n')
+        if message.startswith('passing-a'):
+            self.steps.inside.set()
+            assert self.steps.gate.wait(60), 'the gate was never opened'
+        elif message.startswith('passing-b'):
+            self.steps.handled.set()
+        return True
+
+
+root = logging.getLogger()
+saved = root.handlers[:]
+previous = sys.stderr
+errors = []
+
+
+def _started(name, target, *args):
+    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _log(message):
+    try:
+        root.warning(message)
+    except BaseException as error:
+        errors.append(error)
+
+
+def _take_over(console, sink):
+    try:
+        console.start_holding()
+        sink.order.append('takeover')
+    except BaseException as error:
+        errors.append(error)
+
+
+def _line(name):
+    # The line of the record named name: escaped on a terminal, as written on a pipe.
+    return 'HD:' + name + ':' + (VISIBLE if TERMINAL else RAW) + '\n'
+
+
+def _scenario(name, steps, reached, resume):
+    # reached is set where passing-<name>'s call waits, and resume lets it go on.
+    sink = sys.stderr = Recording(previous)
+    handler = WritesWhenPassing(sink, steps)
+    root.handlers[:] = [handler]
+    with _run_common.defer_console_logging(hold_now=False) as console:
+        passing = _started('passing-' + name, _log, 'passing-' + name + ':' + RAW)
+        takeover = None
+        try:
+            assert reached.wait(30), ('passing-' + name + ' never reached its wait', errors)
+            takeover = _started('takeover', _take_over, console, sink)
+            assert steps.takeover_released.wait(30), ('takeover kept the handler lock', errors)
+            root.warning('probe-' + name + ':' + RAW)
+            assert _line('probe-' + name) in sink.writes, ('takeover ended early', sink.writes)
+        finally:
+            resume.set()
+            passing.join(30)
+            if takeover is not None:
+                takeover.join(30)
+        assert not passing.is_alive(), 'passing-' + name + ' did not end'
+        assert takeover is not None and not takeover.is_alive(), 'takeover did not end'
+        assert errors == [], errors
+        expected = ['write', 'flush', 'takeover'] if TERMINAL else ['write', 'takeover']
+        assert sink.order == expected, sink.order
+        root.warning('held-' + name + ':' + RAW)
+        assert _line('held-' + name) not in sink.writes, ('printed during the TUI', sink.writes)
+
+
+try:
+    steps = Steps()
+    _scenario('a', steps, steps.inside, steps.gate)
+    if TERMINAL:
+        steps = Steps()
+        _scenario('b', steps, steps.paused, steps.resume)
+finally:
+    root.handlers[:] = saved
+    sys.stderr = previous
+"""
+# Each line in the order it prints. On a terminal: (a) probe-a, then passing-a's collection once
+# its own handle returns, then held-a at release; (b) the same. On a pipe, (a) alone: passing-a's
+# write as its own handle writes it, before probe-a, then held-a at release.
+_TAKEOVER_PTY = (
+    f"HD:probe-a:{_VISIBLE}\nHD:passing-a:{_VISIBLE}\nHD:held-a:{_VISIBLE}\n"
+    f"HD:probe-b:{_VISIBLE}\nHD:passing-b:{_VISIBLE}\nHD:held-b:{_VISIBLE}\n"
+)
+_TAKEOVER_PIPE = f"HD:passing-a:{_RAW}\nHD:probe-a:{_RAW}\nHD:held-a:{_RAW}\n"
+
+
+def test_console_takeover_waits_for_an_own_handle_that_holds_no_lock(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """Beneath the TUI's console deferral, an own ``handle`` runs with no lock held, and the
+    TUI's takeover waits for its call. (a) While the own ``handle`` runs, takeover takes the
+    handler's lock, lets it go and waits: a record logged then prints at once, so "TUI started"
+    is not yet set, and takeover ends only after the running call's collected write and flush.
+    (b) On a terminal, in the gap between the own ``handle``'s return and its collected write,
+    takeover also waits for the collecting call, not only for the ``handle`` it wraps: a record
+    logged then prints at once, and takeover ends after that write and flush. In both, a record
+    logged after takeover is held and prints once, at release."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-takeover", _TAKEOVER_BESIDE_OWN_HANDLE)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _TAKEOVER_PTY.encode(), pty_result
+    assert pipe_result.stderr == _TAKEOVER_PIPE.encode(), pipe_result
+
+
+# Root's only handler, (a) and then (b), inside the TUI's console deferral with hold_now=True: the
+# warning logged inside is held, and printed as the block ends. (a) An own handle, no emit of its
+# own, that writes HD: and the message to its stream once its filters pass the record. (b) An own
+# handle that gives a record its filters pass to the base handle on a one-thread pool and waits at
+# most two seconds for it, so a lock held across the call raises a timeout.
+_HELD_AT_EXIT = r"""
+import concurrent.futures, logging, sys
+from pivot.cli import _run_common
+
+pool = concurrent.futures.ThreadPoolExecutor(1)
+passed = []  # each handler whose own handle passed a record, once per record
+
+
+class WritesWhenPassing(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        passed.append(self)
+        self.stream.write('HD:' + record.getMessage() + '\n')
+        return True
+
+
+class Offloads(logging.StreamHandler):
+    def handle(self, record):
+        if not self.filter(record):
+            return False
+        passed.append(self)
+        return pool.submit(super().handle, record).result(timeout=2)
+
+
+offloads = Offloads(sys.stderr)
+offloads.setFormatter(logging.Formatter('E:%(message)s'))
+root = logging.getLogger()
+saved = root.handlers[:]
+try:
+    for handler in (WritesWhenPassing(sys.stderr), offloads):
+        root.handlers[:] = [handler]
+        with _run_common.defer_console_logging():
+            root.warning(RAW)
+            assert passed == [], ('the record was not held', passed)
+        assert passed == [handler], passed
+        passed.clear()
+finally:
+    root.handlers[:] = saved
+    pool.shutdown(wait=True)
+"""
+# (a) collected and escaped once on a terminal, as written on a pipe; (b) the native line.
+_HELD_AT_EXIT_PTY = f"HD:{_VISIBLE}\nE:{_VISIBLE}\n"
+_HELD_AT_EXIT_PIPE = f"HD:{_RAW}\nE:{_VISIBLE}\n"
+
+
+def test_console_deferral_release_collects_an_own_handles_held_record_without_a_lock(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """The TUI's console deferral holds a warning logged while it holds, and as it ends prints
+    the record once through the handler's own ``handle``, collected, with no lock held. (a) An
+    own ``handle`` that writes to its stream: on a terminal its whole write shows escaped once,
+    and on a pipe it prints as written. (b) An own ``handle`` that hands the record to the base
+    ``handle`` on a worker thread and waits for it: the worker takes the handler's lock, which
+    the release does not hold, and prints the native line."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-held-at-exit", _HELD_AT_EXIT)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _HELD_AT_EXIT_PTY.encode(), pty_result
+    assert pipe_result.stderr == _HELD_AT_EXIT_PIPE.encode(), pipe_result

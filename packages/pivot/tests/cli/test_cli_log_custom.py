@@ -1179,8 +1179,11 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
 ) -> None:
     """c-log-custom row i, beside (16): one handler with its own ``handle`` logged from two
     threads. B tries the handler's lock, through ``acquire`` or a ``with`` statement, while A's
-    call waits inside ``emit``; on the terminal both lines show escaped, and B's never as
-    written."""
+    call waits inside ``emit``; on the terminal both lines show escaped, each collected whole,
+    and B's never as written. Pivot holds no lock across an own ``handle``, so on the terminal,
+    once A's ``handle`` lets the lock go, B's ``emit`` and A's collected final write race for it:
+    the two lines can print in either order. On a pipe nothing is collected, so A's line, which
+    its ``emit`` writes under the lock that B waits for, prints first."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1242,7 +1245,8 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
     )
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
-    assert pty_result.stderr == f"OWN\\x09A:{_VISIBLE}\nOWN\\x09B:{_VISIBLE}\n".encode(), pty_result
+    a_pty, b_pty = f"OWN\\x09A:{_VISIBLE}\n", f"OWN\\x09B:{_VISIBLE}\n"
+    assert pty_result.stderr in {(a_pty + b_pty).encode(), (b_pty + a_pty).encode()}, pty_result
     assert pipe_result.stderr == f"OWN\tA:{_RAW}\nOWN\tB:{_RAW}\n".encode(), pipe_result
 
 
