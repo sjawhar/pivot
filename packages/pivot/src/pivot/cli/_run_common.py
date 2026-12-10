@@ -89,13 +89,10 @@ class _HoldWhileTuiRuns(logging.Filter):
     _own_handle: bool  # Whether the wrapped handle is an own handle, decided once at attach.
     _printed: set[tuple[object, ...]]
     _held: dict[tuple[object, ...], logging.LogRecord]
-    # The token of the wrapped call that runs in this context; None outside every such call, as
-    # on a worker thread that a call waits on.
-    _call: contextvars.ContextVar[object | None]
-    # Each key claimed before the TUI, with the claiming call's token, while that call runs: the
-    # call may filter its record again, a replacement or a copy included, and so may a context
-    # with no call, such as the pool thread it waits on; an equal record from elsewhere is a repeat.
-    _claims: dict[tuple[object, ...], object]
+    # The number of each key's latest acceptance before the TUI, in acceptance order, until a
+    # wrapped call remembers the key; _acceptances counts the acceptances.
+    _accepted: dict[tuple[object, ...], int]
+    _acceptances: int
     _released: bool
 
     def __init__(self, tui_started: threading.Event, *, own_handle: bool) -> None:
@@ -105,8 +102,8 @@ class _HoldWhileTuiRuns(logging.Filter):
         self._own_handle = own_handle
         self._printed = set[tuple[object, ...]]()
         self._held = dict[tuple[object, ...], logging.LogRecord]()
-        self._call = contextvars.ContextVar[object | None]("deferral_call", default=None)
-        self._claims = dict[tuple[object, ...], object]()
+        self._accepted = dict[tuple[object, ...], int]()
+        self._acceptances = 0
         self._released = False
 
     @staticmethod
@@ -144,23 +141,35 @@ class _HoldWhileTuiRuns(logging.Filter):
             if key is None:
                 return printing
             if printing:
-                if self._released or record.levelno < logging.WARNING:
-                    return key not in self._printed
-                # Claim a warning accepted before the TUI for the call that runs here, under the
-                # lock takeover takes, so an equal record from another call is not printed.
-                current = self._call.get()
-                if key not in self._printed:
-                    self._printed.add(key)
-                    # No token, no claim: an offloading handle's pool thread would otherwise
-                    # reopen the key for every later filter with no token.
-                    if current is not None:
-                        self._claims[key] = current
-                    return True
-                # The claiming call, or a context with no call while a call holds the claim.
-                return key in self._claims and (current is None or current is self._claims[key])
+                if key in self._printed:
+                    return False
+                # The wrapper remembers a warning accepted here once its call has returned true.
+                if not self._released and record.levelno >= logging.WARNING:
+                    self._acceptances += 1
+                    self._accepted[key] = self._acceptances
+                return True
             if key not in self._printed:
                 self._held.setdefault(key, record)
             return False
+
+    def _remember_printed(self, record: logging.LogRecord, start: int) -> None:
+        """Count a warning as printed, so an equal one is a repeat, once a wrapped call that
+        began when ``start`` acceptances had been made returned true, the filter accepted it
+        after that, before the TUI, and it is not held for release.
+
+        The call's start bounds it: an acceptance from before the call, such as a direct
+        handling's, must not count for a call that returns true before its own record is filtered,
+        as a scheduled handling does. A held record is not remembered. The TUI may have started
+        since the filter accepted it: that call's warning still counts, so an equal one is not
+        held for release.
+        """
+        if record.levelno < logging.WARNING or self._released:
+            return
+        key = self._key(record)
+        with self._lock:
+            if not self._released and self._accepted.get(key, 0) > start and key not in self._held:
+                self._printed.add(key)
+                del self._accepted[key]
 
     def _take_held(self, conditions: Mapping[str, object]) -> list[logging.LogRecord]:
         """Mark the deferral released, and take the held records that still describe the engine
@@ -176,12 +185,6 @@ class _HoldWhileTuiRuns(logging.Filter):
             self._held.clear()
             return records
 
-    def _drop_claims(self, token: object) -> None:
-        """End one wrapped call's claims, so a later equal record counts as a repeat."""
-        with self._lock:
-            for key in [key for key, claimant in self._claims.items() if claimant is token]:
-                del self._claims[key]
-
     def handle_with(
         self,
         handler: logging.Handler,
@@ -194,24 +197,27 @@ class _HoldWhileTuiRuns(logging.Filter):
         so that takeover waits for it. Logging's own handle, or Pivot's hook, runs under
         handler-then-deferral locks. The handler's own lock comes first: Pivot's logging hooks
         may already hold it, around an emit or a collected call's set-up and final write, so
-        every path takes it before this one. Either way, the call runs under a token of its own
-        for the filter's claims, and its claims end with it.
+        every path takes it before this one. A warning that the call handled is remembered when
+        it returns, inside the count or the locks.
         """
-        token = object()
-        reset = self._call.set(token)
-        try:
-            if self._own_handle:
-                with _own_emit.counted_call(handler):
-                    return original_handle(record)
-            handler.acquire()
-            try:
+        if self._own_handle:
+            with _own_emit.counted_call(handler):
                 with self._lock:
-                    return original_handle(record)
-            finally:
-                handler.release()
+                    start = self._acceptances
+                handled = original_handle(record)
+                if handled:
+                    self._remember_printed(record, start)
+                return handled
+        handler.acquire()
+        try:
+            with self._lock:
+                start = self._acceptances
+                handled = original_handle(record)
+                if handled:
+                    self._remember_printed(record, start)
+                return handled
         finally:
-            self._call.reset(reset)
-            self._drop_claims(token)
+            handler.release()
 
     @property
     def filter_lock(self) -> threading.RLock:
