@@ -591,13 +591,15 @@ def test_a_push_of_no_object_asks_the_remote_nothing(
 # =============================================================================
 
 
-def _listing_pair(count: int, by_listing: bool, seed: str) -> tuple[ParameterSet, ParameterSet]:
+def _listing_pair(
+    count: int, by_listing: bool, indexed_part: str
+) -> tuple[ParameterSet, ParameterSet]:
     """The push and the dry run of ``count`` objects the remote holds, with the index listing
-    none of them (``seed`` "none") or the first half in sorted order ("half"): what each asks,
-    by one listing of each prefix or one existence request of each, and what each gives."""
+    none of them (``indexed_part`` "none") or the first half in sorted order ("half"): what each
+    asks, by one listing of each prefix or one existence request of each, and what each gives."""
     contents = _objects(count)
     hashes = _hashes(contents)
-    indexed = {"none": list[str](), "half": hashes[: count // 2]}[seed]
+    indexed = {"none": list[str](), "half": hashes[: count // 2]}[indexed_part]
     requests = (
         _prefix_listings(hashes)
         if by_listing
@@ -606,9 +608,11 @@ def _listing_pair(count: int, by_listing: bool, seed: str) -> tuple[ParameterSet
     pushed = _After(0, [_pushed(0, count, 0)], [], _ITS_URL, set(hashes), set(hashes))
     dry = _After(0, [_would(0)], [], _ITS_URL, set(indexed), set(hashes))
     return (
-        pytest.param(contents, indexed, _PUSH, requests, pushed, id=f"{count}-index-{seed}-push"),
         pytest.param(
-            contents, indexed, _DRY_RUN, requests, dry, id=f"{count}-index-{seed}-dry-run"
+            contents, indexed, _PUSH, requests, pushed, id=f"{count}-index-{indexed_part}-push"
+        ),
+        pytest.param(
+            contents, indexed, _DRY_RUN, requests, dry, id=f"{count}-index-{indexed_part}-dry-run"
         ),
     )
 
@@ -618,8 +622,8 @@ def _listing_pair(count: int, by_listing: bool, seed: str) -> tuple[ParameterSet
 _LISTING_CASES = [
     case
     for count, by_listing in ((49, False), (50, True), (51, True))
-    for seed in ("none", "half")
-    for case in _listing_pair(count, by_listing, seed)
+    for indexed_part in ("none", "half")
+    for case in _listing_pair(count, by_listing, indexed_part)
 ]
 
 

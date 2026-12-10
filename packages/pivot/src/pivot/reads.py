@@ -354,8 +354,9 @@ def unavailable(
     the network: the cache is looked up first, one ``lstat`` per object, and an object it lacks
     counts as on the remote only when the project's remote index (StateDB ``remote:``) records it
     for that remote's URL. ``pivot push``, ``pull``, ``fetch`` and ``status --remote`` fill that
-    index, and a completed run with what its reads fetched; ``push`` and ``status --remote`` also
-    drop each entry the remote lacks. Here it stays a hint: no remote is contacted.
+    index, and a completed run with what its reads fetched; ``push`` drops the entry of each
+    object it considers that the remote lacks, and ``status --remote`` each entry the remote's
+    listing lacks. Here it stays a hint: no remote is contacted.
     ``pivot pull <stage>`` fetches the objects a stage's lock records, and a run's read fetches
     what it needs itself; the result is ``pullable`` when a usable remote may hold them.
     """

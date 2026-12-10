@@ -57,11 +57,7 @@ async def absent(
     remote: protocol.RemoteStorage, hashes: list[str], jobs: int
 ) -> list[str] | exceptions.RemoteError:
     """Which of ``hashes`` the remote itself says it lacks (``bulk_exists``, ``jobs`` requests
-    at once; the ``remote:`` index is never read), or the error of the request.
-
-    It is the one question every push asks of a remote, for the plain object transfer and for a
-    run-cache row push.
-    """
+    at once; the ``remote:`` index is never read), or the error of the request."""
     if not hashes:
         return []
     try:

@@ -1019,17 +1019,8 @@ class StateDB:
 
     def remote_hashes_all(self, remote_name: str) -> set[str]:
         """Every hash the index records for ``remote_name``."""
-        self._check_closed()
         prefix = _REMOTE_PREFIX + remote_name.encode() + b":"
-        hashes = set[str]()
-        with self._read_transaction() as txn:
-            cursor = txn.cursor()
-            if cursor.set_range(prefix):
-                for key, _ in cursor:
-                    if not key.startswith(prefix):
-                        break
-                    hashes.add(key[len(prefix) :].decode())
-        return hashes
+        return {key[len(prefix) :].decode() for key, _ in self.iter_prefix(prefix)}
 
     def remote_hashes_add(self, remote_name: str, hashes: Iterable[str]) -> None:
         """Mark hashes as existing on remote; no write when there are none."""
@@ -1048,18 +1039,8 @@ class StateDB:
 
     def remote_hashes_remove(self, remote_name: str, hashes: Iterable[str]) -> None:
         """Mark hashes as no longer on remote; no write when there are none."""
-        self._check_closed()
-        self._check_write_allowed()
         prefix = _REMOTE_PREFIX + remote_name.encode() + b":"
-        keys = [prefix + hash_.encode() for hash_ in hashes]
-        if not keys:
-            return
-        try:
-            with self._write_transaction(timeout=self._write_timeout) as txn:
-                for key in keys:
-                    txn.delete(key)
-        except lmdb.MapFullError as e:
-            raise self._database_full_error() from e
+        self.delete_raw_many([prefix + hash_.encode() for hash_ in hashes])
 
     def remote_get_url(self, remote_name: str) -> str | None:
         """Get stored URL for a remote. Returns None if not tracked."""
