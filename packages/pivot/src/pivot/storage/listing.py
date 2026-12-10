@@ -759,7 +759,9 @@ def store_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> N
     collision, not interchangeable cache objects. The existing object is the configured cache's,
     or when it has none the legacy cache's (``cache.resolve_cache_object_path``), whose bytes a
     reader takes for that hash; equal bytes from the legacy cache are still copied into the
-    configured cache.
+    configured cache. An existing object whose bytes hash to another value raises
+    ``CachedListingHashError``, and one of other bytes at the same hash
+    ``ListingCollisionError``, each naming the object, so each prints its own remedy.
     """
     cache_path = cache.get_cache_path(cache_dir, directory_hash)
     actual = digest(data)
@@ -777,11 +779,11 @@ def store_object(cache_dir: pathlib.Path, directory_hash: str, data: bytes) -> N
             return True
         existing_hash = digest(existing)
         if existing_hash != directory_hash:
-            raise exceptions.CorruptListingError(
+            raise exceptions.CachedListingHashError(
                 f"{existing_path}: its bytes hash to {existing_hash}, not to directory hash "
                 + f"{directory_hash}"
             )
-        raise exceptions.CorruptListingError(
+        raise exceptions.ListingCollisionError(
             f"{existing_path}: its bytes differ from a listing that also hashes to directory "
             + f"{directory_hash}; refuse an XXH64 collision"
         )

@@ -346,7 +346,7 @@ def _restore_path_locked(
         except exceptions.ListingMissingError:
             return RestoreOutcome("missing", path.name, missing_files=total)
         except exceptions.CorruptListingError as e:
-            logger.warning("Cannot restore %s: %s. %s", path, e, e.REMEDY)
+            logger.warning("Cannot restore %s: %s", path, e.with_remedy())
             return RestoreOutcome("missing", path.name, missing_files=total)
         # The ownership checks read the restored directory's files from the listing just read
         target = target.copy()

@@ -1991,7 +1991,7 @@ def restore_outputs_to_hashes(
                     except exceptions.CorruptListingError as e:
                         # The output cannot be restored from this listing: the stage runs,
                         # which rewrites it.
-                        logger.warning("%s. %s", e, e.REMEDY)
+                        logger.warning("%s", e.with_remedy())
             if (
                 members is not None
                 and actual_listing is not None

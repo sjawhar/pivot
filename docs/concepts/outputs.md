@@ -193,10 +193,16 @@ warning naming the file. `pivot verify` refuses such a file, naming it, since a
 fresh clone has no cache to fall back on, and so does a command that needs the
 listing's content when the cache lacks that copy (`checkout` of that output,
 `get --rev`); `pivot status` marks the stages that need it, and `pivot pull`
-fetches the copy a remote holds. `pivot repro --force <stage>` or `pivot track
---force <path>` rewrites the file, and `git checkout <the revision its lock or
-.pvt came from> -- <file>` restores the one committed with it; `git checkout --
-<file>` alone changes nothing when git itself holds the stale file.
+fetches the copy a remote holds. `git checkout <the revision its lock or .pvt
+came from> -- <file>` restores the one committed with it; `git checkout --
+<file>` alone changes nothing when git itself holds the stale file. If no copy
+is left, `pivot repro --force <stage>` rewrites a stage's listing. For a
+tracked directory, first rename whatever is at its listing path, the
+`.pvt.listing` beside its `.pvt`, to an unused name in the same directory, then,
+with the directory present, `pivot track --force <path>` writes its listing
+again: it refuses while a listing it did not write is in the way. When the
+cache's copy itself cannot be read, the error names it with the system's reason
+and gives no steps: give access back to it.
 
 `pivot init` writes `*.listing -merge` into `.gitattributes`, so git never
 merges a listing line by line: when both branches of a merge changed a

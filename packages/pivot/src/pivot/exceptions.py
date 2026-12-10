@@ -401,20 +401,49 @@ class CorruptListingError(CacheError):
     directory hash its lock or ``.pvt`` records. The message names the file.
 
     Each subclass names one kind of refusal. Every handler of this class catches them all, and
-    the plain CLI prints only the message: only ``repro --tui``'s shutdown text, which names the
-    error's class (``cli._run_common.run_tui_with_engine``), shows a subclass's name."""
+    the plain CLI names no class: only ``repro --tui``'s shutdown text, which names the error's
+    class (``cli._run_common.run_tui_with_engine``), shows a subclass's name.
+
+    One rule decides whether a remedy follows the error, and every printer of the error takes it
+    (``with_remedy`` for a line, ``get_suggestion`` for a tip): an error whose ``__cause__`` is
+    an ``OSError`` prints alone. Its message names the entry and the operating system's reason,
+    which is what to put right: a cache object that cannot be read, which the remedy's
+    ``pivot track --force`` would fail to read again until access is given back, or a directory,
+    or a link to one, in the way of a listing file that ``listing.write`` cannot remove, whose
+    message says what to move aside. Any other error is followed by its class's ``REMEDY``
+    (``remedy``). ``listing._warn_stale``, which warns of a committed file passed over rather
+    than of an error, prints this class's ``REMEDY`` without the rule: the refusal it warns of
+    never has an ``OSError`` cause."""
 
     REMEDY: ClassVar[str] = (
-        "`pivot repro --force <stage>` rewrites a stage's listing and `pivot track --force "
-        + "<path>` a tracked directory's; `git checkout <the revision its lock or .pvt came "
-        + "from> -- <file>` restores the one committed with it"
+        "`git checkout <the revision its lock or .pvt came from> -- <file>` restores the one "
+        + "committed with it. If no copy is left, `pivot repro --force <stage>` rewrites a "
+        + "stage's listing; for a tracked directory, rename whatever is at its committed listing "
+        + "path, the `.pvt.listing` beside its `.pvt`, to an unused name in the same directory, "
+        + "then, with the directory present, `pivot track --force <path>` writes its listing again"
     )
-    """What puts the file right. The listing may be stale in git's index as well (a lock put
-    back without it, a merge), so ``git checkout -- <file>`` alone can change nothing."""
+    """What puts the file right, on one line, as it prints after the error and ``". "``. The
+    listing may be stale in git's index as well (a lock put back without it, a merge), so
+    ``git checkout -- <file>`` alone can change nothing. ``pivot track --force`` replaces nothing
+    at a listing path but a listing pivot wrote for that directory (``cli.track``), so the
+    tracked-directory step renames whatever is there first."""
+
+    @property
+    def remedy(self) -> str:
+        """The remedy that follows this error by the class's rule; ``""`` for none."""
+        return "" if isinstance(self.__cause__, OSError) else self.REMEDY
+
+    def with_remedy(self) -> str:
+        """The message, followed by ``". "`` and the ``remedy`` when there is one."""
+        remedy = self.remedy
+        return f"{self}. {remedy}" if remedy else str(self)
 
     @override
     def get_suggestion(self) -> str:
-        return f"`pivot pull` fetches the cache's copy of a listing a remote holds. {self.REMEDY}"
+        remedy = self.remedy
+        if not remedy:
+            return ""
+        return f"`pivot pull` fetches the cache's copy of a listing a remote holds. {remedy}"
 
 
 class ListingUnavailableError(CorruptListingError):
@@ -431,13 +460,31 @@ class ListingUnavailableError(CorruptListingError):
 
 
 class ListingCollisionError(CorruptListingError):
-    """A committed listing file and the cache's listing object both hash to the directory hash
-    but hold different bytes: pivot cannot tell which one is the directory's listing."""
+    """Two listings at one directory hash hold different bytes: a committed listing file, or the
+    bytes being stored (``listing.store_object``), beside the cache's listing object. Pivot
+    cannot tell which one is the directory's listing."""
+
+    REMEDY: ClassVar[str] = (
+        "Keep both until you know which one lists the directory's files, then move the other "
+        + "one aside: the committed file to an unused name in the same directory, or the "
+        + "cache's copy out of the cache"
+    )
+    """Neither copy is known to be the directory's listing, and ``listing.store_object`` refuses
+    other bytes at the hash of the cache's copy, so the class remedy's steps can meet the same
+    collision again."""
 
 
 class CachedListingHashError(CorruptListingError):
     """The cache's listing object holds bytes that do not hash to the directory hash it is
     stored under (``storage.listing``)."""
+
+    REMEDY: ClassVar[str] = (
+        "Remove the cache's copy the error names, whose bytes hash to another value than the "
+        + "directory hash; then "
+        + CorruptListingError.REMEDY
+    )
+    """``listing.store_object`` refuses to store a listing over that copy, so the class remedy's
+    ``pivot track --force`` of the directory it lists meets it again until it is removed."""
 
 
 class ListingRecordMismatchError(CorruptListingError):
