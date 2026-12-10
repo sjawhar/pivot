@@ -19,16 +19,17 @@ from pivot.storage import state, track
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
-    from pivot.expansion import Expansion
+    from pivot.expansion import Expansion, MissingListing
     from pivot.registry import MapTemplate, PipelineLike
     from pivot.status import WalkResult
     from pivot.storage import listing
     from pivot.types import StageExplanation
 
-# Gets the listings at the records given (by hash): those read for expansion (a dry run's), the
-# hashes downloaded into the cache (a fetch's or pull's), and why each one missing was not had
+# Gets the listings at the records given (by hash), each with who records it: those read for
+# expansion (a dry run's), the hashes downloaded into the cache (a fetch's or pull's), and why
+# each one missing was not had
 type _ListingFetch = Callable[
-    [dict[str, types.DirHash]], tuple[dict[str, listing.DirListing], frozenset[str], list[str]]
+    [dict[str, MissingListing]], tuple[dict[str, listing.DirListing], frozenset[str], list[str]]
 ]
 
 
@@ -180,7 +181,7 @@ def _expand_mapped_targets(
         dict.fromkeys(template for template, _ in mapped.values()), pipeline
     )
     records = {
-        result["listings"][name]["hash"]: result["listings"][name]
+        result["listings"][name].record["hash"]: result["listings"][name]
         for name in needed
         if name in result["listings"]
     }
@@ -201,7 +202,8 @@ def _expand_mapped_targets(
                 "; ".join(
                     f"'{name}' cannot expand: the listing of "
                     + f"'{types.identity_key(pipeline.get_template(name)['source'])}' "
-                    + f"({result['listings'][name]['hash']}) could not be fetched from the remote"
+                    + f"({result['listings'][name].record['hash']}) could not be fetched from "
+                    + "the remote"
                     for name in unfetched
                 )
             )
@@ -239,7 +241,7 @@ def _fetch_listings(
     remote_storage: protocol.RemoteStorage,
     remote_name: str,
     jobs: int,
-    records: dict[str, types.DirHash],
+    records: dict[str, MissingListing],
 ) -> tuple[dict[str, listing.DirListing], frozenset[str], list[str]]:
     """Download the directory listings at ``records`` from the remote into the cache, where
     expansion reads them (``_ListingFetch``)."""
@@ -251,11 +253,17 @@ def _fetch_listings(
 
 
 def _read_listings(
-    remote_storage: protocol.RemoteStorage, jobs: int, records: dict[str, types.DirHash]
+    remote_storage: protocol.RemoteStorage, jobs: int, records: dict[str, MissingListing]
 ) -> tuple[dict[str, listing.DirListing], frozenset[str], list[str]]:
     """Read the directory listings at ``records`` from the remote into a temporary directory,
-    for a dry run's expansion: nothing is written to the cache (``_ListingFetch``)."""
-    listings, errors = transfer.read_remote_listings(remote_storage, records, jobs)
+    for a dry run's expansion: nothing is written to the cache (``_ListingFetch``). Hash, count
+    and size refusals use each record's words (``MissingListing.recorded_by``)."""
+    listings, errors = transfer.read_remote_listings(
+        remote_storage,
+        {hash_: missing.record for hash_, missing in records.items()},
+        jobs,
+        recorded_by={hash_: missing.recorded_by for hash_, missing in records.items()},
+    )
     return listings, frozenset(), errors
 
 

@@ -387,8 +387,11 @@ CheckedBytes = NewType("CheckedBytes", bytes)
 """Listing bytes known to hash to the directory hash they were read for (``check_hash``,
 ``check``, ``read_bytes``); only these reach ``decode_from`` and ``parse``."""
 
-# Who records the directory, in a refusal whose caller does not name the record.
-_LOCK_OR_PVT_RECORDS = "its lock or .pvt records"
+# Who records the directory, as a refusal of a listing's hash, count or size names it: a stage
+# lock or a ``.pvt`` (every reader's default), or a run-cache row (its readers pass
+# ``recorded_by=RUN_CACHE_ROW_RECORDS``)
+LOCK_OR_PVT_RECORDS = "its lock or .pvt records"
+RUN_CACHE_ROW_RECORDS = "its run-cache row records"
 
 
 def check_hash(
@@ -404,10 +407,16 @@ def check_hash(
     return CheckedBytes(data)
 
 
-def check(data: bytes, record: DirHash, source: pathlib.Path | str) -> CheckedBytes:
-    """``data`` as listing bytes for ``record``, refused, naming ``source``, unless they hash to
-    ``record["hash"]``."""
-    return check_hash(data, record["hash"], source, recorded_by=_LOCK_OR_PVT_RECORDS)
+def check(
+    data: bytes,
+    record: DirHash,
+    source: pathlib.Path | str,
+    *,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
+) -> CheckedBytes:
+    """``data`` as listing bytes for ``record``, refused, naming ``source`` and ``recorded_by``
+    (who records the directory), unless they hash to ``record["hash"]``."""
+    return check_hash(data, record["hash"], source, recorded_by=recorded_by)
 
 
 class OnStale(enum.Enum):
@@ -474,7 +483,11 @@ class _CachedListing(NamedTuple):
 
 
 def _read_cached(
-    cache_dir: pathlib.Path | None, record: DirHash, *, notice: bool
+    cache_dir: pathlib.Path | None,
+    record: DirHash,
+    *,
+    notice: bool,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> _CachedListing | None:
     """The cache's listing object at ``record``'s hash (``cache.resolve_cache_object_path``),
     its bytes checked against ``record`` (``check``), or None with no cache or no such object.
@@ -482,7 +495,7 @@ def _read_cached(
     An object that cannot be read raises ``ListingUnavailableError`` from the ``OSError``,
     naming the object and the operating system's reason (``_unreadable_reason``). An object
     whose bytes do not hash to ``record`` raises ``CachedListingHashError``, with ``check``'s
-    message."""
+    message, which names ``recorded_by``."""
     if cache_dir is None:
         return None
     cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
@@ -496,7 +509,7 @@ def _read_cached(
     except OSError as e:
         raise exceptions.ListingUnavailableError(_unreadable_reason(cached, e)) from e
     try:
-        checked = check(data, record, cached)
+        checked = check(data, record, cached, recorded_by=recorded_by)
     except exceptions.CorruptListingError as e:
         raise exceptions.CachedListingHashError(str(e)) from e
     return _CachedListing(checked, cached)
@@ -511,6 +524,7 @@ def _resolve(
     on_stale: OnStale,
     problem: exceptions.CorruptListingError | None = None,
     dangling_target: str | None = None,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """The checked bytes of ``record``'s listing and the name ``parse`` gives where they came
     from, by the one rule every reader follows.
@@ -536,17 +550,18 @@ def _resolve(
     own refusal is raised. The cache object's lookup raises its ``OSError`` as it is
     (``_read_cached``). Every other refusal, a collision (``ListingCollisionError``), a cache
     object whose bytes do not hash to ``record`` (``CachedListingHashError``), or a committed
-    file refused at once, is a ``CorruptListingError`` of its own kind.
+    file refused at once, is a ``CorruptListingError`` of its own kind. A refusal of bytes that
+    do not hash to ``record`` names ``recorded_by``, who records the directory.
     """
     notice = on_stale is not OnStale.QUIET
     if found is not None:
         assert source is not None, "committed bytes come from a named file"
         try:
-            checked = check(found, record, source)
+            checked = check(found, record, source, recorded_by=recorded_by)
         except exceptions.CorruptListingError as e:
             problem = e
         else:
-            cached = _read_cached(cache_dir, record, notice=notice)
+            cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
             if cached is None:
                 return checked, source
             if cached.data != checked:
@@ -557,7 +572,7 @@ def _resolve(
             return checked, source
     if problem is not None and on_stale is OnStale.REFUSE:
         raise problem
-    cached = _read_cached(cache_dir, record, notice=notice)
+    cached = _read_cached(cache_dir, record, notice=notice, recorded_by=recorded_by)
     if cached is not None:
         if problem is not None:
             if notice:
@@ -598,6 +613,7 @@ def _read_located(
     cache_dir: pathlib.Path | None,
     *,
     on_stale: OnStale = OnStale.WARN,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> tuple[CheckedBytes, pathlib.Path | str]:
     """``_resolve`` for the listing file at ``committed`` in the workspace. An entry there that
     cannot give its bytes (a directory or a symlink to one, a file this user cannot read, a
@@ -625,6 +641,7 @@ def _read_located(
         on_stale=on_stale,
         problem=problem,
         dangling_target=dangling_target,
+        recorded_by=recorded_by,
     )
 
 
@@ -634,20 +651,30 @@ def read_bytes(
     cache_dir: pathlib.Path | None,
     *,
     on_stale: OnStale = OnStale.WARN,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> CheckedBytes:
-    """The bytes of the listing ``record`` names, checked against its hash (``_resolve``)."""
-    return _read_located(committed, record, cache_dir, on_stale=on_stale)[0]
+    """The listing bytes checked against ``record``'s hash (``_resolve``); a hash refusal names
+    ``recorded_by``, who records the directory."""
+    data, _ = _read_located(
+        committed, record, cache_dir, on_stale=on_stale, recorded_by=recorded_by
+    )
+    return data
 
 
 def read_bytes_if_matching(
-    committed: pathlib.Path, record: DirHash, cache_dir: pathlib.Path | None
+    committed: pathlib.Path,
+    record: DirHash,
+    cache_dir: pathlib.Path | None,
+    *,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> CheckedBytes | None:
     """The bytes of the listing file at ``committed`` when they hash to ``record``, else None.
     A path whose read fails (no entry, a symlink whose target does not exist, a directory, no
     permission), or whose bytes do not hash, is passed over with one debug record naming it and
     why, a failed read as ``_unreadable_reason`` names it. Matching bytes still go through
     ``_resolve``: bytes that differ from the cache's object at the same hash raise
-    ``CorruptListingError`` (an XXH64 collision), and its cache lookup may report the legacy
+    ``CorruptListingError`` (an XXH64 collision), a cache object whose bytes do not hash to
+    ``record`` is refused naming ``recorded_by``, and its cache lookup may report the legacy
     state directory."""
     try:
         found = committed.read_bytes()
@@ -659,7 +686,9 @@ def read_bytes_if_matching(
     if digest(found) != record["hash"]:
         logger.debug("%s: does not hash to directory %s; passed over", committed, record["hash"])
         return None
-    return _resolve(found, committed, record, cache_dir, on_stale=OnStale.WARN)[0]
+    return _resolve(
+        found, committed, record, cache_dir, on_stale=OnStale.WARN, recorded_by=recorded_by
+    )[0]
 
 
 def decode_from(data: CheckedBytes, source: pathlib.Path | str) -> DirListing:
@@ -675,7 +704,7 @@ def parse(
     record: DirHash,
     source: pathlib.Path | str,
     *,
-    recorded_by: str = _LOCK_OR_PVT_RECORDS,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
     """Decode listing bytes checked against ``record``, naming ``source`` on error. A listing
     that does not decode, or whose file count or size is not the one ``record`` holds, is
@@ -700,11 +729,15 @@ def read(
     cache_dir: pathlib.Path | None,
     *,
     on_stale: OnStale = OnStale.WARN,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
     """The listing ``record`` names, by the workspace file at ``committed`` or the cache
-    (``_resolve``), parsed."""
-    data, source = _read_located(committed, record, cache_dir, on_stale=on_stale)
-    return parse(data, record, source)
+    (``_resolve``), parsed. Each refusal of its hash, count or size names ``recorded_by``, who
+    records the directory: ``LOCK_OR_PVT_RECORDS``, or ``RUN_CACHE_ROW_RECORDS`` for a row's."""
+    data, source = _read_located(
+        committed, record, cache_dir, on_stale=on_stale, recorded_by=recorded_by
+    )
+    return parse(data, record, source, recorded_by=recorded_by)
 
 
 def read_found(
@@ -712,12 +745,16 @@ def read_found(
     source: str,
     record: DirHash,
     cache_dir: pathlib.Path | None,
+    *,
+    recorded_by: str = LOCK_OR_PVT_RECORDS,
 ) -> DirListing:
     """The listing ``record`` names, by committed bytes read from elsewhere (``found``, a file
     at a git revision or in another repository, named ``source``; None when there is none) or
-    the cache (``_resolve``), parsed."""
-    data, where = _resolve(found, source, record, cache_dir, on_stale=OnStale.WARN)
-    return parse(data, record, where)
+    the cache (``_resolve``), parsed; hash, count and size refusals name ``recorded_by``."""
+    data, where = _resolve(
+        found, source, record, cache_dir, on_stale=OnStale.WARN, recorded_by=recorded_by
+    )
+    return parse(data, record, where, recorded_by=recorded_by)
 
 
 def write(path: pathlib.Path, data: bytes) -> None:

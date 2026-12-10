@@ -1218,6 +1218,8 @@ def _hashed_directory(
     source: pathlib.Path,
     target: pathlib.Path,
     cache_dir: pathlib.Path | None,
+    *,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> tuple[bytes, listing.DirListing]:
     """The listing bytes and members of directory ``record``: the caller's, else the committed
     listing, checked against ``record``, for a directory this run did not list (a run-cache hit
@@ -1226,16 +1228,17 @@ def _hashed_directory(
     differ from the cache's object at that hash are an XXH64 collision, refused before anything
     is written, ``listing.read_bytes_if_matching``; a file that cannot be read, and any other
     bytes, belong to the lock this write supersedes and draw no warning); then ``target``, the
-    file ``StageLock.write`` writes, or the cache's object (``listing.read_bytes``)."""
+    file ``StageLock.write`` writes, or the cache's object (``listing.read_bytes``). A refusal
+    of a hash, count or size names ``recorded_by``, who records ``record``."""
     if record["hash"] in hashed_dirs:
         hashed = hashed_dirs[record["hash"]]
         return hashed["data"], hashed["listing"]
     if source != target:
-        data = listing.read_bytes_if_matching(source, record, cache_dir)
+        data = listing.read_bytes_if_matching(source, record, cache_dir, recorded_by=recorded_by)
         if data is not None:
-            return data, listing.parse(data, record, source)
-    data = listing.read_bytes(target, record, cache_dir)
-    return data, listing.parse(data, record, target)
+            return data, listing.parse(data, record, source, recorded_by=recorded_by)
+    data = listing.read_bytes(target, record, cache_dir, recorded_by=recorded_by)
+    return data, listing.parse(data, record, target, recorded_by=recorded_by)
 
 
 def _recorded_paths(
@@ -1417,6 +1420,7 @@ class StageLock:
         input_paths: Mapping[ArtifactIdentity, str] | None = None,
         cache_dir: pathlib.Path | None = None,
         outs: Iterable[ArtifactRef] = (),
+        recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
     ) -> list[pathlib.Path]:
         """Write the lock file, the listing of each directory it records and, for a stage that
         ``outs`` says keeps an incremental output, the restart proof, atomically, and return the
@@ -1439,6 +1443,10 @@ class StageLock:
         ``outs`` are the stage's registered outputs. A stage with an incremental one commits the
         restart proof beside its lock (``_RESTART_PROOF_SUFFIX``), so that an older pivot's
         rewrite of that lock is caught (``restart_proofs``).
+
+        ``recorded_by`` supplies the words for hash, count and size refusals of output listings
+        (``_hashed_directory``): ``listing.RUN_CACHE_ROW_RECORDS`` when ``data`` holds a
+        run-cache row's records. Dependency listings keep a lock's words.
 
         Every recorded path must pass ``path_policy.recorded_path_error``, the rule ``read``
         applies to a lock's paths, so this never writes a lock that ``read`` refuses; a path that
@@ -1473,6 +1481,7 @@ class StageLock:
                 listing.output_listing_path(source_dir, identity),
                 target,
                 cache_dir,
+                recorded_by=recorded_by,
             )
             to_write.append(
                 _ListingWrite(

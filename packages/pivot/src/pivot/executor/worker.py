@@ -1398,6 +1398,7 @@ def _execute_stage(
                             file_hash_entries=file_hash_entries + taken.file_hash_entries,
                             increment_outputs=taken.outputs_restored,
                             remote_row=run_history.is_remote_row(taken.entry),
+                            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
                         )
                         deferred.update(fetched)
                         return StageResult(
@@ -1896,6 +1897,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     listings: Mapping[str, listing.DirListing] | None = None,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> bool: ...
 
 
@@ -1914,6 +1916,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     listings: Mapping[str, listing.DirListing] | None = None,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> OutputRestoreResult: ...
 
 
@@ -1931,6 +1934,7 @@ def restore_outputs_to_hashes(
     claims: ownership.StageClaims | None = None,
     register: Callable[[], None] | None = None,
     listings: Mapping[str, listing.DirListing] | None = None,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> bool | OutputRestoreResult:
     """Verify outputs match recorded hashes and restore cacheable mismatches.
 
@@ -1943,7 +1947,10 @@ def restore_outputs_to_hashes(
     the register of the cache it restores from first. A caller inside a naming unit passes none
     (that unit registered). ``claims`` (the stage's) decide which ``*.pvt`` files in an output
     are the stage's own, and record the ones a restore writes that the lock does not list
-    (``store.WorkspaceStore.restore_from_cache``).
+    (``store.WorkspaceStore.restore_from_cache``). With no ``listing_lock``, ``recorded_by``
+    supplies the words for hash, count and size refusals: ``listing.RUN_CACHE_ROW_RECORDS``
+    for a run-cache row's records, a lock's or a ``.pvt``'s words by default. Reads through
+    ``listing_lock`` keep a lock's words.
     """
     unavailable = list[types.ArtifactRef]()
     empty_dirs_unrecorded = list[types.ArtifactRef]()
@@ -1984,7 +1991,7 @@ def restore_outputs_to_hashes(
                                 store.cache_dir,
                             )
                             if listing_lock is not None
-                            else store.cached_listing(expected_hash)
+                            else store.cached_listing(expected_hash, recorded_by=recorded_by)
                         )
                     except exceptions.ListingMissingError:
                         pass
@@ -3608,13 +3615,16 @@ def _commit_lock_and_build_deferred(
     file_hash_entries: list[FileHashEntry] | None = None,
     increment_outputs: bool = True,
     remote_row: bool = False,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> DeferredWrites:
     """Commit lock file and build deferred writes for StateDB.
 
     Only called in the commit (non --no-commit) path. Writes the production lock file with the
     listing of each directory it records (``hashed_dirs`` holds the ones this run hashed; the
     rest come from the cache) and returns DeferredWrites for the coordinator to apply.
-    ``remote_row`` is as ``_build_deferred_writes`` takes it.
+    ``remote_row`` is as ``_build_deferred_writes`` takes it. ``recorded_by`` supplies the words
+    for hash, count and size refusals of output listings (``lock.StageLock.write``):
+    ``listing.RUN_CACHE_ROW_RECORDS`` when ``lock_data`` holds a run-cache row's records.
     """
     with stage_io.PIVOT_IO:
         production_lock.write(
@@ -3623,6 +3633,7 @@ def _commit_lock_and_build_deferred(
             input_paths=input_listing_paths(stage_info["deps"], store, lock_data["dep_hashes"]),
             cache_dir=store_cache_dir(store),
             outs=stage_info["outs"],
+            recorded_by=recorded_by,
         )
     return _build_deferred_writes(
         stage_info,
@@ -3856,6 +3867,7 @@ def _try_skip_via_run_cache_with_store(
         file_hash_entries=restored_entries,
         claims=claims,
         listings=None if restore else inline_listings,
+        recorded_by=listing.RUN_CACHE_ROW_RECORDS,
     )
     if not restoration.available:
         return None

@@ -1252,11 +1252,16 @@ async def _held_by(remote: protocol.RemoteStorage, hashes: set[str], jobs: int) 
 
 
 async def _read_remote_listings_async(
-    remote: protocol.RemoteStorage, records: Mapping[str, types.DirHash], jobs: int
+    remote: protocol.RemoteStorage,
+    records: Mapping[str, types.DirHash],
+    jobs: int,
+    *,
+    recorded_by: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, listing.DirListing], list[str]]:
     listings = dict[str, listing.DirListing]()
     if not records:
         return listings, []
+    words: Mapping[str, str] = {} if recorded_by is None else recorded_by
     with tempfile.TemporaryDirectory() as scratch:
         files_dir = pathlib.Path(scratch)
         results = await remote.download_batch(
@@ -1266,21 +1271,36 @@ async def _read_remote_listings_async(
         errors = [r["error"] for r in results if not r["success"] and "error" in r]
         for hash_, record in records.items():
             try:
-                listings[hash_] = listing.read(None, record, files_dir)
+                listings[hash_] = listing.read(
+                    None,
+                    record,
+                    files_dir,
+                    recorded_by=words.get(hash_, listing.LOCK_OR_PVT_RECORDS),
+                )
             except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
                 errors.append(str(e))
         return listings, errors
 
 
 def read_remote_listings(
-    remote: protocol.RemoteStorage, records: Mapping[str, types.DirHash], jobs: int | None = None
+    remote: protocol.RemoteStorage,
+    records: Mapping[str, types.DirHash],
+    jobs: int | None = None,
+    *,
+    recorded_by: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, listing.DirListing], list[str]]:
     """The directory listings at ``records`` (by hash), read from the remote into a temporary
     directory, checked against their records, and dropped: nothing is written to the cache or
-    the remote index (a dry run's read). Returns those read, and why each other one was not."""
+    the remote index (a dry run's read). Returns those read, and why each other one was not. A
+    hash, count or size refusal uses the words ``recorded_by`` holds at the directory's hash
+    (``listing.RUN_CACHE_ROW_RECORDS`` for a row's). A hash it lacks, or no mapping, keeps
+    ``listing.LOCK_OR_PVT_RECORDS``."""
     return asyncio.run(
         _read_remote_listings_async(
-            remote, records, jobs if jobs is not None else config.get_remote_jobs()
+            remote,
+            records,
+            jobs if jobs is not None else config.get_remote_jobs(),
+            recorded_by=recorded_by,
         )
     )
 

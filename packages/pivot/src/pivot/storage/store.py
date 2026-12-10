@@ -363,11 +363,14 @@ class WorkspaceStore:
             )
         return hashed["record"] if "listing" in hashed else hashed
 
-    def cached_listing(self, output_hash: types.DirHash) -> listing.DirListing | None:
-        """The listing this store's cache holds for a directory, or None."""
+    def cached_listing(
+        self, output_hash: types.DirHash, *, recorded_by: str = listing.LOCK_OR_PVT_RECORDS
+    ) -> listing.DirListing | None:
+        """The cached directory listing, or None; hash, count and size refusals name
+        ``recorded_by`` (``cache.cached_listing``)."""
         if self._cache_dir is None:
             return None
-        return cache.cached_listing(self._cache_dir, output_hash)
+        return cache.cached_listing(self._cache_dir, output_hash, recorded_by=recorded_by)
 
     def restore_from_cache(
         self,
