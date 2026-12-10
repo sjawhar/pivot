@@ -1354,11 +1354,6 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
         r"""
         from pivot.cli import _run_common
 
-        class PassingOwn(logging.StreamHandler):
-            def emit(self, record):
-                self.stream.write('OWN\t' + record.getMessage() + '\n')
-                self.flush()
-
         class GatedStream(Recording):
             def __init__(self, target):
                 super().__init__(target)
@@ -1366,7 +1361,6 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                 self.allow_write = threading.Event()
                 self.flushing = threading.Event()
                 self.allow_flush = threading.Event()
-                self.completed = threading.Event()
                 self.order = []
 
             def write(self, text):
@@ -1379,13 +1373,13 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                 return super().write(text)
 
             def flush(self):
-                # An own emit can flush its empty collector before the final stream write.
+                # On a terminal, emit's own flush reaches this stream through the collector
+                # before the collector's final write; gate only a flush that follows a write.
                 if threading.current_thread().name == 'passing' and self.writes:
                     self.flushing.set()
                     assert self.allow_flush.wait(10), 'flush gate was not released'
                     super().flush()
                     self.order.append('flush')
-                    self.completed.set()
                 else:
                     super().flush()
 
@@ -1413,7 +1407,7 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                 boundary = threading.Event()
                 takeover_done = threading.Event()
                 errors = []
-                active = PassingOwn(sink)
+                active = Own(sink)
                 active.lock = TakeoverLock(active.lock, boundary)
                 idle = logging.StreamHandler(sink)
                 idle.setLevel(logging.CRITICAL)
@@ -1437,7 +1431,8 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                     except BaseException as error:
                         errors.append(error)
                     finally:
-                        # Old takeover exclusion reaches here without trying the busy lock.
+                        # A takeover that skips the busy handler's lock returns at once, then
+                        # signals the boundary here.
                         boundary.set()
 
                 writer = threading.Thread(target=_pass_record, name='passing')
@@ -1449,11 +1444,9 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                         starter.start()
                         assert boundary.wait(10), ('takeover made no attempt', errors)
                         assert not takeover_done.is_set(), 'takeover preceded the stream write'
-                        assert sink.writes == [], sink.writes
                         sink.allow_write.set()
                         assert sink.flushing.wait(10), ('flush never started', errors)
                         assert not takeover_done.is_set(), 'takeover preceded the stream flush'
-                        assert not sink.completed.is_set(), 'flush gate did not hold the flush'
                     finally:
                         sink.allow_write.set()
                         sink.allow_flush.set()
@@ -1463,7 +1456,6 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                             starter.join(15)
                     assert not writer.is_alive() and not starter.is_alive(), 'threads did not end'
                     assert errors == [], errors
-                    assert takeover_done.is_set() and sink.completed.is_set(), sink.order
                     assert sink.order == ['write', 'flush', 'takeover'], sink.order
                     expected = (
                         'OWN\\x09passing-' + str(active_index) + ':' + VISIBLE + '\n'

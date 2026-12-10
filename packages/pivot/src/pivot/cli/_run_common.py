@@ -122,14 +122,13 @@ class _HoldWhileTuiRuns(logging.Filter):
         key = self._key(record)
         if printing:
             # The wrapper remembers an accepted record before dropping the handler's lock.
-            # A surrounding collector may still be writing; takeover waits for that lock too.
             return key not in self._printed
         if key not in self._printed:
             self._held.setdefault(key, record)
         return False
 
     def _remember_printed(self, record: logging.LogRecord) -> None:
-        """Remember an accepted warning; an outer collector may still need to write and flush."""
+        """Remember an accepted warning before the TUI starts."""
         if (
             not self._released
             and not self._tui_started.is_set()
@@ -159,7 +158,7 @@ class _HoldWhileTuiRuns(logging.Filter):
             handler.release()
 
     @property
-    def write_lock(self) -> threading.RLock:
+    def filter_lock(self) -> threading.RLock:
         """The lock that guards filter decisions and warning bookkeeping."""
         return self._lock
 
@@ -227,7 +226,7 @@ class _ConsoleDeferral:
                 handler.acquire()
                 locks.callback(handler.release)
             for _, hold, _ in self._handlers:
-                locks.enter_context(hold.write_lock)
+                locks.enter_context(hold.filter_lock)
             self._tui_started.set()
 
     def release(self) -> None:
