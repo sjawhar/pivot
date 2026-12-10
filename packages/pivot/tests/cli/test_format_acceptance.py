@@ -18,7 +18,8 @@ import boto3
 import xxhash
 import yaml
 
-from pivot.storage import listing
+from pivot import types
+from pivot.storage import listing, state
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 _A = xxhash.xxh64(b"a").hexdigest()
@@ -331,7 +332,9 @@ def _helper_rewrite_as_schema_2(lock_path: pathlib.Path) -> None:
     its executable bit (`isexec`), which no older pivot recorded, and each directory listing its
     files inline (its old hash is any valid one: this pivot computes the record from the list).
     The caller removes the listing files, which no older pivot wrote; the stage's restart proof,
-    which no older pivot writes either, is removed here."""
+    which no older pivot writes either, is removed here. So are the stage's run-cache rows: the
+    run this pivot made filed one at this pivot's run key, where no older pivot files any, and a
+    restore from it would stand in for the run of a project an older pivot built."""
     data = yaml.safe_load(lock_path.read_text())
     data.update(data.pop("records", {}))
     data["schema_version"] = 2
@@ -353,6 +356,17 @@ def _helper_rewrite_as_schema_2(lock_path: pathlib.Path) -> None:
         entry["empty_dirs"] = members["empty_dirs"]
     lock_path.write_text(yaml.safe_dump(data, sort_keys=False))
     lock_path.with_suffix(".incremental").unlink(missing_ok=True)
+    stages = next(parent for parent in lock_path.parents if parent.name == "stages")
+    stage_name = lock_path.relative_to(stages).with_suffix("").as_posix()
+    with state.StateDB(stages.parent) as db:
+        filed = [
+            name.removeprefix(f"{stage_name}:")
+            for name, _ in db.list_run_cache_rows()
+            if name.startswith(f"{stage_name}:")
+        ]
+        db.apply_deferred_writes(
+            stage_name, [], types.DeferredWrites(run_cache_delete_input_hashes=filed)
+        )
 
 
 def test_an_old_file_lock_is_read_as_it_is_with_one_warning(tmp_path: pathlib.Path) -> None:

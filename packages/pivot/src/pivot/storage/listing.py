@@ -95,7 +95,7 @@ def record_of(listing: DirListing, data: bytes) -> DirHash:
 def legacy_digest(listing: DirListing) -> str:
     """The hash an older pivot gives a directory with these members (0.3.4 up to this format):
     the xxhash64 of the JSON of its files sorted by path, beside its empty directories when it
-    has any. An older pivot keys a run-cache entry by it (``worker.older_pivot_input_hash``)."""
+    has any. A run-cache row that lists a directory's files inline names the directory by it."""
     manifest = sorted(
         (
             {

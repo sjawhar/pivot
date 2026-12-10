@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import yaml
 
-from pivot import display, exceptions, run_history, types, yaml_config
+from pivot import display, exceptions, run_history, skip, types, yaml_config
 from pivot.remote import batch, blobs, keys
 from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
@@ -484,6 +484,10 @@ _WRITE_ATTEMPTS = 3
 _NO_LOCAL_ROW = "the local run cache holds no row at its lock's run key"
 _METRIC_OUTPUT = "the stage has a metric output, and no restore reads the row of such a stage"
 _OTHER_OUTPUTS = "the local row at the lock's run key names other outputs than the lock"
+_NO_EXECUTABLE_BITS = (
+    "the lock records no executable bits (an older Pivot wrote it), so the stage runs again "
+    + "before it has a row to push"
+)
 _OTHER_READS = "the local row at the lock's run key names other reads than the lock"
 # The command that deletes an object, per backend
 _DELETE_COMMANDS = {
@@ -571,9 +575,11 @@ def stage_row(
     dependency hashes with the stage's declared ``deps`` and ``outs`` (the key the worker computed
     in the run that wrote the lock); its objects (``blobs.stage_objects``, at ``cache_dir``, the
     object root; ``unstored`` as there); and its local row at that key. A stage with a metric
-    output has no row to push: no restore reads one. Nor has a stage whose local row at that key
-    names outputs or reads other than its lock's: the push confirms the lock's objects alone, so
-    that row would name objects the remote may lack.
+    output has no row to push: no restore reads one. Nor has a stage whose lock records a single
+    file with no executable bit (``skip.records_no_executable_bits``): its next run runs it. Nor
+    has a stage whose local row at that key names outputs (each by its hash and executable bit)
+    or reads other than its lock's: the push confirms the lock's objects alone, so that row would
+    name objects the remote may lack, or restore an output with another bit than the lock's.
 
     None when the stage has no lock: nothing of it is pushed. A ``failed`` push, naming what and
     why, when its lock, a directory listing it records or its local row cannot be read."""
@@ -600,6 +606,8 @@ def stage_row(
     )
     if not run_history.run_cache_restores(outs):
         return StageRow(run_key, None, objects, _METRIC_OUTPUT)
+    if skip.records_no_executable_bits(lock_data):
+        return StageRow(run_key, None, objects, _NO_EXECUTABLE_BITS)
     input_hash = run_history.local_run_cache_key(run_key)
     with state.open_readonly(state_dir, create=False) as db:
         try:
@@ -610,10 +618,11 @@ def stage_row(
     if entry is None:
         return StageRow(run_key, None, objects, _NO_LOCAL_ROW)
     recorded = {
-        types.identity_key(identity): hash_info["hash"]
+        types.identity_key(identity): types.record_identity(hash_info)
         for identity, hash_info in lock_data["output_hashes"].items()
     }
-    if {output["path"]: output["hash"] for output in entry["output_hashes"]} != recorded:
+    held = {output["path"]: types.entry_identity(output) for output in entry["output_hashes"]}
+    if held != recorded:
         return StageRow(run_key, None, objects, _OTHER_OUTPUTS)
     entry_reads = entry["reads"] if "reads" in entry else []
     if set(entry_reads) != set(lock_data["reads"] if "reads" in lock_data else []):

@@ -1892,8 +1892,10 @@ def test_capacity_warning_names_pivot_gc_and_prints_one_percent_sign(
 _RAN = NoCommitRun(
     code_manifest={"func:helpers.plain": "1f2e"},
     dep_hashes={"seed.txt": "5c6d"},
+    dep_isexec={"seed.txt": False},
     params={"n": 2},
     output_hashes={"p/use_plain": "9a8b"},
+    output_isexec={"p/use_plain": False},
     output_paths={"p/use_plain": "data/p/use_plain.yaml"},
 )
 # The key another feature writes into the same record: `*.pvt` directory members.

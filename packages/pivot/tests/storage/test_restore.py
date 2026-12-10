@@ -487,7 +487,7 @@ def test_resolve_targets_as_stage(git_repo: GitRepo, monkeypatch: pytest.MonkeyP
     assert targets[0]["target_type"] == "stage"
     assert targets[0]["original_target"] == "train"
     assert targets[0]["paths"] == ["data/train.pkl"]
-    assert targets[0]["hashes"] == {"data/train.pkl": {"hash": "de45600000000000"}}
+    assert targets[0]["hashes"] == {"data/train.pkl": {"hash": "de45600000000000", "isexec": None}}
 
 
 def test_resolve_targets_stage_without_lock_at_revision(

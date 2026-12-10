@@ -45,8 +45,10 @@ from pivot.types import (
     HashInfo,
     LockData,
     OutEntry,
+    RecordIdentity,
     StageStatus,
     StorageLockData,
+    entry_identity,
     identity_from_key,
     identity_key,
     is_dir_hash,
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Mapping
     from collections.abc import Set as AbstractSet
 
+    from pivot.run_history import OutputHashEntry
     from pivot.storage import state
 
 logger = logging.getLogger(__name__)
@@ -226,7 +229,7 @@ class _LockFile:
     identity: _LockIdentity
     _document: object | None
     _committed: CommittedLock | None
-    _output_hashes: list[str] | None
+    _output_identities: list[RecordIdentity] | None
     _read: bool
 
     def __init__(self, path: pathlib.Path, identity: _LockIdentity) -> None:
@@ -234,7 +237,7 @@ class _LockFile:
         self.identity = identity
         self._document = None
         self._committed = None
-        self._output_hashes = None
+        self._output_identities = None
         self._read = False
 
     def committed(self) -> CommittedLock | None:
@@ -250,13 +253,14 @@ class _LockFile:
             if isinstance(parsed, CommittedLock):
                 self._document = document
                 self._committed = parsed
-                self._output_hashes = sorted(out["hash"] for out in parsed.data["outs"])
+                self._output_identities = _output_identities(parsed.data["outs"])
         return self._committed
 
-    def output_hashes(self) -> list[str] | None:
-        """Return the lock's output hashes, or None when it cannot be read as a lock."""
+    def output_identities(self) -> list[RecordIdentity] | None:
+        """Return the lock's output identities (``_output_identities``), or None when it cannot
+        be read as a lock."""
         _ = self.committed()
-        return self._output_hashes
+        return self._output_identities
 
     def valid_document(self) -> object | None:
         """Return the parsed YAML if it was a valid lock, otherwise None."""
@@ -361,9 +365,9 @@ def _answer(
             outputs = _run_cache_outputs(stage_name, mention["input_hash"], databases)
         if outputs is None:
             break
-        if outputs == primary.output_hashes():
+        if outputs == primary.output_identities():
             return False
-        if outputs == other.output_hashes():
+        if outputs == other.output_identities():
             return True
     newest = mentions[0]
     return newest["ran"] and newest["state_dir"] == other_state_dir
@@ -485,7 +489,7 @@ def _list_runs(
         return state_dir_mod.OrderingView(
             dirs=dirs, newest=newest, mentions=mentions, markers=markers, first_outputs=None
         )
-    first_outputs = dict[str, list[str] | None]()
+    first_outputs = dict[str, list[RecordIdentity] | None]()
     pending = dict[str, str]()
     for name, runs in mentions.items():
         first_outputs[name] = None
@@ -494,7 +498,7 @@ def _list_runs(
         if not pending:
             break
         for (name, _input_hash), entry in database.lookup_run_cache_many(pending.items()).items():
-            first_outputs[name] = sorted(output["hash"] for output in entry["output_hashes"])
+            first_outputs[name] = _output_identities(entry["output_hashes"])
             del pending[name]
     return state_dir_mod.OrderingView(
         dirs=dirs,
@@ -507,13 +511,24 @@ def _list_runs(
 
 def _run_cache_outputs(
     stage_name: str, input_hash: str, databases: list[tuple[pathlib.Path, state.StateDB]]
-) -> list[str] | None:
-    """Return one run-cache entry's output hashes from either state database."""
+) -> list[RecordIdentity] | None:
+    """Return one run-cache entry's output identities (``_output_identities``) from either state
+    database."""
     for _state_dir, database in databases:
         entry = database.lookup_run_cache(stage_name, input_hash)
         if entry is not None:
-            return sorted(output["hash"] for output in entry["output_hashes"])
+            return _output_identities(entry["output_hashes"])
     return None
+
+
+def _output_identities(outputs: Iterable[OutEntry | OutputHashEntry]) -> list[RecordIdentity]:
+    """Each output's hash and executable bit (``types.entry_identity``), sorted, so lock ordering
+    tells apart two locks whose outputs have the same bytes and other bits. The sort key puts a
+    missing bit before a known one, so None is never compared with a boolean."""
+    return sorted(
+        map(entry_identity, outputs),
+        key=lambda identity: (identity[0], identity[1] is not None, identity[1] is True),
+    )
 
 
 def _end_lock_ordering(invocation: state_dir_mod.StateDirInvocation) -> None:

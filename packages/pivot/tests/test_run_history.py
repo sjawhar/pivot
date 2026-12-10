@@ -871,7 +871,7 @@ def _only_the_remote_row(entry: run_history.RunCacheEntry) -> dict[str, run_hist
 def _worker_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
     """`worker._run_cache_row`, the read of the run-cache tier, finds the row."""
     with state.StateDB(project.state_dir, readonly=True) as db:
-        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY, None)
+        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
     assert found == entry
 
 
@@ -941,15 +941,18 @@ def _gc_reread(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> 
 
 
 def _lock_ordering_outputs(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
-    """Lock ordering reads the outputs of a stage's run from its row (`lock._run_cache_outputs`)."""
+    """Lock ordering reads the outputs of a stage's run from its row (`lock._run_cache_outputs`):
+    each output's hash and executable bit, None for the directory."""
     with state.StateDB(project.state_dir, readonly=True) as db:
         found = lock._run_cache_outputs(_REMOTE_STAGE, _REMOTE_KEY, [(project.state_dir, db)])
-    assert found == sorted(output["hash"] for output in entry["output_hashes"])
+    model, tree = entry["output_hashes"]
+    assert found == sorted([(model["hash"], False), (tree["hash"], None)])
 
 
 def _lock_ordering_prefetch(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
     """Lock ordering prefetches the row of each stage's newest run (`lock._list_runs`, through
-    `StateDB.lookup_run_cache_many`)."""
+    `StateDB.lookup_run_cache_many`): each output's hash and executable bit, None for the
+    directory."""
     with state.StateDB(project.state_dir, readonly=True) as db:
         view = lock._list_runs(
             [(project.state_dir, db)],
@@ -958,8 +961,9 @@ def _lock_ordering_prefetch(project: _RemoteRowProject, entry: run_history.RunCa
             (db.last_change(),),
             prefetch=True,
         )
+    model, tree = entry["output_hashes"]
     assert view["first_outputs"] == {
-        _REMOTE_STAGE: sorted(output["hash"] for output in entry["output_hashes"])
+        _REMOTE_STAGE: sorted([(model["hash"], False), (tree["hash"], None)])
     }
 
 

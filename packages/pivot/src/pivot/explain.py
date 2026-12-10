@@ -324,21 +324,17 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
     file_hash_entries: list[FileHashEntry] | None,
-    hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
 ) -> DependencyHashes:
     """The hash of each of a stage's dependencies, as its explanation takes them
     (``get_stage_explanation``) and the run-cache walk keys its row by them
     (``status.walk_run_cache``): ``known``'s for a dependency it holds, the disk's for every
-    other (``worker.hash_dependencies``, with ``state_db`` and ``hashed_dirs``), and, for one
+    other (``worker.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
     ``file_hash_entries``, when given, receives the file-hash entry of every file read."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
     str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
-        pending_deps,
-        store,
-        state_db,
-        hashed_dirs=hashed_dirs,
+        pending_deps, store, state_db
     )
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)

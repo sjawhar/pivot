@@ -825,8 +825,10 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     assert deferred["no_commit_record"] == NoCommitRun(
         code_manifest=info["fingerprint"],
         dep_hashes={"raw": cache.hash_file(raw)[0]},
+        dep_isexec={"raw": False},
         params={},
         output_hashes={_STAGE: cache.hash_file(output)[0]},
+        output_isexec={_STAGE: False},
         output_paths={_STAGE: f"data/{_STAGE}.txt"},
     )
 

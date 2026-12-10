@@ -1167,8 +1167,10 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     record = types.NoCommitRun(
         code_manifest=info["fingerprint"],
         dep_hashes={"raw": raw_hash},
+        dep_isexec={"raw": False},
         params={},
         output_hashes={_STAGE: output_hash},
+        output_isexec={_STAGE: False},
         output_paths={_STAGE: _output(clone_b).relative_to(clone_b.root).as_posix()},
     )
     assert writes == types.DeferredWrites(
@@ -1465,7 +1467,9 @@ def test_an_unreadable_remote_row_is_a_named_miss(
             id="top-level",
         ),
         pytest.param(
-            functools.partial(_with_output, isexec=False), (r"\bisexec\b",), id="output-entry"
+            functools.partial(_with_output, checksum="0123456789abcdef"),
+            (r"\bchecksum\b",),
+            id="output-entry",
         ),
     ],
 )

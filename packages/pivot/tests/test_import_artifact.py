@@ -938,7 +938,8 @@ async def test_import_artifact_force_updates_an_import_saved_inside_an_output(
     pvt_path.parent.mkdir(parents=True)
     track.write_pvt_file(pvt_path, track.PvtData(path="imported.txt", hash="0" * 16, size=1))
 
-    async def _download(_url: str, _hash: str, data_path: pathlib.Path) -> int:
+    async def _download(_url: str, _hash: str, data_path: pathlib.Path, *, executable: bool) -> int:
+        del executable
         data_path.write_bytes(b"downloaded")
         return 10
 

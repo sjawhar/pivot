@@ -45,7 +45,7 @@ from pivot.executor import admission, tracked_restore, worker
 from pivot.storage import cache, naming, ownership, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
-from pivot.types import OnError, OutputMessage, StageResult, StageStatus
+from pivot.types import OnError, OutputMessage, StageResult, StageStatus, record_identity
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -2005,8 +2005,8 @@ def verify_tracked_files(
     outputs: Mapping[pathlib.Path, str] | None = None,
     tolerate_failed_restore: bool | None = None,
 ) -> ownership.MissingTracked:
-    """Verify all .pvt tracked files exist and warn on hash mismatches. A tracked path is
-    missing unless it holds a regular file or a directory, symlinks followed
+    """Verify all .pvt tracked files exist and warn on a mismatch of hash or executable bit. A
+    tracked path is missing unless it holds a regular file or a directory, symlinks followed
     (``track.present_kind``).
 
     Args:
@@ -2082,11 +2082,15 @@ def verify_tracked_files(
                 if kind is None:
                     raise FileNotFoundError(data_path)
                 if kind == "directory":
-                    current_hash = cache.hash_directory(
-                        path, state_db, cache_dir=cache_dir, pending=pending
-                    )["record"]["hash"]
+                    current = record_identity(
+                        cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)[
+                            "record"
+                        ]
+                    )
                 else:
-                    current_hash, _ = cache.hash_file(path, state_db, pending=pending)
+                    current = record_identity(
+                        cache.hash_file_record(path, state_db, pending=pending)
+                    )
             except FileNotFoundError:
                 if checkout_missing:
                     if not registered:
@@ -2116,8 +2120,9 @@ def verify_tracked_files(
                     missing.append(data_path)
                 continue
 
-            # Check hash mismatch (file exists but content changed)
-            if current_hash != track_data["hash"]:
+            # Check for a change (file exists but its content or executable bit changed; a .pvt
+            # without the bit reads as not executable, ``track.pvt_to_hash_info``)
+            if current != record_identity(track.pvt_to_hash_info(track_data)):
                 logger.warning(
                     f"Tracked file '{data_path}' has changed since tracking. "
                     + f"Run 'pivot track --force {track_data['path']}' to update."

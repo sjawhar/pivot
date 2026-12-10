@@ -302,8 +302,8 @@ def test_diff_params_treats_nan_as_unchanged() -> None:
     ("old", "new", "expected_identity", "expected_old_hash", "expected_new_hash", "expected_type"),
     [
         pytest.param(
-            {"data.csv": {"hash": "abc123"}},
-            {"data.csv": {"hash": "def456"}},
+            {"data.csv": {"hash": "abc123", "isexec": False}},
+            {"data.csv": {"hash": "def456", "isexec": False}},
             ArtifactIdentity("data.csv", None),
             "abc123",
             "def456",
@@ -312,7 +312,7 @@ def test_diff_params_treats_nan_as_unchanged() -> None:
         ),
         pytest.param(
             {},
-            {"new_data.csv": {"hash": "abc123"}},
+            {"new_data.csv": {"hash": "abc123", "isexec": False}},
             ArtifactIdentity("new_data.csv", None),
             None,
             "abc123",
@@ -320,7 +320,7 @@ def test_diff_params_treats_nan_as_unchanged() -> None:
             id="added",
         ),
         pytest.param(
-            {"old_data.csv": {"hash": "abc123"}},
+            {"old_data.csv": {"hash": "abc123", "isexec": False}},
             {},
             ArtifactIdentity("old_data.csv", None),
             "abc123",
@@ -1042,7 +1042,7 @@ def test_producer_output_hashes_reads_a_file_hash_from_the_committed_listing(
         produced["locks"], produced["deps"], produced["stages_dirs"], None
     )
 
-    assert hashes[produced["file_identity"]] == {"hash": _BETA_HASH}
+    assert hashes[produced["file_identity"]] == {"hash": _BETA_HASH, "isexec": False}
     assert ArtifactIdentity("test/_directory_producer", "a.txt") not in hashes, (
         "a file no dependency reads is not added"
     )
@@ -1059,7 +1059,7 @@ def test_producer_output_hashes_reads_the_cache_object_without_a_committed_listi
         produced["locks"], produced["deps"], produced["stages_dirs"], produced["cache_dir"]
     )
 
-    assert hashes[produced["file_identity"]] == {"hash": _BETA_HASH}
+    assert hashes[produced["file_identity"]] == {"hash": _BETA_HASH, "isexec": False}
 
 
 def test_producer_output_hashes_leaves_the_file_to_hash_when_no_listing_exists(
@@ -1235,7 +1235,7 @@ def test_find_tracked_hash_reads_a_member_from_the_committed_listing(
         tracked["corpus"] / "sub" / "b.csv", tracked["tracked_files"], tracked["tracked_trie"], None
     )
 
-    assert result == {"hash": _B_CSV_HASH}
+    assert result == {"hash": _B_CSV_HASH, "isexec": False}
 
 
 @pytest.mark.parametrize(
@@ -1270,7 +1270,7 @@ def test_find_tracked_hash_reads_a_member_from_the_cache_without_a_committed_lis
         tracked["cache_dir"],
     )
 
-    assert result == {"hash": _B_CSV_HASH}
+    assert result == {"hash": _B_CSV_HASH, "isexec": False}
 
 
 def test_find_tracked_hash_has_no_hash_for_a_member_when_no_listing_exists(
@@ -1360,7 +1360,7 @@ def test_find_tracked_hash_reads_a_member_from_an_old_directory_pvt_with_one_war
             tracked["cache_dir"],
         )
 
-    assert result == {"hash": _B_CSV_HASH}
+    assert result == {"hash": _B_CSV_HASH, "isexec": False}
     warnings = [record.getMessage() for record in caplog.records]
     assert len(warnings) == 1, warnings
     assert pvt_path.name in warnings[0] and "pivot track --force" in warnings[0], warnings

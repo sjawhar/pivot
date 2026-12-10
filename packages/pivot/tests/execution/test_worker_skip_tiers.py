@@ -830,7 +830,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         run_history.compute_run_key(
             dict(_FINGERPRINT),
             {},
-            [DepEntry(producer="raw", key=None, hash="0123456789abcdef")],
+            [DepEntry(producer="raw", key=None, hash="0123456789abcdef", isexec=False)],
             [(f"{_STAGE}:table", True), (f"{_STAGE}:score", False)],
         )
     )
@@ -896,7 +896,6 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
             code_manifest=dict(_FINGERPRINT),
             params={},
             dep_hashes={"raw": dep_hash},
-            hashed_dirs={},
             lock_data=lock_data,
             instance_of=None,
         ),

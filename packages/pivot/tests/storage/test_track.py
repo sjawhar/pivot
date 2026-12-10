@@ -577,7 +577,9 @@ def test_write_pvt_file_rejects_path_traversal(tmp_path: pathlib.Path) -> None:
     ("pvt_data", "expected"),
     [
         pytest.param(
-            track.PvtData(path="data.csv", hash="abc123", size=3), {"hash": "abc123"}, id="file"
+            track.PvtData(path="data.csv", hash="abc123", size=3),
+            {"hash": "abc123", "isexec": False},
+            id="file",
         ),
         pytest.param(_RECORD, {"hash": _DIR_HASH, "size": 11, "nfiles": 2}, id="directory"),
     ],

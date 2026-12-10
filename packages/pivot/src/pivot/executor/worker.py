@@ -33,6 +33,7 @@ import queue
 import random
 import shutil
 import signal
+import stat
 import sys
 import threading
 import traceback
@@ -79,7 +80,6 @@ from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership
 from pivot.storage import store as store_mod
 from pivot.types import (
     DeferredWrites,
-    FileHash,
     FileHashEntry,
     HashInfo,
     LockData,
@@ -1421,7 +1421,6 @@ def _execute_stage(
                             code_manifest=current_fingerprint,
                             params=current_params,
                             dep_hashes=dep_hashes,
-                            hashed_dirs=hashed_dirs,
                             lock_data=lock_data,
                             instance_of=instance_of,
                         ),
@@ -1932,7 +1931,9 @@ def restore_outputs_to_hashes(
     register: Callable[[], None] | None = None,
     listings: Mapping[str, listing.DirListing] | None = None,
 ) -> bool | OutputRestoreResult:
-    """Verify outputs match recorded hashes and restore cacheable mismatches.
+    """Verify outputs match their recorded records and restore cacheable mismatches. A single
+    file matches by its hash and its executable bit, so a file whose bit alone differs (a hand
+    `chmod`) is restored with the recorded bit.
 
     ``listing_lock`` supplies a directory output's committed listing before the cache object,
     so an evicted listing object does not make a still-restorable output unavailable.
@@ -2187,12 +2188,15 @@ def _no_commit_run(
     """The `nocommit:` record of a `--no-commit` run: the manifest its lock would have held, the
     inputs it read (``dep_hashes`` by identity key, and ``params``), the outputs it wrote or
     restored from the run cache (``output_hashes`` by identity key) with their paths, the
-    objects it read by hash, and, for an instance, its mapped stage (``instance_of``)."""
+    executable bit of each single file of both (``dep_isexec``, ``output_isexec``), the objects
+    it read by hash, and, for an instance, its mapped stage (``instance_of``)."""
     record = NoCommitRun(
         code_manifest=code_manifest,
         dep_hashes={key: hash_info["hash"] for key, hash_info in sorted(dep_hashes.items())},
+        dep_isexec=_file_bits(dep_hashes),
         params=params,
         output_hashes={key: hash_info["hash"] for key, hash_info in sorted(output_hashes.items())},
+        output_isexec=_file_bits(output_hashes),
         output_paths={
             types.identity_key(identity): path
             for identity, path in lock_output_paths(stage_outs, store, project_root).items()
@@ -2203,6 +2207,16 @@ def _no_commit_run(
     if instance_of is not None:
         record["instance_of"] = instance_of
     return record
+
+
+def _file_bits(hashes: Mapping[str, HashInfo]) -> dict[str, bool]:
+    """The executable bit of each single file of ``hashes``, by its key; a directory, whose
+    listing records its files' bits, and a file whose bit is unknown have none."""
+    return {
+        key: hash_info["isexec"]
+        for key, hash_info in sorted(hashes.items())
+        if "nfiles" not in hash_info and hash_info["isexec"] is not None
+    }
 
 
 def _set_deterministic_seeds() -> None:
@@ -3478,7 +3492,9 @@ def can_skip_via_generation(
 ) -> bool:
     """Check generation counters and cached dependency hashes without rehashing. A lock that
     records objects its run read by hash that are now unavailable (``reads.lock_unavailable``)
-    is left to the lock comparison, which names them."""
+    is left to the lock comparison, which names them, as is a lock that records a single file
+    with no executable bit (``skip.records_no_executable_bits``). Each file dependency's owner
+    execute bit, from the stat this takes, must be the one the lock records."""
     if lock_data["code_manifest"] != fingerprint:
         return False
     if not skip.params_equal(lock_data["params"], current_params):
@@ -3492,6 +3508,8 @@ def can_skip_via_generation(
         return False
     if reads.lock_unavailable(lock_data, store_cache_dir(store)) is not None:
         return False
+    if skip.records_no_executable_bits(lock_data):
+        return False
     if not deps:
         return True
 
@@ -3504,16 +3522,19 @@ def can_skip_via_generation(
     stats = list[tuple[pathlib.Path, os.stat_result]]()
     for gen_key, ref in zip(gen_keys, refs, strict=True):
         expected_hash = lock_data["dep_hashes"].get(ref.identity)
-        if expected_hash is None or is_dir_hash(expected_hash):
+        if expected_hash is None or "nfiles" in expected_hash:
             return False
         current_gen = current_gens.get(gen_key)
         if current_gen is None or current_gen != recorded_gens.get(gen_key):
             return False
         try:
             path = store.checkout(ref)
-            stats.append((path, path.stat()))
+            file_stat = path.stat()
         except OSError:
             return False
+        if bool(file_stat.st_mode & stat.S_IXUSR) != expected_hash["isexec"]:
+            return False
+        stats.append((path, file_stat))
     cached_hashes = state_db.get_many(stats)
     for (path, _), ref in zip(stats, refs, strict=True):
         if cached_hashes[path] != lock_data["dep_hashes"][ref.identity]["hash"]:
@@ -3563,37 +3584,6 @@ def input_listing_paths(
     }
 
 
-def older_pivot_input_hash(
-    code_manifest: dict[str, str],
-    params: dict[str, object],
-    deps: collections_abc.Iterable[types.ArtifactRef],
-    dep_hashes: Mapping[types.ArtifactIdentity, HashInfo],
-    outs: collections_abc.Iterable[types.ArtifactRef],
-    hashed_dirs: Mapping[str, listing.HashedDirectory],
-    cache_dir: pathlib.Path | None,
-) -> str | None:
-    """The run-cache key an older pivot files the same run under: unmarked (the
-    ``run_history.local_run_cache_key`` of ``compute_run_key`` with ``marked`` False), with each
-    directory dependency hashed as that pivot hashes it (``listing.legacy_digest`` of its members:
-    this run's listing in ``hashed_dirs``, else the cache's object). None when a directory's
-    members cannot be read here; that run's entry is then not found, and the stage reruns once."""
-    legacy = dict[types.ArtifactIdentity, HashInfo]()
-    for identity, hash_info in dep_hashes.items():
-        if not is_dir_hash(hash_info):
-            legacy[identity] = hash_info
-            continue
-        hashed = hashed_dirs.get(hash_info["hash"])
-        if hashed is not None:
-            members = hashed["listing"]
-        else:
-            try:
-                members = listing.read(None, hash_info, cache_dir)
-            except (exceptions.ListingMissingError, exceptions.CorruptListingError):
-                return None
-        legacy[identity] = FileHash(hash=listing.legacy_digest(members), isexec=None)
-    return run_history.stage_input_hash(code_manifest, params, deps, legacy, outs, marked=False)
-
-
 def _commit_lock_and_build_deferred(
     stage_info: WorkerStageInfo,
     lock_data: LockData,
@@ -3631,17 +3621,6 @@ def _commit_lock_and_build_deferred(
         state_db,
         reads=lock_data["reads"] if "reads" in lock_data else [],
         reusable=reusable,
-        legacy_input_hash=None
-        if reusable
-        else older_pivot_input_hash(
-            stage_info["fingerprint"],
-            lock_data["params"],
-            stage_info["deps"].values(),
-            lock_data["dep_hashes"],
-            stage_info["outs"],
-            hashed_dirs,
-            store_cache_dir(store),
-        ),
         file_hash_entries=file_hash_entries,
         increment_outputs=increment_outputs,
         remote_row=remote_row,
@@ -3656,7 +3635,6 @@ def _build_deferred_writes(
     *,
     reads: list[str],
     reusable: bool = True,
-    legacy_input_hash: str | None = None,
     file_hash_entries: list[FileHashEntry] | None = None,
     increment_outputs: bool = True,
     remote_row: bool = False,
@@ -3665,10 +3643,9 @@ def _build_deferred_writes(
 
     A result that is not ``reusable`` (its run imported user modules its fingerprint does not
     cover, or modules changed after the coordinator loaded them) files no run-cache entry and
-    deletes any entry at its input hash and at ``legacy_input_hash``, the unmarked key an older
-    pivot files under; its lock carries a key no fingerprint has and `skip.check_stage` never
-    consults the run cache for it, so no tier skips it. A filed entry carries ``reads``, the
-    objects the run read by hash, for the lock a restore from it writes.
+    deletes any entry at its input hash; its lock carries a key no fingerprint has and
+    `skip.check_stage` never consults the run cache for it, so no tier skips it. A filed entry
+    carries ``reads``, the objects the run read by hash, for the lock a restore from it writes.
 
     ``remote_row``: a run-cache restore restored the stage from a row filed as read from the
     remote (``run_history.is_remote_row``); the row filed from it keeps that mark
@@ -3716,10 +3693,7 @@ def _build_deferred_writes(
             if reads:
                 result["run_cache_entry"]["reads"] = reads
     if not reusable:
-        result["run_cache_delete_input_hashes"] = [
-            input_hash,
-            *([] if legacy_input_hash is None else [legacy_input_hash]),
-        ]
+        result["run_cache_delete_input_hashes"] = [input_hash]
 
     if file_hash_entries:
         result["file_hash_entries"] = file_hash_entries
@@ -3771,12 +3745,10 @@ def _run_cache_row(
     state_db: state.StateDB | None,
     stage_name: str,
     input_hash: str,
-    legacy_input_hash: str | None,
 ) -> run_history.RunCacheEntry | None:
-    """The run-cache row that could restore this stage's outputs, or None (and None for no state
-    database): the one at ``input_hash``, else the one an older pivot filed at
-    ``legacy_input_hash``. Whether the stage may take a row at all, ``take_run_cache_row``
-    decides before it calls this.
+    """The run-cache row at ``input_hash`` that could restore this stage's outputs, or None (and
+    None for no state database). Whether the stage may take a row at all,
+    ``take_run_cache_row`` decides before it calls this.
 
     Read twice per lookup: before the naming unit (so a stage with no row, as in every stage of
     a cold run, takes no unit for it) and again inside it by ``take_run_cache_row`` (so a row a
@@ -3784,10 +3756,7 @@ def _run_cache_row(
     """
     if state_db is None:
         return None
-    entry = state_db.lookup_run_cache(stage_name, input_hash)
-    if entry is None and legacy_input_hash is not None:
-        entry = state_db.lookup_run_cache(stage_name, legacy_input_hash)
-    return entry
+    return state_db.lookup_run_cache(stage_name, input_hash)
 
 
 def _row_output_hashes(
@@ -3822,8 +3791,8 @@ def _try_skip_via_run_cache_with_store(
     restore: bool = True,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
-    (``_run_cache_row``, an older pivot's read in memory by ``_run_cache_output_hash``) or one
-    read from the remote (``_read_remote_row``). With ``restore`` False, only check that every
+    (``_run_cache_row``) or one read from the remote (``_read_remote_row``), a directory listed
+    inline read by ``_run_cache_output_hash``. With ``restore`` False, only check that every
     output can be restored, writing nothing to the workspace or cache
     (``restore_outputs_to_hashes``).
 
@@ -3881,7 +3850,6 @@ class RunCacheStage(NamedTuple):
     code_manifest: dict[str, str]  # its current fingerprint
     params: dict[str, Any]  # its current params
     dep_hashes: dict[str, HashInfo]  # each dependency's current hash, by key
-    hashed_dirs: Mapping[str, listing.HashedDirectory]  # the directory dependencies it hashed
     lock_data: LockData | None
     instance_of: str | None
 
@@ -3921,10 +3889,10 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     (``run_history.run_cache_restores``), an
     incremental output, an unsafe fingerprint, or a lock with a rerun mark
     (``skip.rerun_mark_reason``). Which row: the local run cache's at the first 16 characters of
-    its run key, else the one an older pivot filed at its unmarked key (``_run_cache_row``, in
-    ``state_db``, None for none); else, when no lock matches (``skip.check_stage``: a matching
-    lock whose outputs merely cannot be restored reads no remote row), the remote's, read by
-    ``read_remote`` at the 64-hex run key into the cache's object root, filed with the run id
+    its run key (``_run_cache_row``, in ``state_db``, None for none); else, when no lock matches
+    (``skip.check_stage``: a matching lock whose outputs merely cannot be restored reads no
+    remote row), the remote's, read by ``read_remote`` at the 64-hex run key into the cache's
+    object root, filed with the run id
     ``run_history.REMOTE_RUN_ID``. A missing callback or a callback that returns None takes no
     remote row. A local row is never passed over for the remote's. What it restores, inside
     ``unit`` (the worker's naming unit), where the local row is read again (a row a prune
@@ -3956,16 +3924,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         stage.code_manifest, stage.params, stage.deps.values(), dep_hashes, stage.outs
     )
     input_hash = run_history.local_run_cache_key(run_key)
-    legacy_input_hash = older_pivot_input_hash(
-        stage.code_manifest,
-        stage.params,
-        stage.deps.values(),
-        dep_hashes,
-        stage.outs,
-        stage.hashed_dirs,
-        cache_dir,
-    )
-    entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash)
+    entry = _run_cache_row(state_db, stage.name, input_hash)
     source: types.RunCacheSource = "local"
     hit: run_cache.RowHit | None = None
     if entry is None:
@@ -3992,7 +3951,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         source = "remote"
     with unit():
         if source == "local":
-            entry = _run_cache_row(state_db, stage.name, input_hash, legacy_input_hash)
+            entry = _run_cache_row(state_db, stage.name, input_hash)
             if entry is None:
                 return None
         if source == "remote" and not restore:
