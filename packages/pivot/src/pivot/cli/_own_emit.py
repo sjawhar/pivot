@@ -33,6 +33,13 @@ _IMMUTABLE_TYPE = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
 _calls_changed = threading.Condition(threading.RLock())
 _call_numbers = itertools.count()
 _calls_in_progress = dict[int, set[int]]()
+# Prepares the count of a record that a handler is about to write, before its emit; the callable
+# it returns commits that count once the emit has returned. None: nothing to count.
+type WriteListener = Callable[[logging.LogRecord], Callable[[], None] | None]
+# The listeners for each handler's writes, by the handler's id, so that finding them reads no
+# attribute of the handler. A tuple is replaced whole under the lock and read without it.
+_listeners_changed = threading.Lock()
+_write_listeners = dict[int, tuple[WriteListener, ...]]()
 
 
 def collection_for(handler: object) -> _StreamCollector | None:
@@ -42,6 +49,24 @@ def collection_for(handler: object) -> _StreamCollector | None:
         if collector.bound_handler is handler and collector.in_call:
             return collector
     return None
+
+
+def listen_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
+    """Have ``listener`` count each record that logging's handle writes on ``handler``."""
+    key = id(handler)
+    with _listeners_changed:
+        _write_listeners[key] = (*_write_listeners.get(key, ()), listener)
+
+
+def stop_listening_for_writes(handler: logging.Handler, listener: WriteListener) -> None:
+    """Stop ``listener`` counting the records written on ``handler``."""
+    key = id(handler)
+    with _listeners_changed:
+        remaining = tuple(other for other in _write_listeners.get(key, ()) if other != listener)
+        if remaining:
+            _write_listeners[key] = remaining
+        else:
+            _write_listeners.pop(key, None)
 
 
 def process_stream(handler: logging.Handler) -> TextIO | None:
@@ -482,14 +507,27 @@ def _dispatch_handle(handler: logging.Handler, record: logging.LogRecord) -> Non
 
 
 def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | logging.LogRecord:
-    """Handler.handle: filter and emit under its lock, collecting an own emit on a terminal."""
+    """Handler.handle: filter and emit under its lock, collecting an own emit on a terminal.
+
+    The handler's write listeners count the record that the filters passed, a replacement
+    included: each prepares its count before emit, so a formatter that edits the record cannot
+    change what is counted, and the counts commit only once emit has returned.
+    """
     accepted = self.filter(record)
     if isinstance(accepted, logging.LogRecord):
         record = accepted
     if accepted:
         self.acquire()
         try:
-            _collect_call(self, record, self.emit, whole_handle=False)
+            listeners = _write_listeners.get(id(self))
+            if listeners is None:
+                _collect_call(self, record, self.emit, whole_handle=False)
+            else:
+                prepared = [listener(record) for listener in listeners]
+                _collect_call(self, record, self.emit, whole_handle=False)
+                for commit in prepared:
+                    if commit is not None:
+                        commit()
         finally:
             self.release()
     return accepted

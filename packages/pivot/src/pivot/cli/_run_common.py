@@ -89,10 +89,6 @@ class _HoldWhileTuiRuns(logging.Filter):
     _own_handle: bool  # Whether the wrapped handle is an own handle, decided once at attach.
     _printed: set[tuple[object, ...]]
     _held: dict[tuple[object, ...], logging.LogRecord]
-    # The number of each key's latest acceptance before the TUI, in acceptance order, until a
-    # wrapped call remembers the key; _acceptances counts the acceptances.
-    _accepted: dict[tuple[object, ...], int]
-    _acceptances: int
     _released: bool
 
     def __init__(self, tui_started: threading.Event, *, own_handle: bool) -> None:
@@ -102,8 +98,6 @@ class _HoldWhileTuiRuns(logging.Filter):
         self._own_handle = own_handle
         self._printed = set[tuple[object, ...]]()
         self._held = dict[tuple[object, ...], logging.LogRecord]()
-        self._accepted = dict[tuple[object, ...], int]()
-        self._acceptances = 0
         self._released = False
 
     @staticmethod
@@ -127,7 +121,7 @@ class _HoldWhileTuiRuns(logging.Filter):
     @override
     def filter(self, record: logging.LogRecord) -> bool:
         """Before and after the TUI, pass each record but a warning or error equal to one
-        already accepted; during it, hold new warning-or-higher records."""
+        already printed; during it, hold new warning-or-higher records."""
         # A record with a traceback (--verbose logs a failed stage's at DEBUG) is held for after
         # the TUI like a warning; any other sub-warning record prints only outside the TUI.
         keyed = (
@@ -141,35 +135,33 @@ class _HoldWhileTuiRuns(logging.Filter):
             if key is None:
                 return printing
             if printing:
-                if key in self._printed:
-                    return False
-                # The wrapper remembers a warning accepted here once its call has returned true.
-                if not self._released and record.levelno >= logging.WARNING:
-                    self._acceptances += 1
-                    self._accepted[key] = self._acceptances
-                return True
+                # A warning counts as printed where logging writes it (prepare_written).
+                return key not in self._printed
             if key not in self._printed:
                 self._held.setdefault(key, record)
             return False
 
-    def _remember_printed(self, record: logging.LogRecord, start: int) -> None:
-        """Count a warning as printed, so an equal one is a repeat, once a wrapped call that
-        began when ``start`` acceptances had been made returned true, the filter accepted it
-        after that, before the TUI, and it is not held for release.
+    def prepare_written(self, record: logging.LogRecord) -> Callable[[], None] | None:
+        """Prepare the count of a warning that logging is about to write on this hold's handler,
+        or return None when there is none to count.
 
-        The call's start bounds it: an acceptance from before the call, such as a direct
-        handling's, must not count for a call that returns true before its own record is filtered,
-        as a scheduled handling does. A held record is not remembered. The TUI may have started
-        since the filter accepted it: that call's warning still counts, so an equal one is not
-        held for release.
+        The key is taken before emit, so a formatter that edits the record during emit cannot
+        change it, and counted after emit returns, so only a warning that was written counts.
+        The count adds nothing once the deferral is released or while it holds an equal record.
         """
-        if record.levelno < logging.WARNING or self._released:
-            return
-        key = self._key(record)
+        if (
+            record.levelno < logging.WARNING
+            or record.name.partition(".")[0] == "pivot_tui"
+            or self._released
+        ):
+            return None
+        return functools.partial(self._count_written, self._key(record))
+
+    def _count_written(self, key: tuple[object, ...]) -> None:
+        """Count a written warning as printed, unless released or held for release."""
         with self._lock:
-            if not self._released and self._accepted.get(key, 0) > start and key not in self._held:
+            if not self._released and key not in self._held:
                 self._printed.add(key)
-                del self._accepted[key]
 
     def _take_held(self, conditions: Mapping[str, object]) -> list[logging.LogRecord]:
         """Mark the deferral released, and take the held records that still describe the engine
@@ -188,34 +180,24 @@ class _HoldWhileTuiRuns(logging.Filter):
     def handle_with(
         self,
         handler: logging.Handler,
-        original_handle: Callable[[logging.LogRecord], bool],
+        original_handle: Callable[[logging.LogRecord], bool | logging.LogRecord],
         record: logging.LogRecord,
-    ) -> bool:
+    ) -> bool | logging.LogRecord:
         """Run the wrapped handle, holding locks only where logging's own handle would.
 
         An own handle of the handler runs with no lock held, as logging calls it, and is counted
         so that takeover waits for it. Logging's own handle, or Pivot's hook, runs under
         handler-then-deferral locks. The handler's own lock comes first: Pivot's logging hooks
         may already hold it, around an emit or a collected call's set-up and final write, so
-        every path takes it before this one. A warning that the call handled is remembered when
-        it returns, inside the count or the locks.
+        every path takes it before this one.
         """
         if self._own_handle:
             with _own_emit.counted_call(handler):
-                with self._lock:
-                    start = self._acceptances
-                handled = original_handle(record)
-                if handled:
-                    self._remember_printed(record, start)
-                return handled
+                return original_handle(record)
         handler.acquire()
         try:
             with self._lock:
-                start = self._acceptances
-                handled = original_handle(record)
-                if handled:
-                    self._remember_printed(record, start)
-                return handled
+                return original_handle(record)
         finally:
             handler.release()
 
@@ -227,7 +209,7 @@ class _HoldWhileTuiRuns(logging.Filter):
     def release(
         self,
         handler: logging.Handler,
-        original_handle: Callable[[logging.LogRecord], bool],
+        original_handle: Callable[[logging.LogRecord], bool | logging.LogRecord],
         conditions: Mapping[str, object],
     ) -> None:
         """Print held records that still describe the engine state at TUI exit.
@@ -254,13 +236,23 @@ class _ConsoleDeferral:
 
     _tui_started: threading.Event
     _conditions: Callable[[], Mapping[str, object]]
-    _handlers: list[tuple[logging.Handler, _HoldWhileTuiRuns, Callable[[logging.LogRecord], bool]]]
+    _handlers: list[
+        tuple[
+            logging.Handler,
+            _HoldWhileTuiRuns,
+            Callable[[logging.LogRecord], bool | logging.LogRecord],
+        ]
+    ]
 
     def __init__(self, conditions: Callable[[], Mapping[str, object]]) -> None:
         self._tui_started = threading.Event()
         self._conditions = conditions
         self._handlers = list[
-            tuple[logging.Handler, _HoldWhileTuiRuns, Callable[[logging.LogRecord], bool]]
+            tuple[
+                logging.Handler,
+                _HoldWhileTuiRuns,
+                Callable[[logging.LogRecord], bool | logging.LogRecord],
+            ]
         ]()
 
     def attach(self) -> None:
@@ -282,7 +274,9 @@ class _ConsoleDeferral:
             )
 
             stream_handler.addFilter(hold)
-            stream_handler.handle = functools.partial(
+            # Logging's handle tells the hold of each warning it writes on this handler.
+            _own_emit.listen_for_writes(stream_handler, hold.prepare_written)
+            stream_handler.handle = functools.partial(  # pyright: ignore[reportAttributeAccessIssue] - since Python 3.12 handle returns a filter's replacement record; typeshed says bool
                 hold.handle_with, stream_handler, original_handle
             )  # atomic wrapper
             self._handlers.append((stream_handler, hold, original_handle))
@@ -313,8 +307,10 @@ class _ConsoleDeferral:
         """Flush held records, then restore the console handlers exactly as they were."""
         conditions = self._conditions()
         for handler, hold, original_handle in self._handlers:
+            # The held records print with the hold released, so they count nothing.
             hold.release(handler, original_handle, conditions)
             handler.removeFilter(hold)
+            _own_emit.stop_listening_for_writes(handler, hold.prepare_written)
             handler.handle = original_handle  # pyright: ignore[reportAttributeAccessIssue] - restore original
 
 
