@@ -1,5 +1,6 @@
 import os
 import pathlib
+import pickle
 from collections.abc import Collection
 from difflib import get_close_matches
 from typing import ClassVar, override
@@ -288,6 +289,14 @@ class PivotDBWriteTimeoutError(PivotError):
 
 class ExecutionError(PivotError):
     """Raised when pipeline execution fails."""
+
+
+class UnsendableValueError(PivotError, pickle.PicklingError):
+    """Raised while the coordinator pickles a stage for its worker, before the stage runs, for an
+    object the stage reads from outside its own body that the worker cannot import as the same
+    object and whose own type cannot pickle it whole (``executor.core.Pickler``). Its message is
+    one line: the binding that holds the object, the object's own type and the fix, to make it
+    inside the stage's code. The pickle error that refused the object is its ``__cause__``."""
 
 
 class CacheError(PivotError):
