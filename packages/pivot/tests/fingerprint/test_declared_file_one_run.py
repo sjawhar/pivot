@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import gc
 import importlib.abc
 import importlib.machinery
@@ -12,7 +13,7 @@ import types
 import weakref
 import zipfile
 import zipimport
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, final, override
 
 import pytest
 import xxhash
@@ -375,6 +376,90 @@ def test_a_namespace_only_module_creation_filled_shows_no_earlier_run(
         return
     assert owner is not None
     assert (owner.executions, owner.completed) == (1, 1), owner
+
+
+@final
+class _EqualityFails:
+    """A namespace key that is no string: its hash equals `__cached__`'s, and its equality fails
+    the test, so a lookup of `__cached__` that compares the two keys runs it."""
+
+    def __init__(self) -> None:
+        self.compared = False
+
+    @override
+    def __hash__(self) -> int:
+        return hash("__cached__")
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        self.compared = True
+        raise AssertionError("reading a module namespace ran a key's equality")
+
+
+def test_run_evidence_runs_no_code_of_a_namespace_key(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key that is no exact string shows a run's writes, and reading it runs none of its code:
+    the module loads, the key's equality never runs, and the earlier run counts."""
+    helper = source_races.Route(same_stat_project, "reload_helper", "project")
+    helper.write(b"VALUE = 'loaded'\n")
+    module = types.ModuleType(helper.name)
+    key = _EqualityFails()
+    cast("dict[object, object]", vars(module))[key] = "planted"
+    monkeypatch.setitem(sys.modules, helper.name, module)
+
+    helper.execute(module)
+
+    assert not key.compared
+    assert module.VALUE == "loaded"
+    owner = loaded_source.snapshot().owners[id(module)]
+    assert (owner.executions, owner.completed) == (2, 2), owner
+
+
+@final
+class _CreationKeysAddedWhileRead:
+    """A profiler that adds the module creation keys a namespace lacks when the run rule starts
+    to read it, as another thread's write between two reads of the namespace would."""
+
+    def __init__(self, namespace: dict[str, Any]) -> None:
+        self.namespace = namespace
+        self.added = list[str]()
+
+    def __call__(self, frame: types.FrameType, event: str, _arg: object) -> None:
+        caller = frame.f_back
+        if (
+            event != "call"
+            or self.added
+            or caller is None
+            or caller.f_code.co_name != "_shows_a_run"
+            or caller.f_globals.get("__name__") != loaded_source.__name__
+        ):
+            return
+        for name in sorted(loaded_source._CREATION_KEYS - set(self.namespace)):
+            self.namespace[name] = list[str]() if name == "__path__" else None
+            self.added.append(name)
+
+
+def test_run_evidence_reads_one_view_of_a_namespace_another_write_changes(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A namespace that shows an earlier run still shows it when the creation keys it lacks are
+    added while the rule reads it: the rule reads the keys of one moment."""
+    helper = source_races.Route(same_stat_project, "reload_helper", "project")
+    helper.write(b"VALUE = 'loaded'\n")
+    module = types.ModuleType(helper.name)
+    namespace = vars(module)
+    exec("VALUE = 'earlier'", namespace)
+    assert {"__builtins__", "VALUE"} <= set(namespace)
+    monkeypatch.setitem(sys.modules, helper.name, module)
+    added = _CreationKeysAddedWhileRead(namespace)
+
+    source_races._profiled(added, functools.partial(helper.execute, module))
+
+    assert added.added == ["__cached__", "__path__"], added.added
+    assert namespace["VALUE"] == "loaded"
+    owner = loaded_source.snapshot().owners[id(module)]
+    assert (owner.executions, owner.completed) == (2, 2), owner
 
 
 @pytest.mark.parametrize("route", source_races.ROUTES)
