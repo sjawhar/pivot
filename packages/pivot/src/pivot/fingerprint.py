@@ -132,7 +132,11 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # which version 43 recorded by the package's name alone, records each submodule read so
 # (`submodule:<name>` entries, which a lock leaves out), and records which submodules each such
 # package holds (`us`), which a hit re-reads.
-_CACHE_SCHEMA_VERSION = 46
+# Version 47 (version 46 was never released) records the names of all of each walked function's
+# defaults, none included (`ds`), which a hit lists again, so an entry written before a function
+# gained or lost a default misses, also inside one `fingerprint_pass()`. The version keys each
+# cached AST hash too, so each is computed once more.
+_CACHE_SCHEMA_VERSION = 47
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -322,17 +326,22 @@ def render_code_owners(
 
 @dataclasses.dataclass(slots=True, frozen=True, eq=False)
 class _ExpectedDefaults:
-    """Defaults an attempt read from one function, checked by value or identity (`_defaults_hold`).
+    """Defaults an attempt read from one function, checked by value or identity, and the names of
+    all of them (`_defaults_hold`).
 
     The function is held weakly; `expected` maps each parameter to (comparison object, by identity).
     Exact builtin scalars compare by value. So does an independent source-literal snapshot, never
     the live container that can change in place. Every other default is the actual object the
     computation read, held strongly to prevent identity reuse after reassignment. It may be or
-    contain code, which then stays alive while the memo retains it.
+    contain code, which then stays alive while the memo retains it. `names` holds the name of each
+    default the function had when the attempt listed them (`_expect_default_names`), empty for none,
+    so a default added or removed is seen; None when the attempt never listed them, which no lookup
+    witnesses.
     """
 
     owner: weakref.ref[types.FunctionType]
     expected: dict[str, tuple[object, bool]]
+    names: frozenset[str] | None
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Self:
         # Copied registries call the same functions; their identity witnesses must keep the same
@@ -344,8 +353,9 @@ class _ExpectedDefaults:
 class SourceEvidence:
     """The source evidence of one attempt (`source_evidence`). The attempt fills its dicts in place
     and sets `invalid` once a stale child or a conflicting same-subject observation makes it
-    unusable. It also keeps what a memo of its result needs of each default argument it read
-    (`reusable`), which never makes the attempt itself unusable."""
+    unusable. It also keeps what a memo of its result needs of each default argument it read, and
+    of the names of each function's defaults it listed (`reusable`), which never makes the attempt
+    itself unusable."""
 
     revision: "source_types.Identity"
     records: "dict[str, source_provenance.SourceWitness]"
@@ -354,12 +364,14 @@ class SourceEvidence:
     files: dict[str, str | None]
     sources: dict[str, str]
     invalid: bool = False
-    # By the id of the plain function that holds the defaults (`_expect_default`).
+    # By the id of the plain function that holds the defaults (`_expect_default`,
+    # `_expect_default_names`).
     defaults: dict[int, _ExpectedDefaults] = dataclasses.field(
         default_factory=dict[int, _ExpectedDefaults]
     )
     # The attempt read a default that nothing a memo holds can witness: one under a name that is
-    # not an exact `str`, of an owner that is not a plain function or that died, or as two values.
+    # not an exact `str`, of an owner that is not a plain function or that died, or as two values;
+    # or it listed a function's defaults from a container that is not exact, or as two sets.
     unwitnessed_defaults: bool = False
 
     def current(self) -> bool:
@@ -375,8 +387,9 @@ class SourceEvidence:
         )
 
     def reusable(self) -> bool:
-        """Whether a memo of the attempt's result may be returned again: each default it read
-        still matches by value or identity (`_defaults_hold`), and its source is `current`.
+        """Whether a memo of the attempt's result may be returned again: each function whose
+        defaults it listed still has defaults of exactly those names, each default it read still
+        matches by value or identity (`_defaults_hold`), and its source is `current`.
         `until_current` asks only `current`, so a default that cannot be witnessed prevents memo
         reuse, not the computation that read it from returning."""
         return (
@@ -476,7 +489,7 @@ def _record_default(
     held = evidence.defaults.get(key)
     if held is None:
         evidence.defaults[key] = _ExpectedDefaults(
-            weakref.ref(owner), {parameter: (expected, identity)}
+            weakref.ref(owner), {parameter: (expected, identity)}, None
         )
         return
     if held.owner() is not owner:
@@ -495,25 +508,82 @@ def _record_default(
         evidence.unwitnessed_defaults = True
 
 
+def _expect_default_names(
+    owner: object, defaults: list[tuple[str, Any]] | None
+) -> frozenset[str] | None:
+    """Record the names of all the defaults of `owner`, which `_function_defaults` listed as
+    `defaults`, and return them: the empty set for none, so a memo also sees a first default
+    added (`_defaults_hold`). Where no memo can witness them, record that and return None: they
+    were not listed (None), `owner` is not a plain function or a method of one, or a defaults
+    container or a name is not exact. Only exact `str` names are hashed or retained."""
+    function = owner.__func__ if type(owner) is types.MethodType else owner
+    evidence = _active_evidence.get()
+    if (
+        defaults is None
+        or type(function) is not types.FunctionType
+        or not _exact_defaults_containers(function)
+        or any(type(name) is not str for name, _ in defaults)
+    ):
+        if evidence is not None:
+            evidence.unwitnessed_defaults = True
+        return None
+    names = frozenset(name for name, _ in defaults)
+    if evidence is not None:
+        _record_default_names(evidence, function, names)
+    return names
+
+
+def _record_default_names(
+    evidence: SourceEvidence, owner: types.FunctionType, names: frozenset[str]
+) -> None:
+    key = id(owner)
+    held = evidence.defaults.get(key)
+    if held is None:
+        evidence.defaults[key] = _ExpectedDefaults(weakref.ref(owner), {}, names)
+        return
+    if held.owner() is not owner:
+        # A dead function's id was reused within the attempt.
+        evidence.unwitnessed_defaults = True
+        return
+    if held.names is None:
+        evidence.defaults[key] = dataclasses.replace(held, names=names)
+    elif held.names != names:
+        # The attempt listed one function's defaults as two sets: no single set describes them.
+        evidence.unwitnessed_defaults = True
+
+
+def _exact_defaults_containers(function: types.FunctionType) -> bool:
+    """Whether `function`'s `__defaults__` and `__kwdefaults__` are each None or an exact `tuple`
+    and `dict`, so listing its defaults (`_function_defaults`) runs no code of a subclass."""
+    positional = function.__defaults__
+    if positional is not None and type(positional) is not tuple:
+        return False
+    keyword = function.__kwdefaults__
+    return keyword is None or type(keyword) is dict
+
+
 def _defaults_hold(expectation: _ExpectedDefaults) -> bool:
-    """Check one function's defaults without running code of their names, values or containers.
+    """Check one function's defaults without running code of their names, values or containers:
+    it still has defaults of exactly the names the attempt listed, and each default the attempt
+    read still matches.
 
     Index the actual defaults once for this lookup, not once per expected parameter. Only exact
     containers are enumerated, and only exact `str` names are hashed or compared.
     """
     owner = expectation.owner()
-    if owner is None:
+    if owner is None or expectation.names is None or not _exact_defaults_containers(owner):
         return False
-    positional = owner.__defaults__
-    if positional is not None and type(positional) is not tuple:
+    try:
+        defaults = _function_defaults(owner)
+    except ValueError:
+        # A `__defaults__` longer than the positional parameters, which the listing cannot pair:
+        # the walk that computes again refuses it as it would have.
         return False
-    keyword = owner.__kwdefaults__
-    if keyword is not None and type(keyword) is not dict:
-        return False
-    defaults = _function_defaults(owner)
     if any(type(parameter) is not str for parameter, _ in defaults):
         return False
     actual = dict(defaults)
+    if actual.keys() != expectation.names:
+        return False
     for parameter, (expected, identity) in expectation.expected.items():
         if parameter not in actual:
             return False
@@ -566,6 +636,8 @@ def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
             if owner is None:
                 outer.unwitnessed_defaults = True
                 continue
+            if expectation.names is not None:
+                _record_default_names(outer, owner, expectation.names)
             for parameter, (expected, identity) in expectation.expected.items():
                 _record_default(outer, owner, parameter, expected, identity)
     if (sources := _active_source_map.get()) is not None:
@@ -1349,6 +1421,23 @@ def _default_token(owner: Callable[..., Any], parameter: str, value: Any) -> str
     return _value_token(value)
 
 
+def _default_names_token(owner: Any) -> str:
+    """The token of a `ds` read: the sorted names of all of `owner`'s defaults, listed once as the
+    walk lists them (`_process_default_values`) and as the `d:` step reads them (`_read_step`),
+    and recorded for a memo (`_expect_default_names`), which leaves a defaults container that is
+    not exact unwitnessed. It is `unlisted` where the names cannot be listed or one is not an
+    exact `str`, and it raises nothing the `d:` step does not catch."""
+    function = owner.__func__ if type(owner) is types.MethodType else owner
+    defaults: list[tuple[str, Any]] | None = None
+    if type(function) is types.FunctionType:
+        with contextlib.suppress(AttributeError, KeyError, IndexError, ValueError, TypeError):
+            defaults = _function_defaults(function)
+    _expect_default_names(function, defaults)
+    if defaults is None or any(type(name) is not str for name, _ in defaults):
+        return "unlisted"
+    return json.dumps(sorted(name for name, _ in defaults))
+
+
 def _is_formed_default(value: Any) -> bool:
     """Whether a default argument is recorded by its form (`_process_default_values`): a
     `StageParams` instance, or an instance of a user subclass of a scalar type (a `str` subclass,
@@ -1392,8 +1481,9 @@ def _type_of(value: Any) -> type[Any]:
 # body imports, `lc` the native settings of a C cache wrapper, `hc:INDEX` a class in type hints,
 # `fc:INDEX` a class in a model's field annotations, `lm:NAME` a loader class's `load`, `save` or
 # `empty`, `lr:REF` a member those reach, `cfg:NAME` a loader's config field, `sd:NAME` a model's
-# field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints` and
-# `schema` read the visited object itself.
+# field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints`,
+# `schema` and `ds`, the names of all of a function's defaults (`_default_names_token`), read the
+# visited object itself.
 #
 # Value steps, from a value to an object inside it (`_form`): `pf`, `pa:INDEX` and `pk:KEY` a
 # partial's parts, `i:INDEX` a list's, tuple's or deque's item, `s:RANK` a set's member by its
@@ -1578,6 +1668,8 @@ def _read_token(owner: Any, step: str) -> str:
             return "absent"
         field_classes = "|".join(_value_token(cls) for cls in _model_field_classes(owner))
         return f"{_schema_hash(owner)}|{field_classes}"
+    if step == "ds":
+        return _default_names_token(owner)
     if step.startswith("fd:"):
         return _dataclass_field_token(owner, step.partition(":")[2])
     value = _read_step(owner, step)
@@ -4654,8 +4746,13 @@ def _process_default_values(func: Callable[..., Any]) -> None:
     so a changed list, dict or set default reruns its stage instead of being refused as a
     non-scalar capture. Any other value is treated like a captured module value. Each decision is
     also what a memo of the stage's fingerprint checks the default against (`_expect_default`).
+    The names of all the defaults, none included, are recorded first (`_expect_default_names`,
+    the `ds` read), so a memo and a cache hit also see a default added, a first one included, or
+    removed.
     """
     defaults = _function_defaults(func)
+    _expect_default_names(func, defaults)
+    _record_read(func, "ds")
     if not defaults:
         return
     from pivot import compose

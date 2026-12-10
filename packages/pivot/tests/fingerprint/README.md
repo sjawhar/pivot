@@ -22,15 +22,22 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_literal_defaults.py`** - Literal default arguments: a default whose live value no longer equals its literal with the same types (assigned after load, or mutated by its own function) is recorded by value; one that still equals it records nothing
 - **`test_registry_default_values.py`** - A retained pipeline's fingerprint memo checks only the
   defaults the computation read, including reached helpers, loader methods and successful
-  persistent manifest-cache hits. Exact scalars compare by type and value; a default equal to
-  its source literal when memoized compares with an independent literal snapshot; every other
-  valid default compares by identity, keeping the memo until reassignment. A second in-place
-  change to an already form-recorded object is an accepted retained-`Pipeline` limit. The check
-  enumerates and indexes each function's defaults once, requires exact `str` parameter names
-  and exact defaults containers, and runs no code of their names, values or containers.
-  Identity expectations retain the actual objects, which can themselves hold code, for the
-  memo's lifetime; function ownership remains weak. Other captured module or closure state is
-  not checked.
+  persistent manifest-cache hits, and the names of all the defaults of each function it listed,
+  the empty set included. A first default that a required positional or keyword-only parameter
+  gains, alone or beside an unchanged default, computes again from a walked memo, from a
+  persistent hit inside one `fingerprint_pass()` (whose stored entry is refused too) and from
+  the memo `Pipeline.include` copied; so does each step of removing a default and restoring it.
+  A stored row of the unreleased schema 46, which lists no default names, misses after the bump
+  to 47. Exact scalars compare by type and value; a default equal to its source literal when
+  memoized compares with an independent literal snapshot; every other valid default compares by
+  identity, keeping the memo until reassignment. A second in-place change to an already
+  form-recorded object is an accepted retained-`Pipeline` limit. The check enumerates and indexes
+  each function's defaults once, requires exact `str` parameter names and exact defaults
+  containers, and runs no code of their names, values or containers. A `@no_fingerprint` stage
+  reads no default, so it keeps its memo when it or its helper gains a default, also through a
+  defaults container whose methods run code. Identity expectations retain the actual objects,
+  which can themselves hold code, for the memo's lifetime; function ownership remains weak.
+  Other captured module or closure state is not checked.
 - **`test_fingerprint_gaps.py`** - CLI regressions for callable class members, dynamic-import spellings, and body imports
 - **`test_no_fingerprint.py`** - Worker skip/re-run behavior for `@no_fingerprint()` stages (file-level hashing)
 - **`test_fingerprint_properties.py`** - Hypothesis properties over generated stage bodies: fresh-process determinism, formatting insensitivity, one-token sensitivity, and `params.yaml` overrides vs. the run-cache key
@@ -128,6 +135,8 @@ This document exhaustively catalogs what code changes are and are not detected b
 | An unchanged literal default, or the same formed-default object, in a retained pipeline: source-bounded literal comparison or identity keeps the memo; assigning another formed-default object computes once more, without retry | 🚫 (memo kept until reassignment) | `test_registry_default_values.py::test_registered_manifest_reuses_formed_helper_default_until_reassigned`, `::test_registered_manifest_reuses_unchanged_reached_helper_defaults` |
 | A default changes to a subclass value or container that the memo cannot match safely, or uses a non-exact-`str` keyword name: recomputed once, with no code of a default, name or defaults container run by the check | ✅ (computed again) | `test_registry_default_values.py::test_registered_manifest_checks_defaults_without_running_their_code`, `::test_registered_manifest_does_not_match_a_retained_keyword_name_by_its_hook` |
 | An already form-recorded default changes in place again while a library caller retains one `Pipeline`: identity keeps the memo although an uncached walk sees the change, alongside the existing limit for other changed module or closure state | ❌ (accepted retained-pipeline limit) | `test_registry_default_values.py::test_registered_manifest_changes_when_reached_helper_literal_default_mutates_in_place` |
+| A required parameter of a reached helper gains its first default (positional or keyword-only, alone or beside an unchanged default), or a default is removed and then restored, while a retained pipeline holds its memo: a walked memo, a memo from a persistent manifest-cache hit inside one `fingerprint_pass()` that keeps the helper's identity token, or the memo `Pipeline.include` copied | ✅ (computed again, once; after a persistent hit its stored entry is refused too) | `test_registry_default_values.py::test_registered_manifest_detects_changed_default_sets`, `::test_registered_manifest_rechecks_removed_and_restored_defaults`, `::test_included_pipeline_rechecks_the_default_set_of_its_copied_memo` |
+| A manifest-cache entry of the unreleased schema 46, which lists no default names, looked up inside one `fingerprint_pass()` after a reached helper gains a default | ✅ (a miss: schema 47 keys every entry anew; computed once) | `test_registry_default_values.py::test_manifest_cache_without_default_set_evidence_is_a_miss` |
 | Local variable rename           | ✅        | `test_change_detection.py::test_variable_rename_causes_miss`          |
 | Parameter name change           | ✅        | `test_fingerprint.py::test_different_variable_names_different_hash`   |
 | Type annotation change          | ✅        | `test_change_detection.py::test_type_annotation_change_causes_miss`   |
@@ -590,6 +599,7 @@ The coordinator sends original absolute declared spellings as transient `WorkerS
 | Missing `code_deps` file raises error          | ✅        | `test_no_fingerprint.py::test_no_fingerprint_missing_code_deps_file`            |
 | Mixed pipeline (AST + no_fingerprint)          | ✅        | `test_no_fingerprint.py::test_no_fingerprint_mixed_pipeline`                    |
 | Skip on unchanged (second run)                 | ✅        | `test_no_fingerprint.py::test_no_fingerprint_stage_skips_when_unchanged`        |
+| A default added to the stage or to a helper it calls, also as a `__defaults__` or `__kwdefaults__` subclass whose methods run code, while a retained pipeline holds the stage's memo | 🚫 (memo kept, equal to an uncached file-hash fingerprint: the stage reads no default and the memo check runs no code of one) | `test_registry_default_values.py::test_file_hash_stage_keeps_its_memo_and_reads_no_defaults` |
 | The project's module in a package it shares with an installed library, read through the package's name in the stage's own code, a lambda in it, a closure cell (also beside a cell its factory left empty) or a deeper shared namespace package | ✅ (the stage runs in the worker: a scan of its code finds the module, which the coordinator sends with the stage) | `test_installed_distributions_namespace_worker.py::test_a_no_fingerprint_stage_reads_the_projects_part_only_where_its_worker_binds_it` (`own-code`), `test_worker_imports.py::test_the_scan_of_a_no_fingerprint_stage_finds_what_its_own_code_reads_through_a_package` (`own-code`, `lambda`, `as-a-lambda`, `closure-cell`, `empty-cell`, `deeper-chain`) |
 | Such a module read so only by a helper module in a `PYTHONPATH` entry that the stage calls and that imports the module itself | ✅ (the scan does not read the helper, but the worker's import of the helper imports the module) | `test_installed_distributions_namespace_worker.py::test_a_no_fingerprint_stage_reads_the_projects_part_only_where_its_worker_binds_it` (`helper-importing-it-by-name`) |
 | Such a module read so only by a helper module under the project root, or only by a helper module in a `PYTHONPATH` entry that imports the package alone (`import company`) | ❌ (stated limit, as in 0.10.4: the scan does not read the helper, nothing in the worker binds the module, and the stage fails there with `AttributeError`) | `test_installed_distributions_namespace_worker.py::test_a_no_fingerprint_stage_reads_the_projects_part_only_where_its_worker_binds_it` (`limit-helper-under-the-root`, `limit-helper-importing-the-package-alone`), `test_worker_imports.py::test_the_scan_of_a_no_fingerprint_stage_finds_what_its_own_code_reads_through_a_package` (`helper-not-read`) |

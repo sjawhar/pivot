@@ -336,9 +336,10 @@ class StageRegistry:
         self._cached_dag = None
 
     def ensure_fingerprint(self, stage_name: str) -> dict[str, str]:
-        """Ensure a stage fingerprint is computed and cached. Reuse requires current source and
-        each default argument still matching its recorded value, source literal or identity
-        (`fingerprint.SourceEvidence.reusable`)."""
+        """Ensure a stage fingerprint is computed and cached. Reuse requires current source, each
+        function whose defaults the computation listed still having defaults of exactly the same
+        names, none included, and each default argument still matching its recorded value, source
+        literal or identity (`fingerprint.SourceEvidence.reusable`)."""
         info = self._stages[stage_name]
         if info["fingerprint"] is None or (
             "source_evidence" in info and not info["source_evidence"].reusable()
