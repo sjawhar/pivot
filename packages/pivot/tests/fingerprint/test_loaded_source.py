@@ -500,6 +500,41 @@ def test_a_module_imported_before_the_recorder_is_recorded_from_its_unchanged_fi
     assert '"v1"' in loaded_source.getsource(module.value)
 
 
+def test_an_unchanged_preloaded_file_does_not_authorize_a_function_compiled_from_other_text(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A function compiled from other text, under the module's file name and first line and with
+    the module's namespace as its globals, is not code of the module's unchanged file: recording
+    that file keeps the module's own function readable, and the other function is unreadable,
+    never described by the file's definition."""
+    path = tmp_path / "preloaded.py"
+    data = b'def value():\n    return "v1"\n'
+    path.write_bytes(data)
+    module = _import_before_recorder(path, monkeypatch)
+    namespace = vars(module)
+    original = module.value
+    exec(compile('def value():\n    return "other"\n', str(path), "exec"), namespace)
+    other = module.value
+    assert other.__code__.co_filename == original.__code__.co_filename
+    assert other.__code__.co_firstlineno == original.__code__.co_firstlineno
+    assert other.__globals__ is original.__globals__ is namespace
+    namespace["value"] = original
+    namespace["other"] = other
+    _started_now(monkeypatch)
+
+    loaded_source.record_unseen_modules()
+    path.write_text('def value():\n    return "v2, edited"\n')
+
+    assert loaded_source.digests()[module.__name__] == _text(path, data)
+    assert '"v1"' in loaded_source.getsource(original)
+    assert not skip.unreadable_source_modules(fingerprint.get_stage_fingerprint(original))
+    assert other() == "other"
+    with pytest.raises(OSError):
+        loaded_source.getsource(other)
+    manifest = fingerprint.get_stage_fingerprint(other)
+    assert skip.unreadable_source_modules(manifest) == {module.__name__}, manifest
+
+
 def test_a_module_whose_file_changed_since_the_process_started_is_unreadable(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

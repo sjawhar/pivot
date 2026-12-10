@@ -233,6 +233,81 @@ def test_row23_file_hash_counts_an_unverified_run_before_the_first_recorder(
     source_races.row23_assert_unreadable(found, helper, same_stat_project)
 
 
+_DELETES_BUILTINS = b"VALUE = 'old'\ndel __builtins__\n"
+
+
+def _scalar_pipeline(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, helper: source_races.Route
+) -> compose.Pipeline:
+    """A stage that declares the helper's file and returns the `VALUE` it imported; the stage
+    module keeps the value, not the helper module object, so that object can retire."""
+    declared = str(helper.path.relative_to(root))
+    source = (
+        b"import pivot\nfrom reload_helper import VALUE\n\n\n"
+        + f"@pivot.no_fingerprint(code_deps=[{declared!r}])\n".encode()
+        + b"def stage() -> str:\n    return VALUE\n"
+        + b"\n\nwith pivot.Pipeline('row23') as pipeline:\n    pivot.stage(stage)()\n"
+    )
+    stage = source_races.load_stage(root, monkeypatch, source)
+    return cast("compose.Pipeline", stage.__globals__["pipeline"])
+
+
+@pytest.mark.parametrize("route", source_races.ROUTES)
+@pytest.mark.parametrize(
+    ("judge", "judged"),
+    [
+        pytest.param(loaded_source.digests, False, id="unjudged"),
+        pytest.param(loaded_source.record_unseen_modules, True, id="judged-unreadable"),
+    ],
+)
+def test_row23_file_hash_counts_a_first_run_that_deleted_its_builtins(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    judge: collections.abc.Callable[[], object],
+    judged: bool,
+) -> None:
+    """A module body can delete the `__builtins__` key that `exec` added. That run still happened,
+    so the recorded run after it is the module object's second, and the value the first run left
+    keeps the declared file unreadable, also after the module object retires."""
+    first_run = source_races.Route(same_stat_project, "reload_helper", "project")
+    first_run.write(_DELETES_BUILTINS)
+    loader = importlib.machinery.SourceFileLoader(first_run.name, str(first_run.path))
+    monkeypatch.setitem(sys.modules, first_run.name, types.ModuleType(first_run.name))
+    module = source_races.import_with(first_run.name, loader, str(first_run.path))
+    assert type(module.__loader__) is importlib.machinery.SourceFileLoader
+    assert module.VALUE == "old"
+    assert "__builtins__" not in vars(module)
+    judge()
+    assert (first_run.name in loaded_source.digests()) is judged
+    assert loaded_source.digest(str(first_run.path)) is None
+    helper = source_races.Route(same_stat_project, first_run.name, route)
+    pipeline = _scalar_pipeline(same_stat_project, monkeypatch, helper)
+    info = pipeline.get_stage("row23/stage")
+
+    second_source = b'def replacement() -> str:\n    return "new"\n'
+    helper.write(second_source)
+    helper.execute(module)
+
+    assert sys.modules[helper.name] is module
+    assert module.VALUE == info["func"]() == "old"
+    assert loaded_source.digests()[helper.name] == source_races.text(helper.path, second_source)
+    kept = pipeline.ensure_fingerprint(info["name"])
+    source_races.row23_assert_unreadable(kept, helper, same_stat_project)
+
+    retired = weakref.ref(module)
+    sys.modules.pop(helper.name)
+    del module
+    for _ in range(3):
+        gc.collect()
+        loaded_source.prune()
+    assert retired() is None, "the helper object must die, not merely leave sys.modules"
+    assert loaded_source.file_record(str(helper.path)) is None
+    assert info["func"]() == "old"
+    uncached = api.stage_fingerprint(info["name"], info, use_manifest_cache=False).manifest
+    source_races.row23_assert_unreadable(uncached, helper, same_stat_project)
+
+
 @pytest.mark.parametrize("route", source_races.ROUTES)
 def test_row23_file_hash_of_a_native_transpose_loop_finishes_and_is_reusable(
     same_stat_project: pathlib.Path, route: str
