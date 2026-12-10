@@ -1163,6 +1163,29 @@ with Pipeline("t") as pipeline:
 """
 
 
+# Pipeline p, whose stage p/tree writes the directory output data/p/tree/, holding run.sh alone,
+# with ``_TOOL_TEXT`` and mode 0755: the listing of the tracked directory data/raw/tools
+_TREE_PIPELINE = f"""\
+import pathlib
+import tempfile
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def tree() -> Annotated[dict[str, pathlib.Path], directory]:
+    run = pathlib.Path(tempfile.mkdtemp()) / "run.sh"
+    run.write_text({_TOOL_TEXT!r})
+    run.chmod(0o755)
+    return {{"run.sh": run}}
+
+
+with Pipeline("p") as pipeline:
+    tree()
+"""
+
+
 class _MissingTracked(NamedTuple):
     """A project whose tracked path, which t/run reads, is missing: its root, the home its
     commands run with, the tracked path, and the file in it that needs its owner execute bit,
@@ -1175,7 +1198,7 @@ class _MissingTracked(NamedTuple):
 
 
 def _missing_tracked(
-    tmp_path: pathlib.Path, kind: str, object_bit: bool, order: str
+    tmp_path: pathlib.Path, kind: str, object_bit: bool, order: str, *, whole_tree: bool = False
 ) -> _MissingTracked:
     """The project of ``_reader_pipeline`` whose t/run reads a tracked path: the file
     data/raw/notes.sh (``kind`` ``file``), or the directory data/raw/tools holding run.sh
@@ -1184,7 +1207,14 @@ def _missing_tracked(
     ``object_bit`` False, data/raw/same.sh, of the same bytes and mode 0644, is tracked first,
     so the cache object of those bytes is published without the owner execute bit and keeps it;
     with True, the object is published executable. `pivot track` runs under the default
-    checkout mode order; then the tracked path is removed and the order set to ``order``."""
+    checkout mode order; then the tracked path is removed and the order set to ``order``.
+
+    With ``whole_tree`` (``kind`` ``member``), the cache then gets the whole tree of
+    data/raw/tools, which only a stage's commit publishes (`pivot track` publishes none): p/tree
+    of ``_TREE_PIPELINE``, run in place of pipeline t under a symlink-first checkout mode order,
+    writes a directory of the same listing, and its commit makes the tree's run.sh a private
+    executable copy of the object, which keeps its mode. Pipeline t is then put back, and the
+    link to the tree that the commit left at p/tree's output is removed, the tree kept."""
     name = "notes.sh" if kind == "file" else "tools"
     root, home, _ = _local_project(tmp_path, _reader_pipeline(name), {})
     tracked = pathlib.Path("data/raw") / name
@@ -1214,6 +1244,28 @@ def _missing_tracked(
     assert (isexec, _owner_exec(cache_object)) == (True, object_bit), (
         f"{needs_bit}'s recorded isexec, and the owner execute bit of its object {cache_object}"
     )
+    if whole_tree:
+        pipeline = root / "pipeline.py"
+        reader = pipeline.read_text()
+        pipeline.write_text(_TREE_PIPELINE)
+        helpers.ok(
+            helpers.run_pivot(
+                root, home, "config", "set", "cache.checkout_mode", "symlink,hardlink,copy"
+            )
+        )
+        helpers.ok(helpers.run_pivot(root, home, "repro"))
+        pipeline.write_text(reader)
+        tree = cache.tree_path(cache_dir, record["hash"])
+        made = root / "data" / "p" / "tree"
+        assert made.is_symlink() and made.resolve() == tree.resolve(), (
+            f"p/tree's commit did not link {made} to the tree {tree}"
+        )
+        member = tree / "run.sh"
+        assert _owner_exec(member) and not member.samefile(cache_object), (
+            f"{member} is not a private executable copy of {cache_object}"
+        )
+        assert not _owner_exec(cache_object), f"p/tree's commit gave {cache_object} the bit"
+        made.unlink()
 
     cache.remove_output(root / tracked)
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", order))
@@ -1304,4 +1356,39 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_gives_the_file_its_bit(
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
     _assert_nothing_left_out(dry_run, ran)
+    assert _owner_exec(case.root / case.needs_bit), "the restored file lacks its bit"
+
+
+def test_a_leave_out_dry_run_predicts_the_restore_that_links_the_whole_tree(
+    tmp_path: pathlib.Path,
+) -> None:
+    """t/run reads the missing tracked directory data/raw/tools, whose member run.sh needs its
+    owner execute bit. The cache object of run.sh's bytes, published first for another file
+    without the bit, lacks it, and the cache holds the whole tree of data/raw/tools, which a
+    stage's commit under a symlink-first checkout mode order published: the tree's run.sh is a
+    private executable copy of that object. Under ``symlink`` alone the restore links that tree
+    as it is and links no file to the object. The leave-out dry run exits 0, predicting that
+    t/run would run, and leaves the path absent; the leave-out run exits 0, runs t/run, and
+    leaves data/raw/tools a symlink to the tree, whose run.sh has its owner execute bit.
+    Neither prints a `Skipping:` line or a `Cannot restore` warning."""
+    case = _missing_tracked(tmp_path, "member", False, "symlink", whole_tree=True)
+
+    dry_run, ran = _dry_run_and_run(case)
+
+    dry_out = dry_run.stdout + dry_run.stderr
+    run_out = ran.stdout + ran.stderr
+    assert dry_run.returncode == 0, dry_out
+    assert json.loads(dry_run.stdout) == {
+        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+    }, dry_out
+    assert ran.returncode == 0, run_out
+    assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
+    _assert_nothing_left_out(dry_run, ran)
+    record = track.read_pvt_file(track.get_pvt_path(case.root / case.tracked))
+    assert record is not None, f"the run removed the .pvt of {case.tracked}"
+    tree = cache.tree_path(case.root / ".pivot" / "cache" / "files", record["hash"])
+    restored = case.root / case.tracked
+    assert restored.is_symlink() and restored.resolve() == tree.resolve(), (
+        f"the run did not link {case.tracked} to its whole tree {tree}"
+    )
     assert _owner_exec(case.root / case.needs_bit), "the restored file lacks its bit"

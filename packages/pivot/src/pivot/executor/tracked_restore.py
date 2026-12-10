@@ -202,9 +202,11 @@ def check_tracked(
     the one its record holds refuses at that file, even where the user cannot read it, and no
     later object is opened. A file's restore first makes the directory that holds the path, and
     a directory's restore stages the directory beside the path before it checks its first file
-    out. Where either cannot write there it fails first (``_write_failure``). A file whose
-    directory exists links before it writes there. ``_check_linking`` reads in that order. A
-    whole tree linked as it is gives each file the bit of the tree's own file and refuses nothing.
+    out. Where either cannot write there it fails first (``_write_failure``). The restore of a
+    file whose directory exists refuses a collision before it creates the staged link there,
+    its first write in that directory, so ``_check_linking`` checks the collision before that
+    write. A whole tree linked as it is gives each file the bit of the tree's own file (a
+    private copy where its object's bit differs) and refuses nothing.
 
     With ``links_refused`` (``naming.register_refuses_links``: the run's registration refuses
     links into the cache), the restore checks every object out as ``cache.refused_link_modes``
@@ -285,8 +287,12 @@ def _check_linking(path: pathlib.Path, source: _Source, cache_dir: pathlib.Path)
     A file's restore makes the directory that holds the path before it checks its object out;
     a directory's restore stages the directory beside the path before it checks its first
     file out. Each fails first where it cannot write there (``_write_failure``). A file whose
-    directory exists links at the path before it writes there, so only a restore whose object
-    neither collides nor fails to open reaches that write check.
+    directory exists is refused at a collision before its restore creates the staged link
+    there, the first write it makes in that directory, so that write is checked after the
+    collision. The restore opens the object through the link once it is made
+    (``cache._fstat_staged``), and this opens it before that write check: where the open and
+    the write would both fail, the prediction and the run both fail with a warning, but the two
+    warnings may name different errors.
 
     Raises:
         CacheModeCollisionError: The restore reaches a file whose object's bit collides.
