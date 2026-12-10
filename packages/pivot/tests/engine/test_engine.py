@@ -150,8 +150,8 @@ def _helper_prepare_coordinator_skip(
             LockData(
                 code_manifest=pipeline.ensure_fingerprint(stage_name),
                 params=params,
-                dep_hashes={dep.identity: FileHash(hash=dep_hash)},
-                output_hashes={out.identity: FileHash(hash=output_hash)},
+                dep_hashes={dep.identity: FileHash(hash=dep_hash, isexec=False)},
+                output_hashes={out.identity: FileHash(hash=output_hash, isexec=False)},
             )
         )
         if record_generations:

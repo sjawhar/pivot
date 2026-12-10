@@ -31,8 +31,14 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   digest, the atomic download, and a row's size limit, version and body read
   (`keys.MAX_ROW_BYTES`, `keys.RowVersion`, `keys.read_row_body`) in `keys.py`; the existence
   strategy, which object names are cache objects, and a failed transfer as
-  `TransferResult(success=False)` in `batch.py`. A check on one object belongs in the backend's
-  per-object coroutine.
+  `TransferResult(success=False)` in `batch.py`. The question which objects a remote lacks
+  lives once too, in `batch.absent`. A check on one object belongs in the backend's per-object
+  coroutine.
+- No push skips an object because the `remote:` index lists it: the plain transfer
+  (`sync._plan_push`, for `push_dry_run` too) and a row push ask the remote through
+  `batch.absent`. The index is a hint that plain `status` and `repro` read
+  (`reads.unavailable`); a push (`sync._push_objects`) and `status --remote`
+  (`sync.compare_status`) correct it.
 - Never write a run-cache row unconditionally
   ([How a push writes a row](../../../../../docs/guides/remote-storage.md#how-a-push-writes-a-row)).
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its

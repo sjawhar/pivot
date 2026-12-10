@@ -44,7 +44,7 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
             code_manifest={"self:_helper_cut": "0123456789abcdef"},
             params={},
             dep_hashes={},
-            output_hashes={identity: {"hash": "fedcba9876543210"}},
+            output_hashes={identity: {"hash": "fedcba9876543210", "isexec": False}},
             output_paths={identity: "data/p/_helper_cut@a.yaml"},
             instance_of="p/_helper_cut",
         )
@@ -58,7 +58,7 @@ def test_an_unexpanded_instances_files_are_not_orphans(set_project_root: pathlib
             code_manifest={"self:_helper_cut": "0123456789abcdef"},
             params={},
             dep_hashes={},
-            output_hashes={other: {"hash": "fedcba9876543210"}},
+            output_hashes={other: {"hash": "fedcba9876543210", "isexec": False}},
             output_paths={other: "data/p/_helper_cut@c.yaml"},
             instance_of="p/_helper_other",
         )
@@ -88,7 +88,7 @@ def test_an_unexpanded_instances_unreadable_lock_is_no_orphan(
             code_manifest={"self:_helper_cut": "0123456789abcdef"},
             params={},
             dep_hashes={},
-            output_hashes={identity: {"hash": "fedcba9876543210"}},
+            output_hashes={identity: {"hash": "fedcba9876543210", "isexec": False}},
             output_paths={identity: "data/p/_helper_cut@d.yaml"},
             instance_of="p/_helper_other",
         )

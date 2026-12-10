@@ -3,15 +3,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import fcntl
 import functools
 import os
 import pathlib
+import random
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import anyio
 import anyio.abc
@@ -19,7 +21,8 @@ import pytest
 from anyio.abc import SocketAttribute
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
+    from types import ModuleType
 
 import pivot_tui.unix_socket
 from pivot import unix_socket
@@ -259,10 +262,7 @@ async def _helper_end_a_waiting_receive(
 async def _helper_end_a_blocked_send(
     client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
 ) -> None:
-    raw = client.extra(anyio.abc.SocketAttribute.raw_socket)
-    raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-    task = asyncio.create_task(client.send(b"x" * (1024 * 1024)))
-    await anyio.wait_all_tasks_blocked()
+    task = await _helper_blocked_send(_STREAM, client)
     assert not task.done(), "the send must be blocked on the full socket buffer"
     unix_socket.end_waits(client)
     with pytest.raises(anyio.BrokenResourceError) as failure:
@@ -546,3 +546,311 @@ async def test_wait_for_connection_ends_on_a_connection_or_on_its_wake(
             await asyncio.sleep(0)
             assert not loop.remove_reader(fd), "wait_for_connection left a reader on the listener"
     assert waits.reports == [], waits.reports
+
+
+_COPIES = [
+    pytest.param(unix_socket, id="pivot"),
+    pytest.param(pivot_tui.unix_socket, id="pivot-tui"),
+]
+# Far more than a 4096-byte send buffer holds, so a send of it waits until the peer reads. Its bytes
+# do not repeat, so a send that restarts from its first byte after a partial send delivers others.
+_BLOCKING_PAYLOAD = random.Random(0).randbytes(1 << 20)
+
+
+class _Transport(TypedDict):
+    receive: Callable[[anyio.abc.SocketStream, int], Coroutine[Any, Any, bytes]]
+    send: Callable[[anyio.abc.SocketStream, bytes], Coroutine[Any, Any, None]]
+    aclose: Callable[[anyio.abc.SocketStream], Coroutine[Any, Any, None]]
+
+
+async def _helper_stream_receive(stream: anyio.abc.SocketStream, max_bytes: int) -> bytes:
+    return await stream.receive(max_bytes)
+
+
+async def _helper_stream_send(stream: anyio.abc.SocketStream, data: bytes) -> None:
+    await stream.send(data)
+
+
+async def _helper_stream_aclose(stream: anyio.abc.SocketStream) -> None:
+    await stream.aclose()
+
+
+_STREAM = _Transport(
+    receive=_helper_stream_receive, send=_helper_stream_send, aclose=_helper_stream_aclose
+)
+
+
+def _helper_transport(module: ModuleType) -> _Transport:
+    return _Transport(receive=module.receive, send=module.send, aclose=module.aclose)
+
+
+_TRANSPORTS = [
+    pytest.param(_STREAM, id="stream"),
+    pytest.param(_helper_transport(unix_socket), id="helper-pivot"),
+    pytest.param(_helper_transport(pivot_tui.unix_socket), id="helper-pivot-tui"),
+]
+
+
+def _helper_raw(stream: anyio.abc.SocketStream) -> socket.socket:
+    return stream.extra(anyio.abc.SocketAttribute.raw_socket)
+
+
+def _helper_queued(stream: anyio.abc.SocketStream) -> bytes:
+    """Return the bytes queued for ``stream`` to read, leaving them queued."""
+    with contextlib.suppress(BlockingIOError):
+        return _helper_raw(stream).recv(65536, socket.MSG_PEEK)
+    return b""
+
+
+type _Failure = tuple[type[BaseException], type[BaseException] | None, int | None]
+
+
+async def _helper_failure(call: Awaitable[object]) -> _Failure:
+    """Await a call that must fail; return its error's type, its cause's type and errno."""
+    with pytest.raises(
+        (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError)
+    ) as failure:
+        await call
+    cause = failure.value.__cause__
+    return (
+        type(failure.value),
+        None if cause is None else type(cause),
+        cause.errno if isinstance(cause, OSError) else None,
+    )
+
+
+async def _helper_blocked_receive(
+    transport: _Transport, stream: anyio.abc.SocketStream
+) -> asyncio.Task[bytes]:
+    task = asyncio.create_task(transport["receive"](stream, 65536))
+    await anyio.wait_all_tasks_blocked()
+    return task
+
+
+async def _helper_blocked_send(
+    transport: _Transport, stream: anyio.abc.SocketStream
+) -> asyncio.Task[None]:
+    _helper_raw(stream).setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    task = asyncio.create_task(transport["send"](stream, _BLOCKING_PAYLOAD))
+    await anyio.wait_all_tasks_blocked()
+    return task
+
+
+async def _helper_after_a_delivered_cancel(call: Callable[[], Awaitable[object]]) -> object:
+    """Make ``call`` in a task whose cancel is already delivered."""
+    task = asyncio.current_task()
+    assert task is not None, "the call must run in a task"
+    task.cancel()
+    return await call()
+
+
+async def _helper_receive_queued(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    assert _helper_raw(peer).send(b"abcdef") == 6, "queue the whole test data in this turn"
+    return await transport["receive"](client, 4), await transport["receive"](client, 4)
+
+
+async def _helper_receive_after_the_peer_closed(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    await peer.aclose()
+    return await _helper_failure(transport["receive"](client, 65536))
+
+
+async def _helper_receive_then_end_waits(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    task = await _helper_blocked_receive(transport, client)
+    assert not task.done(), "the receive must wait on the empty socket"
+    reply = b'{"id": 1}\n'
+    assert _helper_raw(peer).send(reply) == len(reply), "queue the whole test reply in this turn"
+    unix_socket.end_waits(client)
+    return await task, await _helper_failure(transport["receive"](client, 65536))
+
+
+async def _helper_receive_after_a_reset(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    assert _helper_raw(client).send(b"unread") == 6, "queue the whole test data in this turn"
+    await peer.aclose()
+    return await _helper_failure(transport["receive"](client, 65536))
+
+
+async def _helper_receive_after_the_close(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    await transport["aclose"](client)
+    return await _helper_failure(transport["receive"](client, 65536))
+
+
+async def _helper_send_after_the_close(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    await transport["aclose"](client)
+    return await _helper_failure(transport["send"](client, b"late"))
+
+
+async def _helper_send_that_fits(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    return await transport["send"](client, b"request"), _helper_raw(peer).recv(65536)
+
+
+async def _helper_send_then_drain(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    task = await _helper_blocked_send(transport, client)
+    assert not task.done(), "the send must wait on the full socket buffer"
+    received = bytearray()
+    while len(received) < len(_BLOCKING_PAYLOAD):
+        received += await peer.receive()
+    return await task, bytes(received) == _BLOCKING_PAYLOAD
+
+
+async def _helper_send_then_end_waits(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    task = await _helper_blocked_send(transport, client)
+    assert not task.done(), "the send must wait on the full socket buffer"
+    unix_socket.end_waits(client)
+    return await _helper_failure(task)
+
+
+async def _helper_send_after_end_waits(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    unix_socket.end_waits(client)
+    return await _helper_failure(transport["send"](client, b"later"))
+
+
+async def _helper_receive_with_a_cancel_delivered(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    assert _helper_raw(peer).send(b"queued") == 6, "queue the whole test data in this turn"
+    receive = functools.partial(transport["receive"], client, 65536)
+    task = asyncio.create_task(_helper_after_a_delivered_cancel(receive))
+    await asyncio.wait([task])
+    return task.cancelled(), _helper_queued(client)
+
+
+async def _helper_send_with_a_cancel_delivered(
+    transport: _Transport, client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
+) -> object:
+    send = functools.partial(transport["send"], client, b"unsent")
+    task = asyncio.create_task(_helper_after_a_delivered_cancel(send))
+    await asyncio.wait([task])
+    return task.cancelled(), _helper_queued(peer)
+
+
+type _Scenario = Callable[
+    [_Transport, anyio.abc.SocketStream, anyio.abc.SocketStream], Awaitable[object]
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        pytest.param(_helper_receive_queued, (b"abcd", b"ef"), id="data"),
+        pytest.param(
+            _helper_receive_after_the_peer_closed, (anyio.EndOfStream, None, None), id="eof"
+        ),
+        pytest.param(
+            _helper_receive_then_end_waits,
+            (b'{"id": 1}\n', (anyio.EndOfStream, None, None)),
+            id="queued-then-end-waits",
+        ),
+        pytest.param(
+            _helper_receive_after_a_reset,
+            (anyio.BrokenResourceError, ConnectionResetError, errno.ECONNRESET),
+            id="reset",
+        ),
+        pytest.param(
+            _helper_receive_after_the_close,
+            (anyio.ClosedResourceError, None, None),
+            id="closed-receive",
+        ),
+        pytest.param(
+            _helper_send_after_the_close, (anyio.ClosedResourceError, None, None), id="closed-send"
+        ),
+        pytest.param(_helper_send_that_fits, (None, b"request"), id="send-fits"),
+        pytest.param(_helper_send_then_drain, (None, True), id="send-blocked-then-drained"),
+        pytest.param(
+            _helper_send_then_end_waits,
+            (anyio.BrokenResourceError, BrokenPipeError, errno.EPIPE),
+            id="send-ended-while-blocked",
+        ),
+        pytest.param(
+            _helper_send_after_end_waits,
+            (anyio.BrokenResourceError, BrokenPipeError, errno.EPIPE),
+            id="send-after-end-waits",
+        ),
+        pytest.param(
+            _helper_receive_with_a_cancel_delivered, (True, b"queued"), id="cancelled-at-checkpoint"
+        ),
+        pytest.param(
+            _helper_send_with_a_cancel_delivered, (True, b""), id="cancelled-send-at-checkpoint"
+        ),
+    ],
+)
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_helpers_end_like_the_stream(
+    tmp_path: pathlib.Path, transport: _Transport, scenario: _Scenario, expected: object
+) -> None:
+    """Each helper call ends as anyio's own stream call ends in the same scenario. The stream row is
+    the control: it fails when anyio's stream no longer ends as the scenario records."""
+    with anyio.fail_after(10):
+        path = tmp_path / "transport.sock"
+        async with (
+            await unix_socket.create_unix_listener(path) as listener,
+            await unix_socket.connect_unix(path) as client,
+            await listener.accept() as peer,
+        ):
+            outcome = await scenario(transport, client, peer)
+    assert outcome == expected, "the call must end as anyio's own stream ends in this scenario"
+
+
+type _Block = Callable[[_Transport, anyio.abc.SocketStream], Awaitable[asyncio.Task[object]]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(_helper_blocked_receive, id="receive"),
+        pytest.param(_helper_blocked_send, id="send"),
+    ],
+)
+@pytest.mark.parametrize("module", _COPIES)
+async def test_a_helper_wait_ends_when_its_stream_closes(
+    tmp_path: pathlib.Path, module: ModuleType, block: _Block
+) -> None:
+    """unix_socket.aclose ends a helper's wait with ClosedResourceError and leaves no wait behind
+    on the closed descriptor's number."""
+    transport = _helper_transport(module)
+    # Made before the close, so the closed number is the lowest free one when it is reused.
+    left, right = socket.socketpair()
+    with anyio.fail_after(10), left, right:
+        path = tmp_path / "close.sock"
+        async with (
+            await unix_socket.create_unix_listener(path) as listener,
+            await unix_socket.connect_unix(path) as client,
+            await listener.accept(),
+        ):
+            closed = _helper_raw(client).fileno()
+            waiting = await block(transport, client)
+            assert not waiting.done(), "the helper must wait before the close"
+            await module.aclose(client)
+            done, _ = await asyncio.wait([waiting], timeout=1)
+            assert waiting in done, "the close must end the helper's wait within 1 s"
+            with pytest.raises(anyio.ClosedResourceError):
+                await waiting
+            number = fcntl.fcntl(left.fileno(), fcntl.F_DUPFD_CLOEXEC, closed)
+            async with await anyio.abc.UNIXSocketStream.from_socket(number) as reused:
+                assert number == closed, "the new socket must take the closed descriptor's number"
+                again = await block(transport, reused)
+                assert not again.done(), f"a wait on the reused number must wait: {again!r}"
+                await module.aclose(reused)
+                with pytest.raises(anyio.ClosedResourceError):
+                    await again

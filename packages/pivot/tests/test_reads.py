@@ -480,7 +480,7 @@ def _helper_write_lock(root: pathlib.Path) -> str:
             params={},
             dep_hashes={},
             output_hashes={
-                ArtifactIdentity("p/plan", "plan"): FileHash(hash=_PLAN),
+                ArtifactIdentity("p/plan", "plan"): FileHash(hash=_PLAN, isexec=False),
                 ArtifactIdentity("p/plan", "index"): record,
             },
         ),

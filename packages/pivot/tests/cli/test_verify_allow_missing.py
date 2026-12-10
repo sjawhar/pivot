@@ -81,7 +81,11 @@ def test_verify_allow_missing_finds_present_raw_input_at_its_workspace_path(
         types.LockData(
             code_manifest=mock_discovery.ensure_fingerprint(stage_name),
             params={},
-            dep_hashes={types.ArtifactIdentity("input.txt", None): types.FileHash(hash=raw_hash)},
+            dep_hashes={
+                types.ArtifactIdentity("input.txt", None): types.FileHash(
+                    hash=raw_hash, isexec=False
+                )
+            },
             output_hashes={types.ArtifactIdentity(stage_name, None): out_hash},
         )
     )
@@ -107,15 +111,19 @@ def test_verify_allow_missing_names_stale_producer_dependency(
         intermediate = produce(mock_discovery.input("input.txt", t=str))
         consume(intermediate)
     producer_stage, consumer_stage = mock_discovery.list_stages()
-    producer_hash = types.FileHash(hash="aaaaaaaaaaaaaaaa")
-    consumer_hash = types.FileHash(hash="bbbbbbbbbbbbbbbb")
+    producer_hash = types.FileHash(hash="aaaaaaaaaaaaaaaa", isexec=False)
+    consumer_hash = types.FileHash(hash="bbbbbbbbbbbbbbbb", isexec=False)
     state_dir = config.get_state_dir()
     raw_hash, _ = cache.hash_file(raw)
     lock.StageLock(producer_stage, lock.get_stages_dir(state_dir)).write(
         types.LockData(
             code_manifest=mock_discovery.ensure_fingerprint(producer_stage),
             params={},
-            dep_hashes={types.ArtifactIdentity("input.txt", None): types.FileHash(hash=raw_hash)},
+            dep_hashes={
+                types.ArtifactIdentity("input.txt", None): types.FileHash(
+                    hash=raw_hash, isexec=False
+                )
+            },
             output_hashes={types.ArtifactIdentity(producer_stage, None): producer_hash},
         )
     )
@@ -126,7 +134,7 @@ def test_verify_allow_missing_names_stale_producer_dependency(
             dep_hashes={types.ArtifactIdentity(producer_stage, None): consumer_hash},
             output_hashes={
                 types.ArtifactIdentity(consumer_stage, None): types.FileHash(
-                    hash="cccccccccccccccc"
+                    hash="cccccccccccccccc", isexec=False
                 )
             },
         )

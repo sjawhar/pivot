@@ -71,9 +71,10 @@ def _shown_key(key: str) -> str:
 
 
 class _ConfigComposer(ruamel.yaml.composer.Composer):
-    """ruamel's composer, showing an anchor's name by the config key rule (``_shown_key``) where
-    ruamel shows it as written, in the error for an undefined alias and in the warning for an
-    anchor given twice: a person can name an anchor with a URL and its password.
+    """ruamel's composer, showing an anchor's name by the config key rule
+    (``display.config_key_repr``) where ruamel shows it as written, in the error for an
+    undefined alias and in the warning for an anchor given twice: a person can name an anchor
+    with a URL and its password.
 
     An alias to a mapping or list it is inside is refused with a ``_HoldsItselfError``, as no
     reader of a config file can walk such a node to its end. ruamel gives such a node no end
@@ -107,14 +108,14 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
                 raise ruamel.yaml.composer.ComposerError(
                     None,
                     None,
-                    f"found undefined alias {_shown_key(event.anchor)!r}",
+                    f"found undefined alias {display.config_key_repr(event.anchor)}",
                     event.start_mark,
                 )
             if target.end_mark is None:
                 raise _HoldsItselfError
         elif event.anchor is not None and event.anchor in self.anchors:
             warnings.warn(
-                f"\nfound duplicate anchor {_shown_key(event.anchor)!r}\n"
+                f"\nfound duplicate anchor {display.config_key_repr(event.anchor)}\n"
                 + f"first occurrence {self.anchors[event.anchor].start_mark}\n"
                 + f"second occurrence {event.start_mark}",
                 ruamel.yaml.error.ReusedAnchorWarning,
@@ -133,6 +134,12 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     ruamel builds a key tagged ``!!str`` as a ``TaggedScalar``, which equals no text: ``!!str
     remotes`` would be another key than ``remotes``, and ``a`` and ``!!str a`` two keys of one
     mapping. Built as text, they are one key, which the duplicate check refuses.
+
+    A key of a mapping written as a mapping or a list, which ruamel builds as a
+    ``CommentedKeyMap`` or a ``CommentedKeySeq`` just before ``check_mapping_key``, is given
+    ``display``'s subclass of its class there, before anything hashes it, so it computes its
+    hash from its items once (``display.CommentedKeyMap``). A pair's key, an ordered map's entry
+    key and a set member keep the class ruamel builds.
 
     The duplicate check refuses a second merge key (``<<``) of a mapping before any key of it is
     built, whatever the first one merges (ruamel refuses one only after a first that merged a
@@ -237,6 +244,12 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         key: Any,
         value: Any,
     ) -> bool:
+        # ruamel builds a key written as a mapping or a list as its own class just before this
+        # check, which hashes it first; as `display`'s subclass, the key keeps that hash
+        if type(key) is ruamel.yaml.comments.CommentedKeyMap:
+            key.__class__ = display.CommentedKeyMap
+        elif type(key) is ruamel.yaml.comments.CommentedKeySeq:
+            key.__class__ = display.CommentedKeySeq
         self._check_key(node, key_node, key)
         return True
 
@@ -511,12 +524,21 @@ def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:
     return exceptions.ConfigError(f"{path} is not valid UTF-8")
 
 
-def unbuildable_value_error(source: object, line: int) -> exceptions.ConfigError:
-    """The refusal of a value of the config file ``source`` that a reader cannot walk to its end
-    on Python's stack, at ``line`` from 1 (``value_line``), in the words ``parse_yaml`` refuses a
-    node YAML cannot build with: ``Invalid YAML in <source>: cannot build the value at line
-    <line>``."""
-    return exceptions.ConfigError(f"Invalid YAML in {source}: {_BuildError(line)}")
+@contextlib.contextmanager
+def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
+    """Refuse a walk in the block that passes Python's recursion limit, of a value of the config
+    file ``file`` that starts at ``line`` from 1 (``value_line``) or of a key of the entry whose
+    value starts there, in the words ``parse_yaml`` refuses a node YAML cannot build with:
+    ``Invalid YAML in <file>: cannot build the value at line <line>``. Each walk that shows,
+    writes, merges or compares a value or a key takes a frame for each level, and lists or keys
+    that aliases nest about 1,000 levels deep pass the limit. With no file to name the error goes
+    on, for the caller to refuse or let through."""
+    try:
+        yield
+    except RecursionError:
+        if file is None:
+            raise
+        raise exceptions.ConfigError(f"Invalid YAML in {file}: {_BuildError(line)}") from None
 
 
 def value_line(value: object, *, fallback: object = None) -> int:

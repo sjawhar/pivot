@@ -595,73 +595,77 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
 
         state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
         socket_path = state_dir / "agent.sock"
-        # Refuses, before any worker or the TUI starts, while a server answers on the socket
-        agent_rpc.claim_socket(socket_path)
-
-        app = tui_run.PivotApp(
-            stage_names=display_order,
-            tui_log=tui_log,
-            watch_mode=True,
-            no_commit=no_commit,
-            serve=serve,
-            socket_path=socket_path,
-        )
-        watch_engine: engine.Engine | None = None
-
-        def conditions() -> dict[str, object]:
-            error = watch_engine.pipeline_error if watch_engine is not None else None
-            return {engine.PIPELINE_ERROR_CONDITION: error}
-
-        async def watch_engine_fn(socket_ready: threading.Event) -> None:
-            nonlocal watch_engine
-            async with engine.Engine(
-                pipeline=pipeline,
-                all_pipelines=use_all_pipelines,
-                pipeline_files=pipeline_files,
-                targets=stages_list,
-                resource_capacity=resource_capacity,
+        # Claims the socket's path before any worker or the TUI starts: refuses while another
+        # server holds it or answers on the socket. The source adopts the claim and holds it
+        # until its listener closes, also after this block ends while the engine thread serves.
+        with agent_rpc.claim_socket(socket_path) as claim:
+            app = tui_run.PivotApp(
+                stage_names=display_order,
+                tui_log=tui_log,
+                watch_mode=True,
                 no_commit=no_commit,
-                on_error=on_error,
-            ) as eng:
-                watch_engine = eng
-                _run_common.configure_result_collector(eng)
-                _run_common.configure_output_sink(
-                    eng,
-                    quiet=quiet,
-                    as_json=as_json,
-                    use_console=False,
-                    jsonl_callback=jsonl_callback,
-                )
+                serve=serve,
+                socket_path=socket_path,
+            )
+            watch_engine: engine.Engine | None = None
 
-                eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-                rpc_handler = agent_rpc.AgentRpcHandler(
-                    engine=eng,
-                    event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
-                )
-                eng.add_source(
-                    agent_rpc.AgentRpcSource(
-                        socket_path=socket_path, handler=rpc_handler, ready=socket_ready
+            def conditions() -> dict[str, object]:
+                error = watch_engine.pipeline_error if watch_engine is not None else None
+                return {engine.PIPELINE_ERROR_CONDITION: error}
+
+            async def watch_engine_fn(socket_ready: threading.Event) -> None:
+                nonlocal watch_engine
+                async with engine.Engine(
+                    pipeline=pipeline,
+                    all_pipelines=use_all_pipelines,
+                    pipeline_files=pipeline_files,
+                    targets=stages_list,
+                    resource_capacity=resource_capacity,
+                    no_commit=no_commit,
+                    on_error=on_error,
+                ) as eng:
+                    watch_engine = eng
+                    _run_common.configure_result_collector(eng)
+                    _run_common.configure_output_sink(
+                        eng,
+                        quiet=quiet,
+                        as_json=as_json,
+                        use_console=False,
+                        jsonl_callback=jsonl_callback,
                     )
-                )
 
-                _configure_watch_sources(
-                    eng,
-                    watch_paths,
-                    debounce,
-                    force=force,
-                    stages=stages_list,
-                )
+                    eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+                    rpc_handler = agent_rpc.AgentRpcHandler(
+                        engine=eng,
+                        event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
+                    )
+                    eng.add_source(
+                        agent_rpc.AgentRpcSource(
+                            socket_path=socket_path,
+                            handler=rpc_handler,
+                            ready=socket_ready,
+                            claim=claim,
+                        )
+                    )
 
-                await eng.run(exit_on_completion=False)
+                    _configure_watch_sources(
+                        eng,
+                        watch_paths,
+                        debounce,
+                        force=force,
+                        stages=stages_list,
+                    )
 
-        _run_common.run_tui_with_engine(
-            app,
-            watch_engine_fn,
-            socket_path,
-            conditions=conditions,
-            oneshot=False,
-            suppress_keyboard_interrupt=True,
-        )
+                    await eng.run(exit_on_completion=False)
+
+            _run_common.run_tui_with_engine(
+                app,
+                watch_engine_fn,
+                socket_path,
+                conditions=conditions,
+                oneshot=False,
+                suppress_keyboard_interrupt=True,
+            )
     else:
         # Non-TUI async mode
         async def watch_main() -> None:
@@ -726,121 +730,125 @@ def _run_serve_mode(
     # Get project paths
     state_dir = state_dir_mod.ensure_state_dir(project.get_project_root())
     socket_path = state_dir / "agent.sock"
-    # Refuses, before any worker starts, while a server answers on the socket
-    agent_rpc.claim_socket(socket_path)
+    # Claims the socket's path before any worker starts: refuses while another server holds it or
+    # answers on the socket. The source adopts the claim and holds it until its listener closes.
+    with agent_rpc.claim_socket(socket_path) as claim:
+        # Get pipeline for Engine
+        pipeline = cli_decorators.get_pipeline_from_context()
+        use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
 
-    # Get pipeline for Engine
-    pipeline = cli_decorators.get_pipeline_from_context()
-    use_all_pipelines = cli_decorators.get_all_pipelines_from_context()
+        async def _serve() -> None:
+            # Build watch paths: a mapped stage's inputs are watched as a stage's
+            all_stages = cli_helpers.get_graph_stages()
+            engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
+            watch_paths = _watch_paths_from_registry(all_stages)
 
-    async def _serve() -> None:
-        # Build watch paths: a mapped stage's inputs are watched as a stage's
-        all_stages = cli_helpers.get_graph_stages()
-        engine_graph.build_graph(all_stages)  # Cycle check only (graph result unused)
-        watch_paths = _watch_paths_from_registry(all_stages)
+            async with engine.Engine(
+                pipeline=pipeline,
+                all_pipelines=use_all_pipelines,
+                pipeline_files=pipeline_files,
+                targets=stages_list,
+                resource_capacity=resource_capacity,
+                no_commit=no_commit,
+                on_error=on_error,
+            ) as eng:
+                _configure_watch_sources(
+                    eng,
+                    watch_paths,
+                    debounce,
+                    force=force,
+                    stages=stages_list,
+                )
 
-        async with engine.Engine(
-            pipeline=pipeline,
-            all_pipelines=use_all_pipelines,
-            pipeline_files=pipeline_files,
-            targets=stages_list,
-            resource_capacity=resource_capacity,
-            no_commit=no_commit,
-            on_error=on_error,
-        ) as eng:
-            _configure_watch_sources(
-                eng,
-                watch_paths,
-                debounce,
-                force=force,
-                stages=stages_list,
-            )
+                # Add event buffer as sink so it captures events
+                eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
 
-            # Add event buffer as sink so it captures events
-            eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+                # Add agent RPC source with handler for status/stages queries
+                rpc_handler = agent_rpc.AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+                eng.add_source(
+                    agent_rpc.AgentRpcSource(
+                        socket_path=socket_path, handler=rpc_handler, claim=claim
+                    )
+                )
 
-            # Add agent RPC source with handler for status/stages queries
-            rpc_handler = agent_rpc.AgentRpcHandler(engine=eng, event_buffer=eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-            eng.add_source(agent_rpc.AgentRpcSource(socket_path=socket_path, handler=rpc_handler))
+                # Add sinks
+                _run_common.configure_output_sink(
+                    eng,
+                    quiet=quiet,
+                    as_json=as_json,
+                    use_console=True,
+                    jsonl_callback=jsonl_callback,
+                    show_output=show_output,
+                )
+                eng.add_sink(sinks.ResultCollectorSink())
 
-            # Add sinks
-            _run_common.configure_output_sink(
-                eng,
-                quiet=quiet,
-                as_json=as_json,
-                use_console=True,
-                jsonl_callback=jsonl_callback,
-                show_output=show_output,
-            )
-            eng.add_sink(sinks.ResultCollectorSink())
+                # Run until interrupted (watch mode never exits on its own)
+                await eng.run(exit_on_completion=False)
 
-            # Run until interrupted (watch mode never exits on its own)
-            await eng.run(exit_on_completion=False)
+        stop_signals = list[signal.Signals]()
+        if is_standalone_invocation() and threading.current_thread() is threading.main_thread():
+            # Serve takes a stop signal only at its default, as Python sets it at start when
+            # nothing else did. Any other disposition was set by whatever launched pivot, which
+            # owns that signal: SIG_IGN (`env --ignore-signal`, `trap ''`, a background job of a
+            # non-interactive shell), a C handler installed before Python started (getsignal()
+            # is None), or a Python handler.
+            for signum, default in (
+                (signal.SIGTERM, signal.SIG_DFL),
+                (signal.SIGINT, signal.default_int_handler),
+            ):
+                if signal.getsignal(signum) is default:
+                    stop_signals.append(signum)
+        if not stop_signals:
+            # Only the `pivot` command owns its process, and only on the main thread may Python
+            # install handlers. Called in-process (`pivot.cli.main()` or the Click group), off
+            # the main thread, or with both stop signals owned by its launcher, serve changes no
+            # signal disposition, wakeup fd or mask, and its caller owns shutdown.
+            with contextlib.suppress(KeyboardInterrupt):
+                anyio.run(_serve)
+            return
 
-    stop_signals = list[signal.Signals]()
-    if is_standalone_invocation() and threading.current_thread() is threading.main_thread():
-        # Serve takes a stop signal only at its default, as Python sets it at start when nothing
-        # else did. Any other disposition was set by whatever launched pivot, which owns that
-        # signal: SIG_IGN (`env --ignore-signal`, `trap ''`, a background job of a
-        # non-interactive shell), a C handler installed before Python started (getsignal() is
-        # None), or a Python handler.
-        for signum, default in (
-            (signal.SIGTERM, signal.SIG_DFL),
-            (signal.SIGINT, signal.default_int_handler),
-        ):
-            if signal.getsignal(signum) is default:
-                stop_signals.append(signum)
-    if not stop_signals:
-        # Only the `pivot` command owns its process, and only on the main thread may Python
-        # install handlers. Called in-process (`pivot.cli.main()` or the Click group), off the
-        # main thread, or with both stop signals owned by its launcher, serve changes no signal
-        # disposition, wakeup fd or mask, and its caller owns shutdown.
-        with contextlib.suppress(KeyboardInterrupt):
-            anyio.run(_serve)
-        return
+        # A service manager stops a server with SIGTERM, often more than once (GNU timeout
+        # signals the process and then its group). Serve installs its own handler for each stop
+        # signal and its own signal wakeup fd: whichever thread the kernel picks runs Python's
+        # C-level handler, which writes the signal's number to that fd, and the event loop reads
+        # it there. The first stop cancels the serve task group, so the engine unwinds, removes
+        # the socket and shuts down the worker pool; later ones are no-ops. No stop signal is
+        # reset to its default action, which would let one kill the process mid-shutdown.
+        stop_numbers = {int(signum) for signum in stop_signals}
+        wakeup_reader, wakeup_writer = socket.socketpair()
+        wakeup_reader.setblocking(False)
+        wakeup_writer.setblocking(False)
 
-    # A service manager stops a server with SIGTERM, often more than once (GNU timeout signals
-    # the process and then its group). Serve installs its own handler for each stop signal and
-    # its own signal wakeup fd: whichever thread the kernel picks runs Python's C-level handler,
-    # which writes the signal's number to that fd, and the event loop reads it there. The first
-    # stop cancels the serve task group, so the engine unwinds, removes the socket and shuts
-    # down the worker pool; later ones are no-ops. No stop signal is reset to its default
-    # action, which would let one kill the process mid-shutdown.
-    stop_numbers = {int(signum) for signum in stop_signals}
-    wakeup_reader, wakeup_writer = socket.socketpair()
-    wakeup_reader.setblocking(False)
-    wakeup_writer.setblocking(False)
+        async def serve_main() -> None:
+            async with anyio.create_task_group() as tg:
 
-    async def serve_main() -> None:
-        async with anyio.create_task_group() as tg:
+                async def _cancel_on_stop() -> None:
+                    while True:
+                        await anyio.wait_readable(wakeup_reader)
+                        with contextlib.suppress(BlockingIOError):
+                            if stop_numbers.intersection(wakeup_reader.recv(4096)):
+                                tg.cancel_scope.cancel()
+                                return
 
-            async def _cancel_on_stop() -> None:
-                while True:
-                    await anyio.wait_readable(wakeup_reader)
-                    with contextlib.suppress(BlockingIOError):
-                        if stop_numbers.intersection(wakeup_reader.recv(4096)):
-                            tg.cancel_scope.cancel()
-                            return
+                tg.start_soon(_cancel_on_stop)
+                await _serve()
+                tg.cancel_scope.cancel()
 
-            tg.start_soon(_cancel_on_stop)
-            await _serve()
-            tg.cancel_scope.cancel()
-
-    with wakeup_reader, wakeup_writer:
-        # After the first stop nothing drains the pair, so a full buffer is expected.
-        signal.set_wakeup_fd(wakeup_writer.fileno(), warn_on_full_buffer=False)
-        for signum in stop_signals:
-            signal.signal(signum, _leave_stop_to_the_loop)
-            # As asyncio's own signal handling does: interrupted system calls restart.
-            signal.siginterrupt(signum, False)
-        try:
-            anyio.run(serve_main)
-        finally:
-            # Stop signals stay ignored through the rest of the process's shutdown.
+        with wakeup_reader, wakeup_writer:
+            # After the first stop nothing drains the pair, so a full buffer is expected.
+            signal.set_wakeup_fd(wakeup_writer.fileno(), warn_on_full_buffer=False)
             for signum in stop_signals:
-                signal.signal(signum, signal.SIG_IGN)
-            # No signal may write to the pair's descriptor once it is closed and reused.
-            signal.set_wakeup_fd(-1)
+                signal.signal(signum, _leave_stop_to_the_loop)
+                # As asyncio's own signal handling does: interrupted system calls restart.
+                signal.siginterrupt(signum, False)
+            try:
+                anyio.run(serve_main)
+            finally:
+                # Stop signals stay ignored through the rest of the process's shutdown.
+                for signum in stop_signals:
+                    signal.signal(signum, signal.SIG_IGN)
+                # No signal may write to the pair's descriptor once it is closed and reused.
+                signal.set_wakeup_fd(-1)
 
 
 def _leave_stop_to_the_loop(_signum: int, _frame: FrameType | None) -> None:
@@ -905,80 +913,84 @@ def _run_oneshot_mode(
 
         state_dir = config.get_state_dir()
         socket_path = state_dir / "agent.sock"
-        # Refuses, before any worker or the TUI starts, while a server answers on the socket
-        agent_rpc.claim_socket(socket_path)
+        # Claims the socket's path before any worker or the TUI starts: refuses while another
+        # server holds it or answers on the socket. The source adopts the claim and holds it
+        # until its listener closes.
+        with agent_rpc.claim_socket(socket_path) as claim:
+            app = tui_run.PivotApp(
+                stage_names=display_order,
+                tui_log=tui_log,
+                socket_path=socket_path,
+            )
 
-        app = tui_run.PivotApp(
-            stage_names=display_order,
-            tui_log=tui_log,
-            socket_path=socket_path,
-        )
+            result_future: concurrent.futures.Future[dict[str, executor_core.ExecutionSummary]] = (
+                concurrent.futures.Future()
+            )
 
-        result_future: concurrent.futures.Future[dict[str, executor_core.ExecutionSummary]] = (
-            concurrent.futures.Future()
-        )
-
-        async def oneshot_engine_fn(
-            socket_ready: threading.Event,
-        ) -> dict[str, executor_core.ExecutionSummary]:
-            async with engine.Engine(
-                pipeline=pipeline,
-                all_pipelines=use_all_pipelines,
-                resource_capacity=resource_capacity,
-                no_commit=no_commit,
-                on_error=on_error,
-            ) as eng:
-                result_sink = _run_common.configure_result_collector(eng)
-                _run_common.configure_output_sink(
-                    eng,
-                    quiet=quiet,
-                    as_json=as_json,
-                    use_console=False,
-                    jsonl_callback=jsonl_callback,
-                )
-
-                eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
-                rpc_handler = agent_rpc.AgentRpcHandler(
-                    engine=eng,
-                    event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
-                )
-                eng.add_source(
-                    agent_rpc.AgentRpcSource(
-                        socket_path=socket_path, handler=rpc_handler, ready=socket_ready
-                    )
-                )
-
-                _configure_oneshot_source(
-                    eng,
-                    stages_list,
-                    force=force,
+            async def oneshot_engine_fn(
+                socket_ready: threading.Event,
+            ) -> dict[str, executor_core.ExecutionSummary]:
+                async with engine.Engine(
+                    pipeline=pipeline,
+                    all_pipelines=use_all_pipelines,
                     resource_capacity=resource_capacity,
                     no_commit=no_commit,
                     on_error=on_error,
-                    allow_uncached_incremental=allow_uncached_incremental,
-                    checkout_missing=checkout_missing,
-                    # A --tui run takes neither option (`cli_helpers.repro_remote_refs`)
-                    remote_run_cache=None,
-                    push=None,
-                )
-                await eng.run(exit_on_completion=True)
-                left_out.update(eng.left_out_targets)
-                stage_results = await result_sink.get_results()
-                return _run_common.convert_results(stage_results)
+                ) as eng:
+                    result_sink = _run_common.configure_result_collector(eng)
+                    _run_common.configure_output_sink(
+                        eng,
+                        quiet=quiet,
+                        as_json=as_json,
+                        use_console=False,
+                        jsonl_callback=jsonl_callback,
+                    )
 
-        _run_common.run_tui_with_engine(
-            app,
-            oneshot_engine_fn,
-            socket_path,
-            result_future=result_future,
-        )
+                    eng.add_sink(eng._event_buffer)  # pyright: ignore[reportPrivateUsage]
+                    rpc_handler = agent_rpc.AgentRpcHandler(
+                        engine=eng,
+                        event_buffer=eng._event_buffer,  # pyright: ignore[reportPrivateUsage]
+                    )
+                    eng.add_source(
+                        agent_rpc.AgentRpcSource(
+                            socket_path=socket_path,
+                            handler=rpc_handler,
+                            ready=socket_ready,
+                            claim=claim,
+                        )
+                    )
 
-        # Done once run_tui_with_engine returns: the run's results, or the engine's error. A
-        # stopped run (the person's quit, Ctrl+C) raised instead.
-        results = result_future.result() | _run_common.refused_results(refused)
-        if left_out:
-            raise exceptions.TargetsLeftOutError(left_out)
-        return results
+                    _configure_oneshot_source(
+                        eng,
+                        stages_list,
+                        force=force,
+                        resource_capacity=resource_capacity,
+                        no_commit=no_commit,
+                        on_error=on_error,
+                        allow_uncached_incremental=allow_uncached_incremental,
+                        checkout_missing=checkout_missing,
+                        # A --tui run takes neither option (`cli_helpers.repro_remote_refs`)
+                        remote_run_cache=None,
+                        push=None,
+                    )
+                    await eng.run(exit_on_completion=True)
+                    left_out.update(eng.left_out_targets)
+                    stage_results = await result_sink.get_results()
+                    return _run_common.convert_results(stage_results)
+
+            _run_common.run_tui_with_engine(
+                app,
+                oneshot_engine_fn,
+                socket_path,
+                result_future=result_future,
+            )
+
+            # Done once run_tui_with_engine returns: the run's results, or the engine's error. A
+            # stopped run (the person's quit, Ctrl+C) raised instead.
+            results = result_future.result() | _run_common.refused_results(refused)
+            if left_out:
+                raise exceptions.TargetsLeftOutError(left_out)
+            return results
 
     # Non-TUI async mode
     start_time = time.perf_counter()

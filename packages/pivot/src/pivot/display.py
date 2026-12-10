@@ -19,7 +19,7 @@ import collections.abc
 import json
 import math
 import re
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import ruamel.yaml.comments
 import ruamel.yaml.scalarbool
@@ -95,8 +95,52 @@ def redact_config_key(key: str) -> str:
     return key
 
 
+def _kept_hash(key: object, compute: collections.abc.Callable[[], int]) -> int:
+    """``key``'s hash, kept in its ``__dict__`` under ``_kept_hash``: ``compute()`` at the first
+    call, the kept value at each later one."""
+    kept: int | None = key.__dict__.get("_kept_hash")
+    if kept is None:
+        kept = compute()
+        key.__dict__["_kept_hash"] = kept
+    return kept
+
+
+class CommentedKeyMap(ruamel.yaml.comments.CommentedKeyMap):
+    """A mapping key of a config file that computes its hash from its items once and keeps it
+    (``_kept_hash``). ruamel's own hash is the hash of the tuple of its items, which hashes each
+    key it holds again, so a key that holds mapping keys n levels deep computes about 3^n
+    hashes. The kept value is ruamel's own hash, so the hash value, equality and ``isinstance``
+    stay ruamel's, and the class keeps ruamel's name, which ``remote_value_kind`` shows.
+
+    The kept hash rests on these facts of ruamel.yaml 0.19.1, which
+    ``packages/pivot/pyproject.toml`` caps below 0.20. A key never changes: the writers of
+    ruamel's ``CommentedKeyMap`` raise and its ``__init__`` refuses a second call, and a
+    ``CommentedKeySeq`` is a tuple. ruamel's parse builds either key in
+    ``RoundTripConstructor.construct_mapping`` alone, which calls ``check_mapping_key`` before
+    anything hashes the key; Pivot's constructor gives the key this class there
+    (``config_files._ConfigConstructor.check_mapping_key``), by its ``__class__``, which a
+    subclass with no ``__slots__`` allows, as it keeps ruamel's layout. ruamel's writer selects
+    these keys with ``isinstance`` (``RoundTripRepresenter.represent_key``), so it writes them
+    as ruamel's. ``_key_for_display`` builds its copies of a key as this class too.
+    """
+
+    @override
+    def __hash__(self) -> int:
+        return _kept_hash(self, super().__hash__)
+
+
+class CommentedKeySeq(ruamel.yaml.comments.CommentedKeySeq):
+    """A list key of a config file that computes its hash from its items once and keeps it, as
+    ``CommentedKeyMap`` does, on the same facts of ruamel.yaml."""
+
+    @override
+    def __hash__(self) -> int:
+        return _kept_hash(self, super().__hash__)
+
+
 # Parsed complex keys hold hashable scalars or other immutable keys, not ordinary mutable
-# mappings, lists or sets; copying keys must not walk those config value containers.
+# mappings, lists or sets; copying keys must not walk those config value containers. These are
+# ruamel's classes, so a key of this module's subclasses of them matches too.
 _COMPLEX_KEYS = (ruamel.yaml.comments.CommentedKeySeq, ruamel.yaml.comments.CommentedKeyMap)
 
 
@@ -108,11 +152,11 @@ def _boolean_for_display(value: object) -> object:
 
 def config_scalar_for_display(value: object) -> object:
     """Show an anchored YAML boolean as a bool, and a key written as a sequence or a mapping (a
-    ``CommentedKeySeq`` or ``CommentedKeyMap``) as a new key of its class whose anchored booleans
-    are bools, in it and in each such key it holds at any depth (a key written as a mapping can
-    have such keys), so each shows as the unanchored one does, without changing the stored
-    scalars, keys or anchors (``_key_for_display``). Any other value, an ordinary mapping, list
-    or set of the config included, comes back as it is, unread."""
+    ``CommentedKeySeq`` or ``CommentedKeyMap``) as a new key of this module's class of its kind
+    whose anchored booleans are bools, in it and in each such key it holds at any depth (a key
+    written as a mapping can have such keys), so each shows as the unanchored one does, without
+    changing the stored scalars, keys or anchors (``_key_for_display``). Any other value, an
+    ordinary mapping, list or set of the config included, comes back as it is, unread."""
     if isinstance(value, _COMPLEX_KEYS):
         return _key_for_display(value, {})
     return _boolean_for_display(value)
@@ -129,11 +173,9 @@ def _key_for_display(value: object, shown: dict[int, object]) -> object:
     if copy is not None:
         return copy
     if isinstance(value, ruamel.yaml.comments.CommentedKeySeq):
-        copy = ruamel.yaml.comments.CommentedKeySeq(
-            [_key_for_display(item, shown) for item in value]
-        )
+        copy = CommentedKeySeq([_key_for_display(item, shown) for item in value])
     else:
-        copy = ruamel.yaml.comments.CommentedKeyMap(
+        copy = CommentedKeyMap(
             [
                 (_key_for_display(key, shown), _key_for_display(item, shown))
                 for key, item in value.items()

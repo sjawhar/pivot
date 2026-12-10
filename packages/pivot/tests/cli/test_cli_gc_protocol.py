@@ -523,7 +523,9 @@ def _name_in_lock(stages_dir: pathlib.Path, stage: str, key: str) -> None:
             code_manifest={"self:test": "abc123"},
             params={},
             dep_hashes={},
-            output_hashes={types.ArtifactIdentity(stage, None): types.FileHash(hash=key)},
+            output_hashes={
+                types.ArtifactIdentity(stage, None): types.FileHash(hash=key, isexec=False)
+            },
         )
     )
 
@@ -706,7 +708,7 @@ def test_pivot_gc_keeps_an_object_a_run_cache_row_written_before_its_lock_names(
                         run_id="20991231T000000-9",
                         output_hashes=[
                             run_history.output_hash_to_entry(
-                                "data/late.txt", types.FileHash(hash=victim)
+                                "data/late.txt", types.FileHash(hash=victim, isexec=False)
                             )
                         ],
                     ),

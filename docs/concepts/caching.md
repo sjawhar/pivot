@@ -21,8 +21,8 @@ another filesystem than the object, when the object already has as many links as
 filesystem allows, when a collection removed the object meanwhile, or when the object's
 bytes no longer match its key (changed outside Pivot, for example through a `hardlink`
 checkout edited in place): in those last two cases the output's file is copied. The
-per-stage lock records a file's hash, or a directory's listing hash, total size and file
-count. `<state dir>` is `core.state_dir`, which defaults to `.pivot`.
+per-stage lock records a file's hash and executable bit, or a directory's listing hash, total
+size and file count. `<state dir>` is `core.state_dir`, which defaults to `.pivot`.
 
 ```
 <state dir>/
@@ -401,13 +401,45 @@ successful run:
 |-----------------|----------|
 | `code_manifest` | [Fingerprint](fingerprinting.md) dict (key → hash) |
 | `params` | Serialised [parameters](parameters.md) dict |
-| `deps` | One entry per input: producer, key, content hash |
-| `outs` | One entry per output: key, project-relative POSIX path, content hash |
+| `deps` | One entry per input: producer, key, content hash, and for a single file its executable bit (`isexec`) |
+| `outs` | One entry per output: key, project-relative POSIX path, content hash, and for a single file its executable bit (`isexec`) |
 | `reads` | The content hashes of the objects the run read by hash ([`pivot.read_by_hash`](dependencies.md#objects-named-by-hash)), sorted, each once; absent when it read none |
 | `instance_of` | For an instance of a mapped stage (`p/cut@a`), the mapped stage (`p/cut`); absent for every other stage ([Which files are an instance's](outputs.md#one-stage-per-file-pipelinemap)) |
 
 This is the ground truth for "what did the stage look like last time it
 ran?" The skip algorithm compares current state against these fields.
+
+A file's `isexec` is `true` when its owner may execute it (`stat.S_IXUSR`) and `false`
+otherwise ([File Change Detection](#file-change-detection)). A directory's entry holds no
+`isexec`: its listing records each file's bit
+([Listing files](outputs.md#listing-files)).
+
+### Records written before Pivot recorded executable bits
+
+Earlier releases of Pivot recorded a single file by its hash alone, so their records of a single
+file hold no `isexec`. This Pivot reads what they wrote as follows:
+
+| Record an earlier Pivot wrote | What this Pivot does with it |
+|-------------------------------|------------------------------|
+| A lock that records a single file | Reads it as it is, with the file's bit unknown. The stage runs once, whatever the file's mode now, with the reason `Lock written before Pivot recorded executable bits`, unless another reason applies first, such as `--force` or a change of code, params, an input's bytes or output paths. That run writes the bits, and the next run is cached. An incremental stage runs once from the output the lock carries, so it adds to that output once more. A restore from such a lock gives the file no executable bit. |
+| A lock that records only directories | Nothing changes: the stage stays cached. |
+| A local run-cache entry, or a row on a remote ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) | Never read: the run key now holds each file input's executable bit, so no key an earlier Pivot wrote matches. |
+| A `.pvt` of a file | Read as `isexec: false`, so a restore gives the file no executable bit. `pivot status`, the tracked-file check before a run and `pivot checkout` read an executable file there as changed until `pivot track --force <path>` records its bit. |
+| A `--no-commit` record | `pivot commit` refuses the stage, saying that an older Pivot wrote the record: run the stage again. |
+| The source's lock, for `pivot import` | The import records `isexec: false` and writes the file with no executable bit. |
+
+So the first run after the upgrade runs each stage whose lock records a single file, and each
+stage the run cache would have restored; a stage whose lock records only directories stays
+cached. Until a stage runs again, `pivot push --remote-run-cache` sends no row for it: the local
+run cache holds no row at the new key of a stage that stayed cached, and for a lock that records
+no bits the push says so. The entries an earlier Pivot filed stay in `state.lmdb` until a prune
+of run history removes them; a row restored from a remote (`__remote__`) is never pruned, and
+`pivot gc` keeps the objects it names.
+
+**Every machine of a project upgrades together.** An earlier Pivot does not know `isexec` on a
+single file's record. It skips each `.pvt` of a file this Pivot writes, with
+`Skipping <path>: invalid or unreadable tracking data`, and its `pivot gc` refuses to collect
+while a lock, `.pvt` or run-cache row this Pivot wrote records a single file's bit.
 
 ## Three-Tier Skip Algorithm
 
@@ -426,8 +458,10 @@ On the next run, the worker checks: "are my dependency generations the
 same as when I last ran?" This is a handful of integer comparisons — no
 file I/O at all.
 
-If generations match **and** the code fingerprint and params haven't
-changed, the stage is skipped immediately.
+If generations match, each file input's owner execute bit is the one the
+lock records, **and** the code fingerprint and params haven't changed, the
+stage is skipped immediately. A lock that records a single file with no bit
+is never skipped here.
 
 ### Tier 2: Lock File Comparison — O(n)
 
@@ -437,7 +471,8 @@ generations diverged), the worker falls through to a full comparison:
 1. Recompute the code fingerprint manifest, including call-site input wiring
    (parameter bindings, collection kind and order, and every input's declared path)
 2. Serialise current parameters
-3. Hash all dependency files (xxhash64, with StateDB-cached results)
+3. Hash all dependency files (xxhash64, with StateDB-cached results) and read
+   each file's executable bit
 4. Compare all three against the lock file
 
 If everything matches, the stage is skipped. The worker also restores any
@@ -451,13 +486,15 @@ combination of:
 
 - Code fingerprint (including call-site input wiring)
 - Current parameters
-- Dependency hashes
+- Dependency hashes, each single file's with its executable bit
 - Output specs (identities and formats)
 
 This input hash is looked up in the run cache
 (`runcache:<stage>:<input_hash>` in StateDB). If a previous run with
 identical inputs exists, Pivot restores its outputs from cache and writes
-a new lock file — without executing the stage function.
+a new lock file — without executing the stage function. No key an earlier
+Pivot wrote matches one this Pivot computes (see
+[Records written before Pivot recorded executable bits](#records-written-before-pivot-recorded-executable-bits)).
 
 This handles cases like: "I changed a parameter, ran the pipeline, then
 changed it back." The original outputs are still in cache and can be
@@ -522,6 +559,19 @@ mtime, such as a tool that restores the original mtime. Pivot detects the
 file after its metadata changes. Run `pivot repro --force <stage>` to rewrite
 the stage's output.
 
+A single file's executable bit is part of what Pivot records for it: the owner's
+execute bit (`stat.S_IXUSR`), read from the same stat as the check above. A
+change of that bit alone (`chmod u+x`, `chmod 0644`) reruns each stage that
+reads the file, and `pivot status` names a tracked file whose bit changed as
+modified until `pivot track --force <path>` records it. Pivot reads no group or
+other bit, so a change of those bits or of the umask changes nothing. The StateDB
+cache holds the hash of the file's bytes: a `chmod` changes no byte and none of the
+four stat fields, so the cached hash stays right, and the bit always comes from
+the fresh stat. A symbolic link to a file takes its target's bit. An output
+whose bit was changed by hand gets its recorded bit back from the next full
+`pivot repro`, and the stages that read it stay cached; `pivot run` of a reader
+alone runs it, as after an edit of the output's bytes.
+
 The StateDB entry is keyed by the file's path. A copy of a project made outside
 Pivot holds the original's `<state dir>/state.lmdb`, whose entries name the original's
 paths: a copy that hard-links Pivot's read-only outputs and copies the database,
@@ -550,9 +600,19 @@ its cache entry after the stage runs, and when a skipped stage restores it:
 
 | Mode | How it works | Trade-off |
 |------|-------------|-----------|
-| `hardlink` | Hard link to cache file | Zero copy, but editing the file modifies the cache |
-| `symlink` | Symbolic link to cache file; a directory output links to its tree | Zero copy, visibly a link, but editing a file through it modifies the cache |
+| `hardlink` | Hard link to cache file | Zero copy, but editing the file modifies the cache, and so does a `chmod` of it |
+| `symlink` | Symbolic link to cache file; a directory output links to its tree | Zero copy, visibly a link, but editing a file through it modifies the cache, and so does a `chmod` through it |
 | `copy` | Full file copy | Safe but uses disk space |
+
+A file linked to its cache object has the object's mode, and an object has one mode. Pivot
+publishes a single file's new object with mode 0555 when the file is executable and 0444 when
+it is not, and an object downloaded from a remote is 0444. A single file that needs the other
+executable bit than its object is a copy, with its bit, when `copy` is in the order, as in the
+default order. With no `copy` in the order, its restore fails with `CacheModeCollisionError`
+naming the file, and leaves the file's path as it was. A `chmod` through a hard link or a
+symbolic link changes the cache object's mode, as it does for a file of a directory output.
+Pivot does not prevent it: the next restore of a file that needs the other bit copies it, or,
+with no `copy` in the order, fails as above.
 
 When `symlink` is first in the order, a directory output is one symbolic link to its tree
 under `trees/`. The tree's files are the cache objects themselves (hard links of them), so a
@@ -661,6 +721,11 @@ For other targets, `--force` checks the required local cache objects before repl
 existing file. If any object is missing, it names the missing hash and leaves
 the workspace file unchanged.
 
+Without `--force` or `--only-missing`, checkout refuses a file that exists with other content
+than its record. A file whose bytes match its record and whose executable bit does not is
+refused too, with a message that names the executable bit; `--force` restores the recorded bit,
+and `--only-missing` skips the file.
+
 ### `pivot commit`
 
 Record current outputs in lock files and cache without re-running:
@@ -671,16 +736,17 @@ $ pivot commit demo/train
 
 Outputs a `pivot repro --no-commit` run wrote, unchanged since, are recorded
 against the code that run ran, so a code edit made during or after it still
-reruns the stage. They came from the inputs that run read, so when an input or
-a param has changed since, `pivot commit` refuses the stage, naming what
-changed, and records nothing for it: run it again. (A stage whose lock already
-records those outputs with the current inputs is committed as it is.) Other
-outputs (edited by hand, or written another way) are recorded against the code
-on disk now, with a rerun mark (a run imported a module its fingerprint does
-not cover) that the stage's lock or `--no-commit` record holds for that code.
-When neither is of the code and the inputs on disk now, one holds such a mark
-for other code, and the commit carries no such mark, `pivot commit` refuses the
-stage and records nothing for it: run it again.
+reruns the stage. They came from the inputs that run read, so when an input (its
+bytes or its executable bit) or a param has changed since, `pivot commit`
+refuses the stage, naming what changed, and records nothing for it: run it
+again. (A stage whose lock already records those outputs with the current
+inputs is committed as it is.) Other outputs (edited by hand, or written
+another way) are recorded against the code on disk now, with a rerun mark (a
+run imported a module its fingerprint does not cover) that the stage's lock or
+`--no-commit` record holds for that code. When neither is of the code and the
+inputs on disk now, one holds such a mark for other code, and the commit
+carries no such mark, `pivot commit` refuses the stage and records nothing for
+it: run it again.
 
 ### `pivot gc`
 

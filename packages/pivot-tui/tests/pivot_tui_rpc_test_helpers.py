@@ -16,6 +16,7 @@ from pivot_tui import unix_socket
 
 if TYPE_CHECKING:
     import pathlib
+    import socket
     from collections.abc import Iterator
 
     from pivot_tui.testing import FakeRpcServer
@@ -45,6 +46,16 @@ async def wait_for_socket(socket_path: pathlib.Path, timeout: float = 5.0) -> No
         await anyio.sleep(0.05)
     msg = f"Socket {socket_path} not created and connectable within {timeout}s"
     raise TimeoutError(msg)
+
+
+def drain_socket(peer: socket.socket) -> None:
+    """Read every byte queued on the nonblocking ``peer``, so the full socket that sends to it
+    turns writable."""
+    drained = 0
+    with contextlib.suppress(BlockingIOError):
+        while chunk := peer.recv(1 << 20):
+            drained += len(chunk)
+    assert drained > 0, "the drain must read queued bytes, so the sender's socket turns writable"
 
 
 @dataclasses.dataclass(frozen=True)

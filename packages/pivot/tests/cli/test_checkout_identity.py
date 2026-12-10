@@ -139,7 +139,7 @@ def test_get_stage_output_info_uses_store_paths(mock_discovery: PipelineLike) ->
 
     ref = _helper_ref("train", None, types.ArtifactTag.DATA, loaders.CSV())
     _helper_register_stage(mock_discovery, "train", [ref])
-    output_hash = types.FileHash(hash="a" * 16)
+    output_hash = types.FileHash(hash="a" * 16, isexec=False)
     _helper_write_lock("train", mock_discovery.state_dir, {ref.identity: output_hash})
 
     hashes, state_dirs = checkout_mod._get_stage_output_info(config.get_cache_dir() / "files")

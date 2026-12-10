@@ -112,7 +112,7 @@ class RpcPivotClient:
             finally:
                 try:
                     if self._conn is not None:
-                        await self._conn.aclose()
+                        await unix_socket.aclose(self._conn)
                 finally:
                     self._conn = None
                     self._buffer = b""
@@ -231,7 +231,7 @@ class RpcPivotClient:
             payload = json.dumps(request).encode() + b"\n"
 
             with anyio.fail_after(_RPC_TIMEOUT):
-                await self._conn.send(payload)
+                await unix_socket.send(self._conn, payload)
                 # Read responses until we find one matching our request ID
                 while True:
                     response = await self._read_response()
@@ -262,7 +262,7 @@ class RpcPivotClient:
             if len(self._buffer) >= _MAX_BUFFER:
                 raise RpcProtocolError("message under 1MB", f"{len(self._buffer)} bytes in buffer")
             max_to_receive = _MAX_BUFFER - len(self._buffer)
-            chunk: bytes = await self._conn.receive(max_to_receive)
+            chunk: bytes = await unix_socket.receive(self._conn, max_to_receive)
             self._buffer += chunk
         line, self._buffer = self._buffer.split(b"\n", 1)
         try:
