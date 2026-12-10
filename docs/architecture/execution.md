@@ -239,9 +239,10 @@ to find its subclasses:
   object itself under that dotted name. The worker imports the module and reads each part of the
   name (`core._load_reference`). So a function of an installed library behind a `wrapt` decorator
   runs as in plain Python however the stage holds it: as a global, under another name, as a
-  default, a closure variable or a partial's function, in a class's namespace or in a list. So
-  does a wrapped static method that the stage reads by its dotted name (`Holder.static_square`),
-  where each read of it on the class gives the same object.
+  default, a closure variable or a partial's function, in a class's namespace, or, under
+  `PIVOT_UNSAFE_FINGERPRINTING=1`, in a list (default fingerprinting refuses a list global that a
+  stage reads). So does a wrapped static method that the stage reads by its dotted name
+  (`Holder.static_square`), where each read of it on the class gives the same object.
 - **By its own type, or refused.** Any other object that advertises such a name, and any value
   that a function the coordinator sends by value reads directly, as a global, a positional or
   keyword-only default, or a closure variable, once the pickle has reached that function, goes
@@ -255,7 +256,11 @@ to find its subclasses:
   through which the stage reaches the object (where it finds none, it says that a value the stage
   reads holds the object), the object's own type, the module and qualified name it advertises, if
   any, and the fix, as in the example below. Pivot never sends, in place of a wrapper it refuses,
-  the function that the wrapper wraps.
+  the function that the wrapper wraps. A submodule that the coordinator sends with the stage
+  because the stage reads it through its package goes only where its trial pickle succeeds or
+  refuses an object that advertises such a name: the trial keeps pickle's own error for a lock
+  that one of the submodule's functions reads, which leaves the submodule out (see
+  [Imports a Stage Makes While It Runs](fingerprinting.md#imports-a-stage-makes-while-it-runs)).
 - **Pickle's error.** Any other object that pickle cannot send, reached only inside another value
   (a lock in a list global, or in a module sent whole that nothing in it reads), keeps pickle's
   own error, which loky gives as `Could not pickle the task to send it to the workers.`

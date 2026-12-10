@@ -171,10 +171,9 @@ class _HelperFeeder:
         cache_dir: pathlib.Path,
         output_queue: object,
         *,
-        prestart_target: int = 0,
+        prestart_target: int,
     ) -> concurrent.futures.Future[types.StageResult]:
         assert type(fn) is executor_core.StageCall, "each stage needs its own submission callable"
-        assert prestart_target >= 0, "the pool's worker prestart keyword should be retained"
         self.calls[stage_name] = cast("executor_core.StageCall", fn)
         item = loky.process_executor._CallItem(
             len(self.calls), fn, (stage_name, info, cache_dir, output_queue), {}

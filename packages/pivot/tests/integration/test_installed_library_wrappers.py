@@ -148,6 +148,17 @@ _LOCAL_LSQUARE = "from wlib import lsquare\n\n\ndef value():\n    return str(lsq
 _HELPER = {"helper.py": "import company\n\n\ndef value():\n    return company.local.value()\n"}
 _SENT_SUBMODULE_IMPORTS = "import company.client\nimport company.local\nimport helper"
 
+# The project's part of `company` holding a lock above the function that reads it and calls the
+# library's `lsquare`, and a `helper` that imports `company.local` itself, so the worker loads the
+# module from its file where the coordinator does not send it.
+_LOCAL_LOCKED = (
+    "import threading\n\nimport wlib\n\nLOCK = threading.Lock()\n\n\n"
+    + "def value():\n    with LOCK:\n        return str(wlib.lsquare(3))\n"
+)
+_HELPER_IMPORTING_LOCAL = {
+    "helper.py": "import company.local\n\n\ndef value():\n    return company.local.value()\n"
+}
+
 # A by-value class whose dictionary reaches its subclass through an `__init_subclass__` registry,
 # so the pickler splits its state with the subclass probe, and holds `{fn}` as `fn`. Default
 # fingerprinting refuses the registry, a dict class attribute the hook reads (`captures non-scalar
@@ -653,3 +664,30 @@ def test_an_unsendable_value_inside_another_keeps_its_error(
         "the reason must be loky's generic error alone, not the error that gives the fix:\n"
         + installed_dists.shown(ran)
     )
+
+
+@pytest.mark.parametrize("command", _COMMANDS)
+def test_a_helper_that_imports_a_module_whose_function_reads_a_lock_runs_as_python(
+    wlib_venv: installed_dists.Venv,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+) -> None:
+    """A stage that calls, through a helper in a `PYTHONPATH` entry that imports `company.local`
+    itself, the function of the project's part of a namespace package that reads, under unsafe
+    fingerprinting, a lock its module holds above it: the coordinator's trial pickle of the module
+    fails with pickle's own error, not with the refusal that only an object advertising a
+    function's name gets there, so it does not send the module, and the worker's helper loads it
+    from its file. `pivot repro` and `pivot run -f` run the stage once and it writes 1009, as a
+    plain `python` run of the same code prints. Were the trial to count the lock its function reads
+    as refused, the stage's own pickle would carry the module whole and refuse the stage before its
+    body ran."""
+    code = _HelperCode(
+        _SENT_SUBMODULE_IMPORTS,
+        "helper.value()",
+        {"company/local.py": _LOCAL_LOCKED, **_UNSAFE},
+        _HELPER_IMPORTING_LOCAL,
+    )
+    project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
+
+    _helper_assert_runs_as_python(project, code, command)

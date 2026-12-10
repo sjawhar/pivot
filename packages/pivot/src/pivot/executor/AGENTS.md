@@ -90,10 +90,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   it as the same object (`core._sent_by_reference`, `core._load_reference`); any other object with
   function metadata (`core._function_metadata`), and a value read directly (`core._Bindings`), go
   with their own type's reduce, whose failure raises `exceptions.UnsendableValueError`; the rest go
-  as pickle sends them. A change to one hook is a change to both, and to `core._JobPickler`, which
-  inherits it with `_refuses_unsendable_reads` off. How it reads to a user:
-  `docs/architecture/execution.md`, "Library wrappers and values Pivot cannot send". Rules an
-  agent would miss:
+  as pickle sends them. A change to one hook is a change to both, and to `core._JobPickler` and
+  `core._ModuleTrialPickler` (a sent submodule's trial, `core._pickles_alone`), which inherit it
+  with `_refuses_unsendable_reads` off, so a trial counts only the refusal of an object with
+  function metadata as sent. How it reads to a user: `docs/architecture/execution.md`, "Library
+  wrappers and values Pivot cannot send". Rules an agent would miss:
   - Never send a refused wrapper as the function it wraps: a `wrapt` wrapper reports that
     function's class as its `__class__`, which cloudpickle's `isinstance` takes for a function.
   - `core._Bindings` holds a function's direct reads before pickle reaches them: in

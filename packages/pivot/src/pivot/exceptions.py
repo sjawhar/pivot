@@ -296,7 +296,11 @@ class UnsendableValueError(PivotError, pickle.PicklingError):
     object the stage reads from outside its own body that the worker cannot import as the same
     object and whose own type cannot pickle it whole (``executor.core.Pickler``). Its message is
     one line: the binding that holds the object, the object's own type and the fix, to make it
-    inside the stage's code. The pickle error that refused the object is its ``__cause__``."""
+    inside the stage's code. The pickle error that refused the object is its ``__cause__``. The
+    pickler of a stage's own process pools raises it too (``executor.core._JobPickler``), for an
+    object that advertises a function's name and that the pool can neither send by reference nor
+    pickle with its own type's reduce; there it reaches the stage as the ``__cause__`` of the
+    ``pickle.PicklingError`` that ``executor.core._forking_reducer_override`` raises."""
 
 
 class CacheError(PivotError):

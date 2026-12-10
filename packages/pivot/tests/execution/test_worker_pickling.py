@@ -1078,6 +1078,35 @@ def test_sent_by_value_finds_the_module_of_a_function_without_one_as_cloudpickle
         cloudpickle.unregister_pickle_by_value(module)
 
 
+@pytest.mark.parametrize(
+    ("source", "name", "marker"),
+    [
+        pytest.param("def held():\n    pass\n", "held", b"_make_function", id="function"),
+        pytest.param("class Held:\n    pass\n", "Held", b"_make_skeleton_class", id="class"),
+        pytest.param(
+            "import typing\n\nT = typing.TypeVar('T')\n", "T", b"_make_typevar", id="typevar"
+        ),
+    ],
+)
+def test_sent_by_value_agrees_with_cloudpickle_for_what_mp_main_holds(
+    monkeypatch: pytest.MonkeyPatch, source: str, name: str, marker: bytes
+) -> None:
+    """A function, a class or a ``TypeVar`` of ``__mp_main__``, the name ``multiprocessing`` gives
+    a program's own module in a process it starts, that the module holds by its name goes by
+    reference, as cloudpickle sends it: cloudpickle rebuilds by value one of ``__main__`` alone,
+    and the reducer agrees, read from cloudpickle's own pickle (``marker``, what rebuilds it). An
+    object of another type that advertises a function's name and that ``__mp_main__`` holds still
+    makes no reference (``test_reference_lookup_and_own_type_fallback``)."""
+    module = _helper_imported_module(monkeypatch, source, "__mp_main__")
+    held = getattr(module, name)
+
+    found = (held.__module__, marker in cloudpickle.dumps(held), executor_core._sent_by_value(held))
+
+    assert found == ("__mp_main__", False, False), (
+        "cloudpickle and the reducer should send it by reference (module, cloudpickle, reducer)"
+    )
+
+
 # A project module, which a worker holds as copies: a dataclass whose method reads a function.
 _PROJECT_MODULE = """\
 import dataclasses
@@ -3952,9 +3981,10 @@ class ReboundHolder:
         return x * x
 """
 
-# R1's refusal of an object that the worker cannot import as the same object and whose own type
-# cannot pickle it, whose binding the pickle found (`binding`, quoted) or did not; `kind` names the
-# object's own type and, where it advertises a module and a qualified name, what it stands for.
+# The refusal (`exceptions.UnsendableValueError`) of an object that the worker cannot import as the
+# same object and whose own type cannot pickle it, whose binding the pickle found (`binding`,
+# quoted) or did not; `kind` names the object's own type and, where it advertises a module and a
+# qualified name, what it stands for.
 _REFUSAL = (
     "Pivot cannot send {binding} to the worker: it is a {kind}, which the worker cannot import as "
     "the same object and which its own type cannot pickle. Make it inside the stage's code."
@@ -4570,7 +4600,7 @@ def test_reference_lookup_and_own_type_fallback(
     its own reduce then never runs, though it raises. An equal object there, a module that is
     absent, None or another object, a part that is missing or whose lookup raises, and a name that
     is absent, empty, not an exact ``str`` or unreadable make no reference: the proxy goes whole
-    with its own reduce, run once, or, where that raises, the pickle raises R1's refusal, caused
+    with its own reduce, run once, or, where that raises, the pickle raises the refusal, caused
     by that error, never the function it wraps. A proxy whose module or qualified name is not an
     exact non-empty ``str`` advertises neither, so pickle sends it as it sends any object."""
     sample = proxy(_square, metadata)
@@ -4620,8 +4650,9 @@ def test_dotted_wrapper_reference_requires_identity(
     dotted qualified name only where the class gives the same object on each access: with
     ``staticmethod`` over the decorator it loads as itself and still adds 1000; with the decorator
     over ``staticmethod``, a new ``BoundFunctionWrapper`` on each access, equal to the one the
-    class gives but not it, it is refused with R1's error, caused by the wrapper's own refusal,
-    never sent as the function it wraps (which would give 9) and never matched by equality."""
+    class gives but not it, it is refused with ``exceptions.UnsendableValueError``, caused by the
+    wrapper's own refusal, never sent as the function it wraps (which would give 9) and never
+    matched by equality."""
     library = _helper_wrapt_library(monkeypatch)
     sample = get(library)
 
@@ -4659,9 +4690,9 @@ def test_class_probe_preserves_a_wrapped_library_attribute(
     a ``wrapt`` wrapper the library holds by its name, pickles: the probe sends the wrapper by
     reference, as the pickler does, and the class loads holding the wrapper itself, which adds
     1000. One holding a wrapper ``runtime()`` made, which no module holds by its name, is refused
-    by the probe with R1's error, which names the attribute through its class, ``Tools.fn``. Were
-    the probe to keep cloudpickle's ``isinstance``, the first would fail with the wrapper's own
-    refusal, and the second would not name the attribute."""
+    by the probe with ``exceptions.UnsendableValueError``, which names the attribute through its
+    class, ``Tools.fn``. Were the probe to keep cloudpickle's ``isinstance``, the first would fail
+    with the wrapper's own refusal, and the second would not name the attribute."""
     library = _helper_wrapt_library(monkeypatch)
     importable = _helper_held_copies(
         monkeypatch, _PROBED_WRAPPER.format(fn="wp_wlib.lsquare"), "wp_tools"
@@ -4717,10 +4748,10 @@ def test_the_pickler_refuses_a_project_wrapper_it_cannot_send_whole(
 ) -> None:
     """A copy of a project function whose global is a function behind a ``wrapt`` decorator that
     adds 1000, a wrapper that no module holds as the same object and whose own reduce raises, is
-    refused by the Pivot pickler, as the coordinator sends a stage's call, with R1's error, which
-    names the global, the wrapper's own type and the fix, caused by the wrapper's own refusal. The
-    pickler never sends in its place the function it wraps, whose copy would return 19 where the
-    project's copy returns 1019."""
+    refused by the Pivot pickler, as the coordinator sends a stage's call, with
+    ``exceptions.UnsendableValueError``, which names the global, the wrapper's own type and the
+    fix, caused by the wrapper's own refusal. The pickler never sends in its place the function it
+    wraps, whose copy would return 19 where the project's copy returns 1019."""
     copies = _helper_held_copies(monkeypatch, _WRAPPED_GLOBAL, "wp_wrapped")
 
     with pytest.raises(exceptions.UnsendableValueError) as raised:
@@ -4743,6 +4774,12 @@ def test_the_pickler_refuses_a_project_wrapper_it_cannot_send_whole(
         pytest.param("import wp_wlib\n\nW = wp_wlib.runtime()\n", True, id="runtime-wrapper"),
         pytest.param("from wp_wlib import lsquare\n", True, id="importable-wrapper"),
         pytest.param("import threading\n\nLOCK = threading.Lock()\n", False, id="lock"),
+        pytest.param(
+            "import threading\n\nLOCK = threading.Lock()\n\n\n"
+            + "def value():\n    with LOCK:\n        return 1\n",
+            False,
+            id="lock-its-function-reads",
+        ),
     ],
 )
 def test_module_trial_counts_a_wrapper_refusal_as_sent(
@@ -4750,11 +4787,16 @@ def test_module_trial_counts_a_wrapper_refusal_as_sent(
 ) -> None:
     """The trial pickle of a module that cloudpickle pickles by value (``_pickles_alone``), with
     the coordinator's own pickler, counts the module as sent where the pickler refuses a runtime
-    wrapper it holds with R1's error, which never leaves the trial, since the stage's own pickle
+    wrapper it holds, an object that advertises a function's name, with
+    ``exceptions.UnsendableValueError``, which never leaves the trial, since the stage's own pickle
     then refuses the stage before it runs with that error, and where it sends the library's
-    wrapper by reference; a module holding a lock, which pickles with neither, is not sent. The
-    engine run's record keeps the answer. Were the trial to count the refusal as not sent, the
-    worker would not bind the module and the stage would run and fail in its body."""
+    wrapper by reference. A module holding a lock, which pickles with neither, is not sent, also
+    where a function of the module reads the lock: the trial counts only the refusal of an object
+    that advertises a function's name, so a helper the worker imports by name that imports the
+    module itself still loads it. The engine run's record keeps the answer. Were the trial to count
+    the wrapper's refusal as not sent, the worker would not bind the module and the stage would run
+    and fail in its body; were it to count the lock its function reads as refused, the stage's own
+    pickle would carry the module and refuse the stage."""
     _helper_wrapt_library(monkeypatch)
     module = _helper_run_time_module(source, "wp_trial")
     trials: executor_core.PickleTrials = {}
@@ -4779,7 +4821,7 @@ def _helper_wrapper_refused(binding: str) -> tuple[type[Exception], str]:
     return exceptions.UnsendableValueError, _REFUSAL.format(binding=binding, kind=_RUNTIME_WRAPPER)
 
 
-# How cloudpickle refuses a lock, which the pickler keeps where R1's refusal does not apply.
+# How cloudpickle refuses a lock, which the pickler keeps where the refusal does not apply.
 _LOCK_REFUSED: tuple[type[Exception], str] = (TypeError, "cannot pickle '_thread.lock' object")
 
 # Project modules whose function `call` reads, from outside its body, a wrapper `wp_wlib.runtime()`
@@ -4895,7 +4937,7 @@ _BINDINGS: list[tuple[str, str, tuple[type[Exception], str]]] = [
 def test_the_refusal_names_the_binding_that_holds_the_object(
     monkeypatch: pytest.MonkeyPatch, source: str, expected: tuple[type[Exception], str]
 ) -> None:
-    """R1's refusal names the binding through which a function the coordinator sends by value
+    """The refusal names the binding through which a function the coordinator sends by value
     reaches the refused object: a global, a positional or keyword-only default or a closure
     variable by its name, an element of a list, a tuple, a dict, a set or a frozenset, or the
     function, an argument or a keyword of a ``functools.partial``, that one of those holds, an
@@ -4911,7 +4953,7 @@ def test_the_refusal_names_the_binding_that_holds_the_object(
 
 # The head of a project module that holds a lock above what follows it.
 _LOCK_ABOVE = "import threading\n\nLOCK = threading.Lock()\n\n\n"
-# R1's refusal of that lock in module `wp_locked`, named through the module.
+# The refusal of that lock in module `wp_locked`, named through the module.
 _LOCKED_MODULE_REFUSED: tuple[type[Exception], str] = (
     exceptions.UnsendableValueError,
     _REFUSAL.format(binding="'wp_locked.LOCK'", kind="_thread.lock"),
@@ -4980,9 +5022,9 @@ def test_a_module_sent_whole_refuses_what_its_functions_read_wherever_it_stands(
     each function the module carries goes by value, so the pickler takes, before any attribute, what
     each of them reads directly: a function of the module, a method, a static method or a class
     method of a class of the module, through a global, a default or a closure variable. Such a lock
-    is refused with R1's error, named through the module, as it is where the function comes first;
-    a lock that no function of the module reads keeps pickle's own error. Were the reads taken only
-    as the pickle reaches each function, every reader row would fail with pickle's error."""
+    is refused, named through the module, as it is where the function comes first; a lock that no
+    function of the module reads keeps pickle's own error. Were the reads taken only as the pickle
+    reaches each function, every reader row would fail with pickle's error."""
     module = _helper_run_time_module(source, "wp_locked")
 
     assert _helper_dump_error(module) == expected, "the pickle should fail as its row says"
@@ -5002,7 +5044,7 @@ def test_a_stage_pool_keeps_pickles_error_for_a_lock_its_module_function_reads(
     """A stage's pool, which sends a module of the project whole as the coordinator does
     (``_JobPickler``), with a module version or without one, keeps pickle's own error for a lock
     that a function of the module reads, above which it stands: the override's ``PicklingError``,
-    caused by pickle's ``TypeError``, not R1's refusal."""
+    caused by pickle's ``TypeError``, not ``exceptions.UnsendableValueError``."""
     source = _LOCK_ABOVE + "def compute():\n    with LOCK:\n        return 1\n"
     module = _helper_run_time_module(source, "wp_locked")
 

@@ -178,11 +178,10 @@ _MAIN_MODULES: Final = frozenset({"__main__", "__mp_main__"})
 def _module_holds(module_name: str, qualname: str, obj: object) -> bool:
     """Whether the module that ``sys.modules`` maps ``module_name`` to holds ``obj`` itself
     (``is``, never ``==``) under the dotted ``qualname``, each part read with ``getattr``, as the
-    loading process finds it (``_load_reference``): never a program's own module
-    (``_MAIN_MODULES``); nothing where ``sys.modules`` maps the name to no module, by its own type,
-    such as None; nothing where a part is empty or a read raises."""
-    if module_name in _MAIN_MODULES:
-        return False
+    loading process finds it (``_load_reference``): nothing where ``sys.modules`` maps the name to
+    no module, by its own type, such as None; nothing where a part is empty or a read raises. A
+    program's own module (``_MAIN_MODULES``) holds what it holds: each caller decides which of
+    those names it takes."""
     found: object = sys.modules.get(module_name)
     if not _of_type(found, _stdlib_types.ModuleType):
         return False
@@ -199,12 +198,14 @@ def _module_holds(module_name: str, qualname: str, obj: object) -> bool:
 def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> bool:
     """Whether ``obj``, a class, a function or a ``typing.TypeVar``, is one cloudpickle would
     pickle by value (``_should_pickle_by_reference``, and ``_typevar_reduce`` for a ``TypeVar``),
-    decided through public interfaces only: no module holds it by its name, a class's or a
-    function's qualified name or a ``TypeVar``'s ``__name__`` (``_module_holds``: one defined in
-    ``__main__``, a lambda, one defined in a function or built at run time by
+    decided through public interfaces only: its module is ``__main__``, no module holds it by its
+    name, a class's or a function's qualified name or a ``TypeVar``'s ``__name__``
+    (``_module_holds``: a lambda, one defined in a function or built at run time by
     ``pydantic.create_model``, or a copy unpickled by value, whose module is not imported or holds
     another object by that name), or its module is registered by value (discovery registers the
-    project's modules, ``discovery._track_root_modules``). Where ``obj.__module__`` is None, its
+    project's modules, ``discovery._track_root_modules``). As cloudpickle does, it excludes
+    ``__main__`` alone: one that ``__mp_main__`` holds, as ``multiprocessing`` names a program's
+    own module in a process it starts, goes by reference. Where ``obj.__module__`` is None, its
     module is the one ``_module_holding`` finds, as cloudpickle's ``_whichmodule`` finds it.
     Unlike cloudpickle, it takes nothing that ``sys.modules`` maps a name to that is no module, and
     no part of a name whose read raises, for a module that holds ``obj``.
@@ -222,7 +223,7 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> b
         module_name = _module_holding(obj, name)
         if module_name is None:
             return True
-    elif not _module_holds(module_name, name, obj):
+    elif module_name == "__main__" or not _module_holds(module_name, name, obj):
         return True
     return loaded_source.pickled_by_value(module_name, cloudpickle.list_registry_pickle_by_value())
 
@@ -343,7 +344,8 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # (``_reduce_module``), and the names of the globals a code object reads
 # (``_extract_code_globals``), whose values it sends with a function by value, which
 # ``_Bindings.add_module`` takes for each function of a module sent whole before any attribute
-# of the module pickles, so the order of the module's definitions does not decide R1's refusal.
+# of the module pickles, so the order of the module's definitions does not decide whether
+# ``exceptions.UnsendableValueError`` refuses a value one of those functions reads.
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
     _MAKE_FUNCTION: Final = cloudpickle_module._make_function  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
@@ -386,8 +388,10 @@ class Pickler(cloudpickle.Pickler):
     sends by value reads directly (``_refuses_unsendable_reads``), whose own reduce fails, naming
     the binding its pickle reached it through (``_Bindings``)."""
 
-    # Whether R1's refusal reaches a value that a function this pickler sends by value reads
-    # directly, whatever its type (``_Bindings``): the stage's code, which the coordinator sends.
+    # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
+    # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
+    # which the coordinator sends. A module's trial pickle (``_ModuleTrialPickler``) and a stage's
+    # pool (``_JobPickler``) keep pickle's own error for such a value.
     _refuses_unsendable_reads: ClassVar[bool] = True
 
     _made_modules: dict[int, _MadeModuleRecord]
@@ -540,23 +544,23 @@ class _Binding(NamedTuple):
     name: object
 
     def text(self) -> str:
-        """The binding as R1's refusal names it: ``W``, ``company.local.W``, ``Holder.fn``."""
+        """The binding as the refusal names it: ``W``, ``company.local.W``, ``Holder.fn``."""
         return f"{self.name}" if self.owner is None else f"{self.owner}.{self.name}"
 
 
 @final
 class _Bindings:
     """The bindings through which one pickle reaches what it sends, kept as it reaches the places
-    that bind them, for R1's refusal (``_reduce_other_object``) to name what holds the object it
-    refuses (``binding``): each global (cloudpickle's extracted ``__globals__``), positional
-    default, keyword-only default and closure variable of a function sent by value, by its name
-    (``add_function``), and each attribute of a module and each entry of the dictionary of a class
-    sent by value, through the module's name or the class's qualified name (``add_namespace``,
-    ``add_module``). An object's first binding stays its own. Where ``reads`` is set, the values
-    that a function's code reads directly are kept apart too (``read_directly``): R1's refusal
-    reaches them whatever their type. Each object is kept by its id beside the object, which keeps
-    that id from going to another object while the pickler lasts, so no lookup runs an object's
-    ``__eq__`` or ``__hash__``."""
+    that bind them, for the refusal, ``exceptions.UnsendableValueError``
+    (``_reduce_other_object``), to name what holds the object it refuses (``binding``): each global
+    (cloudpickle's extracted ``__globals__``), positional default, keyword-only default and closure
+    variable of a function sent by value, by its name (``add_function``), and each attribute of a
+    module and each entry of the dictionary of a class sent by value, through the module's name or
+    the class's qualified name (``add_namespace``, ``add_module``). An object's first binding stays
+    its own. Where ``reads`` is set, the values that a function's code reads directly are kept
+    apart too (``read_directly``): the refusal reaches them whatever their type. Each object is
+    kept by its id beside the object, which keeps that id from going to another object while the
+    pickler lasts, so no lookup runs an object's ``__eq__`` or ``__hash__``."""
 
     def __init__(self, reads: bool) -> None:
         self._names = dict[int, _Binding]()
@@ -597,7 +601,9 @@ class _Bindings:
         bound through ``owner``, the module's name or the class's qualified name. A snapshot,
         which ``tuple`` builds in C under the GIL: a thread can set an attribute meanwhile."""
         for name, value in tuple(_DICT_ITEMS(namespace)):
-            self._names.setdefault(id(value), _Binding(value, owner, name))
+            key = id(value)
+            if key not in self._names:
+                self._names[key] = _Binding(value, owner, name)
 
     def add_module(
         self, owner: str, namespace: dict[str, object], attributes: dict[str, object]
@@ -622,7 +628,7 @@ class _Bindings:
         return self._reads is not None and id(obj) in self._reads
 
     def binding(self, obj: object) -> str | None:
-        """What R1's refusal names as holding ``obj``: its own binding, quoted, else the first
+        """What the refusal names as holding ``obj``: its own binding, quoted, else the first
         kept that holds it one level down (``_binding_inside``); None where none does."""
         own = self._names.get(id(obj))
         if own is not None:
@@ -634,9 +640,11 @@ class _Bindings:
         return None
 
     def _add_read(self, name: object, value: object) -> None:
-        self._names.setdefault(id(value), _Binding(value, None, name))
+        key = id(value)
+        if key not in self._names:
+            self._names[key] = _Binding(value, None, name)
         if self._reads is not None:
-            self._reads[id(value)] = value
+            self._reads[key] = value
 
 
 def _functions_carried(
@@ -676,7 +684,7 @@ def _function_of_member(member: object) -> object:
 
 
 def _binding_inside(container: object, name: str, obj: object) -> str | None:
-    """How R1's refusal names ``obj`` where ``container``, bound as ``name``, holds it one level
+    """How the refusal names ``obj`` where ``container``, bound as ``name``, holds it one level
     down, by their exact types, read with no method of a subclass: ``'name[0]'`` in a ``list`` or
     a ``tuple``, ``'name[key]'``, with the key's ``repr``, among a ``dict``'s values,
     ``an element of 'name'`` in a ``set`` or a ``frozenset``, and ``'name.func'``,
@@ -723,12 +731,14 @@ def _function_metadata(obj: object) -> tuple[str, str] | None:
 
 def _sent_by_reference(obj: object, module_name: str, qualname: str) -> bool:
     """Whether ``obj``, which advertises ``module_name`` and ``qualname`` (``_function_metadata``),
-    goes by reference (``_load_reference``): ``qualname`` names no function's local, neither the
-    module nor a package of it is registered by value (``loaded_source.pickled_by_value``), whose
-    copy the worker would not import, and the module holds ``obj`` itself under ``qualname``
-    (``_module_holds``)."""
+    goes by reference (``_load_reference``): the module is no program's own (``_MAIN_MODULES``),
+    which another process does not import by that name, ``qualname`` names no function's local,
+    neither the module nor a package of it is registered by value
+    (``loaded_source.pickled_by_value``), whose copy the worker would not import, and the module
+    holds ``obj`` itself under ``qualname`` (``_module_holds``)."""
     return (
-        "<locals>" not in qualname
+        module_name not in _MAIN_MODULES
+        and "<locals>" not in qualname
         and not loaded_source.pickled_by_value(
             module_name, cloudpickle.list_registry_pickle_by_value()
         )
@@ -754,7 +764,7 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     them, and one that a function sent by value reads directly (``_Bindings.read_directly``), goes
     with the reduce of its own type that the C pickler would use, its dispatch table's entry for
     the type, else the object's ``__reduce_ex__``, handed to pickle, which does not run it again;
-    where that raises, R1's refusal, ``exceptions.UnsendableValueError``, names what holds the
+    where that raises, the refusal, ``exceptions.UnsendableValueError``, names what holds the
     object (``_refusal_message``), caused by that error, so a wrapper never goes as the function
     it wraps. Every other object goes as pickle sends it, with pickle's error: one that advertises
     neither and that only another value holds, such as a lock in a list."""
@@ -774,10 +784,11 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
 
 
 def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str] | None) -> str:
-    """R1's refusal of ``obj``, on one line: what holds it, ``binding`` (``_Bindings.binding``),
-    or, where none was found, a value the stage reads; its own type, named with its module unless
-    that is ``builtins``, and what it stands for where it advertises a module and a qualified name
-    (``metadata``); and the fix, to make it inside the stage's code."""
+    """The message of the refusal of ``obj``, ``exceptions.UnsendableValueError``, on one line:
+    what holds it, ``binding`` (``_Bindings.binding``), or, where none was found, a value the stage
+    reads; its own type, named with its module unless that is ``builtins``, and what it stands for
+    where it advertises a module and a qualified name (``metadata``); and the fix, to make it
+    inside the stage's code."""
     kind = type(obj)
     name = kind.__qualname__
     if kind.__module__ != "builtins":
@@ -955,8 +966,9 @@ class _SubclassProbe(cloudpickle.Pickler):
     (``executor/AGENTS.md`` gives the measured worst case). It sorts what it pickles by its own
     type and sends or refuses what is no function, class or module as ``pickler`` does
     (``_reduce_other_object``), with ``pickler``'s ``bindings``, which it adds the reads of each
-    function and the dictionary of each class it sends by value to, so R1's refusal leaves the
-    probe, and the dump that asked, naming what it refused."""
+    function and the dictionary of each class it sends by value to, so the refusal,
+    ``exceptions.UnsendableValueError``, leaves the probe, and the dump that asked, naming what it
+    refused."""
 
     def __init__(
         self, cls: type, subclasses: set[int], pickler: pickle.Pickler, bindings: _Bindings
@@ -1247,13 +1259,14 @@ class _JobPickler(Pickler):
         """The reduce ``_reduce_module`` gives ``module`` where it has a module version
         (``_module_version``), which loads it as the module of that version in the loading
         process, even where ``sys.modules`` holds another module of its name, each of its
-        attributes named through the module (``_Bindings.add_module``, which keeps no reads for
-        this pickler); else ``Pickler``'s."""
+        attributes named through the module (``_Bindings.add_namespace``; this pickler keeps no
+        direct reads, ``_refuses_unsendable_reads``, so it takes no function's reads here); else
+        ``Pickler``'s."""
         namespace = _MODULE_DICT(module)
         version = _module_version(namespace)
         if version is None:
             return super()._module_object_reduce(module)
-        self._bindings.add_module(version[0], namespace, namespace)
+        self._bindings.add_namespace(version[0], namespace)
         return _reduce_module_of_version(namespace, version)
 
 
@@ -2481,10 +2494,11 @@ def create_fresh_executor(
 
 
 # Whether the coordinator sends each module cloudpickle pickles by value that a stage reads through
-# its package, as its trial pickle with `Pickler` decides (`_pickles_alone`), by module object,
-# kept for one engine run: the engine makes one for each run (`Engine._orchestrate_execution`), so
-# a module that many stages read, as a matrix's do, is tried once in a run, and a later run, whose
-# module may hold other values, or be another object after a reload, tries again.
+# its package, as its trial pickle with `_ModuleTrialPickler` decides (`_pickles_alone`), by module
+# object, kept for one engine run: the engine makes one for each run
+# (`Engine._orchestrate_execution`), so a module that many stages read, as a matrix's do, is tried
+# once in a run, and a later run, whose module may hold other values, or be another object after a
+# reload, tries again.
 type PickleTrials = dict[_stdlib_types.ModuleType, bool]
 
 
@@ -2559,6 +2573,16 @@ class _Discarded:
         return len(data)
 
 
+@final
+class _ModuleTrialPickler(Pickler):
+    """``Pickler`` for the trial pickle of a module (``_pickles_alone``), which keeps pickle's own
+    error for a value that a function of the module reads directly
+    (``_refuses_unsendable_reads``): only the refusal of an object that advertises a function's
+    name counts the module as sent."""
+
+    _refuses_unsendable_reads: ClassVar[bool] = False
+
+
 def _sent_submodules(
     names: Sequence[str], pickle_trials: PickleTrials
 ) -> tuple[_stdlib_types.ModuleType | str, ...]:
@@ -2572,10 +2596,11 @@ def _sent_submodules(
     sent by its name, with no trial pickle, for the worker to import before anything of the stage
     runs (`worker._sent_submodules_bound`), not as it unpickles the call, where an import that
     fails would break the pool. One that cloudpickle pickles by value is sent as the module, in
-    the stage's pickle, where it pickles alone (`_pickles_alone`), or where R1's refusal of a value
-    it holds stops it, which the stage's own pickle then raises before the stage runs. A module
-    whose trial pickle raises another error, as one holding a `threading.Lock` does, is not sent:
-    the worker's call, which would carry it whole, could not be pickled. Why:
+    the stage's pickle, where it pickles alone or its trial pickle refuses an object it holds that
+    advertises a function's name (`_pickles_alone`), a refusal that the stage's own pickle then
+    raises before the stage runs. A module whose trial pickle raises another error, as one holding
+    a `threading.Lock` does, whether or not a function of it reads the lock, is not sent: the
+    worker's call, which would carry it whole, could not be pickled. Why:
     `docs/architecture/fingerprinting.md`, "Imports a Stage Makes While It Runs"."""
     by_value = cloudpickle.list_registry_pickle_by_value()
     sent = list[_stdlib_types.ModuleType | str]()
@@ -2595,17 +2620,23 @@ def _sent_submodules(
 
 
 def _pickles_alone(module: _stdlib_types.ModuleType, pickle_trials: PickleTrials) -> bool:
-    """Whether Pivot's own `Pickler`, with which the coordinator pickles the stage's call, pickles
-    `module`, which cloudpickle pickles by value, alone, or raises R1's refusal there
-    (`exceptions.UnsendableValueError`): its whole namespace, written nowhere, in the coordinator's
-    event loop, once per module object in an engine run (`pickle_trials`). A refused module is
-    sent, so the stage's own pickle raises the refusal before the stage runs, where a module left
-    out would let the stage run and fail in its body. Any other error leaves it out, and no error
-    leaves the trial, which runs outside the engine's path for a stage that fails."""
+    """Whether the coordinator sends `module`, which cloudpickle pickles by value, in the stage's
+    pickle: where Pivot's own pickler pickles it alone, its whole namespace, written nowhere, in the
+    coordinator's event loop, once per module object in an engine run (`pickle_trials`), or
+    refuses there an object it holds that advertises a function's name
+    (`exceptions.UnsendableValueError`), which the stage's own pickle then raises before the stage
+    runs. The trial pickles with `_ModuleTrialPickler`, which keeps pickle's own error for a value
+    that a function of the module reads directly, so a module that holds a value pickle cannot
+    send, such as a lock, is left out whether or not its functions read it; the stage's own pickle
+    still refuses such a value that a function it sends by value reads directly. A module left out
+    reaches the worker only where code there imports it itself, as a helper the worker imports by
+    name can, from the module's file; code there that reads it through its package alone then
+    fails in the stage's body. No error leaves the trial, which runs outside the engine's path for
+    a stage that fails."""
     if (known := pickle_trials.get(module)) is not None:
         return known
     try:
-        Pickler(_Discarded()).dump(module)
+        _ModuleTrialPickler(_Discarded()).dump(module)
     except exceptions.UnsendableValueError:
         pickles = True
     except Exception:  # noqa: BLE001 - a module that does not pickle alone is not sent
