@@ -47,11 +47,16 @@ with pipeline:
 """
 
 
-def create_noop_project(project: pathlib.Path) -> None:
-    """Create a project with a pipeline containing one no-op stage."""
+def create_project(project: pathlib.Path, pipeline: str) -> None:
+    """Create a project whose ``pipeline.py`` holds the source ``pipeline``."""
     (project / ".pivot").mkdir(parents=True)
     (project / ".git").mkdir()
-    (project / "pipeline.py").write_text(_NOOP_PIPELINE)
+    (project / "pipeline.py").write_text(pipeline)
+
+
+def create_noop_project(project: pathlib.Path) -> None:
+    """Create a project with a pipeline containing one no-op stage."""
+    create_project(project, _NOOP_PIPELINE)
 
 
 def process_signal_disposition(pid: int, signum: int) -> str:

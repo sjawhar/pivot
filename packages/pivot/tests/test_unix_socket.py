@@ -262,10 +262,7 @@ async def _helper_end_a_waiting_receive(
 async def _helper_end_a_blocked_send(
     client: anyio.abc.SocketStream, peer: anyio.abc.SocketStream
 ) -> None:
-    raw = client.extra(anyio.abc.SocketAttribute.raw_socket)
-    raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-    task = asyncio.create_task(client.send(b"x" * (1024 * 1024)))
-    await anyio.wait_all_tasks_blocked()
+    task = await _helper_blocked_send(_STREAM, client)
     assert not task.done(), "the send must be blocked on the full socket buffer"
     unix_socket.end_waits(client)
     with pytest.raises(anyio.BrokenResourceError) as failure:

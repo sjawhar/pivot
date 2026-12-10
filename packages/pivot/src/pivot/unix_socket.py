@@ -104,7 +104,7 @@ async def receive(stream: anyio.abc.SocketStream, max_bytes: int) -> bytes:
         try:
             data = raw.recv(max_bytes)
         except BlockingIOError:
-            await _wait_readable(stream)
+            await _wait_readable(stream, raw)
         except OSError as error:
             if raw.fileno() == -1:
                 raise anyio.ClosedResourceError from None
@@ -124,7 +124,7 @@ async def send(stream: anyio.abc.SocketStream, data: bytes) -> None:
         try:
             sent = raw.send(view)
         except BlockingIOError:
-            await _wait_writable(stream)
+            await _wait_writable(stream, raw)
         except OSError as error:
             if raw.fileno() == -1:
                 raise anyio.ClosedResourceError from None
@@ -142,13 +142,14 @@ async def aclose(stream: anyio.abc.SocketStream) -> None:
 
 
 # Readiness waits of their own, so that pivot-tui's socket recorder sees a cancel in the wait
-# itself, as it sees one in anyio's own stream waits, and not one at the first checkpoint.
-async def _wait_readable(stream: anyio.abc.SocketStream) -> None:
-    await anyio.wait_readable(stream.extra(anyio.abc.SocketAttribute.raw_socket))
+# itself, as it sees one in anyio's own stream waits, and not one at the first checkpoint. The
+# recorder names their first argument, the stream, as the wait's owner; ``raw`` is its socket.
+async def _wait_readable(_stream: anyio.abc.SocketStream, raw: socket.socket) -> None:
+    await anyio.wait_readable(raw)
 
 
-async def _wait_writable(stream: anyio.abc.SocketStream) -> None:
-    await anyio.wait_writable(stream.extra(anyio.abc.SocketAttribute.raw_socket))
+async def _wait_writable(_stream: anyio.abc.SocketStream, raw: socket.socket) -> None:
+    await anyio.wait_writable(raw)
 
 
 def end_waits(stream: anyio.abc.SocketStream) -> None:

@@ -805,9 +805,9 @@ class AgentRpcSource:
 
         It holds the lock of the socket path from its start until its listener has closed, also
         when its start fails, it is cancelled or it raises. A claim it was handed it takes over
-        (``SocketClaim.adopt``); without one, it claims the path itself (``claim_socket``).
-        Either way it checks the path again under that hold, so that it refuses a listener that
-        took the path after the claim's check. Refuses to start, with a ``PivotError``, where the
+        (``SocketClaim.adopt``); without one, it takes the path's lock itself; either way it
+        checks the path under that hold, so that it refuses a listener that took the path after
+        the command's check of a handed claim. Refuses to start, with a ``PivotError``, where the
         claim refuses: for example, while another server holds the path's lock or a server
         answers on the socket path; and with a ``RuntimeError`` where the claim it was handed was
         already released. An ``accept`` that fails (EMFILE, ENFILE) does not stop it: anyio's
@@ -822,11 +822,14 @@ class AgentRpcSource:
         normally ends by readiness, not cancellation. Request handling remains cancellable;
         the ``commit``, ``diff_output`` and ``explain`` worker threads are still awaited.
         """
-        claim = self._claim.adopt() if self._claim is not None else claim_socket(self._socket_path)
+        claim = (
+            self._claim.adopt()
+            if self._claim is not None
+            else SocketClaim(self._socket_path, _take_lock(self._socket_path))
+        )
         try:
-            # A listener may have taken the path since the claim's check (the command's, for a
-            # handed claim). After the source's own claim this check finds, under the same hold,
-            # what that claim's check left: nothing, so it permits as that check did.
+            # The command's check of a handed claim came earlier: a listener may have taken the
+            # path since
             _check_path(self._socket_path)
             # The probe cannot yield; honour a pending stop before entering the shielded bind.
             await anyio.lowlevel.checkpoint()

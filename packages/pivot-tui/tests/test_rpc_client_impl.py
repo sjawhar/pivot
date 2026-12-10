@@ -1139,9 +1139,10 @@ async def test_reply_before_deadline_returns_result(
                     reply[len(reply) * i // writes : len(reply) * (i + 1) // writes]
                     for i in range(writes)
                 ]
-                for part in parts:
-                    _helper_write(deadline["peer"], part)
+                _helper_write(deadline["peer"], parts[0])
+                for part in parts[1:]:
                     await anyio.sleep(0.05)
+                    _helper_write(deadline["peer"], part)
                 status = await call
             finally:
                 await asyncio.gather(call, return_exceptions=True)

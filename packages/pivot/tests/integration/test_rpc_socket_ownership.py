@@ -445,8 +445,7 @@ async def test_socket_path_that_cannot_be_removed_stops_the_new_server(
     start and names the path and the error. (Where ``locks/`` cannot be made, the lock refuses
     first: ``test_ownership_io_failure_refuses_without_unlink[unwritable-directory]``.)"""
     socket_path = set_project_root / serve_test_support.SOCKET
-    helpers.occupy(socket_path, "socket")
-    _helper_lock_path(socket_path).parent.mkdir()
+    _helper_stale_socket_and_locks(socket_path)
     socket_path.parent.chmod(0o500)
 
     message = await _helper_refusal(socket_path)
@@ -507,6 +506,15 @@ _NOT_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root passes every acce
 def _helper_lock_path(socket_path: pathlib.Path) -> pathlib.Path:
     """The lock file of the socket at ``socket_path``, as the claim's contract names it."""
     return socket_path.parent / "locks" / f"{socket_path.name}.lock"
+
+
+def _helper_stale_socket_and_locks(socket_path: pathlib.Path) -> pathlib.Path:
+    """Put a stale socket at ``socket_path`` and an empty ``locks/`` beside it; return the lock
+    path, where nothing stands yet."""
+    helpers.occupy(socket_path, "socket")
+    lock = _helper_lock_path(socket_path)
+    lock.parent.mkdir()
+    return lock
 
 
 def _helper_flock_outcome(lock: pathlib.Path) -> str:
@@ -772,17 +780,10 @@ async def test_socket_lstat_failure_refuses_without_removal(
     """A stale socket whose ``lstat`` fails (``EIO``, injected): the new server refuses with the
     read diagnostic, removes nothing, and releases the lock, so a later claim succeeds."""
     socket_path = set_project_root / serve_test_support.SOCKET
-    helpers.occupy(socket_path, "socket")
-    identity = _helper_identity(socket_path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(
-            pathlib.Path,
-            "lstat",
-            functools.partialmethod(
-                _helper_fail_lstat, original=pathlib.Path.lstat, failing=socket_path
-            ),
-        )
+        _helper_occupy_unreadable(socket_path, patch)
+        identity = _helper_identity(socket_path)
         message = await _helper_refusal(socket_path)
     kept = _helper_identity(socket_path)
     reclaimed = _helper_claim_outcome(socket_path)
@@ -929,47 +930,37 @@ def _helper_no_socket_directory(
 def _helper_socket_directory_is_a_file(
     socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    socket_path.parent.write_text("a file, not a directory")
+    helpers.occupy(socket_path.parent, "regular_file")
 
 
 def _helper_locks_is_a_file(socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     helpers.occupy(socket_path, "socket")
-    _helper_lock_path(socket_path).parent.write_text("a file, not a directory")
+    helpers.occupy(_helper_lock_path(socket_path).parent, "regular_file")
 
 
 def _helper_unwritable_locks_directory(
     socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``locks/`` that this user may not write, with no lock file in it."""
-    helpers.occupy(socket_path, "socket")
-    locks = _helper_lock_path(socket_path).parent
-    locks.mkdir()
-    locks.chmod(0o500)
+    _helper_stale_socket_and_locks(socket_path).parent.chmod(0o500)
 
 
 def _helper_lock_is_a_link(socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch) -> None:
-    """A link at the lock path to ``target``, which does not exist."""
-    helpers.occupy(socket_path, "socket")
-    lock = _helper_lock_path(socket_path)
-    lock.parent.mkdir()
-    lock.symlink_to("target")
+    """A link at the lock path to nothing."""
+    helpers.occupy(_helper_stale_socket_and_locks(socket_path), "dangling_symlink")
 
 
 def _helper_lock_is_a_fifo(
     socket_path: pathlib.Path, _monkeypatch: pytest.MonkeyPatch, mode: int
 ) -> None:
-    helpers.occupy(socket_path, "socket")
-    lock = _helper_lock_path(socket_path)
-    lock.parent.mkdir()
-    os.mkfifo(lock)
+    lock = _helper_stale_socket_and_locks(socket_path)
+    helpers.occupy(lock, "fifo")
     lock.chmod(mode)
 
 
 def _helper_lock_open_fails(socket_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``os.open``, as ``agent_rpc`` calls it, fails with ``EMFILE`` for the lock path alone."""
-    helpers.occupy(socket_path, "socket")
-    lock = _helper_lock_path(socket_path)
-    lock.parent.mkdir()
+    lock = _helper_stale_socket_and_locks(socket_path)
     monkeypatch.setattr(
         os, "open", functools.partial(_helper_fail_open, original=os.open, failing=lock)
     )
@@ -977,10 +968,7 @@ def _helper_lock_open_fails(socket_path: pathlib.Path, monkeypatch: pytest.Monke
 
 def _helper_lock_flock_fails(socket_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``fcntl.flock``, as ``agent_rpc`` calls it, fails once with ``ENOLCK`` (no lock manager)."""
-    helpers.occupy(socket_path, "socket")
-    lock = _helper_lock_path(socket_path)
-    lock.parent.mkdir()
-    lock.touch()
+    helpers.occupy(_helper_stale_socket_and_locks(socket_path), "regular_file")
     monkeypatch.setattr(
         fcntl,
         "flock",
@@ -1090,7 +1078,7 @@ def _helper_make_read_only_lock_file(socket_path: pathlib.Path) -> None:
     """This user's lock file, at mode 0o444."""
     lock = _helper_lock_path(socket_path)
     lock.parent.mkdir()
-    lock.touch()
+    helpers.occupy(lock, "regular_file")
     lock.chmod(0o444)
 
 
@@ -1171,6 +1159,47 @@ def test_a_read_only_lock_file_still_locks(
 def _helper_hand_nothing(_socket_path: pathlib.Path) -> contextlib.nullcontext[None]:
     """No claim to hand: the source claims the path itself."""
     return contextlib.nullcontext()
+
+
+@pytest.mark.parametrize(
+    ("holder", "plant", "refusal"),
+    [
+        pytest.param(
+            agent_rpc.claim_socket,
+            functools.partial(_helper_occupy, kind="directory"),
+            _helper_listening_refusal(".pivot/agent.sock"),
+            id="held-lock-directory",
+        ),
+        pytest.param(
+            _helper_hand_nothing,
+            _helper_locks_is_a_file,
+            "Cannot lock .pivot/locks/agent.sock.lock for .pivot/agent.sock:"
+            + f" {os.strerror(errno.EEXIST)}.",
+            id="locks-is-a-file",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_source_without_a_claim_refuses_as_a_claim_does(
+    set_project_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    holder: Callable[[pathlib.Path], contextlib.AbstractContextManager[object]],
+    plant: Callable[[pathlib.Path, pytest.MonkeyPatch], None],
+    refusal: str,
+) -> None:
+    """A source handed no claim takes the path's lock itself before it checks the path: while
+    another holds the lock, or where the lock cannot be made, it refuses as ``claim_socket``
+    does and leaves the path as it stands."""
+    socket_path = set_project_root / serve_test_support.SOCKET
+
+    with holder(socket_path):
+        plant(socket_path, monkeypatch)
+        identity = _helper_identity(socket_path)
+        message = await _helper_refusal(socket_path)
+        kept = _helper_identity(socket_path)
+
+    assert message == refusal, message
+    assert kept == identity, "the source changed the path"
 
 
 @pytest.mark.parametrize(
@@ -1438,7 +1467,7 @@ async def _helper_start_ending(source: agent_rpc.AgentRpcSource, scope: anyio.Ca
         pytest.param(_helper_fail_the_bind, math.inf, "EACCES", id="bind"),
         pytest.param(_helper_fail_the_chmod, math.inf, "EPERM", id="chmod"),
         # A stop requested before the start lands at its first checkpoint, the one after the
-        # claim and its checks, which do not yield
+        # claim and its check, which do not yield
         pytest.param(
             _helper_take_the_path_at_the_checkpoint,
             -math.inf,
@@ -1697,13 +1726,16 @@ with pipeline:
 # (after its check of the socket path), and, through the entry `click` (`cli.cli.main` with
 # `standalone_mode=False`, so that this script goes on after the command returns), where the TUI
 # would run, and after the command returned. Each outcome is written once to its file in the
-# directory argv[2]: "refused", "acquired", or the name of the error that making, opening or
-# locking the lock file raised. In place of the TUI, the script waits until the socket answers
-# `status` (at most 10 s), tries the lock, and writes the release file argv[3] of
-# _BARRIER_PIPELINE. The entry `console` runs the command as the console script does, so that
-# serve takes SIGTERM. Only the lock file's contract is used, so this runs on a pivot without
-# the lock, where every try is acquired. The worker processes import this file as `__mp_main__`
-# (multiprocessing's spawn), so only the main process runs the command.
+# directory argv[2], whole, so that a poll never reads it half written: "refused", "acquired",
+# "unanswered", or the name of the error that making, opening or locking the lock file raised.
+# In place of the TUI, the script waits until the socket answers `status` (at most 10 s) and
+# tries the lock; where the socket never answered, it writes "unanswered" in place of the try's
+# outcome, since the command's own claim refuses the try whether or not its server listens.
+# Then it writes the release file argv[3] of _BARRIER_PIPELINE. The entry `console` runs the
+# command as the console script does, so that serve takes SIGTERM. Only the lock file's contract
+# is used, so this runs on a pivot without the lock, where every try is acquired. The worker
+# processes import this file as `__mp_main__` (multiprocessing's spawn), so only the main
+# process runs the command.
 _CLAIM_PROBE = """\
 import errno
 import fcntl
@@ -1743,7 +1775,9 @@ def _try_the_lock():
 def _report(name, outcome):
     report = _paths["reports"] / name
     if not report.exists():
-        report.write_text(outcome)
+        partial = report.with_name(name + ".partial")
+        partial.write_text(outcome)
+        partial.replace(report)
 
 
 def _build_after_a_try_of_the_lock(self, *args, **kwargs):
@@ -1764,9 +1798,11 @@ def _answers():
 
 def _run_in_place_of_the_tui(_app):
     deadline = time.monotonic() + 10
-    while not _answers() and time.monotonic() < deadline:
+    answered = _answers()
+    while not answered and time.monotonic() < deadline:
         time.sleep(0.05)
-    _report("serving", _try_the_lock())
+        answered = _answers()
+    _report("serving", _try_the_lock() if answered else "unanswered")
     _paths["release"].touch()
 
 
@@ -1915,10 +1951,8 @@ def test_second_server_exits_1_before_any_worker_naming_the_socket(
     exits 1 and names the socket path, before it runs any stage: even with ``--force`` its stage
     runs no second time."""
     project_root = tmp_path / "project"
-    (project_root / ".pivot").mkdir(parents=True)
-    (project_root / ".git").mkdir()
     runs = tmp_path / "runs.log"
-    (project_root / "pipeline.py").write_text(_RECORDING_PIPELINE.format(log=str(runs)))
+    serve_test_support.create_project(project_root, _RECORDING_PIPELINE.format(log=str(runs)))
     monkeypatch.chdir(project_root)
     serve = (helpers.PIVOT, "repro", "--watch", "--serve")
 
@@ -2256,14 +2290,12 @@ def test_every_serving_command_holds_its_claim_from_its_check_to_its_listener(
     its server stops: a try of the lock from another open file description is refused when the
     command builds its engine, and while it serves."""
     project_root = tmp_path / "project"
-    (project_root / ".pivot").mkdir(parents=True)
-    (project_root / ".git").mkdir()
     reports = tmp_path / "reports"
     reports.mkdir()
     release = tmp_path / "release"
     log = tmp_path / "runs.log"
-    (project_root / "pipeline.py").write_text(
-        _BARRIER_PIPELINE.format(release=str(release), log=str(log))
+    serve_test_support.create_project(
+        project_root, _BARRIER_PIPELINE.format(release=str(release), log=str(log))
     )
     launcher = tmp_path / "claim_probe.py"
     launcher.write_text(_CLAIM_PROBE)
@@ -2300,10 +2332,8 @@ def test_killed_owner_releases_socket_claim(
     of it lives on), releases the socket's lock: a new server binds the path, the stale socket
     included, and answers."""
     project_root = tmp_path / "project"
-    (project_root / ".pivot").mkdir(parents=True)
-    (project_root / ".git").mkdir()
     runs = tmp_path / "runs.log"
-    (project_root / "pipeline.py").write_text(_RECORDING_PIPELINE.format(log=str(runs)))
+    serve_test_support.create_project(project_root, _RECORDING_PIPELINE.format(log=str(runs)))
     monkeypatch.chdir(project_root)
     serve = (helpers.PIVOT, "repro", "--watch", "--serve")
 
