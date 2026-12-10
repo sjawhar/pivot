@@ -387,20 +387,20 @@ it passed, and once `emit` has written the record the deferral marks that key pr
 filter or formatter that changes the record after the deferral's filter cannot change what is
 marked, and a handling whose deferral filter did not pass the record marks nothing. Inside a
 collecting call on a terminal, the mark waits for the call's final write. A write accepted before
-takeover that ends after it is still marked. Nothing is marked when `emit` raises, when the write
-fails where Pivot makes it (in its `StreamHandler.emit` hook or a collecting call's final write;
-a flush that fails after the write is no failed write), once the deferral is released, or while
-an equal record is held for release. Only a written warning is marked, so a warning equal to one
-marked printed has already printed and is not printed again. An own `emit` that writes directly
-and returns, without writing or after a failure it handles itself, is taken as written, as
-logging's `Handler.handle` reports it handled. Without Pivot's logging hooks, which every CLI
-invocation installs, nothing is marked. Two repeats remain. Two calls in flight at once, before
-either writes, can each print an equal warning, as two threads logging through a plain handler
-can, since logging runs its filters before it takes the handler's lock. A warning that an own
-`handle` writes without `Handler.handle`, to its stream or through a direct `emit`, is not marked
-printed. At TUI exit, the release of an own `handle` marks the deferral released and takes the
-held records under the deferral's lock alone, then prints each, collected as a route's call of its
-`handle` would be, with no lock held; each prints once.
+takeover that ends after it is still marked. Nothing is marked when `emit` raises, when
+formatting or writing fails where Pivot makes the write (in its `StreamHandler.emit` hook or a
+collecting call's final write; a flush that fails after the write still marks), once the deferral
+is released, or while an equal record is held for release. Only a written warning is marked, so a
+warning equal to one marked printed has already printed and is not printed again. An own `emit`
+is taken as written once it returns, also when it wrote nothing, or wrote to its stream directly
+and handled that write's failure itself, as logging's `Handler.handle` reports it handled. Without
+Pivot's logging hooks, which every CLI invocation installs, nothing is marked. Two repeats remain.
+Two calls in flight at once, before either writes, can each print an equal warning, as two
+threads logging through a plain handler can, since logging runs its filters before it takes the
+handler's lock. A warning that an own `handle` writes without `Handler.handle`, to its stream or
+through a direct `emit`, is not marked printed. At TUI exit, the release of an own `handle` marks
+the deferral released and takes the held records under the deferral's lock alone, then prints
+each, collected as a route's call of its `handle` would be, with no lock held; each prints once.
 
 Before Textual takes the terminal, `start_holding()` takes all attached handler locks, then all
 deferral locks, so a passing native write and its flush finish first. A whole-handle collecting
