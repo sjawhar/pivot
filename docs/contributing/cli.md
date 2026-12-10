@@ -349,25 +349,43 @@ from it propagates, even when the call raised. An error from `emit` or `handle` 
 propagates; when the final write or flush also failed with another `Exception`, the call's
 error is the one that propagates, and any `Exception` from `handleError` is suppressed.
 
-Pivot holds the handler's lock through collection, including the final write and flush.
-The TUI's console deferral, which wraps a root handler's `handle`, takes the handler's lock
-before its own, as these hooks do. Release uses that same order. Its wrapper alone starts no
+Pivot holds a handler's lock only where logging does: inside `logging.Handler.handle`, around
+`emit`. It holds no lock, its own or the handler's, across a subclass's own `handle`, so an own
+`handle` can hand its record to another thread that logs through the same handler and wait for
+it. The handler's lock is taken only briefly: to put a collector in place of a stream attribute
+and back, as `setStream` swaps the stream under that lock, and for the final collected write and
+its flush, as `emit`'s own write does. Calls of one handler can therefore overlap, and other
+threads can log through it while a call collects: each write goes to the collection of the call
+whose context made it, and a write from outside every collecting call goes to the real stream
+unchanged.
+
+The TUI's console deferral wraps a root handler's `handle`. Its wrapper alone starts no
 collection: Pivot classifies the `handle` that the wrapper saved, so a plain handler beneath it
 keeps the native path, and an own `handle` beneath it, class-defined or bound on the instance,
 is still collected. No other wrapper is read through: an unrelated `functools.partial` on the
 instance, one of an object proxy of the deferral's own method included, is the handler's own
-`handle`. Before Textual takes the terminal, `start_holding()` takes all attached handler
-locks, then all deferral locks, so a
-passing collected write and its flush finish before takeover. The deferral remembers an
-accepted warning when the wrapped handler returns, which can precede the collector's final
-write; the handler's lock still excludes takeover until that write and flush end.
-A stream instance attribute is swapped for the collector, then restored unless the subclass
-set a stream of its own; setting a collector
-counts as Pivot's change. A collector that the handler keeps stays bound to the stream it
-stood for. Later writes collect into a collecting call of the same handler on that same
-stream; otherwise each write passes unchanged to the bound stream, even after `setStream`
-changes the handler's stream, and also when made after the call from a context copied during
-it.
+`handle`. Around logging's own `handle`, the wrapper takes the handler's lock, then its own, and
+its release takes the two in that same order. Around an own `handle` it takes neither: the call
+is counted while it runs, and the deferral's lock guards only its own bookkeeping, which reads a
+record's key before taking that lock, since the key runs the record's own code. At TUI exit, the
+release of an own `handle` marks the deferral released and takes the held records under the
+deferral's lock alone, then prints each through the same collection with no lock held; each
+prints once. Before Textual takes the terminal, `start_holding()` takes all attached handler
+locks, then all deferral locks, so a passing native write and its flush finish first. A
+collecting call or a wrapped own `handle` holds no lock, so takeover also waits, holding none,
+until no such call of its handlers runs, and marks the TUI started atomically with the start of
+every such call; a collected write and its flush therefore finish before takeover too. The
+deferral remembers an accepted warning when the wrapped handler returns, which can precede the
+collector's final write; the count of the collecting call still excludes takeover until that
+write and flush end.
+A stream instance attribute is swapped for a collector while the handler's collecting calls run.
+Overlapping calls share that stand-in, which sends each write to the collection of the calling
+context, and the last call to end restores the handler's own stream unless the subclass set a
+stream of its own; setting a collector counts as Pivot's change. A collector that the handler
+keeps stays bound to the stream it stood for. Later writes collect into a collecting call of the
+same handler on that same stream; otherwise each write passes unchanged to the bound stream, even
+after `setStream` changes the handler's stream, and also when made after the call from a context
+copied during it.
 
 For a `stream` data descriptor, such as a property or slot, Pivot creates no handler class.
 It installs a call-scoped data-descriptor wrapper on the defining class through
