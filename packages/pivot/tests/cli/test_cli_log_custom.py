@@ -1348,8 +1348,12 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
     """A passing own-emit record reaches the consumer before TUI takeover, including its flush.
 
     Gate the real forwarding stream's write, then its flush, with the busy handler first and
-    last among two console handlers. Synchronize on either lock contention or takeover return;
-    premature takeover fails without a sleep or a scheduler-dependent negative wait.
+    last among two console handlers. On a pipe the gated write runs under the handler's lock,
+    so takeover's attempt to take that lock contends; on a terminal the collected final write
+    holds no handler lock, so takeover takes the lock, marks the TUI started, lets the lock go
+    and waits for the counted call. Synchronize on that contention, that release, or takeover's
+    return, with no sleep or negative wait; a takeover that does not wait for the passing write
+    and flush shows in the asserted order of write, flush and takeover.
     """
     probe = terminal_probe_driver
     root = _row_i_project(
@@ -1388,6 +1392,8 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                     super().flush()
 
         class TakeoverLock(SignalingLock):
+            # The thread named takeover sets boundary when it finds the lock held, and each time it
+            # lets the lock go, which on a terminal is once it has marked the TUI started.
             def __init__(self, lock, boundary):
                 super().__init__(lock, 'takeover')
                 self.boundary = boundary
@@ -1400,6 +1406,11 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                 if not self.lock.acquire(timeout=10):
                     raise RuntimeError('handler lock did not become available')
                 return True
+
+            def release(self):
+                self.lock.release()
+                if threading.current_thread().name == self.watch:
+                    self.boundary.set()
 
         logger = logging.getLogger('row-i-takeover')
         root_logger = logging.getLogger()

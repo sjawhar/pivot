@@ -573,8 +573,8 @@ class ForwardingLock:
 # only after the passing record's collected write and flush; held-<name>, logged after takeover,
 # is held too, and both held records print at release. (a) passing-a waits inside its own handle.
 # (b) On a terminal only, where a call writes its collection after its own handle returns:
-# passing-b waits after its own handle has returned, as it next takes the handler's lock, before
-# its collected write.
+# passing-b waits after its own handle has returned, as its collected final write reaches the
+# process's stderr, before that write goes through.
 _TAKEOVER_BESIDE_OWN_HANDLE = (
     _FORWARDING_LOCK
     + r"""
@@ -590,16 +590,19 @@ class Steps:
         self.inside = threading.Event()  # passing-a's own handle has written and waits
         self.gate = threading.Event()  # lets passing-a's own handle return
         self.handled = threading.Event()  # passing-b's own handle returns
-        self.paused = threading.Event()  # passing-b waits before it takes the handler's lock
-        self.resume = threading.Event()  # lets passing-b take it
+        self.paused = threading.Event()  # passing-b's collected final write waits to go through
+        self.resume = threading.Event()  # lets that write go through
         self.takeover_released = threading.Event()  # takeover has let the handler's lock go
 
 
 class Recording:
     # The process's stderr for a scenario: it keeps each write and passes it on to the real
-    # stream, and notes in order each write and flush of a thread named passing-*.
-    def __init__(self, target):
+    # stream, and notes in order each write and flush of a thread named passing-*. Once its own
+    # handle has returned, a write of the thread named passing-b, its collected final write,
+    # sets paused and waits for resume before it goes through.
+    def __init__(self, target, steps):
         self.target = target
+        self.steps = steps
         self.writes = []
         self.order = []
 
@@ -607,6 +610,9 @@ class Recording:
         return self.target.isatty()
 
     def write(self, text):
+        if threading.current_thread().name == 'passing-b' and self.steps.handled.is_set():
+            self.steps.paused.set()
+            assert self.steps.resume.wait(60), 'passing-b was never resumed'
         self._note('write')
         self.writes.append(text)
         return self.target.write(text)
@@ -621,21 +627,14 @@ class Recording:
 
 
 class StepLock(ForwardingLock):
-    # The thread named takeover sets takeover_released each time it lets the lock go. Once its
-    # own handle has returned, the thread named passing-b sets paused and waits for resume before
-    # it takes the lock. A wait of 60 seconds raises, so a missed signal fails the case; it
-    # outlasts each of the main thread's waits, so a lock held across a call fails the main one.
+    # The thread named takeover sets takeover_released each time it lets the lock go. A wait of
+    # 60 seconds raises; it outlasts each of the main thread's waits, so a lock held across a call
+    # fails the main one.
     timeout = 60
 
     def __init__(self, lock, steps):
         super().__init__(lock)
         self.steps = steps
-
-    def acquire(self):
-        if threading.current_thread().name == 'passing-b' and self.steps.handled.is_set():
-            self.steps.paused.set()
-            assert self.steps.resume.wait(60), 'passing-b was never resumed'
-        return super().acquire()
 
     def release(self):
         super().release()
@@ -698,7 +697,7 @@ def _line(name):
 
 def _scenario(name, steps, reached, resume):
     # reached is set where passing-<name>'s call waits, and resume lets it go on.
-    sink = sys.stderr = Recording(previous)
+    sink = sys.stderr = Recording(previous, steps)
     handler = WritesWhenPassing(sink, steps)
     root.handlers[:] = [handler]
     with _run_common.defer_console_logging(hold_now=False) as console:
@@ -2129,32 +2128,21 @@ _in_deferral(handler, _w_then_x)
 )
 # scheduled-final-write-fails: an own handle, whose stream is its class's property, starts the
 # base handle on a worker thread in a copy of its context and returns. On a terminal, where the
-# call collects, the first call is forced so that the worker's mark meets the call's end: the own
-# handle returns only once the worker, inside its emit and holding the handler's lock, has reached
-# its flush, and that flush waits until the logging thread tries the handler's lock as it ends the
-# call, which the lock, a SignalsCaller, signals for any thread but a worker. The call's final
-# write, the first write to the case's stderr after it is armed, fails. Then W: is logged again,
-# unforced. Each worker is joined. The worker's mark waits for that final write and is dropped
-# with it; on a pipe the worker's own write fails. Either way nothing is marked, so the second W:
-# prints, once, and one logging error report goes aside.
+# call collects, the first call is forced so that the worker's write is in the collection before
+# the call ends: the own handle returns only once the worker, inside its emit, which joined the
+# call, has written and reached its flush; the call's end then waits for the worker to leave it,
+# so its mark is handed to the collector. The call's final write, the first write to the case's
+# stderr after it is armed, fails, and the mark is dropped with it. Then W: is logged again,
+# unforced. Each worker is joined. On a pipe the worker's own write fails. Either way nothing is
+# marked, so the second W: prints, once, and one logging error report goes aside.
 _SCHEDULED_FINAL_WRITE_FAILS = (
     _MARKED_WHERE_WRITTEN
     + _FAILING_STDERR
-    + _FORWARDING_LOCK
     + r"""
 import contextvars, threading
 
 errors = []
-in_flush = threading.Event()  # the forced call's worker is in its flush, inside its emit
-armed = threading.Event()  # the forced call's own handle is about to return
-attempted = threading.Event()  # since then, the forced call's logging thread has tried the lock
-
-
-class SignalsCaller(ForwardingLock):
-    def acquire(self):
-        if armed.is_set() and threading.current_thread().name != 'worker':
-            attempted.set()
-        return super().acquire()
+in_flush = threading.Event()  # the forced call's worker has written and is in its flush
 
 
 class SchedulesItsBaseHandle(logging.StreamHandler):
@@ -2171,22 +2159,17 @@ class SchedulesItsBaseHandle(logging.StreamHandler):
 
     def handle(self, record):
         context = contextvars.copy_context()
-        self.worker = threading.Thread(
-            target=context.run, args=(super().handle, record), name='worker', daemon=True
-        )
+        self.worker = threading.Thread(target=context.run, args=(super().handle, record), daemon=True)
         self.worker.start()
         if self.forced:
             if not in_flush.wait(30):
                 errors.append('the worker never reached its flush')
-            armed.set()
         return True
 
     def flush(self):
         super().flush()
         if self.forced and threading.current_thread() is self.worker:
             in_flush.set()
-            if not attempted.wait(30):
-                errors.append('the logging thread never tried the handler lock')
 
 
 def _joined(handler):
@@ -2196,7 +2179,6 @@ def _joined(handler):
 
 def _scheduled_then_logged(root, console, sink):
     handler = root.handlers[0]
-    handler.lock = SignalsCaller(handler.lock)
     sink.fail('write')
     root.warning('W:' + RAW)
     _joined(handler)
@@ -2538,16 +2520,13 @@ def test_console_deferral_prints_each_of_its_two_named_repeats_twice(
     assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
 
-# A handler on a logger of its own, whose stream is the case's stderr, Gated, and whose lock is a
-# SignalingLock. The call on the thread named decider takes the handler's lock to read the stream
-# that decides the call; the first time decider asks the stream's isatty, it waits to be let go,
-# which happens once the thread named setter, calling setStream with an io.StringIO, has started
-# to take the handler's lock. Decider's own handle then waits at the gate; once setStream has
-# returned, a third thread logs C: and ends, and the gate opens. Then the handler's stream is the
-# new one, and the main thread writes the new stream's text to stderr as written.
-_SET_WHILE_DECIDING = (
-    _FORWARDING_LOCK
-    + r"""
+# A handler on a logger of its own, whose stream is the case's stderr, Gated. The call on the
+# thread named decider reads the stream that decides the call; the first time decider asks the
+# stream's isatty, it waits to be let go, which happens once the thread named setter has called
+# setStream with an io.StringIO and returned. Decider's own handle then waits at the gate; a third
+# thread logs C: and ends, and the gate opens. Then the handler's stream is the new one, and the
+# main thread writes "-- new stream:" and the new stream's text to stderr as written.
+_SET_WHILE_DECIDING = r"""
 import io, logging, sys, threading
 
 errors = []
@@ -2572,17 +2551,6 @@ class Gated:
 
     def flush(self):
         self.target.flush()
-
-
-attempted = threading.Event()  # setter has started to take the handler's lock
-
-
-class SignalingLock(ForwardingLock):
-    # The thread named setter sets attempted as it starts to take the lock.
-    def acquire(self):
-        if threading.current_thread().name == 'setter':
-            attempted.set()
-        return super().acquire()
 
 
 inside = threading.Event()  # decider's own handle runs
@@ -2626,7 +2594,6 @@ threads = {}
 try:
     handler = WaitsWhenDeciding(sys.stderr)
     handler.setFormatter(logging.Formatter('E:%(message)s'))
-    handler.lock = SignalingLock(handler.lock)
     logger = logging.getLogger('own-handle-set-while-deciding')
     logger.propagate = False
     logger.handlers[:] = [handler]
@@ -2634,11 +2601,10 @@ try:
         threads['decider'] = _started('decider', _log, 'D')
         assert gated.asked.wait(30), ('the decider never asked its stream', errors)
         threads['setter'] = _started('setter', _set_stream, log_file)
-        assert attempted.wait(30), ('setStream never tried the lock', errors)
-        gated.let_go.set()
-        assert inside.wait(30), ("the decider's own handle never ran", errors)
         threads['setter'].join(30)
         assert not threads['setter'].is_alive(), 'setStream did not return'
+        gated.let_go.set()
+        assert inside.wait(30), ("the decider's own handle never ran", errors)
         threads['third'] = _started('third', _log, 'C:' + RAW)
         threads['third'].join(30)
         assert not threads['third'].is_alive(), 'the third call did not end'
@@ -2652,29 +2618,35 @@ finally:
 assert not any(thread.is_alive() for thread in threads.values()), 'a thread did not end'
 assert errors == [], errors
 assert vars(handler)['stream'] is log_file, ('the handler ends on', vars(handler)['stream'])
-sys.stderr.write(log_file.getvalue())
+sys.stderr.write('-- new stream:\n' + log_file.getvalue())
 """
-)
-# The new stream's text, on a terminal and a pipe alike: the third call's line, the formatter's
-# text as written, since that stream is no process stream. The old stream gets nothing.
-_SET_WHILE_DECIDING_LINE = f"E:C:{_RAW}\n"
+# On a terminal the third call's line goes to the stream that the decider's call read, the case's
+# stderr, escaped once, and the new stream holds nothing. On a pipe it goes to the new stream,
+# the formatter's text as written, since that stream is no process stream.
+_SET_WHILE_DECIDING_PTY = f"E:C:{_VISIBLE}\n-- new stream:\n"
+_SET_WHILE_DECIDING_PIPE = f"-- new stream:\nE:C:{_RAW}\n"
 
 
-def test_set_stream_made_while_an_own_handle_call_decides_on_its_stream_is_kept(
+def test_set_stream_while_an_own_handle_call_decides_leaves_the_call_on_the_stream_it_read(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """A call of a handler's own ``handle`` reads the stream that decides the call, makes its
-    collector and puts its stand-in in place in one step under the handler's lock, so a
-    ``setStream`` from another thread, made while that read runs the stream's ``isatty``, waits
-    for the lock and lands after the stand-in is in place. It is not lost: a record that a third
-    thread logs while the call still runs goes to the new stream, not the old one, and the
-    handler ends on the new stream, on a terminal and a pipe alike."""
+    """A call of a handler's own ``handle`` reads the stream that decides it and asks its
+    ``isatty`` with no lock, as logging takes none outside ``Handler.handle``, so a
+    ``setStream`` from another thread made meanwhile is the fourth case outside R1 (spec v21).
+    On a terminal the call's stand-in stands for the stream that it read: a record that a third
+    thread logs while the call runs goes to that stream, escaped once, and the new stream gets
+    nothing; once the call has ended, the handler's stream is the new one. On a pipe the call
+    runs unchanged, and the third record goes to the new stream as written. Owner:
+    ``_own_emit._collect_call`` and ``_own_emit._swap_stream_attribute``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe, "own-handle-set-while-deciding", _SET_WHILE_DECIDING
     )
 
-    probe_helpers._helper_assert_matching_pair(probe, root, _SET_WHILE_DECIDING_LINE.encode())
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _SET_WHILE_DECIDING_PTY.encode(), pty_result
+    assert pipe_result.stderr == _SET_WHILE_DECIDING_PIPE.encode(), pipe_result
 
 
 # An own handle, no emit of its own, that starts the base handle on a thread named worker, in a
@@ -2783,13 +2755,14 @@ def test_base_handle_scheduled_beside_a_collecting_calls_end_writes_its_line_esc
     terminal_probe_driver: terminal_probe.Probe, stream_kind: str
 ) -> None:
     """An own ``handle`` gives the record to the base ``handle`` on a worker, in a copy of its
-    context, and returns. On a terminal the worker is let go the first time the logging thread
-    tries the handler's lock with the handler's own stream back in place, whether that stream is
-    an instance attribute or a class's property. The collecting call puts its stand-in back and
-    ends under one hold of that lock, so no such try comes before the call has ended, and the
-    worker goes on only after it: it never finds the call still open with the real stream in
-    place, which would write its text unescaped as collected. Its line shows escaped once, on a
-    terminal and a pipe alike. Owner: ``_own_emit._emit_collected``."""
+    context, and returns. On a terminal the worker is let go the first time a thread other than
+    the worker tries the handler's lock with the handler's own stream back in place, whether that
+    stream is an instance attribute or a class's property, and otherwise once the logging call has
+    returned. The collecting call's end takes no handler lock and puts the stand-in back only
+    after its final write, so no such try comes during the call, and the worker goes on only
+    after it: it never finds the call still open with the real stream in place, which would
+    write its text unescaped as collected. Its line shows escaped once, on a terminal and a pipe
+    alike. Owner: ``_own_emit._emit_collected``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -2909,10 +2882,11 @@ def test_unlocked_writer_in_a_copied_context_writes_its_line_escaped_once(
     lock, writes only after the logging call has returned, by a direct emit or by a route call
     through the same logger, whether the stream is an instance attribute or a class's property.
     On another thread a copied context counts as inside the collecting call only while
-    ``handle_record`` holds the handler's lock there, so the worker's emit decides as outside
-    the call: a direct emit escapes its text itself, and the route call opens its own collecting
-    call. The line shows once, escaped on a terminal, never left unescaped as collected for a
-    call that has ended, and as written on a pipe. Owner: ``_own_emit.collection_for``."""
+    ``handle_record`` has joined it there, so the worker's emit decides as outside the call: a
+    direct emit escapes its text itself, and the route call, which the open call does not count,
+    opens its own collecting call. The line shows once, escaped on a terminal, never left
+    unescaped as collected for a call that has ended, and as written on a pipe. Owner:
+    ``_own_emit.collection_for``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -3096,14 +3070,34 @@ def test_waited_worker_in_a_copied_context_writes_inside_the_open_call(
     assert pipe_result.stderr == _WAITED_PIPE.encode(), pipe_result
 
 
+# _returned_or_exit runs a logging call on a thread named caller and waits for it at most 30
+# seconds, only to guard against a hang: a call that has not returned by then writes "the logging
+# call did not return" and ends the process at once, since a call that still runs may hold a lock
+# that the process's exit needs; a call that has returned writes "returned".
+_WATCHDOG = r"""
+import os, sys, threading
+
+
+def _returned_or_exit(log, *args):
+    caller = threading.Thread(target=log, args=args, name='caller', daemon=True)
+    caller.start()
+    caller.join(30)
+    if caller.is_alive():
+        sys.stderr.write('the logging call did not return\n')
+        sys.stderr.flush()
+        os._exit(1)
+    sys.stderr.write('returned\n')
+"""
 # A logger's only handler, with an own handle and an own emit. The own handle writes D: and the
 # fragment for a record named direct and returns; any other record goes to the base handle, whose
-# emit, under the handler's lock that handle_record holds, starts a worker in a copy of its
-# context that logs direct through the same logger, waits for it at most 60 seconds, only to guard
-# against a hang, then emits the record. Once the logging call has returned, the case writes
-# "returned".
-_EMIT_WAITS_ON_A_ROUTE_CALL = r"""
-import contextvars, logging, sys, threading
+# emit, under the handler's lock that handle_record holds, has a worker log direct through the
+# same logger, waits for it with no bound, then emits the record. The kind of worker: a thread in
+# a copy of the emit's context, or a one-thread pool's thread, which runs in no copy of it. The
+# case logs outer under _returned_or_exit.
+_EMIT_WAITS_ON_A_ROUTE_CALL = (
+    _WATCHDOG
+    + r"""
+import concurrent.futures, contextvars, logging
 
 
 class EmitWaitsOnARouteCall(logging.StreamHandler):
@@ -3114,48 +3108,68 @@ class EmitWaitsOnARouteCall(logging.StreamHandler):
         return super().handle(record)
 
     def emit(self, record):
-        worker = threading.Thread(
-            target=contextvars.copy_context().run, args=(logger.warning, 'direct'), daemon=True
-        )
-        worker.start()
-        worker.join(60)
+        _logged_on_a_worker(logger.warning, 'direct')
         super().emit(record)
+"""
+)
+_ON_A_COPIED_CONTEXT_THREAD = r"""
+def _logged_on_a_worker(log, message):
+    context = contextvars.copy_context()
+    worker = threading.Thread(target=context.run, args=(log, message), daemon=True)
+    worker.start()
+    worker.join()
+"""
+_ON_A_THREAD_POOL = r"""
+pool = concurrent.futures.ThreadPoolExecutor(1)
 
 
+def _logged_on_a_worker(log, message):
+    pool.submit(log, message).result()
+"""
+_LOGGED_BY_A_WAITING_EMIT = r"""
 handler = EmitWaitsOnARouteCall(sys.stderr)
 handler.setFormatter(logging.Formatter('E:%(message)s'))
-logger = logging.getLogger('own-handle-route-inside-the-call')
+logger = logging.getLogger('own-handle-emit-waits-on-a-route-call')
 logger.propagate = False
 logger.handlers[:] = [handler]
-logger.warning('outer')
-sys.stderr.write('returned\n')
+_returned_or_exit(logger.warning, 'outer')
 """
-# The call's one final write, the worker's line and then E:outer, escaped once as a whole; then
-# returned.
-_ROUTE_INSIDE_PTY = f"D:{_VISIBLE}\\x0aE:outer\nreturned\n"
+# The worker's line first, in a write of its own, escaped once on a terminal and as written on a
+# pipe; then the emit's line; then returned.
+_WAITING_EMIT_PTY = f"D:{_VISIBLE}\nE:outer\nreturned\n"
+_WAITING_EMIT_PIPE = f"D:{_RAW}\nE:outer\nreturned\n"
 
 
-def test_route_call_in_a_copied_context_runs_inside_the_open_call(
-    terminal_probe_driver: terminal_probe.Probe,
+@pytest.mark.parametrize(
+    "worker",
+    (
+        pytest.param(_ON_A_COPIED_CONTEXT_THREAD, id="copied-context"),
+        pytest.param(_ON_A_THREAD_POOL, id="thread-pool"),
+    ),
+)
+def test_emit_that_waits_for_a_route_call_through_its_handler_returns_with_both_lines(
+    terminal_probe_driver: terminal_probe.Probe, worker: str
 ) -> None:
-    """On a terminal, an own ``emit``, under the handler's lock that ``handle_record`` holds,
-    waits for a worker in a copy of its context that logs through the same logger, whose own
-    ``handle`` writes the record directly. A route call in a context that holds an open
-    collecting call of the handler runs inside that call, with no set-up and so no lock of its
-    own: the worker's line is part of the call's one final write, before the emit's own line,
-    and the logging call returns. The pipe is left out until the architect decides whether a
-    route call on a stream that is no terminal should decide without the handler's lock
-    (dispatch://BET-2498/comment/62e507fb-f878-4f4c-b45e-fdf9c8c0bdb9): there the worker's set-up
-    now waits for the lock that the waiting emit holds. Owner: ``_own_emit._collect_call``,
-    through ``_own_emit._open_collector``."""
+    """An own ``emit``, under the handler's lock that ``handle_record`` holds, waits with no
+    bound for a worker that logs through the same logger, whose own ``handle`` writes the record
+    directly: a thread in a copy of the emit's context, or a thread pool's. Pivot takes no
+    handler lock to set up a route call, so the worker's call never waits for the lock that the
+    emit holds, on a pipe or a terminal, and the logging call returns, under a watchdog that only
+    guards against a hang. A route call joins an open collecting call only where
+    ``collection_for`` counts its thread, otherwise it opens its own: on a terminal the worker's
+    line shows escaped once, in a write of its own, before the emit's line. On a pipe each line
+    prints as its call writes it. Owner: ``_own_emit._collect_call``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
-        probe, "own-handle-route-inside-the-call", _EMIT_WAITS_ON_A_ROUTE_CALL
+        probe,
+        "own-handle-emit-waits-on-a-route-call",
+        _EMIT_WAITS_ON_A_ROUTE_CALL + worker + _LOGGED_BY_A_WAITING_EMIT,
     )
 
-    pty_result = probe.run(root, "--quiet", "list", terminal=True)
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
 
-    assert pty_result == terminal_probe.Capture(0, b"", _ROUTE_INSIDE_PTY.encode()), pty_result
+    assert pty_result.stderr == _WAITING_EMIT_PTY.encode(), pty_result
+    assert pipe_result.stderr == _WAITING_EMIT_PIPE.encode(), pipe_result
 
 
 # An own handle, no emit of its own, that writes A: and the message to its stream, starts a worker
@@ -3211,7 +3225,7 @@ def test_write_from_a_copied_context_after_the_call_passes_unchanged(
     on a terminal the collector standing in for it, and writes to it once the logging call has
     returned. The call has ended, so the write passes unchanged to the bound stream, once, after
     the call's own output, on a terminal and a pipe alike. Owner:
-    ``_own_emit._StreamCollector.write``, after ``_StreamCollector.end``."""
+    ``_own_emit._StreamCollector.write``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe, "own-handle-write-after-the-call", _WRITES_AFTER_THE_CALL
@@ -3227,9 +3241,9 @@ def test_write_from_a_copied_context_after_the_call_passes_unchanged(
 # writes A:outer, starts a worker in a copy of its context that logs inner through the same
 # logger, and returns once the worker's base handle has emitted. For inner, on the worker, it
 # writes HD:inner and gives the record to the base handle, which takes the handler's lock in
-# handle_record and emits E:inner; then it waits until the logging call has returned and writes
-# HD2:inner.
-_WORKER_LOGS_INSIDE_THE_CALL = r"""
+# handle_record and emits E:inner; then it waits until the logging call of outer has returned and
+# writes HD2:inner.
+_WORKER_LOGS_BESIDE_THE_CALL = r"""
 import contextvars, logging, sys, threading
 
 errors = []
@@ -3261,7 +3275,7 @@ class LogsOnAWorker(logging.StreamHandler):
 
 handler = LogsOnAWorker(sys.stderr)
 handler.setFormatter(logging.Formatter('E:%(message)s'))
-logger = logging.getLogger('own-handle-worker-logs-inside-the-call')
+logger = logging.getLogger('own-handle-worker-logs-beside-the-call')
 logger.propagate = False
 logger.handlers[:] = [handler]
 try:
@@ -3273,33 +3287,400 @@ finally:
 assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
 assert errors == [], errors
 """
-# On a terminal the call's one final write, A:outer and then the worker's two lines in the order
-# written, escaped once as a whole; then HD2:inner, written after the call, unchanged. On a pipe
-# each line in the order written.
-_IN_ORDER_PTY = "A:outer\\x0aHD:inner\\x0aE:inner\nHD2:inner\n"
+# On a terminal the outer call's write, A:outer; then the worker's call's one final write, its
+# three lines in the order written, escaped once as a whole, HD2:inner, written after the outer
+# call, included. On a pipe each line in the order written.
+_IN_ORDER_PTY = "A:outer\nHD:inner\\x0aE:inner\\x0aHD2:inner\n"
 _IN_ORDER_PIPE = "A:outer\nHD:inner\nE:inner\nHD2:inner\n"
 
 
-def test_worker_logging_inside_the_open_call_keeps_its_lines_in_order(
+def test_worker_route_call_beside_the_open_call_keeps_its_lines_in_its_own_call(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
     """An own ``handle`` writes, then waits while a worker in a copy of its context logs
-    through the same logger: the worker's own ``handle`` writes, and its base ``handle``, which
-    takes the handler's lock in ``handle_record``, emits. The worker's route call runs inside
-    the open call, and each of its writes finds that one call, so on a terminal both its lines
-    join the call's one final write in the order written, after the handle's own line; a line
-    that the worker writes after the call passes unchanged. On a pipe each line prints in the
-    order written. Owner: ``_own_emit._open_collector``, which ``_own_emit.collection_for`` and
-    ``_own_emit._collect_call`` ask."""
+    through the same logger: the worker's own ``handle`` writes, its base ``handle``, which
+    takes the handler's lock in ``handle_record``, emits, and once the outer logging call has
+    returned the own ``handle`` writes again. A route call joins an open collecting call only
+    where ``collection_for`` counts its thread, otherwise it opens its own; the worker's opens
+    its own, and each of its writes, the base ``handle``'s emit included, finds that call first,
+    the current thread's, so on a terminal its three lines show in that call's one final write,
+    in the order written, after the outer call's line. On a pipe each line prints in the order
+    written. Owner: ``_own_emit._collect_call``, through ``_own_emit.collection_for`` and
+    ``_own_emit._open_collector``."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
-        probe, "own-handle-worker-logs-inside-the-call", _WORKER_LOGS_INSIDE_THE_CALL
+        probe, "own-handle-worker-logs-beside-the-call", _WORKER_LOGS_BESIDE_THE_CALL
     )
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
 
     assert pty_result.stderr == _IN_ORDER_PTY.encode(), pty_result
     assert pipe_result.stderr == _IN_ORDER_PIPE.encode(), pipe_result
+
+
+# The case's stderr, LogsDuringItsWrite: the first write that starts with H:, the own call's
+# final write on a terminal and the own handle's write on a pipe, logs nested through the same
+# logger before it goes through. A logger's only handler, with an own handle that writes H:own
+# for a record named own and gives any other record to the base handle. The thread named other
+# calls that handle directly, outside the routes, with a record named other, whose formatter,
+# inside handle_record and so under the handler's lock, waits at most 60 seconds for that write
+# to start. Once other holds the lock, the case logs own under _returned_or_exit.
+_FINAL_WRITE_LOGS = (
+    _WATCHDOG
+    + r"""
+import logging
+
+errors = []
+writing = threading.Event()  # the write that starts with H: has started
+holds_lock = threading.Event()  # the thread named other formats other, under the handler's lock
+
+
+class LogsDuringItsWrite:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text.startswith('H:') and not writing.is_set():
+            writing.set()
+            logger.warning('nested')
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+class WaitsForTheWrite(logging.Formatter):
+    def format(self, record):
+        if record.getMessage() == 'other':
+            holds_lock.set()
+            if not writing.wait(60):
+                errors.append('the write that starts with H: never started')
+        return super().format(record)
+
+
+class WritesOwnRecord(logging.StreamHandler):
+    def handle(self, record):
+        if record.getMessage() == 'own':
+            self.stream.write('H:own\n')
+            return True
+        return super().handle(record)
+
+
+def _handled_directly():
+    record = logger.makeRecord(logger.name, logging.WARNING, 'pipeline.py', 1, 'other', (), None)
+    try:
+        handler.handle(record)
+    except BaseException as error:
+        errors.append(error)
+
+
+previous = sys.stderr
+sys.stderr = LogsDuringItsWrite(previous)
+try:
+    handler = WritesOwnRecord(sys.stderr)
+    handler.setFormatter(WaitsForTheWrite('E:%(message)s'))
+    logger = logging.getLogger('own-handle-final-write-logs')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    other = threading.Thread(target=_handled_directly, name='other', daemon=True)
+    other.start()
+    assert holds_lock.wait(60), ('the thread named other never formatted', errors)
+    _returned_or_exit(logger.warning, 'own')
+    other.join(60)
+    assert not other.is_alive(), 'the thread named other did not end'
+finally:
+    sys.stderr = previous
+assert errors == [], errors
+"""
+)
+# Each line once, in this order, on a terminal and a pipe alike: other's line, which it writes
+# under the handler's lock, then nested's, once other has let the lock go, then H:own, whose write
+# logged nested, then returned.
+_FINAL_WRITE_LOGS_LINES = "E:other\nE:nested\nH:own\nreturned\n"
+
+
+def test_stream_that_logs_during_a_final_write_beside_a_held_handler_lock_returns(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """The case's stderr logs through the same handler from inside the write of an own
+    ``handle``'s collected text, its call's final write, while another thread holds the handler's
+    lock in ``handle_record`` and waits for that write to start. The final write takes no handler
+    lock, only the collector's own, so it starts; the nested record waits for the handler's lock
+    until the other thread lets it go; and the logging call returns, under a watchdog that only
+    guards against a hang, with every line printed once, on a terminal and a pipe alike. Owner:
+    ``_own_emit._StreamCollector.finish``, from ``_own_emit._emit_collected``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-final-write-logs", _FINAL_WRITE_LOGS)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _FINAL_WRITE_LOGS_LINES.encode())
+
+
+# An own handle, no emit of its own. For the record named outer it starts a worker in a copy of
+# its context that logs inner: and the fragment through the same logger, waits until the
+# worker's own handle has started, and returns. For inner, on the worker, it waits until the
+# logging call of outer has returned, then writes D: and the message to its stream. Late, from
+# the stream kind, is the handler's class.
+_ROUTE_CALL_OUTLIVES_THE_CALL = r"""
+import contextvars, logging, sys, threading
+
+errors = []
+entered = threading.Event()  # the worker's own handle has started
+returned = threading.Event()  # the logging call of outer has returned
+
+
+class WritesLate(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        if record.getMessage() == 'outer':
+            self.worker = threading.Thread(
+                target=contextvars.copy_context().run,
+                args=(logger.warning, 'inner:' + RAW),
+                daemon=True,
+            )
+            self.worker.start()
+            if not entered.wait(60):
+                errors.append("the worker's own handle never started")
+            return True
+        entered.set()
+        if not returned.wait(60):
+            errors.append('the logging call never returned')
+        self.stream.write('D:' + record.getMessage() + '\n')
+        return True
+"""
+_LATE_ATTRIBUTE_STREAM = r"""
+Late = WritesLate
+"""
+_LATE_PROPERTY_STREAM = r"""
+class Late(WritesLate):
+    @property
+    def stream(self):
+        return self._target
+
+    @stream.setter
+    def stream(self, value):
+        self._target = value
+"""
+# A Late on the case's stderr, a logger's only handler, logs outer; then the worker is let go, if
+# the logging call has not let it go, and joined.
+_LOGGED_BY_A_LATE_ROUTE_CALL = r"""
+handler = Late(sys.stderr)
+logger = logging.getLogger('own-handle-late-route-call')
+logger.propagate = False
+logger.handlers[:] = [handler]
+try:
+    logger.warning('outer')
+finally:
+    returned.set()
+    if handler.worker is not None:
+        handler.worker.join(60)
+assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
+assert errors == [], errors
+"""
+# The worker's line once: escaped on a terminal, as written on a pipe.
+_LATE_ROUTE_CALL_PTY = f"D:inner:{_VISIBLE}\n"
+_LATE_ROUTE_CALL_PIPE = f"D:inner:{_RAW}\n"
+
+
+@pytest.mark.parametrize(
+    "stream_kind",
+    (
+        pytest.param(_LATE_ATTRIBUTE_STREAM, id="attribute"),
+        pytest.param(_LATE_PROPERTY_STREAM, id="property"),
+    ),
+)
+def test_route_call_from_a_copied_context_that_outlives_the_call_writes_escaped(
+    terminal_probe_driver: terminal_probe.Probe, stream_kind: str
+) -> None:
+    """A route call made on a worker in a copy of an own ``handle``'s context, while that call
+    is open, writes its record directly only after the outer logging call has returned, whether
+    the stream is an instance attribute or a class's property. The open call does not count a
+    route call on another thread, so the worker's call opens a collecting call of its own and
+    its late write is collected there: on a terminal it shows escaped once, never as written
+    into a call that has ended. On a pipe it prints as written. Owner:
+    ``_own_emit._collect_call``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe,
+        "own-handle-late-route-call",
+        _ROUTE_CALL_OUTLIVES_THE_CALL + stream_kind + _LOGGED_BY_A_LATE_ROUTE_CALL,
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _LATE_ROUTE_CALL_PTY.encode(), pty_result
+    assert pipe_result.stderr == _LATE_ROUTE_CALL_PIPE.encode(), pipe_result
+
+
+# A logger's only handler, with an own emit that writes its formatted line and a LF; for the
+# record named outer it writes them as a LogsInItsLength, a str whose __len__, the first time it
+# runs, logs from __len__ through the same logger. The case logs outer under _returned_or_exit.
+_LENGTH_LOGS = (
+    _WATCHDOG
+    + r"""
+import logging
+
+
+class LogsInItsLength(str):
+    logged = False
+
+    def __len__(self):
+        if not LogsInItsLength.logged:
+            LogsInItsLength.logged = True
+            logger.warning('from __len__')
+        return str.__len__(self)
+
+
+class WritesItsLine(logging.StreamHandler):
+    def emit(self, record):
+        text = self.format(record) + '\n'
+        self.stream.write(LogsInItsLength(text) if record.getMessage() == 'outer' else text)
+
+
+handler = WritesItsLine(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+logger = logging.getLogger('own-handle-length-logs')
+logger.propagate = False
+logger.handlers[:] = [handler]
+_returned_or_exit(logger.warning, 'outer')
+"""
+)
+# On a terminal the call's one final write, the nested line first, escaped once as a whole, then
+# returned. On a pipe the stream takes the text with no call of __len__: outer's line as written,
+# then returned.
+_LENGTH_LOGS_PTY = "E:from __len__\\x0aE:outer\nreturned\n"
+_LENGTH_LOGS_PIPE = "E:outer\nreturned\n"
+
+
+def test_written_text_whose_length_logs_through_the_handler_returns(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """An own ``emit`` writes, inside its collecting call, a ``str`` subclass whose ``__len__``
+    logs through the same handler. The collector sizes the text before it takes its own lock,
+    since ``__len__`` is user code, so the nested record's write into the same call does not
+    wait for that lock, and the logging call returns, under a watchdog that only guards against
+    a hang: on a terminal both lines show in the call's one final write, the nested one first.
+    On a pipe the stream takes the text without a call of ``__len__``. Owner:
+    ``_own_emit._StreamCollector.write``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(probe, "own-handle-length-logs", _LENGTH_LOGS)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _LENGTH_LOGS_PTY.encode(), pty_result
+    assert pipe_result.stderr == _LENGTH_LOGS_PIPE.encode(), pipe_result
+
+
+# The case's stderr, HoldsTheFinalWrite: on a terminal, the write that holds both D1 and A, the
+# call's final write, says it has started, waits at most 60 seconds until the worker is about to
+# write D2, then at most one more second for D2 to arrive first, as it would on a product that
+# let D2 pass the final write, and then goes through. An own handle, no emit of its own, starts
+# a worker in a copy of its context, waits until the worker has written D1 to its stream, writes
+# A, and returns. Once A is written, and on a terminal once the final write has started, the
+# worker writes D2.
+_WRITES_BESIDE_THE_CALLS_END = r"""
+import contextvars, logging, sys, threading
+
+TERMINAL = sys.stderr.isatty()
+errors = []
+d1_written = threading.Event()  # the worker has written D1
+final_write = threading.Event()  # the call's final write has started
+writing_d2 = threading.Event()  # the worker is about to write D2
+d2_arrived = threading.Event()  # D2 has reached the case's stderr
+a_written = threading.Event()  # the own handle has written A
+
+
+class HoldsTheFinalWrite:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if TERMINAL and 'D1' in text and 'A' in text:
+            final_write.set()
+            if not writing_d2.wait(60):
+                errors.append('the worker never came to write D2')
+            d2_arrived.wait(1)
+        written = self.target.write(text)
+        if text.startswith('D2'):
+            d2_arrived.set()
+        return written
+
+    def flush(self):
+        self.target.flush()
+
+
+class WritesBesideItsEnd(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        context = contextvars.copy_context()
+        self.worker = threading.Thread(target=context.run, args=(self.write_twice,), daemon=True)
+        self.worker.start()
+        if not d1_written.wait(60):
+            errors.append('the worker never wrote D1')
+        self.stream.write('A\n')
+        a_written.set()
+        return True
+
+    def write_twice(self):
+        self.stream.write('D1\n')
+        d1_written.set()
+        if not a_written.wait(60):
+            errors.append('the own handle never wrote A')
+        if TERMINAL and not final_write.wait(60):
+            errors.append("the call's final write never started")
+        writing_d2.set()
+        self.stream.write('D2\n')
+
+
+previous = sys.stderr
+sys.stderr = HoldsTheFinalWrite(previous)
+try:
+    handler = WritesBesideItsEnd(sys.stderr)
+    logger = logging.getLogger('own-handle-writes-beside-the-calls-end')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    try:
+        logger.warning('x')
+    finally:
+        if handler.worker is not None:
+            handler.worker.join(60)
+finally:
+    sys.stderr = previous
+assert handler.worker is not None and not handler.worker.is_alive(), 'the worker did not end'
+assert errors == [], errors
+"""
+# On a terminal the call's one final write, D1 and A, escaped once as a whole, then D2, which the
+# worker wrote once the call had ended. On a pipe each line in the order written.
+_BESIDE_THE_CALLS_END_PTY = "D1\\x0aA\nD2\n"
+_BESIDE_THE_CALLS_END_PIPE = "D1\nA\nD2\n"
+
+
+def test_copied_context_writes_beside_the_calls_end_stay_in_order(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A worker in a copy of an own ``handle``'s context writes D1 while the call is open and
+    D2 once the call has ended and its final write, which holds D1, has started. A write that
+    finds its call ended waits for that final write before it goes to the stream, so on a
+    terminal D2 follows the call's one final write, D1 and A escaped once as a whole, even with
+    the final write held back to let D2 pass. On a pipe each line prints in the order written.
+    Owner: ``_own_emit._StreamCollector.write``, which waits on the order lock that
+    ``_own_emit._StreamCollector.finish`` holds."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-writes-beside-the-calls-end", _WRITES_BESIDE_THE_CALLS_END
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _BESIDE_THE_CALLS_END_PTY.encode(), pty_result
+    assert pipe_result.stderr == _BESIDE_THE_CALLS_END_PIPE.encode(), pipe_result
 
 
 # Root's only handler, beneath the TUI's console deferral with hold_now=False: an own handle, no
