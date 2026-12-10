@@ -385,19 +385,22 @@ def test_console_deferral_alone_keeps_a_plain_handlers_native_line(
 
 
 @pytest.mark.parametrize(
-    "source",
-    (pytest.param(_CLASS_HANDLE, id="class"), pytest.param(_INSTANCE_HANDLE, id="instance")),
+    ("source", "logged"),
+    (
+        pytest.param(_CLASS_HANDLE, _LOGGED_THROUGH_DEFERRAL, id="class"),
+        pytest.param(_INSTANCE_HANDLE, _LOGGED_THROUGH_DEFERRAL, id="instance"),
+        pytest.param(_CLASS_HANDLE, _LOGGED_THROUGH_NESTED_DEFERRALS, id="class-nested"),
+        pytest.param(_INSTANCE_HANDLE, _LOGGED_THROUGH_NESTED_DEFERRALS, id="instance-nested"),
+    ),
 )
 def test_console_deferral_collects_the_own_handle_that_it_wraps(
-    terminal_probe_driver: terminal_probe.Probe, source: str
+    terminal_probe_driver: terminal_probe.Probe, source: str, logged: str
 ) -> None:
     """c-log-custom row i (22), deferral control: beneath the TUI's console deferral wrapper on
-    root, an own ``handle``, class-defined or bound on the instance, is still collected for its
-    whole call on a terminal, and prints as written on a pipe, once."""
+    root, alone or inside another, an own ``handle``, class-defined or bound on the instance, is
+    still collected for its whole call on a terminal, and prints as written on a pipe, once."""
     probe = terminal_probe_driver
-    root = probe_helpers.pipeline_project(
-        probe, "own-handle-deferral", source + _LOGGED_THROUGH_DEFERRAL
-    )
+    root = probe_helpers.pipeline_project(probe, "own-handle-deferral", source + logged)
 
     pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
 
@@ -880,6 +883,68 @@ def test_console_deferral_release_collects_an_own_handles_held_record_without_a_
 
     assert pty_result.stderr == expected_pty.encode(), pty_result
     assert pipe_result.stderr == expected_pipe.encode(), pipe_result
+
+
+# Root's only handler, a plain StreamHandler whose class's acquire and release note each call.
+# Python 3.13's Handler.handle takes the handler's lock with a with statement and calls neither;
+# only logging.shutdown does. A warning is logged before the TUI's console deferral, one beneath it
+# with hold_now=False, then takeover runs, and a warning logged after it is held and prints at
+# release. Then the case writes how many acquire and release calls there were.
+_COUNTS_ACQUIRE_AND_RELEASE = r"""
+import logging, sys
+from pivot.cli import _run_common
+
+calls = []  # each acquire or release call, in order
+
+
+class CountsAcquireAndRelease(logging.StreamHandler):
+    def acquire(self):
+        calls.append('acquire')
+        super().acquire()
+
+    def release(self):
+        calls.append('release')
+        super().release()
+
+
+handler = CountsAcquireAndRelease(sys.stderr)
+handler.setFormatter(logging.Formatter('E:%(message)s'))
+root = logging.getLogger()
+saved = root.handlers[:]
+root.handlers[:] = [handler]
+try:
+    root.warning('before:' + RAW)
+    with _run_common.defer_console_logging(hold_now=False) as console:
+        root.warning('beneath:' + RAW)
+        console.start_holding()
+        root.warning('held:' + RAW)
+finally:
+    root.handlers[:] = saved
+sys.stderr.write('acquire and release calls: ' + str(len(calls)) + '\n')
+"""
+# Each warning's native line, on a terminal and a pipe alike, held: at release; then no call.
+_COUNTS_ACQUIRE_AND_RELEASE_LINES = (
+    f"E:before:{_VISIBLE}\nE:beneath:{_VISIBLE}\nE:held:{_VISIBLE}\nacquire and release calls: 0\n"
+)
+
+
+def test_handler_lock_is_taken_as_logging_takes_it_with_no_acquire_or_release(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """A handler whose class overrides ``acquire`` and ``release`` sees neither called while
+    Pivot handles its records, as Python 3.13's ``Handler.handle`` calls neither: before the
+    TUI's console deferral, beneath it, through takeover, and through its release, which prints
+    the held warning. Each warning prints its native line once, on a terminal and a pipe alike.
+    Owners: ``_own_emit.handle_record``, ``_HoldWhileTuiRuns.handle_with`` and
+    ``_HoldWhileTuiRuns.release``, and ``_ConsoleDeferral.start_holding``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "handler-lock-without-acquire", _COUNTS_ACQUIRE_AND_RELEASE
+    )
+
+    probe_helpers._helper_assert_matching_pair(
+        probe, root, _COUNTS_ACQUIRE_AND_RELEASE_LINES.encode()
+    )
 
 
 # An own handle, no emit of its own, on a logger of its own; the case's stdout is the pipeline's
@@ -5595,6 +5660,172 @@ def test_interrupt_between_writes_in_drain_finishes_the_queue_and_restores(
     assert pipe_result.stderr == _INTERRUPT_BETWEEN_WRITES_PIPE.encode(), pipe_result
 
 
+# As _INTERRUPT_BETWEEN_DRAIN_WRITES, but on a terminal W2's write raises OSError, its message
+# holding the fragment, once, in the drain that drain()'s finally resumes after the interrupt.
+# From that failure on, the case's stderr keeps what the producer's thread writes instead of
+# passing it on, and the case writes a summary of it: its first two lines and its last, or nothing.
+_FAILED_WRITE_IN_RESUMED_DRAIN = (
+    _WATCHDOG
+    + r"""
+import contextvars, logging
+from pivot.cli import _run_common
+
+TERMINAL = sys.stderr.isatty()
+a_in = threading.Event()
+w2_paused = threading.Event()
+release_p = threading.Event()
+w1_written = threading.Event()
+injected = []
+p_errors = []
+flushes = [0]
+reported = []  # what the producer's thread writes once W2's write has failed
+
+
+def _trace_between_writes(frame, event, arg):
+    code = frame.f_code
+    if code.co_name == 'drain' and code.co_filename.endswith(os.path.join('cli', '_own_emit.py')):
+        if event == 'line' and w1_written.is_set() and not injected:
+            injected.append(True)
+            sys.settrace(None)
+            raise KeyboardInterrupt('ctrl-c between W1 and W2')
+        return _trace_between_writes
+    return _trace_between_writes
+
+
+class FailsW2AfterTheInterrupt:
+    def __init__(self, target):
+        self.target = target
+        self.failed = False
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text == 'A\n':
+            if TERMINAL:
+                a_in.set()
+                assert w2_paused.wait(60), 'producer never paused in W2 flush'
+                return self.target.write(text)
+            written = self.target.write(text)
+            a_in.set()
+            return written
+        if self.failed and threading.current_thread().name == 'p-f3':
+            reported.append(text)
+            return len(text)
+        if text == 'E:W2\n' and injected and not self.failed:
+            self.failed = True
+            raise OSError('w2 failed:' + RAW)
+        written = self.target.write(text)
+        if text == 'E:W1\n':
+            w1_written.set()
+        return written
+
+    def flush(self):
+        if TERMINAL and threading.current_thread().name == 'p-f3':
+            flushes[0] += 1
+            if flushes[0] == 2 and not w2_paused.is_set():
+                w2_paused.set()
+                assert release_p.wait(60), 'producer never released'
+                sys.settrace(_trace_between_writes)
+        self.target.flush()
+
+
+class TwoQueuedForProducer(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run, args=(self.produce,), name='p-f3', daemon=True
+        )
+        self.worker.start()
+        self.stream.write('A\n')
+        return True
+
+    def produce(self):
+        assert a_in.wait(60), 'A never started'
+        try:
+            for name in ('W1', 'W2'):
+                record = logger.makeRecord(
+                    logger.name, logging.WARNING, 'pipeline.py', 1, name, (), None
+                )
+                logging.Handler.handle(self, record)
+        except BaseException as error:
+            p_errors.append(type(error).__name__)
+        finally:
+            sys.settrace(None)
+
+
+def _scenario():
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            try:
+                root.warning('x')
+            finally:
+                release_p.set()
+            handler.worker.join(20)
+            assert not handler.worker.is_alive(), 'producer did not end'
+            assert bool(injected) is TERMINAL, (injected, TERMINAL)
+            assert handler.stream is sys.stderr, 'stream not restored after interrupt'
+            console.start_holding()
+    finally:
+        root.handlers[:] = saved
+    lines = ''.join(reported).splitlines()
+    summary = ' | '.join(lines[:2] + lines[-1:]) if lines else 'nothing'
+    sys.stderr.write('p_errors: ' + repr(p_errors) + '\n')
+    sys.stderr.write('reported: ' + summary + '\n')
+
+
+previous = sys.stderr
+sys.stderr = FailsW2AfterTheInterrupt(previous)
+try:
+    handler = TwoQueuedForProducer(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    logger = logging.getLogger('own-handle-failed-write-in-resumed-drain')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_scenario)
+finally:
+    sys.stderr = previous
+"""
+)
+# On a terminal: A and W1, then no W2, whose write failed; the interrupt reached the producer, and
+# the failure was reported once as Pivot's handleError hook reports one, the error's message
+# escaped. On a pipe there is no collection, no interrupt and no failure: every line prints
+# directly and nothing is reported.
+_FAILED_WRITE_IN_RESUMED_DRAIN_PTY = (
+    "A\nE:W1\np_errors: ['KeyboardInterrupt']\n"
+    "reported: --- Logging error --- | Traceback (most recent call last): | "
+    f"OSError: w2 failed:{_VISIBLE}\nreturned\n"
+)
+_FAILED_WRITE_IN_RESUMED_DRAIN_PIPE = "A\nE:W1\nE:W2\np_errors: []\nreported: nothing\nreturned\n"
+
+
+def test_failed_write_in_a_drain_resumed_after_an_interrupt_is_reported(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """As in ``test_interrupt_between_writes_in_drain_finishes_the_queue_and_restores``, a
+    ``KeyboardInterrupt`` arrives in ``_Writes.drain`` right after W1 is written, and
+    ``drain()``'s ``finally`` resumes the drain; there W2's write raises ``OSError`` once, its
+    message holding control characters. The failure is reported on stderr as Pivot's
+    ``Handler.handleError`` hook reports an error, each outside text escaped, not dropped; the
+    interrupt still reaches the producer, the stream is restored, and TUI takeover returns under
+    a watchdog that only guards against a hang. On a pipe no collection, interrupt or failure
+    occurs, and every line prints directly. Owner: ``_own_emit._Writes.drain``, reporting
+    through ``_own_emit._report_failed_write``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "own-handle-failed-write-in-resumed-drain", _FAILED_WRITE_IN_RESUMED_DRAIN
+    )
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == _FAILED_WRITE_IN_RESUMED_DRAIN_PTY.encode(), pty_result
+    assert pipe_result.stderr == _FAILED_WRITE_IN_RESUMED_DRAIN_PIPE.encode(), pipe_result
+
+
 # Two copied-context direct writers queue behind the outer call's held A. Interrupt W1 before
 # _write_then_mark starts, or deliver real SIGINT while its dequeue lock is held by a helper.
 # Recovery must retain W1 as well as W2, propagate the interrupt, and finish restoration.
@@ -5879,3 +6110,42 @@ def test_console_takeover_returns_while_chained_calls_keep_an_own_handle_running
     )
 
     probe_helpers._helper_assert_matching_pair(probe, root, _CHAINED_LINES.encode())
+
+
+# =============================================================================
+# Logger.callHandlers' own warning when no handler and no lastResort take a record
+# =============================================================================
+
+# A logger whose name holds the fragment, with no handler and propagate off, logs two warnings
+# while logging.lastResort is None. Logger.callHandlers then writes its own warning that names the
+# logger, once for the logger's manager, so the second record writes nothing.
+_NO_HANDLER_AND_NO_LAST_RESORT = r"""
+import logging
+
+unhandled = logging.getLogger('unhandled:' + RAW)
+unhandled.propagate = False
+previous = logging.lastResort
+logging.lastResort = None
+try:
+    unhandled.warning('first')
+    unhandled.warning('second')
+finally:
+    logging.lastResort = previous
+"""
+# The warning once, the logger's name escaped, on a terminal and a pipe alike.
+_NO_HANDLER_LINE = f'No handlers could be found for logger "unhandled:{_VISIBLE}"\n'
+
+
+def test_warning_that_no_handler_was_found_escapes_the_loggers_name(
+    terminal_probe_driver: terminal_probe.Probe,
+) -> None:
+    """With ``logging.lastResort`` None, a warning on a logger that has no handler and does not
+    propagate makes ``Logger.callHandlers`` write its own warning naming the logger, once. The
+    name is outside text that the pipeline chose, so its control characters show escaped, on a
+    terminal and a pipe alike. Owner: ``_own_emit.call_handlers``."""
+    probe = terminal_probe_driver
+    root = probe_helpers.pipeline_project(
+        probe, "no-handler-warning", _NO_HANDLER_AND_NO_LAST_RESORT
+    )
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _NO_HANDLER_LINE.encode())
