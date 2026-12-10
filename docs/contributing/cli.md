@@ -359,11 +359,13 @@ and, once the call has returned or raised, for one hold that puts the stand-in b
 and makes the final collected write and its flush, as `emit`'s own write does. Calls of one
 handler can therefore overlap, and other threads can log through it while a call collects: each
 write goes to the collection of the call whose context made it, and a write from outside every
-collecting call goes to the real stream unchanged. A context copied during the call into another
-thread is part of the call only while that thread holds the handler's lock in Pivot's
-`Handler.handle` hook; otherwise its write is any other thread's, escaped by the native `emit`, or
-collected by a collecting call of its own. The TUI's console deferral, below, also holds the
-handler's lock across logging's own `handle`.
+collecting call goes to the real stream unchanged. In a context copied during the call into
+another thread, text is formatted as the call's own only while that thread holds the handler's
+lock in Pivot's `Handler.handle` hook; otherwise it is formatted as any other thread's, the native
+`emit` escaping its fields. Either way, while the call is still open, that context's writes go
+into the call's collection, and a route call made there runs inside the call; once the call has
+ended they go to the stream. The TUI's console deferral, below, also holds the handler's lock
+across logging's own `handle`.
 
 A stream instance attribute is swapped for a collector while the handler's collecting calls run.
 Overlapping calls share that stand-in, and the last call to end restores the handler's own stream
