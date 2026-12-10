@@ -328,7 +328,7 @@ def _trusted_spec(root: pathlib.Path, loader: str, package: bool) -> importlib.m
             files.writestr(f"{name}/__init__.py" if package else f"{name}.py", body)
         spec = zipimport.zipimporter(str(archive)).find_spec(name)
         assert spec is not None and spec.loader is not None
-        spec.loader = discovery._RecordingLoader(cast("importlib.abc.Loader", spec.loader))
+        spec.loader = discovery._RecordingLoader(spec.loader)
         return spec
     path = root / name / "__init__.py" if package else root / f"{name}.py"
     path.parent.mkdir(exist_ok=True)
