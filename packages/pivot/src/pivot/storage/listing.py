@@ -383,20 +383,30 @@ def tracked_listing_path(pvt_path: pathlib.Path) -> pathlib.Path:
 
 
 CheckedBytes = NewType("CheckedBytes", bytes)
-"""Listing bytes known to hash to the ``DirHash`` they were read for (``check``,
-``read_bytes``); only these reach ``parse``."""
+"""Listing bytes known to hash to the directory hash they were read for (``check_hash``,
+``check``, ``read_bytes``); only these reach ``decode_from`` and ``parse``."""
+
+# Who records the directory, in a refusal whose caller does not name the record.
+_LOCK_OR_PVT_RECORDS = "its lock or .pvt records"
+
+
+def check_hash(
+    data: bytes, expected: str, source: pathlib.Path | str, *, recorded_by: str
+) -> CheckedBytes:
+    """``data`` as listing bytes for directory hash ``expected``, refused, naming ``source``
+    and ``recorded_by``, unless they hash to ``expected``. A non-empty ``recorded_by`` follows
+    the hash after one space; an empty one ends the message at the hash."""
+    actual = digest(data)
+    if actual != expected:
+        refusal = f"{source}: its bytes hash to {actual}, not to the directory hash {expected}"
+        raise exceptions.CorruptListingError(f"{refusal} {recorded_by}" if recorded_by else refusal)
+    return CheckedBytes(data)
 
 
 def check(data: bytes, record: DirHash, source: pathlib.Path | str) -> CheckedBytes:
     """``data`` as listing bytes for ``record``, refused, naming ``source``, unless they hash to
     ``record["hash"]``."""
-    actual = digest(data)
-    if actual != record["hash"]:
-        raise exceptions.CorruptListingError(
-            f"{source}: its bytes hash to {actual}, not to the directory hash {record['hash']} "
-            + "its lock or .pvt records"
-        )
-    return CheckedBytes(data)
+    return check_hash(data, record["hash"], source, recorded_by=_LOCK_OR_PVT_RECORDS)
 
 
 class OnStale(enum.Enum):
@@ -437,7 +447,9 @@ def _read_cached(
     its bytes checked against ``record`` (``check``), or None with no cache or no such object.
     The lookup's ``OSError`` (a prefix directory this user cannot search) is raised as it is,
     as 0.10.4 raised it. An object that cannot be read raises ``ListingUnavailableError`` from
-    the ``OSError``, with the message 0.10.4's ``CorruptListingError`` gave."""
+    the ``OSError``, with the message 0.10.4's ``CorruptListingError`` gave. An object whose
+    bytes do not hash to ``record`` raises ``CachedListingHashError``, with ``check``'s
+    message."""
     if cache_dir is None:
         return None
     cached = cache.resolve_cache_object_path(cache_dir, record["hash"], notice=notice)
@@ -450,7 +462,11 @@ def _read_cached(
         return None
     except OSError as e:
         raise exceptions.ListingUnavailableError(f"{cached}: cannot be read ({e})") from e
-    return _CachedListing(check(data, record, cached), cached)
+    try:
+        checked = check(data, record, cached)
+    except exceptions.CorruptListingError as e:
+        raise exceptions.CachedListingHashError(str(e)) from e
+    return _CachedListing(checked, cached)
 
 
 def _resolve(
@@ -478,9 +494,9 @@ def _resolve(
     With a cache (``cache_dir``), a refusal where the cache could not give the listing is a
     ``ListingUnavailableError`` (whose docstring says where); without one, the committed file's
     own refusal is raised. The cache object's lookup raises its ``OSError`` as it is
-    (``_read_cached``). Every other refusal, a collision, a cache object whose bytes do not hash
-    to ``record``, or a committed file refused at once, is a ``CorruptListingError`` of its own
-    kind.
+    (``_read_cached``). Every other refusal, a collision (``ListingCollisionError``), a cache
+    object whose bytes do not hash to ``record`` (``CachedListingHashError``), or a committed
+    file refused at once, is a ``CorruptListingError`` of its own kind.
     """
     notice = on_stale is not OnStale.QUIET
     if found is not None:
@@ -494,7 +510,7 @@ def _resolve(
             if cached is None:
                 return checked, source
             if cached.data != checked:
-                raise exceptions.CorruptListingError(
+                raise exceptions.ListingCollisionError(
                     f"{source}: its bytes differ from the canonical cache listing {cached.path}, "
                     + f"though both hash to directory {record['hash']}; refuse an XXH64 collision"
                 )
@@ -588,17 +604,34 @@ def read_bytes_if_matching(
     return _resolve(found, committed, record, cache_dir, on_stale=OnStale.WARN)[0]
 
 
-def parse(data: CheckedBytes, record: DirHash, source: pathlib.Path | str) -> DirListing:
-    """Decode listing bytes checked against ``record``, naming ``source`` on error."""
+def decode_from(data: CheckedBytes, source: pathlib.Path | str) -> DirListing:
+    """Decode checked listing bytes, naming ``source`` on error."""
     try:
-        parsed = decode(data)
+        return decode(data)
     except exceptions.CorruptListingError as e:
         raise exceptions.CorruptListingError(f"{source}: {e}") from e
+
+
+def parse(
+    data: CheckedBytes,
+    record: DirHash,
+    source: pathlib.Path | str,
+    *,
+    recorded_by: str = _LOCK_OR_PVT_RECORDS,
+) -> DirListing:
+    """Decode listing bytes checked against ``record``, naming ``source`` on error. A listing
+    that does not decode, or whose file count or size is not the one ``record`` holds, is
+    refused (``ListingRecordMismatchError``); a count or size refusal gives ``recorded_by``
+    (the words that name who records the directory) before the recorded count and size."""
+    try:
+        parsed = decode_from(data, source)
+    except exceptions.CorruptListingError as e:
+        raise exceptions.ListingRecordMismatchError(str(e)) from e
     sizes = sum(entry["size"] for entry in parsed["files"])
     if len(parsed["files"]) != record["nfiles"] or sizes != record["size"]:
-        raise exceptions.CorruptListingError(
-            f"{source}: lists {len(parsed['files'])} files of {sizes} bytes, but its lock or "
-            + f".pvt records {record['nfiles']} files of {record['size']} bytes"
+        raise exceptions.ListingRecordMismatchError(
+            f"{source}: lists {len(parsed['files'])} files of {sizes} bytes, but {recorded_by} "
+            + f"{record['nfiles']} files of {record['size']} bytes"
         )
     return parsed
 

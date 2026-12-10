@@ -1013,16 +1013,18 @@ def test_tracked_keep_going_and_dry_run_keep_going_read_a_symlink_tree_as_the_re
     runner: CliRunner, tmp_path: pathlib.Path
 ) -> None:
     """R1, R5 (SYMLINK first): data/raw/images is a missing tracked directory whose whole
-    directory tree the cache holds, complete and marked, as a stage output with the same files
-    leaves it; its member object is unreadable (0o000). With the tree searchable, the restore
-    links the directory to the tree and reads no object, so dirs/scan runs, and the dry run
-    lists it. With the tree's directory unsearchable too (0o000), the restore cannot stat the
-    tree's files and restores file by file, which fails on the member object: the run leaves
-    dirs/scan out, and so does the dry run, with the same warning."""
+    directory tree the cache holds, complete and marked, its member a private copy as pivot
+    0.12.8 left it; its member object is unreadable (0o000). With the tree searchable, the
+    restore links the directory to the tree and reads no object, so dirs/scan runs, and the dry
+    run lists it. With the tree's directory unsearchable too (0o000), the restore cannot stat
+    the tree's files and restores file by file, which fails on the member object: the run
+    leaves dirs/scan out, and so does the dry run, with the same warning."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         images, tree, member_object = _helper_images_tree_project(
             runner, cwd, "symlink, hardlink, copy"
         )
+        # A private copy, so the mode the object is given below does not reach the tree's member
+        helpers.copy_tree_member(tree / "a.png", 0o444)
         tree_mode = stat.S_IMODE(tree.stat().st_mode)
 
         member_object.chmod(0)
@@ -1092,8 +1094,10 @@ def test_tracked_keep_going_and_dry_run_keep_going_find_a_member_absent_past_a_f
 def _helper_unreadable_member(
     runner: CliRunner, root: pathlib.Path, modes: str
 ) -> contextlib.AbstractContextManager[pathlib.Path | None]:
-    """`_helper_images_tree_project`'s tree, whose member object the lock makes unreadable."""
-    _, _, member_object = _helper_images_tree_project(runner, root, modes)
+    """`_helper_images_tree_project`'s tree, its member a.png a private copy as pivot 0.12.8 left
+    it, whose member object the lock makes unreadable: the lock's mode does not reach the tree."""
+    _, tree, member_object = _helper_images_tree_project(runner, root, modes)
+    helpers.copy_tree_member(tree / "a.png", 0o444)
     return _helper_locked(member_object, 0)
 
 
