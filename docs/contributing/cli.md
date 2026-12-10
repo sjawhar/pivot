@@ -349,23 +349,27 @@ from it propagates, even when the call raised. An error from `emit` or `handle` 
 propagates; when the final write or flush also failed with another `Exception`, the call's
 error is the one that propagates, and any `Exception` from `handleError` is suppressed.
 
-Across a call, collection holds a handler's lock only where logging does: inside
-`logging.Handler.handle`, around `emit`. It holds no lock, its own or the handler's, across a
-subclass's own `handle`, so an own `handle` can hand its record to another thread that logs
-through the same handler and wait for it. The handler's lock is otherwise taken only briefly: to
-decide the call (read its stream, through a `stream` property where it has one, ask `isatty`, and
-put the collector in place), as native `emit` and `setStream` run stream code under that lock;
-and, once the call has returned or raised, for one hold that puts the stand-in back, ends the call
-and makes the final collected write and its flush, as `emit`'s own write does. Calls of one
-handler can therefore overlap, and other threads can log through it while a call collects: each
-write goes to the collection of the call whose context made it, and a write from outside every
-collecting call goes to the real stream unchanged. In a context copied during the call into
-another thread, text is formatted as the call's own only while that thread holds the handler's
-lock in Pivot's `Handler.handle` hook; otherwise it is formatted as any other thread's, the native
-`emit` escaping its fields. Either way, while the call is still open, that context's writes go
-into the call's collection, and a route call made there runs inside the call; once the call has
-ended they go to the stream. The TUI's console deferral, below, also holds the handler's lock
-across logging's own `handle`.
+Pivot takes a handler's lock only where logging does: inside `logging.Handler.handle`, around
+`emit`. It holds no lock of the handler's across a subclass's own `handle`, so an own `handle`
+can hand its record to another thread that logs through the same handler and wait for it, and an
+own `emit` under `Handler.handle` can wait for another thread that logs through the same
+handler. A route call reads the handler's stream, through a `stream` property where it has one,
+and asks `isatty` with no lock; on a stream that is not a terminal it runs the `handle`
+unchanged, as plain logging does. On a terminal, Pivot puts the collector in place, and later
+puts the stand-in back, under a lock of its own held only for that bookkeeping. Once the call has
+returned or raised, the final collected write and its flush run under a reentrant lock of the
+collector's own, never the handler's unless logging already holds it, as it does for an own
+`emit` under `Handler.handle`. Calls of one handler can therefore overlap, and other threads can
+log through it while a call collects: each write goes to the collection of the call whose context
+made it, and a write from outside every collecting call goes to the real stream unchanged. A
+context copied during the call into another thread joins the call once Pivot's
+`Handler.handle` hook runs there, and the call's end waits for every joined writer to leave;
+until then its text is formatted as any other thread's, the native `emit` escaping its fields.
+While the call is still open, that context's writes go into the call's collection; a route call
+made there runs inside the call only once it has joined, and otherwise opens a collecting call of
+its own. Once the call has ended, that context's writes wait for the call's final write and then
+go to the stream. The TUI's console deferral, below, takes the handler's lock only around
+logging's own `handle`.
 
 A stream instance attribute is swapped for a collector while the handler's collecting calls run.
 Overlapping calls share that stand-in, and the last call to end restores the handler's own stream
