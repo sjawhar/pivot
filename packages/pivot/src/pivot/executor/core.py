@@ -2358,9 +2358,12 @@ class MissingTrackedFiles(NamedTuple):
     the path (a socket, a FIFO or a device, or a symlink to one), the local cache holds every
     object its restore links and this user can read each one as the restore reads it, the
     restore can write the path (the nearest existing directory above it is one this user can
-    write in and search), and a tracked directory's listing is available (neither a committed
+    write in and search), a tracked directory's listing is available (neither a committed
     listing that is stale, empty or unreadable with no cached copy, nor a cached copy this user
-    cannot read). Empty without ``checkout_missing``."""
+    cannot read), and, with no COPY among the checkout modes, the restore links no file to a
+    cache object whose owner execute bit is not the one its record holds (where it would,
+    ``find_missing_tracked_files`` raises ``CacheModeCollisionError``). Empty without
+    ``checkout_missing``."""
     restored: dict[str, set[tuple[str, ...]]]
     """Each path of ``restorable``, with every path its restore creates inside it, as the parts
     of that path relative to it (``tracked_restore.Check.created``): for a directory, each file
@@ -2384,10 +2387,12 @@ def find_missing_tracked_files(
     ``track.discover_pvt_files``, which never writes the memo. It restores nothing, registers in
     no cache and writes no state database or workspace file; it predicts whether the run's
     registration refuses links into the cache (``naming.register_refuses_links``). With
-    ``checkout_missing`` it raises where the pre-flight raises: the refusal of a control path,
+    ``checkout_missing`` it raises where the pre-flight raises: the refusal of a control path;
     ``CorruptListingError`` for a missing directory whose listing is corrupt but not
-    unavailable, and, from a cache that refuses links with no COPY among the checkout modes, the
-    refusal to link where the restore reaches a link (``tracked_restore.check_tracked``).
+    unavailable; and, with no COPY among the checkout modes, the refusal to link where the
+    restore reaches a link from a cache that refuses links, and ``CacheModeCollisionError``
+    where it would link a file to a cache object whose owner execute bit is not the one its
+    record holds (``tracked_restore.check_tracked``).
     ``skip`` is as for ``verify_tracked_files``.
     """
     tracked_files = track.discover_pvt_files(project_root, skip=skip)

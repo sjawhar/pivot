@@ -6,9 +6,10 @@ through ``restore_tracked``. The dry run in leave-out mode
 find an entry at the path that the restore in leave-out mode does not replace through one check,
 ``_occupied``, and what the restore links through one read, ``_source``. ``check_tracked``
 predicts the rest of the restore (how it checks each cache object out, which objects it reads,
-whether it can write the path, and where it refuses to link from a cache it could not register
-in) from reads alone; the agreement tests, which give a dry run and a run the same tree, guard
-that prediction.
+whether it can write the path, where it refuses to link from a cache it could not register in,
+and where, with no COPY among the checkout modes, it refuses to link a file to a cache object
+whose owner execute bit is not the one its record holds) from reads alone; the agreement tests,
+which give a dry run and a run the same tree, guard that prediction.
 """
 
 from __future__ import annotations
@@ -195,6 +196,16 @@ def check_tracked(
     before it restores file by file, so a member the cache lacks makes it absent there, with no
     warning.
 
+    Where the restore checks its files out one by one, linking no whole tree as it is, with no
+    COPY among the modes it checks them out with, a file whose cache object's owner execute bit
+    is not the bit its record holds cannot be linked to it, and the restore refuses at the first
+    such file (``cache.link_mode_collision``). A file's restore makes the directory that holds
+    the path, then refuses before it writes there, so it refuses once that directory exists, and
+    otherwise only where it can make it (``_write_failure``). A directory's restore stages the
+    directory beside the path before it checks its first file out, so where it cannot write
+    there it fails first (``_write_failure``). A whole tree linked as it is gives each file the
+    bit of the tree's own file and refuses nothing.
+
     With ``links_refused`` (``naming.register_refuses_links``: the run's registration refuses
     links into the cache), the restore checks every object out as ``cache.refused_link_modes``
     says: with COPY alone, opening each one, or, with no COPY among ``checkout_modes``, it
@@ -203,6 +214,10 @@ def check_tracked(
     Raises:
         CacheError: With ``links_refused`` and no COPY among ``checkout_modes``, the refusal
             the restore raises where it reaches a link (``_check_refusing``).
+        CacheModeCollisionError: Without ``links_refused`` and with no COPY among
+            ``checkout_modes``, the refusal the restore raises where it would link a file to a
+            cache object whose owner execute bit is not the one its record holds
+            (``cache.link_mode_collision``).
     """
     if _occupied(path):
         return Check(Outcome.FAILED, set())
@@ -216,6 +231,7 @@ def check_tracked(
         if copied is None:
             return _check_refusing(path, source, cache_root, checkout_modes)
         modes = copied
+    collision: exceptions.CacheModeCollisionError | None = None
     try:
         failed = _tree_start_failure(path, source, cache_dir, modes)
         if failed is not None:
@@ -224,6 +240,11 @@ def check_tracked(
         if tree is None:
             absent = cache.missing_linked_objects(
                 source.hash, source.members, cache_dir, readable=True
+            )
+            # The restore checks each file out by itself: with no COPY among the modes, it
+            # refuses to link one to an object whose owner execute bit is not the file's
+            collision = cache.link_mode_collision(
+                path, source.hash, source.members, cache_dir, modes
             )
         elif state_dir_mod.nearest_entry_problem(path.parent) is not None:
             # The tree's link into a directory it cannot write in fails: the restore then looks
@@ -238,9 +259,17 @@ def check_tracked(
         return Check(Outcome.FAILED, set())
     if absent:
         return Check(Outcome.ABSENT, set())
+    if collision is not None and source.members is None and path.parent.is_dir():
+        # A file's restore makes the directory that holds the path, then refuses before it
+        # writes there
+        raise collision
+    # A directory's restore stages the directory beside the path before it checks its first
+    # file out, and a file's restore makes the directory that holds the path
     failed = _write_failure(path)
     if failed is not None:
         return failed
+    if collision is not None:
+        raise collision
     return Check(Outcome.RESTORED, _created_inside(source.members))
 
 

@@ -1936,6 +1936,20 @@ def _repair_tree_dir_layout(
             target.mkdir(parents=True, exist_ok=True)
 
 
+def mode_collision_error(
+    cache_path: pathlib.Path, display: pathlib.Path, *, cached_isexec: bool, executable: bool
+) -> exceptions.CacheModeCollisionError:
+    """The refusal to link ``display`` to the cache object ``cache_path``, whose owner execute
+    bit (``cached_isexec``) is not the bit ``display`` needs (``executable``), with no COPY
+    among the checkout modes to make a private copy (``_checkout_with_fallback``), or as a dry
+    run predicts (``link_mode_collision``, for ``executor.tracked_restore.check_tracked``)."""
+    cached_state = "executable" if cached_isexec else "non-executable"
+    return exceptions.CacheModeCollisionError(
+        f"Cache object {cache_path} is recorded {cached_state}, but {display} "
+        + f"needs isexec={executable}."
+    )
+
+
 def _checkout_with_fallback(
     path: pathlib.Path,
     cache_path: pathlib.Path,
@@ -1967,9 +1981,9 @@ def _checkout_with_fallback(
     pull populated by hash alone is published non-executable. Either way the shared object
     cannot represent two permissions at once, so checkout falls through to the next mode; only
     COPY makes a private copy and can always re-chmod it correctly. With no mode left, the
-    checkout raises ``CacheModeCollisionError`` naming the file before it changes ``path``.
-    Cache objects never change once published, so the object's bit is read once, before the
-    first mode, and is the bit a link or symlink made after it keeps.
+    checkout raises ``CacheModeCollisionError`` naming the file before it changes ``path``
+    (``mode_collision_error``). Cache objects never change once published, so the object's bit
+    is read once, before the first mode, and is the bit a link or symlink made after it keeps.
 
     ``display_path`` names the file in a raised error when ``path`` is a restore-only staging
     location (a caller checking out into a scratch directory before an atomic swap); it
@@ -2011,10 +2025,8 @@ def _checkout_with_fallback(
             return path.stat()
         if mode in link_modes and cached_isexec is not None and cached_isexec != executable:
             if is_last:
-                cached_state = "executable" if cached_isexec else "non-executable"
-                raise exceptions.CacheModeCollisionError(
-                    f"Cache object {cache_path} is recorded {cached_state}, but {display} "
-                    + f"needs isexec={executable}."
+                raise mode_collision_error(
+                    cache_path, display, cached_isexec=cached_isexec, executable=executable
                 )
             logger.debug(
                 f"Cache object {cache_path} is executable={cached_isexec}, "
@@ -2184,6 +2196,49 @@ def missing_linked_objects(
         elif readable:
             os.close(regular_file.open_regular_file(found))
     return missing
+
+
+def link_mode_collision(
+    path: pathlib.Path,
+    output_hash: HashInfo,
+    members: listing.DirListing | None,
+    cache_dir: pathlib.Path,
+    checkout_modes: list[CheckoutMode],
+) -> exceptions.CacheModeCollisionError | None:
+    """The refusal a restore of an output at ``path`` with ``checkout_modes`` raises where it
+    checks its files out one by one, as it does where it links no whole-directory tree, else
+    None. With no COPY among the modes, a file whose cache object's owner execute bit is not the
+    bit its record holds cannot be linked to that object, and the restore refuses at the first
+    such file (``_checkout_with_fallback``, ``mode_collision_error``); with COPY, it copies it.
+    The files are walked in the order that restore checks them out: a file's object, with the
+    bit ``output_hash`` records, named ``path`` (``_restore_file_from_cache``), or, for a
+    directory, the object of each file of its listing ``members`` in listing order, with the
+    bit its entry records, named ``path`` joined with its relpath
+    (``_restore_directory_from_cache``). Each object is looked up as that restore looks it up
+    (``resolve_cache_object_path``), and one the cache lacks is passed over
+    (``missing_linked_objects`` names it). Its bit is read by a stat alone
+    (``_cache_object_isexec``), with no hash and no open; an ``OSError`` of the lookup or the
+    stat is raised, as the restore meets it. The dry run's prediction of a restore
+    (``executor.tracked_restore.check_tracked``) asks it."""
+    if CheckoutMode.COPY in checkout_modes:
+        return None
+    if "nfiles" in output_hash:
+        assert members is not None, "a directory is restored from its listing"
+        files = [
+            (path / entry["relpath"], entry["hash"], entry["isexec"]) for entry in members["files"]
+        ]
+    else:
+        files = [(path, output_hash["hash"], bool(output_hash["isexec"]))]
+    for display, file_hash, executable in files:
+        cache_path = resolve_cache_object_path(cache_dir, file_hash)
+        if cache_path is None:
+            continue
+        cached_isexec = _cache_object_isexec(cache_path)
+        if cached_isexec is not None and cached_isexec != executable:
+            return mode_collision_error(
+                cache_path, display, cached_isexec=cached_isexec, executable=executable
+            )
+    return None
 
 
 def save_to_cache(
