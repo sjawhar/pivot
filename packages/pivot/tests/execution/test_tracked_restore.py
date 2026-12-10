@@ -174,8 +174,10 @@ def test_any_other_corrupt_listing_stops_the_dry_run_as_it_stops_the_leave_out_r
                 pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
             )
 
-    assert type(dry_run_error.value) is exceptions.CorruptListingError
-    assert type(run_error.value) is exceptions.CorruptListingError
+    # Each is a CorruptListingError (``pytest.raises``), of any kind but the one a leave-out
+    # restore tolerates
+    assert not isinstance(dry_run_error.value, exceptions.ListingUnavailableError)
+    assert not isinstance(run_error.value, exceptions.ListingUnavailableError)
     assert str(dry_run_error.value) == problem
     assert str(run_error.value) == problem
     assert warnings == []
