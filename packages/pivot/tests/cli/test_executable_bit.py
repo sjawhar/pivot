@@ -1138,10 +1138,6 @@ def test_a_pvt_pivot_0_14_0_wrote_never_reads_unchanged_for_an_executable_file(
 # A leave-out dry run's prediction of a tracked file's bit
 # =============================================================================
 
-# The leave-out run of every stage, which restores each missing tracked path it can: `pivot
-# repro --all --keep-going --checkout-missing --jsonl`; its dry run adds `--dry-run`
-_LEAVE_OUT_RUN = ("repro", "--all", "--keep-going", "--checkout-missing", "--jsonl")
-
 
 def _reader_pipeline(name: str) -> str:
     """Pipeline t, whose stage t/run reads data/raw/``name`` and returns a file's text
@@ -1219,10 +1215,7 @@ def _missing_tracked(
         f"{needs_bit}'s recorded isexec, and the owner execute bit of its object {cache_object}"
     )
 
-    if kind == "file":
-        (root / tracked).unlink()
-    else:
-        shutil.rmtree(root / tracked)
+    cache.remove_output(root / tracked)
     helpers.ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", order))
     return _MissingTracked(root, home, tracked, needs_bit)
 
@@ -1232,9 +1225,12 @@ def _dry_run_and_run(
 ) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
     """The leave-out dry run in ``case``'s project, after which the tracked path must still be
     absent, then the leave-out run."""
-    dry_run = helpers.run_pivot(case.root, case.home, *_LEAVE_OUT_RUN, "--dry-run")
+    dry_run = helpers.run_pivot(
+        case.root, case.home, *helpers.DRY_RUN_KEEP_GOING, "--checkout-missing"
+    )
     assert not os.path.lexists(case.root / case.tracked), "the dry run restored the tracked path"
-    return dry_run, helpers.run_pivot(case.root, case.home, *_LEAVE_OUT_RUN)
+    ran, _ = helpers.run_keep_going(case.root, case.home, "--checkout-missing")
+    return dry_run, ran
 
 
 def _assert_nothing_left_out(*procs: subprocess.CompletedProcess[str]) -> None:

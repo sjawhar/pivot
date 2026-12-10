@@ -433,6 +433,63 @@ def test_a_restore_that_cannot_read_its_cache_object_leaves_its_path_missing_in_
     assert data_path.exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a cache object whatever its mode")
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+) -> None:
+    """A missing executable file, alone or in a directory, has a cache object at mode 0o000.
+    With hardlink alone, the restore refuses its mode before it opens the unreadable object.
+    The dry run raises the same refusal without a warning, and neither creates the path."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
+    if kind == "file":
+        data_path = pipeline_dir / "cached.sh"
+        script = data_path
+    else:
+        data_path = pipeline_dir / "tools"
+        data_path.mkdir()
+        script = data_path / "run.sh"
+    script.write_text("#!/bin/sh\necho cached\n")
+    script.chmod(0o755)
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    record = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert record is not None
+    cache_dir = pipeline_dir / ".pivot" / "cache" / "files"
+    object_hash = (
+        record["hash"]
+        if kind == "file"
+        else track.tracked_members(data_path, record, cache_dir)["files"][0]["hash"]
+    )
+    cache_object = cache.get_cache_path(cache_dir, object_hash)
+    mode = stat.S_IMODE(cache_object.stat().st_mode)
+
+    cache_object.chmod(0)
+    try:
+        with (
+            _caught_warnings(caplog) as dry_run_warnings,
+            pytest.raises(exceptions.CacheModeCollisionError) as dry_run_error,
+        ):
+            executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+        assert not os.path.lexists(data_path)
+        with (
+            _caught_warnings(caplog) as run_warnings,
+            pytest.raises(exceptions.CacheModeCollisionError) as run_error,
+        ):
+            executor_core.verify_tracked_files(
+                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
+            )
+    finally:
+        cache_object.chmod(mode)
+
+    assert str(dry_run_error.value) == str(run_error.value)
+    assert dry_run_warnings == []
+    assert run_warnings == []
+    assert not os.path.lexists(data_path)
+
+
 @pytest.mark.parametrize(
     ("swapped_in", "named"),
     [
