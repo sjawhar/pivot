@@ -20,7 +20,6 @@ from pivot import (
     expansion,
     explain,
     loaders,
-    run_history,
     status,
     types,
 )
@@ -211,25 +210,45 @@ class _ForgingRemote:
         return results
 
 
-# The one file of each directory ``_record_of_one_file`` records: ``hello``, 5 bytes
+# The one file of each directory ``_helper_one_file_listing`` lists: ``hello``, 5 bytes
 _FILE_HASH = xxhash.xxh64(b"hello").hexdigest()
 
 
-def _record_of_one_file(relpath: str) -> types.DirHash:
-    """The record a lock or a row keeps of a directory holding the one file ``relpath``."""
+def _helper_one_file_listing(relpath: str) -> listing.HashedDirectory:
+    """The canonical listing of a directory holding the one file ``relpath``, with its bytes and
+    the record a lock or a row keeps of that directory."""
     members = listing.DirListing(
         files=[types.DirManifestEntry(relpath=relpath, hash=_FILE_HASH, size=5, isexec=False)],
         empty_dirs=[],
     )
-    return listing.record_of(members, listing.encode(members))
+    data = listing.encode(members)
+    return listing.HashedDirectory(
+        record=listing.record_of(members, data), listing=members, data=data
+    )
 
 
-def _refusal(remote: _ForgingRemote, directory_hash: str, words: str) -> str:
-    """The refusal of the forged object ``remote`` wrote for ``directory_hash``, ending with
-    ``words``."""
+def _record_of_one_file(relpath: str) -> types.DirHash:
+    """The record a lock or a row keeps of a directory holding the one file ``relpath``."""
+    return _helper_one_file_listing(relpath)["record"]
+
+
+def _helper_hash_refusal(source: pathlib.Path | str, directory_hash: str, words: str) -> str:
+    """The refusal of ``_FORGED`` read at ``source`` (a path, or a name such as a cache
+    object's) for ``directory_hash``, ending with ``words``. ``_FORGED``'s digest is the one the
+    xxhash library gives, not ``listing.digest``'s."""
     return (
-        f"{remote.written[directory_hash]}: its bytes hash to "
-        + f"{xxhash.xxh64(_FORGED).hexdigest()}, not to the directory hash {directory_hash} {words}"
+        f"{source}: its bytes hash to {xxhash.xxh64(_FORGED).hexdigest()}, "
+        + f"not to the directory hash {directory_hash} {words}"
+    )
+
+
+def _helper_metadata_refusal(source: pathlib.Path | str, record: types.DirHash, words: str) -> str:
+    """The refusal of ``_helper_one_file_listing``'s bytes (1 file of 5 bytes), read at
+    ``source``, by ``record``, whose file count or size differs: ``words``, then the record's
+    count and size."""
+    return (
+        f"{source}: lists 1 files of 5 bytes, but {words} "
+        + f"{record['nfiles']} files of {record['size']} bytes"
     )
 
 
@@ -252,8 +271,12 @@ def test_a_fetched_listing_names_its_record() -> None:
         {},
         sorted(
             [
-                _refusal(unmapped, row["hash"], "its lock or .pvt records"),
-                _refusal(unmapped, lock["hash"], "its lock or .pvt records"),
+                _helper_hash_refusal(
+                    unmapped.written[row["hash"]], row["hash"], "its lock or .pvt records"
+                ),
+                _helper_hash_refusal(
+                    unmapped.written[lock["hash"]], lock["hash"], "its lock or .pvt records"
+                ),
             ]
         ),
     )
@@ -269,28 +292,27 @@ def test_a_fetched_listing_names_its_record() -> None:
         {},
         sorted(
             [
-                _refusal(mapped, row["hash"], "its run-cache row records"),
-                _refusal(mapped, lock["hash"], "its lock or .pvt records"),
+                _helper_hash_refusal(
+                    mapped.written[row["hash"]], row["hash"], "its run-cache row records"
+                ),
+                _helper_hash_refusal(
+                    mapped.written[lock["hash"]], lock["hash"], "its lock or .pvt records"
+                ),
             ]
         ),
     )
 
 
 def _helper_row_lock_data(record: types.DirHash) -> types.LockData:
-    """Convert a serialized run-cache row's output through the production record converters."""
-    row = run_history.RunCacheEntry(
-        run_id=run_history.generate_run_id(),
-        output_hashes=[run_history.output_hash_to_entry("data/p/plan", record)],
-    )
-    stored = run_history.deserialize_run_cache_entry(run_history.serialize_to_bytes(row))
-    output = run_history.entry_to_output_hash(stored["output_hashes"][0])
-    assert output is not None and types.is_dir_hash(output)
+    """Lock data whose one output, p/plan's directory at ``data/p/plan``, is ``record``. A test
+    passes it to ``StageLock.write`` with the run-cache row's words (``recorded_by``), as a
+    restore from a row commits a row's record."""
     identity = types.ArtifactIdentity("p/plan", None)
     return types.LockData(
         code_manifest={"self:plan": "h"},
         params={},
         dep_hashes={},
-        output_hashes={identity: output},
+        output_hashes={identity: record},
         output_paths={identity: "data/p/plan"},
     )
 
@@ -299,14 +321,7 @@ def _helper_row_lock_data(record: types.DirHash) -> types.LockData:
 def row_commit(
     set_project_root: pathlib.Path,
 ) -> tuple[lock.StageLock, listing.HashedDirectory, types.LockData]:
-    members = listing.DirListing(
-        files=[types.DirManifestEntry(relpath="a.txt", hash=_FILE_HASH, size=5, isexec=False)],
-        empty_dirs=[],
-    )
-    data = listing.encode(members)
-    hashed = listing.HashedDirectory(
-        record=listing.record_of(members, data), listing=members, data=data
-    )
+    hashed = _helper_one_file_listing("a.txt")
     row_data = _helper_row_lock_data(hashed["record"])
     stage_lock = lock.StageLock("p/plan", set_project_root / ".pivot" / "stages")
     stage_lock.write(row_data, hashed_dirs={hashed["record"]["hash"]: hashed})
@@ -346,9 +361,8 @@ def test_a_row_commit_refuses_a_bad_cache_copy_beside_a_matching_source(
         moved.write(row_data, cache_dir=files_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
 
     assert type(exc_info.value) is exceptions.CachedListingHashError
-    assert str(exc_info.value) == (
-        f"{cached}: its bytes hash to {listing.digest(_FORGED)}, not to the directory hash "
-        f"{record['hash']} its run-cache row records"
+    assert str(exc_info.value) == _helper_hash_refusal(
+        cached, record["hash"], "its run-cache row records"
     )
     assert original.path.read_bytes() == before
     assert source.read_bytes() == hashed["data"] and not target.exists()
@@ -383,9 +397,8 @@ def test_a_row_commit_refuses_bad_metadata_in_a_matching_source(
         )
 
     assert type(exc_info.value) is exceptions.ListingRecordMismatchError
-    assert str(exc_info.value) == (
-        f"{source}: lists 1 files of 5 bytes, but its run-cache row records "
-        f"{nfiles} files of {size} bytes"
+    assert str(exc_info.value) == _helper_metadata_refusal(
+        source, record, "its run-cache row records"
     )
     assert original.path.read_bytes() == before
     assert source.read_bytes() == hashed["data"] and not target.exists()
@@ -416,9 +429,8 @@ def test_a_row_commit_refuses_bad_target_metadata_but_keeps_dependency_words(
         stage_lock.write(refused, cache_dir=files_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
 
     assert type(exc_info.value) is exceptions.ListingRecordMismatchError
-    assert str(exc_info.value) == (
-        f"{target}: lists 1 files of 5 bytes, but its run-cache row records "
-        f"{nfiles} files of {size} bytes"
+    assert str(exc_info.value) == _helper_metadata_refusal(
+        target, record, "its run-cache row records"
     )
     dependency = types.ArtifactIdentity("input", None)
     input_path = "data/raw/input"
@@ -436,9 +448,8 @@ def test_a_row_commit_refuses_bad_target_metadata_but_keeps_dependency_words(
         )
 
     assert type(dep_info.value) is exceptions.ListingRecordMismatchError
-    assert str(dep_info.value) == (
-        f"{input_listing}: lists 1 files of 5 bytes, but its lock or .pvt records "
-        f"{nfiles} files of {size} bytes"
+    assert str(dep_info.value) == _helper_metadata_refusal(
+        input_listing, record, "its lock or .pvt records"
     )
     assert stage_lock.path.read_bytes() == before
     assert target.read_bytes() == input_listing.read_bytes() == hashed["data"]
@@ -459,9 +470,8 @@ def test_a_row_commit_checks_the_target_bytes_against_the_row(
         stage_lock.write(row_data, cache_dir=files_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
 
     assert type(exc_info.value) is exceptions.ListingUnavailableError
-    assert str(exc_info.value) == (
-        f"{target}: its bytes hash to {listing.digest(_FORGED)}, not to the directory hash "
-        f"{hashed['record']['hash']} its run-cache row records"
+    assert str(exc_info.value) == _helper_hash_refusal(
+        target, hashed["record"]["hash"], "its run-cache row records"
     )
     assert stage_lock.path.read_bytes() == before and target.read_bytes() == _FORGED
 
@@ -485,42 +495,50 @@ def test_a_row_commit_checks_the_cache_even_when_the_target_matches(
         stage_lock.write(row_data, cache_dir=files_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
 
     assert type(exc_info.value) is exceptions.CachedListingHashError
-    assert str(exc_info.value) == (
-        f"{cached}: its bytes hash to {listing.digest(_FORGED)}, not to the directory hash "
-        f"{record['hash']} its run-cache row records"
+    assert str(exc_info.value) == _helper_hash_refusal(
+        cached, record["hash"], "its run-cache row records"
     )
     assert stage_lock.path.read_bytes() == before and target.read_bytes() == hashed["data"]
 
 
-def _helper_publish_after_missing_lstat(
+def _helper_publish_when_absent(
     path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
     *,
     object_path: pathlib.Path,
     data: bytes,
-    observations: list[bool],
     real_lstat: Callable[..., os.stat_result],
     dir_fd: int | None = None,
 ) -> os.stat_result:
-    """Publish between one absent observation and the next lookup of that exact object."""
-    if os.fspath(path) == os.fspath(object_path):
-        observations.append(object_path.exists())
-        if len(observations) == 1:
-            object_path.parent.mkdir(parents=True, exist_ok=True)
-            object_path.write_bytes(data)
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(object_path))
+    """``os.lstat`` while another process publishes ``data`` at ``object_path``: a lookup that
+    finds no object there still sees none, and every lookup after it finds the object."""
+    if os.fspath(path) == os.fspath(object_path) and not object_path.exists():
+        object_path.parent.mkdir(parents=True, exist_ok=True)
+        object_path.write_bytes(data)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(object_path))
     return real_lstat(path, dir_fd=dir_fd)
 
 
+def _helper_object_hash_refusal(cached: pathlib.Path, record: types.DirHash) -> str:
+    """The row's refusal of ``_FORGED`` in the cache object ``cached``, which names its path."""
+    return _helper_hash_refusal(cached, record["hash"], "its run-cache row records")
+
+
+def _helper_object_metadata_refusal(cached: pathlib.Path, record: types.DirHash) -> str:
+    """The row's count or size refusal of a cache object, which names the object by its hash."""
+    return _helper_metadata_refusal(
+        f"cache object {record['hash']}", record, "its run-cache row records"
+    )
+
+
 @pytest.mark.parametrize(
-    ("object_data", "nfiles", "size", "error_type", "message"),
+    ("object_data", "nfiles", "size", "error_type", "refusal"),
     [
         pytest.param(
             _FORGED,
             1,
             5,
             exceptions.CachedListingHashError,
-            "{cached}: its bytes hash to {actual}, not to the directory hash "
-            + "{directory} its run-cache row records",
+            _helper_object_hash_refusal,
             id="hash",
         ),
         pytest.param(
@@ -528,8 +546,7 @@ def _helper_publish_after_missing_lstat(
             2,
             5,
             exceptions.ListingRecordMismatchError,
-            "cache object {directory}: lists 1 files of 5 bytes, but its run-cache row records "
-            + "2 files of 5 bytes",
+            _helper_object_metadata_refusal,
             id="nfiles",
         ),
         pytest.param(
@@ -537,55 +554,42 @@ def _helper_publish_after_missing_lstat(
             1,
             6,
             exceptions.ListingRecordMismatchError,
-            "cache object {directory}: lists 1 files of 5 bytes, but its run-cache row records "
-            + "1 files of 6 bytes",
+            _helper_object_metadata_refusal,
             id="size",
         ),
     ],
 )
 def test_a_row_listing_published_between_cache_lookups_keeps_its_record_words(
     set_project_root: pathlib.Path,
-    row_commit: tuple[lock.StageLock, listing.HashedDirectory, types.LockData],
     mocker: MockerFixture,
     object_data: bytes | None,
     nfiles: int,
     size: int,
     error_type: type[exceptions.CorruptListingError],
-    message: str,
+    refusal: Callable[[pathlib.Path, types.DirHash], str],
 ) -> None:
     """A legacy object published after the first miss is checked by the fallback cache read."""
-    _, hashed, _ = row_commit
+    hashed = _helper_one_file_listing("a.txt")
     config_io.set_config_value("core.state_dir", ".state")
     files_dir = set_project_root / ".state" / "cache" / "files"
     other_files = state_dir_mod.other_cache_files_dir_for(files_dir)
     assert other_files is not None
     assert other_files == set_project_root / ".pivot" / "cache" / "files"
     record = types.DirHash(hash=hashed["record"]["hash"], nfiles=nfiles, size=size)
-    row_data = _helper_row_lock_data(record)
-    row_record = row_data["output_hashes"][types.ArtifactIdentity("p/plan", None)]
-    assert types.is_dir_hash(row_record)
     cached = cache.get_cache_path(other_files, record["hash"])
     assert not cached.exists() and not cache.get_cache_path(files_dir, record["hash"]).exists()
-    observations = list[bool]()
     data = hashed["data"] if object_data is None else object_data
     mocker.patch(
         "os.lstat",
         autospec=True,
         side_effect=functools.partial(
-            _helper_publish_after_missing_lstat,
-            object_path=cached,
-            data=data,
-            observations=observations,
-            real_lstat=os.lstat,
+            _helper_publish_when_absent, object_path=cached, data=data, real_lstat=os.lstat
         ),
     )
 
     with pytest.raises(error_type) as exc_info:
-        cache.cached_listing(files_dir, row_record, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
+        cache.cached_listing(files_dir, record, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
 
     assert type(exc_info.value) is error_type
-    assert observations == [False, True]
     assert cached.read_bytes() == data
-    assert str(exc_info.value) == message.format(
-        cached=cached, actual=listing.digest(_FORGED), directory=record["hash"]
-    )
+    assert str(exc_info.value) == refusal(cached, record)

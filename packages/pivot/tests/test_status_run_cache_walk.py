@@ -23,13 +23,14 @@ import shutil
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import xxhash
 import yaml
 
 from pivot import cli, discovery, run_history, skip, status, types
 from pivot.engine import graph as engine_graph
-from pivot.remote import batch, keys, run_cache, storage
+from pivot.remote import keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state
-from tests import conftest
+from tests import conftest, xxh64_forge
 from tests.cli import test_remote_run_cache_options as options
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -1097,30 +1098,29 @@ def _other_row_not_json(bucket: shared._Bucket, clone_a: pathlib.Path) -> None:
     bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
 
 
-async def _helper_download_corrupt_listings(
-    self: storage.S3Remote,
-    items: list[tuple[str, pathlib.Path]],
-    concurrency: int = batch.DEFAULT_CONCURRENCY,
-    callback: Callable[[int, int, str], None] | None = None,
-    *,
-    readonly: bool = False,
-) -> list[types.TransferResult]:
-    for _, path in items:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"forged listing bytes\n")
-    return [types.TransferResult(hash=hash_, success=True) for hash_, _ in items]
-
-
-def test_pull_dry_run_names_the_walked_row_when_its_listing_download_is_corrupt(
+def test_pull_dry_run_names_the_walked_row_when_its_downloaded_listing_metadata_mismatches(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
-    mocker: MockerFixture,
+    bucket: shared._Bucket,
 ) -> None:
-    """A dry-run pull's expansion names the local row, leaving its outputs and cache untouched."""
-    with _clone(runner, tmp_path, "s3://forging/cache", _TREE_PIPELINE, _TREE_FILES) as root:
+    """A dry-run pull walks p/plan from its local row, its lock and the cache's listing gone, and
+    downloads that listing from the bucket to expand p/cut. The bytes there hash to p/plan's
+    directory hash (``xxh64_forge.forge_listing``), so the S3 backend's digest check passes, but
+    list one file of 4 bytes where the row records p/plan's two files. The expansion's refusal
+    names the run-cache row, and the outputs, the cache and the row stay as they were."""
+    with _clone(runner, tmp_path, bucket.remote.url, _TREE_PIPELINE, _TREE_FILES) as root:
         _invoke(runner, "repro", "p/plan")
         (record,) = shared._lock_data(root, "p/plan")["output_hashes"].values()
         assert types.is_dir_hash(record)
+        assert record["nfiles"] == 2, record
+        forged = xxh64_forge.forge_listing(record["hash"], files=[])
+        assert xxhash.xxh64(forged).hexdigest() == record["hash"]
+        decoded = listing.decode(forged)
+        assert [entry["size"] for entry in decoded["files"]] == [4], decoded
+        assert decoded["empty_dirs"] == [], decoded
+        bucket.client.put_object(
+            Bucket=bucket.name, Key=keys.hash_to_key(shared._PREFIX, record["hash"]), Body=forged
+        )
         files_dir = root / ".pivot" / "cache" / "files"
         held = shared._stage_lock_path(root, "p/plan")
         cached_listing = cache.get_cache_path(files_dir, record["hash"])
@@ -1139,27 +1139,16 @@ def test_pull_dry_run_names_the_walked_row_when_its_listing_download_is_corrupt(
         with state.StateDB(root / ".pivot", readonly=True) as db:
             rows_before = db.list_run_cache_rows()
         assert len(rows_before) == 1, rows_before
-        mocker.patch.object(
-            storage.S3Remote,
-            "download_batch",
-            autospec=True,
-            side_effect=_helper_download_corrupt_listings,
-        )
 
         result = runner.invoke(cli.cli, ["pull", "--dry-run", "--remote-run-cache", "p/cut"])
 
         assert result.exit_code == 1, result.output
-        refusal = re.search(
-            r"(?m)^  Error: (?P<path>[^\n]+): (?P<reason>its bytes hash to [^\n]+)$",
-            result.stderr,
+        refusal = (
+            f"cache object {record['hash']}: lists 1 files of 4 bytes, but its run-cache row "
+            + f"records {record['nfiles']} files of {record['size']} bytes"
         )
-        assert refusal is not None, result.output
-        forged_hash = listing.digest(b"forged listing bytes\n")
-        assert refusal.group("reason") == (
-            f"its bytes hash to {forged_hash}, not to the directory hash "
-            + f"{record['hash']} its run-cache row records"
-        ), result.output
-        assert refusal.group("path").endswith(f"/{record['hash'][:2]}/{record['hash'][2:]}")
+        errors = [line for line in result.stderr.splitlines() if line.startswith("  Error: ")]
+        assert errors == [f"  Error: {refusal}"], result.output
         assert "its lock or .pvt records" not in result.output
         assert "'p/cut' cannot expand" in result.stderr
         assert f"({record['hash']}) could not be fetched from the remote" in result.stderr
