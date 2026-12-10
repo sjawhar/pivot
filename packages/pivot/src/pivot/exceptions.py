@@ -492,6 +492,16 @@ class ListingRecordMismatchError(CorruptListingError):
     or they list another file count or size than the record holds: the listing is that
     directory's, and the record (or this pivot) is what does not fit."""
 
+    REMEDY: ClassVar[str] = (
+        "The listing is the directory's, but this pivot cannot decode it, or it does not fit the "
+        + "record that names it. If a newer pivot wrote the listing, use that pivot. Otherwise the "
+        + "record is wrong: `git checkout <the revision the lock or .pvt came from> -- "
+        + "<the lock or .pvt>` restores the one committed with the listing, then "
+        + "`pivot checkout <path>` restores a tracked directory. If no copy is left, "
+        + "`pivot repro --force <stage>` rewrites a stage's lock without its run-cache row, "
+        + "and, with a tracked directory present, `pivot track --force <path>` rewrites its `.pvt`"
+    )
+
 
 class ListingMissingError(CacheError):
     """Neither the committed listing file nor the cache holds a directory's listing."""

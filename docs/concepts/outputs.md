@@ -213,6 +213,18 @@ copies until you know which one lists the directory's files. Move the other
 copy aside. If it is the committed listing, rename it to an unused name in
 the same directory. If it is the cache's copy, move it out of the cache.
 
+A listing whose bytes hash to the directory hash its record names can still be
+refused: this Pivot cannot decode it, or it lists another file count or size
+than that record (a lock, a `.pvt` or a run-cache row) holds. Such a listing is
+the directory's; the record, or this Pivot, is what does not fit, and the steps
+above, which restore or rewrite the listing, leave the record as it is. If a
+newer Pivot wrote the listing, use that Pivot. Otherwise the record is wrong:
+`git checkout <the revision the lock or .pvt came from> -- <the lock or .pvt>`
+restores the one committed with the listing, then `pivot checkout <path>`
+restores a tracked directory. If no copy is left, `pivot repro --force <stage>`
+rewrites a stage's lock without its run-cache row, and, with a tracked
+directory present, `pivot track --force <path>` rewrites its `.pvt`.
+
 `pivot init` writes `*.listing -merge` into `.gitattributes`, so git never
 merges a listing line by line: when both branches of a merge changed a
 directory, its listing conflicts beside its conflicted lock. Take both from one
