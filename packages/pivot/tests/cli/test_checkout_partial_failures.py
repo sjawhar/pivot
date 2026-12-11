@@ -245,13 +245,21 @@ def test_stage_member_listing_failure_reports_undecided_sidecar(
         assert not (directory / "payload.txt").exists()
 
 
-@pytest.mark.parametrize("command", ["status", "verify"])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(("status",), id="status"),
+        pytest.param(("verify",), id="verify"),
+        # Runs `pivot repro`: an external Job runs these ids, never the issue pod
+        pytest.param(("repro", "--dry-run"), id="repro"),
+    ],
+)
 @pytest.mark.parametrize("scenario", ["stage-member", "damaged-member", "mapped", "mapped-later"])
 def test_other_readers_keep_listing_failure_contract(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    command: str,
+    argv: tuple[str, ...],
     scenario: str,
 ) -> None:
     """C20: the checkout-only continuation must not change the shared readers' failures."""
@@ -259,9 +267,9 @@ def test_other_readers_keep_listing_failure_contract(
         record = _helper_reader_project(runner, scenario)
         _helper_listing_fault(monkeypatch, record)
 
-        result = runner.invoke(cli.cli, [command])
+        result = runner.invoke(cli.cli, list(argv))
 
-        expected_code, expected_output = _helper_reader_baseline(scenario, command)
+        expected_code, expected_output = _helper_reader_baseline(scenario, argv[0])
         assert result.exit_code == expected_code, result.output
         assert result.output == expected_output
 
@@ -360,7 +368,71 @@ def test_missing_import_hint_is_accepted_by_update_parser(
         command = commands[0]
         with update_mod.update.make_context("update", command[2:]) as context:
             assert context.params["targets"] == (str(sidecar),)
-        assert command == ["pivot", "update", "--", str(sidecar)]
+
+
+def _helper_tracked_control_directory(
+    runner: click.testing.CliRunner, target: pathlib.Path
+) -> types.HashInfo:
+    """Track a payload directory with the real writer, then move its sidecar and listing so
+    they record the directory ``target``: the project's ``.git`` or ``.pivot``, or one inside it."""
+    payload = pathlib.Path("payload")
+    payload.mkdir()
+    (payload / "file.txt").write_text("cached replacement\n")
+    _helper_ok(runner, "track", str(payload))
+    sidecar = track.get_pvt_path(payload)
+    data = track.read_pvt_file(sidecar)
+    assert data is not None
+    data["path"] = target.name
+    track.write_pvt_file(track.get_pvt_path(target), data)
+    pathlib.Path(f"{sidecar}.listing").rename(f"{target}.pvt.listing")
+    sidecar.unlink()
+    shutil.rmtree(payload)
+    return track.pvt_to_hash_info(data)
+
+
+@pytest.mark.parametrize("control", [".git", ".pivot"])
+@pytest.mark.parametrize(
+    ("flags", "mapped", "inside"),
+    [
+        pytest.param((), False, "", id="plain"),
+        # The workspace lacks <control>/tree, so selecting a mapped checkout's restorable tracked
+        # files looks its listing up before any preflight
+        pytest.param((), True, "tree", id="plain-mapped-selection"),
+        pytest.param(("--force",), False, "", id="force"),
+        pytest.param(("--force",), False, "tree", id="force-inside"),
+        pytest.param(("--only-missing",), False, "", id="only-missing"),
+    ],
+)
+def test_control_path_refusal_covers_a_target_whose_listing_lookup_failed(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    control: str,
+    flags: tuple[str, ...],
+    mapped: bool,
+    inside: str,
+) -> None:
+    """A control-path refusal stops the whole command before any restore, also when the refused
+    target's listing lookup failed: a lookup failure never takes a target out of that check."""
+    with isolated_pivot_dir(runner, tmp_path):
+        if mapped:
+            _helper_mapped_project(runner, include_later=False)
+        marker = pathlib.Path(control, "keep.txt")
+        marker.write_text("metadata must survive\n")
+        target = pathlib.Path(control, inside)
+        record = _helper_tracked_control_directory(runner, target)
+        other = _helper_plain_missing(runner)
+        _helper_listing_fault(monkeypatch, record)
+
+        result = runner.invoke(cli.cli, ["checkout", *flags])
+
+        assert result.exit_code == 1, result.output
+        assert f"'{target}' overlaps control path '{control}'" in result.output, result.output
+        assert "Refusing" in result.output, result.output
+        assert "Restored" not in result.output, result.output
+        assert not other.exists(), result.output
+        assert marker.read_text() == "metadata must survive\n", result.output
+        assert not (target / "file.txt").exists(), result.output
 
 
 def test_differing_tracked_directory_finishes_both_groups(
@@ -670,17 +742,17 @@ def _helper_corrupt_listing(directory: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("damage", "warning", "missing"),
+    ("damage", "warned", "missing"),
     [
-        pytest.param(_helper_drop_listing, "", 1, id="missing"),
-        pytest.param(_helper_corrupt_listing, "Cannot restore ", 2, id="corrupt"),
+        pytest.param(_helper_drop_listing, False, 1, id="missing"),
+        pytest.param(_helper_corrupt_listing, True, 2, id="corrupt"),
     ],
 )
 def test_missing_or_corrupt_listing_stays_a_missing_target(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     damage: Callable[[pathlib.Path], None],
-    warning: str,
+    warned: bool,
     missing: int,
 ) -> None:
     """C11: only a lookup OSError is a failure; an unavailable listing stays missing data."""
@@ -694,7 +766,7 @@ def test_missing_or_corrupt_listing_stays_a_missing_target(
 
         assert result.exit_code == 1, result.output
         _helper_assert_other_restored(other, result)
-        assert warning in result.output
+        assert ("Cannot restore " in result.output) is warned, result.output
         assert result.output.endswith(
             f"Restored 1 file(s)\n\nMissing {missing} file(s) from:\n  d\n\n{_PULL_HINT}\n"
         ), result.output

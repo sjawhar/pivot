@@ -736,9 +736,10 @@ sidecar path beginning with `-` is read as a target, not an option. Update downl
 the import's recorded ref names **now**, not necessarily the recorded bytes: a branch or tag may
 have moved since the import. Imports restored successfully from the cache show no missing-data hint.
 
-Control-path refusals still stop checkout before any restore. With `--force`, an ownership
-refusal also stops all selected replacements before any restore; a target whose listing lookup
-failed is excluded from those replacements, not allowed to bypass ownership checks.
+Control-path refusals still stop checkout before any restore, also when the refused target's
+listing lookup failed. With `--force`, an ownership refusal also stops all selected replacements
+before any restore; a target whose listing lookup failed is excluded from those replacements,
+not allowed to bypass ownership checks.
 
 Before publishing a directory restored file by file, Pivot checks its staged filenames, content
 hashes, executable bits and directories against the recorded listing, including links restored

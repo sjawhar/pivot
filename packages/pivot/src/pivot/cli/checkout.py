@@ -22,7 +22,7 @@ from pivot.storage import cache, listing, lock, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Mapping
+    from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 
 
 RestoreResult = Literal["restored", "skipped", "missing", "failed"]
@@ -262,16 +262,26 @@ def _restore_targets(
     stage_output_paths: Mapping[str, str | None],
     claims: Mapping[str, Callable[[], ownership.StageClaims]],
     behavior: CheckoutBehavior,
+    *,
+    failed: Collection[str] = (),
 ) -> dict[str, ownership.ForcedRestore]:
     """What restoring each file replaces, for ``ownership.forced_restore_refusal``: a stage
     output (path -> the stage, when the target named it) as that stage's output, with its claims;
     any other path as a tracked path's own restore. In-place directory restores validate their
     listing before the metadata walk, so an escaping member keeps its path-traversal error.
+
+    ``failed`` names the files whose listing lookup failed. The control-path refusal refuses the
+    whole command, so it covers them too; they get no target, so no later preflight or restore.
     """
     if behavior is CheckoutBehavior.SKIP_EXISTING:
         for value, expected in files.items():
             path = pathlib.Path(value)
-            if expected.read_members is None or path.is_symlink() or not path.is_dir():
+            if (
+                value in failed
+                or expected.read_members is None
+                or path.is_symlink()
+                or not path.is_dir()
+            ):
                 continue
             try:
                 members = expected.read_members()
@@ -298,7 +308,7 @@ def _restore_targets(
     )
     if refusal is not None:
         raise click.ClickException(display.text_of(refusal))
-    return targets
+    return {path: target for path, target in targets.items() if path not in failed}
 
 
 def _refuse(targets: Iterable[ownership.ForcedRestore]) -> None:
@@ -693,7 +703,8 @@ async def _checkout_main_async(
     a target that differs from its record, and a target whose directory listing lookup raised an
     ``OSError``. ``listing_errors`` holds the lookups that failed before this call, by path
     (discovery's and the expansion's), and receives the ones that fail here; each is returned as
-    a ``failed`` outcome and none of them reaches a preflight or a restore. ``import_sidecars``
+    a ``failed`` outcome and none of them reaches an ownership preflight or a restore. The
+    control-path refusal, which refuses the whole command, still covers them. ``import_sidecars``
     maps an import's restored path to the ``.pvt`` it was parsed from.
 
     ``output_state_dirs`` maps each stage output's path to its stage's state directory.
@@ -705,6 +716,7 @@ async def _checkout_main_async(
         files, stage_output_paths = _validate_and_build_files(
             _dedupe_targets(targets), tracked_files, stage_outputs, cache_dir, sidecars
         )
+        await _record_listing_lookup_errors(files, behavior, errors)
         groups = [
             _restore_group(files, stage_output_paths, claims, behavior, errors, output_state_dirs)
         ]
@@ -713,8 +725,11 @@ async def _checkout_main_async(
             path: _tracked_expected(path, pvt, cache_dir, sidecars.get(path))
             for path, pvt in tracked_files.items()
         }
+        await _record_listing_lookup_errors(tracked_expected, behavior, errors)
+        tracked_group = _restore_group(tracked_expected, {}, claims, behavior, errors, None)
+        await _record_listing_lookup_errors(stage_outputs, behavior, errors)
         groups = [
-            _restore_group(tracked_expected, {}, claims, behavior, errors, None),
+            tracked_group,
             _restore_group(
                 stage_outputs,
                 dict.fromkeys(stage_outputs),
@@ -785,31 +800,56 @@ def _listing_lookup_error(expected: Expected) -> OSError | None:
     return None
 
 
+async def _guarded_listing_lookup_error(
+    semaphore: asyncio.Semaphore, expected: Expected
+) -> OSError | None:
+    """``_listing_lookup_error`` in a worker thread, once ``semaphore`` admits it."""
+    async with semaphore:
+        return await asyncio.to_thread(_listing_lookup_error, expected)
+
+
+async def _record_listing_lookup_errors(
+    files: Mapping[str, Expected],
+    behavior: CheckoutBehavior,
+    errors: dict[pathlib.Path, OSError],
+) -> None:
+    """Record in ``errors``, in ``files`` order, each directory target whose listing lookup
+    raised an ``OSError``. ``--force`` and ``--only-missing`` read a directory's listing before
+    any restore, for the ownership preflight and the in-place selection, so the lookups run here,
+    ``MAX_CONCURRENT_RESTORES`` at once in worker threads as the restores read them. A plain
+    checkout reads the listing in the restore itself (``_restore_path_locked``)."""
+    if behavior is CheckoutBehavior.ERROR:
+        return
+    pending = [
+        (path, expected)
+        for value, expected in files.items()
+        if expected.read_members is not None and (path := pathlib.Path(value)) not in errors
+    ]
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_RESTORES)
+    found = await asyncio.gather(
+        *(_guarded_listing_lookup_error(semaphore, expected) for _, expected in pending)
+    )
+    for (path, _), error in zip(pending, found, strict=True):
+        if error is not None:
+            errors[path] = error
+
+
 def _restore_group(
     files: Mapping[str, Expected],
     stage_output_paths: Mapping[str, str | None],
     claims: Mapping[str, Callable[[], ownership.StageClaims]],
     behavior: CheckoutBehavior,
-    errors: dict[pathlib.Path, OSError],
+    errors: Mapping[pathlib.Path, OSError],
     hash_state_dirs: Mapping[str, pathlib.Path] | None,
 ) -> _RestoreGroup:
-    """The targets of ``files`` whose listing lookup has not failed, and what each replaces.
-
-    ``--force`` and ``--only-missing`` read a directory's listing before any restore, for the
-    ownership preflight and the in-place selection. A lookup ``OSError`` there is recorded in
-    ``errors`` and fails that target alone, so it reaches no later preflight or restore. A
-    plain checkout reads the listing in the restore itself (``_restore_path_locked``)."""
-    selected = dict[str, Expected]()
-    for value, expected in files.items():
-        path = pathlib.Path(value)
-        if path not in errors and behavior is not CheckoutBehavior.ERROR:
-            error = _listing_lookup_error(expected)
-            if error is not None:
-                errors[path] = error
-        if path not in errors:
-            selected[value] = expected
+    """The targets of ``files`` whose listing lookup has not failed (``errors``), and what each
+    replaces. A failed target fails alone and reaches no ownership preflight or restore; the
+    control-path refusal still covers it (``_restore_targets``)."""
+    failed = {value for value in files if pathlib.Path(value) in errors}
     return _RestoreGroup(
-        selected, _restore_targets(selected, stage_output_paths, claims, behavior), hash_state_dirs
+        {value: expected for value, expected in files.items() if value not in failed},
+        _restore_targets(files, stage_output_paths, claims, behavior, failed=failed),
+        hash_state_dirs,
     )
 
 
