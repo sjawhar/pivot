@@ -461,8 +461,10 @@ pivot history [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--limit` / `-n N` | Number of runs to show |
+| `--limit N` / `-n N` | Maximum number of runs to show (at least 1; default: 10) |
 | `--json` | Output as JSON |
+
+Limits below 1 are usage errors and exit 2.
 
 ---
 
@@ -1133,7 +1135,17 @@ Update imported artifacts from their source repositories.
 pivot update [TARGETS...] [OPTIONS]
 ```
 
-If no TARGETS specified, updates all imports found in the project.
+With no targets, updates all imports found in the project. Ordinary tracked files are ignored.
+If no imports are found, prints `No imports found to update.` and exits 0.
+
+An explicit target may name a data file or its `.pvt` sidecar. Each missing, unreadable,
+malformed, or non-import sidecar is reported on stderr with its actual `.pvt` path. Other valid
+imports still update, but the command exits 1 if any named target is invalid, including when none
+are valid. With `--dry-run`, valid imports are checked without modifying files; invalid named
+targets still make the command exit 1.
+
+A named sidecar must be a regular file (symlinks are followed). A FIFO or any other
+non-regular sidecar is reported as unreadable without being opened.
 
 **Arguments:**
 
