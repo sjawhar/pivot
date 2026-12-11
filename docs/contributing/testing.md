@@ -131,6 +131,12 @@ collection near the recursion limit with `sys.monitoring`, then compare the resu
 run. They collect explicitly only before and after the walk: `gc.collect()` inside the walk would
 still collect while automatic collection is disabled, so it would not exercise the same case.
 
+The harness pauses automatic collection only while converting a caught error to text, not
+around the call under test. Pydantic renders a refused input recursively again in
+`str(ValidationError)`, after the validator's own pause ends. That reporting walk must not
+introduce a second GC fault. A file-local fixture initializes Hypothesis's persistent Python GC
+timing callback, so isolated runs also exercise the process state left by earlier `@given` tests.
+
 Each guarded walk also has cases for a caller that disabled collection, a non-recursion error,
 and overlapping threads. The fork cases use real `os.fork()` and reap their children. Select the
 other test functions by name when the test environment must not fork.

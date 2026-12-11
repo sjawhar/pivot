@@ -23,6 +23,7 @@ import pydantic
 import pytest
 import ruamel.yaml.error
 import ruamel.yaml.nodes
+from hypothesis.internal.conjecture import junkdrawer
 
 from pivot import (
     cli,
@@ -149,11 +150,21 @@ class _Arm:
         assert sys.monitoring.get_tool(self.tool) is None, "Monitoring tool id leaked"
 
 
+@pytest.fixture(autouse=True)
+def hypothesis_gc_timing() -> None:
+    # Earlier @given tests leave this Python callback installed; gc.collect() does not remove it.
+    junkdrawer.gc_cumulative_time()
+
+
 def _helper_outcome(call: _Call) -> _Outcome:
     try:
         value = call()
     except Exception as error:
-        return type(error), None, str(error)
+        # Pydantic renders the deep input again in str(error), outside the call under test.
+        # Do not let that reporting walk create a second automatic-GC fault.
+        with gc_guard.pause_gc():
+            message = str(error)
+        return type(error), None, message
     return None, value, ""
 
 
