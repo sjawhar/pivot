@@ -596,8 +596,9 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
 
     The value refused is the error's input, except for a field validator's error (located at
     ``(field,)``), whose value refused is the entry's value. An error of the entry's key, which
-    pydantic locates at ``(field, <the key's text>, "[key]")``, refuses the key itself, its
-    input. The rule is ``_model_rule``'s.
+    pydantic locates at ``(field, <the key's text>, "[key]")``, refuses the entry's original
+    key, not the validation token ``PivotConfig.bound_key_locations`` supplies. The rule is
+    ``_model_rule``'s.
     """
     invalid = list[_Refusal]()
     for key, value in mapping.items():
@@ -606,12 +607,11 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
         except pydantic.ValidationError as error:
             for detail in error.errors():
                 location = detail["loc"]
-                # A field validator's error is located at the field, and its input is the whole
-                # mapping: the entry's own value is the one refused
-                refused = value if location == (field,) else detail["input"]
-                invalid.append(
-                    _Refusal((field, key), refused, _model_rule(detail), location[2:] == ("[key]",))
-                )
+                is_key = location[2:] == ("[key]",)
+                # A field validator's error refuses the entry's value; a key error restores
+                # the original key rather than the model's bounded validation token.
+                refused = key if is_key else value if location == (field,) else detail["input"]
+                invalid.append(_Refusal((field, key), refused, _model_rule(detail), is_key))
     return invalid
 
 
@@ -675,9 +675,11 @@ def _format_config_validation_error(
     other value that is a tagged scalar, one tagged ``!!str`` included, or holds one at any depth
     (``display.holds_a_tagged_value``), shows by its kind alone (``display.remote_value_kind``):
     its text can hold a password the free-text rule misses, and its tag can be a URL. So does
-    any other value that holds one list or mapping more than once
-    (``display.holds_a_container_twice``), as aliases share one: its text writes the shared one
-    each time. A value that repeats only a scalar does not, and shows it at each alias. Any
+    any other value whose text writes one list or mapping more than once, as aliases share one
+    (``display.holds_a_container_twice`` with ``as_shown``): its values and items count, and each
+    key in it that shows in full; a key holding a list or mapping twice shows by its kind
+    (``display.config_key_kind``), so nothing in it counts. A value
+    that repeats only a scalar does not, and shows it at each alias. Any
     other value shows as ``display.config_value_repr`` gives it. A refused value or key too deep
     to show on Python's stack is refused by ``config_files.refusing_too_deep``, naming the
     selected file and its own recorded start line. If merging lost that record, the selected
@@ -713,7 +715,9 @@ def _format_config_validation_error(
                 shown = display.remote_value_kind(value)
             elif is_key:
                 shown = display.config_key_repr(value)
-            elif display.holds_a_tagged_value(value) or display.holds_a_container_twice(value):
+            elif display.holds_a_tagged_value(value) or display.holds_a_container_twice(
+                value, as_shown=True
+            ):
                 shown = display.remote_value_kind(value)
             else:
                 shown = display.config_value_repr(value)

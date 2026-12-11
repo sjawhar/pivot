@@ -1,3 +1,4 @@
+import collections.abc
 import enum
 import re
 from typing import Annotated, Any, Self, cast
@@ -173,7 +174,10 @@ _ENTRY_KEY = pydantic.TypeAdapter(str)
 def entry_name(field: str, key: object) -> str | None:
     """The name the model gives the key ``key`` of an entry of its mapping field ``field``: the
     key's text as pydantic's ``str`` conversion gives it (``_ENTRY_KEY``), a resource's then
-    through ``_normalize_resource_name``; None for a key that conversion refuses."""
+    through ``_normalize_resource_name``; None for a key that conversion refuses. Container
+    keys cannot be strings and never reach pydantic, which can expand them in a location."""
+    if isinstance(key, (collections.abc.Mapping, tuple)):
+        return None
     try:
         name = _ENTRY_KEY.validate_python(key)
     except pydantic.ValidationError:
@@ -209,6 +213,27 @@ class PivotConfig(pydantic.BaseModel):
             except ValueError as e:
                 raise ValueError(f"Remote '{name}': {e}") from None
         return v
+
+    @pydantic.field_validator("resources", "remotes", mode="before")
+    @classmethod
+    def bound_key_locations(cls, value: Any) -> Any:
+        """Keep invalid doubled keys invalid without expanding pydantic's error locations."""
+        if not isinstance(value, dict):
+            return value
+        mapping = cast("dict[object, object]", value)
+        if not any(isinstance(key, (collections.abc.Mapping, tuple)) for key in mapping):
+            return mapping
+        # Both kinds fail pydantic's string conversion, as an object does. Give each doubled
+        # key its own token to retain order and multiplicity; leave other keys as written.
+        # The config formatter restores each refusal's original key, value, location and source.
+        bounded = dict[object, object]()
+        for key, item in mapping.items():
+            if isinstance(
+                key, (collections.abc.Mapping, tuple)
+            ) and display.holds_a_container_twice(cast("object", key)):
+                key = object()
+            bounded[key] = item
+        return bounded
 
     @pydantic.field_validator("resources")
     @classmethod

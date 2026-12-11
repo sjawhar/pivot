@@ -83,28 +83,34 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
-  `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
-  stage's pools pickle. How they work and their limits: their docstrings and
+  `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler` for
+  standard-library stage pools. `worker._execute_with_joblib_protection` separately binds the
+  override to an already-loaded `joblib.pool.CustomizablePickler` in the worker.
+  `core._load_by_value` binds it in a child before loading task code, so result queues can send
+  that code by value too. Neither joblib binding imports joblib into a process that has not
+  loaded it. How they work and their limits: their docstrings and
   `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Their tests:
-  `tests/execution/test_worker_pickling.py` and `tests/integration/test_stage_process_pools.py`.
+  `tests/execution/test_worker_pickling.py`, `tests/execution/test_joblib_reducers.py`,
+  `tests/integration/test_stage_process_pools.py` and
+  `tests/integration/test_stage_joblib_multiprocessing.py`.
   Rules an agent would miss:
   - The override and the job-code search (`core._code_reached`) sort an object by `type(obj)`
     alone (`core._of_type`), but `core._sent_by_value`, which the coordinator's pickler shares,
     reads `__class__` as cloudpickle does, which no test pins. `core.py` reads the dictionary of
     each module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
   - `core._JobPickler` subclasses `core.Pickler`, so a change to `core.Pickler` changes both what
-    the coordinator sends and what a worker's pools send by value. It overrides both hooks: a
-    function or a module with a module version (`core._module_version`) keeps the versioned path
-    and loads into the version's namespace or module in the loading process; one without takes
-    `core.Pickler`'s. Keep the `ModuleType: core._reduce_module` entry of its dispatch table,
-    although its `reducer_override` takes every exact module first: `core._SubclassProbe` pickles
-    with the sending pickler's dispatch table, and its own `reducer_override` leaves a module to
-    that table.
-  - Each type of `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of
-    its own type, but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a
-    text file open for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the
-    members the loading process already holds by another reference (a function or an instance sent
-    by value beside it in the same message arrives as another copy).
+    the coordinator sends and what a worker's pools send by value. Its function and module hooks
+    keep versioned namespaces (`core._module_version`); without a version they take
+    `core.Pickler`'s path. Its default `ModuleType: core._reduce_module` table entry lets
+    `core._SubclassProbe` follow the same versioned contents.
+    Joblib's non-function queue reducers take priority for one send; see `core` docstrings and
+    `tests/execution/test_joblib_reducers.py`. Coordinator and stdlib precedence stay unchanged.
+  - Without an explicit joblib queue registration, each type of
+    `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of its own type,
+    but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a text file open
+    for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the members the
+    loading process already holds by another reference (a function or an instance sent by value
+    beside it in the same message arrives as another copy).
   - loky's own queues and process start use loky's pickler, so the override never reaches them.
 - A job waits for its process pools and child processes right after the stage function returns or
   raises, before outputs are read or written (`worker._wait_for_stage_pools`). How it works and
@@ -142,6 +148,7 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count).
   Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
   `packages/pivot/pyproject.toml`.
+  Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
 
 ## Nested parallelism
 

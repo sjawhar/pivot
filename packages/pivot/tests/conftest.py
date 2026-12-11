@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import AsyncGenerator, Callable, Generator
+from multiprocessing import reduction
 from typing import TYPE_CHECKING
 
 import _pytest.assertion.rewrite as pytest_rewrite
@@ -329,7 +330,39 @@ def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> N
 
 
 @pytest.fixture(autouse=True)
-def restore_import_machinery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def restore_stage_pool_picklers(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Restore pool pickler hooks without importing optional joblib.
+
+    The test's ``monkeypatch`` changes are undone first, so an undo cannot reinstall a hook or
+    delete one already restored. ``restore_import_machinery`` requests this fixture, so its import
+    session ends before that undo.
+    """
+    missing = object()
+    picklers: list[tuple[type, object]] = [
+        (
+            reduction.ForkingPickler,
+            vars(reduction.ForkingPickler).get("reducer_override", missing),
+        )
+    ]
+    joblib_pool = sys.modules.get("joblib.pool")
+    if joblib_pool is not None:
+        pickler: type = joblib_pool.CustomizablePickler
+        picklers.append((pickler, vars(pickler).get("reducer_override", missing)))
+    yield
+    monkeypatch.undo()
+    loaded_pool = sys.modules.get("joblib.pool")
+    if joblib_pool is None and loaded_pool is not None:
+        picklers.append((loaded_pool.CustomizablePickler, missing))
+    for pickler, original in picklers:
+        if original is missing:
+            if "reducer_override" in vars(pickler):
+                delattr(pickler, "reducer_override")
+        else:
+            pickler.reducer_override = original
+
+
+@pytest.fixture(autouse=True)
+def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[None]:
     """Give the next test the import machinery this test started with.
 
     One pytest-xdist worker runs many tests in one process. A test that installs Pivot's user-code
@@ -338,8 +371,8 @@ def restore_import_machinery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]
     ``sys.path_importer_cache``, ``importlib.util.spec_from_file_location``, and the import
     session a discovery leaves for fingerprinting and workers, with its records of loaded source.
     Left behind, they change what a later test imports and fingerprints. The session is ended
-    before ``monkeypatch`` undoes the test's ``sys.path`` and ``sys.modules`` changes, which this
-    fixture depends on for that order.
+    before ``restore_stage_pool_picklers`` undoes the test's ``sys.path`` and ``sys.modules``
+    changes through ``monkeypatch``; this fixture requests that fixture for that order.
     """
     meta_path = list(sys.meta_path)
     path_hooks = list(sys.path_hooks)
