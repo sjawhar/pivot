@@ -19,6 +19,7 @@ from pivot import cli, config_files, exceptions, state_dir
 from pivot.cli import completion
 from pivot.config import round_trip
 from pivot.remote import config as remote_config
+from tests import helpers
 from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
@@ -201,8 +202,8 @@ def _row14(layout: str, n: int) -> dict[str, str]:
             pairs = textwrap.indent(_row1(n), "  - ")
             return dict.fromkeys(("local", "global"), f"a:\n  b: !!pairs\n{pairs}")
         case "l2":
-            # `z: 1` puts the pairs tag on line 2, distinct from the line 1 fallback for a value
-            # with no recorded position; both listings name the tag line
+            # `z: 1` before `p:`, so the plain listing, whose rows sort by their key, and the JSON
+            # listing, in the file's order, show the two keys in two orders
             pairs = textwrap.indent(_row1(n), "- ")
             return dict.fromkeys(("local", "global"), f"z: 1\np: !!pairs\n{pairs}")
         case _:
@@ -1646,16 +1647,43 @@ _ROW14_LAYOUTS = (
 _ROW14_LISTED = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g", "k", "l1", "l2")
 _ROW14_MERGED = ("a", "a-prime", "b", "e", "h", "i", "j1", "j2")
 # The one line each scoped listing names, by layout, where row 14 asserts one (any line of the
-# file elsewhere): where the deep key's top-level value starts, line 2 for a chain under one
-# top-level key and for (l2)'s pairs tag. The plain listing shows a list or pairs as one row's
-# value, so it names that value's start: the first item's line for (k)'s list under `a.b.c`,
-# the tag's line 2 for (l1)'s pairs under `a.b`
+# file elsewhere): line 2, where the deep key's top-level value starts in (c)'s chain under `x`
+# and in (g)'s under `remotes`
 _ROW14_LISTING_LINES = {
     "c": {"scoped-config-list": 2, "scoped-config-list-json": 2},
     "g": {"scoped-config-list": 2, "scoped-config-list-json": 2},
-    "k": {"scoped-config-list": 4, "scoped-config-list-json": 2},
-    "l1": {"scoped-config-list": 2, "scoped-config-list-json": 2},
-    "l2": {"scoped-config-list": 2, "scoped-config-list-json": 2},
+}
+# Each scoped listing of (k), (l1) and (l2), by layout and by scope and reader. One displayed
+# value holds the whole chain and each deep key: the list under `a.b.c`, or the `!!pairs` value
+# under `a.b` or `p`. Through keys it shows in full, it holds a mapping of the chain more than
+# once, so it shows by its kind. Plain rows sort by their key; JSON entries keep the file's order
+_ROW14_KIND_LISTINGS: dict[str, dict[tuple[str, str], _Outcome]] = {
+    "k": {
+        ("local", "scoped-config-list"): (0, "a.b.c = a list (local)\n", ""),
+        ("local", "scoped-config-list-json"): (
+            0,
+            '{\n  "a": {\n    "b": {\n      "c": "a list"\n    }\n  }\n}\n',
+            "",
+        ),
+        ("global", "scoped-config-list"): (0, "a.b.c = a list (global)\n", ""),
+        ("global", "scoped-config-list-json"): (
+            0,
+            '{\n  "a": {\n    "b": {\n      "c": "a list"\n    }\n  }\n}\n',
+            "",
+        ),
+    },
+    "l1": {
+        ("local", "scoped-config-list"): (0, "a.b = a list (local)\n", ""),
+        ("local", "scoped-config-list-json"): (0, '{\n  "a": {\n    "b": "a list"\n  }\n}\n', ""),
+        ("global", "scoped-config-list"): (0, "a.b = a list (global)\n", ""),
+        ("global", "scoped-config-list-json"): (0, '{\n  "a": {\n    "b": "a list"\n  }\n}\n', ""),
+    },
+    "l2": {
+        ("local", "scoped-config-list"): (0, "p = a list (local)\nz = 1 (local)\n", ""),
+        ("local", "scoped-config-list-json"): (0, '{\n  "z": 1,\n  "p": "a list"\n}\n', ""),
+        ("global", "scoped-config-list"): (0, "p = a list (global)\nz = 1 (global)\n", ""),
+        ("global", "scoped-config-list-json"): (0, '{\n  "z": 1,\n  "p": "a list"\n}\n', ""),
+    },
 }
 _MERGED_LISTINGS = ("merged-config-list", "merged-config-list-json")
 # The line where the project file's `resources:` or `remotes:` value starts in (h) and (i): the
@@ -1688,9 +1716,19 @@ def _row14_merged(
             return (), _lines(files, "local")
 
 
+def _row14_listing(
+    layout: str, files: collections.abc.Mapping[str, str], reader: str, scope: str
+) -> tuple[tuple[_Outcome, ...], _Refusals]:
+    if layout in _ROW14_KIND_LISTINGS:
+        return (_ROW14_KIND_LISTINGS[layout][(scope, reader)],), frozenset()
+    if layout in _ROW14_LISTING_LINES:
+        return (), frozenset({(scope, _ROW14_LISTING_LINES[layout][reader])})
+    return (), _lines(files, scope)
+
+
 def _row14_cases() -> list[tuple[str, dict[str, str], str, str, tuple[_Outcome, ...], _Refusals]]:
     """Row 14's cases: (layout, files, reader, scope, the outcomes it accepts, the refusals it
-    accepts, by file and line)."""
+    accepts, by file and line), and (c)'s scoped listings with its file as the global file."""
     cases = list[tuple[str, dict[str, str], str, str, tuple[_Outcome, ...], _Refusals]]()
     for layout in _ROW14_LAYOUTS:
         files = _row14(layout, _DEPTH)
@@ -1699,12 +1737,9 @@ def _row14_cases() -> list[tuple[str, dict[str, str], str, str, tuple[_Outcome, 
         gets = _BASE_ROW14_N2_GETS[layout]
         for scope in files:
             if layout in _ROW14_LISTED:
-                at = _ROW14_LISTING_LINES.get(layout)
                 for reader in ("scoped-config-list", "scoped-config-list-json"):
-                    listed = (
-                        _lines(files, scope) if at is None else frozenset({(scope, at[reader])})
-                    )
-                    cases.append((layout, files, reader, scope, (), listed))
+                    listing = _row14_listing(layout, files, reader, scope)
+                    cases.append((layout, files, reader, scope, *listing))
             for reader in ("scoped-config-get", "scoped-config-get-resources"):
                 normal = gets.get((scope, reader), _BASE_SHARED[scope][reader])
                 cases.append((layout, files, reader, scope, (normal,), any_line))
@@ -1718,6 +1753,11 @@ def _row14_cases() -> list[tuple[str, dict[str, str], str, str, tuple[_Outcome, 
             else:
                 normal = gets.get(("merged", reader), _BASE_SCOPE_FREE[reader])
                 cases.append((layout, files, reader, first, (normal,), any_line))
+    # (c)'s file as the global file alone: its scoped listings refuse there at the same line
+    global_c = {"global": _row14("c", _DEPTH)["local"]}
+    for reader in ("scoped-config-list", "scoped-config-list-json"):
+        listing = _row14_listing("c", global_c, reader, "global")
+        cases.append(("c", global_c, reader, "global", *listing))
     return cases
 
 
@@ -2108,6 +2148,29 @@ def test_a_deep_key_lists_or_is_refused_as_at_the_base(
 
 
 @pytest.mark.parametrize(
+    "options", [pytest.param((), id="plain"), pytest.param(("--json",), id="json")]
+)
+def test_scoped_listing_keeps_original_entry_line(
+    tmp_path: pathlib.Path, options: tuple[str, ...]
+) -> None:
+    """A deep key keeps its value's source line when that value is shown by kind."""
+    raw_config = (
+        _chain_under("default_remote", _DEPTH) + f"? *k{_DEPTH}\n: {{a: &m {{x: 1}}, b: *m}}\n"
+    ).encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
+    path = paths["local"]
+
+    listing = helpers.run_pivot(root, home, "config", "list", "--local", *options, timeout=30)
+
+    assert path.read_bytes() == raw_config, "Inspection rewrote config"
+    assert (listing.returncode, listing.stdout, listing.stderr) == (
+        1,
+        "",
+        f"Error: Invalid YAML in {path}: cannot build the value at line 1004\n",
+    )
+
+
+@pytest.mark.parametrize(
     ("files", "reader", "scope", "normal", "refusals"),
     [
         pytest.param(
@@ -2125,16 +2188,18 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     refusals: _Refusals,
 ) -> None:
     """Row 14: on row 1's chain 1,000 deep, in either file or both, under a top-level key, as the
-    items of a list under one or as a list's item under nested keys, as the pairs of a `!!pairs`
-    value at the top level or under nested keys, under `resources:` or `remotes:`, or used as a
-    top-level key or a remote name, the scoped listings, plain and `--json`, refuse with the one
-    stderr line `Error: Invalid YAML in <file>: cannot build the value at line <n>`. With
-    `--json`, n is the line where the deep key's top-level value starts. The plain listing names
-    the same line, except that a deep key inside a value a row shows (a list or a `!!pairs`
-    value) is refused at the line where that value starts. A `!!pairs` value with no anchor, as
-    here, starts at its tag. `_ROW14_LISTING_LINES` holds the exact line asserted for each layout
-    it names; any line of the file passes for the others. The merged readers end as the base ends
-    at n = 2 where one file holds keys the model ignores, and otherwise refuse so, naming the
+    items of a list under one, under `resources:` or `remotes:`, or used as a top-level key or a
+    remote name, the scoped listings, plain and `--json`, refuse with the one stderr line `Error:
+    Invalid YAML in <file>: cannot build the value at line <n>`. `_ROW14_LISTING_LINES` holds the
+    exact line asserted for each layout it names, where the deep key's top-level value starts:
+    for (c), whose deep key is part of a row's key path, in the project file and in the global
+    file; any line of the file passes for the others. In (k), (l1) and (l2), one displayed value
+    holds the whole chain and each deep key, as a list's items under nested keys (k) or the pairs
+    of a `!!pairs` value under nested keys (l1) or at the top level (l2), and through keys it
+    shows in full it holds a mapping of the chain more than once, so their scoped listings show it
+    by its kind, `a list`, with exit status 0 and no stderr (`_ROW14_KIND_LISTINGS`). The merged
+    readers end as the base ends at
+    n = 2 where one file holds keys the model ignores, and otherwise refuse so, naming the
     project file; `config get` ends as at n = 2 at the base or refuses so. No output says
     `Unexpected`, no command ends with a traceback, and no file changes."""
     paths = _helper_write_files(config_project, files)
