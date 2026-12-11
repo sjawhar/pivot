@@ -4107,9 +4107,30 @@ class _HelperUnreadableModuleProxy(_HelperReducibleProxy):
 
 @final
 class _HelperText(str):
-    """A subclass of ``str``, which a proxy can advertise as its qualified name."""
+    """A subclass of ``str``, which a wrapper can advertise as its module or qualified name."""
 
     __slots__ = ()
+
+
+@final
+class _HelperHostileText(str):
+    """A subclass of ``str`` whose ``__hash__``, ``__eq__`` and ``split`` raise
+    (``_helper_fail_to_load``), which a wrapper can advertise as its module or qualified name: the
+    pickler reads such a name only through ``str``'s own methods."""
+
+    __slots__ = ()
+
+    @override
+    def __hash__(self) -> NoReturn:
+        _helper_fail_to_load(self)
+
+    @override
+    def __eq__(self, other: object) -> NoReturn:
+        _helper_fail_to_load(self, other)
+
+    @override
+    def split(self, *args: object, **kwargs: object) -> NoReturn:
+        _helper_fail_to_load(self, *args, kwargs)
 
 
 class _HelperMetaclass(type):
@@ -4463,13 +4484,6 @@ _PRECEDENCE: list[tuple[str, type[_HelperProxy], dict[str, object], _Hold, tuple
         _WHOLE,
     ),
     (
-        "qualname-a-str-subclass",
-        _HelperReducibleProxy,
-        {**_PROXIED, "__qualname__": _HelperText("proxied")},
-        _helper_held_at,
-        _WHOLE,
-    ),
-    (
         "qualname-of-a-local",
         _HelperRefusingProxy,
         {**_PROXIED, "__qualname__": "make.<locals>.proxied"},
@@ -4599,10 +4613,12 @@ def test_reference_lookup_and_own_type_fallback(
     the proxy itself under that name, each dotted part followed, none empty, no part ``<locals>``;
     its own reduce then never runs, though it raises. An equal object there, a module that is
     absent, None or another object, a part that is missing or whose lookup raises, and a name that
-    is absent, empty, not an exact ``str`` or unreadable make no reference: the proxy goes whole
-    with its own reduce, run once, or, where that raises, the pickle raises the refusal, caused
-    by that error, never the function it wraps. A proxy whose module or qualified name is not an
-    exact non-empty ``str`` advertises neither, so pickle sends it as it sends any object."""
+    is absent, empty, not a string or unreadable make no reference: the proxy goes whole with its
+    own reduce, run once, or, where that raises, the pickle raises the refusal, caused by that
+    error, never the function it wraps. A proxy whose module or qualified name is not a non-empty
+    string advertises neither, so pickle sends it as it sends any object. A name that is a
+    subclass of ``str`` counts as the string it holds
+    (``test_a_wrapper_advertising_str_subclass_names_goes_by_reference``)."""
     sample = proxy(_square, metadata)
 
     with hold(monkeypatch, sample):
@@ -4659,6 +4675,42 @@ def test_dotted_wrapper_reference_requires_identity(
     assert (get(library) is sample) is stable, "the class should give this order's object"
     assert get(library) == sample, "the class should give an equal object on each access"
     assert _helper_sent_outcome(sample) == expected, "the pickler should send it as its row says"
+
+
+@pytest.mark.parametrize(
+    ("module_text", "qualname_text"),
+    [
+        pytest.param(_HelperText, str, id="module-a-str-subclass"),
+        pytest.param(str, _HelperText, id="qualname-a-str-subclass"),
+        pytest.param(_HelperText, _HelperText, id="both-str-subclasses"),
+        pytest.param(
+            _HelperHostileText, _HelperHostileText, id="str-subclasses-whose-methods-raise"
+        ),
+    ],
+)
+def test_a_wrapper_advertising_str_subclass_names_goes_by_reference(
+    monkeypatch: pytest.MonkeyPatch, module_text: type[str], qualname_text: type[str]
+) -> None:
+    """A ``wrapt`` wrapper of a library that advertises its module or its qualified name, or both,
+    as a subclass of ``str``, under which its module holds it, goes by reference as one that
+    advertises plain strings does, and loads as itself, which still adds 1000: a name is a string
+    whatever its own type, read through ``str``'s own methods, so a subclass's ``__hash__``,
+    ``__eq__`` or ``split`` never runs. Were such a name taken for no name, the wrapper would go
+    with its own reduce, which ``wrapt`` refuses."""
+    library = _helper_wrapt_library(monkeypatch)
+    sample = library.lsquare
+    sample.__module__ = module_text("wp_wlib")
+    sample.__qualname__ = qualname_text("lsquare")
+
+    assert (type(sample.__module__), type(sample.__qualname__)) == (module_text, qualname_text), (
+        "the wrapper should advertise the names of the row's types"
+    )
+    assert getattr(library, str.__str__(sample.__qualname__)) is sample, (
+        "its module should hold the wrapper under the name it advertises"
+    )
+    assert _helper_sent_outcome(sample) == ("loaded", True, True, 1009), (
+        "the wrapper should load as itself and still add 1000"
+    )
 
 
 # A project module whose class `Tools`, which a worker holds as a copy, reaches its subclass
@@ -4780,6 +4832,12 @@ def test_the_pickler_refuses_a_project_wrapper_it_cannot_send_whole(
             False,
             id="lock-its-function-reads",
         ),
+        pytest.param(
+            "import threading\n\n\nclass Holder:\n    LOCK = threading.Lock()\n\n"
+            + "    @staticmethod\n    def use(lock=LOCK):\n        return lock.locked()\n",
+            False,
+            id="lock-its-class-function-captures",
+        ),
     ],
 )
 def test_module_trial_counts_a_wrapper_refusal_as_sent(
@@ -4791,12 +4849,13 @@ def test_module_trial_counts_a_wrapper_refusal_as_sent(
     ``exceptions.UnsendableValueError``, which never leaves the trial, since the stage's own pickle
     then refuses the stage before it runs with that error, and where it sends the library's
     wrapper by reference. A module holding a lock, which pickles with neither, is not sent, also
-    where a function of the module reads the lock: the trial counts only the refusal of an object
-    that advertises a function's name, so a helper the worker imports by name that imports the
-    module itself still loads it. The engine run's record keeps the answer. Were the trial to count
-    the wrapper's refusal as not sent, the worker would not bind the module and the stage would run
-    and fail in its body; were it to count the lock its function reads as refused, the stage's own
-    pickle would carry the module and refuse the stage."""
+    where a function of the module, or a static method of its class as its default, reads the lock:
+    the trial counts only the refusal of an object that advertises a function's name, so a helper
+    the worker imports by name that imports the module itself still loads it. The engine run's
+    record keeps the answer. Were the trial to count the wrapper's refusal as not sent, the worker
+    would not bind the module and the stage would run and fail in its body; were it to count the
+    lock its function reads as refused, the stage's own pickle would carry the module and refuse
+    the stage."""
     _helper_wrapt_library(monkeypatch)
     module = _helper_run_time_module(source, "wp_trial")
     trials: executor_core.PickleTrials = {}
@@ -4960,9 +5019,10 @@ _LOCKED_MODULE_REFUSED: tuple[type[Exception], str] = (
 )
 
 # Project modules that hold a lock above what reads it, each read the lock another way: as a global
-# of a function of the module, of a method, a static method or a class method of a class of the
-# module, as a function's positional or keyword-only default or closure variable; or nothing reads
-# it. And what the coordinator's pickle of the whole module raises (`_helper_dump_error`).
+# of a function of the module, of a method, a static method, a class method or a property getter
+# of a class of the module, as a function's positional or keyword-only default or closure
+# variable; or nothing reads it. And what the coordinator's pickle of the whole module raises
+# (`_helper_dump_error`).
 _MODULE_READERS: list[tuple[str, str, tuple[type[Exception], str]]] = [
     (
         "function",
@@ -4986,6 +5046,13 @@ _MODULE_READERS: list[tuple[str, str, tuple[type[Exception], str]]] = [
         "class-method",
         _LOCK_ABOVE
         + "class Worker:\n    @classmethod\n    def compute(cls):\n        with LOCK:\n"
+        + "            return 1\n",
+        _LOCKED_MODULE_REFUSED,
+    ),
+    (
+        "property",
+        _LOCK_ABOVE
+        + "class Worker:\n    @property\n    def compute(self):\n        with LOCK:\n"
         + "            return 1\n",
         _LOCKED_MODULE_REFUSED,
     ),
@@ -5020,11 +5087,12 @@ def test_a_module_sent_whole_refuses_what_its_functions_read_wherever_it_stands(
     """A module the coordinator sends whole by value pickles its attributes in the order the module
     defined them, so a lock it defines above the function that reads it reaches the pickle first;
     each function the module carries goes by value, so the pickler takes, before any attribute, what
-    each of them reads directly: a function of the module, a method, a static method or a class
-    method of a class of the module, through a global, a default or a closure variable. Such a lock
-    is refused, named through the module, as it is where the function comes first; a lock that no
-    function of the module reads keeps pickle's own error. Were the reads taken only as the pickle
-    reaches each function, every reader row would fail with pickle's error."""
+    each of them reads directly: a function of the module, a method, a static method, a class
+    method or a property getter of a class of the module, through a global, a default or a closure
+    variable. Such a lock is refused, named through the module, as it is where the function comes
+    first; a lock that no function of the module reads keeps pickle's own error. Were the reads
+    taken only as the pickle reaches each function, every reader row would fail with pickle's
+    error."""
     module = _helper_run_time_module(source, "wp_locked")
 
     assert _helper_dump_error(module) == expected, "the pickle should fail as its row says"
@@ -5053,6 +5121,288 @@ def test_a_stage_pool_keeps_pickles_error_for_a_lock_its_module_function_reads(
 
     cause = raised.value.__cause__
     assert (type(cause), str(cause)) == _LOCK_REFUSED, "pickle's own error should cause it"
+
+
+# Project modules whose class `Holder`, which a worker holds as a copy and so sends by value
+# without its module, holds a lock, `LOCK`, whose name sorts before that of a function of its own
+# that captures it, one the pickle sends by value, so cloudpickle, which sends a class's entries in
+# the order of their names, sends the lock first: a static method's positional default, a class
+# method's keyword-only default, the closure variable of a function the class binds as a method,
+# and a property getter's positional default; and the function `call`, which reads only `Holder`.
+_CLASS_STATIC_DEFAULT = """\
+import threading
+
+
+class Holder:
+    LOCK = threading.Lock()
+
+    @staticmethod
+    def use(lock=LOCK):
+        return lock.locked()
+
+
+def call():
+    return Holder.use()
+"""
+_CLASS_METHOD_KEYWORD_DEFAULT = """\
+import threading
+
+
+class Holder:
+    LOCK = threading.Lock()
+
+    @classmethod
+    def use(cls, *, lock=LOCK):
+        return lock.locked()
+
+
+def call():
+    return Holder.use()
+"""
+_CLASS_METHOD_CLOSURE = """\
+import threading
+
+
+def bind(lock):
+    def use(self):
+        return lock.locked()
+
+    return use
+
+
+class Holder:
+    LOCK = threading.Lock()
+    use = bind(LOCK)
+
+
+def call():
+    return Holder().use()
+"""
+_CLASS_PROPERTY_DEFAULT = """\
+import threading
+
+
+class Holder:
+    LOCK = threading.Lock()
+
+    @property
+    def locked(self, lock=LOCK):
+        return lock.locked()
+
+
+def call():
+    return Holder().locked
+"""
+
+
+def _helper_assert_refuses_the_lock(error: BaseException, binding: str) -> None:
+    """``error`` is the refusal, ``exceptions.UnsendableValueError``, of a lock held through
+    ``binding``, caused by pickle's own error for the lock: it names the binding, the lock's own
+    type and the fix."""
+    message = str(error)
+    assert type(error) is exceptions.UnsendableValueError, f"the lock should be refused: {error!r}"
+    assert binding in message, f"the refusal should name {binding}: {message}"
+    assert "_thread.lock" in message, f"the refusal should name the lock's own type: {message}"
+    assert "inside the stage" in message, f"the refusal should give the fix: {message}"
+    assert type(error.__cause__) is TypeError, "pickle's own error for the lock should cause it"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(_CLASS_STATIC_DEFAULT, id="static-method-positional-default"),
+        pytest.param(_CLASS_METHOD_KEYWORD_DEFAULT, id="class-method-keyword-only-default"),
+        pytest.param(_CLASS_METHOD_CLOSURE, id="method-closure"),
+        pytest.param(_CLASS_PROPERTY_DEFAULT, id="property-getter-positional-default"),
+    ],
+)
+def test_a_class_sent_by_value_refuses_a_lock_its_own_function_captures(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A copy of a project class, sent by value without its module and with no subclass, that holds
+    a lock whose name sorts before that of a function of its own that the pickle sends by value
+    and that captures the lock is refused with ``exceptions.UnsendableValueError``, named through
+    the class, as its first binding: the pickler takes what each such function reads directly
+    before any entry of the class's dictionary pickles. Were the reads taken only as the pickle
+    reaches each function, the lock, which cloudpickle sends first, would fail with pickle's own
+    error."""
+    call = _helper_held_copies(monkeypatch, source, "wp_class_reads")["call"]
+
+    with pytest.raises(pickle.PicklingError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(call)
+
+    _helper_assert_refuses_the_lock(raised.value, "Holder.LOCK")
+
+
+# Project modules whose class `Holder`, sent by value, reaches its subclass `Special` through an
+# `__init_subclass__` registry, so the pickler's subclass probe pickles each entry of its
+# dictionary: `Holder` holds a lock, `LOCK`, whose name sorts before that of its static method
+# whose default captures it, or holds a class `Tools`, sent by value, that does; `call` reads only
+# `Holder`.
+_PROBED_CLASS_DEFAULT = """\
+import threading
+
+
+class Holder:
+    kinds = {}
+    LOCK = threading.Lock()
+
+    @staticmethod
+    def use(lock=LOCK):
+        return lock.locked()
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        Holder.kinds[cls.__name__] = cls
+
+
+class Special(Holder):
+    pass
+
+
+def call():
+    return Holder.use()
+"""
+_PROBED_INNER_CLASS_DEFAULT = """\
+import threading
+
+
+class Tools:
+    LOCK = threading.Lock()
+
+    @staticmethod
+    def use(lock=LOCK):
+        return lock.locked()
+
+
+class Holder:
+    kinds = {}
+    tools = Tools
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        Holder.kinds[cls.__name__] = cls
+
+
+class Special(Holder):
+    pass
+
+
+def call():
+    return Holder.tools.use()
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "binding"),
+    [
+        pytest.param(_PROBED_CLASS_DEFAULT, "Holder.LOCK", id="probed-class"),
+        pytest.param(_PROBED_INNER_CLASS_DEFAULT, "Tools.LOCK", id="class-the-probe-reaches"),
+    ],
+)
+def test_the_class_probe_refuses_a_lock_a_class_function_captures(
+    monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, source: str, binding: str
+) -> None:
+    """The subclass probe refuses a lock that a function a class sends by value captures, named
+    through that class: a lock of the probed class itself, whose captures the pickler took before
+    the probe ran, and a lock of a class sent by value that the probe reaches in the probed class's
+    dictionary, whose captures the probe takes as it reaches that class, before its dictionary. Were
+    the probe to take only the class's dictionary, the lock would fail with pickle's own error."""
+    call = _helper_held_copies(monkeypatch, source, "wp_probed_reads")["call"]
+    two_steps = mocker.spy(executor_core, "_class_state_in_two_steps")
+
+    with pytest.raises(pickle.PicklingError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(call)
+
+    assert two_steps.spy_exception is raised.value, "the probe should refuse the lock"
+    _helper_assert_refuses_the_lock(raised.value, binding)
+
+
+# A library that holds a lock, a function whose positional default is that lock, and a function
+# whose closure holds it behind a `functools.wraps` decorator, each held by its module under its
+# qualified name, so the pickle sends it by reference and never pickles what it captures.
+_LOCK_LIBRARY = """\
+import functools
+import threading
+
+LOCK = threading.Lock()
+
+
+def use(lock=LOCK):
+    return lock.locked()
+
+
+def _with(lock):
+    def decorate(func):
+        @functools.wraps(func)
+        def inner():
+            return func(lock)
+
+        return inner
+
+    return decorate
+
+
+@_with(LOCK)
+def check(lock):
+    return lock.locked()
+"""
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "import threading\n\n\nclass Holder:\n    LOCK = threading.Lock()\n\n"
+            + "    @staticmethod\n    def use():\n        return 1\n\n\n"
+            + "def call():\n    return Holder.use()\n",
+            id="read-by-nothing",
+        ),
+        pytest.param(
+            "import wp_locklib\n\n\nclass Holder:\n    LOCK = wp_locklib.LOCK\n"
+            + "    use = staticmethod(wp_locklib.use)\n\n\ndef call():\n    return Holder.use()\n",
+            id="library-function-default",
+        ),
+        pytest.param(
+            "import wp_locklib\n\n\nclass Holder:\n    LOCK = wp_locklib.LOCK\n"
+            + "    check = staticmethod(wp_locklib.check)\n\n\n"
+            + "def call():\n    return Holder.check()\n",
+            id="library-function-closure",
+        ),
+    ],
+)
+def test_a_class_sent_by_value_keeps_pickles_error_for_a_lock_no_function_it_sends_captures(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A copy of a project class, sent by value, that holds a lock no function it sends by value
+    captures keeps pickle's own error for the lock, not ``exceptions.UnsendableValueError``: where
+    no function of it reads the lock, and where the class holds a library's function, sent by
+    reference, whose own default or closure holds that same lock. Were the pickler to take the
+    captures of every function the class holds, the library's function would make the lock read
+    directly and refuse it."""
+    _helper_imported_module(monkeypatch, _LOCK_LIBRARY, "wp_locklib")
+    call = _helper_held_copies(monkeypatch, source, "wp_class_reads")["call"]
+
+    with pytest.raises(TypeError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(call)
+
+    assert "_thread.lock" in str(raised.value), "pickle's own error should name the lock"
+
+
+@pytest.mark.usefixtures("override_with_no_module_versions")
+def test_a_stage_pool_keeps_pickles_error_for_a_lock_a_class_function_captures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stage's pool (``_JobPickler``), which sends a class of the project by value as the
+    coordinator does, keeps pickle's own error for a lock that a static method's default of the
+    class captures: the override's ``PicklingError``, caused by pickle's ``TypeError``, not
+    ``exceptions.UnsendableValueError``."""
+    call = _helper_held_copies(monkeypatch, _CLASS_STATIC_DEFAULT, "wp_class_reads")["call"]
+
+    with pytest.raises(pickle.PicklingError) as raised:
+        _helper_send(monkeypatch, call, {})
+
+    assert type(raised.value.__cause__) is TypeError, "pickle's own error should cause it"
 
 
 def _helper_registry_with_a_grandchild() -> type:
@@ -7296,13 +7646,26 @@ def test_a_submission_keeps_only_its_first_refusal() -> None:
     assert (first.reductions, second.reductions) == (1, 1), "failing dumps must not replay reducers"
 
 
+# What a dump pickles that holds a submission's envelope `call` and a refused `value` other than as
+# the top-level call item: the value alone, or a list that encloses a call item of the envelope.
+_OUTSIDE_THE_TOP_LEVEL: list[tuple[str, Callable[[executor_core.StageCall, object], object]]] = [
+    ("ordinary-value", lambda _call, value: value),
+    (
+        "enclosed-call",
+        lambda call, value: [loky.process_executor._CallItem(1, call, (value,), {})],
+    ),
+]
+
+
 @pytest.mark.parametrize(
-    "enclosed", [pytest.param(False, id="ordinary-value"), pytest.param(True, id="enclosed-call")]
+    "build", [pytest.param(build, id=name) for name, build in _OUTSIDE_THE_TOP_LEVEL]
 )
-def test_only_the_top_level_call_item_records_a_refusal(enclosed: bool) -> None:
+def test_only_the_top_level_call_item_records_a_refusal(
+    build: Callable[[executor_core.StageCall, object], object],
+) -> None:
     call = executor_core.StageCall()
     value = _HelperRefusingProxy(_square, _PROXIED)
-    obj = [loky.process_executor._CallItem(1, call, (value,), {})] if enclosed else value
+    obj = build(call, value)
 
     with pytest.raises(exceptions.UnsendableValueError):
         executor_core.Pickler(io.BytesIO()).dump(obj)

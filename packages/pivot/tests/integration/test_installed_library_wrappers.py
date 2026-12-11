@@ -9,9 +9,9 @@ same object runs as plain Python does, however the pipeline imports or binds it.
 stage reads from outside its own body, that the worker cannot import as the same object and whose
 own type cannot be pickled whole fails the stage before its body runs, with one error that names
 the binding, the wrapper's own type and the fix (make it inside the stage's code); so does a value
-the stage's code reads directly that cannot be pickled (a lock, under unsafe fingerprinting). An
-unsendable value reached only inside another value keeps the generic error of a task that cannot
-be pickled.
+the stage's code reads directly that cannot be pickled (a lock, under unsafe fingerprinting, also
+one that a static method of a class sent by value captures as its default). An unsendable value
+reached only inside another value keeps the generic error of a task that cannot be pickled.
 
 Every stage body writes the file `body-entered` first, so a refusal test sees whether the body
 ran. Each test makes its own project and runs `pivot repro` or `pivot run -f`, so no cache hit can
@@ -180,6 +180,21 @@ class Tools:
 class Special(Tools):
     pass"""
 
+# A by-value class, sent without its module and with no subclass, that holds a lock, `LOCK`, whose
+# name sorts before that of its static method `use`, whose positional default captures it, so
+# cloudpickle, which sends a class's entries in the order of their names, sends the lock first. It
+# runs under unsafe fingerprinting (`_UNSAFE`), under which a stage may read a lock.
+_CLASS_DEFAULT = """\
+import threading
+
+
+class Holder:
+    LOCK = threading.Lock()
+
+    @staticmethod
+    def use(lock=LOCK):
+        return lock.locked()"""
+
 # A helper whose closure holds `{fn}` as its free variable `fn`.
 _CLOSURE = """\
 {imports}
@@ -240,13 +255,11 @@ def _helper_project(
         venv,
         _PIPELINE.format(imports=code.imports, expression=code.expression, sentinel=_SENTINEL),
     )
-    held = [(project.root, code.files)]
+    shared_namespace.write_files(project.root, code.files)
     if code.extra_files:
-        held.append((shared_namespace.pythonpath_entry(tmp_path, monkeypatch), code.extra_files))
-    for directory, files in held:
-        for relative, text in files.items():
-            (directory / relative).parent.mkdir(parents=True, exist_ok=True)
-            (directory / relative).write_text(text)
+        shared_namespace.write_files(
+            shared_namespace.pythonpath_entry(tmp_path, monkeypatch), code.extra_files
+        )
     return project
 
 
@@ -495,6 +508,12 @@ def test_installed_wrapper_calls_match_python(
             id="class-state",
         ),
         pytest.param(
+            _HelperCode(_CLASS_DEFAULT, "Holder.use()", _UNSAFE),
+            "Holder.LOCK",
+            "_thread.lock",
+            id="unsafe-class-default",
+        ),
+        pytest.param(
             _HelperCode(
                 "import wrapt\n\n\n@wrapt.decorator\n"
                 + "def add_thousand(wrapped, instance, args, kwargs):\n"
@@ -527,13 +546,15 @@ def test_unsendable_capture_fails_before_body(
     (`unsafe-wrapper-in-list`), held by the project's part of a namespace package that only the
     coordinator sends (`sent-submodule`), a helper's global, positional default, keyword-only
     default or closure variable (`helper-*`), a partial's function (`partial`), a by-value class's
-    attribute that the subclass probe reads (`class-state`), or a wrapper a project module defines
-    (`project-wrapper`). `pivot repro` and `pivot run -f` exit nonzero, the stage fails before its
-    body runs, writing nothing and leaving no lock, and its one error names the binding `binding`,
-    the object's own type `type_name` and the fix, to make it inside the stage's code, in plain
-    output and in the JSONL `stage_complete` reason alike, with no traceback and not loky's generic
-    pickling error. Were the wrapper sent as the function it wraps, the stage would run and write
-    9."""
+    attribute that the subclass probe reads (`class-state`), a lock that a by-value class's static
+    method captures as its default, named through the class (`unsafe-class-default`), or a wrapper
+    a project module defines (`project-wrapper`). `pivot repro` and `pivot run -f` exit nonzero,
+    the stage fails before its body runs, writing nothing and leaving no lock, and its one error
+    names the binding `binding`, the object's own type `type_name` and the fix, to make it inside
+    the stage's code, in plain output and in the JSONL `stage_complete` reason alike, with no
+    traceback and not loky's generic pickling error. Were the wrapper sent as the function it
+    wraps, the stage would run and write 9; were the class's lock pickled before its static
+    method's default is taken, the stage would fail with loky's generic error."""
     project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
     what = shlex.join((*command, *flags))
 

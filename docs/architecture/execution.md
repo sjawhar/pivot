@@ -226,14 +226,16 @@ and leaves as they are:
 The coordinator pickles each stage's call with `core.Pickler`, which sorts what it pickles by the
 object's own type (`type(obj)`), never by the `__class__` the object reports. cloudpickle's own
 hook takes an object for a function by `isinstance`, which reads that `__class__`, and a `wrapt`
-wrapper reports there the class of the function it wraps. A function, a class or a module by its
-own type goes as cloudpickle sends it, with Pivot's changes for one sent by value
-(`core.Pickler`). `core._reduce_other_object` decides for every other object that reaches the hook
-(`reducer_override`) of `core.Pickler` or of `core._SubclassProbe`, which pickles a class's state
-to find its subclasses:
+wrapper reports there the class of the function it wraps. A class or a module by its own type
+goes as cloudpickle sends it, with Pivot's changes for one sent by value (`core.Pickler`; a class
+through `core._cloudpickle_class_reduce`). `core._reduce_other_object` decides for every other
+object that reaches the hook (`reducer_override`) of `core.Pickler` or of `core._SubclassProbe`,
+which pickles a class's state to find its subclasses. A function by its own type goes there as
+cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other object goes:
 
 - **By reference.** An object that advertises a module and a qualified name as a function does
-  (each an exact, non-empty `str`) goes by reference, whatever its own type, where the worker can
+  (each a non-empty string, normalized to `str` through `str`'s own implementation, so a
+  subclass's methods never run) goes by reference, whatever its own type, where the worker can
   import it by them as the same object: the qualified name names no function's local, neither
   the module nor a package of it is registered for pickling by value, and the module holds the
   object itself under that dotted name. The worker imports the module and reads each part of the
@@ -248,22 +250,29 @@ to find its subclasses:
   keyword-only default, or a closure variable, once the pickle has reached that function, goes
   with the reduce of its own type: the pickler's dispatch table entry for the type, else the
   object's `__reduce_ex__`. For a module sent whole, Pivot takes the reads of each of its
-  functions, and of each plain, static and class method of its classes, before any of its
-  attributes, so the order of the module's definitions does not change the outcome. Where that
-  reduce succeeds, the object goes as it says: a `functools.cache` wrapper of a project module's
-  function goes by its name (the second limit above). Where it raises, the stage fails before
-  anything of it runs, with one error, `exceptions.UnsendableValueError`, that names the binding
-  through which the stage reaches the object (where it finds none, it says that a value the stage
-  reads holds the object), the object's own type, the module and qualified name it advertises, if
-  any, and the fix, as in the example below. Pivot never sends, in place of a wrapper it refuses,
-  the function that the wrapper wraps. A submodule that the coordinator sends with the stage
-  because the stage reads it through its package goes only where its trial pickle succeeds or
-  refuses an object that advertises such a name: the trial keeps pickle's own error for a lock
-  that one of the submodule's functions reads, which leaves the submodule out (see
+  functions, and of each plain, static and class method and property accessor of its classes,
+  before any of its attributes, so the order of the module's definitions does not change the
+  outcome. For a class sent by value, also one sent without its module, Pivot takes the reads of
+  each of its functions, static and class methods and property accessors that goes by value
+  itself before any entry of its dictionary, which cloudpickle sends in the order of the entries'
+  names, so a lock that sorts before the static method whose default it is, as `LOCK` does
+  before `use`, is refused too; a library's function that the class holds goes by reference, and
+  what it captures is not read. Where that reduce succeeds, the object goes as it says: a
+  `functools.cache` wrapper of a project module's function goes by its name (the second limit
+  above). Where it raises, the stage fails before anything of it runs, with one
+  error, `exceptions.UnsendableValueError`, that names the binding through which the stage
+  reaches the object (where it finds none, it says that a value the stage reads holds the
+  object), the object's own type, the module and qualified name it advertises, if any, and the
+  fix, as in the example below. Pivot never sends, in place of a wrapper it refuses, the function
+  that the wrapper wraps. A submodule that the coordinator sends with the stage because the stage
+  reads it through its package goes only where its trial pickle succeeds or refuses an object
+  that advertises such a name: the trial keeps pickle's own error for a lock that one of the
+  submodule's functions reads, which leaves the submodule out (see
   [Imports a Stage Makes While It Runs](fingerprinting.md#imports-a-stage-makes-while-it-runs)).
 - **Pickle's error.** Any other object that pickle cannot send, reached only inside another value
-  (a lock in a list global, or in a module sent whole that nothing in it reads), keeps pickle's
-  own error, which loky gives as `Could not pickle the task to send it to the workers.`
+  (a lock in a list global, in a module sent whole that nothing in it reads, or in a class sent
+  by value that no function it sends by value captures), keeps pickle's own error, which loky
+  gives as `Could not pickle the task to send it to the workers.`
 
 For `W = wlib.runtime()`, a wrapper of `wlib.plain_square` that a library `wlib` makes at run
 time, which a stage reads as a global, the stage fails with:
@@ -275,8 +284,9 @@ Pivot cannot send 'W' to the worker: it is a FunctionWrapper standing for wlib.p
 So is a `wrapt` wrapper of a function of the project, whose modules go by value; the new bound
 wrapper that each read gives of a `wrapt` decorator applied over `@staticmethod`, held as a global
 (`sq = wlib.ReboundHolder.static_square`); and, under `PIVOT_UNSAFE_FINGERPRINTING=1`, a
-`threading.Lock` that the stage reads as a global. Making the object inside the stage's code,
-which runs in the worker, sends nothing of it: a stage whose body calls
+`threading.Lock` that the stage reads as a global, or that a static method of a class the stage
+reads captures as its default, named through the class (`'Holder.LOCK'`). Making the object
+inside the stage's code, which runs in the worker, sends nothing of it: a stage whose body calls
 `ReboundHolder.static_square(3)` runs as in plain Python.
 
 A stage's process pools pickle what goes by value with `core._JobPickler`, a subclass of

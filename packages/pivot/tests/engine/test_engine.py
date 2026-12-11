@@ -225,8 +225,17 @@ def _helper_submission_pipeline(
 
 
 async def _helper_orchestrate_submissions(
-    engine: Engine, tmp_path: pathlib.Path, *, on_error: OnError, max_workers: int
+    engine: Engine,
+    pool: WorkerPool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    *,
+    on_error: OnError,
+    max_workers: int,
 ) -> tuple[dict[str, executor_core.ExecutionSummary], list[OutputEvent]]:
+    monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
+    # The real pool owner assigns this when it starts the pool.
+    engine._worker_pool = pool
     results = await engine._orchestrate_execution(
         stages=None,
         force=True,
@@ -255,12 +264,9 @@ async def test_wrapper_refusals_do_not_cross_submissions(
     refused = "submission/_helper_refused_stage"
     unrelated = "submission/_helper_unrelated_pickle_failure"
     async with Engine(pipeline=pipeline) as engine:
-        monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
-        # The real pool owner assigns this when it starts the pool.
-        engine._worker_pool = pool
         with caplog.at_level(logging.DEBUG, logger=engine_mod.__name__):
             results, events = await _helper_orchestrate_submissions(
-                engine, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
+                engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
             )
 
     expected = {refused: _LOCK_REFUSAL, unrelated: _FEEDER_ERROR}
@@ -305,11 +311,9 @@ async def test_unrelated_errors_keep_their_original_reason(
     feeder.future_errors[refused] = RuntimeError("worker body failed")
     pool = _helper_feeder_pool(feeder)
     async with Engine(pipeline=pipeline) as engine:
-        monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
-        engine._worker_pool = pool
         with caplog.at_level(logging.ERROR, logger=engine_mod.__name__):
             results, _ = await _helper_orchestrate_submissions(
-                engine, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
+                engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
             )
 
     assert {name: results[name]["reason"] for name in (refused, unrelated)} == {
@@ -360,10 +364,8 @@ async def test_wrapper_refusal_keeps_other_stages_runnable(
     dependent = "submission/_helper_cancel_second"
     other = "submission/_helper_cancel_other"
     async with Engine(pipeline=pipeline) as engine:
-        monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
-        engine._worker_pool = pool
         results, events = await _helper_orchestrate_submissions(
-            engine, tmp_path, on_error=on_error, max_workers=1
+            engine, pool, monkeypatch, tmp_path, on_error=on_error, max_workers=1
         )
         assert results[refused] == executor_core.ExecutionSummary(
             status=StageStatus.FAILED, reason=_LOCK_REFUSAL, input_hash=None
@@ -390,12 +392,10 @@ async def test_cancellation_wins_over_a_recorded_wrapper_refusal(
     feeder = _HelperFeeder()
     pool = _helper_feeder_pool(feeder)
     async with Engine(pipeline=pipeline) as engine:
-        monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
-        engine._worker_pool = pool
         with anyio.CancelScope() as scope:
             feeder.cancel_scope = scope
             await _helper_orchestrate_submissions(
-                engine, tmp_path, on_error=OnError.KEEP_GOING, max_workers=1
+                engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=1
             )
         assert scope.cancelled_caught, "the pending cancellation should win at the failure boundary"
         assert feeder.calls["submission/_helper_refused_stage"].refusal == _LOCK_REFUSAL, (

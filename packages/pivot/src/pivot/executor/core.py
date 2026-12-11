@@ -344,7 +344,9 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # (``_reduce_module``), and the names of the globals a code object reads
 # (``_extract_code_globals``), whose values it sends with a function by value, which
 # ``_Bindings.add_module`` takes for each function of a module sent whole before any attribute
-# of the module pickles, so the order of the module's definitions does not decide whether
+# of the module pickles, and ``_Bindings.add_class`` for each function a class sent by value
+# carries before any entry of the class's dictionary pickles, so neither the order of the module's
+# definitions nor the names of the class's entries decide whether
 # ``exceptions.UnsendableValueError`` refuses a value one of those functions reads.
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
@@ -381,12 +383,15 @@ class Pickler(cloudpickle.Pickler):
     subclass cloudpickle also sends by value (``_class_state_in_two_steps``).
 
     It sorts what it pickles by its own type, never by the ``__class__`` it reports, as a
-    ``wrapt`` wrapper reports the class of the function it wraps, and sends what is no function,
-    class or module by ``_reduce_other_object``: by reference where its module holds it under the
-    qualified name it advertises as the same object, else with its own type's reduce, and refuses
-    with ``exceptions.UnsendableValueError`` one that advertises such a name, or that the code it
-    sends by value reads directly (``_refuses_unsendable_reads``), whose own reduce fails, naming
-    the binding its pickle reached it through (``_Bindings``)."""
+    ``wrapt`` wrapper reports the class of the function it wraps. It takes an exact module itself
+    (``_module_object_reduce``) and a class through ``_cloudpickle_class_reduce``, which keeps
+    the reads of the functions a class sent by value carries before its dictionary pickles, and
+    sends every other object by ``_reduce_other_object``: a function and a module of a subclass of
+    ``ModuleType`` as cloudpickle does, and any other object by reference where its module holds
+    it under the qualified name it advertises as the same object, else with its own type's reduce,
+    refusing with ``exceptions.UnsendableValueError`` one that advertises such a name, or that the
+    code it sends by value reads directly (``_refuses_unsendable_reads``), whose own reduce fails,
+    naming the binding its pickle reached it through (``_Bindings``)."""
 
     # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
     # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
@@ -435,19 +440,14 @@ class Pickler(cloudpickle.Pickler):
         if type(obj) is _stdlib_types.ModuleType:
             return self._module_object_reduce(obj)
         if _of_type(obj, type):
-            reduced = super().reducer_override(obj)
+            reduced = _cloudpickle_class_reduce(self, self._bindings, obj)
             if not _is_class_reduce(reduced):
                 return reduced
             make, args, state, _, _, set_state = reduced
-            self._bindings.add_namespace(obj.__qualname__, state[0])
             steps = _class_state_in_two_steps(obj, state, set_state, self, self._bindings)
             if steps is None:
                 return _make_class_once, (make, args), state, None, None, set_state
             return _make_class_once, (make, args), steps, None, None, _keep_class
-        if type(obj) is _stdlib_types.FunctionType:
-            return self._function_reduce(obj)
-        if _of_type(obj, _stdlib_types.ModuleType):
-            return NotImplemented
         return _reduce_other_object(self, self._bindings, obj)
 
     @override
@@ -534,6 +534,21 @@ def _cloudpickle_function_reduce(
     return reduced
 
 
+def _cloudpickle_class_reduce(
+    pickler: cloudpickle.Pickler, bindings: _Bindings, cls: type
+) -> object:
+    """cloudpickle's own reduce of ``cls``, a class by its own type, as its pickler's
+    ``reducer_override`` gives it. Where that sends ``cls`` by value (``_is_class_reduce``),
+    ``bindings`` then keep each entry of the class's dictionary, the one the reduce carries, and
+    what each function of it that the pickle sends by value reads directly
+    (``_Bindings.add_class``), before pickle reaches any entry. ``Pickler``, ``_JobPickler`` and
+    ``_SubclassProbe`` reduce a class here."""
+    reduced = cloudpickle.Pickler.reducer_override(pickler, cls)
+    if _is_class_reduce(reduced):
+        bindings.add_class(cls.__qualname__, reduced[2][0])
+    return reduced
+
+
 class _Binding(NamedTuple):
     """An object one pickle reached (``_Bindings``) and its binding: ``name``, in the module or
     the class whose name or qualified name ``owner`` is, or of a function's code where it is
@@ -556,11 +571,11 @@ class _Bindings:
     (cloudpickle's extracted ``__globals__``), positional default, keyword-only default and closure
     variable of a function sent by value, by its name (``add_function``), and each attribute of a
     module and each entry of the dictionary of a class sent by value, through the module's name or
-    the class's qualified name (``add_namespace``, ``add_module``). An object's first binding stays
-    its own. Where ``reads`` is set, the values that a function's code reads directly are kept
-    apart too (``read_directly``): the refusal reaches them whatever their type. Each object is
-    kept by its id beside the object, which keeps that id from going to another object while the
-    pickler lasts, so no lookup runs an object's ``__eq__`` or ``__hash__``."""
+    the class's qualified name (``add_namespace``, ``add_module``, ``add_class``). An object's
+    first binding stays its own. Where ``reads`` is set, the values that a function's code reads
+    directly are kept apart too (``read_directly``): the refusal reaches them whatever their type.
+    Each object is kept by its id beside the object, which keeps that id from going to another
+    object while the pickler lasts, so no lookup runs an object's ``__eq__`` or ``__hash__``."""
 
     def __init__(self, reads: bool) -> None:
         self._names = dict[int, _Binding]()
@@ -611,17 +626,30 @@ class _Bindings:
         """Keep ``attributes``, those of a module sent by value whose dictionary is
         ``namespace``, bound through ``owner``, the module's name (``add_namespace``); then, where
         reads are kept, what each function the module carries reads directly
-        (``_functions_carried``), as ``add_function`` keeps it, before pickle reaches any
-        attribute. Pickle sends the attributes in the order the module defined them, so a value
-        defined above a function that reads it would otherwise reach the pickle before the
-        function. A function's globals are those cloudpickle sends with it (``_CODE_GLOBALS``),
-        as ``namespace`` holds them."""
+        (``_functions_carried``, ``_add_carried``), before pickle reaches any attribute. Pickle
+        sends the attributes in the order the module defined them, so a value defined above a
+        function that reads it would otherwise reach the pickle before the function."""
         self.add_namespace(owner, attributes)
         if self._reads is None:
             return
         for func in _functions_carried(owner, namespace, attributes):
-            names = _CODE_GLOBALS(func.__code__)
-            self.add_function(func, {name: namespace[name] for name in names if name in namespace})
+            self._add_carried(func)
+
+    def add_class(self, owner: str, namespace: dict[str, object]) -> None:
+        """Keep each entry of ``namespace``, the dictionary that cloudpickle sends with a class it
+        sends by value, bound through ``owner``, the class's qualified name (``add_namespace``);
+        then, where reads are kept, what each function of the class that the pickle sends by
+        value reads directly (``_functions_sent_with_class``, ``_add_carried``), before pickle
+        reaches any entry. cloudpickle sends the entries in the order of their names (its
+        ``_extract_class_dict`` sorts them), so a value whose name sorts before that of a function
+        that captures it, as a default or a closure variable, would otherwise reach the pickle
+        before the function. A function of the class that goes by reference, as a library's
+        does, goes without what it captures, which stays unread."""
+        self.add_namespace(owner, namespace)
+        if self._reads is None:
+            return
+        for func in _functions_sent_with_class(namespace):
+            self._add_carried(func)
 
     def read_directly(self, obj: object) -> bool:
         """Whether the code of a function this pickle sends by value reads ``obj`` directly."""
@@ -646,6 +674,14 @@ class _Bindings:
         if self._reads is not None:
             self._reads[key] = value
 
+    def _add_carried(self, func: _stdlib_types.FunctionType) -> None:
+        """Keep what ``func``, a function the pickle sends by value, reads directly
+        (``add_function``), its globals being those cloudpickle sends with it
+        (``_CODE_GLOBALS``), as ``func.__globals__`` holds them."""
+        namespace = func.__globals__
+        names = _CODE_GLOBALS(func.__code__)
+        self.add_function(func, {name: namespace[name] for name in names if name in namespace})
+
 
 def _functions_carried(
     owner: str, namespace: dict[str, object], attributes: dict[str, object]
@@ -654,33 +690,55 @@ def _functions_carried(
     among ``attributes``, the module's, each that is a function by its own type whose globals are
     ``namespace``, the module's dictionary, and, one level down, each such function in the
     dictionary of a class among them whose own ``__module__`` is ``owner``, the module's name,
-    plain or that of a ``staticmethod`` or a ``classmethod`` (``_function_of_member``), read
-    through ``type``'s own descriptor (``_CLASS_DICT``)."""
+    plain, that of a ``staticmethod`` or a ``classmethod`` or an accessor of a ``property``
+    (``_functions_of_member``), read through ``type``'s own descriptor (``_CLASS_DICT``)."""
     carried = list[_stdlib_types.FunctionType]()
     for value in tuple(_DICT_VALUES(attributes)):
-        candidates: Iterable[object] = (value,)
+        candidates: tuple[object, ...] = (value,)
         if _of_type(value, type):
             members = _CLASS_DICT(value)
             module_name = members.get("__module__")
             if not _of_type(module_name, str) or str.__str__(module_name) != owner:
                 continue
-            candidates = map(_function_of_member, tuple(members.values()))
+            candidates = tuple(
+                function
+                for member in tuple(members.values())
+                for function in _functions_of_member(member)
+            )
         for candidate in candidates:
             if type(candidate) is _stdlib_types.FunctionType and candidate.__globals__ is namespace:
                 carried.append(candidate)
     return carried
 
 
-def _function_of_member(member: object) -> object:
-    """The function of ``member``, an entry of a class's dictionary, where it is a
-    ``staticmethod`` or a ``classmethod``, read through their own descriptors
-    (``_STATICMETHOD_FUNC``, ``_CLASSMETHOD_FUNC``); else ``member`` itself."""
+def _functions_sent_with_class(namespace: dict[str, object]) -> list[_stdlib_types.FunctionType]:
+    """The functions that a class sent by value carries in ``namespace``, the dictionary
+    cloudpickle sends with it, each that the pickle sends by value itself (``_sent_by_value``),
+    as cloudpickle decides it where it reaches the function: each entry that is a function by its
+    own type, the function of a ``staticmethod`` or a ``classmethod`` entry and each accessor of a
+    ``property`` entry (``_functions_of_member``)."""
+    carried = list[_stdlib_types.FunctionType]()
+    for member in tuple(_DICT_VALUES(namespace)):
+        for candidate in _functions_of_member(member):
+            if type(candidate) is _stdlib_types.FunctionType and _sent_by_value(candidate):
+                carried.append(candidate)
+    return carried
+
+
+def _functions_of_member(member: object) -> tuple[object, ...]:
+    """The functions of ``member``, an entry of a class's dictionary, read through their own
+    descriptors: that of a ``staticmethod`` or a ``classmethod`` (``_STATICMETHOD_FUNC``,
+    ``_CLASSMETHOD_FUNC``), the getter, setter and deleter of a ``property``, each None where it
+    has none (``_PROPERTY_FGET``, ``_PROPERTY_FSET``, ``_PROPERTY_FDEL``); else ``member``
+    itself."""
     kind = type(member)
     if issubclass(kind, staticmethod):
-        return _STATICMETHOD_FUNC(member)
+        return (_STATICMETHOD_FUNC(member),)
     if issubclass(kind, classmethod):
-        return _CLASSMETHOD_FUNC(member)
-    return member
+        return (_CLASSMETHOD_FUNC(member),)
+    if issubclass(kind, property):
+        return (_PROPERTY_FGET(member), _PROPERTY_FSET(member), _PROPERTY_FDEL(member))
+    return (member,)
 
 
 def _binding_inside(container: object, name: str, obj: object) -> str | None:
@@ -715,16 +773,25 @@ def _binding_inside(container: object, name: str, obj: object) -> str | None:
 
 def _function_metadata(obj: object) -> tuple[str, str] | None:
     """The module and the qualified name ``obj`` advertises, as a function does, where its
-    ``__qualname__`` and then its ``__module__`` are each an exact, non-empty ``str``; else None,
-    also where a read raises, as a lazy proxy's does where its target fails to load."""
+    ``__qualname__`` and then its ``__module__`` are each a non-empty string, a ``str`` or an
+    object of a subclass of it by its own type (``_of_type``), normalized to an exact ``str``
+    through ``str``'s own ``__str__``, so no ``__hash__``, ``__eq__`` or ``split`` of a subclass
+    runs where the name is checked and looked up; else None, also where a read raises, as a lazy
+    proxy's does where its target fails to load."""
     try:
-        qualname: object = getattr(obj, "__qualname__", None)
-        if type(qualname) is not str or not qualname:
+        advertised: object = getattr(obj, "__qualname__", None)
+        if not _of_type(advertised, str):
             return None
-        module_name: object = getattr(obj, "__module__", None)
+        qualname = str.__str__(advertised)
+        if not qualname:
+            return None
+        advertised = getattr(obj, "__module__", None)
     except Exception:  # noqa: BLE001 - a proxy's read can raise anything; it then advertises none
         return None
-    if type(module_name) is not str or not module_name:
+    if not _of_type(advertised, str):
+        return None
+    module_name = str.__str__(advertised)
+    if not module_name:
         return None
     return module_name, qualname
 
@@ -756,18 +823,28 @@ def _load_reference(module_name: str, qualname: str) -> object:
 
 
 def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj: object) -> object:
-    """The reduce of ``obj``, no function, class or module by its own type, in ``Pickler`` and in
-    ``_SubclassProbe``, which keeps the sending pickler's ``bindings``. One that advertises a
-    module and a qualified name (``_function_metadata``) under which its module holds it as the
-    same object goes by reference (``_sent_by_reference``), whatever its type, and its own reduce
-    never runs, though it would raise, as a ``wrapt`` wrapper's does. Any other that advertises
-    them, and one that a function sent by value reads directly (``_Bindings.read_directly``), goes
-    with the reduce of its own type that the C pickler would use, its dispatch table's entry for
-    the type, else the object's ``__reduce_ex__``, handed to pickle, which does not run it again;
-    where that raises, the refusal, ``exceptions.UnsendableValueError``, names what holds the
-    object (``_refusal_message``), caused by that error, so a wrapper never goes as the function
-    it wraps. Every other object goes as pickle sends it, with pickle's error: one that advertises
-    neither and that only another value holds, such as a lock in a list."""
+    """The reduce of ``obj``, no class by its own type, in ``Pickler``, which takes an exact module
+    before it, and in ``_SubclassProbe``, which keeps the sending pickler's ``bindings``: the
+    actual-type policy both share. A function by its own type goes as cloudpickle sends it
+    (``pickler._function_reduce``), by value through the pickler's own
+    ``_dynamic_function_reduce``. A module by its own type goes as cloudpickle sends it
+    (``NotImplemented``): in ``Pickler``, a module of a subclass of ``ModuleType``; in the probe,
+    an exact module too, which the sending pickler's dispatch table takes. Of every other object,
+    one that advertises a module and a qualified name (``_function_metadata``) under which its
+    module holds it as the same object goes by reference (``_sent_by_reference``), whatever its
+    type, and its own reduce never runs, though it would raise, as a ``wrapt`` wrapper's does. Any
+    other that advertises them, and one that a function sent by value reads directly
+    (``_Bindings.read_directly``), goes with the reduce of its own type that the C pickler would
+    use, its dispatch table's entry for the type, else the object's ``__reduce_ex__``, handed to
+    pickle, which does not run it again; where that raises, the refusal,
+    ``exceptions.UnsendableValueError``, names what holds the object (``_refusal_message``),
+    caused by that error, so a wrapper never goes as the function it wraps. Every other object
+    goes as pickle sends it, with pickle's error: one that advertises neither and that only
+    another value holds, such as a lock in a list."""
+    if type(obj) is _stdlib_types.FunctionType:
+        return pickler._function_reduce(obj)
+    if _of_type(obj, _stdlib_types.ModuleType):
+        return NotImplemented
     metadata = _function_metadata(obj)
     if metadata is not None:
         if _sent_by_reference(obj, *metadata):
@@ -964,11 +1041,12 @@ class _SubclassProbe(cloudpickle.Pickler):
     memo across the values it found reaching no such subclass, so within one class's state each
     object is pickled once; an object that several classes' states hold is pickled once per class
     (``executor/AGENTS.md`` gives the measured worst case). It sorts what it pickles by its own
-    type and sends or refuses what is no function, class or module as ``pickler`` does
-    (``_reduce_other_object``), with ``pickler``'s ``bindings``, which it adds the reads of each
-    function and the dictionary of each class it sends by value to, so the refusal,
-    ``exceptions.UnsendableValueError``, leaves the probe, and the dump that asked, naming what it
-    refused."""
+    type: it reduces a class as ``pickler`` does (``_cloudpickle_class_reduce``) and sends or
+    refuses every other object as ``pickler`` does (``_reduce_other_object``), with ``pickler``'s
+    ``bindings``, which it adds the reads of each function and the dictionary of each class it
+    sends by value to, with what each function of such a class that goes by value reads, so the
+    refusal, ``exceptions.UnsendableValueError``, leaves the probe, and the dump that asked,
+    naming what it refused."""
 
     def __init__(
         self, cls: type, subclasses: set[int], pickler: pickle.Pickler, bindings: _Bindings
@@ -997,16 +1075,7 @@ class _SubclassProbe(cloudpickle.Pickler):
                 raise _SubclassReachedError
             if id(obj) in self._in_stream:
                 return str, ()
-            reduced = super().reducer_override(obj)
-            if _is_class_reduce(reduced):
-                self._bindings.add_namespace(obj.__qualname__, reduced[2][0])
-            return reduced
-        if type(obj) is _stdlib_types.FunctionType:
-            return self._function_reduce(obj)
-        if _of_type(obj, _stdlib_types.ModuleType):
-            # The sending pickler's dispatch table takes an exact module, and an instance of a
-            # subclass of ``ModuleType`` goes as cloudpickle sends it.
-            return NotImplemented
+            return _cloudpickle_class_reduce(self, self._bindings, obj)
         return _reduce_other_object(self, self._bindings, obj)
 
     @override
@@ -1195,9 +1264,10 @@ class _JobPickler(Pickler):
     (``_module_object_reduce``); a function or a module that has none goes as ``Pickler`` sends
     it, so within one pickle it loads on one dictionary with the functions and the module of its
     sender dictionary. A text file whose mode holds ``+``, other than a standard stream, raises
-    ``TypeError`` (``_refuse_file_open_for_update``). It sends or refuses what is no function,
-    class or module as ``Pickler`` does (``_reduce_other_object``), but keeps pickle's error for a
-    value that a function it sends by value reads directly (``_refuses_unsendable_reads``).
+    ``TypeError`` (``_refuse_file_open_for_update``). It reduces a class and sends or refuses every
+    other object as ``Pickler`` does (``_cloudpickle_class_reduce``, ``_reduce_other_object``), but
+    keeps pickle's error for a value that a function it sends by value reads directly, also one
+    that a function of a class it sends by value captures (``_refuses_unsendable_reads``).
 
     Its dispatch table maps ``ModuleType`` to ``_reduce_module``, which gives a module that has a
     version the form ``_module_object_reduce`` gives it. ``reducer_override`` takes every exact

@@ -85,12 +85,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
 - `core.Pickler.reducer_override` and `core._SubclassProbe.reducer_override` share one
-  actual-type policy and one resolver: an object that is no function, class or module by its own
-  type goes through `core._reduce_other_object`, by reference where the module it advertises holds
-  it as the same object (`core._sent_by_reference`, `core._load_reference`); any other object with
-  function metadata (`core._function_metadata`), and a value read directly (`core._Bindings`), go
-  with their own type's reduce, whose failure raises `exceptions.UnsendableValueError`; the rest go
-  as pickle sends them. A change to one hook is a change to both, and to `core._JobPickler` and
+  actual-type policy and one resolver. Each takes only what is its own (`core.Pickler` an exact
+  module; the probe the subclasses it looks for and the classes its sender's stream holds), then
+  reduces a class through `core._cloudpickle_class_reduce` and ends every other object in one
+  call of `core._reduce_other_object`: a function by its own type goes as cloudpickle sends it,
+  a module of a subclass of `ModuleType` as cloudpickle sends it, and any other object by
+  reference where the module it advertises holds it as the same object
+  (`core._sent_by_reference`, `core._load_reference`); any other object with function metadata
+  (`core._function_metadata`), and a value read directly (`core._Bindings`), go with their own
+  type's reduce, whose failure raises `exceptions.UnsendableValueError`; the rest go as pickle
+  sends them. A change to one hook is a change to both, and to `core._JobPickler` and
   `core._ModuleTrialPickler` (a sent submodule's trial, `core._pickles_alone`), which inherit it
   with `_refuses_unsendable_reads` off, so a trial counts only the refusal of an object with
   function metadata as sent. How it reads to a user: `docs/architecture/execution.md`, "Library
@@ -98,10 +102,15 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - Never send a refused wrapper as the function it wraps: a `wrapt` wrapper reports that
     function's class as its `__class__`, which cloudpickle's `isinstance` takes for a function.
   - `core._Bindings` holds a function's direct reads before pickle reaches them: in
-    `core._cloudpickle_function_reduce`, and, for a module sent whole, in `_Bindings.add_module`,
-    for each function and method it carries (`core._functions_carried`, `core._CODE_GLOBALS`),
-    before any attribute. Otherwise the module's definition order decides whether a value is
-    refused.
+    `core._cloudpickle_function_reduce`; for a module sent whole, in `_Bindings.add_module`, for
+    each function and method it carries (`core._functions_carried`), before any attribute; and
+    for a class sent by value, in `_Bindings.add_class` (`core._cloudpickle_class_reduce`), for
+    each of its functions, static and class methods and property accessors that goes by value
+    itself (`core._functions_sent_with_class`, `core._sent_by_value`), before any entry of its
+    dictionary, each with the globals cloudpickle sends with it (`core._CODE_GLOBALS`).
+    Otherwise the module's definition order, or the names of the class's entries, which
+    cloudpickle sends sorted, decide whether a value is refused. A function the class holds that
+    goes by reference, as a library's does, sends nothing it captures, so its captures stay unread.
   - The refusal reaches the engine through `core.StageCall`, one per submission:
     `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), since
     loky's feeder replaces the error with its generic `PicklingError`, and the engine reads
