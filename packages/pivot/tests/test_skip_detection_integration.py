@@ -11,17 +11,20 @@ function and simulate coordinator behavior (applying deferred writes) between ru
 
 from __future__ import annotations
 
+import inspect
 import shutil
 from typing import TYPE_CHECKING
+
+import lmdb
 
 from pivot import executor, loaders, stage_def
 from pivot.executor import worker
 from pivot.storage import cache, lock, state
 from pivot.storage import store as store_mod
 from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, identity_key
+from tests import helpers
 
 if TYPE_CHECKING:
-    import inspect
     import multiprocessing as mp
     import pathlib
     from collections.abc import Callable
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
     from pivot.executor import WorkerStageInfo
+    from pivot.registry import PipelineLike
     from pivot.types import OutputMessage, StageResult
 
 
@@ -589,3 +593,99 @@ def test_hash_skip_restores_modified_output(
 
     assert restored["status"] == "cached", restored
     assert output_path.read_text() == "ORIGINAL"
+
+
+# =============================================================================
+# No generation counter: a run writes none, and an older lock that names one still reads
+# =============================================================================
+
+
+def _helper_shout(text: str) -> str:
+    return text.upper()
+
+
+def _helper_quote(shouted: str) -> str:
+    return f"Result: {shouted}"
+
+
+def _helper_register_chain(pipeline: PipelineLike) -> None:
+    """test/producer upper-cases input.txt ("abc"); test/consumer quotes what it wrote."""
+    (pipeline.root / "input.txt").write_text("abc")
+    produced = helpers.register_test_stage(
+        _helper_shout, name="producer", deps={"text": "input.txt"}
+    )
+    helpers.register_test_stage(_helper_quote, name="consumer", deps={"shouted": produced})
+
+
+def _helper_state_keys(root: pathlib.Path) -> list[bytes]:
+    """Every key of the state database of the project at ``root``, read without its lock file,
+    as a reader outside pivot reads it."""
+    env = lmdb.open(str(root / ".pivot" / "state.lmdb"), readonly=True, lock=False)
+    try:
+        with env.begin() as txn:
+            return [key for key, _ in txn.cursor()]
+    finally:
+        env.close()
+
+
+def test_a_repro_writes_no_generation_and_reads_an_older_lock_that_holds_one(
+    mock_discovery: PipelineLike, mocker: MockerFixture
+) -> None:
+    """A run of a producer and its consumer leaves no generation counter in the state database
+    (no `gen:` or `dep:` key) and hands the coordinator none to apply (no `dep_generations` or
+    `increment_outputs`). A lock an older pivot wrote with `dep_generations` still reads, and
+    its stage is skipped."""
+    _helper_register_chain(mock_discovery)
+    signature = inspect.signature(state.StateDB.apply_deferred_writes)
+    applied = mocker.spy(state.StateDB, "apply_deferred_writes")
+
+    ran = executor.run(pipeline=mock_discovery)
+
+    assert {name: result["status"] for name, result in ran.items()} == {
+        "test/producer": "ran",
+        "test/consumer": "ran",
+    }
+    keys = _helper_state_keys(mock_discovery.root)
+    assert [key for key in keys if key.startswith((b"gen:", b"dep:"))] == []
+    payloads = [
+        signature.bind(*call.args, **call.kwargs).arguments["deferred"]
+        for call in applied.call_args_list
+    ]
+    assert payloads, "the coordinator applied the run's deferred writes"
+    named = [key for payload in payloads for key in payload]
+    assert [key for key in named if key in ("dep_generations", "increment_outputs")] == []
+
+    older = lock.StageLock("test/consumer", lock.get_stages_dir(mock_discovery.root / ".pivot"))
+    older.path.write_text(older.path.read_text() + "dep_generations: {}\n")
+    assert older.read() is not None, "a lock that holds dep_generations reads"
+    again = executor.run(pipeline=mock_discovery)
+
+    assert (again["test/consumer"]["status"], again["test/consumer"]["reason"]) == (
+        "cached",
+        "unchanged",
+    )
+
+
+def test_a_producer_rerun_that_keeps_its_output_size_reruns_its_consumer(
+    mock_discovery: PipelineLike,
+) -> None:
+    """The producer's input changes, and its rerun writes an output of the same size with other
+    bytes. The consumer reruns on them: the producer's output is a new file with its own stat, so
+    the consumer's lock comparison sees the change, with no generation counter."""
+    _helper_register_chain(mock_discovery)
+    assert {result["status"] for result in executor.run(pipeline=mock_discovery).values()} == {
+        "ran"
+    }
+    produced = helpers.get_output_path("producer")
+    before = produced.read_text()
+    (mock_discovery.root / "input.txt").write_text("abd")
+
+    again = executor.run(pipeline=mock_discovery)
+
+    after = produced.read_text()
+    assert (len(after), after == before) == (len(before), False), (before, after)
+    assert {name: result["status"] for name, result in again.items()} == {
+        "test/producer": "ran",
+        "test/consumer": "ran",
+    }
+    assert helpers.get_output_path("consumer").read_text() == "Result: ABD"

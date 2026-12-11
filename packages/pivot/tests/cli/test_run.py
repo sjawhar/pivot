@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
-from pivot import cli, compose
+from pivot import cli, compose, executor, hooks
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -61,6 +63,26 @@ def quiet() -> str:
     return "done"
 
 
+@compose.stage
+def restored(text: str) -> str:
+    return text.upper()
+
+
+@compose.stage
+def revisited(text: str) -> str:
+    return text.upper()
+
+
+@compose.stage
+def changed(text: str) -> str:
+    return text.upper()
+
+
+@compose.stage
+def downstream(text: str) -> str:
+    return f"downstream:{text}"
+
+
 def _output(pipeline: compose.Pipeline, stage_name: str) -> pathlib.Path:
     return pipeline.root / "data" / "test" / f"{stage_name}.txt"
 
@@ -81,6 +103,82 @@ def _register_process(pipeline: compose.Pipeline) -> None:
     (raw_dir / "input.txt").write_text("data")
     with pipeline:
         process(pipeline.input("input.txt", t=str))
+
+
+# `pivot run` of these, in this order, decides each stage of `_register_one_stage_per_outcome`
+_DECIDED_TARGETS = [
+    "test/stage_a",
+    "test/restored",
+    "test/revisited",
+    "test/changed",
+    "test/downstream",
+]
+
+
+def _register_one_stage_per_outcome(pipeline: compose.Pipeline) -> None:
+    """Register and run five stages, then leave each in the state that decides one outcome when
+    `pivot run` names them in `_DECIDED_TARGETS` order: stage_a unchanged (skip), restored's
+    output edited by hand (restore), revisited's input back to bytes an earlier run read
+    (run_cache), changed's input edited (run), and downstream, which reads changed's output
+    (waits on changed)."""
+    raw_dir = pipeline.root / "data" / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("restored", "revisited", "changed"):
+        (raw_dir / f"{name}.txt").write_text(name)
+    with pipeline:
+        stage_a()
+        restored(pipeline.input("restored.txt", t=str))
+        revisited(pipeline.input("revisited.txt", t=str))
+        downstream(changed(pipeline.input("changed.txt", t=str)))
+    assert {r["status"] for r in executor.run(pipeline=pipeline).values()} == {"ran"}
+    (raw_dir / "revisited.txt").write_text("revisited again")
+    again = executor.run(stages=["test/revisited"], single_stage=True, pipeline=pipeline)
+    assert again["test/revisited"]["status"] == "ran", again
+    (raw_dir / "revisited.txt").write_text("revisited")
+    edited = _output(pipeline, "restored")
+    edited.unlink()  # the output links to a read-only cache object
+    edited.write_text("EDITED")
+    (raw_dir / "changed.txt").write_text("changed again")
+
+
+def _run_with_predicted_keys(
+    runner: click.testing.CliRunner, pipeline: compose.Pipeline, keys: dict[str, str | None]
+) -> None:
+    """Check that the prediction ran nothing, then run `_DECIDED_TARGETS` with `pivot run`, and
+    check that each stage the prediction gave a run key left a lock that records that key."""
+    assert _output(pipeline, "restored").read_text() == "EDITED", "the prediction restored"
+    assert _output(pipeline, "changed").read_text() == "CHANGED", "the prediction ran a stage"
+    ran = runner.invoke(cli.cli, ["run", *_DECIDED_TARGETS])
+    assert ran.exit_code == 0, ran.output
+    keyed = {name: key for name, key in keys.items() if key is not None}
+    assert sorted(keyed) == sorted(_DECIDED_TARGETS[:-1]), keys
+    assert {name: helpers.lock_run_key(pipeline.root, name) for name in keyed} == keyed
+
+
+def _explained(text: str) -> dict[str, tuple[str, str | None]]:
+    """Each stage `--explain` shows: the word of its `Status:` line, and the key of its
+    `Run key:` line (None when it shows none)."""
+    shown = dict[str, tuple[str, str | None]]()
+    stage = ""
+    for line in text.splitlines():
+        label, _, value = line.strip().partition(": ")
+        match label:
+            case "Stage":
+                stage = value
+                shown[stage] = ("", None)
+            case "Status":
+                shown[stage] = (value, None)
+            case "Run key":
+                shown[stage] = (shown[stage][0], value)
+            case _:
+                pass
+    return shown
+
+
+def _plan_as_asked(seen: list[hooks.RunRequest], request: hooks.RunRequest) -> hooks.RunPlan:
+    """A ``before_run`` hook that notes each request and runs what it asks."""
+    seen.append(request)
+    return hooks.RunPlan(targets=request["targets"], refused={})
 
 
 # =============================================================================
@@ -405,8 +503,6 @@ def test_run_no_commit_option_accepted(
     "option",
     [
         pytest.param("--single-stage", id="single_stage"),
-        pytest.param("--dry-run", id="dry_run"),
-        pytest.param("--explain", id="explain"),
         pytest.param("--watch", id="watch"),
         pytest.param("--allow-missing", id="allow_missing"),
     ],
@@ -423,6 +519,92 @@ def test_run_does_not_have_repro_only_option(
 
     assert result.exit_code != 0
     assert "no such option" in result.output.lower()
+
+
+# =============================================================================
+# --dry-run and --explain: the decision of each stage, from the bytes in the workspace
+# =============================================================================
+
+
+def test_run_dry_run_json_names_each_stage_outcome(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+) -> None:
+    """`pivot run --dry-run --json` prints one JSON document that gives each target its
+    outcome and run key after its reason, decided from the bytes in the workspace as the run
+    decides it: skip, restore, run_cache and run with the key the run then records, and waits
+    on an earlier target that runs, with no key. It runs nothing."""
+    _register_one_stage_per_outcome(mock_discovery)
+
+    result = runner.invoke(cli.cli, ["run", "--dry-run", "--json", *_DECIDED_TARGETS])
+
+    assert result.exit_code == 0, result.output
+    stages = json.loads(result.stdout)["stages"]
+    assert {name: list(row) for name, row in stages.items()} == dict.fromkeys(
+        _DECIDED_TARGETS, ["would_run", "reason", "outcome", "run_key"]
+    )
+    assert {
+        name: (row["outcome"], row["would_run"], row["reason"]) for name, row in stages.items()
+    } == {
+        "test/stage_a": ("skip", False, "unchanged"),
+        "test/restored": ("restore", False, "restore outputs from cache"),
+        "test/revisited": ("run_cache", False, "local run cache"),
+        "test/changed": ("run", True, "Input dependencies changed"),
+        "test/downstream": ("waits", True, "Upstream stale (test/changed)"),
+    }
+    _run_with_predicted_keys(
+        runner, mock_discovery, {name: row["run_key"] for name, row in stages.items()}
+    )
+
+
+def test_run_explain_names_each_stage_outcome(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+) -> None:
+    """`pivot run --explain` shows each target's outcome on its `Status:` line, and its run key
+    on a `Run key:` line after it when it has one, decided from the bytes in the workspace as
+    the run decides it. It runs nothing."""
+    _register_one_stage_per_outcome(mock_discovery)
+
+    result = runner.invoke(cli.cli, ["run", "--explain", *_DECIDED_TARGETS])
+
+    assert result.exit_code == 0, result.output
+    shown = _explained(result.stdout)
+    assert {name: word for name, (word, _) in shown.items()} == {
+        "test/stage_a": "SKIP",
+        "test/restored": "RESTORE",
+        "test/revisited": "RESTORE (local run cache)",
+        "test/changed": "WILL RUN",
+        "test/downstream": "WAITS",
+    }, result.output
+    _run_with_predicted_keys(
+        runner, mock_discovery, {name: key for name, (_, key) in shown.items()}
+    )
+
+
+@pytest.mark.parametrize(
+    "option",
+    [pytest.param("--dry-run", id="dry_run"), pytest.param("--explain", id="explain")],
+)
+def test_run_dry_run_runs_no_before_run_hook(
+    mock_discovery: compose.Pipeline,
+    runner: click.testing.CliRunner,
+    option: str,
+) -> None:
+    """A prediction runs nothing, so `pivot run --dry-run` and `--explain` call no `before_run`
+    hook, as `pivot repro --dry-run` does; `pivot run` of the same stage calls it once."""
+    _register_a(mock_discovery)
+    seen = list[hooks.RunRequest]()
+
+    with hooks.installed(hooks.Hooks(before_run=functools.partial(_plan_as_asked, seen))):
+        predicted = runner.invoke(cli.cli, ["run", option, "test/stage_a"])
+        assert predicted.exit_code == 0, predicted.output
+        assert seen == [], "a prediction called the before_run hook"
+        assert not _output(mock_discovery, "stage_a").exists(), "a prediction ran the stage"
+        ran = runner.invoke(cli.cli, ["run", "test/stage_a"])
+
+    assert ran.exit_code == 0, ran.output
+    assert seen == [hooks.RunRequest(targets=["test/stage_a"], force=False, single_stage=True)]
 
 
 def test_run_tui_with_tui_log_validation_passes(

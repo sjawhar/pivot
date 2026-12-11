@@ -1,16 +1,23 @@
-"""Tests for skip.check_stage — unified skip detection."""
+"""Tests for skip.check_stage, the lock comparison, and skip.decide, the one skip decision."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NamedTuple
+import dataclasses
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+import pydantic
 import pytest
 import yaml
 
-from pivot import skip
+from pivot import exceptions, loaders, parameters, run_history, skip, stage_def
+from pivot import explain as explain_mod
+from pivot.executor import worker
+from pivot.remote import run_cache
 from pivot.storage import lock
 from pivot.types import (
     ArtifactIdentity,
+    ArtifactRef,
+    ArtifactTag,
     ChangeDecision,
     ChangeType,
     DepChange,
@@ -24,6 +31,7 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 
 def _id(producer: str, key: str | None = None) -> ArtifactIdentity:
@@ -960,3 +968,573 @@ def test_check_stage_reason_for_a_lock_without_bits(
     assert (decision["changed"], decision["reason"], decision.get("recovery")) == row.expected
     changed = {change["identity"] for change in decision.get("dep_changes", [])}
     assert not changed & row.same_bytes, decision
+
+
+# =============================================================================
+# skip.decide: one test per step of the order it takes
+# =============================================================================
+#
+# Each test hands `decide` an in-memory observer (`_Observer`): every method returns what the
+# test planned and notes its call, so the test sees which reads the decision made, with what,
+# and in what order.
+
+_DEP_B = _id("p/b")
+# Params the lock records that differ from the stage's (`_PARAMS`): no lock matches
+_CHANGED_PARAMS: dict[str, Any] = {"n": 2}
+_MARK_NOW = "Current fingerprint uses modules edited after pivot loaded them: helpers"
+_MARK_LOCKED = "Previous run imported modules edited after pivot loaded them: helpers"
+_RESTART = "an older pivot rewrote .pivot/stages/p/stage.lock after this pivot wrote it"
+_ROW_READS = ("local_row", "remote_row")
+
+
+class _Params(stage_def.StageParams):
+    n: int = 1
+
+
+def _ref(identity: ArtifactIdentity, tag: ArtifactTag = ArtifactTag.DATA) -> ArtifactRef:
+    return ArtifactRef(identity=identity, format=loaders.Text(), python_type=str, tag=tag)
+
+
+_DEP_REF = _ref(_FILE_DEP)
+_DEP_B_REF = _ref(_DEP_B)
+_OUT_REF = _ref(_OUTPUT)
+_METRIC_REF = _ref(_OUTPUT, ArtifactTag.METRIC)
+# `p/a` hashed as the lock records it
+_HASHES = explain_mod.DependencyHashes({_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)}, [], [])
+# Every output matches its locked hash
+_OUTPUTS_MATCH = worker.OutputRestoreResult(
+    available=True, outputs_restored=False, unavailable=[], empty_dirs_unrecorded=[], to_restore=[]
+)
+# The output neither matches its locked hash nor can be restored from the cache
+_OUTPUTS_LOST = worker.OutputRestoreResult(
+    available=False,
+    outputs_restored=False,
+    unavailable=[_OUT_REF],
+    empty_dirs_unrecorded=[],
+    to_restore=[],
+)
+_LINK_ERROR = exceptions.UnreadableLinkError("data/p/stage/link", "Permission denied")
+_MISS_OBJECT = run_cache.RowMiss("object_missing", "the object 0123456789abcdef is missing")
+_MISS_UNREACHABLE = run_cache.RowMiss("unreachable", "connection refused")
+
+
+def _helper_last_lock(
+    *,
+    code_manifest: dict[str, str] = _MANIFEST,
+    params: dict[str, Any] = _PARAMS,
+    dep_hashes: dict[ArtifactIdentity, HashInfo] | None = None,
+) -> LockData:
+    """``p/stage``'s lock: by default the one its last run wrote, which nothing changed since."""
+    return LockData(
+        code_manifest=dict(code_manifest),
+        params=dict(params),
+        dep_hashes={_FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False)}
+        if dep_hashes is None
+        else dep_hashes,
+        output_hashes={_OUTPUT: FileHash(hash=_OUTPUT_HASH, isexec=False)},
+    )
+
+
+def _helper_stage(
+    *,
+    fingerprint: dict[str, str] = _MANIFEST,
+    overrides: parameters.ParamsOverrides | None = None,
+    deps: dict[str, ArtifactRef] | None = None,
+    outs: tuple[ArtifactRef, ...] = (_OUT_REF,),
+    incremental: bool = False,
+    unsafe_fingerprint: bool = False,
+) -> skip.DecisionStage:
+    """``p/stage`` as ``decide`` takes it: by default one file dependency (``p/a``), one file
+    output, and params whose effective values are ``_PARAMS``."""
+    return skip.DecisionStage(
+        name=_STAGE,
+        fingerprint=dict(fingerprint),
+        params_instance=_Params(),
+        overrides=overrides,
+        deps={"a": _DEP_REF} if deps is None else deps,
+        outs=list(outs),
+        incremental=incremental,
+        unsafe_fingerprint=unsafe_fingerprint,
+        instance_of=None,
+    )
+
+
+def _helper_run_key(
+    stage: skip.DecisionStage, hashes: explain_mod.DependencyHashes = _HASHES
+) -> str:
+    """The run key of ``stage`` with its dependencies at ``hashes``: its fingerprint without
+    rerun marks, its params (``_PARAMS``), its dependencies and its outputs."""
+    return run_history.stage_run_key(
+        skip.strip_rerun_marks(stage.fingerprint),
+        _PARAMS,
+        stage.deps.values(),
+        hashes.hashes,
+        stage.outs,
+    )
+
+
+def _helper_row_entry() -> run_history.RunCacheEntry:
+    """A run-cache row's entry that restores ``p/stage``'s output to ``_OTHER_HASH``."""
+    return run_history.RunCacheEntry(
+        run_id="20260101_000000_0000000a",
+        output_hashes=[run_history.OutputHashEntry(path=_STAGE, hash=_OTHER_HASH, isexec=False)],
+    )
+
+
+def _helper_row(source: Literal["local", "remote"], hit: run_cache.RowHit | None) -> skip.RowFound:
+    """The row of ``_helper_row_entry`` as an observer finds it, with the lock its restore
+    writes."""
+    restored = _helper_last_lock()
+    restored["output_hashes"] = {_OUTPUT: FileHash(hash=_OTHER_HASH, isexec=False)}
+    return skip.RowFound(
+        source=source,
+        entry=_helper_row_entry(),
+        output_hashes={_STAGE: FileHash(hash=_OTHER_HASH, isexec=False)},
+        reads=[],
+        lock_data=restored,
+        file_hash_entries=[],
+        hit=hit,
+        fetched=[],
+    )
+
+
+def _helper_local_row() -> skip.RowFound | None:
+    """The stage's local run-cache row."""
+    return _helper_row("local", None)
+
+
+def _helper_no_row() -> skip.RowFound | None:
+    """No local run-cache row."""
+    return None
+
+
+def _helper_remote_row(run_key: str) -> skip.RowFound:
+    """The remote's run-cache row at ``run_key``, every object it names on the remote."""
+    return _helper_row("remote", run_cache.RowHit(run_key, _helper_row_entry(), [_OTHER_HASH]))
+
+
+@dataclasses.dataclass
+class _Observer:
+    """An in-memory ``skip.Observer``: each method returns what the test planned and notes its
+    call in ``calls``, with the argument that says what it was asked (None when nothing does)."""
+
+    hashes: explain_mod.DependencyHashes
+    refusal: str | None = None
+    reads: UnavailableReads | None = None
+    restoration: worker.OutputRestoreResult = _OUTPUTS_MATCH
+    link_error: exceptions.UnreadableLinkError | None = None
+    local: skip.RowFound | None = None
+    remote: skip.RowFound | run_cache.RowMiss | None = None
+    calls: list[tuple[str, object]] = dataclasses.field(default_factory=list[tuple[str, object]])
+
+    def dependency_hashes(
+        self, stage: skip.DecisionStage, lock_data: LockData | None, *, waiting: bool
+    ) -> explain_mod.DependencyHashes:
+        self.calls.append(("dependency_hashes", waiting))
+        return self.hashes
+
+    def restart_refusal(self, stage: skip.DecisionStage, lock_data: LockData) -> str | None:
+        self.calls.append(("restart_refusal", None))
+        return self.refusal
+
+    def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None:
+        self.calls.append(("unavailable_reads", None))
+        return self.reads
+
+    def outputs(self, stage: skip.DecisionStage, lock_data: LockData) -> worker.OutputRestoreResult:
+        self.calls.append(("outputs", None))
+        if self.link_error is not None:
+            raise self.link_error
+        return self.restoration
+
+    def unavailable_outputs_reason(self, unavailable: list[ArtifactRef]) -> str:
+        self.calls.append(("unavailable_outputs_reason", [ref.identity for ref in unavailable]))
+        return explain_mod.OUTPUTS_MISSING_REASON
+
+    def local_row(self, stage: skip.DecisionStage, input_hash: str) -> skip.RowFound | None:
+        self.calls.append(("local_row", input_hash))
+        return self.local
+
+    def remote_row(
+        self, stage: skip.DecisionStage, run_key: str
+    ) -> skip.RowFound | run_cache.RowMiss | None:
+        self.calls.append(("remote_row", run_key))
+        return self.remote
+
+
+def _helper_decided(decision: skip.Decision) -> tuple[str, str, str | None, str | None, list[str]]:
+    """The outcome, reason, source, run key and waits_on of ``decision``, once its explanation
+    is checked to carry the same outcome, run key and waits_on."""
+    explanation = decision.explanation
+    assert "outcome" in explanation, explanation
+    assert "run_key" in explanation, explanation
+    assert "waits_on" in explanation, explanation
+    assert (explanation["outcome"], explanation["run_key"], explanation["waits_on"]) == (
+        decision.outcome,
+        decision.run_key,
+        decision.waits_on,
+    ), explanation
+    return decision.outcome, decision.reason, decision.source, decision.run_key, decision.waits_on
+
+
+def _helper_rows_read(observer: _Observer) -> list[tuple[str, object]]:
+    """Each run-cache row read the decision made, local or remote, in order."""
+    return [call for call in observer.calls if call[0] in _ROW_READS]
+
+
+def test_decide_invalid_params_is_cannot_run_before_any_read() -> None:
+    """Step 1: params.yaml values that do not validate decide the stage before the observer
+    reads anything, with the text an explanation gives today and no run key."""
+    overrides: parameters.ParamsOverrides = {_STAGE: {"n": "many"}}
+    stage = _helper_stage(overrides=overrides)
+    observer = _Observer(_HASHES)
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=False)
+
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        parameters.get_effective_params(_Params(), _STAGE, overrides)
+    described = parameters.describe_validation_error(_Params, invalid.value)
+    assert _helper_decided(decision) == (
+        "cannot_run",
+        f"Invalid params.yaml:\n{described}",
+        None,
+        None,
+        [],
+    )
+    assert decision.params is None
+    assert observer.calls == []
+
+
+@pytest.mark.parametrize(
+    ("lock_data", "hashes", "reason"),
+    [
+        pytest.param(
+            None,
+            explain_mod.DependencyHashes(
+                {_DEP_B: FileHash(hash=_DEP_HASH, isexec=False)}, ["p/a"], []
+            ),
+            "Missing deps: p/a",
+            id="no-lock",
+        ),
+        pytest.param(
+            _helper_last_lock(code_manifest={"self:stage": _OTHER_HASH}, params=_CHANGED_PARAMS),
+            explain_mod.DependencyHashes({}, ["p/a"], ["p/b (Permission denied)"]),
+            "Code changed; Params changed; Missing deps: p/a; Unreadable deps: p/b (Permission "
+            + "denied)",
+            id="lock-shows-code-and-params",
+        ),
+    ],
+)
+def test_decide_missing_dependency_is_cannot_run(
+    lock_data: LockData | None, hashes: explain_mod.DependencyHashes, reason: str
+) -> None:
+    """Step 2: a dependency that is missing or cannot be read decides the stage, named as an
+    explanation names it today, after the code and params changes the lock shows. No run key
+    is computed and nothing else is read: no restart proof, no output, no run-cache row."""
+    stage = _helper_stage(deps={"a": _DEP_REF, "b": _DEP_B_REF})
+    observer = _Observer(hashes)
+
+    decision = skip.decide(stage, lock_data, observer, force=False)
+
+    assert _helper_decided(decision) == ("cannot_run", reason, None, None, [])
+    assert observer.calls == [("dependency_hashes", False)]
+
+
+@pytest.mark.parametrize(
+    ("force", "outcome", "reason", "asked"),
+    [
+        pytest.param(False, "cannot_run", f"Refused: {_RESTART}", True, id="refused"),
+        pytest.param(True, "run", "forced", False, id="forced"),
+    ],
+)
+def test_decide_restart_proof_is_cannot_run_unless_forced(
+    force: bool, outcome: str, reason: str, asked: bool
+) -> None:
+    """Step 4: unless forced, a lock whose restart proof says an older pivot rewrote it refuses
+    the stage, with the stage's run key. Forced, the proof is not asked for and the stage runs.
+    No run-cache row is read either way, though one would restore the stage."""
+    stage = _helper_stage()
+    key = _helper_run_key(stage)
+    observer = _Observer(
+        _HASHES, refusal=_RESTART, local=_helper_local_row(), remote=_helper_remote_row(key)
+    )
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=force)
+
+    assert _helper_decided(decision) == (outcome, reason, None, key, [])
+    assert (("restart_refusal", None) in observer.calls) is asked
+    assert _helper_rows_read(observer) == []
+
+
+def test_decide_waits_keeps_the_lock_diffs_and_no_key() -> None:
+    """Step 5: a stage whose producers ``p/a`` and ``p/b`` will run waits on them, with no run
+    key: its dependencies take the producers' lock hashes, and its explanation keeps the diffs
+    against its own lock (``p/a`` reran since) and names the producers, with no recovery. No
+    output is checked and no run-cache row is read."""
+    stage = _helper_stage(deps={"a": _DEP_REF, "b": _DEP_B_REF})
+    lock_data = _helper_last_lock(
+        dep_hashes={
+            _FILE_DEP: FileHash(hash=_DEP_HASH, isexec=False),
+            _DEP_B: FileHash(hash=_DEP_HASH, isexec=False),
+        }
+    )
+    producers_locks = explain_mod.DependencyHashes(
+        {
+            _FILE_DEP: FileHash(hash=_OTHER_HASH, isexec=False),
+            _DEP_B: FileHash(hash=_DEP_HASH, isexec=False),
+        },
+        [],
+        [],
+    )
+    observer = _Observer(producers_locks, local=_helper_local_row())
+
+    decision = skip.decide(stage, lock_data, observer, force=False, waits_on=("p/a", "p/b"))
+
+    explanation = decision.explanation
+    assert _helper_decided(decision) == (
+        "waits",
+        "Upstream stale (p/a, p/b)",
+        None,
+        None,
+        ["p/a", "p/b"],
+    )
+    assert (
+        explanation["code_changes"],
+        explanation["param_changes"],
+        explanation["dep_changes"],
+        explanation["upstream_stale"],
+    ) == (
+        [],
+        [],
+        [
+            DepChange(
+                identity=_FILE_DEP,
+                old_hash=_DEP_HASH,
+                new_hash=_OTHER_HASH,
+                change_type=ChangeType.MODIFIED,
+            )
+        ],
+        ["p/a", "p/b"],
+    )
+    assert "recovery" not in explanation, explanation
+    assert observer.calls[0] == ("dependency_hashes", True)
+    assert [name for name, _ in observer.calls if name in ("outputs", *_ROW_READS)] == []
+
+
+@pytest.mark.parametrize(
+    ("fingerprint", "reason"),
+    [
+        pytest.param(_MANIFEST, "forced", id="forced"),
+        pytest.param({**_MANIFEST, _EDITED_MARK: ""}, _MARK_NOW, id="current-mark"),
+    ],
+)
+def test_decide_force_is_run_unless_a_current_mark_names_it(
+    fingerprint: dict[str, str], reason: str
+) -> None:
+    """Step 7: a forced stage runs. Its reason is "forced", unless its current fingerprint holds a
+    rerun mark, which names why; its run key leaves the mark out. No restart proof is asked for
+    and no run-cache row is read, though a local row would restore the stage."""
+    stage = _helper_stage(fingerprint=fingerprint)
+    observer = _Observer(_HASHES, refusal=_RESTART, local=_helper_local_row())
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=True)
+
+    assert _helper_decided(decision) == ("run", reason, None, _helper_run_key(_helper_stage()), [])
+    assert [name for name, _ in observer.calls if name in ("restart_refusal", *_ROW_READS)] == []
+
+
+class _Cause(NamedTuple):
+    """One cause for which step 8 reads no run-cache row, and the reason the stage then runs
+    for: its lock records other params (``_CHANGED_PARAMS``), so no lock matches."""
+
+    reason: str
+    fingerprint: dict[str, str] = _MANIFEST
+    outs: tuple[ArtifactRef, ...] = (_OUT_REF,)
+    incremental: bool = False
+    unsafe_fingerprint: bool = False
+    lock_manifest: dict[str, str] = _MANIFEST
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        pytest.param(_Cause("Params changed", incremental=True), id="incremental"),
+        pytest.param(_Cause("Params changed", unsafe_fingerprint=True), id="unsafe-fingerprint"),
+        pytest.param(_Cause("Params changed", outs=(_METRIC_REF,)), id="metric-output"),
+        pytest.param(
+            _Cause(_MARK_NOW, fingerprint={**_MANIFEST, _EDITED_MARK: ""}), id="current-mark"
+        ),
+        pytest.param(
+            _Cause(_MARK_LOCKED, lock_manifest={**_MANIFEST, _EDITED_MARK: ""}), id="locked-mark"
+        ),
+    ],
+)
+def test_decide_reads_no_row_for_an_ineligible_stage(cause: _Cause) -> None:
+    """Step 8: an incremental output, an unsafe fingerprint, a metric output, a rerun mark on
+    the current fingerprint or one on the lock: no run-cache row is read, local or remote,
+    though either would restore the stage, and the stage runs for its lock's reason, with its
+    run key."""
+    stage = _helper_stage(
+        fingerprint=cause.fingerprint,
+        outs=cause.outs,
+        incremental=cause.incremental,
+        unsafe_fingerprint=cause.unsafe_fingerprint,
+    )
+    key = _helper_run_key(stage)
+    observer = _Observer(_HASHES, local=_helper_local_row(), remote=_helper_remote_row(key))
+    lock_data = _helper_last_lock(code_manifest=cause.lock_manifest, params=_CHANGED_PARAMS)
+
+    decision = skip.decide(stage, lock_data, observer, force=False)
+
+    assert _helper_decided(decision) == ("run", cause.reason, None, key, [])
+    assert _helper_rows_read(observer) == []
+
+
+@pytest.mark.parametrize(
+    ("local_row", "expected"),
+    [
+        pytest.param(
+            _helper_local_row, ("run_cache", "local run cache", "local", None), id="local-row"
+        ),
+        pytest.param(
+            _helper_no_row,
+            ("run", explain_mod.OUTPUTS_MISSING_REASON, None, Recovery.PULL_OUTPUTS),
+            id="no-local-row",
+        ),
+    ],
+)
+def test_decide_lost_outputs_take_the_local_row_and_never_the_remote(
+    local_row: Callable[[], skip.RowFound | None],
+    expected: tuple[str, str, str | None, Recovery | None],
+) -> None:
+    """Step 9: the lock matches, but the output neither matches it nor can be restored from the
+    cache. The stage's local run-cache row, read at the local key of its run key, restores it
+    when there is one; without one the stage runs for the observer's reason, with `pivot pull`
+    as its recovery. The remote's row is never read, though it would restore the stage."""
+    stage = _helper_stage()
+    key = _helper_run_key(stage)
+    observer = _Observer(
+        _HASHES, restoration=_OUTPUTS_LOST, local=local_row(), remote=_helper_remote_row(key)
+    )
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=False)
+
+    outcome, reason, source, run_key, waits_on = _helper_decided(decision)
+    explanation = decision.explanation
+    recovery = explanation["recovery"] if "recovery" in explanation else None
+    assert (outcome, reason, source, recovery) == expected
+    assert (run_key, waits_on) == (key, [])
+    assert _helper_rows_read(observer) == [("local_row", run_history.local_run_cache_key(key))]
+
+
+@pytest.mark.parametrize(
+    ("to_restore", "outcome", "reason"),
+    [
+        pytest.param((_OUT_REF,), "restore", "restore outputs from cache", id="restore"),
+        pytest.param((), "skip", "unchanged", id="skip"),
+    ],
+)
+def test_decide_restore_and_skip(
+    to_restore: tuple[ArtifactRef, ...], outcome: str, reason: str
+) -> None:
+    """Step 9: the lock matches and every output is usable. An output the cache must rewrite
+    makes the stage restore it; with none, the stage is skipped. Both are resolved locally,
+    with the stage's run key, and no run-cache row is read."""
+    stage = _helper_stage()
+    key = _helper_run_key(stage)
+    observer = _Observer(
+        _HASHES,
+        restoration=_OUTPUTS_MATCH._replace(to_restore=list(to_restore)),
+        local=_helper_local_row(),
+        remote=_helper_remote_row(key),
+    )
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=False)
+
+    assert _helper_decided(decision) == (outcome, reason, "local", key, [])
+    assert [ref.identity for ref in decision.to_restore] == [ref.identity for ref in to_restore]
+    assert ("outputs", None) in observer.calls
+    assert _helper_rows_read(observer) == []
+
+
+@pytest.mark.parametrize(
+    ("local_row", "source", "reason", "reads"),
+    [
+        pytest.param(_helper_local_row, "local", "local run cache", ("local_row",), id="local"),
+        pytest.param(
+            _helper_no_row, "remote", "remote run cache", ("local_row", "remote_row"), id="remote"
+        ),
+    ],
+)
+def test_decide_local_row_before_remote_row(
+    local_row: Callable[[], skip.RowFound | None],
+    source: str,
+    reason: str,
+    reads: tuple[str, ...],
+) -> None:
+    """Step 10: no lock matches and the stage may take a row. Its local row, at the local key of
+    its run key, restores it when there is one; only without one is the remote's row read, at
+    the whole run key. The decision carries the row it takes."""
+    stage = _helper_stage()
+    key = _helper_run_key(stage)
+    observer = _Observer(_HASHES, local=local_row(), remote=_helper_remote_row(key))
+
+    decision = skip.decide(stage, _helper_last_lock(params=_CHANGED_PARAMS), observer, force=False)
+
+    asked = {"local_row": run_history.local_run_cache_key(key), "remote_row": key}
+    assert _helper_decided(decision) == ("run_cache", reason, source, key, [])
+    assert decision.row is not None, decision
+    assert decision.row.source == source
+    assert _helper_rows_read(observer) == [(name, asked[name]) for name in reads]
+
+
+@pytest.mark.parametrize(
+    ("remote", "reason", "miss"),
+    [
+        pytest.param(None, "Params changed", None, id="no-row-read"),
+        pytest.param(
+            run_cache.RowMiss("no_row", "the remote holds no row at this key"),
+            "Params changed",
+            None,
+            id="no-row",
+        ),
+        pytest.param(
+            _MISS_OBJECT,
+            f"Params changed; remote run cache: {_MISS_OBJECT.detail}",
+            _MISS_OBJECT,
+            id="object-missing",
+        ),
+        pytest.param(
+            _MISS_UNREACHABLE,
+            f"Params changed; remote run cache: {_MISS_UNREACHABLE.detail}",
+            _MISS_UNREACHABLE,
+            id="unreachable",
+        ),
+    ],
+)
+def test_decide_remote_miss_suffix_and_no_row(
+    remote: run_cache.RowMiss | None, reason: str, miss: run_cache.RowMiss | None
+) -> None:
+    """Step 10: no local row, and the remote's row restores nothing. A read that finds no row
+    runs the stage for its lock's reason alone; any other miss runs it with the miss named after
+    that reason, and the decision carries the miss, so it is named once."""
+    stage = _helper_stage()
+    key = _helper_run_key(stage)
+    observer = _Observer(_HASHES, remote=remote)
+
+    decision = skip.decide(stage, _helper_last_lock(params=_CHANGED_PARAMS), observer, force=False)
+
+    assert _helper_decided(decision) == ("run", reason, None, key, [])
+    assert (decision.row, decision.miss) == (None, miss)
+
+
+def test_decide_unreadable_link_is_run() -> None:
+    """Step 9: the lock matches, and an output holds a link the check cannot read. The stage
+    runs, the error's message its reason, with its run key, and no run-cache row is read."""
+    stage = _helper_stage()
+    observer = _Observer(_HASHES, link_error=_LINK_ERROR, local=_helper_local_row())
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=False)
+
+    assert _helper_decided(decision) == ("run", str(_LINK_ERROR), None, _helper_run_key(stage), [])
+    assert _helper_rows_read(observer) == []
