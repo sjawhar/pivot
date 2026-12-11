@@ -384,7 +384,8 @@ class Pickler(cloudpickle.Pickler):
 
     The worker builds a class sent by value only where it does not hold it yet
     (``_make_class_once``), and sets its state in two steps where its dictionary reaches a
-    subclass cloudpickle also sends by value (``_class_state_in_two_steps``).
+    subclass sent by value or through a registered metaclass reducer
+    (``_class_state_in_two_steps``).
 
     It sorts what it pickles by its own type, never by the ``__class__`` it reports, as a
     ``wrapt`` wrapper reports the class of the function it wraps. It takes an exact module itself
@@ -403,7 +404,12 @@ class Pickler(cloudpickle.Pickler):
     directly is retained while that same, already-failed serialization continues with
     placeholders to find later direct reads. At dump exit that exact object's error is raised,
     contextual only if traversal completed and found a direct read; otherwise a ``RecursionError``
-    keeps cloudpickle's ``PicklingError`` wrapper. No pickle is replayed for diagnosis."""
+    keeps cloudpickle's ``PicklingError`` wrapper. No pickle is replayed for diagnosis.
+
+    ``_queue_table`` is a joblib queue's sending table, set only where ``_JobPickler`` pickles for
+    that send: its reducers then win over Pivot's and cloudpickle's, in the class-state probe too
+    (``_SubclassProbe``), and before an object's importable-identity reference. It is None for
+    every other pickle, so the coordinator and standard-library pools keep their precedence."""
 
     # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
     # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
@@ -413,6 +419,7 @@ class Pickler(cloudpickle.Pickler):
 
     _made_modules: dict[int, _MadeModuleRecord]
     _bindings: _Bindings
+    _queue_table: _DispatchTable | None = None
 
     def __init__(
         self,
@@ -487,11 +494,13 @@ class Pickler(cloudpickle.Pickler):
             if not _is_class_reduce(reduced):
                 return reduced
             make, args, state, _, _, set_state = reduced
-            steps = _class_state_in_two_steps(obj, state, set_state, self, self._bindings)
+            steps = _class_state_in_two_steps(
+                obj, state, set_state, self.dispatch_table, self._queue_table, self._bindings
+            )
             if steps is None:
                 return _make_class_once, (make, args), state, None, None, set_state
             return _make_class_once, (make, args), steps, None, None, _keep_class
-        return _reduce_other_object(self, self._bindings, obj)
+        return _reduce_other_object(self, self._bindings, obj, self._queue_table)
 
     @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
@@ -1119,7 +1128,12 @@ def _global_names(protocol: int, module_name: object, name: str) -> tuple[str, s
     return module_text, name
 
 
-def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj: object) -> object:
+def _reduce_other_object(
+    pickler: cloudpickle.Pickler,
+    bindings: _Bindings,
+    obj: object,
+    queue_table: _DispatchTable | None,
+) -> object:
     """The reduce of ``obj``, no class by its own type, in ``Pickler``, which takes an exact module
     before it, and in ``_SubclassProbe``, which keeps the sending pickler's ``bindings``: the
     actual-type policy both share. A function by its own type goes as cloudpickle sends it
@@ -1129,10 +1143,12 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     an exact module too, which the sending pickler's dispatch table takes. Of every other object,
     one that advertises a module and a qualified name (``_function_metadata``) under which its
     module holds it as the same object goes by reference (``_sent_by_reference``), whatever its
-    type, and its own reduce never runs, though it would raise, as a ``wrapt`` wrapper's does. Any
-    other object, when reads are kept or it advertises function metadata, uses the C pickler's
-    own reduction: ``_own_reduction`` calls its dispatch table's entry, else ``__reduce_ex__``,
-    else ``__reduce__`` only where the former's lookup raises AttributeError.
+    type, unless the sending joblib ``queue_table`` supplies a reducer. That entry runs once,
+    before the reference; otherwise its own reduce never runs, though it would raise, as a
+    ``wrapt`` wrapper's does. Any other object, when reads are kept or it advertises function
+    metadata, uses the C pickler's own reduction: ``_own_reduction`` calls its dispatch table's
+    entry, else ``__reduce_ex__``, else ``__reduce__`` only where the former's lookup raises
+    AttributeError.
     ``_prepared_reduction`` makes every check the C pickler makes of it, and every read of
     metadata those checks make, once, without pickling its parts or consuming its iterators, and
     gives the form the C pickler then writes without those reads. A failure of either refuses an
@@ -1154,6 +1170,10 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     metadata = _function_metadata(obj)
     if metadata is not None:
         if _sent_by_reference(obj, *metadata):
+            if queue_table is not None:
+                reduced = _registered_reduce(obj, queue_table)
+                if reduced is not NotImplemented:
+                    return reduced
             return _load_reference, metadata
     elif not bindings.reads:
         return NotImplemented
@@ -1395,29 +1415,31 @@ def _class_state_in_two_steps(
     cls: type,
     state: _ClassState,
     set_state: _SetState,
-    pickler: pickle.Pickler,
+    dispatch_table: _DispatchTable,
+    queue_table: _DispatchTable | None,
     bindings: _Bindings,
 ) -> _ClassStateInTwoSteps | None:
     """``state``, cloudpickle's state of ``cls``, in two steps where its dictionary reaches a
-    subclass cloudpickle also sends by value: first every attribute that reaches none, then the
-    attributes that reach one, with ``cls``'s ``_SUBCLASS_HOOKS``; None where it reaches none.
+    subclass sent by value or through a registered metaclass reducer: first every attribute that
+    reaches none, then those that reach one, with ``cls``'s ``_SUBCLASS_HOOKS``; None otherwise.
 
-    The worker builds a class cloudpickle sends by value as an empty class through its metaclass,
-    and sets the class's whole dictionary only after it unpickles all of it. A subclass that
-    dictionary reaches (an ``__init_subclass__`` registry, a classmethod that names it, a class
-    variable that holds it) is built while the class is still empty, and pydantic's metaclass
-    reads the bases of the class it builds: a validator of a middle class for a field the base
-    declares, or the base's own validator, which a subclass of a subclass inherits, fails the
-    worker with ``BrokenProcessPool``. Set in two steps, the class lacks only the attributes that
+    The worker builds a class sent by value as an empty class through its metaclass, and sets its
+    whole dictionary only after it unpickles all of it. A subclass that its dictionary reaches
+    (an ``__init_subclass__`` registry, a classmethod that names it, a class variable that holds it)
+    can be rebuilt by value or by a registered metaclass reducer while the class is still empty.
+    Pydantic's metaclass reads the bases of the class it builds: a middle class's validator for
+    a field the base declares, or the base's own validator, which a subclass of a subclass inherits,
+    fails the worker with ``BrokenProcessPool``. In two steps, the class lacks only attributes that
     reach its subclasses while the worker builds them, and its hooks come with those attributes,
     so they do not run on the subclasses it builds empty. The probe sends or refuses what it
-    reaches as ``pickler`` does, with its ``bindings`` (``_SubclassProbe``).
+    reaches with the sending pickler's ``dispatch_table``, ``queue_table`` and shared ``bindings``
+    (``_SubclassProbe``).
     """
     subclasses = {id(subclass) for subclass in type.__subclasses__(cls)}
     if not subclasses:
         return None
     class_dict, slot_state = state
-    probe = _SubclassProbe(cls, subclasses, pickler, bindings)
+    probe = _SubclassProbe(cls, subclasses, dispatch_table, queue_table, bindings)
     reaching = {name for name, value in class_dict.items() if probe.reaches(value)}
     if not reaching:
         return None
@@ -1437,25 +1459,41 @@ class _SubclassReachedError(Exception):
 @final
 class _SubclassProbe(cloudpickle.Pickler):
     """A pickler that writes nothing and tells whether pickling a value from ``cls``'s state would
-    pickle a direct subclass of ``cls`` (by ``id`` in ``subclasses``) that cloudpickle sends by
-    value (``_sent_by_value``). A deeper one sent by value reaches a direct one through its bases.
-    It pickles with the dispatch table of ``pickler``, which it probes for, and does not pickle the
-    classes of ``cls``'s MRO, which that pickler's stream holds before ``cls``'s state. It keeps its
-    memo across the values it found reaching no such subclass, so within one class's state each
-    object is pickled once; an object that several classes' states hold is pickled once per class
-    (``executor/AGENTS.md`` gives the measured worst case). It sorts what it pickles by its own
-    type: it reduces a class as ``pickler`` does (``_cloudpickle_class_reduce``) and sends or
-    refuses every other object as ``pickler`` does (``_reduce_other_object``), with ``pickler``'s
-    ``bindings``, which it adds the reads of each function and the dictionary of each class it
-    sends by value to, with what each function of such a class that goes by value reads. A known
-    refusal leaves the probe and the dump that asked; an unsent object not yet read directly is
-    retained in those bindings while the same, already-failed dump reaches later reads."""
+    reach a direct subclass of ``cls`` (by ``id`` in ``subclasses``) sent by value
+    (``_sent_by_value``) or handled by a registered reducer for its non-type metaclass in
+    ``dispatch_table``. This includes importable subclasses that the C pickler sends through that
+    table. A deeper reconstructed class can reach a direct one through its bases.
+    It pickles with ``dispatch_table`` and ``queue_table`` (the probed pickler's dispatch table
+    and queue policy) and does not pickle the classes of ``cls``'s MRO, which that pickler's
+    stream holds before ``cls``'s state. It looks for such a subclass before it runs a
+    reducer: one registered for the subclass's metaclass can give only its name and bases,
+    which name ``cls``, not the subclass, so the attribute holding the subclass would go in the
+    first step and the worker would build the subclass while ``cls`` still lacks the state that
+    metaclass reads. Other objects still traverse the queue reducer's result, so the probe finds a
+    subclass reached only through a reducer's arguments, or through the bases they name. It keeps
+    its memo across the values it found reaching no such subclass, so within one class's state
+    each object is pickled once; an object that several classes' states hold is pickled once per
+    class (``executor/AGENTS.md`` gives the measured worst case).
+
+    It sorts what it pickles by its own type: it reduces a class through
+    ``_cloudpickle_class_reduce`` and sends or refuses every other object through
+    ``_reduce_other_object``, with the sending pickler's ``bindings``, which keep the reads of
+    each function and the dictionary of each class it sends by value, with what each function of
+    such a class that goes by value reads. A known refusal leaves the probe and the dump that
+    asked; an unsent object not yet read directly is retained in those bindings while the same,
+    already-failed dump reaches later reads."""
 
     def __init__(
-        self, cls: type, subclasses: set[int], pickler: pickle.Pickler, bindings: _Bindings
+        self,
+        cls: type,
+        subclasses: set[int],
+        dispatch_table: _DispatchTable,
+        queue_table: _DispatchTable | None,
+        bindings: _Bindings,
     ) -> None:
         # The C pickler reads its dispatch table as it is initialized, not later.
-        self.dispatch_table = pickler.dispatch_table
+        self.dispatch_table = dispatch_table
+        self._queue_table = queue_table
         super().__init__(_Discarded(), protocol=pickle.HIGHEST_PROTOCOL)
         self._in_stream = {id(base) for base in cls.__mro__}
         self._subclasses = subclasses
@@ -1473,13 +1511,19 @@ class _SubclassProbe(cloudpickle.Pickler):
 
     @override
     def reducer_override(self, obj: object) -> object:
-        if _of_type(obj, type):
-            if id(obj) in self._subclasses and _sent_by_value(obj):
+        if id(obj) in self._in_stream:
+            return str, ()
+        if _of_type(obj, type) and id(obj) in self._subclasses:
+            if _sent_by_value(obj) or (type(obj) is not type and type(obj) in self.dispatch_table):
                 raise _SubclassReachedError
-            if id(obj) in self._in_stream:
-                return str, ()
+            # This is a by-reference leaf; do not make C repeat the metaclass table lookup.
+            return str, ()
+        reduced = _queue_reducer_override(obj, self._queue_table)
+        if reduced is not NotImplemented:
+            return reduced
+        if _of_type(obj, type):
             return _cloudpickle_class_reduce(self, self._bindings, obj)
-        return _reduce_other_object(self, self._bindings, obj)
+        return _reduce_other_object(self, self._bindings, obj, self._queue_table)
 
     @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
@@ -1531,7 +1575,9 @@ def _install_forking_override() -> None:
     """Install ``_forking_reducer_override`` as ``ForkingPickler``'s reducer override in this
     process. The C pickler looks ``reducer_override`` up on the pickler each time it dumps, so this
     class attribute reaches every ``ForkingPickler`` dump in the process from then on, and setting
-    it again changes nothing."""
+    it again changes nothing. Joblib is bound separately by
+    ``worker._execute_with_joblib_protection`` before a stage and by ``_load_by_value`` in a child
+    before loading task code."""
     multiprocessing.reduction.ForkingPickler.reducer_override = _forking_reducer_override  # pyright: ignore[reportAttributeAccessIssue] - typeshed declares the bound form; pickle binds this class attribute to each pickler
 
 
@@ -1570,11 +1616,11 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
         type(collections.OrderedDict[str, int]().items()),
     }
 )
-# The ids of those types, which ``_forking_reducer_override`` looks ``type(obj)`` up by: a lookup of
-# an ``int`` hashes no type, so the override hashes no type itself, and ``ForkingPickler``'s own
-# dispatch hashes the type of what the override leaves to it once, as without the override; a
-# metaclass's ``__hash__`` can answer once and fail the next time. Each listed type is held by
-# ``_TYPES_ONLY_CLOUDPICKLE_PICKLES`` for the life of the process, so its id names no other object.
+# The ids of those types, which the override's selection looks ``type(obj)`` up by without a
+# type hash. The dispatch table hashes a nonintercepted object's type once, as without the
+# override; a metaclass's ``__hash__`` can answer once and fail the next time. Each listed type
+# is held by ``_TYPES_ONLY_CLOUDPICKLE_PICKLES`` for the process's life, so its id names no other
+# object.
 _TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES: Final = frozenset(map(id, _TYPES_ONLY_CLOUDPICKLE_PICKLES))
 
 
@@ -1588,13 +1634,12 @@ def _in_builtins(code: type | _stdlib_types.FunctionType | typing.TypeVar) -> bo
     return _of_type(module, str) and str.__str__(module) == "builtins"
 
 
-def _forking_reducer_override(
-    pickler: multiprocessing.reduction.ForkingPickler, obj: object
-) -> object:
-    """``ForkingPickler``'s reducer override in a worker and in each process that loads what it
-    sends (``_load_by_value``): a class, a function or a ``typing.TypeVar`` outside module
-    ``builtins`` that cloudpickle sends by value (``_sent_by_value``), and an object whose exact
-    type only cloudpickle pickles (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
+def _forking_reducer_override(pickler: pickle.Pickler, obj: object) -> object:
+    """The reducer override for ``ForkingPickler`` and joblib's ``CustomizablePickler`` in a
+    worker and in each process that loads what it sends (``_load_by_value``): a class, a
+    function or a ``typing.TypeVar`` outside module ``builtins`` that cloudpickle sends by value
+    (``_sent_by_value``), and an object whose exact type only cloudpickle pickles
+    (``_TYPES_ONLY_CLOUDPICKLE_PICKLES``), such as a module, go as
     the bytes ``_dumps_by_value`` makes of them, which ``_load_by_value`` loads, and a failure to
     make them raises ``pickle.PicklingError`` naming the object, though a text file whose mode
     holds ``+``, other than a standard stream, raises ``TypeError``
@@ -1602,6 +1647,10 @@ def _forking_reducer_override(
     ``ForkingPickler`` pickles it as it does without the override: a builtin type among them,
     though ``_sent_by_value`` accepts some (``NoneType``, which cloudpickle sends as
     ``type(None)``).
+
+    Only a joblib ``CustomizablePickler`` send gives registered non-function reducers priority,
+    from its actual ``dispatch_table`` at send time, including inside the by-value pickle.
+    Exact functions and exact-type classes keep the C pickler's table-skipping behavior.
 
     The worker holds as copies what the coordinator sent it by value, among them the functions
     and classes of the root's modules whose dotted names map to their files
@@ -1633,10 +1682,16 @@ def _forking_reducer_override(
             return NotImplemented
     elif id(type(obj)) not in _TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES:
         return NotImplemented
-    elif type(obj) is io.TextIOWrapper:
+    joblib_pool = sys.modules.get("joblib.pool")
+    queue_first = joblib_pool is not None and isinstance(pickler, joblib_pool.CustomizablePickler)
+    if queue_first and type(obj) is not type and type(obj) is not _stdlib_types.FunctionType:
+        reduced = _registered_reduce(obj, pickler.dispatch_table)
+        if reduced is not NotImplemented:
+            return reduced
+    if type(obj) is io.TextIOWrapper:
         _refuse_file_open_for_update(obj)
     try:
-        data = _dumps_by_value(obj, pickler.dispatch_table)
+        data = _dumps_by_value(obj, pickler.dispatch_table, queue_first=queue_first)
     except Exception as error:
         # A ``concurrent.futures`` pool's feeder replaces ``__cause__`` with the formatted
         # traceback as text, so the message names the error to keep it readable as ``str(error)``
@@ -1652,54 +1707,116 @@ def _forking_reducer_override(
 type _DispatchTable = Mapping[type, typing.Callable[[Any], str | tuple[Any, ...]]]
 
 
+def _registered_reduce(obj: object, table: _DispatchTable) -> object:
+    """Use a sending queue's entry once, preserving invalid entries and reducer failures."""
+    try:
+        reducer = table[type(obj)]
+    except KeyError:
+        return NotImplemented
+    # Keep the call outside the lookup's except: a reducer can itself raise KeyError.
+    reduced = reducer(obj)
+    if reduced is NotImplemented:
+        # Returning this sentinel from reducer_override would silently try another serializer.
+        raise pickle.PicklingError("__reduce__ must return a string or tuple")
+    return reduced
+
+
+def _queue_reducer_override(obj: object, table: _DispatchTable | None) -> object:
+    """Give queue entries priority only where the inner override would bypass its table."""
+    if table is None:
+        return NotImplemented
+    kind = type(obj)
+    # C skips the table for exact functions and exact-type classes. Other nonintercepted
+    # objects must reach C without an extra lookup, which can hash their type observably.
+    if kind is _stdlib_types.ModuleType or (
+        kind is not type and issubclass(kind, type) and _sent_by_value(cast("type", obj))
+    ):
+        return _registered_reduce(obj, table)
+    return NotImplemented
+
+
 @final
 class _JobPickler(Pickler):
-    """``Pickler`` with ``_JOB_REDUCERS`` over its dispatch table, at the highest protocol, as loky
-    pickles each call for a worker (``_get_executor``), built here rather than read from loky's
-    process-wide pickler, and without loky's own reducers. It keeps the reducers of the
-    ``ForkingPickler`` dump it serves (``forking_table``), which ``multiprocessing.reduction``
-    registers for a ``Connection`` and a socket, so a ``Queue`` or a ``Pipe`` that what it sends
-    by value captures still passes its descriptors to the process being started, but for its
-    reducer of a ``functools.partial``, which drops the partial's ``__dict__``, so a partial goes
-    as pickle sends it. A function it sends by value that has a module version loads into the
-    namespace of that version in the loading process (``_dynamic_function_reduce``), and a
-    module that has one goes by value and loads as the module of that version there
-    (``_module_object_reduce``); a function or a module that has none goes as ``Pickler`` sends
-    it, so within one pickle it loads on one dictionary with the functions and the module of its
-    sender dictionary. A text file whose mode holds ``+``, other than a standard stream, raises
-    ``TypeError`` (``_refuse_file_open_for_update``). It reduces a class and sends or refuses every
-    other object as ``Pickler`` does (``_cloudpickle_class_reduce``, ``_reduce_other_object``), but
-    keeps pickle's error for a value that a function it sends by value reads directly, also one
-    that a function of a class it sends by value captures (``_refuses_unsendable_reads``).
+    """The pool's by-value pickler, keeping ``Pickler``'s class reconstruction and namespaces.
 
-    Its dispatch table maps ``ModuleType`` to ``_reduce_module``, which gives a module that has a
-    version the form ``_module_object_reduce`` gives it. ``reducer_override`` takes every exact
-    module before the table, but ``_SubclassProbe`` pickles with this table, and its own
-    ``reducer_override`` leaves a module to the table, so the probe follows the contents of a
-    module that has a version where ``sys.modules`` holds another module of its name, as this
-    pickler sends them."""
+    The standard-library path keeps its sending table's descriptor reducers, except for the
+    ``functools.partial`` reducer that drops attributes. Pivot/cloudpickle entries take priority.
+    Only a joblib send sets ``queue_first``: that send's entries instead win over those defaults,
+    including modules, explicitly reduced update-open files and importable-identity references.
+    Its ``_queue_table`` belongs to this inner pickle and its subclass probe, holds no stage
+    object and is not kept after the send. ``dump_checked_root`` skips the queue lookup of its
+    root alone, which the outer override has made.
+
+    A function or module with a module version loads into that version's namespace or module
+    (``_dynamic_function_reduce``, ``_module_object_reduce``); one without a version keeps
+    ``Pickler``'s shared dictionary within the pickle. The default ``ModuleType: _reduce_module``
+    table entry lets ``_SubclassProbe`` follow the same versioned contents, unless the sending
+    joblib table supplies its own module reducer. The probe also follows registered metaclass
+    reducers. Exact functions and exact-type classes still bypass queue entries.
+
+    It reduces a class and sends or refuses every other object as ``Pickler`` does
+    (``_cloudpickle_class_reduce``, ``_reduce_other_object``), but keeps pickle's error for a
+    value that a function it sends by value reads directly, also one that a function of a class
+    it sends by value captures (``_refuses_unsendable_reads``). Without a joblib queue entry, a
+    text file open for update keeps ``_refuse_file_open_for_update``'s ``TypeError``."""
 
     # A stage's pool sends what it does: a file open for update that a task reads keeps the
     # refusal that says to pass its path, and a lock keeps pickle's own, as the stage's code made
     # neither for the pool.
     _refuses_unsendable_reads: ClassVar[bool] = False
 
-    def __init__(self, file: io.BytesIO, forking_table: _DispatchTable) -> None:
-        forking_reducers = dict(forking_table)
-        # ForkingPickler's reducer of a partial drops its ``__dict__``; pickle's own keeps it.
-        forking_reducers.pop(functools.partial, None)
-        # The C pickler reads its dispatch table as it is initialized, not later. cloudpickle's
-        # own entries win over copyreg's, as in its ``ChainMap``, and the ``ForkingPickler``
-        # dump's other reducers fill the rest.
-        self.dispatch_table = {
-            **forking_reducers,
+    # The id of the root ``dump_checked_root`` dumps, until ``reducer_override`` meets that root or
+    # the dump ends: an id only, so the pickler holds no root object.
+    _checked_root: int | None = None
+
+    def __init__(
+        self, file: io.BytesIO, forking_table: _DispatchTable, *, queue_first: bool
+    ) -> None:
+        defaults = {
             **Pickler.dispatch_table,
             **_JOB_REDUCERS,
-            # For ``_SubclassProbe`` (the docstring says why).
+            # For _SubclassProbe; the module override otherwise runs before this table.
             _stdlib_types.ModuleType: _reduce_module,
             io.TextIOWrapper: _reduce_text_file,
         }
+        # C reads this table at initialization. Only joblib's actual sending entries win over
+        # the defaults; updating preserves each mode's existing values and key order.
+        if queue_first:
+            self._queue_table = forking_table
+            defaults.update(forking_table)
+            self.dispatch_table = defaults
+        else:
+            forking_reducers = dict(forking_table)
+            # ForkingPickler's reducer of a partial drops its __dict__; pickle's own keeps it.
+            forking_reducers.pop(functools.partial, None)
+            forking_reducers.update(defaults)
+            self.dispatch_table = forking_reducers
         super().__init__(file, protocol=pickle.HIGHEST_PROTOCOL)
+
+    @override
+    def reducer_override(self, obj: object) -> object:
+        if id(obj) == self._checked_root:
+            # The outer override resolved this root's queue policy, and a second lookup could
+            # hash its metaclass again. Every other object keeps the policy.
+            self._checked_root = None
+        else:
+            reduced = _queue_reducer_override(obj, self._queue_table)
+            if reduced is not NotImplemented:
+                return reduced
+        return super().reducer_override(obj)
+
+    def dump_checked_root(self, obj: object) -> None:
+        """Dump ``obj``, whose own queue policy the outer override has resolved
+        (``_forking_reducer_override``), skipping that lookup for ``obj`` alone. It matches
+        ``obj`` by its id, which it keeps only until ``reducer_override`` meets ``obj`` or this
+        dump ends. The dump also ends unmatched where ``obj`` never reaches ``reducer_override``
+        (an exact ``list``, ``dict`` or ``tuple``, or an object this pickler's memo holds) or
+        where it raises, so no id outlives it into a later dump of this pickler."""
+        self._checked_root = id(obj)
+        try:
+            self.dump(obj)
+        finally:
+            self._checked_root = None
 
     @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
@@ -2297,13 +2414,13 @@ def _set_function_state(func: _stdlib_types.FunctionType, state: _FunctionState)
 # ``tuple[Any, ...]``, as for ``_reduce_text_file``: typeshed declares no dispatch table's reduce
 # value with a state setter.
 def _reduce_module(module: _stdlib_types.ModuleType) -> tuple[Any, ...]:
-    """The reduce of ``module`` in ``_JobPickler``'s dispatch table, which ``_SubclassProbe``
-    pickles with (``_JobPickler`` itself takes an exact module in ``_module_object_reduce`` before
-    its table, and its docstring says why the entry stays): cloudpickle's (``_module_reduce``),
-    which sends a module by name or by value by the rule ``_module_sent_by_value`` restates and
-    makes a new module at each load of one it sends by value, except where ``module`` has a
-    module version (``_module_version``). Then it gives the form ``_JobPickler`` gives such a
-    module (``_reduce_module_of_version``): it goes by value even where ``sys.modules`` holds
+    """The default module reducer in ``_JobPickler``'s table, used by ``_SubclassProbe`` too
+    unless the sending joblib queue registers its own module reducer: cloudpickle's
+    (``_module_reduce``), which sends a module by name or by value by the rule
+    ``_module_sent_by_value`` restates and makes a new module at each load of one it sends by
+    value, except where ``module`` has a module version (``_module_version``). Then it gives the
+    form ``_JobPickler`` gives such a module (``_reduce_module_of_version``): it goes by value
+    even where ``sys.modules`` holds
     another module of its name (one a stage body imported), and loads as the module of that
     version in the loading process (``_module_of_version``): in a pool's child, the one whose
     dictionary the version's functions load into, so an initializer and a task sent apart whose
@@ -2493,20 +2610,23 @@ def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
         )
 
 
-def _dumps_by_value(obj: object, forking_table: _DispatchTable) -> bytes:
-    """``obj`` pickled with ``_JobPickler``, as the coordinator pickles the stage's code for the
-    worker, with ``forking_table``, the dispatch table of the ``ForkingPickler`` dump it serves,
-    for ``_load_by_value`` to load (``_forking_reducer_override``)."""
+def _dumps_by_value(obj: object, forking_table: _DispatchTable, *, queue_first: bool) -> bytes:
+    """Pickle ``obj`` by value with the sending pool's table and its reducer precedence. The outer
+    override has resolved ``obj``'s own queue policy (``_JobPickler.dump_checked_root``); nested
+    objects and subclass probes still follow it."""
     buffer = io.BytesIO()
-    _JobPickler(buffer, forking_table).dump(obj)
+    _JobPickler(buffer, forking_table, queue_first=queue_first).dump_checked_root(obj)
     return buffer.getvalue()
 
 
 def _load_by_value(data: bytes) -> object:
-    """Load what ``_dumps_by_value`` made, after installing ``_forking_reducer_override`` in this
-    process (``_install_forking_override``), so a pool this process starts sends what it loaded by
-    value in turn."""
+    """Load what ``_dumps_by_value`` made after installing the pool overrides, so this process
+    can send the code it loaded by value in turn, including through joblib's result queue."""
     _install_forking_override()
+    joblib_pool = sys.modules.get("joblib.pool")
+    if joblib_pool is not None:
+        # The spawned child has rebuilt its queues; their send closures make a pickler per result.
+        joblib_pool.CustomizablePickler.reducer_override = _forking_reducer_override
     return pickle.loads(data)
 
 

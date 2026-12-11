@@ -37,14 +37,17 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   is one way to reach a subclass; a classmethod whose code names the subclass, or a class
   variable that holds it, are others.
   - A class whose dictionary reaches such a subclass gets its state in two steps
-    (`core._class_state_in_two_steps`): every attribute that reaches no such subclass, then those
-    that do, with its `__init_subclass__` and `__pydantic_init_subclass__`. In one step the worker
-    built those subclasses while the class was empty, and pydantic's metaclass, reading the empty
-    base, failed a middle class's validator for a field the base declares, or a subclass of a
-    subclass that inherits the base's validator. A probe pickler with the same dispatch table
-    finds those attributes: on every submit it pickles the dictionary of each class that has
-    subclasses, and runs the reducers of what it reaches, once per such class. An object that
-    many such classes hold is pickled once for each, so the cost grows with the square of their
+    (`core._class_state_in_two_steps`), including one reconstructed by a registered metaclass
+    reducer: every attribute that reaches no such subclass, then those that do, with its
+    `__init_subclass__` and `__pydantic_init_subclass__`. In one step the worker built those
+    subclasses while the class was empty, and pydantic's metaclass, reading the empty base, failed
+    a middle class's validator for a field the base declares, or a subclass of a subclass that
+    inherits the base's validator. A probe pickler with the same dispatch table, queue policy and
+    shared bindings finds those attributes: on every submit it pickles the dictionary of each
+    class that has subclasses, and runs the reducers of what it reaches, once per such class.
+    It detects direct subclasses selected by a metaclass entry before running that reducer, and
+    follows other reducers' arguments. An object that many such classes hold is pickled once for
+    each, so the cost grows with the square of their
     number: where each of 400 middle classes (each with one subclass) holds the base's registry of
     all 800 classes, one submit took 8.98 s, against 54 ms with cloudpickle's pickler.
   - The worker builds every class sent by value only where it does not hold it yet
@@ -165,28 +168,36 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `StageCall.__reduce__` sends only a reference that loads as `core.execute_stage_as_job`,
     never the slot.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
-  `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
-  stage's pools pickle. How they work and their limits: their docstrings and
+  `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler` for
+  standard-library stage pools. `worker._execute_with_joblib_protection` separately binds the
+  override to an already-loaded `joblib.pool.CustomizablePickler` in the worker.
+  `core._load_by_value` binds it in a child before loading task code, so result queues can send
+  that code by value too. Neither joblib binding imports joblib into a process that has not
+  loaded it. How they work and their limits: their docstrings and
   `docs/architecture/execution.md` ("Why Spawn?", "Module globals in a stage's pool"). Their tests:
-  `tests/execution/test_worker_pickling.py` and `tests/integration/test_stage_process_pools.py`.
+  `tests/execution/test_worker_pickling.py`, `tests/execution/test_joblib_reducers.py`,
+  `tests/integration/test_stage_process_pools.py` and
+  `tests/integration/test_stage_joblib_multiprocessing.py`.
   Rules an agent would miss:
   - The override, the job-code search (`core._code_reached`), `core._sent_by_value` and the
     `reducer_override` of `core.Pickler` and `core._SubclassProbe` sort an object by `type(obj)`
     alone (`core._of_type`), never by its `__class__`. `core.py` reads the dictionary of each
     module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
   - `core._JobPickler` subclasses `core.Pickler`, so a change to `core.Pickler` changes both what
-    the coordinator sends and what a worker's pools send by value. It overrides both hooks: a
-    function or a module with a module version (`core._module_version`) keeps the versioned path
-    and loads into the version's namespace or module in the loading process; one without takes
-    `core.Pickler`'s. Keep the `ModuleType: core._reduce_module` entry of its dispatch table,
-    although its `reducer_override` takes every exact module first: `core._SubclassProbe` pickles
-    with the sending pickler's dispatch table, and its own `reducer_override` leaves a module to
-    that table.
-  - Each type of `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of
-    its own type, but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a
-    text file open for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the
-    members the loading process already holds by another reference (a function or an instance sent
-    by value beside it in the same message arrives as another copy).
+    the coordinator sends and what a worker's pools send by value. Its function and module hooks
+    keep versioned namespaces (`core._module_version`); without a version they take
+    `core.Pickler`'s path. Its default `ModuleType: core._reduce_module` table entry lets
+    `core._SubclassProbe` follow the same versioned contents.
+    Joblib's non-function queue reducers take priority for one send, including before the
+    importable-identity reference of an object with function metadata; see `core` docstrings and
+    `tests/execution/test_joblib_reducers.py`. Without a queue entry, the shared own-type reference
+    and refusal policy still applies. Coordinator and stdlib precedence stay unchanged.
+  - Without an explicit joblib queue registration, each type of
+    `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of its own type,
+    but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a text file open
+    for reading only as an `io.StringIO`, and a `weakref.WeakSet` with only the members the
+    loading process already holds by another reference (a function or an instance sent by value
+    beside it in the same message arrives as another copy).
   - loky's own queues and process start use loky's pickler, so the override never reaches them.
 - A job waits for its process pools and child processes right after the stage function returns or
   raises, before outputs are read or written (`worker._wait_for_stage_pools`). How it works and
@@ -225,6 +236,7 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   and `_CallItem.fn`, by which `Pickler.dump` finds a `StageCall`'s parent-only refusal slot.
   Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
   `packages/pivot/pyproject.toml`.
+  Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
 
 ## Nested parallelism
 

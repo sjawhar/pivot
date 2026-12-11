@@ -26,6 +26,7 @@ import multiprocessing
 import multiprocessing.connection
 import multiprocessing.managers
 import multiprocessing.pool
+import multiprocessing.reduction
 import multiprocessing.util
 import os
 import pathlib
@@ -2267,13 +2268,14 @@ def _set_deterministic_seeds() -> None:
 
 
 def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Execute stage with joblib threading backend to avoid nested multiprocessing issues.
+    """Run a stage with nested-parallelism defaults and install the loaded joblib queue hook.
 
-    By default, configures joblib to use threading backend, which works well for
-    GIL-releasing code (NumPy, pandas) and avoids resource_tracker race conditions.
+    By default, configure joblib to use threading, which works well for GIL-releasing code
+    (NumPy, pandas) and avoids resource_tracker race conditions.
 
-    Users can override via PIVOT_NESTED_PARALLELISM=processes env var, or by wrapping
-    their Parallel calls in their own parallel_config() context.
+    Users can override via PIVOT_NESTED_PARALLELISM=processes or by wrapping their Parallel calls
+    in their own parallel_config() context. Bind an already-loaded joblib.pool.CustomizablePickler
+    to the installed pool override so its queues also send project code by value.
     """
     try:
         from joblib import parallel_config
@@ -2283,6 +2285,17 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
         # Called outside the except block so a stage error is not chained onto the ImportError.
         logger.debug("joblib not installed - nested parallelism protection disabled")
         return func(**kwargs)
+
+    # core imports worker, so read its installed hook through ForkingPickler instead of importing
+    # core here. An absent hook means initialization did not run, as in a direct in-process call.
+    forking_override = getattr(multiprocessing.reduction.ForkingPickler, "reducer_override", None)
+    joblib_pool = sys.modules.get("joblib.pool")
+    if forking_override is not None and joblib_pool is not None:
+        # Queues with reducers pickle with this pickler, not ForkingPickler, so it needs the hook.
+        # Inspect the installed version and its per-send pickler construction with:
+        # python -c 'import inspect, joblib, joblib.pool as p; print(joblib.__version__);
+        # print(inspect.getsource(p.CustomizablePicklingQueue._make_methods))'
+        joblib_pool.CustomizablePickler.reducer_override = forking_override
 
     # Environment variable allows users to opt into multiprocessing
     env_override = os.environ.get("PIVOT_NESTED_PARALLELISM")

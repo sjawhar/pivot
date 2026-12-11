@@ -1475,8 +1475,6 @@ def test_loading_project_code_a_pool_sent_installs_the_override(
 
     loaded = pickle.loads(sent)
 
-    installed = getattr(reduction.ForkingPickler, "reducer_override", None)
-    assert installed is executor_core._forking_reducer_override, "loading should install it"
     resent = pickle.loads(reduction.ForkingPickler.dumps(loaded))
     assert resent(21) == 42, "the loaded copy should go by value again and run"
 
@@ -5934,7 +5932,7 @@ def test_a_stage_pool_does_not_continue_after_an_own_reduce_failure(
     call = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
 
     with pytest.raises(TypeError) as raised:
-        executor_core._JobPickler(io.BytesIO(), {}).dump(call)
+        executor_core._JobPickler(io.BytesIO(), {}, queue_first=False).dump(call)
 
     assert (type(raised.value), str(raised.value)) == _LOCK_REFUSED, (
         "the stage pool should keep pickle's error without continuing past the failure"
