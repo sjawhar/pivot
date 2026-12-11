@@ -583,6 +583,9 @@ async def test_a_run_taken_at_a_later_hold_point_waits_for_the_re_run(
                 serve_test_support.waiting_request(deferred.eng, stages) for stages in point.queued
             ]
             monkeypatch.setattr(deferred.eng, "_restart_pending", list(queued))
+            # Worker replacement follows the reload event, so retain the cursor before the edit.
+            await deferred.events.poll()
+            edited = len(deferred.events.events)
             await _helper_defer_the_reload(deferred, first_edit(deferred.stage_hold))
             try:
                 start = await _helper_reached(hold, deferred.events)
@@ -590,7 +593,7 @@ async def test_a_run_taken_at_a_later_hold_point_waits_for_the_re_run(
                 named = _helper_named(reply)
                 await _helper_assert_held(deferred.eng, deferred.events, start)
                 hold.release.set()
-                reloaded = await _helper_good_reload(deferred, start, rejected=point.rejected)
+                reloaded = await _helper_good_reload(deferred, edited, rejected=point.rejected)
                 await _helper_finished(deferred, reloaded + 1)
             finally:
                 hold.release.set()
