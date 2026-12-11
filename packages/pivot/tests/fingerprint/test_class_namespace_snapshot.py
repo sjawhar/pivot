@@ -2,7 +2,6 @@ import collections.abc
 import contextlib
 import copy
 import functools
-import importlib.util
 import io
 import pathlib
 import sys
@@ -11,8 +10,9 @@ import types
 from typing import Any, NamedTuple, final
 
 import pytest
+from tests import helpers
 
-from pivot import discovery, exceptions, fingerprint, project
+from pivot import exceptions, fingerprint, project
 from pivot.executor import core
 
 type _Trace = collections.abc.Callable[[types.FrameType, str, object], _Trace | None]
@@ -490,15 +490,8 @@ def _load(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str, source: str
 ) -> types.ModuleType:
     (root / ".pivot").mkdir(exist_ok=True)
-    path = root / f"{name}.py"
-    path.write_text(source)
-    spec = importlib.util.spec_from_file_location(
-        name, path, loader=discovery._ProjectSourceLoader(name, str(path))
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
+    module = helpers.project_module(root, source, name)
     monkeypatch.setitem(sys.modules, name, module)
-    spec.loader.exec_module(module)
     monkeypatch.setattr(project, "_project_root_cache", root)
     return module
 
