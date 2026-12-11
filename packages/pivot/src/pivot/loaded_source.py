@@ -88,6 +88,7 @@ from pivot import (
     source_retirement,
     source_types,
 )
+from pivot.storage import regular_file
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
@@ -1011,7 +1012,9 @@ def changed_on_disk(files: Iterable[tuple[str, str]]) -> list[str]:
     for filename, baseline in files:
         if filename not in observed:
             try:
-                with open(filename, "rb") as source:
+                with open(
+                    filename, "rb", opener=lambda name, _flags: regular_file.open_regular_file(name)
+                ) as source:
                     observed[filename] = source_compilation.digest_of(source.read())
             except OSError:
                 observed[filename] = None
@@ -1029,7 +1032,11 @@ def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
             current_digest = digest(os.path.realpath(filename))
             if current_digest is None:
                 try:
-                    with open(filename, "rb") as source:
+                    with open(
+                        filename,
+                        "rb",
+                        opener=lambda name, _flags: regular_file.open_regular_file(name),
+                    ) as source:
                         current_digest = source_compilation.digest_of(source.read())
                 except OSError:
                     pass

@@ -3104,7 +3104,7 @@ def read_submodules(manifest: Mapping[str, str]) -> tuple[str, ...]:
     The coordinator sends each with the stage, by name where cloudpickle pickles it by reference
     and as the module where it pickles it by value and Pivot's own pickler pickles it alone or
     refuses a value it holds (`executor.core._pickles_alone`), for its worker to bind on the
-    package (`executor.core.prepare_worker_info`).
+    package (`executor.core.add_sent_submodules`).
     A lock does not record these keys (`as_locked`), so the registry keeps the names beside the
     stage's fingerprint (`registry.RegistryStageInfo`)."""
     return tuple(

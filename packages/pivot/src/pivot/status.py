@@ -228,36 +228,40 @@ def _explanations_for(  # noqa: PLR0913 - the walk's options beside the explanat
     targets: Collection[str] | None = None,
     pull_current: bool = False,
 ) -> dict[str, StageExplanation]:
-    """Decide the order through the walk, reusing decisions from this prediction's expansion."""
-    if stage_dag is None:
-        stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(all_stages))
-    if walked is None and known is not None:
-        walked = WalkResult(
-            {
-                name: exp
-                for name, exp in known.items()
-                if "outcome" in exp and exp["outcome"] != "run_cache"
-            },
-            {},
-            {},
-            {},
-            {},
+    """Decide the order through the walk, reusing decisions from this prediction's expansion. A
+    ``walked`` that already decided every stage of the order gives its explanations with no
+    walk: the walk would keep each one."""
+    result = walked
+    if result is None or not result.explanations.keys() >= set(execution_order):
+        if stage_dag is None:
+            stage_dag = engine_graph.get_stage_dag(engine_graph.build_graph(all_stages))
+        if walked is None and known is not None:
+            walked = WalkResult(
+                {
+                    name: exp
+                    for name, exp in known.items()
+                    if "outcome" in exp and exp["outcome"] != "run_cache"
+                },
+                {},
+                {},
+                {},
+                {},
+            )
+        result = walk_run_cache(
+            execution_order,
+            all_stages,
+            pipeline,
+            remote,
+            stage_dag=stage_dag,
+            force=force,
+            allow_missing=allow_missing,
+            known=walked,
+            restorable=restorable,
+            assume_restored=assume_restored,
+            single_stage=single_stage,
+            targets=targets,
+            pull_current=pull_current,
         )
-    result = walk_run_cache(
-        execution_order,
-        all_stages,
-        pipeline,
-        remote,
-        stage_dag=stage_dag,
-        force=force,
-        allow_missing=allow_missing,
-        known=walked,
-        restorable=restorable,
-        assume_restored=assume_restored,
-        single_stage=single_stage,
-        targets=targets,
-        pull_current=pull_current,
-    )
     explanations = {name: result.explanations[name].copy() for name in execution_order}
     if remote is None:
         for explanation in explanations.values():

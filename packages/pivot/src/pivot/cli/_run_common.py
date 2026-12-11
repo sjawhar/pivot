@@ -771,17 +771,7 @@ def convert_results(
     """
     from pivot.executor import core as executor_core
 
-    results = dict[str, executor_core.ExecutionSummary]()
-    for name, event in stage_results.items():
-        summary = executor_core.ExecutionSummary(
-            status=event["status"], reason=event["reason"], input_hash=event["input_hash"]
-        )
-        if "outcome" in event:
-            summary["outcome"] = event["outcome"]
-        if "run_key" in event:
-            summary["run_key"] = event["run_key"]
-        results[name] = summary
-    return results
+    return {name: executor_core.completion_summary(event) for name, event in stage_results.items()}
 
 
 # ---------------------------------------------------------------------------

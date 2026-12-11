@@ -966,7 +966,7 @@ class WorkerStageInfo(TypedDict):
     loaded_sources: NotRequired[dict[str, str]]
     # The submodules the stage reads through their packages (`RegistryStageInfo.read_submodules`)
     # that the coordinator holds bound on them, a package before its submodules
-    # (`executor.core.prepare_worker_info`), set when there is one: the name of each that
+    # (`executor.core.add_sent_submodules`), set when there is one: the name of each that
     # cloudpickle pickles by reference, which the worker imports, and each it pickles by value whose
     # trial pickle with the coordinator's own pickler succeeds or raises its refusal of a value the
     # module holds (`core._pickles_alone`), the module itself, sent in the stage's pickle. The

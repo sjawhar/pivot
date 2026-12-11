@@ -233,7 +233,7 @@ stage, whose code the walk does not read, a scan of the stage function's own cod
 code finds them by the same rules (`fingerprint.submodule_entries`); its loaders are walked as any
 stage's are. The registry keeps their names beside the stage's fingerprint
 (`RegistryStageInfo.read_submodules`). At each dispatch of such a stage, the coordinator sends with
-it (`WorkerStageInfo.sent_submodules`, `core.prepare_worker_info`) each such module that its
+it (`WorkerStageInfo.sent_submodules`, `core.add_sent_submodules`) each such module that its
 package holds bound (`fingerprint.bound_submodule`), a package before its submodules, in one of
 two ways, by cloudpickle's own rule for a module: by value where it or one of its packages is
 registered for pickling by value, else by reference (`loaded_source.pickled_by_value`). Nothing

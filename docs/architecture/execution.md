@@ -689,7 +689,9 @@ deciding and applying a cached result.
 If an observed restore can no longer be applied, settling decides again under
 WRITE; two failed applications raise `CacheRestoreError`, not a fallback to a
 worker that makes another decision. The coordinator releases retained artifact
-locks on completion, failure, cancellation and run cleanup.
+locks on completion, failure, cancellation and run cleanup. A run that ends
+with a stage still running (its task group cancelled, as a serve stop or a TUI
+quit does) stops its workers first, so no worker writes after its locks go.
 
 ### Concurrent settle tasks
 
@@ -750,7 +752,10 @@ Predictions use `remote.run_cache.lookup_row` without downloading objects into
 the cache. Execution uses `fetch_row` and verifies downloaded objects before
 the coordinator restores them.
 
-A settle remembers its remote read by run key across the READ/WRITE recheck.
+A settle reads the remote's row only in its decisions under WRITE: a row only
+turns `run` into `run_cache`, and both go on to WRITE, so the decision under
+READ downloads nothing. It remembers each remote read by run key across those
+decisions.
 A remote-unreachable result sets the run's thread event; later settles that
 see it make no row request. Reads already past the check may still finish
 their retries. The coordinator names the first unreachable report once.

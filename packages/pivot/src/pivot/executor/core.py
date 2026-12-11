@@ -3139,13 +3139,13 @@ def prepare_worker_info(
     project_root: pathlib.Path,
     default_state_dir: pathlib.Path,
     store_spec: store_mod.StoreSpec,
-    pickle_trials: PickleTrials,
 ) -> worker.WorkerStageInfo:
     """Prepare stage info for pickling to worker process.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
-    `pickle_trials` is the engine run's record of the modules it tried to pickle (`PickleTrials`).
+    The submodules sent with the stage are added only when it goes to a worker
+    (`add_sent_submodules`).
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     state_dir_mod.make_state_dir(state_dir)
@@ -3198,14 +3198,22 @@ def prepare_worker_info(
         info["loaded_sources"] = sources
     if "instance_of" in stage_info:
         info["instance_of"] = stage_info["instance_of"]
-    # The submodules the stage reads through their packages (`read_submodules`), sent with the
-    # stage as `_sent_submodules` decides, for the worker to bind on its package before anything
-    # of the stage runs.
+    return info
+
+
+def add_sent_submodules(
+    info: worker.WorkerStageInfo, stage_info: RegistryStageInfo, pickle_trials: PickleTrials
+) -> None:
+    """Set `info["sent_submodules"]`, when there are any: the submodules the stage reads through
+    their packages (`read_submodules`, which its fingerprint sets), sent with the stage as
+    `_sent_submodules` decides, for the worker to bind on its package before anything of the
+    stage runs. Called only for a stage about to go to a worker, so a stage its settle caches
+    pays no trial pickle. `pickle_trials` is the engine run's record of the modules it tried to
+    pickle (`PickleTrials`)."""
     if (names := stage_info.get("read_submodules")) and (
         sent := _sent_submodules(names, pickle_trials)
     ):
         info["sent_submodules"] = sent
-    return info
 
 
 class _Discarded:

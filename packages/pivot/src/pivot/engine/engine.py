@@ -2654,8 +2654,18 @@ class Engine:
                 await self._finalize_cancelled_stages(results, run_id)
         finally:
             # Let go of every artifact lock a stage still holds, close StateDBs, then release
-            # this run's output queue after its drain exits.
+            # this run's output queue after its drain exits. A worker writes under the locks its
+            # settle took (``artifact_locks_held``), so a run that ends with a stage still running
+            # (its task group cancelled, as a serve stop or a TUI quit does) stops its workers
+            # first: no worker writes once its locks are let go.
             with anyio.CancelScope(shield=True):
+                if self._worker_pool is not None and any(
+                    not future.done() for future in self._futures
+                ):
+                    try:
+                        await anyio.to_thread.run_sync(self._worker_pool.hard_cancel)
+                    except OSError as exc:
+                        _logger.debug("Stopping the workers failed (may already be dead): %s", exc)
                 for handle in self._held_artifact_locks.values():
                     handle.release()
                 self._held_artifact_locks.clear()
@@ -3020,7 +3030,6 @@ class Engine:
                     scope.project_root,
                     default_state_dir=scope.state_dir,
                     store_spec=scope.store_spec,
-                    pickle_trials=scope.pickle_trials,
                 )
             except BaseException:
                 self._settling.discard(stage_name)
@@ -3152,6 +3161,9 @@ class Engine:
         # A cancel can arrive while the pool started; no stage goes to the pool after it
         if stage_name in scope.results or await self._cancel_unsubmitted(stage_name, scope):
             return False
+        executor_core.add_sent_submodules(
+            worker_info, self._get_stage(stage_name), scope.pickle_trials
+        )
         worker_info["artifact_locks_held"] = True
         worker_info["decided"] = worker.DecidedRun(reason=decision.reason, run_key=decision.run_key)
 

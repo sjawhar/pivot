@@ -313,6 +313,7 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     tracked_files: dict[str, track.PvtData] | None,
     tracked_trie: pygtrie.Trie[str] | None,
     file_hash_entries: list[FileHashEntry] | None,
+    hashed_dirs: dict[str, listing.HashedDirectory] | None,
 ) -> DependencyHashes:
     """The hash of each of a stage's dependencies, as its explanation takes them
     (``WorkspaceObserver``) and the run-cache walk keys its row by them
@@ -320,10 +321,11 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
     other (``worker.hash_dependencies``, with ``state_db``), and, for one
     missing on disk, the ``.pvt`` hash of the tracked file of ``tracked_files`` that tracks it,
     else, with ``allow_missing``, the hash ``recorded`` (the stage's lock, None for none) holds.
-    ``file_hash_entries``, when given, receives the file-hash entry of every file read."""
+    ``file_hash_entries``, when given, receives the file-hash entry of every file read, and
+    ``hashed_dirs`` each directory hashed from the disk, by hash, with its listing."""
     pending_deps = {name: ref for name, ref in deps.items() if ref.identity not in known}
     str_hashes, missing_deps, unreadable_deps, dep_entries = worker.hash_dependencies(
-        pending_deps, store, state_db
+        pending_deps, store, state_db, hashed_dirs=hashed_dirs
     )
     if file_hash_entries is not None:
         file_hash_entries.extend(dep_entries)
@@ -392,6 +394,7 @@ class WorkspaceObserver:
         read_remote: Callable[[skip.DecisionStage, str], skip.RowFound | run_cache.RowMiss | None]
         | None = None,
         claims: ownership.StageClaims | None = None,
+        hashed_dirs: dict[str, listing.HashedDirectory] | None = None,
     ) -> None:
         self.store: store_mod.WorkspaceStore = store
         self.state_db: state.StateDB | None = state_db
@@ -411,6 +414,8 @@ class WorkspaceObserver:
             Callable[[skip.DecisionStage, str], skip.RowFound | run_cache.RowMiss | None] | None
         ) = read_remote
         self.claims: ownership.StageClaims | None = claims
+        # Receives each directory dependency hashed from the disk, by hash, with its listing
+        self.hashed_dirs: dict[str, listing.HashedDirectory] | None = hashed_dirs
         self._dep_hashes: dict[ArtifactIdentity, HashInfo] = {}
 
     def dependency_hashes(
@@ -445,6 +450,7 @@ class WorkspaceObserver:
             tracked_files=self.tracked_files,
             tracked_trie=self.tracked_trie,
             file_hash_entries=self.file_hash_entries,
+            hashed_dirs=self.hashed_dirs,
         )
         hashes = hashed.hashes
         if waiting:

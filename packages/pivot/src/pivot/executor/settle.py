@@ -12,7 +12,7 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, NamedTuple
 
-from pivot import exceptions, explain, parameters, reads, run_history, skip, types
+from pivot import exceptions, explain, parameters, reads, run_history, skip, stage_io, types
 from pivot import state_dir as state_dir_mod
 from pivot.executor import worker
 from pivot.remote import protocol, run_cache
@@ -63,39 +63,46 @@ def settle_stage(
 
     ``cache_dir`` is the cache root the engine resolved (the directory holding ``files/``),
     whose naming lock a restore takes. ``remote`` is the run's remote whose run-cache rows the
-    decision reads, None for none; the read downloads every object a row names into the cache,
-    at most once for a run key in this settle. Once any settle of the run finds the remote
-    unreachable, it sets ``remote_unreachable``, and no settle reads the remote after that.
-    ``on_lock_status`` is told each time an artifact lock is not free yet
-    (``artifact_lock.LocalFlockLockService.acquire_many``).
+    decision under WRITE reads, None for none; the read downloads every object a row names into
+    the cache, at most once for a run key in this settle. The decision under READ reads no remote
+    row: a row only turns a run into a run-cache restore, and both go on to WRITE. Once any
+    settle of the run finds the remote unreachable, it sets ``remote_unreachable``, and no settle
+    reads the remote after that. ``on_lock_status`` is told each time an artifact lock is not
+    free yet (``artifact_lock.LocalFlockLockService.acquire_many``).
     """
-    store = store_mod.store_from_spec(stage_info["store_spec"])
-    project_root = stage_info["project_root"]
-    stage = skip.DecisionStage(
-        name=stage_name,
-        fingerprint=worker.effective_source_fingerprint(stage_info, stage_info["fingerprint"]),
-        params_instance=stage_info["params"],
-        overrides=stage_info["overrides"],
-        deps=stage_info["deps"],
-        outs=stage_info["outs"],
-        incremental=bool(stage_info["incremental_inputs"]),
-        unsafe_fingerprint=stage_info["unsafe_fingerprint"],
-        instance_of=stage_info["instance_of"] if "instance_of" in stage_info else None,
-    )
-    rows = (
-        None
-        if remote is None or store.cache_dir is None
-        else _RemoteRows(stage, remote, remote_unreachable, store.cache_dir)
-    )
-    return _Settle(
-        info=stage_info,
-        stage=stage,
-        store=store,
-        cache_dir=cache_dir,
-        project_root=project_root,
-        project_state_dir=state_dir_mod.locate_state_dir(project_root),
-        rows=rows,
-    ).settle(on_lock_status)
+    try:
+        store = store_mod.store_from_spec(stage_info["store_spec"])
+        project_root = stage_info["project_root"]
+        stage = skip.DecisionStage(
+            name=stage_name,
+            fingerprint=worker.effective_source_fingerprint(stage_info, stage_info["fingerprint"]),
+            params_instance=stage_info["params"],
+            overrides=stage_info["overrides"],
+            deps=stage_info["deps"],
+            outs=stage_info["outs"],
+            incremental=bool(stage_info["incremental_inputs"]),
+            unsafe_fingerprint=stage_info["unsafe_fingerprint"],
+            instance_of=stage_info["instance_of"] if "instance_of" in stage_info else None,
+        )
+        rows = (
+            None
+            if remote is None or store.cache_dir is None
+            else _RemoteRows(stage, remote, remote_unreachable, store.cache_dir)
+        )
+        return _Settle(
+            info=stage_info,
+            stage=stage,
+            store=store,
+            cache_dir=cache_dir,
+            project_root=project_root,
+            project_state_dir=state_dir_mod.locate_state_dir(project_root),
+            rows=rows,
+        ).settle(on_lock_status)
+    finally:
+        # An exception that leaves pivot's own I/O here, as a failed write of the lock, is kept in
+        # this thread's stage state (`stage_io`), and a coordinator thread settles many stages:
+        # drop it with its frames.
+        stage_io.clear()
 
 
 class _Decided(NamedTuple):
@@ -105,6 +112,9 @@ class _Decided(NamedTuple):
     lock_data: LockData | None
     stage_lock: lock.StageLock  # the stage's lock that read ``lock_data``, which a restore writes
     file_hash_entries: list[FileHashEntry]  # of each file the decision read
+    # Each directory dependency the decision hashed from the disk, by hash, with its listing,
+    # which the lock a run-cache restore writes puts beside it
+    hashed_dirs: dict[str, listing.HashedDirectory]
 
 
 class _Observer(explain.WorkspaceObserver):
@@ -232,7 +242,7 @@ class _Settle(NamedTuple):
             self._locked(artifact_lock.LockMode.READ, on_lock_status),
             state.open_readonly(self.state_dir, create=False) as state_db,
         ):
-            decided = self._decide(state_db)
+            decided = self._decide(state_db, read_remote=False)
             if decided.decision.outcome in ("skip", "cannot_run"):
                 result = self._apply(decided, state_db)
                 assert result is not None, "a skip or a refusal always applies"
@@ -246,7 +256,7 @@ class _Settle(NamedTuple):
             # gone when it applied it (a row a prune removed, a remote row the restore cannot use)
             for _ in range(2):
                 with state.open_readonly(self.state_dir, create=False) as state_db:
-                    decided = self._decide(state_db)
+                    decided = self._decide(state_db, read_remote=True)
                     result = (
                         None
                         if decided.decision.outcome == "run"
@@ -279,23 +289,26 @@ class _Settle(NamedTuple):
         service = artifact_lock.LocalFlockLockService(self.state_dir / "locks")
         return service.acquire_many(requests, on_status=on_lock_status)
 
-    def _decide(self, state_db: state.StateDB | None) -> _Decided:
+    def _decide(self, state_db: state.StateDB | None, *, read_remote: bool) -> _Decided:
         """Read the stage's lock and decide the stage on it (``skip.decide``), dependencies
-        hashed from the workspace through the file-hash cache."""
+        hashed from the workspace through the file-hash cache; with ``read_remote``, a key with
+        no local row reads the remote's row (``_RemoteRows``)."""
         stage_lock = lock.StageLock(self.stage.name, lock.get_stages_dir(self.state_dir))
         lock_data = stage_lock.read(cache_dir=self.store.cache_dir)
         entries = list[FileHashEntry]()
+        hashed_dirs = dict[str, listing.HashedDirectory]()
         observer = _Observer(
             self.store,
             state_db,
             state_dir=self.state_dir,
             project_root=self.project_root,
             file_hash_entries=entries,
+            hashed_dirs=hashed_dirs,
         )
-        if self.rows is not None:
+        if read_remote and self.rows is not None:
             observer.read_remote = functools.partial(self.rows.row, observer)
         decision = skip.decide(self.stage, lock_data, observer, force=self.info["force"])
-        return _Decided(decision, lock_data, stage_lock, entries)
+        return _Decided(decision, lock_data, stage_lock, entries, hashed_dirs)
 
     def _apply(self, decided: _Decided, state_db: state.StateDB | None) -> StageResult | None:
         """The result of doing what ``decided`` says; None when what it found to restore was gone
@@ -359,19 +372,6 @@ class _Settle(NamedTuple):
         input_hash = run_history.local_run_cache_key(decision.run_key)
         no_commit = self.info["no_commit"]
         entries = list(decided.file_hash_entries)
-        # The listing of each input directory the lock records, which its write puts beside it
-        hashed_dirs = dict[str, listing.HashedDirectory]()
-        input_dirs = {
-            name: ref
-            for name, ref in self.stage.deps.items()
-            if ref.tag is types.ArtifactTag.INPUT
-            and types.is_dir_hash(decision.dep_hashes[ref.identity])
-        }
-        if input_dirs and not no_commit:
-            _, _, _, read = worker.hash_dependencies(
-                input_dirs, self.store, state_db, hashed_dirs=hashed_dirs
-            )
-            entries.extend(read)
         claims = self._claims(decided, state_db)
         with naming.naming_unit(
             self.cache_dir, project=(self.project_root, self.project_state_dir)
@@ -435,7 +435,7 @@ class _Settle(NamedTuple):
                 restored["output_hashes"],
                 decided.stage_lock,
                 store=self.store,
-                hashed_dirs=hashed_dirs,
+                hashed_dirs=decided.hashed_dirs,
                 file_hash_entries=entries,
                 remote_row=run_history.is_remote_row(row.entry),
                 recorded_by=listing.RUN_CACHE_ROW_RECORDS,
