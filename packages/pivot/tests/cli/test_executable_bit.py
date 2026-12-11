@@ -383,7 +383,7 @@ def test_every_record_of_a_single_file_holds_its_bit(
     shared._push(root, made, on.env, "--remote-run-cache")
     local_keys = {stage: shared._local_run_key(root, stage) for stage in ("p/make", "p/size")}
     remote_keys = {
-        stage: keys.run_cache_key(shared._PREFIX, stage, shared._run_key(root, stage))
+        stage: keys.run_cache_key(shared._PREFIX, stage, helpers.lock_run_key(root, stage))
         for stage in ("p/make", "p/size")
     }
 
@@ -416,7 +416,9 @@ def test_every_record_of_a_single_file_holds_its_bit(
     helpers.ok(helpers.run_pivot(root, made.home, "repro", "p/make", extra_env=on.env))
     shared._push(root, made, on.env, "--remote-run-cache", "p/make")
     flipped_local = shared._local_run_key(root, "p/make")
-    flipped_remote = keys.run_cache_key(shared._PREFIX, "p/make", shared._run_key(root, "p/make"))
+    flipped_remote = keys.run_cache_key(
+        shared._PREFIX, "p/make", helpers.lock_run_key(root, "p/make")
+    )
 
     assert flipped_local != local_keys["p/make"], "the local key does not hold the input's bit"
     assert flipped_remote != remote_keys["p/make"], "the remote key does not hold the input's bit"
@@ -516,10 +518,10 @@ def test_an_unchanged_owner_bit_keeps_the_stage_cached_and_restores_the_row(
     )
     assert collections.Counter(shared._ran(made.log)) == collections.Counter(_STAGES)
     assert {
-        stage: (shared._local_run_key(made.b, stage), shared._run_key(made.b, stage))
+        stage: (shared._local_run_key(made.b, stage), helpers.lock_run_key(made.b, stage))
         for stage in _STAGES
     } == {
-        stage: (shared._local_run_key(made.a, stage), shared._run_key(made.a, stage))
+        stage: (shared._local_run_key(made.a, stage), helpers.lock_run_key(made.a, stage))
         for stage in _STAGES
     }
 
@@ -555,7 +557,7 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
     notes = _write_notes(root, 0o644)
     helpers.ok(helpers.run_pivot(root, home, "track", str(_NOTES)))
     helpers.ok(helpers.run_pivot(root, home, "repro"))
-    run_keys = {stage: shared._run_key(root, stage) for stage in _STAGES}
+    run_keys = {stage: helpers.lock_run_key(root, stage) for stage in _STAGES}
     for path in (root / _TOOL, root / _SCRIPT, notes):
         path.chmod(stat.S_IMODE(path.stat().st_mode) ^ _GROUP_AND_OTHER_EXECUTE)
 
@@ -572,7 +574,7 @@ def test_group_or_other_execute_bits_change_nothing(tmp_path: pathlib.Path) -> N
     ]
     assert helpers.stage_statuses(ran.stdout) == dict.fromkeys(_STAGES, "cached"), ran.stdout
     assert collections.Counter(shared._ran(log)) == collections.Counter(dict.fromkeys(_STAGES, 2))
-    assert {stage: shared._run_key(root, stage) for stage in _STAGES} == run_keys
+    assert {stage: helpers.lock_run_key(root, stage) for stage in _STAGES} == run_keys
 
 
 # =============================================================================

@@ -313,18 +313,6 @@ def _refs(identities: Iterable[types.ArtifactIdentity]) -> list[types.ArtifactRe
     ]
 
 
-def _run_key(clone: pathlib.Path, stage: str) -> str:
-    """The 64-hex run key of the run of ``stage`` that its lock in ``clone`` records."""
-    locked = _lock_data(clone, stage)
-    return run_history.stage_run_key(
-        locked["code_manifest"],
-        locked["params"],
-        _refs(locked["dep_hashes"]),
-        locked["dep_hashes"],
-        _refs(locked["output_hashes"]),
-    )
-
-
 def _local_run_key(clone: pathlib.Path, stage: str) -> str:
     """The 16-hex local run-cache key the lock of ``stage`` in ``clone`` records."""
     locked = _lock_data(clone, stage)
@@ -530,7 +518,7 @@ def test_a_miss_is_named_on_stderr_in_every_output_mode(
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _run_and_push(made, bucket.remote)
-    key = _run_key(made.a, "p/first")
+    key = helpers.lock_run_key(made.a, "p/first")
     row = keys.run_cache_key(_PREFIX, "p/first", key)
     assert row in _bucket_keys(bucket, f"{_PREFIX}ac/"), "clone A pushed the row of p/first"
     bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
@@ -584,7 +572,9 @@ def test_a_mapped_instance_restored_from_the_remote_records_its_membership(
         assert "instance_of" not in _lock_data(made.b, stage), stage
     for stage in _MAPPED_STAGES:
         row = json.loads(
-            _bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage)))
+            _bucket_read(
+                bucket, keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
+            )
         )
         assert "instance_of" not in row, (stage, row)
 
@@ -618,7 +608,7 @@ def _local_rows_for_moved_map(
     """Seed .state with real local rows, keeping the locks, listings and cache in .pivot."""
     map_removal_project.write_plan(root, _MOVED_PLAN)
     helpers.ok(helpers.run_pivot(root, home, "repro", "p/cut"))
-    run_keys = {stage: _run_key(root, stage) for stage in _MOVED_STAGES}
+    run_keys = {stage: helpers.lock_run_key(root, stage) for stage in _MOVED_STAGES}
     with (
         state.StateDB(root / ".pivot", readonly=True) as old_db,
         state.StateDB(root / ".state") as new_db,
@@ -662,7 +652,7 @@ def _remote_rows_for_moved_map(
                 for key, _ in db.iter_prefix(f"runcache:{stage}:".encode())
             ]
         )
-    return {stage: _run_key(seed, stage) for stage in _MOVED_STAGES}
+    return {stage: helpers.lock_run_key(seed, stage) for stage in _MOVED_STAGES}
 
 
 @pytest.mark.parametrize(
@@ -799,7 +789,7 @@ def test_a_remote_restore_files_its_row_as_remote(
     _restored(made, bucket)
 
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(
-        keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage)) for stage in _CHAIN
+        keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage)) for stage in _CHAIN
     )
     assert _rows(made.b) == _filed_as_remote(bucket, made, _CHAIN)
     assert set(_rows(made.b)) == set(_rows(made.a)), "the local key is the one clone A filed at"
@@ -951,7 +941,7 @@ def test_a_flagged_run_deletes_a_remote_row_at_its_key(
         {"data/raw/in.txt": "hello\n", "helpers/__init__.py": "", "helpers/lib.py": "VALUE = 1\n"},
     )
     _run_and_push(made, bucket.remote)
-    key = _run_key(made.a, "p/first")
+    key = helpers.lock_run_key(made.a, "p/first")
     restored = _repro(made.b, made, bucket.remote, "--remote-run-cache")
     assert _outcomes(restored.stdout) == {"p/first": _REMOTE_HIT}, restored.stderr
     assert _rows(made.b)[f"p/first:{key[:16]}"]["run_id"] == "__remote__"
@@ -1026,7 +1016,9 @@ def _objects_line(transferred: int, skipped: int = 0) -> str:
 def _row_keys(clone: pathlib.Path, stages: Iterable[str]) -> list[str]:
     """The bucket key of the row of each of ``stages`` at the run key of its lock in ``clone``,
     sorted."""
-    return sorted(keys.run_cache_key(_PREFIX, stage, _run_key(clone, stage)) for stage in stages)
+    return sorted(
+        keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(clone, stage)) for stage in stages
+    )
 
 
 def _object_keys(hashes: Iterable[str]) -> list[str]:
@@ -1039,7 +1031,7 @@ def _local_row(clone: pathlib.Path, stage: str) -> bytes:
     state database holds them."""
     with state.StateDB(clone / ".pivot", readonly=True) as db:
         stored = dict(db.list_run_cache_rows())
-    return stored[f"{stage}:{_run_key(clone, stage)[:16]}"]
+    return stored[f"{stage}:{helpers.lock_run_key(clone, stage)[:16]}"]
 
 
 def _push(clone: pathlib.Path, made: _Clones, env: dict[str, str], *args: str) -> list[str]:
@@ -1299,7 +1291,7 @@ def test_untargeted_push_sends_every_stage_row(
     assert _bucket_keys(bucket, f"{_PREFIX}files/") == _object_keys(cached)
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == _row_keys(made.a, stages)
     for stage in stages:
-        row = keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+        row = keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
         assert _bucket_read(bucket, row) == _local_row(made.a, stage), stage
 
 
@@ -1379,10 +1371,10 @@ def test_push_sends_only_the_row_of_the_stage_s_current_lock(
     alone."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path)
-    older = _run_key(made.a, "p/first")
+    older = helpers.lock_run_key(made.a, "p/first")
     _set_input(made.a, "other input\n")
     helpers.ok(helpers.run_pivot(made.a, made.home, "repro", extra_env=bucket.remote.env))
-    current = _run_key(made.a, "p/first")
+    current = helpers.lock_run_key(made.a, "p/first")
     assert {f"p/first:{older[:16]}", f"p/first:{current[:16]}"} <= set(_rows(made.a))
 
     lines = _push(made.a, made, bucket.remote.env, "--remote-run-cache", "p/first")
@@ -1556,7 +1548,7 @@ def test_a_push_whose_lock_or_row_cannot_be_read_fails_that_stage(
     assert pushed.stdout.splitlines()[-1] == rows_line("origin", created=2, failed=1)
     assert pushed.stderr.splitlines()[-1] == f"  Error: p/second: {detail}", pushed.stderr
     assert _bucket_keys(bucket, f"{_PREFIX}ac/") == sorted(
-        keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+        keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
         for stage in ("p/first", "p/third")
     )
     assert (keys.hash_to_key(_PREFIX, lost) in _bucket_keys(bucket, f"{_PREFIX}files/")) is resent
@@ -1611,7 +1603,7 @@ def test_a_push_names_each_stage_whose_row_push_fails(
     stderr, a line per stage in target order, none left out, and exits 1."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _ran_chain(bucket, tmp_path, _SIX_PIPELINE)
-    run_keys = {stage: _run_key(made.a, stage)[:16] for stage in _SIX_STAGES}
+    run_keys = {stage: helpers.lock_run_key(made.a, stage)[:16] for stage in _SIX_STAGES}
     with state.StateDB(made.a / ".pivot") as db:
         for stage, key in run_keys.items():
             db.put_raw(f"runcache:{stage}:{key}".encode(), b"not json")
@@ -1643,7 +1635,7 @@ def _newer_pivot_lock(made: _Clones) -> str:
 def _unreadable_local_row(made: _Clones) -> str:
     """Make p/second's local run-cache row at its lock's key in clone A not JSON; returns why a
     push of p/second's row fails."""
-    key = _run_key(made.a, "p/second")[:16]
+    key = helpers.lock_run_key(made.a, "p/second")[:16]
     with state.StateDB(made.a / ".pivot") as db:
         db.put_raw(f"runcache:p/second:{key}".encode(), b"not json")
     return f"the local run-cache row p/second:{key} cannot be read: " + _json_error(b"not json")
@@ -1792,7 +1784,7 @@ def test_a_row_naming_lost_bytes_is_replaced_and_the_next_clone_restores(
     (lost,) = _output_hashes(made.a, "p/first")
     bucket.client.delete_object(Bucket=bucket.name, Key=keys.hash_to_key(_PREFIX, lost))
     helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
-    assert _run_key(made.b, "p/first") == _run_key(made.a, "p/first")
+    assert helpers.lock_run_key(made.b, "p/first") == helpers.lock_run_key(made.a, "p/first")
     assert _output_hashes(made.b, "p/first") != {lost}
 
     lines = _push(made.b, made, bucket.remote.env, "--remote-run-cache")
@@ -1800,7 +1792,7 @@ def test_a_row_naming_lost_bytes_is_replaced_and_the_next_clone_restores(
     restored = _repro(third, made, bucket.remote, "--remote-run-cache")
 
     assert lines[-1] == rows_line("origin", created=2, replaced=1)
-    row = keys.run_cache_key(_PREFIX, "p/first", _run_key(made.b, "p/first"))
+    row = keys.run_cache_key(_PREFIX, "p/first", helpers.lock_run_key(made.b, "p/first"))
     assert _bucket_read(bucket, row) == _local_row(made.b, "p/first")
     assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, _REMOTE_HIT), restored.stderr
     assert _outputs(third) == _outputs(made.b)
@@ -1862,7 +1854,7 @@ def test_two_pushes_of_one_key_at_once_keep_one_row(
     stored = _gcs_rows(gcs_bucket)
     assert sorted(stored) == _row_keys(made.a, _CHAIN)
     for stage in _CHAIN:
-        row = keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+        row = keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
         assert stored[row] in (_local_row(made.a, stage), _local_row(made.b, stage)), stage
 
 
@@ -1980,7 +1972,7 @@ def _walk_no_row(made: _Clones, bucket: _Bucket) -> pathlib.Path:
 def _walk_bad_row(made: _Clones, bucket: _Bucket) -> pathlib.Path:
     """C6: clone B, and the remote's row of p/third is not JSON."""
     _pushed(made, bucket)
-    row = keys.run_cache_key(_PREFIX, "p/third", _run_key(made.a, "p/third"))
+    row = keys.run_cache_key(_PREFIX, "p/third", helpers.lock_run_key(made.a, "p/third"))
     bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
     return made.b
 
@@ -2265,7 +2257,7 @@ def _filed_rows(clone: pathlib.Path) -> dict[str, dict[str, object]]:
 
 def _row_on_remote(made: _Clones, stage: str) -> str:
     """The bucket key of the row of ``stage`` at the run key of clone A's lock."""
-    return keys.run_cache_key(_PREFIX, stage, _run_key(made.a, stage))
+    return keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(made.a, stage))
 
 
 def _filed_as_remote(
@@ -2276,7 +2268,7 @@ def _filed_as_remote(
     with the run id ``__remote__``."""
     filed = dict[str, dict[str, object]]()
     for stage in stages:
-        run_key = _run_key(made.a, stage)
+        run_key = helpers.lock_run_key(made.a, stage)
         pushed = json.loads(_bucket_read(bucket, keys.run_cache_key(_PREFIX, stage, run_key)))
         filed[f"{stage}:{run_key[:16]}"] = {**pushed, "run_id": "__remote__"}
     return filed
@@ -3232,7 +3224,7 @@ def test_row_miss_masks_control_characters_in_url_credentials(
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _run_and_push(made, bucket.remote)
-    key = _run_key(made.a, "p/first")
+    key = helpers.lock_run_key(made.a, "p/first")
     program = source(made, bucket, text, tmp_path / "requests.jsonl")
 
     missed = helpers.run_cli(
@@ -3421,7 +3413,7 @@ class _Expected(NamedTuple):
 
 def _row_named(bucket: _Bucket, made: _Clones, stage: str) -> str:
     """The row of ``stage`` at clone A's run key as a message names it (``run_cache.row_url``)."""
-    return f"{bucket.remote.url}/ac/{stage}/{_run_key(made.a, stage)}.json"
+    return f"{bucket.remote.url}/ac/{stage}/{helpers.lock_run_key(made.a, stage)}.json"
 
 
 def _listed_files(clone: pathlib.Path, stage: str) -> set[str]:
@@ -3553,7 +3545,7 @@ def _other_writer(made: _Clones, bucket: _Bucket) -> None:
     _run_and_push(made, bucket.remote)
     helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
     for stage in ("p/first", "p/tree"):
-        assert _run_key(made.b, stage) == _run_key(made.a, stage), stage
+        assert helpers.lock_run_key(made.b, stage) == helpers.lock_run_key(made.a, stage), stage
         assert _output_hashes(made.b, stage) != _output_hashes(made.a, stage), stage
 
 
@@ -3853,7 +3845,7 @@ def test_push_dry_run_checks_existing_row_without_writing(
     made = _clones(tmp_path, bucket.remote, _STAMPED_PAIR_PIPELINE)
     existing = arrange(made, bucket)
     clone, stage = existing.clone, existing.stage
-    row = keys.run_cache_key(_PREFIX, stage, _run_key(clone, stage))
+    row = keys.run_cache_key(_PREFIX, stage, helpers.lock_run_key(clone, stage))
     remote_before = _remote_state(bucket)
     local_before = _local_state(clone, remote_before)
     probe = (sys.executable, "-c", _FAILING_BACKEND_PROBE)
@@ -3981,7 +3973,9 @@ def _listing_from_another_stage(made: _Clones, bucket: _Bucket) -> str:
     (made.b / "data" / "raw" / "files.json").write_text(json.dumps(written))
     helpers.ok(helpers.run_pivot(made.b, made.home, "repro", extra_env=bucket.remote.env))
     listed = record["hash"]
-    assert _run_key(made.b, "p/first") == _run_key(made.a, "p/first"), "p/first keeps its key"
+    assert helpers.lock_run_key(made.b, "p/first") == helpers.lock_run_key(made.a, "p/first"), (
+        "p/first keeps its key"
+    )
     assert _output_hashes(made.b, "p/first") != {listed}, "p/first writes another directory"
     assert _output_hashes(made.b, "p/tree") == {listed}, "p/tree writes A's p/first directory"
 
@@ -4101,7 +4095,7 @@ def test_row_preview_uses_another_targets_committed_listing(
     made = _clones(tmp_path, bucket.remote, pipeline, _TWO_DIRECTORIES_FILES)
     listed = _listing_from_another_stage(made, bucket)
     first_row = _row_on_remote(made, "p/first")
-    tree_row = keys.run_cache_key(_PREFIX, "p/tree", _run_key(made.b, "p/tree"))
+    tree_row = keys.run_cache_key(_PREFIX, "p/tree", helpers.lock_run_key(made.b, "p/tree"))
     if metadata is not None:
         metadata(bucket, first_row)
     remote_before = _remote_state(bucket)

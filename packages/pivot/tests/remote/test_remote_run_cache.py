@@ -1998,7 +1998,7 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
             )
         )
         result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
-        slow_row = keys.run_cache_key("cache/", "p/slow", shared._run_key(root, "p/slow"))
+        slow_row = keys.run_cache_key("cache/", "p/slow", helpers.lock_run_key(root, "p/slow"))
 
     assert result.exit_code == 0, result.output
     assert sorted(mark.name for mark in marks.iterdir()) == ["after", "scored", "slow"]
@@ -2126,7 +2126,7 @@ def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
             result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
             assert result.exit_code == 0, result.output
             assert released.result(), (result.output, requests)
-        first_row = keys.run_cache_key("cache/", "p/first", shared._run_key(root, "p/first"))
+        first_row = keys.run_cache_key("cache/", "p/first", helpers.lock_run_key(root, "p/first"))
 
     assert second_dispatched.is_set(), "the second worker did not take its first output lock"
     assert sorted(mark.name for mark in marks.iterdir()) == ["first", "second"], "both stages ran"
@@ -2195,7 +2195,7 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
                 tg.cancel_scope.cancel()
         assert runs.idle[-1].is_set(), "the second run did not finish"
         rows = (
-            keys.run_cache_key("cache/", stage, shared._run_key(root, stage))
+            keys.run_cache_key("cache/", stage, helpers.lock_run_key(root, stage))
             for stage in ("p/first", "p/second")
         )
         expected = {f"GET /unreachable-bucket/{row} HTTP/1.1" for row in rows}
@@ -2368,7 +2368,7 @@ def _push_chain_stage(remote: _Remote, clone: _Clone, stage_name: str) -> str:
     """Put on ``remote`` what a push of ``stage_name`` of the chain project at ``clone`` sends,
     once a `pivot repro` ran there: each object its local row names, then that row's bytes at
     the stage's 64-hex run key, which is returned."""
-    key = shared._run_key(clone.root, stage_name)
+    key = helpers.lock_run_key(clone.root, stage_name)
     with state.StateDB(clone.root / ".pivot", readonly=True) as db:
         body = dict(db.list_run_cache_rows())[f"{stage_name}:{key[:16]}"]
     _upload(remote, clone, _objects(run_history.deserialize_run_cache_entry(body), clone))
@@ -2401,7 +2401,7 @@ def test_without_the_option_repro_reads_no_remote_row(
         _chain_project(root, log, remote.url)
         result = runner.invoke(cli.cli, ["repro"])
         assert result.exit_code == 0, result.output
-        keys_run = {stage: shared._run_key(root, stage) for stage in shared._CHAIN}
+        keys_run = {stage: helpers.lock_run_key(root, stage) for stage in shared._CHAIN}
 
     assert keys_run == pushed, "the remote holds a row at each stage's key"
     assert shared._ran(log) == [*shared._CHAIN, *shared._CHAIN], "every stage ran again"

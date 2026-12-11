@@ -48,10 +48,21 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 import anyio
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, loaders, project, registry, stage_def, types
+from pivot import (
+    cli,
+    compose,
+    discovery,
+    exceptions,
+    loaders,
+    project,
+    registry,
+    run_history,
+    stage_def,
+    types,
+)
 from pivot import names as stage_names
 from pivot.executor import worker
-from pivot.storage import cache, listing, naming, state, store, track
+from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
@@ -845,6 +856,27 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     """The `stage_complete` event of each stage a `--jsonl` run reports, by stage."""
     events = jsonl_events(stdout)
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
+
+
+def lock_run_key(root: pathlib.Path, stage: str) -> str:
+    """The 64-hex run key recorded by the lock of ``stage`` in ``root``."""
+    locked = lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).read()
+    assert locked is not None, f"{stage} has no lock in {root}"
+    deps, outs = [
+        [
+            types.ArtifactRef(
+                identity=identity,
+                format=loaders.Text(),
+                python_type=str,
+                tag=types.ArtifactTag.DATA,
+            )
+            for identity in identities
+        ]
+        for identities in (locked["dep_hashes"], locked["output_hashes"])
+    ]
+    return run_history.stage_run_key(
+        locked["code_manifest"], locked["params"], deps, locked["dep_hashes"], outs
+    )
 
 
 def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:

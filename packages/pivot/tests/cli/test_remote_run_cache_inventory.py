@@ -424,7 +424,7 @@ def _place_rows(
         with state.StateDB(root / ".pivot", readonly=True) as db:
             local = dict(db.list_run_cache_rows())
         for stage in shared._CHAIN:
-            run_key = shared._run_key(root, stage)
+            run_key = helpers.lock_run_key(root, stage)
             placed[keys.run_cache_key(shared._PREFIX, stage, run_key)] = local[
                 f"{stage}:{run_key[:16]}"
             ]

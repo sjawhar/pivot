@@ -30,7 +30,7 @@ from pivot import cli, discovery, skip, status, types
 from pivot.engine import graph as engine_graph
 from pivot.remote import keys, run_cache, storage
 from pivot.storage import cache, listing, lock, state
-from tests import conftest, xxh64_forge
+from tests import conftest, helpers, xxh64_forge
 from tests.cli import test_remote_run_cache_options as options
 from tests.cli import test_shared_run_cache as shared
 from tests.remote import test_remote_run_cache as restores
@@ -522,7 +522,7 @@ def test_walk_a_remote_row_is_a_remote_hit(
     assert walked.restored_locks == {stage: shared._lock_data(clone_a, stage) for stage in _CHAIN}
     assert walked.listings == {}
     assert restores._rows_read(calls) == [
-        (stage, shared._run_key(clone_a, stage)) for stage in _CHAIN
+        (stage, helpers.lock_run_key(clone_a, stage)) for stage in _CHAIN
     ]
     assert restores._downloaded(calls) == []
     assert shared._cache_objects(root) == set()
@@ -545,7 +545,7 @@ def test_walk_no_row_is_stale(
         result = _invoke(runner, "status", "--remote-run-cache", "--json")
 
     assert json.loads(result.stdout)["stages"] == _chain_stale_below("No previous run")
-    assert restores._rows_read(calls) == [("p/first", shared._run_key(clone_a, "p/first"))]
+    assert restores._rows_read(calls) == [("p/first", helpers.lock_run_key(clone_a, "p/first"))]
     assert "remote run cache" not in result.stderr
 
 
@@ -595,7 +595,7 @@ def test_walk_a_bad_remote_row_is_stale_and_named(
     names the row and that cause; the stages below are stale for their upstream."""
     url = bucket.remote.url
     clone_a = _pushed_clone(runner, tmp_path, url)
-    run_key = shared._run_key(clone_a, "p/first")
+    run_key = helpers.lock_run_key(clone_a, "p/first")
     row = _row_key("p/first", run_key)
     named = spoil(bucket, row, json.loads(shared._local_row(clone_a, "p/first")))
     with _clone(runner, tmp_path, url):
@@ -622,7 +622,7 @@ def test_text_status_names_a_row_whose_output_path_holds_a_lone_surrogate(
     as stale with the miss, the path escaped, and exits 0: the miss's text encodes."""
     url = bucket.remote.url
     clone_a = _pushed_clone(runner, tmp_path, url)
-    row = _row_key("p/first", shared._run_key(clone_a, "p/first"))
+    row = _row_key("p/first", helpers.lock_run_key(clone_a, "p/first"))
     entry = json.loads(shared._local_row(clone_a, "p/first"))
     (output,) = entry["output_hashes"]
     body = restores._json({**entry, "output_hashes": [{**output, "path": "q/\ud800"}]})
@@ -773,7 +773,7 @@ def test_walk_below_a_stale_stage_is_stale_and_reads_nothing(
     assert walked == _chain_stale_below("No previous run")
     ((stage, run_key),) = restores._rows_read(calls)
     assert stage == "p/first"
-    assert run_key != shared._run_key(clone_a, "p/first")
+    assert run_key != helpers.lock_run_key(clone_a, "p/first")
 
 
 def test_walk_a_chain_of_remote_rows_is_three_remote_hits(
@@ -792,7 +792,7 @@ def test_walk_a_chain_of_remote_rows_is_three_remote_hits(
 
     assert walked == [_hit(stage) for stage in _CHAIN]
     assert restores._rows_read(calls) == [
-        (stage, shared._run_key(clone_a, stage)) for stage in _CHAIN
+        (stage, helpers.lock_run_key(clone_a, stage)) for stage in _CHAIN
     ]
 
 
@@ -821,8 +821,8 @@ def test_walk_a_changed_middle_stage_stales_it_and_below(
     ]
     read = restores._rows_read(calls)
     assert [stage for stage, _ in read] == ["p/first", "p/second"]
-    assert read[0][1] == shared._run_key(clone_a, "p/first")
-    assert read[1][1] != shared._run_key(clone_a, "p/second")
+    assert read[0][1] == helpers.lock_run_key(clone_a, "p/first")
+    assert read[1][1] != helpers.lock_run_key(clone_a, "p/second")
 
 
 @pytest.mark.parametrize(
@@ -894,7 +894,7 @@ def test_walk_a_file_of_a_remote_directory_gets_its_hash_from_the_remote_listing
     assert re.search(pick_reason, walked.explanations["p/pick"]["reason"])
     assert walked.listings == dict.fromkeys([record["hash"]] * listing_count, members)
     assert restores._rows_read(calls) == [
-        (stage, shared._run_key(clone_a, stage)) for stage in read_stages
+        (stage, helpers.lock_run_key(clone_a, stage)) for stage in read_stages
     ]
     assert restores._downloaded(calls) == [record["hash"]]
     assert shared._cache_objects(root) == set()
@@ -929,7 +929,7 @@ def test_pull_walks_the_run_cache_tiers_once(
 
     assert walk.call_count == 1, "the explanations take the walk's"
     assert restores._rows_read(calls) == [
-        (stage, shared._run_key(clone_a, stage)) for stage in _CHAIN
+        (stage, helpers.lock_run_key(clone_a, stage)) for stage in _CHAIN
     ]
     lines = result.stdout.splitlines()
     assert shared._row_counts(3, 0, 0) in lines, result.stdout
@@ -993,7 +993,7 @@ def _rows_as_pushed(bucket: shared._Bucket, clone_a: pathlib.Path) -> None:
 
 def _other_row_not_json(bucket: shared._Bucket, clone_a: pathlib.Path) -> None:
     """Make the remote's row of p/other not JSON."""
-    row = _row_key("p/other", shared._run_key(clone_a, "p/other"))
+    row = _row_key("p/other", helpers.lock_run_key(clone_a, "p/other"))
     bucket.client.put_object(Bucket=bucket.name, Key=row, Body=b"not json")
 
 
@@ -1088,7 +1088,7 @@ def test_pull_that_fetches_a_listing_to_expand_reads_each_producer_row_once(
     url = bucket.remote.url
     clone_a = _pushed_clone(runner, tmp_path, url, _TWO_TREES_PIPELINE, _TREE_FILES)
     (record,) = shared._lock_data(clone_a, "p/plan")["output_hashes"].values()
-    other = ("p/other", shared._run_key(clone_a, "p/other"))
+    other = ("p/other", helpers.lock_run_key(clone_a, "p/other"))
     spoil(bucket, clone_a)
     with _clone(runner, tmp_path, url, _TWO_TREES_PIPELINE, _TREE_FILES) as root:
         _plan_lock_alone(clone_a, root)
@@ -1123,7 +1123,7 @@ def test_pull_that_fetches_a_listing_to_expand_asks_an_unreachable_remote_once(
         calls = _record(mocker, url)
         result = runner.invoke(cli.cli, ["pull", "--remote-run-cache", "p/cut"])
 
-    assert restores._rows_read(calls) == [("p/other", shared._run_key(clone_a, "p/other"))]
+    assert restores._rows_read(calls) == [("p/other", helpers.lock_run_key(clone_a, "p/other"))]
     head = f"Remote '{_REMOTE}' ({url}) cannot be reached: "
     warnings = [line for line in result.stderr.splitlines() if line.startswith(head)]
     assert len(warnings) == 1, result.stderr
@@ -1167,7 +1167,7 @@ def test_pull_decides_again_a_producer_its_first_walk_left_stale_for_a_missing_l
         shared._fetched_note(stage) for stage in instances
     ], result.stdout
     assert sorted(restores._rows_read(calls)) == [
-        (stage, shared._run_key(clone_a, stage)) for stage in instances
+        (stage, helpers.lock_run_key(clone_a, stage)) for stage in instances
     ]
 
 
@@ -1371,7 +1371,7 @@ def test_repro_runs_after_a_remote_row_with_an_inline_directory(
     assert types.is_dir_hash(record)
     members = listing.read(None, record, pushed / ".pivot" / "cache" / "files")
     path = types.identity_key(identity)
-    key = shared._run_key(pushed, "p/plan")
+    key = helpers.lock_run_key(pushed, "p/plan")
     bucket.client.put_object(
         Bucket=bucket.name,
         Key=_row_key("p/plan", key),

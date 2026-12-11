@@ -50,7 +50,7 @@ def _ok(result: click.testing.Result) -> click.testing.Result:
 
 def _row_key(root: pathlib.Path, remote: _Remote, stage: str) -> str:
     """The name of ``stage``'s row on ``remote`` at the run key of its lock in ``root``."""
-    return f"{remote.prefix}ac/{stage}/{shared._run_key(root, stage)}.json"
+    return f"{remote.prefix}ac/{stage}/{helpers.lock_run_key(root, stage)}.json"
 
 
 def _failure(stage: str, detail: str) -> str:
@@ -137,7 +137,7 @@ def test_a_failed_repro_push_is_named_and_exits_non_zero(
         restores._chain_project(root, log, remote.url)
         result = runner.invoke(cli.cli, ["repro", "--push", *flags])
         assert result.exit_code == 1, result.output
-        key = shared._run_key(root, "p/first")
+        key = helpers.lock_run_key(root, "p/first")
         later_rows = sorted(_row_key(root, remote, stage) for stage in _CHAIN[1:])
 
     assert shared._ran(log) == list(_CHAIN)
