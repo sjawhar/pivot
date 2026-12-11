@@ -381,6 +381,10 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # `<state dir>/cache`, which the merged config does not hold.
         data["cache"]["dir"], _ = config.get_path_value(("cache", "dir"), files)
 
+    # The line where each top-level entry's value starts, in entry order: the loop below can
+    # replace a value with text that starts at no line, and a later walk of the entry, its key's
+    # included, is still refused at the line of the value the file holds.
+    entry_lines = [lines.get(id(value), 1) for value in data.values()]
     # Masked as one value before the listing flattens it, so no key of a `default_remote` mapping
     # becomes part of a shown key; a scoped read's tagged twin of the key (`key_text`) too.
     for name in data:
@@ -396,12 +400,12 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # encoder walk it, and each can pass Python's recursion limit. Keep the line of that
         # entry's value for each failure, then join the entries without walking them again.
         texts = list[tuple[str, object, Any]]()
-        for key, value in data.items():
-            with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
+        for (key, value), line in zip(data.items(), entry_lines, strict=True):
+            with config_files.refusing_too_deep(file, line):
                 texts.append((_json_key_text(key), key, value))
         shown = list[str]()
-        for written, key, value in _json_entries(texts):
-            with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
+        for (written, key, value), line in zip(_json_entries(texts), entry_lines, strict=True):
+            with config_files.refusing_too_deep(file, line):
                 converted = (
                     _redact_remotes(value, raw_listing=files is None)
                     if config_files.key_text(key) == "remotes"
@@ -417,8 +421,8 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # entry and the rendering of each of its key paths walk it, and either can pass Python's
     # recursion limit, refused at the line where that entry's value starts.
     flat = list[tuple[str, tuple[Any, ...], Any]]()
-    for key, value in data.items():
-        with config_files.refusing_too_deep(file, lines.get(id(value), 1)):
+    for (key, value), line in zip(data.items(), entry_lines, strict=True):
+        with config_files.refusing_too_deep(file, line):
             flat += [
                 (_render_key(path), path, item)
                 for path, item in _flatten_config({key: value}).items()
