@@ -1,0 +1,1310 @@
+from __future__ import annotations
+
+import collections
+import contextvars
+import datetime
+import functools
+import io
+import json
+import multiprocessing.reduction
+import os
+import pickle
+import sys
+import types
+from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+
+import loky.backend.reduction as loky_reduction
+import pandas
+import pytest
+
+from pivot import exceptions, fingerprint
+from pivot.executor import core as executor_core
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+    from collections.abc import Callable
+
+
+_LOOKUP_READS = contextvars.ContextVar[list[str] | None]("bound_method_lookup_reads", default=None)
+_TIMESTAMP_READS = contextvars.ContextVar[list[str] | None](
+    "bound_method_timestamp_reads", default=None
+)
+
+
+def _helper_record_lookup(name: str) -> None:
+    reads = _LOOKUP_READS.get()
+    if reads is not None:
+        reads.append(name)
+
+
+def _helper_identity(owner: object) -> object:
+    return owner
+
+
+def _helper_entry(owner: object) -> str:
+    return "original"
+
+
+def _helper_wrong_entry(owner: object) -> str:
+    return "wrong"
+
+
+def _helper_shadow() -> int:
+    return 99
+
+
+class _PythonReceiver:
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+
+class _SlottedReceiver:
+    __slots__: tuple[str, ...] = ()
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+
+class _ClassReceiver:
+    _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
+
+
+class _DifferentInstanceReceiver:
+    def _helper_entry(self) -> str:
+        return "wrong-instance"
+
+
+class _DifferentClassReceiver:
+    @classmethod
+    def _helper_entry(cls) -> str:
+        return "wrong-class"
+
+
+class _RecursiveReceiver:
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+
+class _SlottedStateReceiver:
+    __slots__: tuple[str, ...] = ("_helper_entry",)
+    _helper_entry: types.MethodType  # pyright: ignore[reportUninitializedInstanceVariable] - the state fixture fills this slot after construction
+
+
+class _PropertyReceiver:
+    @property
+    def _helper_entry(self) -> str:
+        _helper_record_lookup("_helper_entry")
+        raise RuntimeError("candidate property invoked")
+
+
+class _CountingPropertyReceiver:
+    @property
+    def _helper_entry(self) -> str:
+        _helper_record_lookup("_helper_entry")
+        return "wrong"
+
+
+class _NonDataDescriptor:
+    def __get__(self, instance: object, owner: type | None = None) -> types.MethodType:
+        _helper_record_lookup("_helper_entry")
+        receiver = owner if instance is None else instance
+        return types.MethodType(_helper_wrong_entry, receiver)
+
+
+class _DataDescriptor(_NonDataDescriptor):
+    def __set__(self, instance: object, value: object) -> None:
+        raise AssertionError("the fixture never assigns through its descriptor")
+
+
+class _RaisingNonDataDescriptor(_NonDataDescriptor):
+    @override
+    def __get__(self, instance: object, owner: type | None = None) -> types.MethodType:
+        _helper_record_lookup("_helper_entry")
+        raise RuntimeError("candidate descriptor invoked")
+
+
+class _RaisingDataDescriptor(_RaisingNonDataDescriptor):
+    def __set__(self, instance: object, value: object) -> None:
+        raise AssertionError("the fixture never assigns through its descriptor")
+
+
+class _ExactBindingDescriptor:
+    def __get__(self, instance: object, owner: type | None = None) -> types.MethodType:
+        _helper_record_lookup("_helper_entry")
+        receiver = owner if instance is None else instance
+        return types.MethodType(_helper_entry, receiver)
+
+
+class _NonDataReceiver:
+    _helper_entry: ClassVar[_NonDataDescriptor] = _NonDataDescriptor()
+
+
+class _DataReceiver:
+    _helper_entry: ClassVar[_DataDescriptor] = _DataDescriptor()
+
+
+class _RaisingNonDataReceiver:
+    _helper_entry: ClassVar[_RaisingNonDataDescriptor] = _RaisingNonDataDescriptor()
+
+
+class _RaisingDataReceiver:
+    _helper_entry: ClassVar[_RaisingDataDescriptor] = _RaisingDataDescriptor()
+
+
+class _ExactDescriptorReceiver:
+    _helper_entry: ClassVar[_ExactBindingDescriptor] = _ExactBindingDescriptor()
+
+
+class _DataDescriptorMeta(type):
+    _helper_entry: ClassVar[_DataDescriptor] = _DataDescriptor()
+
+
+class _MetaclassDataReceiver(metaclass=_DataDescriptorMeta):
+    _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
+
+
+class _CustomGetterReceiver:
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+    @override
+    def __getattribute__(self, name: str) -> Any:
+        if name == "_helper_entry":
+            _helper_record_lookup(name)
+            return types.MethodType(_helper_wrong_entry, self)
+        return object.__getattribute__(self, name)
+
+
+class _CustomGetterMeta(type):
+    @override
+    def __getattribute__(cls, name: str) -> Any:
+        if name == "_helper_entry":
+            _helper_record_lookup(name)
+            return types.MethodType(_helper_wrong_entry, cls)
+        return type.__getattribute__(cls, name)
+
+
+class _CustomMetaclassReceiver(metaclass=_CustomGetterMeta):
+    _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
+
+
+class _HookedClassmethod(classmethod):  # pyright: ignore[reportMissingTypeArgument] - not subscriptable at run time
+    @override
+    def __get__(self, instance: object, owner: type | None = None) -> Any:
+        _helper_record_lookup("_helper_entry")
+        return super().__get__(instance, owner)
+
+
+class _SubclassedClassmethodReceiver:
+    _helper_entry: ClassVar[_HookedClassmethod] = _HookedClassmethod(_helper_entry)
+
+
+class _DictionaryBase:
+    @override
+    def __getstate__(self) -> dict[str, object]:
+        return vars(_DictionaryBase)["__dict__"].__get__(self, type(self)).copy()
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        vars(_DictionaryBase)["__dict__"].__get__(self, type(self)).update(state)
+
+
+class _HiddenDictionaryReceiver(_DictionaryBase):
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+    @property
+    @override
+    def __dict__(self) -> dict[str, object]:  # pyright: ignore[reportIncompatibleVariableOverride] - the raising dictionary property is the input
+        _helper_record_lookup("__dict__")
+        raise RuntimeError("shadowing dictionary property invoked")
+
+
+class _OpaqueDictionaryReceiver:
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+    @property
+    @override
+    def __dict__(self) -> dict[str, object]:  # pyright: ignore[reportIncompatibleVariableOverride] - the raising dictionary property is the input
+        _helper_record_lookup("__dict__")
+        raise RuntimeError("inaccessible dictionary property invoked")
+
+    # Native pickle BUILD would ask this property's __dict__ for state. Keep that independent
+    # of the reducer's proof, which must conservatively reject the inaccessible storage.
+    @override
+    def __getstate__(self) -> dict[str, object]:
+        return {"_helper_entry": object.__getattribute__(self, "_helper_entry")}
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+
+
+class _RawMethodReceiver:
+    _helper_entry: ClassVar[Any]
+
+
+_RawMethodReceiver._helper_entry = types.MethodType(_helper_entry, _RawMethodReceiver)
+
+
+class _StaticBoundMethodReceiver:
+    _helper_entry: ClassVar[Any]
+
+
+_StaticBoundMethodReceiver._helper_entry = staticmethod(
+    types.MethodType(_helper_entry, _StaticBoundMethodReceiver)
+)
+
+
+class _WrongRawReceiver:
+    _helper_entry: ClassVar[types.MethodType] = types.MethodType(_helper_entry, _PythonReceiver())
+
+
+class _EqualCallable:
+    __name__: ClassVar[str] = "_helper_entry"
+
+    def __init__(self, result: str) -> None:
+        self.result: str = result
+
+    def __call__(self, owner: object) -> str:
+        return self.result
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return type(other) is _EqualCallable
+
+
+_EQUAL_WRAPPED = _EqualCallable("wrong")
+_EQUAL_SUPPLIED = _EqualCallable("original")
+
+
+class _EqualCallableReceiver:
+    _helper_entry: ClassVar[Any] = classmethod(_EQUAL_WRAPPED)
+
+
+class _NonDataMeta(type):
+    _helper_entry: ClassVar[_NonDataDescriptor] = _NonDataDescriptor()
+
+
+class _ClassBeforeMetaclassReceiver(metaclass=_NonDataMeta):
+    _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
+
+
+class _FunctionMeta(type):
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+
+class _MetaclassFunctionReceiver(metaclass=_FunctionMeta):
+    pass
+
+
+class _ClassmethodMeta(type):
+    _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
+
+
+class _MetaclassClassmethodReceiver(metaclass=_ClassmethodMeta):
+    pass
+
+
+class _NativeGetterAliasReceiver:
+    __getattribute__: ClassVar[Callable[[object, str], Any]] = object.__getattribute__
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+
+class _MissingNameReceiver:
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_helper_entry":
+            _helper_record_lookup(name)
+            raise RuntimeError("the present method must not reach __getattr__")
+        raise AttributeError(name)
+
+
+class _CollidingKeyReceiver:
+    _helper_entry: ClassVar[Any] = _helper_entry
+
+    @override
+    def __hash__(self) -> int:
+        return hash("_helper_entry")
+
+    @property
+    @override
+    def __eq__(self) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride] - property-valued equality is the input
+        _helper_record_lookup("__eq__")
+        raise RuntimeError("dictionary membership evaluated the key's equality property")
+
+
+class _RecordingTimestampMeta(type):
+    @override
+    def __getattribute__(cls, name: str) -> Any:
+        reads = _TIMESTAMP_READS.get()
+        if reads is not None:
+            reads.append(name)
+        return type.__getattribute__(cls, name)
+
+
+class _RecordingTimestamp(pandas.Timestamp, metaclass=_RecordingTimestampMeta):  # pyright: ignore[reportGeneralTypeIssues] - pandas stubs use ABCMeta; the runtime metaclass is type
+    pass
+
+
+@pytest.fixture
+def pivot_loky_pickler(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Match coordinator loky dispatch without acquiring an executor or starting a process.
+    monkeypatch.setattr(loky_reduction, "_LokyPickler", loky_reduction.get_loky_pickler())
+    monkeypatch.setattr(
+        loky_reduction, "_loky_pickler_name", loky_reduction.get_loky_pickler_name()
+    )
+    loky_reduction.set_loky_pickler(executor_core.__name__)
+
+
+def _helper_receiver_class(owner: Any) -> type:
+    return owner if isinstance(owner, type) else type(owner)
+
+
+def _helper_assert_reduction(method: types.MethodType, expected: Callable[..., object]) -> None:
+    constructor, arguments = executor_core._reduce_bound_method(method)
+    assert constructor is expected
+    assert len(arguments) == 2
+    if expected is types.MethodType:
+        assert arguments[0] is method.__func__
+        assert arguments[1] is method.__self__
+    else:
+        assert arguments[0] is method.__self__
+        assert arguments[1] == method.__name__
+
+
+def _helper_on_instance(
+    receiver_class: Callable[[], object], function: Callable[..., object] = _helper_entry
+) -> types.MethodType:
+    return types.MethodType(function, receiver_class())
+
+
+def _helper_on_class(
+    receiver: type, function: Callable[..., object] = _helper_entry
+) -> types.MethodType:
+    return types.MethodType(function, receiver)
+
+
+def _helper_shadowed_method(shadow: object) -> types.MethodType:
+    owner = _PythonReceiver()
+    vars(owner)["_helper_entry"] = shadow
+    return types.MethodType(_helper_entry, owner)
+
+
+def _helper_hidden_dictionary_method() -> types.MethodType:
+    owner = _HiddenDictionaryReceiver()
+    state = vars(_DictionaryBase)["__dict__"].__get__(owner, type(owner))
+    state["_helper_entry"] = "shadow"
+    return types.MethodType(_helper_entry, owner)
+
+
+def _helper_opaque_dictionary_method() -> types.MethodType:
+    owner = _OpaqueDictionaryReceiver()
+    object.__setattr__(owner, "_helper_entry", "shadow")
+    assert type.__dict__["__dictoffset__"].__get__(type(owner)) != 0
+    assert fingerprint.instance_descriptors(type(owner)).dict_descriptor is None
+    return types.MethodType(_helper_entry, owner)
+
+
+def _helper_colliding_key_method() -> types.MethodType:
+    owner = _CollidingKeyReceiver()
+    cast("dict[object, object]", vars(owner))[owner] = "opaque-key"
+    return types.MethodType(_helper_entry, owner)
+
+
+def _helper_equal_callable_method() -> types.MethodType:
+    assert _EQUAL_SUPPLIED is not _EQUAL_WRAPPED
+    assert _EQUAL_SUPPLIED == _EQUAL_WRAPPED
+    assert _EQUAL_SUPPLIED(None) == "original"
+    assert _EQUAL_WRAPPED(None) == "wrong"
+    return types.MethodType(_EQUAL_SUPPLIED, _EqualCallableReceiver)
+
+
+def _helper_recursive_method() -> types.MethodType:
+    owner = _RecursiveReceiver()
+    method = types.MethodType(_helper_entry, owner)
+    vars(owner)["_helper_entry"] = method
+    return method
+
+
+def _helper_slotted_state_method() -> types.MethodType:
+    owner = _SlottedStateReceiver()
+    method = types.MethodType(_helper_entry, owner)
+    owner._helper_entry = method
+    return method
+
+
+def _helper_namespace_state_method() -> types.MethodType:
+    owner = types.SimpleNamespace()
+    method = types.MethodType(_helper_entry, owner)
+    owner._helper_entry = method
+    owner.self = owner
+    return method
+
+
+def _helper_own_by_value_classmethod() -> types.MethodType:
+    class Project:
+        _helper_entry: ClassVar[classmethod[object, [], str]] = classmethod(_helper_entry)
+
+    return types.MethodType(_helper_entry, Project)
+
+
+def _helper_inherited_by_value_classmethod() -> types.MethodType:
+    class ProjectBase:
+        _helper_entry: ClassVar[classmethod[object, [], str]] = classmethod(_helper_entry)
+
+    class Project(ProjectBase):
+        pass
+
+    return types.MethodType(_helper_entry, Project)
+
+
+def _helper_by_value_class_shadow() -> types.MethodType:
+    class Project(_ClassReceiver):
+        _helper_entry: ClassVar[classmethod[object, [], str]] = classmethod(_helper_wrong_entry)
+
+    return types.MethodType(_helper_entry, Project)
+
+
+def _helper_inherited_referenced_instance_method() -> types.MethodType:
+    class Project(_PythonReceiver):
+        pass
+
+    return types.MethodType(_helper_entry, Project())
+
+
+def _helper_inherited_referenced_classmethod() -> types.MethodType:
+    class Project(_ClassReceiver):
+        pass
+
+    return types.MethodType(_helper_entry, Project)
+
+
+def _helper_timestamp_method(name: str, by_value: bool) -> types.MethodType:
+    if by_value:
+
+        class Stamp(pandas.Timestamp):
+            pass
+
+        return cast("types.MethodType", getattr(Stamp, name))
+    return cast("types.MethodType", getattr(pandas.Timestamp, name))
+
+
+def _helper_check_original(method: types.MethodType) -> None:
+    assert method() == "original"
+
+
+def _helper_check_identity(method: types.MethodType) -> None:
+    assert method() is method.__self__
+
+
+def _helper_check_now(method: types.MethodType) -> None:
+    result = method(tz="UTC")
+    assert isinstance(result, pandas.Timestamp)
+    assert result.utcoffset() == datetime.timedelta(0)
+
+
+def _helper_check_fromordinal(method: types.MethodType) -> None:
+    result = method(737791)
+    assert isinstance(result, pandas.Timestamp)
+    assert result.year == 2021
+
+
+# Stable ids keep each decision-table boundary independently selectable, including preservation
+# controls whose calls alone would not distinguish getattr from MethodType.
+_BINDING_CASES = [
+    pytest.param(
+        functools.partial(types.MethodType, _helper_identity, 0),
+        types.MethodType,
+        _helper_check_identity,
+        False,
+        id="B1-builtin-zero",
+    ),
+    pytest.param(
+        functools.partial(types.MethodType, _helper_identity, 1),
+        types.MethodType,
+        _helper_check_identity,
+        False,
+        id="B1-builtin-one",
+    ),
+    pytest.param(
+        functools.partial(types.MethodType, _helper_identity, 2),
+        types.MethodType,
+        _helper_check_identity,
+        False,
+        id="B1-builtin-two",
+    ),
+    pytest.param(
+        functools.partial(types.MethodType, _helper_identity, False),
+        types.MethodType,
+        _helper_check_identity,
+        False,
+        id="B1-builtin-false",
+    ),
+    pytest.param(
+        functools.partial(types.MethodType, _helper_identity, ""),
+        types.MethodType,
+        _helper_check_identity,
+        False,
+        id="B1-builtin-empty-string",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _DifferentInstanceReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B2-different-instance-function",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _DifferentClassReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B2-different-class-function",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _PythonReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B3-plain-function-bound-to-class",
+    ),
+    pytest.param(
+        functools.partial(_helper_shadowed_method, None),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B4-shadow-none",
+    ),
+    pytest.param(
+        functools.partial(_helper_shadowed_method, False),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B4-shadow-false",
+    ),
+    pytest.param(
+        functools.partial(_helper_shadowed_method, 0),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B4-shadow-zero",
+    ),
+    pytest.param(
+        functools.partial(_helper_shadowed_method, ""),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B4-shadow-empty-string",
+    ),
+    pytest.param(
+        functools.partial(_helper_shadowed_method, _helper_shadow),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B4-shadow-function",
+    ),
+    pytest.param(
+        functools.partial(
+            _helper_shadowed_method, types.MethodType(_helper_entry, _PythonReceiver())
+        ),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B4-shadow-other-receiver-method",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _PythonReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B13-referenced-python-instance",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _SlottedReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B13-dictionary-free-slotted-instance",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _ClassReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B13-referenced-python-classmethod",
+    ),
+    pytest.param(
+        functools.partial(_helper_timestamp_method, "now", False),
+        getattr,
+        _helper_check_now,
+        False,
+        id="B14-referenced-timestamp-now",
+    ),
+    pytest.param(
+        functools.partial(_helper_timestamp_method, "fromordinal", False),
+        getattr,
+        _helper_check_fromordinal,
+        False,
+        id="B14-referenced-timestamp-fromordinal",
+    ),
+    pytest.param(
+        functools.partial(_helper_timestamp_method, "now", True),
+        getattr,
+        _helper_check_now,
+        True,
+        id="B14-by-value-timestamp-now",
+    ),
+    pytest.param(
+        functools.partial(_helper_timestamp_method, "fromordinal", True),
+        getattr,
+        _helper_check_fromordinal,
+        True,
+        id="B14-by-value-timestamp-fromordinal",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _RawMethodReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B15-raw-bound-method",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _StaticBoundMethodReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B15-staticmethod-bound-method",
+    ),
+    pytest.param(
+        _helper_equal_callable_method,
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B16-equal-distinct-callables",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _WrongRawReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B16-raw-method-wrong-receiver",
+    ),
+    pytest.param(
+        _helper_own_by_value_classmethod,
+        types.MethodType,
+        _helper_check_original,
+        True,
+        id="B17-own-by-value-classmethod",
+    ),
+    pytest.param(
+        _helper_inherited_by_value_classmethod,
+        types.MethodType,
+        _helper_check_original,
+        True,
+        id="B17-inherited-by-value-definer",
+    ),
+    pytest.param(
+        _helper_by_value_class_shadow,
+        types.MethodType,
+        _helper_check_original,
+        True,
+        id="B17-by-value-class-shadow",
+    ),
+    pytest.param(
+        _helper_inherited_referenced_instance_method,
+        getattr,
+        _helper_check_original,
+        True,
+        id="B18-inherited-referenced-instance-method",
+    ),
+    pytest.param(
+        _helper_inherited_referenced_classmethod,
+        getattr,
+        _helper_check_original,
+        True,
+        id="B18-inherited-referenced-classmethod",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _ClassReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B19-classmethod-bound-to-instance",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _ClassBeforeMetaclassReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B20-class-before-nondata-metaclass",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _MetaclassFunctionReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B21-metaclass-only-function",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _MetaclassClassmethodReceiver),
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B21-metaclass-classmethod-wrong-owner",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _NativeGetterAliasReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B22-native-getter-alias",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _MissingNameReceiver),
+        getattr,
+        _helper_check_original,
+        False,
+        id="B22-present-method-with-getattr-hook",
+    ),
+    pytest.param(
+        _helper_colliding_key_method,
+        types.MethodType,
+        _helper_check_original,
+        False,
+        id="B23-colliding-receiver-key",
+    ),
+]
+
+
+@pytest.mark.parametrize(("make_method", "constructor", "check", "by_value"), _BINDING_CASES)
+def test_bound_method_reduction_preserves_binding(
+    make_method: Callable[[], types.MethodType],
+    constructor: Callable[..., object],
+    check: Callable[[types.MethodType], None],
+    by_value: bool,
+) -> None:
+    method = make_method()
+    assert type(method) is types.MethodType
+    assert executor_core._sent_by_value(_helper_receiver_class(method.__self__)) is by_value
+    check(method)
+
+    _helper_assert_reduction(method, constructor)
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+@pytest.mark.parametrize(("make_method", "constructor", "check", "by_value"), _BINDING_CASES)
+def test_loky_round_trip_preserves_bound_method_binding(
+    make_method: Callable[[], types.MethodType],
+    constructor: Callable[..., object],
+    check: Callable[[types.MethodType], None],
+    by_value: bool,
+) -> None:
+    method = make_method()
+    assert executor_core._sent_by_value(_helper_receiver_class(method.__self__)) is by_value
+    _helper_assert_reduction(method, constructor)
+
+    loaded_method, loaded_owner = pickle.loads(
+        loky_reduction.dumps((method, method.__self__), reducers=executor_core._JOB_REDUCERS)
+    )
+
+    assert type(loaded_method) is types.MethodType
+    assert loaded_method.__self__ is loaded_owner
+    check(loaded_method)
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+@pytest.mark.parametrize(
+    ("make_method", "self_aliases"),
+    [
+        pytest.param(_helper_recursive_method, (), id="B5-instance-dictionary"),
+        pytest.param(_helper_slotted_state_method, (), id="B5-instance-slot"),
+        pytest.param(
+            _helper_namespace_state_method, ("self",), id="B5-self-referential-simple-namespace"
+        ),
+    ],
+)
+def test_state_held_bound_method_round_trip_keeps_its_receiver(
+    make_method: Callable[[], types.MethodType],
+    self_aliases: tuple[str, ...],
+) -> None:
+    method = make_method()
+    _helper_assert_reduction(method, types.MethodType)
+
+    loaded_method, loaded_owner = pickle.loads(
+        loky_reduction.dumps((method, method.__self__), reducers=executor_core._JOB_REDUCERS)
+    )
+
+    assert type(loaded_method) is types.MethodType
+    assert loaded_method.__self__ is loaded_owner
+    assert loaded_owner._helper_entry is loaded_method
+    assert loaded_method.__func__ is _helper_entry
+    assert loaded_method() == "original"
+    for name in self_aliases:
+        assert getattr(loaded_owner, name) is loaded_owner
+
+
+_LOOKUP_CASES = [
+    pytest.param(
+        functools.partial(_helper_on_instance, _PropertyReceiver), id="B6-property-raises"
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _CountingPropertyReceiver), id="B6-property-counts"
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _RaisingDataReceiver), id="B6-data-descriptor-raises"
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _RaisingNonDataReceiver),
+        id="B6-nondata-descriptor-raises",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _DataReceiver), id="B6-data-descriptor-counts"
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _NonDataReceiver), id="B6-nondata-descriptor-counts"
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _ExactDescriptorReceiver),
+        id="B7-descriptor-would-return-exact-method",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _MetaclassDataReceiver),
+        id="B8-metaclass-data-descriptor",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _CustomGetterReceiver), id="B9-instance-getattribute"
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _CustomMetaclassReceiver),
+        id="B9-metaclass-getattribute",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _SubclassedClassmethodReceiver),
+        id="B10-classmethod-subclass",
+    ),
+    pytest.param(_helper_hidden_dictionary_method, id="B11-hidden-native-dictionary"),
+    pytest.param(_helper_opaque_dictionary_method, id="B12-inaccessible-dictionary-storage"),
+    pytest.param(_helper_colliding_key_method, id="B23-colliding-key-equality-property"),
+]
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+@pytest.mark.parametrize("make_method", _LOOKUP_CASES)
+def test_bound_method_selection_runs_no_receiver_lookup(
+    make_method: Callable[[], types.MethodType],
+) -> None:
+    method = make_method()
+    assert not executor_core._sent_by_value(_helper_receiver_class(method.__self__))
+    reads = list[str]()
+    token = _LOOKUP_READS.set(reads)
+    try:
+        _helper_assert_reduction(method, types.MethodType)
+        assert reads == [], "selection must not invoke candidate lookup or dictionary properties"
+
+        loaded_method, loaded_owner = pickle.loads(
+            loky_reduction.dumps((method, method.__self__), reducers=executor_core._JOB_REDUCERS)
+        )
+
+        assert type(loaded_method) is types.MethodType
+        assert loaded_method.__self__ is loaded_owner
+        assert loaded_method.__func__ is _helper_entry
+        assert loaded_method() == "original"
+        assert reads == [], "serialization and reconstruction must also bypass candidate getters"
+    finally:
+        _LOOKUP_READS.reset(token)
+
+
+def _helper_pair_payload(method: types.MethodType) -> object:
+    return method, method.__self__
+
+
+def _helper_receiver_payload(method: types.MethodType) -> object:
+    return method.__self__
+
+
+def _helper_loaded_pair(value: Any) -> tuple[types.MethodType, object]:
+    return value
+
+
+def _helper_loaded_state_method(value: Any) -> tuple[types.MethodType, object]:
+    return vars(value)["_helper_entry"], value
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+@pytest.mark.parametrize(
+    ("make_method", "make_payload", "read_loaded"),
+    [
+        pytest.param(
+            functools.partial(_helper_shadowed_method, "shadow"),
+            _helper_pair_payload,
+            _helper_loaded_pair,
+            id="instance-dictionary-shadow",
+        ),
+        pytest.param(
+            functools.partial(_helper_on_instance, _CustomGetterReceiver),
+            _helper_pair_payload,
+            _helper_loaded_pair,
+            id="custom-getattribute",
+        ),
+        pytest.param(
+            functools.partial(_helper_on_instance, _ClassReceiver),
+            _helper_pair_payload,
+            _helper_loaded_pair,
+            id="classmethod-bound-to-instance",
+        ),
+        pytest.param(
+            functools.partial(_helper_on_class, _PythonReceiver),
+            _helper_pair_payload,
+            _helper_loaded_pair,
+            id="plain-function-bound-to-class",
+        ),
+        pytest.param(
+            functools.partial(_helper_on_class, _MetaclassDataReceiver),
+            _helper_pair_payload,
+            _helper_loaded_pair,
+            id="metaclass-data-descriptor",
+        ),
+        pytest.param(
+            _helper_recursive_method,
+            _helper_receiver_payload,
+            _helper_loaded_state_method,
+            id="recursive-instance-state",
+        ),
+    ],
+)
+def test_uncertain_binding_keeps_the_original_function_and_receiver(
+    make_method: Callable[[], types.MethodType],
+    make_payload: Callable[[types.MethodType], object],
+    read_loaded: Callable[[object], tuple[types.MethodType, object]],
+) -> None:
+    method = make_method()
+    owner_class = _helper_receiver_class(method.__self__)
+    assert not executor_core._sent_by_value(owner_class), "all six Row 6 classes are referenced"
+    reads = list[str]()
+    token = _LOOKUP_READS.set(reads)
+    try:
+        _helper_assert_reduction(method, types.MethodType)
+        assert reads == [], "selection must not execute candidate-lookup code"
+
+        loaded = pickle.loads(
+            loky_reduction.dumps(make_payload(method), reducers=executor_core._JOB_REDUCERS)
+        )
+        loaded_method, loaded_owner = read_loaded(loaded)
+
+        assert type(loaded_method) is types.MethodType
+        assert loaded_method.__self__ is loaded_owner
+        assert loaded_method.__func__ is _helper_entry
+        assert loaded_method() == "original"
+        assert reads == []
+    finally:
+        _LOOKUP_READS.reset(token)
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+def test_by_value_receiver_shadow_keeps_the_original_bound_method() -> None:
+    class ProjectList(collections.UserList[int]):
+        pass
+
+    receiver = ProjectList([1, 2, 3])
+    vars(receiver)["__len__"] = _helper_shadow
+    method = types.MethodType(
+        cast("Callable[[collections.UserList[int]], int]", collections.UserList.__len__), receiver
+    )
+    assert executor_core._sent_by_value(type(receiver))
+    definer = next(cls for cls in type(receiver).__mro__ if "__len__" in vars(cls))
+    assert definer is collections.UserList
+    assert not executor_core._sent_by_value(definer)
+    _helper_assert_reduction(method, types.MethodType)
+
+    loaded_method, loaded_receiver = pickle.loads(
+        loky_reduction.dumps((method, receiver), reducers=executor_core._JOB_REDUCERS)
+    )
+
+    assert type(loaded_method) is types.MethodType
+    assert loaded_method.__self__ is loaded_receiver
+    assert loaded_method.__func__ is collections.UserList.__len__
+    assert loaded_receiver.data == [1, 2, 3]
+    assert loaded_method() == 3
+    assert loaded_receiver.__len__() == 99, "the shadow must survive as receiver state"
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+def test_unprovable_cython_binding_is_refused_by_the_coordinator() -> None:
+    owner = _RecordingTimestamp
+    method = cast("types.MethodType", owner.fromordinal)
+    assert type(method) is types.MethodType
+    assert not executor_core._sent_by_value(owner)
+
+    # This is the coordinator's synchronous producer call, not a mocked refusal or a worker.
+    with pytest.raises(exceptions.UnsendableValueError, match="fromordinal"):
+        loky_reduction.dumps(method, reducers=executor_core._JOB_REDUCERS)
+
+    reads = list[str]()
+    token = _TIMESTAMP_READS.set(reads)
+    try:
+        assert not executor_core._sent_by_value(owner)
+        classifier_reads = reads.copy()
+        reads.clear()
+
+        _helper_assert_reduction(method, types.MethodType)
+
+        assert reads == classifier_reads, "reduction may add no reads beyond _sent_by_value alone"
+    finally:
+        _TIMESTAMP_READS.reset(token)
+
+
+_INNER_PROJECT = """\
+import types
+from collections.abc import Callable
+
+
+def identity(owner: types.SimpleNamespace) -> int:
+    return owner.value + 10
+
+
+def make() -> Callable:
+    receiver = types.SimpleNamespace(value=1)
+    held = types.MethodType(identity, receiver)
+
+    def call() -> tuple:
+        return held(), held, receiver
+
+    return call
+
+
+class Holder:
+    receiver = types.SimpleNamespace(value=1)
+    held = types.MethodType(identity, receiver)
+
+    @classmethod
+    def call(cls) -> tuple:
+        return cls.held(), cls.held, cls.receiver
+"""
+
+
+def _helper_inner_closure(module: types.ModuleType) -> Any:
+    return module.make()
+
+
+def _helper_inner_class(module: types.ModuleType) -> Any:
+    return module.Holder
+
+
+def _helper_invoke_closure(value: Any) -> tuple[int, types.MethodType, object]:
+    return value()
+
+
+def _helper_invoke_class(value: Any) -> tuple[int, types.MethodType, object]:
+    return value.call()
+
+
+@pytest.mark.parametrize(
+    ("make_payload", "invoke"),
+    [
+        pytest.param(_helper_inner_closure, _helper_invoke_closure, id="function-closure"),
+        pytest.param(_helper_inner_class, _helper_invoke_class, id="project-class"),
+    ],
+)
+def test_inner_job_pickler_preserves_a_held_bound_method(
+    tmp_path: pathlib.Path,
+    make_payload: Callable[[types.ModuleType], Any],
+    invoke: Callable[[Any], tuple[int, types.MethodType, object]],
+) -> None:
+    module = helpers.project_module(tmp_path, _INNER_PROJECT, name="bound_method_inner_project")
+    payload = make_payload(module)
+    assert executor_core._sent_by_value(payload)
+    sender = multiprocessing.reduction.ForkingPickler(io.BytesIO(), pickle.HIGHEST_PROTOCOL)
+
+    data = executor_core._dumps_by_value(payload, sender.dispatch_table, queue_first=False)
+    loaded = executor_core._load_by_value(data)
+    result, loaded_method, loaded_receiver = invoke(loaded)
+
+    assert result == 11
+    assert type(loaded_method) is types.MethodType
+    assert loaded_method.__self__ is loaded_receiver
+    assert loaded_method() == 11
+
+
+# Reused verbatim by the installed, noneditable c-cli probe. Keep default fingerprinting:
+#   pivot repro --json
+#   pivot run --json demo/compute
+_AD_HOC_FACTORIES_PIPELINE = """\
+import dataclasses
+import json
+import os
+import pathlib
+import types
+
+from pivot import Pipeline, stage
+
+
+COORDINATOR_PID = os.getpid()
+
+
+def _ident(owner: int) -> int:
+    return owner
+
+
+@dataclasses.dataclass
+class First:
+    value: int = dataclasses.field(default_factory=types.MethodType(_ident, 1))
+
+
+@dataclasses.dataclass
+class Second:
+    value: int = dataclasses.field(default_factory=types.MethodType(_ident, 2))
+
+
+@stage
+def compute() -> str:
+    pathlib.Path("worker.json").write_text(json.dumps({
+        "stage_pid": os.getpid(), "coordinator_pid": COORDINATOR_PID,
+    }))
+    return f"{First().value},{Second().value}"
+
+
+with Pipeline("demo") as pipeline:
+    compute()
+"""
+
+
+def _helper_assert_one_stage_ran(proc: subprocess.CompletedProcess[str], stage: str) -> None:
+    output = helpers.ok(proc)
+    assert helpers.stage_statuses(proc.stdout) == {stage: "ran"}, output
+    events = helpers.jsonl_events(proc.stdout)
+    completed = [event for event in events if event["type"] == "stage_complete"]
+    assert len(completed) == 1, output
+    assert completed[0]["stage"] == stage, output
+    assert completed[0]["status"] == "ran", output
+    summaries = [event for event in events if event["type"] == "execution_result"]
+    assert len(summaries) == 1, output
+    summary = summaries[0]
+    assert (summary["ran"], summary["skipped"], summary["failed"]) == (1, 0, 0), output
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param(("repro", "--json"), id="repro"),
+        pytest.param(("run", "--json", "demo/compute"), id="run"),
+    ],
+)
+def test_ad_hoc_bound_factories_run_in_the_worker(
+    tmp_path: pathlib.Path, tmp_path_factory: pytest.TempPathFactory, arguments: tuple[str, ...]
+) -> None:
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_AD_HOC_FACTORIES_PIPELINE)
+    temporary = tmp_path_factory.mktemp("bm")
+
+    plain = helpers.run_cli(
+        root, home, sys.executable, "-c", "import pipeline; print(pipeline.compute())"
+    )
+    helpers.ok(plain)
+    assert plain.stdout == "1,2\n", plain.stdout + plain.stderr
+    (root / "worker.json").unlink()
+
+    proc = helpers.run_pivot(
+        root, home, *arguments, extra_env={"TMPDIR": str(temporary)}, timeout=300
+    )
+
+    _helper_assert_one_stage_ran(proc, "demo/compute")
+    assert (root / "data" / "demo" / "compute.txt").read_text() == "1,2"
+    where = json.loads((root / "worker.json").read_text())
+    assert where["stage_pid"] != where["coordinator_pid"], where
+    assert where["stage_pid"] != os.getpid(), where
+
+
+_HELD_HELPER_A = """\
+import multiprocessing
+import os
+import types
+from collections.abc import Callable
+
+
+def identity(owner: int) -> tuple[int, int, str]:
+    return owner + 10, os.getpid(), multiprocessing.get_start_method()
+
+
+def make() -> Callable[[], tuple[int, int, str]]:
+    held = types.MethodType(identity, 1)
+
+    def call() -> tuple[int, int, str]:
+        return held()
+
+    return call
+"""
+_HELD_HELPER_B = _HELD_HELPER_A.replace("owner + 10", "owner + 200")
+
+# Only this temporal transport fixture opts out of the separate captured-value policy:
+#   PIVOT_UNSAFE_FINGERPRINTING=1 pivot repro --json
+#   PIVOT_UNSAFE_FINGERPRINTING=1 pivot run --json demo/held_code
+_SPAWN_PIPELINE = """\
+import concurrent.futures
+import json
+import multiprocessing
+import os
+import pathlib
+
+from pivot import Pipeline, stage
+
+from held_helper import identity, make
+
+
+@stage
+def held_code() -> str:
+    # Build the binding inside the stage, before the edit, so the child uses _JobPickler.
+    held = make()
+    path = pathlib.Path("held_helper.py")
+    edited = __EDITED_SOURCE__
+    path.write_text(edited)
+    published = path.read_text()
+    assert published == edited
+    assert "return owner + 200," in published
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        value, child_pid, start_method = pool.submit(held).result(timeout=60)
+    return json.dumps({
+        "value": value,
+        "child_pid": child_pid,
+        "stage_pid": os.getpid(),
+        "start_method": start_method,
+    })
+
+
+with Pipeline("demo") as pipeline:
+    held_code()
+""".replace("__EDITED_SOURCE__", repr(_HELD_HELPER_B))
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param(("repro", "--json"), id="repro"),
+        pytest.param(("run", "--json", "demo/held_code"), id="run"),
+    ],
+)
+def test_spawn_pool_keeps_a_held_bound_function_until_a_fresh_run(
+    tmp_path: pathlib.Path, tmp_path_factory: pytest.TempPathFactory, arguments: tuple[str, ...]
+) -> None:
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(_SPAWN_PIPELINE)
+    (root / "held_helper.py").write_text(_HELD_HELPER_A)
+    temporary = tmp_path_factory.mktemp("bm")
+    environment = {"PIVOT_UNSAFE_FINGERPRINTING": "1", "TMPDIR": str(temporary)}
+
+    first_proc = helpers.run_pivot(root, home, *arguments, extra_env=environment, timeout=300)
+
+    _helper_assert_one_stage_ran(first_proc, "demo/held_code")
+    first = json.loads((root / "data" / "demo" / "held_code.txt").read_text())
+    assert first["value"] == 11, first
+    assert first["child_pid"] != first["stage_pid"], first
+    assert first["start_method"] == "spawn", first
+    assert (root / "held_helper.py").read_text() == _HELD_HELPER_B
+
+    second_proc = helpers.run_pivot(root, home, *arguments, extra_env=environment, timeout=300)
+
+    _helper_assert_one_stage_ran(second_proc, "demo/held_code")
+    second = json.loads((root / "data" / "demo" / "held_code.txt").read_text())
+    assert second["value"] == 201, second
+    assert second["child_pid"] != second["stage_pid"], second
+    assert second["start_method"] == "spawn", second
+    assert second["stage_pid"] != first["stage_pid"], (first, second)
+    assert (root / "held_helper.py").read_text() == _HELD_HELPER_B
