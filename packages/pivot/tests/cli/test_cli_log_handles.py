@@ -6009,9 +6009,11 @@ def test_failed_write_before_an_interrupt_in_drain_is_reported_and_the_interrupt
     assert pipe_result.stderr == _INTERRUPT_AFTER_A_FAILED_WRITE_PIPE.encode(), pipe_result
 
 
-# Three orders of ordinary failure and interrupt, while the handler's real destination remains
+# Four orders of ordinary failure and interrupt, while the handler's real destination remains
 # open and sys.stderr is changed to a genuinely closed reporting stream. A third queued record
-# proves drain completion after the failures; the resumed case also fails its final flush.
+# proves drain completion after the failures; the resumed case also fails its final flush. In
+# the between-write case W1's retained failure is reported as the interrupt escapes drain's loop,
+# and the resumed drain then writes W2 and W3.
 _FAILED_REPORT_DURING_INTERRUPT = (
     _WATCHDOG
     + r"""
@@ -6075,7 +6077,7 @@ class OpenDestination:
             return written
         if TERMINAL and text == 'E:W1\n':
             w1_finished.set()
-            if ORDER == 'failure-before-interrupt':
+            if ORDER in ('failure-before-interrupt', 'failure-before-between-write-interrupt'):
                 sys.stderr = closed_reporter
                 raise OSError('first write failed')
             if ORDER == 'failure-after-interrupt':
@@ -6086,7 +6088,8 @@ class OpenDestination:
             if ORDER == 'failure-before-interrupt':
                 injected.append(True)
                 raise INTERRUPT
-            raise OSError('second write failed')
+            if ORDER in ('failure-after-interrupt', 'failure-in-resumed-drain'):
+                raise OSError('second write failed')
         return self.target.write(text)
 
     def flush(self):
@@ -6095,7 +6098,7 @@ class OpenDestination:
             if flushes[0] == 3 and not queued.is_set():
                 queued.set()
                 assert release_p.wait(60), 'producer never released'
-                if ORDER == 'failure-in-resumed-drain':
+                if ORDER in ('failure-in-resumed-drain', 'failure-before-between-write-interrupt'):
                     sys.settrace(_trace_between_writes)
             elif ORDER == 'failure-in-resumed-drain' and injected and not self.failed_flush:
                 self.failed_flush = True
@@ -6187,6 +6190,12 @@ _FAILED_REPORT_PIPE = f"A\nE:W1\nE:W2\nE:W3\np_errors: []\nhandleError: []\nrepo
         pytest.param(
             "failure-in-resumed-drain", "A\nE:W1\nE:W3\n", 2, id="failure-in-resumed-drain"
         ),
+        pytest.param(
+            "failure-before-between-write-interrupt",
+            "A\nE:W2\nE:W3\n",
+            1,
+            id="failure-before-between-write-interrupt",
+        ),
     ),
 )
 @pytest.mark.parametrize(
@@ -6204,10 +6213,12 @@ def test_interrupt_in_drain_survives_a_failed_error_report(
     kind: str,
     exception_name: str,
 ) -> None:
-    """A closed stderr cannot replace the same pending interrupt in any of the three error
+    """A closed stderr cannot replace the same pending interrupt in any of the four error
     orders. Actual queued writes and the resumed flush fail against an otherwise open handler
-    destination; later writes, stream restoration and console takeover still finish. A pipe
-    collects nothing and raises nothing. Owner: ``_Writes.drain`` and ``_report_failed_write``."""
+    destination; a failure retained before an interrupt between writes is reported as that
+    interrupt escapes the loop. Later writes, stream restoration and console takeover still
+    finish. A pipe collects nothing and raises nothing. Owner: ``_Writes.drain`` and
+    ``_report_failed_write``."""
     probe = terminal_probe_driver
     source = f"ORDER = {order!r}\nKIND = {kind!r}\n" + _FAILED_REPORT_DURING_INTERRUPT
     root = probe_helpers.pipeline_project(probe, "own-handle-failed-report", source)

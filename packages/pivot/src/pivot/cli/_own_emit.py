@@ -309,7 +309,7 @@ def _collected_text(parts: list[str]) -> str:
     return display.escape_control(body) + text[len(body) :]
 
 
-def _report_failed_write(error: BaseException, *, pending: BaseException | None = None) -> None:
+def _report_failed_write(error: BaseException, *, pending: BaseException | None) -> None:
     """Report as Python 3.13's Handler.handleError does, escaping outside traceback text.
 
     Give up on OSError from stderr, or any Exception while an interrupt is pending, so a
