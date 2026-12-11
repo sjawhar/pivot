@@ -22,13 +22,13 @@ logger = logging.getLogger(__name__)
 
 CACHE_VERSION = "v1"
 
-# The shell whose completion request is being answered (``completing_for``); None outside one,
+# The shell whose completion request is being answered (``_completing_for``); None outside one,
 # as when a test calls a completion callback itself.
 _shell = contextvars.ContextVar[str | None]("completion_shell", default=None)
 
 
 @contextlib.contextmanager
-def completing_for(shell: str) -> Generator[None]:
+def _completing_for(shell: str) -> Generator[None]:
     """Answer a completion request from ``shell`` for the block."""
     token = _shell.set(shell)
     try:
@@ -37,7 +37,7 @@ def completing_for(shell: str) -> Generator[None]:
         _shell.reset(token)
 
 
-def allow_completion_value(value: str, shell: str | None) -> bool:
+def _allow_completion_value(value: str, shell: str | None) -> bool:
     """Whether ``value`` can go to ``shell``'s completion script as one candidate.
 
     Every shell's script reads one record per line, so a value holding LF would end its record
@@ -54,7 +54,7 @@ def allow_completion_value(value: str, shell: str | None) -> bool:
 def _completable(values: list[str]) -> list[str]:
     """``values`` that the shell being answered can take as candidates, in order."""
     shell = _shell.get()
-    return [value for value in values if allow_completion_value(value, shell)]
+    return [value for value in values if _allow_completion_value(value, shell)]
 
 
 def complete_config_keys(
@@ -69,7 +69,7 @@ def complete_config_keys(
         return [
             shell_completion.CompletionItem(k, help=desc)
             for k, desc in keys.items()
-            if k.startswith(incomplete) and allow_completion_value(k, shell)
+            if k.startswith(incomplete) and _allow_completion_value(k, shell)
         ]
     except Exception:
         logger.debug("Config key completion failed", exc_info=True)
@@ -211,7 +211,7 @@ def _detect_config_file(root: pathlib.Path) -> tuple[str, float] | None:
 def _get_stages_from_cache(root: pathlib.Path) -> list[str] | None:
     """Read stage names from cache if fresh.
 
-    Returns the stage names the shell being answered can take (``allow_completion_value``) if
+    Returns the stage names the shell being answered can take (``_allow_completion_value``) if
     the cache exists and is valid, None otherwise.
     Cache is valid when version matches and config file mtime unchanged.
     """
@@ -354,7 +354,7 @@ def answer_instruction(
     """Answer ``shell``'s completion ``instruction`` as Click does; return the exit status.
 
     A candidate is argument data the shell inserts, not a line of display: one the shell's
-    script cannot read as one candidate is left out (``allow_completion_value``), custom and
+    script cannot read as one candidate is left out (``_allow_completion_value``), custom and
     built-in completions alike, and every other is written as its exact UTF-8 bytes, since
     Click 8.3's text writer strips ANSI sequences from text sent to a pipe. The script the
     ``source`` instruction writes goes out as bytes too, keeping the program name's exact bytes.
@@ -368,12 +368,12 @@ def answer_instruction(
         return 0
     if instruction != "complete":
         return 1
-    with completing_for(shell):
+    with _completing_for(shell):
         args, incomplete = comp.get_completion_args()
         out = [
             comp.format_completion(item)
             for item in comp.get_completions(args, incomplete)
-            if allow_completion_value(str(item.value), shell)
+            if _allow_completion_value(str(item.value), shell)
         ]
     click.echo("\n".join(out).encode())
     return 0
