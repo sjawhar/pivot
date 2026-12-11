@@ -139,7 +139,8 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # `str`s and the count of all of them, none included), which a hit lists again, so an entry
 # written before a function gained or lost a default misses, also inside one
 # `fingerprint_pass()`. The version keys each cached AST hash too, so each is computed once more.
-_CACHE_SCHEMA_VERSION = 47
+# Version 48 records all shared-key `values:`; only name-resolving objects use persistent AST rows.
+_CACHE_SCHEMA_VERSION = 48
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -7244,6 +7245,53 @@ def _resolves_by_name(cls: type[Any]) -> bool:
     return found is cls
 
 
+def _resolves_to(obj: object) -> bool:
+    """Whether `obj`'s qualified name holds it, directly or through builtin wrapper links,
+    without running descriptors or attribute hooks of user objects."""
+    if issubclass(type(obj), type):
+        module_name = _class_module(cast("type", obj))
+        qualname: object = _class_qualname(cast("type", obj))
+    elif type(obj) is types.FunctionType:
+        module_name = types.FunctionType.__dict__["__module__"].__get__(obj)
+        qualname = types.FunctionType.__dict__["__qualname__"].__get__(obj)
+    elif type(obj) is _LRU_CACHE_TYPE:
+        attributes = cast("dict[str, Any]", _LRU_CACHE_TYPE.__dict__["__dict__"].__get__(obj))
+        module_name = _dict_get(attributes, "__module__")
+        qualname = _dict_get(attributes, "__qualname__")
+    else:
+        return False
+    if type(module_name) is not str or type(qualname) is not str:
+        return False
+    module = sys.modules.get(module_name)
+    if not issubclass(type(module), types.ModuleType):
+        return False
+    found: Any = module
+    for part in qualname.split("."):
+        if issubclass(type(found), types.ModuleType):
+            found = _module_namespace(found).get(part)
+        elif issubclass(type(found), type):
+            found = _class_namespace(found).get(part)
+        else:
+            return False
+
+    seen = set[int]()
+    while found is not obj:
+        if id(found) in seen:
+            return False
+        seen.add(id(found))
+        found_type = cast("type[Any]", type(found))
+        if found_type is types.FunctionType or found_type is _LRU_CACHE_TYPE:
+            attributes = cast(
+                "dict[str, Any]", _class_namespace(found_type)["__dict__"].__get__(found)
+            )
+            found = _dict_get(attributes, "__wrapped__")
+        elif found_type is classmethod or found_type is staticmethod:
+            found = _class_namespace(found_type)["__func__"].__get__(found)
+        else:
+            return False
+    return True
+
+
 # Namespace entries a class's identity leaves out (`_class_identity`): the noise every class has,
 # what the compiler writes for its statement, and the signature pydantic writes for a model.
 _IDENTITY_NOISE = frozenset(
@@ -7657,13 +7705,17 @@ def _should_skip_persistent_cache(func: Callable[..., Any]) -> bool:
     - Wrapped functions: has `__wrapped__` → source file mismatch risk
     - A class with no source of its own (`_has_no_source`): its hash reads values that may
       come from other files, and two such classes can share a module and a name
+    - An object its qualified name no longer resolves to: two objects of one name would share
+      a row. Lambdas keep their rows because their cache names include line and column.
     """
     qualname = getattr(func, "__qualname__", "")
     if "<locals>" in qualname:
         return True
     if _has_no_source(func):
         return True
-    return hasattr(func, "__wrapped__")
+    if hasattr(func, "__wrapped__"):
+        return True
+    return "<lambda>" not in qualname and not _resolves_to(func)
 
 
 def _has_no_source(obj: Any) -> bool:
