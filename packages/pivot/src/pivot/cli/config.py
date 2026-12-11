@@ -165,10 +165,6 @@ def _empty_copy(
     originals: dict[int, tuple[Any, Any]],
     pending: list[tuple[Any, Any]],
 ) -> Any:
-    """The copy ``_keys_as_text`` makes of ``value``: a mapping or list already met gets its copy
-    from ``copies``; one met first gets an empty mapping or list, recorded in ``copies``,
-    ``lines`` and ``originals`` and put on ``pending`` with its original for the walk to fill;
-    any other value is its own copy."""
     if not isinstance(value, (dict, list)):
         return value
     original = cast("dict[object, Any] | list[Any]", value)
@@ -292,9 +288,6 @@ def _redact_remotes(value: Any, *, raw_listing: bool) -> Any:
 
 
 def _listing_expands(key: object, value: object) -> bool:
-    """Whether a listing expands ``value``, the value of ``key``, into an entry for each key it
-    holds: a mapping, except under a key whose text (``config_files.key_text``) is ``remotes``,
-    which stays one value at any depth."""
     return isinstance(value, dict) and config_files.key_text(key) != "remotes"
 
 

@@ -25,7 +25,6 @@ _Z_KEY1 = f"ordereddict({{'z': 0, {_KEY1}: 1}})"
 
 
 def _helper_doubling_keys(prefix: str, levels: int) -> str:
-    """The spec's mapping-key chain, with distinct anchor names for separate chains."""
     return f"{prefix}0: &{prefix}0 {{flag: true}}\n" + "".join(
         f"{prefix}{level}: &{prefix}{level} "
         + f"{{? *{prefix}{level - 1} : 1, ? {{z: 0, ? *{prefix}{level - 1} : 1}} : 2}}\n"
@@ -34,7 +33,6 @@ def _helper_doubling_keys(prefix: str, levels: int) -> str:
 
 
 def _helper_key_rows(levels: int) -> list[tuple[str, str]]:
-    """The unchanged small keys and the abbreviated doubled keys of the spec's chain."""
     return [
         ("k0.flag", "True"),
         (f"k1.{_KEY0}", "1"),
@@ -50,7 +48,6 @@ def _helper_key_rows(levels: int) -> list[tuple[str, str]]:
 
 
 def _helper_key_document(levels: int) -> dict[str, object]:
-    """Each doubled key keeps a separate JSON entry, without changing either small key."""
     return {
         "k0": {"flag": True},
         "k1": {_KEY0: 1, _Z_KEY0: 2},
@@ -111,7 +108,6 @@ _KEY_DOCUMENT_14 = _helper_key_document(14) | {"resources": {"(a mapping)": 7, "
 def test_scoped_reads_show_doubled_keys_in_place_without_losing_collisions(
     tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
 ) -> None:
-    """Row 1: only doubled keys abbreviate, not the resource mapping that holds them."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _KEYS_14})
 
     proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
@@ -328,7 +324,6 @@ _DUPLICATE_WORDS = "duplicate key (a mapping) at lines 31 and 62\n"
 def test_equal_doubled_keys_from_separate_chains_are_still_duplicates_within_ten_seconds(
     tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
 ) -> None:
-    """Row 3: bounded comparison cannot turn two equal, separately built keys into two entries."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _DUPLICATE_KEYS_30})
 
     proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
@@ -344,7 +339,6 @@ def test_equal_doubled_keys_from_separate_chains_are_still_duplicates_within_ten
 def test_import_refuses_equal_doubled_keys_from_separate_chains_within_ten_seconds(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Row 3: import also refuses duplicates while reading the source repository's config."""
     root, home = helpers.git_project(tmp_path)
     source_parent = tmp_path / "source"
     source_parent.mkdir()
@@ -382,7 +376,6 @@ _UNEQUAL_COLLIDING_KEYS_30 = (
 def test_unequal_same_hash_doubled_keys_both_insert_within_ten_seconds(
     tmp_path: pathlib.Path, scope: str
 ) -> None:
-    """Row 3's insertion edge: unequal colliding keys survive both comparisons in file order."""
     root, home, paths = helpers.git_project_with_config(
         tmp_path, {scope: _UNEQUAL_COLLIDING_KEYS_30}
     )
@@ -430,8 +423,6 @@ _FULL_KEYS_SHARING_ONE_MAPPING = _helper_full_keys_sharing_one_mapping(20, 50)
 def test_merged_refusal_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
     tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
 ) -> None:
-    """A refused value holds a mapping more than once through keys that show in full, not in
-    key form: the refusal shows it as `a list`, as at the base, not each key's whole text."""
     root, home, paths = helpers.git_project_with_config(
         tmp_path, {scope: _FULL_KEYS_SHARING_ONE_MAPPING}
     )
@@ -555,7 +546,6 @@ def test_scoped_listing_shows_doubled_values_by_kind_within_ten_seconds(
     format_args: tuple[str, ...],
     stdout: str,
 ) -> None:
-    """Rows 4 and 4b: the whole doubled value abbreviates before flattening or JSON encoding."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
     proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
@@ -593,7 +583,6 @@ def test_scoped_listing_shows_doubled_values_by_kind_within_ten_seconds(
 def test_get_shows_a_doubled_cache_dir_by_kind_within_ten_seconds(
     tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
 ) -> None:
-    """Row 4c and merged get: both value renderers abbreviate the stored doubled list."""
     raw_config = config_file_cases.DOUBLING_CHAIN_AT_CACHE_DIR
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
@@ -629,7 +618,6 @@ _REMOTE_DOCUMENT_30 = _helper_key_document(30) | {
 def test_scoped_listing_masks_a_doubled_remote_key_without_expanding_it(
     tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...], stdout: str
 ) -> None:
-    """Row 5: a remote key keeps its position-numbered mask, not the ordinary key placeholder."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _REMOTE_KEY_30})
 
     proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
@@ -642,7 +630,6 @@ def test_scoped_listing_masks_a_doubled_remote_key_without_expanding_it(
 def test_remote_list_keeps_the_base_refusal_type_for_a_doubled_remote_key(
     tmp_path: pathlib.Path, scope: str
 ) -> None:
-    """Row 5: the model still refuses the real CommentedKeyMap, without rendering its contents."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _REMOTE_KEY_30})
 
     proc = _helper_timed_read(root, home, ("remote", "list"))
@@ -748,7 +735,6 @@ def test_small_non_doubled_controls_keep_existing_command_bytes(
     cache_text: str,
     refusal: str,
 ) -> None:
-    """Row 6: ordinary keys and values retain their text in every Design-table command."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     resource_json = json.dumps(
         {"key": "resources", "value": document["resources"], "source": scope}
@@ -1015,10 +1001,6 @@ _SINGLE_LISTS_IN_PAIRS = (
 def test_scoped_reads_show_a_doubled_chain_only_pairs_define_by_kind_at_any_depth(
     tmp_path: pathlib.Path, scope: str, raw_config: bytes, command: tuple[str, ...], stdout: str
 ) -> None:
-    """Decision 5 at any depth: the scoped read first meets the chain through the alias outside
-    `p` and walks its 1,000 levels without passing Python's recursion limit, so each displayed
-    value that holds a list or mapping twice, `p` included, shows by its kind, never its text or
-    `cannot build the value`."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
 
@@ -1081,7 +1063,6 @@ def test_scoped_reads_refuse_a_deep_chain_only_pairs_define_that_holds_nothing_t
 def test_scoped_get_of_ordinary_value_ignores_unrelated_deep_chain(
     tmp_path: pathlib.Path, scope: str, levels: int, format_args: tuple[str, ...], stdout: str
 ) -> None:
-    """Row 8: an unrelated chain cannot reject a showable getter, at 1,000 or 800 levels."""
     raw_config = (
         _helper_chain_in_pairs("a", "[1]", "[<previous>]", levels)
         + f"unrelated: *a{levels - 1}\n"
@@ -1105,7 +1086,6 @@ def test_scoped_get_of_ordinary_value_ignores_unrelated_deep_chain(
 def test_scoped_listings_still_refuse_an_unrelated_deep_chain(
     tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...]
 ) -> None:
-    """Row 8 control: listing still renders the unrelated non-doubled chain and refuses it."""
     raw_config = (
         _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000)
         + "unrelated: *a999\n"
