@@ -800,3 +800,75 @@ VALUE = Value()
         f"the refusal must name VALUE and its own type:\n{installed_dists.shown(ran)}"
     )
     assert _FIX in reason.lower(), f"the refusal must give the inside-stage repair: {reason}"
+
+
+_SHARED_CAPTURE = """\
+import threading
+
+LOCK = threading.Lock()
+BOX = [LOCK]
+
+
+def helper():
+    return LOCK.locked()
+"""
+
+
+@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize(
+    ("code", "bindings"),
+    [
+        pytest.param(
+            _HelperCode(_SHARED_CAPTURE, "(BOX[0].locked(), helper())", _UNSAFE),
+            ("LOCK", "BOX[0]"),
+            id="container-before-helper",
+        ),
+        pytest.param(
+            _HelperCode(_SHARED_CAPTURE, "(helper(), BOX[0].locked())", _UNSAFE),
+            ("LOCK", "BOX[0]"),
+            id="helper-before-container",
+        ),
+        pytest.param(
+            _HelperCode(
+                """\
+import threading
+
+LOCK = threading.Lock()
+
+
+class Outer:
+    A = LOCK
+
+    class Inner:
+        @staticmethod
+        def use(lock=LOCK):
+            return lock.locked()
+""",
+                "Outer.Inner.use()",
+                _UNSAFE,
+            ),
+            ("Outer.A", "LOCK", "'lock'"),
+            id="outer-value-before-nested-method",
+        ),
+    ],
+)
+def test_direct_reads_ignore_capture_order(
+    wlib_venv: installed_dists.Venv,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+    code: _HelperCode,
+    bindings: tuple[str, ...],
+) -> None:
+    """A helper's direct read or nested method default must not depend on traversal order."""
+    project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
+
+    ran = installed_dists.run_pivot(project, *command, "--json")
+
+    _helper_assert_never_ran(project, ran, shlex.join((*command, "--json")))
+    reason = _helper_reason(ran)
+    assert any(_helper_names(reason, binding) for binding in bindings), (
+        f"the refusal must name a binding of the directly read lock:\n{installed_dists.shown(ran)}"
+    )
+    assert _helper_names(reason, "_thread.lock"), f"the refusal must name the own type: {reason}"
+    assert _FIX in reason.lower(), f"the refusal must give the inside-stage repair: {reason}"
