@@ -872,3 +872,42 @@ def test_direct_reads_ignore_capture_order(
     )
     assert _helper_names(reason, "_thread.lock"), f"the refusal must name the own type: {reason}"
     assert _FIX in reason.lower(), f"the refusal must give the inside-stage repair: {reason}"
+
+
+@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        pytest.param("-1", id="negative-one"),
+        pytest.param("-2", id="negative-two"),
+        pytest.param("pickle.HIGHEST_PROTOCOL", id="explicit-highest-control"),
+    ],
+)
+def test_a_stage_using_lokys_negative_protocol_keeps_the_highest_protocol(
+    wlib_venv: installed_dists.Venv,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+    protocol: str,
+) -> None:
+    """Negative protocol aliases must reach a stage's reducer as the highest protocol."""
+    code = _HelperCode(
+        """\
+import pickle
+from loky.backend import reduction
+
+
+class Value:
+    def __reduce_ex__(self, protocol):
+        if protocol < pickle.HIGHEST_PROTOCOL:
+            raise ValueError("highest protocol required")
+        return int, (1009,)
+""",
+        f"pickle.loads(reduction.dumps(Value(), protocol={protocol}))",
+    )
+    project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
+    assert _helper_plain_run(project, code) == _CALLED, (
+        "plain loky must normalize the protocol before invoking the reducer"
+    )
+
+    _helper_assert_runs_as_python(project, code, command)
