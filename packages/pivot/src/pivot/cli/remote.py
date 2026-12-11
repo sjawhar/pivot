@@ -428,7 +428,6 @@ def _file_remote_row(stage: str, hit: run_cache.RowHit, state_dir: pathlib.Path)
     with state.StateDB(registry.get_stage_state_dir(info, state_dir)) as stage_db:
         stage_db.apply_deferred_writes(
             stage,
-            [types.identity_key(out.identity) for out in info["outs"]],
             types.DeferredWrites(
                 run_cache_input_hash=run_history.local_run_cache_key(hit.run_key),
                 run_cache_entry=run_history.as_remote_row(hit.entry),

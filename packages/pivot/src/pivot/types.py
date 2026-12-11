@@ -228,13 +228,11 @@ class DeferredWrites(TypedDict, total=False):
     Stage name and output paths are passed separately by coordinator.
     """
 
-    dep_generations: dict[str, int]  # {dep_path: generation}
     run_cache_input_hash: str
     run_cache_entry: RunCacheEntry
     # A run the stage-import check flagged: delete any run-cache entry at these input hashes (its
     # key, the run_history.local_run_cache_key of its run key).
     run_cache_delete_input_hashes: list[str]
-    increment_outputs: bool  # True → increment output generations; False/absent → skip
     file_hash_entries: list[FileHashEntry]
     no_commit_record: NoCommitRun  # a --no-commit run's keys of its `nocommit:` record
     clear_no_commit_record: bool  # a lock was written: drop the stage's --no-commit record
@@ -255,11 +253,6 @@ class StageResult(TypedDict):
     outcome: NotRequired[DecisionOutcome]
     run_key: NotRequired[str | None]
     input_hash: str | None  # None only for early failures before dep hashing
-    # The line naming why the stage's remote run-cache row restored nothing
-    # (`remote.run_cache.describe_miss`); absent when no row was read or the remote holds none
-    remote_miss: NotRequired[str]
-    # The read of the stage's remote run-cache row found the remote unreachable
-    remote_unreachable: NotRequired[bool]
     output_lines: list[tuple[str, bool]]
     metrics: NotRequired[list[tuple[str, float]]]  # (name, duration_ms) for cross-process
     deferred_writes: NotRequired[DeferredWrites]
@@ -565,7 +558,6 @@ class OutputMessageKind(enum.StrEnum):
 
     LOG = "log"
     STATE = "state"
-    REMOTE_UNREACHABLE = "remote_unreachable"
 
 
 class LogMessage(TypedDict):
@@ -585,18 +577,7 @@ class StateChange(TypedDict):
     state: Literal["waiting_on_lock", "running"]
 
 
-class RemoteUnreachable(TypedDict):
-    """A worker's row read found the remote unreachable. Before it sends this message, the
-    worker sets the run's shared flag so no stage starts another row read. Reads already in
-    flight still wait out their retries. The stage's result reports the finding again
-    (``StageResult.remote_unreachable``).
-    """
-
-    kind: Literal[OutputMessageKind.REMOTE_UNREACHABLE]
-    line: str  # the miss's line (``run_cache.describe_miss``), which names the remote
-
-
-OutputMessage = LogMessage | StateChange | RemoteUnreachable | None
+OutputMessage = LogMessage | StateChange | None
 
 
 # =============================================================================

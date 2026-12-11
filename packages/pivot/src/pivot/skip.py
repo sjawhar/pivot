@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 # cover, modules that changed after the pivot process that fingerprinted the stage loaded them,
 # or modules whose source pivot cannot read. A run writes them into its lock, and a current
 # fingerprint carries the last two when the check already knows them. Either one vetoes reuse
-# through the generation, the lock and the run cache, even when the two manifests are equal.
+# through the lock and the run cache, even when the two manifests are equal.
 UNCOVERED_IMPORT_KEY_PREFIX = "uncovered-import:"
 EDITED_SOURCE_KEY_PREFIX = "edited-source:"
 UNREADABLE_SOURCE_KEY_PREFIX = "unreadable-source:"
@@ -532,15 +532,15 @@ def check_stage(
     force: bool = False,
     unavailable_reads: UnavailableReads | None = None,
 ) -> ChangeDecision:
-    """Single source of truth for Tier 2 skip detection.
+    """The lock comparison of the one skip decision, ``decide``, which is its one caller.
 
-    When explain=False (engine/repro), short-circuits at first detected change.
-    When explain=True (status/explain), evaluates all comparisons exhaustively.
+    When explain=False, short-circuits at first detected change.
+    When explain=True (``decide``), evaluates all comparisons exhaustively.
 
     A lock with a rerun mark (its run executed code its fingerprint does not describe) never
     matches, and names why (``rerun_mark_reason``). A current fingerprint with such a mark (its
     source cannot be trusted now) is changed even when the lock records the same manifest. The
-    run-cache tier never restores either stage (``worker.take_run_cache_row``).
+    decision never restores either stage from a run-cache row (``decide``).
 
     ``unavailable_reads`` says why objects the lock records its run read by hash are in neither
     the cache nor the remote (``reads.unavailable``), or is None. Such a stage cannot be run again
@@ -551,10 +551,8 @@ def check_stage(
     is changed, with ``NO_EXECUTABLE_BITS_REASON`` only when no other reason applies: ``force``,
     code or a rerun mark, params, a dependency, output paths and unavailable reads each win.
 
-    Callers are responsible for:
-    - Tier 1 (generation check via can_skip_via_generation) before calling this
-    - Tier 3 (run cache, ``worker.take_run_cache_row``) after this returns changed=True
-    - ``unavailable_reads`` for the lock they pass
+    ``decide`` passes ``unavailable_reads`` for the lock it passes, and reads the stage's
+    run-cache rows only after this returns changed=True.
     """
     current_mark = rerun_mark_reason(fingerprint, current=True)
     marked_reason = rerun_mark_reason(lock_data["code_manifest"]) if lock_data is not None else None

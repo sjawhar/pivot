@@ -10,7 +10,13 @@ if TYPE_CHECKING:
     from anyio.streams.memory import MemoryObjectSendStream
 
     from pivot.remote.run_cache import RemoteRef
-    from pivot.types import ArtifactIdentity, CompletionType, OnError, StageExplanation
+    from pivot.types import (
+        ArtifactIdentity,
+        CompletionType,
+        DecisionOutcome,
+        OnError,
+        StageExplanation,
+    )
 
 __all__ = [
     "StageExecutionState",
@@ -246,6 +252,10 @@ class StageCompleted(TypedDict):
     stage: str
     status: CompletionType
     reason: str
+    # The outcome and run key of the stage's decision (``skip.decide``); absent for a stage no
+    # decision reached (blocked, cancelled, a mapped stage's failed expansion)
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     duration_ms: float
     index: int
     total: int

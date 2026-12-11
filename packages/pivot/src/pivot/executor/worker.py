@@ -34,7 +34,6 @@ import queue
 import random
 import shutil
 import signal
-import stat
 import sys
 import threading
 import traceback
@@ -61,6 +60,7 @@ import pydantic
 
 from pivot import (
     config,
+    display,
     exceptions,
     fingerprint,
     loaded_source,
@@ -76,7 +76,7 @@ from pivot import (
     types,
 )
 from pivot import state_dir as state_dir_mod
-from pivot.remote import protocol, run_cache
+from pivot.remote import run_cache
 from pivot.storage import artifact_lock, cache, listing, lock, naming, ownership, state
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -88,7 +88,6 @@ from pivot.types import (
     NoCommitRun,
     OutputMessage,
     OutputMessageKind,
-    RemoteUnreachable,
     StageResult,
     StageStatus,
     StateChange,
@@ -928,6 +927,13 @@ def _queue_logging(stage_name: str, output_queue: Queue[OutputMessage]) -> Gener
             root_logger.addHandler(h)
 
 
+class DecidedRun(TypedDict):
+    """The decision that sent a stage to run (``skip.decide``), as the worker reports it."""
+
+    reason: str
+    run_key: str | None
+
+
 class WorkerStageInfo(TypedDict):
     """Stage info subset passed to worker processes."""
 
@@ -968,26 +974,16 @@ class WorkerStageInfo(TypedDict):
     # worker binds them on their packages while the stage runs (`_sent_submodules_bound`). Why:
     # `docs/architecture/fingerprinting.md`, "Imports a Stage Makes While It Runs".
     sent_submodules: NotRequired[tuple[ModuleType | str, ...]]
-    # The remote whose run-cache rows the run reads (`pivot repro --remote-run-cache`), or None:
-    # with no lock that matches and no local row, the stage is restored from the remote's row
-    # when the remote holds one (`_read_remote_row`).
-    remote_run_cache: run_cache.RemoteRef | None
-    # Shared only when the run reads this remote; already-dispatched stages check it too.
-    remote_unreachable_event: NotRequired[threading.Event]
     # For an instance of a mapped stage, that stage's name (`RegistryStageInfo.instance_of`):
     # each lock and `--no-commit` record of the stage records it.
     instance_of: NotRequired[str]
-
-
-@dataclasses.dataclass(slots=True)
-class _RemoteRowRead:
-    """What the read of a stage's remote run-cache row found, which the stage's result reports
-    whatever the stage then does (``StageResult.remote_miss``, ``remote_unreachable``), and the
-    objects a hit downloaded, which a restore from it records (``_fetched_writes``)."""
-
-    miss: str | None = None  # the miss's line (``run_cache.describe_miss``); None for no row
-    unreachable: bool = False
-    fetched: list[str] = dataclasses.field(default_factory=list[str])
+    # The coordinator holds the stage's artifact locks (READ on deps, WRITE on outs) from its
+    # decision until the stage ends (`executor.settle.settle_stage`), so the worker takes none.
+    # A caller of `execute_stage` that sets no such flag gets the locks taken here.
+    artifact_locks_held: NotRequired[bool]
+    # What the coordinator's decision said about the stage it sends to run (`skip.decide`): the
+    # reason a run reports, and the run key its result names.
+    decided: NotRequired[DecidedRun]
 
 
 def _error_on_one_line(exc: BaseException) -> str:
@@ -1098,20 +1094,26 @@ def _make_result(
     return result
 
 
+def _cannot_run(reason: str, ring_buffer: _OutputRingBuffer) -> StageResult:
+    """The result of a stage the worker cannot run: an input that does not validate or cannot be
+    read, which the coordinator's decision names before a stage is sent (``skip.decide``)."""
+    result = _make_result(StageStatus.FAILED, reason, ring_buffer)
+    result["outcome"] = "cannot_run"
+    result["run_key"] = None
+    return result
+
+
 def _execute_stage(
     stage_name: str,
     stage_info: WorkerStageInfo,
     cache_dir: pathlib.Path,
     output_queue: Queue[OutputMessage],
-    remote_read: _RemoteRowRead,
 ) -> StageResult:
     """Worker function executed in separate process. Must be module-level for pickling.
 
-    ``remote_read`` receives what the read of the stage's remote run-cache row found, for
-    ``execute_stage`` to report.
-
-    Flag interactions:
-    - --force: Always run stage, even if skip detection says it's unchanged
+    It decides nothing: the coordinator decided the stage runs (``executor.settle``). It reads
+    the stage's lock (an incremental output's restore, the rerun marks a lock carries), hashes
+    its dependencies for the lock it writes, and runs the stage.
     """
     # Clear metrics at start - each stage collects its own metrics
     metrics.clear()
@@ -1124,17 +1126,6 @@ def _execute_stage(
     project_root = stage_info["project_root"]
     project_state_dir = state_dir_mod.locate_state_dir(project_root)
     store = store_mod.store_from_spec(stage_info["store_spec"])
-
-    def register_before_restore() -> None:
-        """Register the project in the cache the store restores from, before a skipped stage
-        links that cache's objects outside a publishing unit. `execute_stage` is exported, so a
-        caller without the engine's registration restores here; the store spec names the
-        cache's object root as spelled in config (the store itself resolves it)."""
-        naming.register_use(
-            pathlib.Path(stage_info["store_spec"]["cache_dir"]).parent,
-            project_root,
-            project_state_dir,
-        )
 
     # Set project root cache explicitly - workers in reusable pool may have
     # stale cache from previous execution in different project/test.
@@ -1155,6 +1146,7 @@ def _execute_stage(
     ):
         no_commit = stage_info["no_commit"]
         instance_of = stage_info["instance_of"] if "instance_of" in stage_info else None
+        run_reason = stage_info["decided"]["reason"] if "decided" in stage_info else ""
 
         production_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_info["state_dir"]))
         current_fingerprint = effective_source_fingerprint(stage_info, stage_info["fingerprint"])
@@ -1167,13 +1159,17 @@ def _execute_stage(
             if params_instance is not None:
                 params_instance = parameters.apply_overrides(params_instance, stage_name, overrides)
         except pydantic.ValidationError as e:
-            return _make_result(
-                StageStatus.FAILED,
-                f"Invalid params override in params.yaml: {e.error_count()} validation error(s)",
+            assert stage_info["params"] is not None, "only params validation raises here"
+            return _cannot_run(
+                display.compose(
+                    "Invalid params.yaml:\n{error}",
+                    error=parameters.describe_validation_error(type(stage_info["params"]), e),
+                ),
                 ring_buffer,
             )
 
-        # Acquire artifact locks (READ on deps, WRITE on outs)
+        # Acquire artifact locks (READ on deps, WRITE on outs), unless the coordinator holds
+        # them for this stage
         deps_info = stage_info["deps"]
         outs_info = stage_info["outs"]
         lock_requests = artifact_lock.expand_lock_requests(deps_info, outs_info, project_root)
@@ -1187,7 +1183,11 @@ def _execute_stage(
                     )
                 )
 
-        lock_handle = lock_service.acquire_many(lock_requests, on_status=_on_lock_status)
+        lock_handle: contextlib.AbstractContextManager[object] = (
+            contextlib.nullcontext()
+            if "artifact_locks_held" in stage_info and stage_info["artifact_locks_held"]
+            else lock_service.acquire_many(lock_requests, on_status=_on_lock_status)
+        )
 
         input_hash: str | None = None
         try:
@@ -1218,253 +1218,23 @@ def _execute_stage(
                         ),
                         stage_lock=production_lock,
                     )
-                    outputs_unusable: str | None = None
-                    if lock_data is not None and not stage_info["force"]:
-                        out_paths = [types.identity_key(out.identity) for out in stage_outs]
-                        if can_skip_via_generation(
-                            stage_name=stage_name,
-                            fingerprint=current_fingerprint,
-                            deps=stage_info["deps"],
-                            outs_paths=out_paths,
-                            current_params=current_params,
-                            lock_data=lock_data,
-                            state_db=state_db,
-                            store=store,
-                        ):
-                            input_hash = run_history.stage_input_hash(
-                                current_fingerprint,
-                                current_params,
-                                stage_info["deps"].values(),
-                                lock_data["dep_hashes"],
-                                stage_outs,
-                            )
-                            restored_entries = list[FileHashEntry]()
-                            restoration = restore_outputs_to_hashes(
-                                store,
-                                stage_outs,
-                                lock_data["output_hashes"],
-                                state_db,
-                                state_dir=project_state_dir,
-                                listing_lock=None
-                                if "older_format" in lock_data
-                                else production_lock,
-                                report_changes=True,
-                                file_hash_entries=restored_entries,
-                                claims=claims,
-                                register=register_before_restore,
-                            )
-                            if restoration.available:
-                                if not no_commit:
-                                    record_membership(
-                                        production_lock,
-                                        lock_data,
-                                        state_dir,
-                                        instance_of,
-                                        reader=state_db,
-                                    )
-                                return _make_result(
-                                    StageStatus.CACHED,
-                                    "unchanged (generation)",
-                                    ring_buffer,
-                                    input_hash=input_hash,
-                                    file_hash_entries=restored_entries,
-                                )
-                            outputs_unusable = _outputs_unusable_reason(restoration)
-
                     hashed_dirs = dict[str, listing.HashedDirectory]()
                     dep_hashes, missing, unreadable, file_hash_entries = hash_dependencies(
                         stage_info["deps"], store, state_db, hashed_dirs=hashed_dirs
                     )
 
-                    if missing:
-                        return _make_result(
-                            StageStatus.FAILED,
-                            f"missing deps: {', '.join(missing)}",
-                            ring_buffer,
-                        )
-
-                    if unreadable:
-                        return _make_result(
-                            StageStatus.FAILED,
-                            f"unreadable deps: {', '.join(unreadable)}",
-                            ring_buffer,
-                        )
-
-                    skip_reason, run_reason, input_hash = _check_skip_or_run(
-                        stage_info,
-                        lock_data,
-                        current_fingerprint,
-                        current_params,
-                        dep_hashes,
-                        unavailable_reads=None
-                        if stage_info["force"]
-                        else reads.lock_unavailable(lock_data, store_cache_dir(store)),
-                    )
-
-                    if outputs_unusable is not None and skip_reason is not None:
-                        skip_reason = None
-                        run_reason = outputs_unusable
-
-                    # Override skip decision if force flag is set
-                    if stage_info["force"] and skip_reason is not None:
-                        skip_reason = None
-                        run_reason = "forced"
-
-                    if skip_reason is not None and lock_data is not None:
-                        restored_entries = list[FileHashEntry]()
-                        restoration = restore_outputs_to_hashes(
-                            store,
-                            stage_outs,
-                            lock_data["output_hashes"],
-                            state_db,
-                            state_dir=project_state_dir,
-                            listing_lock=None if "older_format" in lock_data else production_lock,
-                            report_changes=True,
-                            file_hash_entries=restored_entries,
-                            claims=claims,
-                            register=register_before_restore,
-                        )
-                        if restoration.available:
-                            if not no_commit:
-                                record_membership(
-                                    production_lock,
-                                    lock_data,
-                                    state_dir,
-                                    instance_of,
-                                    reader=state_db,
-                                )
-                            # The dependencies read to decide, and the outputs read or restored
-                            return _make_result(
-                                StageStatus.CACHED,
-                                skip_reason,
-                                ring_buffer,
-                                input_hash=input_hash,
-                                file_hash_entries=file_hash_entries + restored_entries,
-                            )
-                        run_reason = _outputs_unusable_reason(restoration)
-
-                    # The run-cache tier (`take_run_cache_row`, the walk's rule too): a local
-                    # row, else the remote's, read before any naming unit (its objects are
-                    # downloaded as a read by hash downloads them, holding no lock a collection
-                    # waits on), then restored and committed inside one: the restore checks
-                    # whether objects exist and creates workspace links, then the lock file names
-                    # them (`commit_restore`, run inside the unit), and gc cannot delete while the
-                    # unit is open. With no row to restore, nothing is named and no unit is taken;
-                    # the engine registered the project before any stage ran
-                    # (`Engine._orchestrate_execution`).
-                    remote_ref = stage_info["remote_run_cache"]
-
-                    def commit_restore(taken: RowRestore) -> StageResult:
-                        """The result of a stage restored from a run-cache row, its lock written
-                        and its deferred writes built (none committed under --no-commit)."""
-                        reason = (
-                            "unchanged (run cache)"
-                            if taken.source == "local"
-                            else "unchanged (remote run cache)"
-                        )
-                        fetched = _fetched_writes(remote_ref, remote_read.fetched)
-                        if no_commit:
-                            # Nothing is committed. The coordinator keeps the record of the
-                            # outputs restored and the inputs that chose them, which `pivot
-                            # commit` records while those inputs are current, and saves the
-                            # file hashes of the dependencies read and the outputs restored.
-                            writes = DeferredWrites(
-                                file_hash_entries=file_hash_entries + taken.file_hash_entries,
-                                no_commit_record=_no_commit_run(
-                                    stage_outs,
-                                    store,
-                                    project_root,
-                                    code_manifest=current_fingerprint,
-                                    dep_hashes=dep_hashes,
-                                    params=current_params,
-                                    output_hashes=taken.output_hashes,
-                                    read_hashes=taken.reads,
-                                    instance_of=instance_of,
-                                ),
-                            )
-                            if taken.source == "remote":
-                                # The row read from the remote is a record the remote holds,
-                                # not a result of this run: it is filed under --no-commit too
-                                # (`engine._deferred_writes_to_apply`)
-                                writes["run_cache_input_hash"] = input_hash
-                                writes["run_cache_entry"] = taken.entry
-                                writes.update(fetched)
-                            return StageResult(
-                                status=StageStatus.CACHED,
-                                reason=reason,
-                                input_hash=input_hash,
-                                output_lines=ring_buffer.snapshot(),
-                                metrics=metrics.get_entries(),
-                                deferred_writes=writes,
-                            )
-                        _raise_if_stopped()
-                        deferred = _commit_lock_and_build_deferred(
-                            stage_info,
-                            taken.lock_data,
-                            input_hash,
-                            taken.output_hashes,
-                            production_lock,
-                            state_db,
-                            store=store,
-                            hashed_dirs=hashed_dirs,
-                            file_hash_entries=file_hash_entries + taken.file_hash_entries,
-                            increment_outputs=taken.outputs_restored,
-                            remote_row=run_history.is_remote_row(taken.entry),
-                            recorded_by=listing.RUN_CACHE_ROW_RECORDS,
-                        )
-                        deferred.update(fetched)
-                        return StageResult(
-                            status=StageStatus.CACHED,
-                            reason=reason,
-                            input_hash=input_hash,
-                            output_lines=ring_buffer.snapshot(),
-                            metrics=metrics.get_entries(),
-                            deferred_writes=deferred,
-                            lock_written=True,
-                        )
-
-                    restored = take_run_cache_row(
-                        RunCacheStage(
-                            name=stage_name,
-                            deps=stage_info["deps"],
-                            outs=stage_outs,
-                            incremental=bool(stage_info["incremental_inputs"]),
-                            unsafe_fingerprint=stage_info["unsafe_fingerprint"],
-                            force=stage_info["force"],
-                            code_manifest=current_fingerprint,
-                            params=current_params,
-                            dep_hashes=dep_hashes,
-                            lock_data=lock_data,
-                            instance_of=instance_of,
-                        ),
-                        store,
-                        state_db,
-                        state_dir=project_state_dir,
-                        project_root=project_root,
-                        read_remote=None
-                        if remote_ref is None
-                        else functools.partial(
-                            _read_remote_row,
-                            stage_name,
-                            remote_ref,
-                            stage_outs,
-                            remote_read,
-                            output_queue,
-                            stage_info["remote_unreachable_event"]
-                            if "remote_unreachable_event" in stage_info
-                            else None,
-                        ),
-                        restore=True,
-                        unit=functools.partial(
-                            naming.naming_unit,
-                            naming_root,
-                            project=(project_root, project_state_dir),
-                        ),
-                        commit=commit_restore,
-                        claims=claims,
-                    )
-                    if restored is not None and not isinstance(restored, run_cache.RowMiss):
-                        return restored
+                if missing:
+                    return _cannot_run(f"missing deps: {', '.join(missing)}", ring_buffer)
+                if unreadable:
+                    return _cannot_run(f"unreadable deps: {', '.join(unreadable)}", ring_buffer)
+                # The run cache files the result under the key the decision computes
+                input_hash = run_history.stage_input_hash(
+                    skip.strip_rerun_marks(current_fingerprint),
+                    current_params,
+                    stage_info["deps"].values(),
+                    _to_identity_hashes(dep_hashes),
+                    stage_outs,
+                )
 
                 output_keys = frozenset(types.identity_key(out.identity) for out in stage_outs)
                 covered_modules = frozenset(
@@ -1561,7 +1331,7 @@ def _execute_stage(
                         output_paths, cache_dir=store_cache_dir(store), pending=read
                     )
                     file_hash_entries.extend(cache.deferred_file_hash_entries(read))
-                # Under --no-commit, write no lock, cache object, generation or run-cache
+                # Under --no-commit, write no lock, cache object or run-cache
                 # entry. Leave the record of what ran on which inputs, which `pivot commit` writes
                 # if the outputs are still these and the inputs have not changed, and hand
                 # file-hash cache entries to the coordinator for its best-effort save. The same
@@ -1570,7 +1340,7 @@ def _execute_stage(
                 if no_commit:
                     no_commit_writes = DeferredWrites(
                         file_hash_entries=file_hash_entries,
-                        no_commit_record=_no_commit_run(
+                        no_commit_record=no_commit_run(
                             stage_outs,
                             store,
                             project_root,
@@ -1652,33 +1422,29 @@ def _execute_stage(
                         if instance_of is not None:
                             new_lock_data["instance_of"] = instance_of
 
-                        # Single StateDB open for post-execution work. _open_state_db is the
-                        # one-line unexpected-error boundary; keep it inside the naming unit.
-                        with _open_state_db(state_dir) as state_db:
-                            _raise_if_stopped()
-                            deferred = _commit_lock_and_build_deferred(
-                                stage_info,
-                                new_lock_data,
-                                input_hash,
-                                output_hashes,
-                                production_lock,
-                                state_db,
-                                store=store,
-                                hashed_dirs=hashed_dirs,
-                                reusable=not uncovered and not edited and not unreadable,
-                                file_hash_entries=file_hash_entries,
-                            )
-                            if fetched:
-                                deferred["remote_hashes"] = fetched
-                            return StageResult(
-                                status=StageStatus.RAN,
-                                reason=run_reason,
-                                input_hash=input_hash,
-                                output_lines=ring_buffer.snapshot(),
-                                metrics=metrics.get_entries(),
-                                deferred_writes=deferred,
-                                lock_written=True,
-                            )
+                        _raise_if_stopped()
+                        deferred = commit_lock_and_build_deferred(
+                            stage_info,
+                            new_lock_data,
+                            input_hash,
+                            output_hashes,
+                            production_lock,
+                            store=store,
+                            hashed_dirs=hashed_dirs,
+                            reusable=not uncovered and not edited and not unreadable,
+                            file_hash_entries=file_hash_entries,
+                        )
+                        if fetched:
+                            deferred["remote_hashes"] = fetched
+                        return StageResult(
+                            status=StageStatus.RAN,
+                            reason=run_reason,
+                            input_hash=input_hash,
+                            output_lines=ring_buffer.snapshot(),
+                            metrics=metrics.get_entries(),
+                            deferred_writes=deferred,
+                            lock_written=True,
+                        )
         except (
             exceptions.OutputMissingError,
             exceptions.CacheError,
@@ -1764,12 +1530,10 @@ def execute_stage(
     cache_dir: pathlib.Path,
     output_queue: Queue[OutputMessage],
 ) -> StageResult:
-    """Execute a stage and report every user-code module resident in this worker, and what the
-    read of its remote run-cache row found: a miss other than no row (``remote_miss``), and a
-    remote that could not be reached (``remote_unreachable``), whatever the stage then did. A
-    worker stops new row reads in the run and reports the finding on ``output_queue`` as its
-    read returns, before the stage runs (``_read_remote_row``). Reads already in flight still
-    wait out their retries. The result repeats the report in case the queue message was lost.
+    """Execute a stage and report every user-code module resident in this worker. The result
+    carries outcome ``run`` and the run key of the decision that sent the stage
+    (``WorkerStageInfo.decided``; None without one), except for an input the worker cannot run
+    the stage on, which is ``cannot_run`` with no key.
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage
@@ -1780,10 +1544,9 @@ def execute_stage(
         report=False,
         state_dirs={stage_info["project_root"]: stage_info["state_dir_resolution"]},
     )
-    remote_read = _RemoteRowRead()
     try:
         _begin_stage()
-        result = _execute_stage(stage_name, stage_info, cache_dir, output_queue, remote_read)
+        result = _execute_stage(stage_name, stage_info, cache_dir, output_queue)
     except WorkerTerminated:
         # Raised outside the stage's own error handling, as while its logging is set up.
         result = StageResult(
@@ -1797,10 +1560,9 @@ def execute_stage(
         state_dir_mod.end_invocation(invocation)
     if _stop.exit_requested:
         _exit_worker(1)
-    if remote_read.miss is not None:
-        result["remote_miss"] = remote_read.miss
-    if remote_read.unreachable:
-        result["remote_unreachable"] = True
+    if "outcome" not in result:
+        result["outcome"] = "run"
+        result["run_key"] = stage_info["decided"]["run_key"] if "decided" in stage_info else None
     result["user_code_files"] = user_code_files()
     return result
 
@@ -1854,13 +1616,6 @@ def empty_dirs_unrecorded_reason(refs: list[types.ArtifactRef]) -> str:
     not record the empty directories they hold."""
     keys = ", ".join(types.identity_key(ref.identity) for ref in refs)
     return f"Output holds empty directories its lock does not record: {keys}"
-
-
-def _outputs_unusable_reason(restoration: OutputRestoreResult) -> str:
-    """The reason a stage whose lock is current runs because its outputs could not be used."""
-    if restoration.empty_dirs_unrecorded:
-        return empty_dirs_unrecorded_reason(restoration.empty_dirs_unrecorded)
-    return "outputs missing from cache"
 
 
 def stage_claims(
@@ -2072,41 +1827,6 @@ def effective_source_fingerprint(
     return effective
 
 
-def _check_skip_or_run(
-    stage_info: WorkerStageInfo,
-    lock_data: LockData | None,
-    current_fingerprint: dict[str, str],
-    current_params: dict[str, Any],
-    dep_hashes: dict[str, HashInfo],
-    *,
-    unavailable_reads: types.UnavailableReads | None = None,
-) -> tuple[str | None, str, str]:
-    """Determine if stage can skip or must run: the skip reason (None: it runs), the run reason
-    and the local run-cache key. Whether the run cache may restore the stage is
-    ``take_run_cache_row``'s to decide. ``unavailable_reads`` is ``reads.lock_unavailable`` of
-    ``lock_data``."""
-    out_identities = [out.identity for out in stage_info["outs"]]
-    dep_hashes_by_identity = _to_identity_hashes(dep_hashes)
-    input_hash = run_history.stage_input_hash(
-        current_fingerprint,
-        current_params,
-        stage_info["deps"].values(),
-        dep_hashes_by_identity,
-        stage_info["outs"],
-    )
-    decision = skip.check_stage(
-        lock_data=lock_data,
-        fingerprint=current_fingerprint,
-        params=current_params,
-        dep_hashes=dep_hashes_by_identity,
-        out_paths=out_identities,
-        unavailable_reads=unavailable_reads,
-    )
-    if decision["changed"]:
-        return None, decision["reason"], input_hash
-    return "unchanged", "", input_hash
-
-
 def store_cache_dir(store: store_mod.WorkspaceStore) -> pathlib.Path | None:
     """The cache object root whose symlinks count as directory content for ``store``."""
     return store.cache_dir
@@ -2180,7 +1900,7 @@ def record_membership(
     state_dir: pathlib.Path,
     instance_of: str | None,
     *,
-    reader: state.StateDB,
+    reader: state.StateDB | None,
 ) -> None:
     """Record the membership the pipeline gives a stage now, as a committed run skips it on
     ``lock_data``, its lock as read under the artifact locks the skip holds: ``instance_of``, the
@@ -2188,7 +1908,7 @@ def record_membership(
     variant that skips on the lock an instance of its name left. Its lock
     (``lock.StageLock.record_instance_of``) and each of its `nocommit:` records in ``state_dir``
     and the project's other state directory (``state.record_instance_of``) get it where they
-    record another; nothing else in either changes, and no generation or run-cache row is
+    record another; nothing else in either changes, and no run-cache row is
     written. So a record an earlier run left agrees with the lock again, as the rule that every
     recorded membership must agree expects (``expansion.recorded_instance_of``).
 
@@ -2196,17 +1916,16 @@ def record_membership(
     so no lock or record of it can hold the field: it is left alone, and a run of such stages
     reads nothing and opens no database for them.
 
-    The coordinator's skip, in the thread call that decided it, and both skip tiers of
-    ``execute_stage`` call it, under the artifact locks they decided under, and never for a
-    run that commits nothing, a dry run or a command that only reads (``status``, ``verify``,
-    ``--explain``)."""
+    The coordinator's settle (``executor.settle``) calls it as it skips or restores a stage on its
+    lock, under the artifact locks it decided under, and never for a run that commits nothing, a
+    dry run or a command that only reads (``status``, ``verify``, ``--explain``)."""
     if "@" not in stage_lock.stage_name:
         return
     stage_lock.record_instance_of(lock_data, instance_of)
     state.record_instance_of(state_dir, stage_lock.stage_name, instance_of, reader=reader)
 
 
-def _no_commit_run(
+def no_commit_run(
     stage_outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,
     project_root: pathlib.Path,
@@ -3520,100 +3239,6 @@ def hash_dependencies(
     return hashes, missing, unreadable, cache.deferred_file_hash_entries(read)
 
 
-# -----------------------------------------------------------------------------
-# Generation tracking for O(1) skip detection
-# -----------------------------------------------------------------------------
-
-
-def can_skip_via_generation(
-    stage_name: str,
-    fingerprint: dict[str, str],
-    deps: dict[str, types.ArtifactRef],
-    outs_paths: list[str],
-    current_params: dict[str, Any],
-    lock_data: LockData,
-    state_db: state.StateDB,
-    store: store_mod.WorkspaceStore,
-) -> bool:
-    """Check generation counters and cached dependency hashes without rehashing. A lock that
-    records objects its run read by hash that are now unavailable (``reads.lock_unavailable``)
-    is left to the lock comparison, which names them, as is a lock that records a single file
-    with no executable bit (``skip.records_no_executable_bits``). Each file dependency's owner
-    execute bit, from the stat this takes, must be the one the lock records."""
-    if skip.rerun_mark_reason(fingerprint) is not None:
-        return False
-    if lock_data["code_manifest"] != fingerprint:
-        return False
-    if not skip.params_equal(lock_data["params"], current_params):
-        return False
-
-    normalized_outs = sorted(outs_paths)
-    locked_out_paths = sorted(
-        types.identity_key(identity) for identity in lock_data["output_hashes"]
-    )
-    if normalized_outs != locked_out_paths:
-        return False
-    if reads.lock_unavailable(lock_data, store_cache_dir(store)) is not None:
-        return False
-    if skip.records_no_executable_bits(lock_data):
-        return False
-    if not deps:
-        return True
-
-    recorded_gens = state_db.get_dep_generations(stage_name)
-    if not recorded_gens:
-        return False
-    refs = list(deps.values())
-    gen_keys = [_generation_key(ref) for ref in refs]
-    current_gens = state_db.get_many_generations(gen_keys)
-    stats = list[tuple[pathlib.Path, os.stat_result]]()
-    for gen_key, ref in zip(gen_keys, refs, strict=True):
-        expected_hash = lock_data["dep_hashes"].get(ref.identity)
-        if expected_hash is None or "nfiles" in expected_hash:
-            return False
-        current_gen = current_gens.get(gen_key)
-        if current_gen is None or current_gen != recorded_gens.get(gen_key):
-            return False
-        try:
-            path = store.checkout(ref)
-            file_stat = path.stat()
-        except OSError:
-            return False
-        if bool(file_stat.st_mode & stat.S_IXUSR) != expected_hash["isexec"]:
-            return False
-        stats.append((path, file_stat))
-    cached_hashes = state_db.get_many(stats)
-    for (path, _), ref in zip(stats, refs, strict=True):
-        if cached_hashes[path] != lock_data["dep_hashes"][ref.identity]["hash"]:
-            return False
-    return True
-
-
-def _generation_key(ref: types.ArtifactRef) -> str:
-    """The generation counter a dependency follows: its producer's output, for a directory file.
-
-    A file of a directory output changes only when its directory's generation does; when the
-    generation moved, the file's hash decides.
-    """
-    return types.identity_key(types.source_identity(ref))
-
-
-def compute_dep_generation_map(
-    deps: dict[str, types.ArtifactRef],
-    state_db: state.StateDB,
-) -> dict[str, int]:
-    """Compute dependency identity -> generation map for recording."""
-    gen_keys = [_generation_key(ref) for ref in deps.values()]
-    current_gens = state_db.get_many_generations(gen_keys)
-
-    gen_record = dict[str, int]()
-    for gen_key in gen_keys:
-        gen = current_gens.get(gen_key)
-        if gen is not None:
-            gen_record[gen_key] = gen
-    return gen_record
-
-
 def input_listing_paths(
     deps: dict[str, types.ArtifactRef],
     store: store_mod.WorkspaceStore,
@@ -3631,29 +3256,28 @@ def input_listing_paths(
     }
 
 
-def _commit_lock_and_build_deferred(
+def commit_lock_and_build_deferred(
     stage_info: WorkerStageInfo,
     lock_data: LockData,
     input_hash: str,
     output_hashes: dict[str, HashInfo],
     production_lock: lock.StageLock,
-    state_db: state.StateDB,
     *,
     store: store_mod.WorkspaceStore,
     hashed_dirs: Mapping[str, listing.HashedDirectory],
     reusable: bool = True,
     file_hash_entries: list[FileHashEntry] | None = None,
-    increment_outputs: bool = True,
     remote_row: bool = False,
     recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> DeferredWrites:
     """Commit lock file and build deferred writes for StateDB.
 
-    Only called in the commit (non --no-commit) path. Writes the production lock file with the
-    listing of each directory it records (``hashed_dirs`` holds the ones this run hashed; the
-    rest come from the cache) and returns DeferredWrites for the coordinator to apply.
-    ``remote_row`` is as ``_build_deferred_writes`` takes it. ``recorded_by`` supplies the words
-    for hash, count and size refusals of output listings (``lock.StageLock.write``):
+    Only called in the commit (non --no-commit) path: the worker's run of a stage and the
+    coordinator's restore from a run-cache row (``executor.settle``). Writes the production lock
+    file with the listing of each directory it records (``hashed_dirs`` holds the ones this run
+    hashed; the rest come from the cache) and returns DeferredWrites for the coordinator to
+    apply. ``remote_row`` is as ``_build_deferred_writes`` takes it. ``recorded_by`` supplies the
+    words for hash, count and size refusals of output listings (``lock.StageLock.write``):
     ``listing.RUN_CACHE_ROW_RECORDS`` when ``lock_data`` holds a run-cache row's records.
     """
     with stage_io.PIVOT_IO:
@@ -3669,11 +3293,9 @@ def _commit_lock_and_build_deferred(
         stage_info,
         input_hash,
         output_hashes,
-        state_db,
         reads=lock_data["reads"] if "reads" in lock_data else [],
         reusable=reusable,
         file_hash_entries=file_hash_entries,
-        increment_outputs=increment_outputs,
         remote_row=remote_row,
     )
 
@@ -3682,12 +3304,10 @@ def _build_deferred_writes(
     stage_info: WorkerStageInfo,
     input_hash: str,
     output_hashes: dict[str, HashInfo],
-    state_db: state.StateDB,
     *,
     reads: list[str],
     reusable: bool = True,
     file_hash_entries: list[FileHashEntry] | None = None,
-    increment_outputs: bool = True,
     remote_row: bool = False,
 ) -> DeferredWrites:
     """Build deferred writes for coordinator to apply.
@@ -3695,7 +3315,7 @@ def _build_deferred_writes(
     A result that is not ``reusable`` (its run imported user modules its fingerprint does not
     cover, or modules changed after the coordinator loaded them) files no run-cache entry and
     deletes any entry at its input hash; its lock carries a key no fingerprint has and
-    `skip.check_stage` never consults the run cache for it, so no tier skips it. A filed entry
+    ``skip.decide`` reads no run-cache row for it, so no decision restores it. A filed entry
     carries ``reads``, the objects the run read by hash, for the lock a restore from it writes.
 
     ``remote_row``: a run-cache restore restored the stage from a row filed as read from the
@@ -3706,14 +3326,6 @@ def _build_deferred_writes(
     # A lock written now supersedes the stage's whole nocommit: record: what a --no-commit run
     # left for `pivot commit`, and the `*.pvt` members it lists.
     result = DeferredWrites(clear_no_commit_record=True)
-
-    if increment_outputs:
-        result["increment_outputs"] = True
-
-    # Dependency generations (read current values)
-    gen_record = compute_dep_generation_map(stage_info["deps"], state_db)
-    if gen_record:
-        result["dep_generations"] = gen_record
 
     # Incremental outputs continue from the latest lock state and never use the run cache.
     # An unsafe fingerprint may match a run whose captured values differed; a non-reusable
@@ -3772,19 +3384,19 @@ def run_cache_row(
     input_hash: str,
 ) -> run_history.RunCacheEntry | None:
     """The run-cache row at ``input_hash`` that could restore this stage's outputs, or None (and
-    None for no state database). Whether the stage may take a row at all,
-    ``take_run_cache_row`` decides before it calls this.
+    None for no state database). Whether the stage may take a row at all, ``skip.decide``
+    decides before it calls this.
 
-    Read twice per lookup: before the naming unit (so a stage with no row, as in every stage of
-    a cold run, takes no unit for it) and again inside it by ``take_run_cache_row`` (so a row a
-    prune removed in between restores nothing).
+    Read twice per restore: by the decision, before the naming unit (so a stage with no row, as
+    in every stage of a cold run, takes no unit for it), and again inside it by the restore
+    (``executor.settle``), so a row a prune removed in between restores nothing.
     """
     if state_db is None:
         return None
     return state_db.lookup_run_cache(stage_name, input_hash)
 
 
-def _row_output_hashes(
+def row_output_hashes(
     entry: run_history.RunCacheEntry, stage_outs: list[types.ArtifactRef]
 ) -> dict[str, HashInfo] | None:
     """The hash of each output a run-cache row records, by output key, when it records exactly
@@ -3814,7 +3426,7 @@ def try_skip_via_run_cache(
     restore: bool = True,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
-    (``run_cache_row``) or one read from the remote (``_read_remote_row``). With ``restore``
+    (``run_cache_row``) or one read from the remote (``executor.settle``). With ``restore``
     False, only check that every output can be restored, writing nothing to the workspace or
     cache (``restore_outputs_to_hashes``).
 
@@ -3826,7 +3438,7 @@ def try_skip_via_run_cache(
     entry_reads = entry["reads"] if "reads" in entry else []
     if entry_reads and reads.unavailable(entry_reads, store_cache_dir(store)) is not None:
         return None
-    output_hashes = _row_output_hashes(entry, stage_outs)
+    output_hashes = row_output_hashes(entry, stage_outs)
     if output_hashes is None:
         return None
     restored_entries = list[FileHashEntry]()
@@ -3895,9 +3507,8 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     commit: Callable[[RowRestore], T],
     claims: ownership.StageClaims | None = None,
 ) -> T | run_cache.RowMiss | None:
-    """The run-cache decision for a stage no lock resolves: the one rule the worker's run-cache
-    tier (``_execute_stage``) and the walk of `pivot status`, `--explain` and `--dry-run`
-    (``status.walk_run_cache``) both follow.
+    """The run-cache decision for a stage no lock resolves, as the walk of `pivot status`,
+    `--explain` and `--dry-run` (``status.walk_run_cache``) takes it.
 
     Whether it may take a row: not with ``force``, a metric output
     (``run_history.run_cache_restores``), an
@@ -3909,15 +3520,14 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     cache's object root, filed with the run id
     ``run_history.REMOTE_RUN_ID``. A missing callback or a callback that returns None takes no
     remote row. A local row is never passed over for the remote's. What it restores, inside
-    ``unit`` (the worker's naming unit), where the local row is read again (a row a prune
+    ``unit``, where the local row is read again (a row a prune
     removed since restores nothing): the row's outputs and reads
     (``try_skip_via_run_cache``, which with ``restore`` False only checks that the
     outputs can be restored, in ``state_dir``); for the remote's row with ``restore`` False,
     nothing is checked locally, since the read confirmed that the remote holds every object the
     row names; and the lock a restore writes (``restored_lock_data``). ``commit`` then runs on
     what the row restores, still inside ``unit``, so the unit lasts until the lock that names the
-    restored objects is on disk (``storage/AGENTS.md``): the worker writes the lock and builds
-    its deferred writes there; the walk takes what the row restores.
+    restored objects is on disk (``storage/AGENTS.md``): the walk takes what the row restores.
 
     Returns what ``commit`` returns; the remote's miss; or None when the stage takes no row.
     """
@@ -3970,7 +3580,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
             if entry is None:
                 return None
         if source == "remote" and not restore:
-            output_hashes = _row_output_hashes(entry, stage.outs)
+            output_hashes = row_output_hashes(entry, stage.outs)
             assert output_hashes is not None, "the remote read checked the row's outputs"
             skipped = RunCacheSkipResult(
                 output_hashes=output_hashes,
@@ -4013,65 +3623,3 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
                 hit=hit,
             )
         )
-
-
-def _read_remote_row(
-    stage_name: str,
-    remote: run_cache.RemoteRef,
-    stage_outs: list[types.ArtifactRef],
-    found: _RemoteRowRead,
-    output_queue: Queue[OutputMessage],
-    unreachable_event: threading.Event | None,
-    run_key: str,
-    objects_root: pathlib.Path,
-) -> run_cache.RowHit | run_cache.RowMiss | None:
-    """The worker's read of the stage's row at ``run_key`` on ``remote``
-    (``take_run_cache_row``'s ``read_remote``): ``run_cache.fetch_row``, which brings every
-    object a row that can restore the stage names into the cache at ``objects_root``. ``found``
-    records the objects downloaded for a hit; for a miss, the miss, unless the remote holds no
-    row at the key, and whether the remote could not be reached.
-
-    Once a row read finds the remote unreachable, set the shared flag before sending
-    ``RemoteUnreachable`` on ``output_queue``. A worker that reads the set flag returns None
-    without requesting the row or recording a miss. Reads that already passed the check may
-    still send their first request and wait for retries. If the flag cannot be read, try the
-    remote.
-
-    Run outside any naming unit, as a read by hash downloads (``reads._fetch``).
-    """
-    if unreachable_event is not None:
-        with contextlib.suppress(OSError, EOFError):
-            if unreachable_event.is_set():
-                return None
-    storage = protocol.open_remote(remote.url)
-    hit, fetched = reads.run_async(
-        lambda: run_cache.fetch_row(storage, stage_name, run_key, stage_outs, objects_root)
-    )
-    if isinstance(hit, run_cache.RowHit):
-        found.fetched = fetched
-        return hit
-    if hit.kind == "no_row":
-        return hit
-    found.unreachable = hit.kind == "unreachable"
-    if found.unreachable and unreachable_event is not None:
-        with contextlib.suppress(OSError, EOFError):
-            unreachable_event.set()
-    found.miss = run_cache.describe_miss(stage_name, remote, run_key, hit)
-    if found.unreachable:
-        with contextlib.suppress(OSError, EOFError, queue.Full):
-            output_queue.put_nowait(
-                RemoteUnreachable(kind=OutputMessageKind.REMOTE_UNREACHABLE, line=found.miss)
-            )
-    return hit
-
-
-def _fetched_writes(remote: run_cache.RemoteRef | None, fetched: list[str]) -> DeferredWrites:
-    """The remote index entries for the objects a restore from ``remote``'s row downloaded
-    (``fetched``), for the coordinator to record as ``pivot pull`` does; none for no download."""
-    if remote is None or not fetched:
-        return DeferredWrites()
-    return DeferredWrites(
-        remote_hashes=[
-            types.RemoteHashes(name=remote.name, url=remote.url, hashes=sorted(set(fetched)))
-        ]
-    )

@@ -63,7 +63,7 @@ from pivot import (
     types,
 )
 from pivot import names as stage_names
-from pivot.executor import worker
+from pivot.executor import settle, worker
 from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
@@ -88,6 +88,7 @@ if TYPE_CHECKING:
 
     from pivot import parameters
     from pivot.registry import PipelineLike
+    from pivot.remote import run_cache
     from pivot.storage import ownership
     from pivot.storage.store import WorkspaceStore
 
@@ -1638,7 +1639,6 @@ def worker_stage_info(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
 
@@ -1652,21 +1652,45 @@ def upper(data: str) -> str:
     return data.upper()
 
 
+def settle_and_execute(
+    stage_name: str,
+    info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+    *,
+    remote: run_cache.RemoteRef | None = None,
+) -> tuple[types.StageResult, settle.Settled]:
+    """Settle the stage as the coordinator does (``settle.settle_stage``), then, when it must
+    run, run it in the worker under the artifact locks the settle holds for it, with the
+    decision that sent it, and let the locks go. The stage's result, the settle's or the
+    worker's, and the settle."""
+    settled = settle.settle_stage(
+        stage_name, info, cache_dir, remote=remote, remote_unreachable=threading.Event()
+    )
+    if settled.result is not None:
+        return settled.result, settled
+    assert settled.held is not None, "a stage the settle sends to run has its locks held"
+    run_info = info.copy()
+    run_info["artifact_locks_held"] = True
+    run_info["decided"] = worker.DecidedRun(
+        reason=settled.decision.reason, run_key=settled.decision.run_key
+    )
+    with settled.held:
+        return worker.execute_stage(stage_name, run_info, cache_dir, output_queue), settled
+
+
 def run_and_apply(
     info: worker.WorkerStageInfo,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[types.OutputMessage],
     stage: str = WORKER_STAGE,
 ) -> types.StageResult:
-    """Run the stage and apply its deferred writes, as the coordinator does."""
-    result = worker.execute_stage(stage, info, worker_env, output_queue)
+    """Settle and run the stage (``settle_and_execute``) and apply its deferred writes, as the
+    coordinator does."""
+    result, _ = settle_and_execute(stage, info, worker_env, output_queue)
     if "deferred_writes" in result:
         with state.StateDB(info["state_dir"]) as db:
-            db.apply_deferred_writes(
-                stage,
-                [types.identity_key(out.identity) for out in info["outs"]],
-                result["deferred_writes"],
-            )
+            db.apply_deferred_writes(stage, result["deferred_writes"])
     return result
 
 

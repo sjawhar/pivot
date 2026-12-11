@@ -157,7 +157,6 @@ def _commit_stages(
             }
             stage_outs = stage_info["outs"]
 
-            out_paths = [types.identity_key(out.identity) for out in stage_outs]
             production_lock = lock.StageLock(stage_name, stages_dir)
             previous_lock = production_lock.read(cache_dir=worker.store_cache_dir(store))
             # A --no-commit run left a record of the code it ran on which inputs; it decides once
@@ -526,14 +525,10 @@ def _commit_stages(
             # 8. Update StateDB
             run_id = run_history.generate_run_id()
 
-            dep_gen_map = worker.compute_dep_generation_map(stage_info["deps"], stage_db)
-
             # An unsafe fingerprint may match a run whose captured values differed, and a carried
             # rerun mark means the outputs came from code the fingerprint does not describe: never
             # file either. A carried mark also removes any entry an earlier run filed at this key.
             deferred = DeferredWrites(clear_no_commit_record=True)
-            if dep_gen_map:
-                deferred["dep_generations"] = dep_gen_map
             if reusable and not stage_info["unsafe_fingerprint"]:
                 cached_paths = {
                     types.identity_key(out.identity)
@@ -560,7 +555,7 @@ def _commit_stages(
             if fetched := fetches.fetched():
                 deferred["remote_hashes"] = fetched
 
-            stage_db.apply_deferred_writes(stage_name, out_paths, deferred)
+            stage_db.apply_deferred_writes(stage_name, deferred)
 
             committed.append(stage_name)
     finally:

@@ -32,6 +32,7 @@ from typing import (
     Final,
     Literal,
     NamedTuple,
+    NotRequired,
     TypedDict,
     cast,
     final,
@@ -71,7 +72,6 @@ if TYPE_CHECKING:
 
     from pivot.engine import types as engine_types
     from pivot.registry import RegistryStageInfo
-    from pivot.remote import run_cache
 
 logger = logging.getLogger(__name__)
 
@@ -2887,6 +2887,24 @@ class ExecutionSummary(TypedDict):
     ]
     reason: str
     input_hash: str | None
+    # The decision of a stage the run decided (``skip.decide``): its outcome and run key
+    outcome: NotRequired[types.DecisionOutcome]
+    run_key: NotRequired[str | None]
+
+
+def completion_summary(completed: engine_types.StageCompleted) -> ExecutionSummary:
+    """A stage's summary from its ``stage_completed`` event, with the outcome and run key of the
+    stage's decision when the event carries them."""
+    summary = ExecutionSummary(
+        status=completed["status"],
+        reason=completed["reason"],
+        input_hash=completed["input_hash"],
+    )
+    if "outcome" in completed:
+        summary["outcome"] = completed["outcome"]
+    if "run_key" in completed:
+        summary["run_key"] = completed["run_key"]
+    return summary
 
 
 def count_results(results: dict[str, ExecutionSummary]) -> tuple[int, int, int, int, int]:
@@ -3061,14 +3079,7 @@ def _run_inner(
 
             # Convert results from StageCompleted to ExecutionSummary
             raw_results = await result_sink.get_results()
-            return {
-                name: ExecutionSummary(
-                    status=event["status"],
-                    reason=event["reason"],
-                    input_hash=event["input_hash"],
-                )
-                for name, event in raw_results.items()
-            }
+            return {name: completion_summary(event) for name, event in raw_results.items()}
 
     try:
         return anyio.run(execute)
@@ -3129,14 +3140,12 @@ def prepare_worker_info(
     default_state_dir: pathlib.Path,
     store_spec: store_mod.StoreSpec,
     pickle_trials: PickleTrials,
-    remote_run_cache: run_cache.RemoteRef | None = None,
 ) -> worker.WorkerStageInfo:
     """Prepare stage info for pickling to worker process.
 
     Uses stage's state_dir if set, otherwise falls back to default_state_dir. The worker receives
     this process's state resolution, so it reads every state file where the coordinator does.
     `pickle_trials` is the engine run's record of the modules it tried to pickle (`PickleTrials`).
-    `remote_run_cache` is the remote whose run-cache rows the run reads (None: it reads none).
     """
     state_dir = registry.get_stage_state_dir(stage_info, default_state_dir)
     state_dir_mod.make_state_dir(state_dir)
@@ -3182,7 +3191,6 @@ def prepare_worker_info(
             else ()
         ),
         loaded_sources_token=sources_token,
-        remote_run_cache=remote_run_cache,
     )
     # Carry the stage's projected records when their token differs from the initializer's token
     # (`loaded_source.stage_records`).

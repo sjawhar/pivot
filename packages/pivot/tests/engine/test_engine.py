@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
+import fcntl
 import functools
+import hashlib
 import io
 import logging
 import multiprocessing
+import os
 import pathlib
 import pickle
 import queue
@@ -18,15 +22,19 @@ from typing import TYPE_CHECKING, cast, final, override
 from unittest.mock import MagicMock
 
 import anyio
+import anyio.from_thread
+import anyio.lowlevel
+import anyio.to_thread
 import cloudpickle
 import loky.process_executor
 import networkx as nx
 import pytest
 
-from pivot import exceptions, loaders, parameters, project, types
+from pivot import exceptions, loaders, parameters, project, run_history, skip, types
 from pivot.compose import Pipeline, stage
 from pivot.engine import engine as engine_mod
 from pivot.engine import graph as engine_graph
+from pivot.engine import worker_pool as worker_pool_mod
 from pivot.engine.engine import Engine
 from pivot.engine.sinks import ResultCollectorSink
 from pivot.engine.sources import OneShotSource
@@ -43,20 +51,21 @@ from pivot.engine.types import (
     StageExecutionState,
 )
 from pivot.engine.worker_pool import WorkerPool
+from pivot.executor import admission, settle, worker
 from pivot.executor import core as executor_core
-from pivot.executor import worker
-from pivot.storage import cache, lock
+from pivot.storage import artifact_lock, cache, lock
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
-from pivot.types import FileHash, LockData, OnError, StageStatus, identity_key
+from pivot.types import LockData, OnError, StageStatus
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Awaitable, Callable, Generator
 
     from pytest_mock import MockerFixture
 
     from pivot.registry import RegistryStageInfo
+    from pivot.remote import run_cache
 
 
 @stage
@@ -95,6 +104,11 @@ def _helper_cancel_third(value: str) -> str:
 @stage
 def _helper_cancel_other() -> str:
     return "other"
+
+
+@stage
+def _helper_cancel_late() -> str:
+    return "late"
 
 
 async def _helper_pool(pool: WorkerPool) -> WorkerPool:
@@ -430,14 +444,9 @@ def _helper_watch_pipeline(
 
 
 def _helper_prepare_coordinator_skip(
-    tmp_path: pathlib.Path,
-    pipeline: Pipeline,
-    *,
-    record_generations: bool,
+    tmp_path: pathlib.Path, pipeline: Pipeline
 ) -> tuple[str, RegistryStageInfo]:
-    """Create a valid stage lock and optional generation record for the scale stage."""
-    from pivot.storage import store as store_mod
-
+    """Create a valid stage lock for the scale stage, its output on disk."""
     stage_name = "watch/_helper_watch_scale"
     stage_info = pipeline.get_stage(stage_name)
     dep = stage_info["deps"]["raw"]
@@ -465,14 +474,10 @@ def _helper_prepare_coordinator_skip(
             LockData(
                 code_manifest=pipeline.ensure_fingerprint(stage_name),
                 params=params,
-                dep_hashes={dep.identity: FileHash(hash=dep_hash, isexec=False)},
-                output_hashes={out.identity: FileHash(hash=output_hash, isexec=False)},
+                dep_hashes={dep.identity: types.FileHash(hash=dep_hash, isexec=False)},
+                output_hashes={out.identity: types.FileHash(hash=output_hash, isexec=False)},
             )
         )
-        if record_generations:
-            dep_key = identity_key(dep.identity)
-            generation = state_db.increment_generation(dep_key)
-            state_db.record_dep_generations(stage_name, {dep_key: generation})
 
     return stage_name, stage_info
 
@@ -1212,11 +1217,12 @@ async def test_engine_cancel_during_active_execution() -> None:
 
 
 @pytest.mark.anyio
-async def test_engine_cancel_during_coordinator_skip_releases_resources_without_submit(
+async def test_engine_cancel_during_coordinator_settle_releases_resources_without_submit(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation before first submission finalizes every remaining stage once."""
+    """A cancel that arrives while the first stage settles, before any submission, finalizes
+    every remaining stage once: the settled stage, which must run, is cancelled unsubmitted."""
     (tmp_path / ".pivot").mkdir()
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
@@ -1240,11 +1246,19 @@ async def test_engine_cancel_during_coordinator_skip_releases_resources_without_
     async with Engine(pipeline=pipeline) as engine:
         engine._run_state = engine_mod._RunState.RUNNING
 
-        async def _cancel_during_skip(*_args: object, **_kwargs: object) -> bool:
-            await engine._handle_cancel_requested()
-            return False
+        def _cancel_during_settle(
+            stage_name: str,
+            stage_info: worker.WorkerStageInfo,
+            cache_dir: pathlib.Path,
+            *,
+            remote: run_cache.RemoteRef | None,
+            remote_unreachable: threading.Event,
+            on_lock_status: artifact_lock.StatusCallback | None = None,
+        ) -> settle.Settled:
+            anyio.from_thread.run(engine._handle_cancel_requested)
+            return _helper_settled_run(stage_name)
 
-        monkeypatch.setattr(engine, "_try_skip_in_coordinator", _cancel_during_skip)
+        monkeypatch.setattr(settle, "settle_stage", _cancel_during_settle)
         monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
         output_recv = engine._output_recv
         output_send = engine._output_send
@@ -2364,7 +2378,7 @@ async def test_deferred_events_multi_level_redeferral(
 
 
 # =============================================================================
-# Coordinator-Side Skip Detection Tests
+# Settling ready stages in the coordinator (settle.settle_stage)
 # =============================================================================
 
 
@@ -2378,58 +2392,32 @@ def _helper_store_spec(cache_dir: pathlib.Path, project_root: pathlib.Path) -> s
     )
 
 
-@pytest.mark.anyio
-async def test_try_skip_returns_false_when_force(
-    tmp_path: pathlib.Path,
-) -> None:
-    """_try_skip_in_coordinator returns False immediately when force=True."""
-    async with Engine() as engine:
-        results: dict[str, executor_core.ExecutionSummary] = {}
-        stage_info = cast("RegistryStageInfo", MagicMock())
-        skipped = await engine._try_skip_in_coordinator(
-            stage_name="any_stage",
-            stage_info=stage_info,
-            overrides={},
-            force=True,
-            store_spec=_helper_store_spec(tmp_path, tmp_path),
-            state_dir=tmp_path,
-            project_root=tmp_path,
-            results=results,
-            run_id="test",
-            no_commit=False,
-        )
-        assert skipped is False, "Should not skip when force=True"
-        assert results == {}, "No results should be recorded"
-
-
-@pytest.mark.anyio
-async def test_try_skip_returns_false_when_no_lock(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    test_pipeline: Pipeline,
-) -> None:
-    """_try_skip_in_coordinator returns False when no lock file exists."""
-    monkeypatch.setattr(
-        "pivot.registry.get_stage_state_dir",
-        lambda _info, _default: tmp_path,  # pyright: ignore[reportUnknownLambdaType,reportUnknownArgumentType]
-    )
-
-    async with Engine(pipeline=test_pipeline) as engine:
-        results: dict[str, executor_core.ExecutionSummary] = {}
-        stage_info = cast("RegistryStageInfo", MagicMock())
-        skipped = await engine._try_skip_in_coordinator(
-            stage_name="no_lock_stage",
-            stage_info=stage_info,
-            overrides={},
+async def _helper_settle_ready(
+    engine: Engine, tmp_path: pathlib.Path, cache_dir: pathlib.Path
+) -> dict[str, executor_core.ExecutionSummary]:
+    """Start the engine's ready stages as a run does (``Engine._start_ready_stages``), each
+    settle a task of a task group of their own, and return the results once every settle has
+    ended."""
+    scopes = list[engine_mod._RunScope]()
+    async with anyio.create_task_group() as tasks:
+        scope = engine_mod._RunScope(
+            tasks=tasks,
+            cache_dir=cache_dir,
+            overrides=parameters.ParamsOverrides(),
+            store_spec=_helper_store_spec(cache_dir, tmp_path),
             force=False,
-            store_spec=_helper_store_spec(tmp_path, tmp_path),
-            state_dir=tmp_path,
-            project_root=tmp_path,
-            results=results,
-            run_id="test",
             no_commit=False,
+            on_error=OnError.FAIL,
+            run_id="run-test",
+            project_root=tmp_path,
+            state_dir=tmp_path / ".pivot",
+            pickle_trials={},
         )
-        assert skipped is False, "Should not skip when no lock file"
+        scopes.append(scope)
+        await engine._start_ready_stages(scope)
+    (scope,) = scopes
+    scope.close()
+    return scope.results
 
 
 @pytest.mark.anyio
@@ -2437,40 +2425,24 @@ async def test_coordinator_skip_avoids_worker_dispatch(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Generation-matched stages complete without submitting worker work."""
+    """A stage whose lock matches is settled in the coordinator and cached there, as unchanged,
+    with no work submitted to the pool."""
     pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
-    stage_name, stage_info = _helper_prepare_coordinator_skip(
-        tmp_path,
-        pipeline,
-        record_generations=True,
-    )
+    stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     cache_dir = tmp_path / ".pivot" / "cache"
     (cache_dir / "files").mkdir(parents=True)
-    results: dict[str, executor_core.ExecutionSummary] = {}
 
     async with Engine(pipeline=pipeline) as engine:
         engine._graph = engine_graph.build_graph({stage_name: stage_info})
         await engine._initialize_orchestration([stage_name], max_workers=1)
-        engine._scheduler.acquire_resources(stage_name)
-        await engine._set_stage_state(stage_name, StageExecutionState.PREPARING)
         pool = MagicMock()
         engine._worker_pool = pool
+        results = await _helper_settle_ready(engine, tmp_path, cache_dir)
 
-        skipped = await engine._try_skip_in_coordinator(
-            stage_name=stage_name,
-            stage_info=stage_info,
-            overrides=parameters.ParamsOverrides(),
-            force=False,
-            store_spec=_helper_store_spec(cache_dir, tmp_path),
-            state_dir=tmp_path / ".pivot",
-            project_root=tmp_path,
-            results=results,
-            run_id="run-test",
-            no_commit=False,
-        )
-
-    assert skipped is True
-    assert results[stage_name]["status"] == StageStatus.CACHED
+    assert (results[stage_name]["status"], results[stage_name]["reason"]) == (
+        StageStatus.CACHED,
+        "unchanged",
+    )
     pool.submit.assert_not_called()
 
 
@@ -2479,79 +2451,19 @@ async def test_all_cached_pipeline_skips_without_workers(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A generation-matched pipeline completes without creating a worker pool."""
+    """A pipeline whose every stage is current completes without creating a worker pool."""
     pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
-    stage_name, stage_info = _helper_prepare_coordinator_skip(
-        tmp_path,
-        pipeline,
-        record_generations=True,
-    )
+    stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     cache_dir = tmp_path / ".pivot" / "cache"
     (cache_dir / "files").mkdir(parents=True)
-    results: dict[str, executor_core.ExecutionSummary] = {}
 
     async with Engine(pipeline=pipeline) as engine:
         engine._graph = engine_graph.build_graph({stage_name: stage_info})
         await engine._initialize_orchestration([stage_name], max_workers=1)
-        await engine._start_ready_stages(
-            cache_dir=cache_dir,
-            overrides=parameters.ParamsOverrides(),
-            checkout_modes=cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
-            force=False,
-            no_commit=False,
-            stage_start_times={},
-            run_id="run-test",
-            project_root=tmp_path,
-            state_dir=tmp_path / ".pivot",
-            results=results,
-            pickle_trials={},
-        )
+        results = await _helper_settle_ready(engine, tmp_path, cache_dir)
 
     assert engine._worker_pool is None
     assert results[stage_name]["status"] == StageStatus.CACHED
-
-
-@pytest.mark.anyio
-async def test_coordinator_tier2_skip_when_generation_unavailable(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Lock comparison skips unchanged outputs when generations are unavailable."""
-    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
-    stage_name, stage_info = _helper_prepare_coordinator_skip(
-        tmp_path,
-        pipeline,
-        record_generations=False,
-    )
-    cache_dir = tmp_path / ".pivot" / "cache"
-    (cache_dir / "files").mkdir(parents=True)
-    results: dict[str, executor_core.ExecutionSummary] = {}
-
-    async with Engine(pipeline=pipeline) as engine:
-        engine._graph = engine_graph.build_graph({stage_name: stage_info})
-        await engine._initialize_orchestration([stage_name], max_workers=1)
-        engine._scheduler.acquire_resources(stage_name)
-        await engine._set_stage_state(stage_name, StageExecutionState.PREPARING)
-        pool = MagicMock()
-        engine._worker_pool = pool
-
-        skipped = await engine._try_skip_in_coordinator(
-            stage_name=stage_name,
-            stage_info=stage_info,
-            overrides=parameters.ParamsOverrides(),
-            force=False,
-            store_spec=_helper_store_spec(cache_dir, tmp_path),
-            state_dir=tmp_path / ".pivot",
-            project_root=tmp_path,
-            results=results,
-            run_id="run-tier2-test",
-            no_commit=False,
-        )
-
-    assert skipped is True
-    assert results[stage_name]["status"] == StageStatus.CACHED
-    assert results[stage_name]["reason"] == "unchanged"
-    pool.submit.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -2560,15 +2472,11 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The skip check saves the hashes it read as every write-back does: while another process
-    holds the state database's write lock, it gives up after 2 s with a debug log, where a
-    pivot write would wait 30 s and fail the check, and the stage is still skipped."""
+    """A stage the settle caches saves the hashes it read as every write-back does: while another
+    process holds the state database's write lock, it gives up after 2 s with a debug log, where a
+    pivot write would wait 30 s and fail, and the stage is still cached."""
     pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
-    stage_name, stage_info = _helper_prepare_coordinator_skip(
-        tmp_path,
-        pipeline,
-        record_generations=False,
-    )
+    stage_name, stage_info = _helper_prepare_coordinator_skip(tmp_path, pipeline)
     raw = tmp_path / "data" / "raw" / "raw.json"
     # A copy of the input in its place: the same content, a new inode, so the check reads it.
     copy = raw.with_name("raw.copy")
@@ -2576,7 +2484,6 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
     copy.replace(raw)
     cache_dir = tmp_path / ".pivot" / "cache"
     (cache_dir / "files").mkdir(parents=True)
-    results: dict[str, executor_core.ExecutionSummary] = {}
     ctx = multiprocessing.get_context("spawn")
     held, release = ctx.Event(), ctx.Event()
     holder = ctx.Process(
@@ -2588,29 +2495,14 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
         async with Engine(pipeline=pipeline) as engine:
             engine._graph = engine_graph.build_graph({stage_name: stage_info})
             await engine._initialize_orchestration([stage_name], max_workers=1)
-            engine._scheduler.acquire_resources(stage_name)
-            await engine._set_stage_state(stage_name, StageExecutionState.PREPARING)
-            engine._worker_pool = MagicMock()
             started = time.monotonic()
             with caplog.at_level(logging.DEBUG, logger="pivot.storage.state"):
-                skipped = await engine._try_skip_in_coordinator(
-                    stage_name=stage_name,
-                    stage_info=stage_info,
-                    overrides=parameters.ParamsOverrides(),
-                    force=False,
-                    store_spec=_helper_store_spec(cache_dir, tmp_path),
-                    state_dir=tmp_path / ".pivot",
-                    project_root=tmp_path,
-                    results=results,
-                    run_id="run-held-lock",
-                    no_commit=False,
-                )
+                results = await _helper_settle_ready(engine, tmp_path, cache_dir)
             elapsed = time.monotonic() - started
     finally:
         release.set()
         holder.join(30)
 
-    assert skipped is True
     assert results[stage_name]["status"] == StageStatus.CACHED
     assert elapsed < 2.0 + 5, "The save waits 2 s for the lock, not a pivot write's 30 s"
     assert "Not saving 1 file hashes" in caplog.text
@@ -2618,55 +2510,1283 @@ async def test_coordinator_skip_check_gives_up_its_save_after_2_s_of_a_held_writ
         assert state_db.get(raw, raw.stat()) is None, "Nothing was saved under the lock"
 
 
+_HELPER_RUN_KEY = "0123456789abcdef" * 4
+_HELPER_FIRST = "settle/_helper_cancel_first"
+_HELPER_SECOND = "settle/_helper_cancel_second"
+_HELPER_THIRD = "settle/_helper_cancel_third"
+_HELPER_OTHER = "settle/_helper_cancel_other"
+_HELPER_LATE = "settle/_helper_cancel_late"
+_HELPER_HIDDEN = "A project module hides a module Pivot's child processes import"
+
+
+def _helper_settle_pipeline(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    chain: bool = False,
+    consumers: bool = False,
+    late: bool = False,
+) -> Pipeline:
+    """Pipeline ``settle`` in a project at ``tmp_path``, whose stages first and other read
+    nothing. With ``chain``, second reads first's output and third reads second's; with
+    ``consumers``, second reads first's output and third reads other's; with ``late``, a third
+    stage that reads nothing, late, is beside them."""
+    (tmp_path / ".pivot").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    with Pipeline("settle", root=tmp_path) as pipeline:
+        first = _helper_cancel_first()
+        other = _helper_cancel_other()
+        if chain:
+            _helper_cancel_third(_helper_cancel_second(first))
+        if consumers:
+            _helper_cancel_second(first)
+            _helper_cancel_third(other)
+        if late:
+            _helper_cancel_late()
+    return pipeline
+
+
+def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name: str) -> None:
+    """Write ``stage_name``'s output and the lock a run that wrote it leaves: its fingerprint and
+    params, the hash of each dependency as it is on disk, and the output's hash."""
+    stage_info = pipeline.get_stage(stage_name)
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path,
+        pipeline_name=pipeline.name,
+        input_bindings=pipeline.input_bindings,
+    )
+    (out,) = stage_info["outs"]
+    output_path = store.resolve_display_path(out)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(f"{stage_name} output")
+    state_dir = stage_info["state_dir"] or tmp_path / ".pivot"
+    lock.get_stages_dir(state_dir).mkdir(parents=True, exist_ok=True)
+    with state_mod.StateDB(state_dir) as state_db:
+        lock.StageLock(stage_name, lock.get_stages_dir(state_dir)).write(
+            LockData(
+                code_manifest=pipeline.ensure_fingerprint(stage_name),
+                params=parameters.get_effective_params(
+                    stage_info["params"], stage_name, parameters.ParamsOverrides()
+                ),
+                dep_hashes={
+                    dep.identity: store.hash_artifact(dep, state_db)
+                    for dep in stage_info["deps"].values()
+                },
+                output_hashes={out.identity: worker.hash_output(output_path, state_db)[0]},
+            )
+        )
+
+
+def _helper_out_key(pipeline: Pipeline, stage_name: str) -> str:
+    """The artifact lock key of ``stage_name``'s one output."""
+    (out,) = pipeline.get_stage(stage_name)["outs"]
+    return types.identity_key(out.identity)
+
+
+def _helper_take_write(tmp_path: pathlib.Path, key: str) -> artifact_lock.LockHandle:
+    """WRITE on artifact ``key`` in the project at ``tmp_path``, as a stage that writes it holds."""
+    service = artifact_lock.LocalFlockLockService(tmp_path / ".pivot" / "locks")
+    return service.acquire_many(
+        [artifact_lock.LockRequest(key=key, mode=artifact_lock.LockMode.WRITE)]
+    )
+
+
+def _helper_write_free(tmp_path: pathlib.Path, key: str) -> bool:
+    """Whether WRITE on artifact ``key`` can be taken at once, without waiting: no artifact lock
+    on it is held. It opens the lock file ``artifact_lock.LocalFlockLockService`` uses for the
+    key, and closing it gives back what it took."""
+    path = tmp_path / ".pivot" / "locks" / hashlib.sha256(key.encode()).hexdigest()
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def _helper_decision(
+    stage_name: str, outcome: types.DecisionOutcome, reason: str, run_key: str | None
+) -> skip.Decision:
+    """A decision of ``stage_name`` that read nothing, as ``skip.decide`` builds it."""
+    return skip.Decision(
+        outcome=outcome,
+        reason=reason,
+        source=None,
+        run_key=run_key,
+        waits_on=[],
+        explanation=types.StageExplanation(
+            stage_name=stage_name,
+            will_run=outcome in ("run", "cannot_run", "waits"),
+            is_forced=False,
+            reason=reason,
+            code_changes=[],
+            param_changes=[],
+            dep_changes=[],
+            upstream_stale=[],
+            outcome=outcome,
+            run_key=run_key,
+            waits_on=[],
+        ),
+        params={},
+        dep_hashes={},
+        to_restore=[],
+        row=None,
+        miss=None,
+    )
+
+
+def _helper_settled_run(
+    stage_name: str, held: artifact_lock.LockHandle | None = None
+) -> settle.Settled:
+    """A settle that sends ``stage_name`` to run, holding ``held`` (by default nothing) for it."""
+    return settle.Settled(
+        decision=_helper_decision(stage_name, "run", "No previous run", _HELPER_RUN_KEY),
+        result=None,
+        held=artifact_lock.LockHandle([]) if held is None else held,
+        remote_miss=None,
+        remote_unreachable=False,
+    )
+
+
+def _helper_settled_cached(
+    stage_name: str, deferred_writes: types.DeferredWrites | None = None
+) -> settle.Settled:
+    """A settle that caches ``stage_name`` on its matching lock, with ``deferred_writes``."""
+    result = types.StageResult(
+        status=StageStatus.CACHED,
+        reason="unchanged",
+        outcome="skip",
+        run_key=_HELPER_RUN_KEY,
+        input_hash=run_history.local_run_cache_key(_HELPER_RUN_KEY),
+        output_lines=[],
+    )
+    if deferred_writes is not None:
+        result["deferred_writes"] = deferred_writes
+    return settle.Settled(
+        decision=_helper_decision(stage_name, "skip", "unchanged", _HELPER_RUN_KEY),
+        result=result,
+        held=None,
+        remote_miss=None,
+        remote_unreachable=False,
+    )
+
+
+def _helper_settled_failed(stage_name: str, reason: str) -> settle.Settled:
+    """A settle that fails ``stage_name``, which cannot run, with ``reason``."""
+    return settle.Settled(
+        decision=_helper_decision(stage_name, "cannot_run", reason, None),
+        result=types.StageResult(
+            status=StageStatus.FAILED,
+            reason=reason,
+            outcome="cannot_run",
+            run_key=None,
+            input_hash=None,
+            output_lines=[],
+        ),
+        held=None,
+        remote_miss=None,
+        remote_unreachable=False,
+    )
+
+
+def _helper_row_writes(stage_name: str) -> types.DeferredWrites:
+    """The deferred writes of a cached stage that files a run-cache row of ``stage_name``."""
+    return types.DeferredWrites(
+        run_cache_input_hash=run_history.local_run_cache_key(_HELPER_RUN_KEY),
+        run_cache_entry=run_history.RunCacheEntry(
+            run_id="settled",
+            output_hashes=[
+                run_history.OutputHashEntry(path=stage_name, hash="feedfacefeedface", isexec=False)
+            ],
+        ),
+    )
+
+
+def _helper_row_filed(tmp_path: pathlib.Path, stage_name: str) -> bool:
+    """Whether the run cache holds the row ``_helper_row_writes`` files for ``stage_name``."""
+    with state_mod.StateDB(tmp_path / ".pivot", readonly=True) as state_db:
+        found = state_db.lookup_run_cache(
+            stage_name, run_history.local_run_cache_key(_HELPER_RUN_KEY)
+        )
+    return found is not None
+
+
+def _helper_together(
+    barrier: threading.Barrier, settled: Callable[[], settle.Settled]
+) -> Callable[[], settle.Settled]:
+    """A settle that returns what ``settled`` gives once every settle of ``barrier`` reached it."""
+
+    def _settle() -> settle.Settled:
+        barrier.wait()
+        return settled()
+
+    return _settle
+
+
+def _helper_held_until(
+    entered: threading.Event, release: threading.Event, settled: Callable[[], settle.Settled]
+) -> Callable[[], settle.Settled]:
+    """A settle that sets ``entered``, waits for ``release``, then returns what ``settled``
+    gives."""
+
+    def _settle() -> settle.Settled:
+        entered.set()
+        assert release.wait(10), "the test let the settle return"
+        return settled()
+
+    return _settle
+
+
+@final
+class _HelperSettles:
+    """Stands for ``settle.settle_stage``: each stage's settle is the function the test gives
+    for it, run on the settle's thread, and each call is recorded."""
+
+    def __init__(self, settles: dict[str, Callable[[], settle.Settled]]) -> None:
+        self.settles = settles
+        self.calls = list[str]()
+        self._lock = threading.Lock()
+
+    def __call__(
+        self,
+        stage_name: str,
+        stage_info: worker.WorkerStageInfo,
+        cache_dir: pathlib.Path,
+        *,
+        remote: run_cache.RemoteRef | None,
+        remote_unreachable: threading.Event,
+        on_lock_status: artifact_lock.StatusCallback | None = None,
+    ) -> settle.Settled:
+        with self._lock:
+            self.calls.append(stage_name)
+        return self.settles[stage_name]()
+
+
+@final
+class _HelperRefusal:
+    """Stands for ``admission.refuse_hidden_dependencies``: each call is counted and refused."""
+
+    def __init__(self) -> None:
+        self.raised = list[exceptions.HiddenDependencyError]()
+        self.refused = threading.Event()
+        self._lock = threading.Lock()
+
+    def __call__(self, *_args: object) -> None:
+        error = exceptions.HiddenDependencyError(_HELPER_HIDDEN)
+        with self._lock:
+            self.raised.append(error)
+        self.refused.set()
+        raise error
+
+
+@final
+class _HelperRunPool:
+    """Stands for ``WorkerPool``: ``start`` counts each start and awaits ``on_start``; a
+    submission puts the stage's ``lines`` on the output queue and returns the future
+    ``futures`` gives for the stage, or one done with a RAN result."""
+
+    def __init__(
+        self,
+        *,
+        futures: dict[str, concurrent.futures.Future[types.StageResult]] | None = None,
+        lines: dict[str, list[str]] | None = None,
+        on_start: Callable[[], Awaitable[object]] | None = None,
+    ) -> None:
+        self.in_run = False
+        self.starts = 0
+        self.submitted = list[str]()
+        self._futures = futures or {}
+        self._lines = lines or {}
+        self._on_start = on_start
+        self._queue = _HelperOutputQueue()
+        self._shutdown = threading.Event()
+
+    async def start(self, **_options: object) -> None:
+        self.starts += 1
+        if self._on_start is not None:
+            await self._on_start()
+        self.in_run = True
+
+    def output_queue(self) -> _HelperOutputQueue:
+        if not self.in_run:
+            raise RuntimeError("WorkerPool not started")
+        return self._queue
+
+    def shutdown_event(self) -> threading.Event:
+        if not self.in_run:
+            raise RuntimeError("WorkerPool not started")
+        return self._shutdown
+
+    def submit(
+        self,
+        fn: Callable[..., types.StageResult],
+        stage_name: str,
+        info: worker.WorkerStageInfo,
+        cache_dir: pathlib.Path,
+        output_queue: queue.Queue[types.OutputMessage | None],
+        *,
+        prestart_target: int,
+    ) -> concurrent.futures.Future[types.StageResult]:
+        self.submitted.append(stage_name)
+        for line in self._lines.get(stage_name, []):
+            output_queue.put(
+                types.LogMessage(
+                    kind=types.OutputMessageKind.LOG, stage=stage_name, line=line, is_stderr=False
+                )
+            )
+        if stage_name in self._futures:
+            return self._futures[stage_name]
+        future = concurrent.futures.Future[types.StageResult]()
+        future.set_result(_helper_ran())
+        return future
+
+    def keep_consumers_warm(self, stage_name: str, count: int) -> None:
+        pass
+
+    def release_consumers(self, stage_name: str) -> None:
+        pass
+
+    def run_due_keepalives(self) -> None:
+        pass
+
+    def record_user_code_files(self, paths: list[str]) -> None:
+        pass
+
+    def mark_workers_unverified(self) -> None:
+        pass
+
+    def stop_accepting(self) -> None:
+        pass
+
+    def end_run(self) -> None:
+        self.in_run = False
+
+    def shutdown(self) -> None:
+        self.in_run = False
+
+    def hard_cancel(self) -> None:
+        self.in_run = False
+
+
+def _helper_ran() -> types.StageResult:
+    """What a worker that ran its stage returns."""
+    return types.StageResult(
+        status=StageStatus.RAN, reason="worker completed", input_hash=None, output_lines=[]
+    )
+
+
+@final
+class _HelperEvents:
+    """The events an engine emits during a test, and a wait for a state of them."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.events = list[OutputEvent]()
+        self._changed = anyio.Event()
+
+    async def capture(self) -> None:
+        receive = self.engine._output_recv
+        assert receive is not None, "the engine owns its output receiver"
+        async for event in receive:
+            self.events.append(event)
+            changed, self._changed = self._changed, anyio.Event()
+            changed.set()
+
+    async def close(self) -> None:
+        send = self.engine._output_send
+        assert send is not None, "the engine owns its output stream"
+        await send.aclose()
+
+    async def wait_for(self, seen: Callable[[], bool]) -> None:
+        while True:
+            changed = self._changed
+            if seen():
+                return
+            await changed.wait()
+
+    def completed(self) -> list[tuple[str, types.CompletionType]]:
+        """Each ``stage_completed`` event's stage and status, in order."""
+        return [
+            (event["stage"], event["status"])
+            for event in self.events
+            if event["type"] == "stage_completed"
+        ]
+
+    def reasons(self) -> dict[str, str]:
+        """Each ``stage_completed`` event's reason, by stage."""
+        return {
+            event["stage"]: event["reason"]
+            for event in self.events
+            if event["type"] == "stage_completed"
+        }
+
+    def entered(self, stage_name: str, state: StageExecutionState) -> bool:
+        return any(
+            event["type"] == "stage_state_changed"
+            and event["stage"] == stage_name
+            and event["state"] == state
+            for event in self.events
+        )
+
+    def started(self, stage_name: str) -> bool:
+        return any(
+            event["type"] == "stage_started" and event["stage"] == stage_name
+            for event in self.events
+        )
+
+
+async def _helper_orchestrate(
+    engine: Engine,
+    tmp_path: pathlib.Path,
+    *,
+    on_error: OnError = OnError.KEEP_GOING,
+    max_workers: int = 2,
+    resource_capacity: dict[str, int] | None = None,
+) -> dict[str, executor_core.ExecutionSummary]:
+    """A committing run of every stage of the engine's pipeline."""
+    return await engine._orchestrate_execution(
+        stages=None,
+        force=False,
+        single_stage=False,
+        parallel=True,
+        max_workers=max_workers,
+        resource_capacity={} if resource_capacity is None else resource_capacity,
+        no_commit=False,
+        on_error=on_error,
+        cache_dir=tmp_path / ".pivot" / "cache",
+    )
+
+
+def _helper_statuses(
+    results: dict[str, executor_core.ExecutionSummary],
+) -> dict[str, tuple[StageStatus, str]]:
+    return {name: (result["status"], result["reason"]) for name, result in results.items()}
+
+
+def _helper_resources_free(engine: Engine) -> bool:
+    """Whether the run's scheduler holds no resource for any stage."""
+    return all(count == 0 for count in engine._scheduler._resource_counts.values())
+
+
+async def _helper_settled(engine: Engine, settling: set[str]) -> None:
+    """Wait until the stages still settling are ``settling``."""
+    while engine._settling != settling:
+        await anyio.lowlevel.checkpoint()
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
-async def test_compute_explanation_saves_the_file_hashes_it_read(
+async def test_a_cached_chain_settles_every_stage_without_a_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    """A chain whose every lock matches, each output on disk: each stage is settled in the
+    coordinator once its producer is cached, and cached there; no worker pool is made."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True)
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD]
+    for stage_name in names:
+        _helper_current_lock(tmp_path, pipeline, stage_name)
+    settles = mocker.spy(settle, "settle_stage")
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                await events.close()
+        pool = engine._worker_pool
+
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.CACHED, "unchanged"))
+    assert sorted(events.completed()) == sorted((name, StageStatus.CACHED) for name in names)
+    assert sorted(call.args[0] for call in settles.call_args_list) == sorted(names)
+    assert pool is None, "a cached chain made a worker pool"
+
+
+@pytest.mark.anyio
+async def test_a_stage_waiting_for_a_lock_holds_up_no_other_stage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process holds WRITE on first's output, so first's settle waits for its artifact
+    locks. other, ready beside it, settles and runs meanwhile; once the lock is let go, first
+    settles and runs too."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    holder = _helper_take_write(tmp_path, _helper_out_key(pipeline, _HELPER_FIRST))
+    seen = list[list[tuple[str, types.CompletionType]]]()
+
+    try:
+        async with Engine(pipeline=pipeline) as engine:
+            events = _HelperEvents(engine)
+
+            async def _release_once_other_ran() -> None:
+                try:
+                    await events.wait_for(
+                        lambda: (_HELPER_OTHER, StageStatus.RAN) in events.completed()
+                        and events.entered(_HELPER_FIRST, StageExecutionState.WAITING_ON_LOCK)
+                    )
+                    seen.append(events.completed())
+                finally:
+                    holder.release()
+
+            results = dict[str, executor_core.ExecutionSummary]()
+            with anyio.fail_after(30):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_release_once_other_ran)
+                    results = await _helper_orchestrate(engine, tmp_path)
+                    await events.close()
+    finally:
+        holder.release()
+
+    assert seen == [[(_HELPER_OTHER, StageStatus.RAN)]], "first had a result while it waited"
+    assert {name: result["status"] for name, result in results.items()} == {
+        _HELPER_FIRST: StageStatus.RAN,
+        _HELPER_OTHER: StageStatus.RAN,
+    }
+    assert pool.submitted == [_HELPER_OTHER, _HELPER_FIRST]
+
+
+@pytest.mark.anyio
+async def test_settling_and_running_stages_share_the_worker_cap(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With one worker, two ready stages take turns although the cpu resource allows both: the
+    second does not start settling while the first settles, nor while the first runs, and
+    settles once the first's worker returns."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    first_entered, release_first = threading.Event(), threading.Event()
+    first_future = concurrent.futures.Future[types.StageResult]()
+    other_entry = list[tuple[bool, bool]]()
+
+    def _other() -> settle.Settled:
+        other_entry.append((release_first.is_set(), first_future.done()))
+        return _helper_settled_run(_HELPER_OTHER)
+
+    settles = _HelperSettles(
+        {
+            _HELPER_FIRST: _helper_held_until(
+                first_entered, release_first, functools.partial(_helper_settled_run, _HELPER_FIRST)
+            ),
+            _HELPER_OTHER: _other,
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[tuple[object, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(first_entered.wait, 10)
+                observed.append(
+                    (
+                        list(settles.calls),
+                        set(engine._settling),
+                        engine._get_stage_state(_HELPER_OTHER),
+                    )
+                )
+                release_first.set()
+                await events.wait_for(lambda: events.started(_HELPER_FIRST))
+                observed.append(
+                    (
+                        list(settles.calls),
+                        len(engine._futures),
+                        engine._get_stage_state(_HELPER_OTHER),
+                    )
+                )
+            finally:
+                release_first.set()
+                if not first_future.done():
+                    first_future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(
+                    engine, tmp_path, max_workers=1, resource_capacity={"cpu": 2}
+                )
+                await events.close()
+
+    assert observed == [
+        ([_HELPER_FIRST], {_HELPER_FIRST}, StageExecutionState.READY),
+        ([_HELPER_FIRST], 1, StageExecutionState.READY),
+    ]
+    assert other_entry == [(True, True)], "other settled while first settled or ran"
+    assert {name: result["status"] for name, result in results.items()} == {
+        _HELPER_FIRST: StageStatus.RAN,
+        _HELPER_OTHER: StageStatus.RAN,
+    }
+
+
+@pytest.mark.anyio
+async def test_a_stage_that_runs_after_a_settle_is_collected_and_its_output_drained(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No worker runs while the run settles first; when first's settle says run, the pool
+    starts, the output drain starts after it, and the run collects the worker's result and
+    the line its stage printed. other is cached in the coordinator."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+                _HELPER_OTHER: functools.partial(_helper_settled_cached, _HELPER_OTHER),
+            }
+        ),
+    )
+    pool = _HelperRunPool(lines={_HELPER_FIRST: ["printed by the stage"]})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+
+    assert _helper_statuses(results) == {
+        _HELPER_FIRST: (StageStatus.RAN, "worker completed"),
+        _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),
+    }
+    assert [
+        (event["stage"], event["line"]) for event in events.events if event["type"] == "log_line"
+    ] == [(_HELPER_FIRST, "printed by the stage")]
+    assert (pool.starts, pool.submitted) == (1, [_HELPER_FIRST])
+
+
+@pytest.mark.anyio
+async def test_two_root_stages_that_run_start_one_pool(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two root stages settle together and both must run. The second asks for the pool while
+    the first starts it, waits for that start, and takes the pool it started: one start."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    barrier = threading.Barrier(2, timeout=10)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                name: _helper_together(barrier, functools.partial(_helper_settled_run, name))
+                for name in (_HELPER_FIRST, _HELPER_OTHER)
+            }
+        ),
+    )
+
+    async with Engine(pipeline=pipeline) as engine:
+        both_asked = anyio.Event()
+        asks = list[None]()
+        ensure = engine._ensure_worker_pool
+
+        async def _ask() -> WorkerPool | None:
+            asks.append(None)
+            if len(asks) == 2:
+                both_asked.set()
+            return await ensure()
+
+        monkeypatch.setattr(engine, "_ensure_worker_pool", _ask)
+        pool = _HelperRunPool(on_start=both_asked.wait)
+        monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+
+    assert pool.starts == 1
+    assert sorted(pool.submitted) == sorted([_HELPER_FIRST, _HELPER_OTHER])
+    assert {name: result["status"] for name, result in results.items()} == {
+        _HELPER_FIRST: StageStatus.RAN,
+        _HELPER_OTHER: StageStatus.RAN,
+    }
+
+
+@pytest.mark.anyio
+async def test_a_settle_error_fails_its_stage_and_no_other(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """first's settle raises while other's is still deciding. first alone fails, with the error
+    as its reason; other's settle is not cancelled, other runs, and the run returns its results
+    with no exception group."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    other_entered, release_other = threading.Event(), threading.Event()
+
+    def _broken() -> settle.Settled:
+        raise RuntimeError("settle broke")
+
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: _broken,
+                _HELPER_OTHER: _helper_held_until(
+                    other_entered,
+                    release_other,
+                    functools.partial(_helper_settled_run, _HELPER_OTHER),
+                ),
+            }
+        ),
+    )
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _release_once_first_failed() -> None:
+            try:
+                await events.wait_for(
+                    lambda: (_HELPER_FIRST, StageStatus.FAILED) in events.completed()
+                )
+            finally:
+                release_other.set()
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_release_once_first_failed)
+                results = await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+
+    assert other_entered.is_set()
+    assert _helper_statuses(results) == {
+        _HELPER_FIRST: (StageStatus.FAILED, "Error: Unexpected RuntimeError: settle broke"),
+        _HELPER_OTHER: (StageStatus.RAN, "worker completed"),
+    }
+    assert results[_HELPER_FIRST].get("outcome") == "cannot_run"
+    assert sorted(events.completed()) == sorted(
+        [(_HELPER_FIRST, StageStatus.FAILED), (_HELPER_OTHER, StageStatus.RAN)]
+    )
+
+
+@pytest.mark.anyio
+async def test_start_passes_do_not_interleave(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """first and other are cached together while the pass that started them still runs: the
+    start each of their settles asks for waits for that pass, which passes again, so no two
+    passes run at once and each consumer, second and third, is started once."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True)
+    barrier = threading.Barrier(2, timeout=10)
+    settles = _HelperSettles(
+        {
+            _HELPER_FIRST: _helper_together(
+                barrier, functools.partial(_helper_settled_cached, _HELPER_FIRST)
+            ),
+            _HELPER_OTHER: _helper_together(
+                barrier, functools.partial(_helper_settled_cached, _HELPER_OTHER)
+            ),
+            _HELPER_SECOND: functools.partial(_helper_settled_cached, _HELPER_SECOND),
+            _HELPER_THIRD: functools.partial(_helper_settled_cached, _HELPER_THIRD),
+        }
+    )
+    monkeypatch.setattr(settle, "settle_stage", settles)
+    running = list[int]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        active = 0
+        asked_during_a_pass = anyio.Event()
+        start_pass = engine._start_ready_pass
+        start = engine._start_ready_stages
+
+        async def _pass(scope: engine_mod._RunScope) -> int:
+            nonlocal active
+            active += 1
+            running.append(active)
+            try:
+                started = await start_pass(scope)
+                if len(running) == 1:
+                    # The run's first pass runs on until a start is asked for meanwhile
+                    await asked_during_a_pass.wait()
+                return started
+            finally:
+                active -= 1
+
+        async def _start(scope: engine_mod._RunScope) -> None:
+            if active:
+                asked_during_a_pass.set()
+            await start(scope)
+
+        monkeypatch.setattr(engine, "_start_ready_pass", _pass)
+        monkeypatch.setattr(engine, "_start_ready_stages", _start)
+        events = _HelperEvents(engine)
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                results = await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD]
+    assert max(running) == 1, "two start passes ran at once"
+    assert collections.Counter(settles.calls) == collections.Counter(names)
+    assert sorted(events.completed()) == sorted((name, StageStatus.CACHED) for name in names)
+    assert {name: result["status"] for name, result in results.items()} == dict.fromkeys(
+        names, StageStatus.CACHED
+    )
+
+
+@pytest.mark.anyio
+async def test_fail_fast_cancels_a_stage_whose_settle_returns_run_after_a_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under fail-fast, first's settle fails it while other's settle still decides; the run
+    blocks second and third. other's settle then says run, holding WRITE on its output: the run
+    starts no stage after the failure, so other is cancelled, its lock let go, and no pool
+    starts."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True)
+    other_key = _helper_out_key(pipeline, _HELPER_OTHER)
+    other_entered, release_other = threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(
+                    _helper_settled_failed, _HELPER_FIRST, "Missing deps: raw"
+                ),
+                _HELPER_OTHER: _helper_held_until(
+                    other_entered,
+                    release_other,
+                    lambda: _helper_settled_run(
+                        _HELPER_OTHER, _helper_take_write(tmp_path, other_key)
+                    ),
+                ),
+            }
+        ),
+    )
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _release_once_blocked() -> None:
+            try:
+                await events.wait_for(
+                    lambda: (_HELPER_SECOND, StageStatus.BLOCKED) in events.completed()
+                )
+            finally:
+                release_other.set()
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_release_once_blocked)
+                results = await _helper_orchestrate(engine, tmp_path, on_error=OnError.FAIL)
+                await events.close()
+        resources_free = _helper_resources_free(engine)
+
+    blocked = f"upstream '{_HELPER_FIRST}' failed"
+    assert _helper_statuses(results) == {
+        _HELPER_FIRST: (StageStatus.FAILED, "Missing deps: raw"),
+        _HELPER_SECOND: (StageStatus.BLOCKED, blocked),
+        _HELPER_THIRD: (StageStatus.BLOCKED, blocked),
+        _HELPER_OTHER: (StageStatus.CANCELLED, "cancelled"),
+    }
+    assert collections.Counter(stage for stage, _ in events.completed()) == collections.Counter(
+        results
+    )
+    assert (pool.starts, pool.submitted) == (0, [])
+    assert _helper_write_free(tmp_path, other_key), "other's artifact lock stayed held"
+    assert resources_free
+
+
+@pytest.mark.anyio
+async def test_a_pool_refusal_is_probed_once_per_run_and_again_next_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a session, first and other say run together and the pool's start refuses: the
+    children's imports are checked once in that run, and each stage fails with the refusal.
+    The session's next run checks them again."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    refusal = _HelperRefusal()
+    monkeypatch.setattr(admission, "refuse_hidden_dependencies", refusal)
+    probes = list[int]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        engine._exit_on_completion = False
+        events = _HelperEvents(engine)
+        with anyio.fail_after(60):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                for _ in range(2):
+                    barrier = threading.Barrier(2, timeout=10)
+                    monkeypatch.setattr(
+                        settle,
+                        "settle_stage",
+                        _HelperSettles(
+                            {
+                                name: _helper_together(
+                                    barrier, functools.partial(_helper_settled_run, name)
+                                )
+                                for name in (_HELPER_FIRST, _HELPER_OTHER)
+                            }
+                        ),
+                    )
+                    with pytest.raises(exceptions.HiddenDependencyError):
+                        await _helper_orchestrate(engine, tmp_path)
+                    probes.append(len(refusal.raised))
+                await events.close()
+
+    assert probes == [1, 2]
+    failed = [(_HELPER_FIRST, StageStatus.FAILED), (_HELPER_OTHER, StageStatus.FAILED)]
+    assert sorted(events.completed()) == sorted(failed * 2)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "on_error",
+    [pytest.param(OnError.FAIL, id="fail_fast"), pytest.param(OnError.KEEP_GOING, id="keep_going")],
+)
+async def test_a_session_pool_refusal_fails_each_stage_that_needs_a_worker_once(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
-    no_commit: bool,
+    on_error: OnError,
 ) -> None:
-    """The explanation the engine computes for a stage it starts saves the hash of each file
-    it had to read, so the next explanation reads none of them. It makes one attempt, never
-    waiting for the write lock while the run starts stages, and a `--no-commit` run saves them
-    too: a hash entry is a cache its stat check validates, not part of the commit."""
-    pipeline = _helper_watch_pipeline(tmp_path, monkeypatch)
-    stage_name, stage_info = _helper_prepare_coordinator_skip(
-        tmp_path,
-        pipeline,
-        record_generations=False,
-    )
-    raw = tmp_path / "data" / "raw" / "raw.json"
-    # A copy of the input in its place: the same content, a new inode, so no entry matches.
-    copy = raw.with_name("raw.copy")
-    shutil.copy2(raw, copy)
-    copy.replace(raw)
-    cache_dir = tmp_path / ".pivot" / "cache"
-    (cache_dir / "files").mkdir(parents=True)
-    overrides = parameters.ParamsOverrides()
-    worker_info = executor_core.prepare_worker_info(
-        stage_info,
-        pipeline,
-        overrides,
-        "run-test",
-        False,
-        no_commit,
-        tmp_path,
-        default_state_dir=tmp_path / ".pivot",
-        store_spec=_helper_store_spec(cache_dir, tmp_path),
-        pickle_trials={},
-    )
-    write_back = mocker.spy(state_mod, "save_file_hashes")
+    """In a session, first and other say run together, each holding WRITE on its output, and
+    the pool's start refuses. Whatever the error mode, each fails once with the refusal's text,
+    second and third below them are blocked, every artifact lock and resource is let go, and
+    nothing is submitted."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True)
+    keys = {name: _helper_out_key(pipeline, name) for name in (_HELPER_FIRST, _HELPER_OTHER)}
+    barrier = threading.Barrier(2, timeout=10)
 
-    async with Engine(pipeline=pipeline) as engine:
-        explanation = await engine._compute_explanation(
-            stage_name, worker_info, stage_info, overrides, False
+    def _holding(stage_name: str) -> Callable[[], settle.Settled]:
+        return _helper_together(
+            barrier,
+            lambda: _helper_settled_run(stage_name, _helper_take_write(tmp_path, keys[stage_name])),
         )
 
-    assert explanation is not None
-    assert explanation["will_run"] is False, explanation["reason"]
-    with state_mod.StateDB(tmp_path / ".pivot", readonly=True) as state_db:
-        saved = state_db.get(raw, raw.stat())
-    assert write_back.call_args.kwargs["timeout"] == 0
-    assert write_back.call_args.kwargs["create"] is False
-    assert saved == cache.hash_file(raw)[0]
+    monkeypatch.setattr(
+        settle, "settle_stage", _HelperSettles({name: _holding(name) for name in keys})
+    )
+    refusal = _HelperRefusal()
+    monkeypatch.setattr(admission, "refuse_hidden_dependencies", refusal)
+    submit = mocker.spy(WorkerPool, "submit")
+
+    async with Engine(pipeline=pipeline) as engine:
+        engine._exit_on_completion = False
+        events = _HelperEvents(engine)
+        errors = list[exceptions.HiddenDependencyError]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                with pytest.raises(exceptions.HiddenDependencyError) as raised:
+                    await _helper_orchestrate(engine, tmp_path, on_error=on_error)
+                errors.append(raised.value)
+                await events.close()
+        settling = set(engine._settling)
+        resources_free = _helper_resources_free(engine)
+
+    (error,) = errors
+    assert error is refusal.raised[0]
+    assert len(refusal.raised) == 1
+    assert sorted(events.completed()) == sorted(
+        [
+            (_HELPER_FIRST, StageStatus.FAILED),
+            (_HELPER_OTHER, StageStatus.FAILED),
+            (_HELPER_SECOND, StageStatus.BLOCKED),
+            (_HELPER_THIRD, StageStatus.BLOCKED),
+        ]
+    )
+    reasons = events.reasons()
+    assert (reasons[_HELPER_FIRST], reasons[_HELPER_OTHER]) == (str(error),) * 2
+    assert all(_helper_write_free(tmp_path, key) for key in keys.values())
+    assert (settling, resources_free, submit.call_count) == (set(), True, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("later", ["later_cached", "later_run"])
+async def test_a_session_pool_refusal_leaves_a_settling_stage_to_its_own_result(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, later: str
+) -> None:
+    """In a session under fail-fast, first and other say run together and the pool's start
+    refuses while late still settles: late is not failed for their refusal. Its own result
+    then decides: cached, it is cached and its run-cache row filed; run, it fails with the
+    stored refusal, not cancelled, with no second check of the children's imports."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
+    late_key = _helper_out_key(pipeline, _HELPER_LATE)
+    barrier = threading.Barrier(2, timeout=10)
+    late_entered, release_late = threading.Event(), threading.Event()
+
+    def _late() -> settle.Settled:
+        if later == "later_cached":
+            return _helper_settled_cached(_HELPER_LATE, _helper_row_writes(_HELPER_LATE))
+        return _helper_settled_run(_HELPER_LATE, _helper_take_write(tmp_path, late_key))
+
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: _helper_together(
+                    barrier, functools.partial(_helper_settled_run, _HELPER_FIRST)
+                ),
+                _HELPER_OTHER: _helper_together(
+                    barrier, functools.partial(_helper_settled_run, _HELPER_OTHER)
+                ),
+                _HELPER_LATE: _helper_held_until(late_entered, release_late, _late),
+            }
+        ),
+    )
+    refusal = _HelperRefusal()
+    monkeypatch.setattr(admission, "refuse_hidden_dependencies", refusal)
+    submit = mocker.spy(WorkerPool, "submit")
+    while_refused = list[tuple[list[str], bool, StageExecutionState]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        engine._exit_on_completion = False
+        events = _HelperEvents(engine)
+
+        async def _release_once_both_failed() -> None:
+            try:
+                await events.wait_for(
+                    lambda: {
+                        (_HELPER_FIRST, StageStatus.FAILED),
+                        (_HELPER_OTHER, StageStatus.FAILED),
+                    }
+                    <= set(events.completed())
+                )
+                while_refused.append(
+                    (
+                        [stage for stage, _ in events.completed()],
+                        _HELPER_LATE in engine._settling,
+                        engine._get_stage_state(_HELPER_LATE),
+                    )
+                )
+            finally:
+                release_late.set()
+
+        errors = list[exceptions.HiddenDependencyError]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_release_once_both_failed)
+                with pytest.raises(exceptions.HiddenDependencyError) as raised:
+                    await _helper_orchestrate(
+                        engine, tmp_path, on_error=OnError.FAIL, max_workers=3
+                    )
+                errors.append(raised.value)
+                await events.close()
+        settling = set(engine._settling)
+        resources_free = _helper_resources_free(engine)
+
+    assert late_entered.is_set()
+    assert len(while_refused) == 1
+    completed_then, late_settling, late_state = while_refused[0]
+    assert _HELPER_LATE not in completed_then
+    assert (late_settling, late_state) == (True, StageExecutionState.PREPARING)
+    late_status = StageStatus.CACHED if later == "later_cached" else StageStatus.FAILED
+    assert sorted(events.completed()) == sorted(
+        [
+            (_HELPER_FIRST, StageStatus.FAILED),
+            (_HELPER_OTHER, StageStatus.FAILED),
+            (_HELPER_LATE, late_status),
+        ]
+    )
+    reasons = events.reasons()
+    if later == "later_cached":
+        assert reasons[_HELPER_LATE] == "unchanged"
+        assert _helper_row_filed(tmp_path, _HELPER_LATE)
+    else:
+        assert reasons[_HELPER_LATE] == str(errors[0])
+        assert _helper_write_free(tmp_path, late_key), "late's artifact lock stayed held"
+    assert len(refusal.raised) == 1
+    assert (settling, resources_free, submit.call_count) == (set(), True, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("later", ["later_cached", "later_run"])
+async def test_a_one_shot_pool_refusal_is_raised_once_after_the_settles_finish(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, later: str
+) -> None:
+    """In a one-shot run, first and other say run together, holding WRITE on their outputs, and
+    the pool's start refuses while late still settles. Neither is failed for the refusal: their
+    locks and resources are let go and nothing is submitted. late's own result then follows its
+    path: cached, its run-cache row is filed; run, its lock is let go and nothing more is
+    checked. The refusal itself is raised once the settles end, as it was raised."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, late=True)
+    keys = {
+        name: _helper_out_key(pipeline, name)
+        for name in (_HELPER_FIRST, _HELPER_OTHER, _HELPER_LATE)
+    }
+    barrier = threading.Barrier(2, timeout=10)
+    late_entered, release_late = threading.Event(), threading.Event()
+
+    def _holding(stage_name: str) -> Callable[[], settle.Settled]:
+        return lambda: _helper_settled_run(
+            stage_name, _helper_take_write(tmp_path, keys[stage_name])
+        )
+
+    def _late() -> settle.Settled:
+        if later == "later_cached":
+            return _helper_settled_cached(_HELPER_LATE, _helper_row_writes(_HELPER_LATE))
+        return _holding(_HELPER_LATE)()
+
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: _helper_together(barrier, _holding(_HELPER_FIRST)),
+                _HELPER_OTHER: _helper_together(barrier, _holding(_HELPER_OTHER)),
+                _HELPER_LATE: _helper_held_until(late_entered, release_late, _late),
+            }
+        ),
+    )
+    refusal = _HelperRefusal()
+    monkeypatch.setattr(admission, "refuse_hidden_dependencies", refusal)
+    submit = mocker.spy(WorkerPool, "submit")
+    while_refused = list[tuple[list[tuple[str, types.CompletionType]], bool, bool, bool]]()
+    ended = anyio.Event()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _release_once_the_others_settled() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(refusal.refused.wait, 10)
+                await _helper_settled(engine, {_HELPER_LATE})
+                while_refused.append(
+                    (
+                        events.completed(),
+                        ended.is_set(),
+                        _helper_write_free(tmp_path, keys[_HELPER_FIRST]),
+                        _helper_write_free(tmp_path, keys[_HELPER_OTHER]),
+                    )
+                )
+            finally:
+                release_late.set()
+
+        errors = list[exceptions.HiddenDependencyError]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_release_once_the_others_settled)
+                with pytest.raises(exceptions.HiddenDependencyError) as raised:
+                    try:
+                        await _helper_orchestrate(
+                            engine, tmp_path, on_error=OnError.FAIL, max_workers=3
+                        )
+                    finally:
+                        ended.set()
+                errors.append(raised.value)
+                await events.close()
+        settling = set(engine._settling)
+        resources_free = _helper_resources_free(engine)
+
+    (error,) = errors
+    assert type(error) is exceptions.HiddenDependencyError
+    assert error is refusal.raised[0]
+    assert len(refusal.raised) == 1
+    assert while_refused == [([], False, True, True)]
+    if later == "later_cached":
+        assert events.completed() == [(_HELPER_LATE, StageStatus.CACHED)]
+        assert _helper_row_filed(tmp_path, _HELPER_LATE)
+    else:
+        assert events.completed() == []
+        assert _helper_write_free(tmp_path, keys[_HELPER_LATE]), "late's lock stayed held"
+    assert (settling, resources_free, submit.call_count) == (set(), True, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late", ["late_cached", "late_run"])
+async def test_a_late_result_of_a_finished_stage_only_releases_its_handle(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    late: str,
+) -> None:
+    """first finishes elsewhere while its settle still decides. The settle's late result is not
+    a second completion: no second event, deferred write or resource release, and no worker;
+    only the artifact locks it holds are let go."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    first_key = _helper_out_key(pipeline, _HELPER_FIRST)
+    first_entered, release_first = threading.Event(), threading.Event()
+
+    def _late() -> settle.Settled:
+        if late == "late_cached":
+            return _helper_settled_cached(_HELPER_FIRST, _helper_row_writes(_HELPER_FIRST))
+        return _helper_settled_run(_HELPER_FIRST, _helper_take_write(tmp_path, first_key))
+
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: _helper_held_until(first_entered, release_first, _late),
+                _HELPER_OTHER: functools.partial(_helper_settled_cached, _HELPER_OTHER),
+            }
+        ),
+    )
+    pool = _HelperRunPool()
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _finish_first_elsewhere() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(first_entered.wait, 10)
+                scope = engine._run_scope
+                assert scope is not None, "the run shares its scope while it runs"
+                await engine._complete_stage(
+                    _HELPER_FIRST,
+                    types.StageResult(
+                        status=StageStatus.FAILED,
+                        reason="finished elsewhere",
+                        input_hash=None,
+                        output_lines=[],
+                    ),
+                    time.perf_counter(),
+                    scope,
+                    on_lock=False,
+                )
+            finally:
+                release_first.set()
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_mod.__name__),
+            anyio.fail_after(30),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_finish_first_elsewhere)
+                results = await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+        settling = set(engine._settling)
+        resources_free = _helper_resources_free(engine)
+
+    assert _helper_statuses(results) == {
+        _HELPER_FIRST: (StageStatus.FAILED, "finished elsewhere"),
+        _HELPER_OTHER: (StageStatus.CACHED, "unchanged"),
+    }
+    assert sorted(events.completed()) == sorted(
+        [(_HELPER_FIRST, StageStatus.FAILED), (_HELPER_OTHER, StageStatus.CACHED)]
+    )
+    assert not _helper_row_filed(tmp_path, _HELPER_FIRST), "the late result's write applied"
+    assert _helper_write_free(tmp_path, first_key), "the late result's lock stayed held"
+    assert (pool.starts, pool.submitted) == (0, [])
+    assert [record.getMessage() for record in caplog.records] == []
+    assert (settling, resources_free) == (set(), True)

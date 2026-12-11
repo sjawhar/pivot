@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 
-from pivot import config, run_history
+from pivot import config, exceptions, run_history
 from pivot.executor import settle, worker
 from pivot.remote import run_cache
 from pivot.storage import artifact_lock, naming, state
@@ -310,6 +310,53 @@ def test_settle_sends_a_row_a_prune_removed_to_run(
         assert pruned[:1] == [2], "the prune dropped the row of each run"
         assert helpers.worker_output_path(project).read_text() == "V2"
         assert helpers.lock_run_key(project, helpers.WORKER_STAGE) == replaced_key
+
+
+def _helper_restore_nothing(
+    restores: list[run_history.RunCacheEntry],
+    real: Callable[..., worker.RunCacheSkipResult | None],
+    entry: run_history.RunCacheEntry,
+    *args: object,
+    restore: bool = True,
+    **kwargs: object,
+) -> worker.RunCacheSkipResult | None:
+    """``worker.try_skip_via_run_cache`` (``real``), whose check (``restore`` False) passes as
+    the real one does and whose restore finds nothing to restore, each time, noting the row of
+    each restore."""
+    if not restore:
+        return real(entry, *args, restore=False, **kwargs)
+    restores.append(entry)
+    return None
+
+
+def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """The local row passes the decision's check each time, and its restore finds nothing to
+    restore each time. The settle decides once more after the first restore, then raises an
+    error that names the stage and the outcome. The output and the lock stay as they were, and
+    no artifact lock stays held."""
+    _, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    restores = list[run_history.RunCacheEntry]()
+    mocker.patch.object(
+        worker,
+        "try_skip_via_run_cache",
+        functools.partial(_helper_restore_nothing, restores, worker.try_skip_via_run_cache),
+    )
+
+    with pytest.raises(exceptions.CacheRestoreError) as raised:
+        _helper_settle(_helper_info(project, worker_env), worker_env)
+
+    assert str(raised.value) == (
+        f"Stage '{helpers.WORKER_STAGE}': its run_cache decision failed to apply twice; what it "
+        + "found to restore was gone each time the restore read it again"
+    )
+    assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
+    assert _helper_seen(project) == _Seen("V2", replaced_key)
+    assert _helper_output_free(project), "the settle left an artifact lock held"
 
 
 def test_settle_holds_the_artifact_locks_of_a_stage_it_sends_to_run(

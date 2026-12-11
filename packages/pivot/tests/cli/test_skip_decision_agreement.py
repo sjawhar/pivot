@@ -866,7 +866,6 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
     with state.StateDB(root / ".pivot") as db:
         db.apply_deferred_writes(
             stage,
-            [],
             types.DeferredWrites(
                 run_cache_input_hash=run_history.local_run_cache_key(key),
                 run_cache_entry=entry,

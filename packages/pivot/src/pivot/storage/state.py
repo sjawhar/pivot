@@ -32,8 +32,6 @@ if TYPE_CHECKING:
 # Key prefixes for different entry types
 _HASH_PREFIX = b"hash:"  # File hash entries
 _INODE_PREFIX = b"inode:"  # File identity (st_dev, st_ino) -> hash: key of one path with it
-_GEN_PREFIX = b"gen:"  # Output generation counters (identity-based)
-_DEP_PREFIX = b"dep:"  # Stage dependency generations (identity-based)
 _REMOTE_PREFIX = b"remote:"  # Remote index entries
 _REMOTE_URL_PREFIX = b"remote_url:"  # Remote URL tracking
 _RUN_PREFIX = b"run:"  # Run history entries
@@ -297,7 +295,6 @@ def _make_key_file_hash(path: str | os.PathLike[str]) -> bytes:
     ``path.stat()``, which follows them. An entry read through a link retargeted at another
     file, on this filesystem or on another one (where an inode number can repeat), no longer
     matches, and the file is hashed again. ``os.fsencode`` keeps names that are not UTF-8.
-    Contrast with _make_key_output_generation(), which keys an artifact identity.
     """
     return _HASH_PREFIX + os.fsencode(os.path.abspath(path))
 
@@ -418,14 +415,6 @@ def _identity_candidate(
 _CACHE_ERRORS = (exceptions.PivotDBWriteTimeoutError, StateDBError, lmdb.Error, OSError)
 
 
-def _make_key_output_generation(identity: str) -> bytes:
-    return _GEN_PREFIX + identity.encode()
-
-
-def _make_key_dep_generation(stage_name: str, dep_identity: str) -> bytes:
-    return _DEP_PREFIX + f"{stage_name}:{dep_identity}".encode()
-
-
 def _is_dict_of[T](value: object, kind: type[T]) -> typing.TypeGuard[dict[str, T]]:
     return isinstance(value, dict) and all(
         isinstance(key, str) and isinstance(item, kind)
@@ -539,7 +528,7 @@ class PrunePlan(typing.NamedTuple):
 
 
 class StateDB:
-    """LMDB cache of file hashes and generation counters.
+    """LMDB cache of file hashes and the pipeline state its key prefixes name.
 
     StateDB instances for one state directory share one LMDB environment within
     a process. Separate processes open independent environments and LMDB's
@@ -899,99 +888,6 @@ class StateDB:
                         break
                     results.append((bytes(key), bytes(value)))
         return results
-
-    # -------------------------------------------------------------------------
-    # Generation tracking for O(1) skip detection
-    # -------------------------------------------------------------------------
-
-    def get_generation(self, identity: str) -> int | None:
-        """Get generation counter for an output identity. Returns None if not tracked."""
-        self._check_closed()
-        key = _make_key_output_generation(identity)
-        with self._read_transaction() as txn:
-            value = txn.get(key)
-        if value is None:
-            return None
-        return struct.unpack(">Q", value)[0]
-
-    def get_many_generations(self, identities: list[str]) -> dict[str, int | None]:
-        """Batch query for multiple identity generations."""
-        self._check_closed()
-        if not identities:
-            return {}
-        results = dict[str, int | None]()
-        with self._read_transaction() as txn:
-            for identity in identities:
-                key = _make_key_output_generation(identity)
-                value = txn.get(key)
-                if value is None:
-                    results[identity] = None
-                else:
-                    results[identity] = struct.unpack(">Q", value)[0]
-        return results
-
-    def increment_generation(self, identity: str) -> int:
-        """Increment and return new generation (creates with gen=1 if not exists)."""
-        self._check_closed()
-        self._check_write_allowed()
-        key = _make_key_output_generation(identity)
-        if len(key) > _MAX_KEY_SIZE:
-            raise PathTooLongError(
-                "Generation identity too long for tracking "
-                + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-            )
-        try:
-            with self._write_transaction(timeout=self._write_timeout) as txn:
-                value = txn.get(key)
-                new_gen = (struct.unpack(">Q", value)[0] + 1) if value else 1
-                txn.put(key, struct.pack(">Q", new_gen))
-        except lmdb.MapFullError as e:
-            raise self._database_full_error() from e
-        return new_gen
-
-    def get_dep_generations(self, stage_name: str) -> dict[str, int] | None:
-        self._check_closed()
-        prefix = _DEP_PREFIX + stage_name.encode() + b":"
-        results = dict[str, int]()
-        with self._read_transaction() as txn:
-            cursor = txn.cursor()
-            if cursor.set_range(prefix):
-                for key, value in cursor:
-                    if not key.startswith(prefix):
-                        break
-                    dep_identity = key[len(prefix) :].decode()
-                    generation = struct.unpack(">Q", value)[0]
-                    results[dep_identity] = generation
-        return results if results else None
-
-    def record_dep_generations(self, stage_name: str, deps: dict[str, int]) -> None:
-        """Record dependency generations after successful stage execution."""
-        self._check_closed()
-        self._check_write_allowed()
-        prefix = _DEP_PREFIX + stage_name.encode() + b":"
-        for identity in deps:
-            key = _make_key_dep_generation(stage_name, identity)
-            if len(key) > _MAX_KEY_SIZE:
-                raise PathTooLongError(
-                    "Dependency identity too long for tracking "
-                    + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-                )
-        try:
-            with self._write_transaction(timeout=self._write_timeout) as txn:
-                cursor = txn.cursor()
-                keys_to_delete = list[bytes]()
-                if cursor.set_range(prefix):
-                    for key, _ in cursor:
-                        if not key.startswith(prefix):
-                            break
-                        keys_to_delete.append(key)
-                for key in keys_to_delete:
-                    txn.delete(key)
-                for identity, gen in deps.items():
-                    key = _make_key_dep_generation(stage_name, identity)
-                    txn.put(key, struct.pack(">Q", gen))
-        except lmdb.MapFullError as e:
-            raise self._database_full_error() from e
 
     # -------------------------------------------------------------------------
     # Remote index: what each remote held when pivot last saw it there. A hint, which
@@ -1405,12 +1301,7 @@ class StateDB:
     # Deferred writes for multi-process safety
     # -------------------------------------------------------------------------
 
-    def apply_deferred_writes(
-        self,
-        stage_name: str,
-        output_paths: list[str],
-        deferred: DeferredWrites,
-    ) -> None:
+    def apply_deferred_writes(self, stage_name: str, deferred: DeferredWrites) -> None:
         """Apply all deferred writes in a single atomic transaction.
 
         Used by coordinator to apply writes collected from worker processes.
@@ -1420,52 +1311,8 @@ class StateDB:
         self._check_closed()
         self._check_write_allowed()
 
-        # Pre-validate key lengths before starting transaction
-        if "dep_generations" in deferred:
-            for identity in deferred["dep_generations"]:
-                key = _make_key_dep_generation(stage_name, identity)
-                if len(key) > _MAX_KEY_SIZE:
-                    raise PathTooLongError(
-                        "Dependency identity too long "
-                        + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-                    )
-
-        increment_outputs = "increment_outputs" in deferred and deferred["increment_outputs"]
-        if increment_outputs:
-            for identity in output_paths:
-                key = _make_key_output_generation(identity)
-                if len(key) > _MAX_KEY_SIZE:
-                    raise PathTooLongError(
-                        "Output identity too long "
-                        + f"({len(key)} bytes, max {_MAX_KEY_SIZE}): {identity}"
-                    )
-
         try:
             with self._write_transaction(timeout=self._write_timeout) as txn:
-                # Dependency generations (clear old entries first, like record_dep_generations)
-                if "dep_generations" in deferred:
-                    prefix = _DEP_PREFIX + stage_name.encode() + b":"
-                    cursor = txn.cursor()
-                    keys_to_delete = list[bytes]()
-                    if cursor.set_range(prefix):
-                        for key, _ in cursor:
-                            if not key.startswith(prefix):
-                                break
-                            keys_to_delete.append(key)
-                    for key in keys_to_delete:
-                        txn.delete(key)
-                    for identity, gen in deferred["dep_generations"].items():
-                        key = _make_key_dep_generation(stage_name, identity)
-                        txn.put(key, struct.pack(">Q", gen))
-
-                # Output generations (increment only when flag is set)
-                if increment_outputs:
-                    for identity in output_paths:
-                        key = _make_key_output_generation(identity)
-                        value = txn.get(key)
-                        current = struct.unpack(">Q", value)[0] if value else 0
-                        txn.put(key, struct.pack(">Q", current + 1))
-
                 # Run cache (only if both keys present)
                 if "run_cache_input_hash" in deferred and "run_cache_entry" in deferred:
                     key = (
@@ -1635,7 +1482,7 @@ def record_instance_of(
     keep naming another stage than the one the skip found current.
 
     ``reader``, a read-only database of ``state_dir`` the caller holds open (the database the
-    skip reads its generations through), reads that directory's record, so a stage with no
+    skip was decided through), reads that directory's record, so a stage with no
     record costs one read transaction and no open. Only `instance_of` changes, and only a
     directory whose record differs is opened to write. A state database that is missing, or
     that this user cannot open to read, contributes no record and is logged at debug level by
