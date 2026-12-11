@@ -6,8 +6,9 @@ portion `company.client` of `company-client` (`CLIENT`, `CLIENT_FILES`) makes su
 (`CLIENT_AND_SUB_FILES`), the project's `company/local.py` that also holds a lock
 (`LOCAL_WITH_LOCK`), or that leaves a file beside it and runs code of a test's when a second import
 runs it (`SECOND_IMPORT`), a project module that reads it through the package's name
-(`READS_LOCAL`), a `PYTHONPATH` entry from which a worker imports by name (`pythonpath_entry`), a
-project with those installs and files in its root and in such an entry (`project_with`), what the
+(`READS_LOCAL`), a `PYTHONPATH` entry from which a worker imports by name (`pythonpath_entry`),
+files written under a directory (`write_files`), a project with those installs and files in its
+root and in such an entry (`project_with`), what the
 stage of such a project writes (`SHARED_OUTPUT`, the project's value then `LIBRARY_VALUES`), the
 `pipeline.py` whose stage reads `company.local` through the package's name (`TOP_NAME_PIPELINE`),
 the last line of the failure of a stage that reads it so where nothing binds it (`MISSING`), what
@@ -108,6 +109,15 @@ def pythonpath_entry(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) ->
     return extra
 
 
+def write_files(directory: pathlib.Path, files: Mapping[str, str]) -> None:
+    """Write `files` under `directory`, each path relative to it, with its text, making the
+    directories that hold them."""
+    for relative, text in files.items():
+        path = directory / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
 def project_with(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -124,10 +134,8 @@ def project_with(
     install_client_and_fixlib(venv, tmp_path / "src", client)
     project = installed_dists.make_project_in(tmp_path, venv, pipeline_text)
     extra = pythonpath_entry(tmp_path, monkeypatch)
-    for directory, held in ((project.root, files), (extra, extra_files)):
-        for relative, text in held.items():
-            (directory / relative).parent.mkdir(parents=True, exist_ok=True)
-            (directory / relative).write_text(text)
+    write_files(project.root, files)
+    write_files(extra, extra_files)
     return project
 
 

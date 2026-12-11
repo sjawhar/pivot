@@ -962,9 +962,10 @@ class WorkerStageInfo(TypedDict):
     # The submodules the stage reads through their packages (`RegistryStageInfo.read_submodules`)
     # that the coordinator holds bound on them, a package before its submodules
     # (`executor.core.prepare_worker_info`), set when there is one: the name of each that
-    # cloudpickle pickles by reference, which the worker imports, and each it pickles by value that
-    # pickles alone, the module itself, sent in the stage's pickle. The worker binds them on their
-    # packages while the stage runs (`_sent_submodules_bound`). Why:
+    # cloudpickle pickles by reference, which the worker imports, and each it pickles by value whose
+    # trial pickle with the coordinator's own pickler succeeds or raises its refusal of a value the
+    # module holds (`core._pickles_alone`), the module itself, sent in the stage's pickle. The
+    # worker binds them on their packages while the stage runs (`_sent_submodules_bound`). Why:
     # `docs/architecture/fingerprinting.md`, "Imports a Stage Makes While It Runs".
     sent_submodules: NotRequired[tuple[ModuleType | str, ...]]
     # The remote whose run-cache rows the run reads (`pivot repro --remote-run-cache`), or None:
