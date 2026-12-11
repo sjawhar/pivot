@@ -600,9 +600,10 @@ def _format_config_validation_error(
     other value that is a tagged scalar, one tagged ``!!str`` included, or holds one at any depth
     (``display.holds_a_tagged_value``), shows by its kind alone (``display.remote_value_kind``):
     its text can hold a password the free-text rule misses, and its tag can be a URL. So does
-    any other value that holds one list or mapping more than once
-    (``display.holds_a_container_twice`` with ``include_keys=False``), as aliases share one:
-    its text writes the shared one each time. Keys already show by their own rule. A value
+    any other value whose text writes one list or mapping more than once, as aliases share one
+    (``display.holds_a_container_twice`` with ``as_shown``): its values and items count, and each
+    key in it that shows in full; a key holding a list or mapping twice shows by its kind
+    (``display.config_key_kind``), so nothing in it counts. A value
     that repeats only a scalar does not, and shows it at each alias. Any
     other value shows as ``display.config_value_repr`` gives it. A refused value or key too deep
     to show on Python's stack is refused by ``config_files.refusing_too_deep``, naming the
@@ -640,7 +641,7 @@ def _format_config_validation_error(
             elif is_key:
                 shown = display.config_key_repr(value)
             elif display.holds_a_tagged_value(value) or display.holds_a_container_twice(
-                value, include_keys=False
+                value, as_shown=True
             ):
                 shown = display.remote_value_kind(value)
             else:

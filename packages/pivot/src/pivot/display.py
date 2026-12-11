@@ -270,7 +270,8 @@ def config_key_repr(key: object) -> str:
 
 
 def config_key_kind(key: object) -> str | None:
-    """A key holding a list or mapping twice as ``(a mapping)`` or ``(a list)``, else None.
+    """A key holding a list or mapping twice as ``(a mapping)`` or ``(a list)``, the key form it
+    shows in, else None: the key shows in full.
 
     Pair keys may be mutable mappings or lists, unlike immutable keys of ordinary mappings.
     Check before any str/repr or display copy can expand their aliases.
@@ -282,19 +283,21 @@ def config_key_kind(key: object) -> str | None:
     return None
 
 
-def holds_a_container_twice(value: object, *, include_keys: bool = True) -> bool:
+def holds_a_container_twice(value: object, *, as_shown: bool = False) -> bool:
     """Whether ``value`` holds one list or mapping more than once, itself included.
 
     By default follow every mapping key/value, list/tuple item and set member. With
-    ``include_keys=False``, follow only values and items: mapping keys, set members and the key
-    slot of a two-item tuple (a ``!!pairs`` pair) show separately by the key rule. Repeating a
-    tuple, set or scalar alone never counts.
+    ``as_shown``, follow what ``config_value_repr`` writes in full: values and items, the value
+    slot of a two-item tuple (a ``!!pairs`` pair), and each mapping key, set member and pair key
+    that shows in full (``config_key_kind`` is None) with everything it holds. A key in key form
+    writes nothing it holds, so nothing in it counts. Repeating a tuple, set or scalar alone
+    never counts.
 
     The walk (``_held_items``) stops at the first repeated list or mapping, so a value whose text
     would write one list 2^40 times answers at once, and a value nested deeper than Python's
     stack cannot overflow it.
     """
-    return any(repeated for _, repeated in _held_items(value, include_keys=include_keys))
+    return any(repeated for _, repeated in _held_items(value, as_shown=as_shown))
 
 
 def holds_a_tagged_value(value: object) -> bool:
@@ -312,20 +315,34 @@ def holds_a_tagged_value(value: object) -> bool:
 
 
 def _held_items(
-    value: object, *, include_keys: bool = True
+    value: object, *, as_shown: bool = False
 ) -> collections.abc.Generator[tuple[object, bool]]:
     """``value`` and each item it holds, through every list, tuple (a ``!!pairs`` pair), set, and
     mapping's keys and values, each with whether it is a list or mapping met before.
-    ``include_keys`` selects the edges ``holds_a_container_twice`` describes.
+    ``as_shown`` selects the edges ``holds_a_container_twice`` describes. Inside a key that shows
+    in full the walk follows every edge: the key holds no list or mapping twice, so all it holds
+    shows in full, and a two-item key written as a sequence is no pair. One record of the lists
+    and mappings met serves the whole walk, so one met through a value and again through such a
+    key, or through two such keys, is met before.
 
     One walk with a stack of its own reads the members of each list, mapping and set once, the
     first time it meets it, and a tuple's each time, so a caller that stops at an item reads no
-    further, and a value nested deeper than Python's stack cannot overflow the walk.
+    further, and a value nested deeper than Python's stack cannot overflow the walk. A key met
+    under ``as_shown`` is judged (``config_key_kind``) only when the walk reads it, and the walk
+    reads all it holds before the next, so of the keys shown in full that share one list or
+    mapping, the second judged meets it again.
     """
     seen = set[int]()
-    pending: list[object] = [value]
+    # Each item to read, with the edges to follow from it: every edge (True); under `as_shown`,
+    # those `holds_a_container_twice` describes (False); for a mapping key, set member or pair
+    # key met under `as_shown`, every edge if it shows in full, else none (None).
+    pending: list[tuple[object, bool | None]] = [(value, not as_shown)]
     while pending:
-        item = pending.pop()
+        item, every_edge = pending.pop()
+        if every_edge is None:
+            if config_key_kind(item) is not None:
+                continue
+            every_edge = True
         if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
             identity = id(cast("object", item))
             if identity in seen:
@@ -333,21 +350,25 @@ def _held_items(
                 continue
             seen.add(identity)
         yield item, False
+        key_edges = True if every_edge else None
         if isinstance(item, collections.abc.Mapping):
             mapping = cast("collections.abc.Mapping[object, object]", item)
-            if include_keys:
-                pending += mapping.keys()
-            pending += mapping.values()
+            pending += ((key, key_edges) for key in mapping)
+            pending += ((held, every_edge) for held in mapping.values())
         elif (
-            isinstance(item, tuple)
+            not every_edge
+            and isinstance(item, tuple)
             and len(cast("tuple[object, ...]", item)) == 2
-            and not include_keys
         ):
-            pending.append(cast("tuple[object, object]", item)[1])
-        elif isinstance(item, (list, tuple)) or (
-            include_keys and isinstance(item, collections.abc.Set)
-        ):
-            pending += cast("collections.abc.Iterable[object]", item)
+            key, held = cast("tuple[object, object]", item)
+            pending += ((key, None), (held, False))
+        elif isinstance(item, (list, tuple)):
+            pending += (
+                (held, every_edge) for held in cast("collections.abc.Iterable[object]", item)
+            )
+        elif isinstance(item, collections.abc.Set):
+            members = cast("collections.abc.Set[object]", item)
+            pending += ((member, key_edges) for member in members)
 
 
 def remote_name_placeholder(position: int | None) -> str:

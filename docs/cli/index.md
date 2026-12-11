@@ -1207,18 +1207,19 @@ value, a list item, a set member or in a `!!pairs` pair) as `a list`, `a mapping
 neither its text, which can hold a password with a space or a `/`, nor its tag, which can be a
 URL, shows. A
 refused value or a value shown whole by `config list` or `config get`, scoped or merged, plain or
-`--json`, shows by its kind alone, `a list` or `a mapping`, when its values or items hold one
-list or mapping more than once. Keys are judged separately: a key holding a list or mapping
-twice shows as `(a mapping)` where it stands, without quotes or its contents. This includes
-keys of `!!pairs`, which can also be lists and show as `(a list)`. JSON keeps keys with the
+`--json`, shows by its kind alone, `a list` or `a mapping`, when its text would write one list or
+mapping more than once: through its values and items, and through each key it holds that shows in
+full, with everything inside that key. A key holding a list or mapping twice shows as
+`(a mapping)` where it stands, without quotes or its contents, so nothing inside it counts. This
+includes keys of `!!pairs`, which can also be lists and show as `(a list)`. JSON keeps keys with the
 same shown text separate with `:<n>` suffixes, for example `(a mapping):1`. Remote names keep
 their own masks, `***` or `***:<n>`, instead.
 Listings judge each top-level entry separately. Mapping levels keep their rows unless a mapping
 branch repeats; then the entry shows as `a mapping` before flattening can multiply its rows.
 Each list or other leaf is judged on its own, so aliases in separate displayed leaves stay
 fully shown when no leaf holds a container twice. A JSON listing uses the same boundaries in
-its nested shape. `config get` judges its whole requested value, including all its values and
-items, but neither a mapping key nor a `!!pairs` key counts toward a value's repetition.
+its nested shape. `config get` judges its whole requested value by the same rule: all its values
+and items, and each mapping key, set member or `!!pairs` key in it that shows in full.
 A value repeating only a scalar still shows that scalar in full at each alias. A
 refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
 the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name

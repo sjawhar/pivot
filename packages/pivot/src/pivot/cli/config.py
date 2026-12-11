@@ -16,13 +16,15 @@ _STATE_DIR_PATH = ("core", "state_dir")
 
 
 def _value_for_display(value: Any, originals: dict[int, tuple[Any, Any]]) -> Any:
-    """A whole displayed value by kind when its values/items repeat a container, else itself.
+    """A whole displayed value by kind when its text writes one list or mapping more than once
+    (``display.holds_a_container_twice`` with ``as_shown``: through its values and items and each
+    key that shows in full), else itself.
 
     A scoped read's copy is judged by its original (``originals``, from ``_keys_as_text``): the
     copy keeps a ``!!pairs`` pair's value as the file read it, so a list or mapping held both
     there and through mappings and lists is two objects in the copy and one in the original."""
     judged = originals[id(value)][1] if id(value) in originals else value
-    if display.holds_a_container_twice(judged, include_keys=False):
+    if display.holds_a_container_twice(judged, as_shown=True):
         return display.remote_value_kind(value)
     return value
 
