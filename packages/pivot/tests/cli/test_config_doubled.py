@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -13,7 +12,6 @@ from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
-    import subprocess
 
 
 # The first two immutable keys do not share a container: ruamel copies the outer mapping
@@ -63,17 +61,6 @@ def _helper_plain_rows(rows: list[tuple[str, str]], scope: str = "<scope>") -> s
     )
 
 
-def _helper_timed_read(
-    root: pathlib.Path, home: pathlib.Path, command: tuple[str, ...]
-) -> subprocess.CompletedProcess[str]:
-    """A CLI read with a hard deadline as well as the spec's ten-second pass limit."""
-    start = time.monotonic()
-    proc = helpers.run_pivot(root, home, *command, timeout=30)
-    took = time.monotonic() - start
-    assert took < 10, f"{command} took {took:.1f} s"
-    return proc
-
-
 _KEYS_14 = (_helper_doubling_keys("k", 14) + "resources: {? *k14 : 7, ? *k13 : 8}\n").encode()
 _KEY_ROWS_14 = _helper_key_rows(14) + [
     ("resources.(a mapping)", "7"),
@@ -110,7 +97,7 @@ def test_scoped_reads_show_doubled_keys_in_place_without_losing_collisions(
 ) -> None:
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _KEYS_14})
 
-    proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
+    proc = config_file_cases.timed_read(root, home, (*command, f"--{scope}"))
 
     assert len(proc.stdout.encode()) + len(proc.stderr.encode()) < 10_000
     assert (proc.returncode, proc.stdout, proc.stderr) == (
@@ -295,7 +282,7 @@ def test_merged_reads_compare_separate_doubled_keys_and_refuse_by_kind_within_te
     """Merged and scoped inventory: every doubled key or value stays bounded in either file."""
     root, home, paths = helpers.git_project_with_config(tmp_path, files)
 
-    proc = _helper_timed_read(root, home, command)
+    proc = config_file_cases.timed_read(root, home, command)
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         returncode,
@@ -326,7 +313,7 @@ def test_equal_doubled_keys_from_separate_chains_are_still_duplicates_within_ten
 ) -> None:
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _DUPLICATE_KEYS_30})
 
-    proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
+    proc = config_file_cases.timed_read(root, home, (*command, f"--{scope}"))
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         1,
@@ -352,7 +339,9 @@ def test_import_refuses_equal_doubled_keys_from_separate_chains_within_ten_secon
     ):
         helpers.ok(helpers.run_cli(source, source_home, *command, timeout=30))
 
-    proc = _helper_timed_read(root, home, ("import", str(source), "some/path", "--rev", "HEAD"))
+    proc = config_file_cases.timed_read(
+        root, home, ("import", str(source), "some/path", "--rev", "HEAD")
+    )
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         1,
@@ -380,7 +369,9 @@ def test_unequal_same_hash_doubled_keys_both_insert_within_ten_seconds(
         tmp_path, {scope: _UNEQUAL_COLLIDING_KEYS_30}
     )
 
-    proc = _helper_timed_read(root, home, ("config", "get", f"--{scope}", "--json", "resources"))
+    proc = config_file_cases.timed_read(
+        root, home, ("config", "get", f"--{scope}", "--json", "resources")
+    )
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         0,
@@ -427,7 +418,7 @@ def test_merged_refusal_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
         tmp_path, {scope: _FULL_KEYS_SHARING_ONE_MAPPING}
     )
 
-    proc = _helper_timed_read(root, home, command)
+    proc = config_file_cases.timed_read(root, home, command)
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         1,
@@ -474,7 +465,7 @@ def test_get_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
     )
     scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
 
-    proc = _helper_timed_read(root, home, scoped_command)
+    proc = config_file_cases.timed_read(root, home, scoped_command)
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<label>", scope), "")
     assert paths[scope].read_bytes() == _FULL_KEYS_SHARING_ONE_MAPPING, "The read rewrote config"
@@ -491,7 +482,7 @@ def test_scoped_listing_shows_a_value_whose_full_keys_share_a_mapping_by_kind(
         tmp_path, {scope: _FULL_KEYS_SHARING_ONE_MAPPING}
     )
 
-    proc = _helper_timed_read(
+    proc = config_file_cases.timed_read(
         root, home, ("config", "list", f"--{scope}", *(("--json",) if output_json else ()))
     )
 
@@ -548,7 +539,7 @@ def test_scoped_listing_shows_doubled_values_by_kind_within_ten_seconds(
 ) -> None:
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
-    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+    proc = config_file_cases.timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
     assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
@@ -587,7 +578,7 @@ def test_get_shows_a_doubled_cache_dir_by_kind_within_ten_seconds(
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
     scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
 
-    proc = _helper_timed_read(root, home, scoped_command)
+    proc = config_file_cases.timed_read(root, home, scoped_command)
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
     assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
@@ -620,7 +611,7 @@ def test_scoped_listing_masks_a_doubled_remote_key_without_expanding_it(
 ) -> None:
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _REMOTE_KEY_30})
 
-    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+    proc = config_file_cases.timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
     assert paths[scope].read_bytes() == _REMOTE_KEY_30, "The read rewrote config"
@@ -632,7 +623,7 @@ def test_remote_list_keeps_the_base_refusal_type_for_a_doubled_remote_key(
 ) -> None:
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _REMOTE_KEY_30})
 
-    proc = _helper_timed_read(root, home, ("remote", "list"))
+    proc = config_file_cases.timed_read(root, home, ("remote", "list"))
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (
         1,
@@ -800,304 +791,7 @@ def test_listings_keep_shared_nested_remotes_as_separate_leaves(
     raw_config = b"foo: {left: {remotes: &m {v: 1}}, right: {remotes: *m}}\n"
     root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
 
-    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+    proc = config_file_cases.timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
 
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-@pytest.mark.parametrize(
-    ("command", "stdout"),
-    [
-        pytest.param(
-            ("config", "list"),
-            "cache.dir = a list (<scope>)\n",
-            id="list-plain",
-        ),
-        pytest.param(
-            ("config", "list", "--json"),
-            '{\n  "cache": {\n    "dir": "a list"\n  }\n}\n',
-            id="list-json",
-        ),
-        pytest.param(
-            ("config", "get", "cache.dir"),
-            "cache.dir = a list (<scope>)\n",
-            id="get-plain",
-        ),
-        pytest.param(
-            ("config", "get", "--json", "cache.dir"),
-            '{"key": "cache.dir", "value": "a list", "source": "<scope>"}\n',
-            id="get-json",
-        ),
-    ],
-)
-def test_scoped_reads_judge_mixed_pair_repetition_on_the_original_graph(
-    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], stdout: str
-) -> None:
-    """A list shared directly and through a pair still repeats inside one displayed value."""
-    raw_config = b"cache:\n  dir: [&a [x], !!pairs [{k: *a}]]\n"
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-
-    proc = _helper_timed_read(root, home, (*command, f"--{scope}"))
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-@pytest.mark.parametrize(
-    "command",
-    [
-        pytest.param(
-            ("config", "get", "<scope>", "--json", "resources"),
-            id="scoped",
-        ),
-        pytest.param(("config", "get", "--json", "resources"), id="merged"),
-    ],
-)
-def test_pair_values_keep_non_doubled_tagged_key_collision_precedence(
-    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...]
-) -> None:
-    """Pair values keep their tagged keys, so the date retains the unsuffixed JSON key."""
-    raw_config = b"resources: !!pairs [{k: {2026-01-01: first, !custom 2026-01-01: second}}]\n"
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
-
-    proc = _helper_timed_read(root, home, scoped_command)
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (
-        0,
-        '{"key": "resources", "value": [["k", {"2026-01-01": "first", '
-        + f'"2026-01-01:1": "second"}}]], "source": "{scope}"}}\n',
-        "",
-    )
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-def test_scoped_pair_alias_preceding_its_direct_use_still_repeats(
-    tmp_path: pathlib.Path, scope: str
-) -> None:
-    """A list first held by a pair, then directly, still repeats inside one displayed value."""
-    raw_config = b"cache:\n  dir: [!!pairs [{k: &a [x]}], *a]\n"
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-
-    proc = _helper_timed_read(root, home, ("config", "get", f"--{scope}", "--json", "cache.dir"))
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (
-        0,
-        f'{{"key": "cache.dir", "value": "a list", "source": "{scope}"}}\n',
-        "",
-    )
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-def test_pair_key_collision_precedence_ignores_aliases_in_other_entries(
-    tmp_path: pathlib.Path, scope: str
-) -> None:
-    """A pair value another entry also holds keeps its tagged key, so the date keeps the bare
-    JSON key, and that other entry does not make the requested value repeat."""
-    raw_config = (
-        b"ordinary: &m {2026-01-01: first, !custom 2026-01-01: second}\n"
-        + b"resources: !!pairs [{k: *m}]\n"
-    )
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-
-    proc = _helper_timed_read(root, home, ("config", "get", f"--{scope}", "--json", "resources"))
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (
-        0,
-        '{"key": "resources", "value": [["k", {"2026-01-01": "first", '
-        + f'"2026-01-01:1": "second"}}]], "source": "{scope}"}}\n',
-        "",
-    )
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-def _helper_chain_in_pairs(prefix: str, first: str, held: str, levels: int) -> str:
-    """``levels`` values, each the value of a pair of `p: !!pairs` (line 1): `<prefix>0` holds
-    ``first`` on line 2, and `<prefix><n>` on line `n + 2` holds ``held`` with each `<previous>`
-    an alias of the value before it. The scoped read keeps a pair's value as the file read it, so
-    only an alias outside `p` makes that read walk the chain."""
-    return f"p: !!pairs\n  - {prefix}0: &{prefix}0 {first}\n" + "".join(
-        f"  - {prefix}{level}: &{prefix}{level} "
-        + held.replace("<previous>", f"*{prefix}{level - 1}")
-        + "\n"
-        for level in range(1, levels)
-    )
-
-
-# Lists, then mappings, 1,000 deep that only pairs of `p` define, each holding the one before it
-# twice, the last at `cache.dir` (`a999` on line 1001, `cache:` on 1002, `dir` on 1003) or at
-# `resources`; then the lists again, each holding the one before it once, the last at `cache.dir`
-_DOUBLED_LISTS_IN_PAIRS = (
-    _helper_chain_in_pairs("a", "[1]", "[<previous>, <previous>]", 1000) + "cache:\n  dir: *a999\n"
-).encode()
-_DOUBLED_MAPPINGS_IN_PAIRS = (
-    _helper_chain_in_pairs("m", "{v: 1}", "{a: <previous>, b: <previous>}", 1000)
-    + "resources: *m999\n"
-).encode()
-_SINGLE_LISTS_IN_PAIRS = (
-    _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000) + "cache:\n  dir: *a999\n"
-).encode()
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-@pytest.mark.parametrize(
-    ("raw_config", "command", "stdout"),
-    [
-        pytest.param(
-            _DOUBLED_LISTS_IN_PAIRS,
-            ("config", "get", "<scope>", "cache.dir"),
-            "cache.dir = a list (<label>)\n",
-            id="lists-get-plain",
-        ),
-        pytest.param(
-            _DOUBLED_LISTS_IN_PAIRS,
-            ("config", "get", "<scope>", "--json", "cache.dir"),
-            '{"key": "cache.dir", "value": "a list", "source": "<label>"}\n',
-            id="lists-get-json",
-        ),
-        pytest.param(
-            _DOUBLED_LISTS_IN_PAIRS,
-            ("config", "list", "<scope>"),
-            "cache.dir = a list (<label>)\np = a list (<label>)\n",
-            id="lists-list-plain",
-        ),
-        pytest.param(
-            _DOUBLED_LISTS_IN_PAIRS,
-            ("config", "list", "<scope>", "--json"),
-            json.dumps({"p": "a list", "cache": {"dir": "a list"}}, indent=2) + "\n",
-            id="lists-list-json",
-        ),
-        pytest.param(
-            _DOUBLED_MAPPINGS_IN_PAIRS,
-            ("config", "get", "<scope>", "resources"),
-            "resources = a mapping (<label>)\n",
-            id="mappings-get-plain",
-        ),
-        pytest.param(
-            _DOUBLED_MAPPINGS_IN_PAIRS,
-            ("config", "get", "<scope>", "--json", "resources"),
-            '{"key": "resources", "value": "a mapping", "source": "<label>"}\n',
-            id="mappings-get-json",
-        ),
-        pytest.param(
-            _DOUBLED_MAPPINGS_IN_PAIRS,
-            ("config", "list", "<scope>"),
-            "p = a list (<label>)\nresources = a mapping (<label>)\n",
-            id="mappings-list-plain",
-        ),
-        pytest.param(
-            _DOUBLED_MAPPINGS_IN_PAIRS,
-            ("config", "list", "<scope>", "--json"),
-            json.dumps({"p": "a list", "resources": "a mapping"}, indent=2) + "\n",
-            id="mappings-list-json",
-        ),
-    ],
-)
-def test_scoped_reads_show_a_doubled_chain_only_pairs_define_by_kind_at_any_depth(
-    tmp_path: pathlib.Path, scope: str, raw_config: bytes, command: tuple[str, ...], stdout: str
-) -> None:
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
-
-    proc = _helper_timed_read(root, home, scoped_command)
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<label>", scope), "")
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-@pytest.mark.parametrize(
-    ("command", "line"),
-    [
-        pytest.param(("config", "get", "<scope>", "cache.dir"), 1001, id="get-plain"),
-        pytest.param(("config", "get", "<scope>", "--json", "cache.dir"), 1001, id="get-json"),
-        pytest.param(("config", "list", "<scope>"), 1001, id="list-plain"),
-        pytest.param(("config", "list", "<scope>", "--json"), 1003, id="list-json"),
-    ],
-)
-def test_scoped_reads_refuse_a_deep_chain_only_pairs_define_that_holds_nothing_twice(
-    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], line: int
-) -> None:
-    """Control: the read walks the lists that each hold the one before it once, but `cache.dir`
-    holds no list twice, so showing it walks 1,000 levels and is refused, never as `Unexpected`,
-    at the line where the walked value starts: the list `a999` (line 1001) for `config get` and
-    the plain row, the mapping of `cache` (line 1003) for the JSON listing's entry."""
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _SINGLE_LISTS_IN_PAIRS})
-    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
-
-    proc = _helper_timed_read(root, home, scoped_command)
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (
-        1,
-        "",
-        f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line {line}\n",
-    )
-    assert paths[scope].read_bytes() == _SINGLE_LISTS_IN_PAIRS, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-@pytest.mark.parametrize(
-    "levels",
-    [pytest.param(800, id="depth-800"), pytest.param(1000, id="depth-1000")],
-)
-@pytest.mark.parametrize(
-    ("format_args", "stdout"),
-    [
-        pytest.param(
-            (),
-            "cache.dir = /tmp/ordinary-cache (<scope>)\n",
-            id="plain",
-        ),
-        pytest.param(
-            ("--json",),
-            '{"key": "cache.dir", "value": "/tmp/ordinary-cache", "source": "<scope>"}\n',
-            id="json",
-        ),
-    ],
-)
-def test_scoped_get_of_ordinary_value_ignores_unrelated_deep_chain(
-    tmp_path: pathlib.Path, scope: str, levels: int, format_args: tuple[str, ...], stdout: str
-) -> None:
-    raw_config = (
-        _helper_chain_in_pairs("a", "[1]", "[<previous>]", levels)
-        + f"unrelated: *a{levels - 1}\n"
-        + "cache: {dir: /tmp/ordinary-cache}\n"
-    ).encode()
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-
-    proc = _helper_timed_read(
-        root, home, ("config", "get", f"--{scope}", *format_args, "cache.dir")
-    )
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
-    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
-
-
-@pytest.mark.parametrize("scope", ["local", "global"])
-@pytest.mark.parametrize(
-    "format_args",
-    [pytest.param((), id="plain"), pytest.param(("--json",), id="json")],
-)
-def test_scoped_listings_still_refuse_an_unrelated_deep_chain(
-    tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...]
-) -> None:
-    raw_config = (
-        _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000)
-        + "unrelated: *a999\n"
-        + "cache: {dir: /tmp/ordinary-cache}\n"
-    ).encode()
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
-
-    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
-
-    assert (proc.returncode, proc.stdout, proc.stderr) == (
-        1,
-        "",
-        f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line 1001\n",
-    )
     assert paths[scope].read_bytes() == raw_config, "The read rewrote config"

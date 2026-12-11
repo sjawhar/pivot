@@ -1,5 +1,27 @@
 """Shared config fixtures and related variants used by config command tests."""
 
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING
+
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+
+
+def timed_read(
+    root: pathlib.Path, home: pathlib.Path, command: tuple[str, ...]
+) -> subprocess.CompletedProcess[str]:
+    """A CLI read with a hard deadline as well as the spec's ten-second pass limit."""
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, *command, timeout=30)
+    took = time.monotonic() - start
+    assert took < 10, f"{command} took {took:.1f} s"
+    return proc
+
 
 def config_readers(scope: str, key: str = "core.state_dir") -> dict[str, tuple[str, ...]]:
     """Each command that reads the config file of ``scope``, by name: the scoped listing and
