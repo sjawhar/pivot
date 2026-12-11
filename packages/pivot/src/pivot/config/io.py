@@ -9,12 +9,14 @@ import secrets
 import stat
 import warnings
 from collections.abc import Generator, Iterable
-from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_origin, override
 
 import pydantic
 import ruamel.yaml
 import ruamel.yaml.comments
+import ruamel.yaml.emitter
 import ruamel.yaml.error
+import ruamel.yaml.events
 import ruamel.yaml.representer
 
 from pivot import config_files, display, exceptions, project
@@ -52,6 +54,21 @@ class _ConfigRepresenter(ruamel.yaml.representer.RoundTripRepresenter):
 
 
 _ConfigRepresenter.add_representer(config_files.Pairs, _ConfigRepresenter.represent_list)
+
+
+class _ExplicitKeyEmitter(ruamel.yaml.emitter.RoundTripEmitter):
+    """YAML implicit keys must occupy one line of at most 1,024 characters.
+
+    ruamel treats flow collections as implicit keys regardless of their length and moves a
+    commented collection key's value colon outside its mapping. Explicit collection keys permit
+    wrapping and keep the colon inside the mapping."""
+
+    @override
+    def check_simple_key(self) -> bool:
+        return (
+            not isinstance(self.event, ruamel.yaml.events.CollectionStartEvent)
+            and super().check_simple_key()
+        )
 
 
 def get_local_config_path(root: pathlib.Path | None = None) -> pathlib.Path:
@@ -103,39 +120,49 @@ def parse_config_yaml(raw: bytes, source: str) -> object:
     return config_files.parse_yaml(raw, source, as_dict=False)
 
 
-def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
-    """``header`` then ``data`` as YAML, the text a save of ``data`` writes to the config file
-    ``path``, once that whole text reads back through ``config_files.parse_yaml`` as ``data``
-    means (``round_trip.same_meaning``). Text that the read refuses, or reads as other data, is
-    refused with ``Cannot write <path> without changing what it means; the file is unchanged``:
-    ruamel writes an alias used as a key of a flow mapping as an alias of another name
-    (``{*k: 2}``, the alias ``k:``). So is text the writer, the read or the comparison cannot
-    walk within Python's recursion limit: the writer writes a mapping key or list key whole, each
-    alias in it expanded, so a key that aliases nest about 1,000 levels deep passes it. Pairs
-    (``!!pairs``, ``config_files.Pairs``) are written as lists with aliases intact, so the
-    read-back check refuses their changed YAML kind, even when empty, without expanding a shared
-    graph into ruamel's error text. The read back warns of nothing: the read of the file gave
-    each warning for an anchor given twice, which the text gives again."""
+def _yaml_text(
+    data: dict[str, Any], header: str, emitter: type[ruamel.yaml.emitter.RoundTripEmitter]
+) -> str:
     yaml = ruamel.yaml.YAML(typ="rt")
     yaml.Representer = _ConfigRepresenter
+    yaml.Emitter = emitter
     yaml.default_flow_style = False
     stream = io.StringIO()
     stream.write(header)
-    try:
-        yaml.dump(data, stream)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
-            written = config_files.parse_yaml(stream.getvalue(), path, as_dict=False)
-        reads_back = round_trip.same_meaning(data, written)
-    except (ruamel.yaml.YAMLError, exceptions.ConfigError, RecursionError):
-        reads_back = False
-    # Raised after the `try` statement, so neither ruamel's error nor the read's, whose text can
-    # hold a value of the file, is the refusal's cause or context
-    if not reads_back:
-        raise exceptions.ConfigError(
-            f"Cannot write {path} without changing what it means; the file is unchanged"
-        )
+    yaml.dump(data, stream)
     return stream.getvalue()
+
+
+def _read_back(text: str, path: pathlib.Path) -> object:
+    """The file's original read already reported each reused-anchor warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ruamel.yaml.error.ReusedAnchorWarning)
+        return config_files.parse_yaml(text, path, as_dict=False)
+
+
+def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
+    """Serialize config data only when its YAML meaning survives a read-back.
+
+    ruamel spells an alias used as a flow-mapping key as another alias name (``{*k: 2}`` uses
+    alias ``k:``), even with explicit collection keys. Its representer expands aliases inside
+    collection keys, so key chains can exceed Python's recursion limit. Pairs (``!!pairs``,
+    ``config_files.Pairs``) are written as lists with aliases intact, so the read-back check
+    refuses their changed YAML kind, even when empty, without expanding a shared graph into
+    ruamel's error text."""
+    with contextlib.suppress(ruamel.yaml.YAMLError, exceptions.ConfigError, RecursionError):
+        for emitter in (ruamel.yaml.emitter.RoundTripEmitter, _ExplicitKeyEmitter):
+            text = _yaml_text(data, header, emitter)
+            try:
+                written = _read_back(text, path)
+            except exceptions.ConfigError:
+                continue
+            if round_trip.same_meaning(data, written):
+                return text
+    # Raised after the `with` statement, so neither ruamel's error nor the read's, whose text can
+    # hold a value of the file, is the refusal's cause or context
+    raise exceptions.ConfigError(
+        f"Cannot write {path} without changing what it means; the file is unchanged"
+    )
 
 
 def _save_config(path: pathlib.Path, data: dict[str, Any], *, header: str = "") -> None:

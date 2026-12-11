@@ -1,10 +1,7 @@
-"""How the pre-flight's ``--checkout-missing`` restore of a missing tracked path ends, and the dry
-run's prediction of it (``executor.tracked_restore``): the outcome, the warning, and that a run
-outside leave-out mode still stops as in 0.10.4."""
-
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import logging
 import os
@@ -215,7 +212,11 @@ def test_an_unreadable_cached_listing_leaves_its_directory_missing_in_leave_out_
     locked = listing_object if unreadable == "object" else listing_object.parent
     mode = stat.S_IMODE(locked.stat().st_mode)
     denied = f"[Errno 13] Permission denied: '{listing_object}'"
-    problem = f"{listing_object}: cannot be read ({denied})" if unreadable == "object" else denied
+    problem = (
+        f"{listing_object}: cannot be read ({os.strerror(errno.EACCES)})"
+        if unreadable == "object"
+        else denied
+    )
 
     locked.chmod(0)
     try:

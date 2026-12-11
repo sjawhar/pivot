@@ -3631,7 +3631,7 @@ def _shared_unstored_bad_metadata(made: _Clones, bucket: _Bucket) -> _Existing:
     ).encode()
     bucket.client.put_object(Bucket=bucket.name, Key=_row_on_remote(made, "p/tree"), Body=body)
     (listed,) = existing.restored
-    return existing._replace(row=body, named=(listed, "but its lock or .pvt records"), restored=())
+    return existing._replace(row=body, named=(listed, "but its run-cache row records"), restored=())
 
 
 def _replace_object(made: _Clones, bucket: _Bucket) -> _Existing:
@@ -3960,7 +3960,7 @@ _FAILED_ROWS = [rows_line("origin", created=1, failed=1)]
 # The requests a dry run that takes each listing from the cache or a committed file may send
 _NO_LISTING_READS = _PREVIEW_READS - {"listing"}
 # What the error of a listing that disagrees with its directory's record names
-_RECORD_MISMATCH = "but its lock or .pvt records"
+_RECORD_MISMATCH = "but its run-cache row records"
 
 
 def _listing_from_another_stage(made: _Clones, bucket: _Bucket) -> str:

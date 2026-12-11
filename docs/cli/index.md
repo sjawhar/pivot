@@ -1164,19 +1164,19 @@ the reason. A file nested too deep to read, such as block mappings 400 levels de
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
 a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
 deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
-failed starts (an alias's value starts at its anchor). A mapping key that aliases nest about
-1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each `i` up to
-1,000) fails with these words each `config list` that shows it, with `--local` or `--global`,
-plain or `--json`; `<n>` is the line where the value of the top-level key that holds it starts,
-or, for a key that is itself a top-level key, the line where its value starts (line 1 for a value
-that is neither a mapping nor a list). In a plain scoped listing, though, such a key inside a
-value that a row shows (a list, a `!!pairs` value or a `remotes` mapping) is refused at the line
-where that value starts, as a value too deep is. The read records no line for a `!!pairs` value,
-so `<n>` is 1 in place of the line where such a value starts. The merged `config list`, plain
-or `--json`, and the commands that check the merged configuration with the config model, such as
-`status` and `remote list`, fail so too where the config model reads such a key (under
-`resources`), naming the file that sets it, and where the merge compares such keys of the two
-files, naming the project file.
+failed starts (an alias's value starts at its anchor). A `!!pairs` value starts at the line of
+its anchor, or of its tag when it has no anchor, not at its first pair. A mapping key that aliases
+nest about 1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each
+`i` up to 1,000) fails with these words each `config list` that shows it, with `--local` or
+`--global`, plain or `--json`; `<n>` is the line where the value of the top-level key that holds it
+starts, or, for a key that is itself a top-level key, the line where its value starts (line 1 for
+a value that is neither a mapping, a list nor a `!!pairs` value). In a plain scoped listing,
+though, such a key inside a value that a row shows (a list, a `!!pairs` value or a `remotes`
+mapping) is refused at the line where that value starts, as a value too deep is. The merged
+`config list`, plain or `--json`, and the commands that check the merged configuration with the
+config model, such as `status` and `remote list`, fail so too where the config model reads such a
+key (under `resources`), naming the file that sets it, and where the merge compares such keys of
+the two files, naming the project file.
 `config set`, and `config unset` of a key the file holds, write such a key whole, each alias in
 it expanded, so they exit 1 with
 `Error: Cannot write <file> without changing what it means; the file is unchanged` and leave the
@@ -1397,11 +1397,16 @@ an `!!omap` ordered map, a list, a `!!pairs` value and each of its pairs, a set,
 value with its tag and text, so `1` and `1.0` differ, and so do a timestamp and a date, and an
 empty `!!pairs []` is not an empty list `[]`), never by its comments, spacing, quoting, flow or
 block style, or anchors and aliases.
-When the text reads back with another meaning, or not at all, such as an alias used as a key
-of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined alias `k:`) or a
-`!!pairs` value, empty or not (which the writer writes as a list), the command exits 1 with
-`Error: Cannot write <file> without changing what it means; the file is unchanged` and leaves
-the file byte for byte as it was. An unset that removes nothing writes nothing.
+The writer keeps its default output and 80-column target width whenever that output reads back
+as the edited file. Otherwise the command retries once, writing each key that is itself a mapping
+or a list as an explicit key (`? <key>`, then `: <value>`). These keys can span lines, exceed
+YAML's 1,024-character limit for implicit keys, and keep a comment after the key inside its
+mapping. The command checks the retry's meaning before writing the file.
+When the retry also reads back with another meaning, or not at all, such as an
+alias used as a key of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined
+alias `k:`) or a `!!pairs` value, empty or not (which the writer writes as a list), the command
+exits 1 with `Error: Cannot write <file> without changing what it means; the file is unchanged`
+and leaves the file byte for byte as it was. An unset that removes nothing writes nothing.
 
 Removing a mapping's own override reveals the inherited value. Changing a merge source updates
 the mappings that merge it, including when adding or removing an entry. Removing an inherited-only

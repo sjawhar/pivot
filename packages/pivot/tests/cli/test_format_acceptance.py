@@ -1189,11 +1189,6 @@ def test_a_listing_path_that_is_a_directory_is_named_and_replaced_by_a_stage_run
     assert "Verification passed" in _ok(_pivot(root, "verify"))
 
 
-# `pivot track --force` on a tracked directory whose committed listing pivot wrote, where the
-# configured cache holds no object for that listing (docs/cli/index.md: `--force` overwrites a
-# directory's `.pvt.listing`; CorruptListingError.REMEDY names `pivot track --force <path>`).
-
-
 def _tracked_assets(root: pathlib.Path) -> pathlib.Path:
     _project(
         root,

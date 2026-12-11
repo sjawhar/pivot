@@ -81,11 +81,12 @@ def _source(
     A corrupt listing raises ``CorruptListingError``. With ``tolerate_missing`` (leave-out
     mode), two failures of the read give ``Outcome.FAILED`` instead, with a warning naming the
     path: a listing that is unavailable (``exceptions.ListingUnavailableError``), with the
-    warning ``pivot checkout`` gives and its remedy when a committed listing file was refused,
-    else with the error alone (``__cause__`` is the ``OSError``), as no listing file needs
-    putting right; and an ``OSError``, such as the one a prefix directory of the cache this user
-    cannot search gives, which ``storage.listing`` raises as it is. Without it, both raise, the
-    ``OSError`` as in 0.10.4. ``restore_tracked`` and ``check_tracked`` both read it here."""
+    warning ``pivot checkout`` gives, whose remedy follows by the class's rule
+    (``CorruptListingError.with_remedy``): after a committed listing file that was refused, and
+    not after a cache object that cannot be read (``__cause__`` is the ``OSError``); and an
+    ``OSError``, such as the one a prefix directory of the cache this user cannot search gives,
+    which ``storage.listing`` raises as it is. Without it, both raise. ``restore_tracked`` and
+    ``check_tracked`` both read it here."""
     output_hash = track.pvt_to_hash_info(track_data)
     if not types.is_dir_hash(output_hash):
         return _Source(output_hash, None)
@@ -96,7 +97,7 @@ def _source(
     except exceptions.ListingUnavailableError as e:
         if not tolerate_missing:
             raise
-        _warn_failed(path, e if isinstance(e.__cause__, OSError) else f"{e}. {e.REMEDY}")
+        _warn_failed(path, e.with_remedy())
         return Outcome.FAILED
     except OSError as e:
         if not tolerate_missing:
