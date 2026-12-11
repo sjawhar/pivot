@@ -260,6 +260,9 @@ async def _helper_deferred(
             yield _Deferred(served.eng, events, client, stage_hold)
         finally:
             stage_hold.unlink(missing_ok=True)
+            # A red admission assertion must not leave the released import racing fixture cleanup.
+            with anyio.CancelScope(shield=True):
+                await _helper_wait(lambda: not served.eng.is_reloading)
 
 
 async def _helper_input(eng: engine.Engine, event: engine_types.InputEvent) -> None:

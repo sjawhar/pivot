@@ -655,7 +655,8 @@ async def test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its
     """Run R of ``p/a`` and ``p/gone`` is in progress; a restart S of ``p/gone`` cancels it, so
     R's request waits apart to replay, and a reload waits for R's end. An explicit ``cancel``
     drops R's request. At R's end the deferred reload removes ``p/gone``, which empties S, and
-    starts no re-run: nothing replays, and R's ``idle``, with R's id, ends R."""
+    starts no re-run: nothing replays. The deferred reload makes R's ``idle`` carry no id,
+    which still ends R for a client waiting on its first state change after ``active``."""
     async with _helper_queue_engine(monkeypatch) as queue:
         eng = queue.eng
         await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a", "p/gone"], None))
@@ -675,7 +676,7 @@ async def test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its
     run_r = queue.runs[0].run_id
     assert emitted == [
         ("engine_state_changed", engine_types.EngineState.ACTIVE, run_r),
-        ("engine_state_changed", engine_types.EngineState.IDLE, run_r),
+        ("engine_state_changed", engine_types.EngineState.IDLE, ""),
     ], f"R is {run_r}; the engine emitted {emitted}"
 
 
