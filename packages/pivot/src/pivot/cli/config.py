@@ -120,55 +120,66 @@ def _scoped_config(
     the read one (``_keys_as_text``)."""
     lines = dict[int, int]()
     originals = dict[int, tuple[Any, Any]]()
-    data = _keys_as_text(config.load_config_file(path), {}, lines, originals, file=path)
+    data = _keys_as_text(config.load_config_file(path), lines, originals)
     return cast("dict[str, Any]", data), lines, originals
 
 
-def _keys_as_text(
+def _keys_as_text(value: Any, lines: dict[int, int], originals: dict[int, tuple[Any, Any]]) -> Any:
+    """``value`` with the keys of each mapping reached through mappings and lists as
+    ``_scoped_config`` reads them; any other value, a ``!!pairs`` pair's tuple included, as it is.
+
+    The walk keeps a stack of its own, so a file's mappings and lists, nested to any depth, never
+    pass Python's recursion limit. It reads each mapping and list once, by the ``id`` of the
+    original: one that several keys share through aliases gets one copy, shared as the original
+    is, so the read stays linear in the file's size however many aliases name one node. The walk
+    ends, as ``config_files.parse_yaml`` refuses a mapping or list that holds itself. ``lines``
+    gets the line where each original starts (``config_files.value_line``), and ``originals`` the
+    copy with its original, by the ``id`` of the copy: holding both keeps each recorded ``id``
+    that of its object while the map lives."""
+    copies = dict[int, Any]()
+    pending = list[tuple[Any, Any]]()
+    read = _empty_copy(value, copies, lines, originals, pending)
+    while pending:
+        original, copy = pending.pop()
+        if isinstance(original, list):
+            items = cast("list[Any]", original)
+            cast("list[Any]", copy).extend(
+                _empty_copy(item, copies, lines, originals, pending) for item in items
+            )
+            continue
+        mapping = cast("dict[object, Any]", original)
+        held = {key for key in mapping if isinstance(key, str)}
+        for key, item in mapping.items():
+            as_text = isinstance(key, ruamel.yaml.comments.TaggedScalar) and str(key) not in held
+            if as_text:
+                held.add(str(key))
+            copied = _empty_copy(item, copies, lines, originals, pending)
+            cast("dict[object, Any]", copy)[str(key) if as_text else key] = copied
+    return read
+
+
+def _empty_copy(
     value: Any,
     copies: dict[int, Any],
     lines: dict[int, int],
     originals: dict[int, tuple[Any, Any]],
-    *,
-    file: pathlib.Path | None = None,
+    pending: list[tuple[Any, Any]],
 ) -> Any:
-    """``value`` with the keys of each mapping reached through mappings and lists as
-    ``_scoped_config`` reads them. ``copies`` holds the copy of each mapping and list already
-    read, by the ``id`` of the original: one that several keys share through aliases is read
-    once and its copy shared as the original is, so the read stays linear in the file's size
-    however many aliases name one node. The walk ends, as ``config_files.parse_yaml`` refuses a
-    mapping or list that holds itself. ``lines`` gets the line where each original starts
-    (``config_files.value_line``), and ``originals`` the copy with its original, by the ``id`` of
-    the copy: holding both keeps each recorded ``id`` that of its object while the map lives. At
-    the top level alone, ``file`` is supplied so each entry's walk can refuse a value too deep,
-    naming that value's line."""
+    """The copy ``_keys_as_text`` makes of ``value``: a mapping or list already met gets its copy
+    from ``copies``; one met first gets an empty mapping or list, recorded in ``copies``,
+    ``lines`` and ``originals`` and put on ``pending`` with its original for the walk to fill;
+    any other value is its own copy."""
     if not isinstance(value, (dict, list)):
         return value
     original = cast("dict[object, Any] | list[Any]", value)
     if id(original) in copies:
         return copies[id(original)]
-    if isinstance(original, list):
-        read_items = [_keys_as_text(item, copies, lines, originals) for item in original]
-        copies[id(original)] = read_items
-        lines[id(read_items)] = config_files.value_line(original)
-        originals[id(read_items)] = (read_items, original)
-        return read_items
-    held = {key for key in original if isinstance(key, str)}
-    read = dict[object, Any]()
-    for key, item in original.items():
-        as_text = isinstance(key, ruamel.yaml.comments.TaggedScalar) and str(key) not in held
-        if as_text:
-            held.add(str(key))
-        if file is None:
-            item = _keys_as_text(item, copies, lines, originals)
-        else:
-            with config_files.refusing_too_deep(file, config_files.value_line(item)):
-                item = _keys_as_text(item, copies, lines, originals)
-        read[str(key) if as_text else key] = item
-    copies[id(original)] = read
-    lines[id(read)] = config_files.value_line(original)
-    originals[id(read)] = (read, original)
-    return read
+    copy = list[Any]() if isinstance(original, list) else dict[object, Any]()
+    copies[id(original)] = copy
+    lines[id(copy)] = config_files.value_line(original)
+    originals[id(copy)] = (copy, original)
+    pending.append((original, copy))
+    return copy
 
 
 def _merged_value_file(source: config.ConfigSource) -> pathlib.Path | None:

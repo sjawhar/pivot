@@ -1163,29 +1163,41 @@ starts (for a key that cannot be hashed, the mapping that holds it), with neithe
 the reason. A file nested too deep to read, such as block mappings 400 levels deep, fails with
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
 a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
-deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
-failed starts (an alias's value starts at its anchor). A `!!pairs` value starts at the line of
+deep can cause this failure when they hold no list or mapping twice; 800 levels read. Here,
+`<n>` is the line where the value whose walk failed starts (an alias's value starts at its
+anchor). A `!!pairs` value starts at the line of
 its anchor, or of its tag when it has no anchor, not at its first pair. A mapping key that aliases
 nest about 1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each
-`i` up to 1,000) fails with these words each `config list` that shows it, with `--local` or
-`--global`, plain or `--json`; `<n>` is the line where the value of the top-level key that holds it
-starts, or, for a key that is itself a top-level key, the line where its value starts (line 1 for
-a value that is neither a mapping, a list nor a `!!pairs` value). In a plain scoped listing,
-though, such a key inside a value that a row shows (a list, a `!!pairs` value or a `remotes`
-mapping) is refused at the line where that value starts, as a value too deep is. The merged
-`config list`, plain or `--json`, and the commands that check the merged configuration with the
-config model, such as `status` and `remote list`, fail so too where the config model reads such a
-key (under `resources`), naming the file that sets it, and where the merge compares such keys of
-the two files, naming the project file.
+`i` up to 1,000) fails with these words each `config list` with `--local` or `--global`, plain or
+`--json`, whose display of it walks its depth: in a key path the listing expands, as a remote
+name, or inside a value that holds no list or mapping twice. `<n>` is the line where the value
+of the top-level key that holds it starts, or, for a key that is itself a top-level key, the line
+where its value starts (line 1 for a value that is neither a mapping, a list nor a `!!pairs`
+value). In a plain scoped listing, though, such a key inside a value that a row shows (a list,
+a `!!pairs` value or a `remotes` mapping) is refused at the line where that value starts, as a
+value too deep is. Where the value that holds such a key holds a list or mapping twice, as a
+list or a `!!pairs` value holding the chain's mappings does through the keys it shows in full,
+the scoped listing shows that value by its kind (`a list` for those) and exits 0, as described
+below. The merged `config list`, plain or `--json`, and the commands that check the merged
+configuration with the config model, such as `status` and `remote list`, refuse such a key in
+these words where the config model reads it (under `resources`), naming the file that sets it,
+and where the merge compares such keys of the two files, naming the project file.
 `config set`, and `config unset` of a key the file holds, write such a key whole, each alias in
 it expanded, so they exit 1 with
 `Error: Cannot write <file> without changing what it means; the file is unchanged` and leave the
 file as it is; lists that aliases nest as deep are written once each, their aliases naming them,
 and such a write succeeds.
-Scoped commands first normalize the file's mappings and lists. This preparation can refuse
-another entry before `config get` selects its requested value. A plain scoped listing then
-flattens each top-level entry into rows and formats each row's value. A JSON listing converts
-and encodes each top-level entry. After preparation, `config get` formats the requested value.
+Scoped commands first normalize the file's mappings and lists with an explicit stack.
+This preparation refuses no entry at any depth. Parsing still refuses invalid files as described
+above. For depth failures after parsing, scoped `config get` refuses only for its requested value
+or a key on its path, not for an unrelated entry.
+
+A plain scoped listing then flattens each top-level entry into rows and formats each row's value.
+A JSON listing converts and encodes each top-level entry. A requested value that holds no list
+or mapping twice and is too deep to build still refuses in both scoped `config get` forms.
+The refusal names the line where that value starts, at its anchor for an alias.
+A plain scoped listing uses that same line for a row's value too deep to build.
+The scoped JSON listing instead names the line where the containing top-level entry's value starts.
 A merged read also refuses a value too deep to show in the config model's refusal message.
 The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
@@ -1214,6 +1226,7 @@ full, with everything inside that key. A key holding a list or mapping twice sho
 includes keys of `!!pairs`, which can also be lists and show as `(a list)`. JSON keeps keys with the
 same shown text separate with `:<n>` suffixes, for example `(a mapping):1`. Remote names keep
 their own masks, `***` or `***:<n>`, instead.
+This by-kind rule applies at any depth and never builds the value's full text.
 Listings judge each top-level entry separately. Mapping levels keep their rows unless a mapping
 branch repeats; then the entry shows as `a mapping` before flattening can multiply its rows.
 Each list or other leaf is judged on its own, so aliases in separate displayed leaves stay

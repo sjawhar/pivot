@@ -928,3 +928,196 @@ def test_pair_key_collision_precedence_ignores_aliases_in_other_entries(
         "",
     )
     assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+def _helper_chain_in_pairs(prefix: str, first: str, held: str, levels: int) -> str:
+    """``levels`` values, each the value of a pair of `p: !!pairs` (line 1): `<prefix>0` holds
+    ``first`` on line 2, and `<prefix><n>` on line `n + 2` holds ``held`` with each `<previous>`
+    an alias of the value before it. The scoped read keeps a pair's value as the file read it, so
+    only an alias outside `p` makes that read walk the chain."""
+    return f"p: !!pairs\n  - {prefix}0: &{prefix}0 {first}\n" + "".join(
+        f"  - {prefix}{level}: &{prefix}{level} "
+        + held.replace("<previous>", f"*{prefix}{level - 1}")
+        + "\n"
+        for level in range(1, levels)
+    )
+
+
+# Lists, then mappings, 1,000 deep that only pairs of `p` define, each holding the one before it
+# twice, the last at `cache.dir` (`a999` on line 1001, `cache:` on 1002, `dir` on 1003) or at
+# `resources`; then the lists again, each holding the one before it once, the last at `cache.dir`
+_DOUBLED_LISTS_IN_PAIRS = (
+    _helper_chain_in_pairs("a", "[1]", "[<previous>, <previous>]", 1000) + "cache:\n  dir: *a999\n"
+).encode()
+_DOUBLED_MAPPINGS_IN_PAIRS = (
+    _helper_chain_in_pairs("m", "{v: 1}", "{a: <previous>, b: <previous>}", 1000)
+    + "resources: *m999\n"
+).encode()
+_SINGLE_LISTS_IN_PAIRS = (
+    _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000) + "cache:\n  dir: *a999\n"
+).encode()
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("raw_config", "command", "stdout"),
+    [
+        pytest.param(
+            _DOUBLED_LISTS_IN_PAIRS,
+            ("config", "get", "<scope>", "cache.dir"),
+            "cache.dir = a list (<label>)\n",
+            id="lists-get-plain",
+        ),
+        pytest.param(
+            _DOUBLED_LISTS_IN_PAIRS,
+            ("config", "get", "<scope>", "--json", "cache.dir"),
+            '{"key": "cache.dir", "value": "a list", "source": "<label>"}\n',
+            id="lists-get-json",
+        ),
+        pytest.param(
+            _DOUBLED_LISTS_IN_PAIRS,
+            ("config", "list", "<scope>"),
+            "cache.dir = a list (<label>)\np = a list (<label>)\n",
+            id="lists-list-plain",
+        ),
+        pytest.param(
+            _DOUBLED_LISTS_IN_PAIRS,
+            ("config", "list", "<scope>", "--json"),
+            json.dumps({"p": "a list", "cache": {"dir": "a list"}}, indent=2) + "\n",
+            id="lists-list-json",
+        ),
+        pytest.param(
+            _DOUBLED_MAPPINGS_IN_PAIRS,
+            ("config", "get", "<scope>", "resources"),
+            "resources = a mapping (<label>)\n",
+            id="mappings-get-plain",
+        ),
+        pytest.param(
+            _DOUBLED_MAPPINGS_IN_PAIRS,
+            ("config", "get", "<scope>", "--json", "resources"),
+            '{"key": "resources", "value": "a mapping", "source": "<label>"}\n',
+            id="mappings-get-json",
+        ),
+        pytest.param(
+            _DOUBLED_MAPPINGS_IN_PAIRS,
+            ("config", "list", "<scope>"),
+            "p = a list (<label>)\nresources = a mapping (<label>)\n",
+            id="mappings-list-plain",
+        ),
+        pytest.param(
+            _DOUBLED_MAPPINGS_IN_PAIRS,
+            ("config", "list", "<scope>", "--json"),
+            json.dumps({"p": "a list", "resources": "a mapping"}, indent=2) + "\n",
+            id="mappings-list-json",
+        ),
+    ],
+)
+def test_scoped_reads_show_a_doubled_chain_only_pairs_define_by_kind_at_any_depth(
+    tmp_path: pathlib.Path, scope: str, raw_config: bytes, command: tuple[str, ...], stdout: str
+) -> None:
+    """Decision 5 at any depth: the scoped read first meets the chain through the alias outside
+    `p` and walks its 1,000 levels without passing Python's recursion limit, so each displayed
+    value that holds a list or mapping twice, `p` included, shows by its kind, never its text or
+    `cannot build the value`."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
+
+    proc = _helper_timed_read(root, home, scoped_command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<label>", scope), "")
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    ("command", "line"),
+    [
+        pytest.param(("config", "get", "<scope>", "cache.dir"), 1001, id="get-plain"),
+        pytest.param(("config", "get", "<scope>", "--json", "cache.dir"), 1001, id="get-json"),
+        pytest.param(("config", "list", "<scope>"), 1001, id="list-plain"),
+        pytest.param(("config", "list", "<scope>", "--json"), 1003, id="list-json"),
+    ],
+)
+def test_scoped_reads_refuse_a_deep_chain_only_pairs_define_that_holds_nothing_twice(
+    tmp_path: pathlib.Path, scope: str, command: tuple[str, ...], line: int
+) -> None:
+    """Control: the read walks the lists that each hold the one before it once, but `cache.dir`
+    holds no list twice, so showing it walks 1,000 levels and is refused, never as `Unexpected`,
+    at the line where the walked value starts: the list `a999` (line 1001) for `config get` and
+    the plain row, the mapping of `cache` (line 1003) for the JSON listing's entry."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _SINGLE_LISTS_IN_PAIRS})
+    scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
+
+    proc = _helper_timed_read(root, home, scoped_command)
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        1,
+        "",
+        f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line {line}\n",
+    )
+    assert paths[scope].read_bytes() == _SINGLE_LISTS_IN_PAIRS, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "levels",
+    [pytest.param(800, id="depth-800"), pytest.param(1000, id="depth-1000")],
+)
+@pytest.mark.parametrize(
+    ("format_args", "stdout"),
+    [
+        pytest.param(
+            (),
+            "cache.dir = /tmp/ordinary-cache (<scope>)\n",
+            id="plain",
+        ),
+        pytest.param(
+            ("--json",),
+            '{"key": "cache.dir", "value": "/tmp/ordinary-cache", "source": "<scope>"}\n',
+            id="json",
+        ),
+    ],
+)
+def test_scoped_get_of_ordinary_value_ignores_unrelated_deep_chain(
+    tmp_path: pathlib.Path, scope: str, levels: int, format_args: tuple[str, ...], stdout: str
+) -> None:
+    """Row 8: an unrelated chain cannot reject a showable getter, at 1,000 or 800 levels."""
+    raw_config = (
+        _helper_chain_in_pairs("a", "[1]", "[<previous>]", levels)
+        + f"unrelated: *a{levels - 1}\n"
+        + "cache: {dir: /tmp/ordinary-cache}\n"
+    ).encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(
+        root, home, ("config", "get", f"--{scope}", *format_args, "cache.dir")
+    )
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, stdout.replace("<scope>", scope), "")
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "format_args",
+    [pytest.param((), id="plain"), pytest.param(("--json",), id="json")],
+)
+def test_scoped_listings_still_refuse_an_unrelated_deep_chain(
+    tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...]
+) -> None:
+    """Row 8 control: listing still renders the unrelated non-doubled chain and refuses it."""
+    raw_config = (
+        _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000)
+        + "unrelated: *a999\n"
+        + "cache: {dir: /tmp/ordinary-cache}\n"
+    ).encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: raw_config})
+
+    proc = _helper_timed_read(root, home, ("config", "list", f"--{scope}", *format_args))
+
+    assert (proc.returncode, proc.stdout, proc.stderr) == (
+        1,
+        "",
+        f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line 1001\n",
+    )
+    assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
