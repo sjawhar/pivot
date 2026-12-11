@@ -147,7 +147,6 @@ def restore_tracked(
         if refusal is not None:
             raise refusal
 
-    # Use default checkout modes (hardlink with copy fallback).
     checkout_modes = config.get_checkout_mode_order()
     try:
         restored = cache.restore_from_cache(
