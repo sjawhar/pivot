@@ -2621,13 +2621,8 @@ def _helper_decision(
     stage_name: str, outcome: types.DecisionOutcome, reason: str, run_key: str | None
 ) -> skip.Decision:
     """A decision of ``stage_name`` that read nothing, as ``skip.decide`` builds it."""
-    return skip.Decision(
-        outcome=outcome,
-        reason=reason,
-        source=None,
-        run_key=run_key,
-        waits_on=[],
-        explanation=types.StageExplanation(
+    return helpers.decision_of(
+        types.StageExplanation(
             stage_name=stage_name,
             will_run=outcome in ("run", "cannot_run", "waits"),
             is_forced=False,
@@ -2639,12 +2634,7 @@ def _helper_decision(
             outcome=outcome,
             run_key=run_key,
             waits_on=[],
-        ),
-        params={},
-        dep_hashes={},
-        to_restore=[],
-        row=None,
-        miss=None,
+        )
     )
 
 
@@ -3800,3 +3790,56 @@ async def test_a_late_result_of_a_finished_stage_only_releases_its_handle(
     assert (pool.starts, pool.submitted) == (0, [])
     assert [record.getMessage() for record in caplog.records] == []
     assert (settling, resources_free) == (set(), True)
+
+
+@pytest.mark.anyio
+async def test_a_run_cancelled_while_a_stage_runs_stops_the_workers_before_its_locks_go(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """first runs in a worker, under the WRITE its settle took on its output, when the run's task
+    group is cancelled, as a serve stop or a TUI quit cancels it. The run stops the workers
+    (``WorkerPool.hard_cancel``) while that lock is still held and lets it go only then, so no
+    worker writes once its locks are let go."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    first_key = _helper_out_key(pipeline, _HELPER_FIRST)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: lambda: _helper_settled_run(
+                    _HELPER_FIRST, _helper_take_write(tmp_path, first_key)
+                ),
+                _HELPER_OTHER: functools.partial(_helper_settled_cached, _HELPER_OTHER),
+            }
+        ),
+    )
+    pool = _HelperRunPool(futures={_HELPER_FIRST: concurrent.futures.Future[types.StageResult]()})
+    held_at_stop = list[bool]()
+
+    def _hard_cancel() -> None:
+        held_at_stop.append(not _helper_write_free(tmp_path, first_key))
+        pool.in_run = False
+
+    monkeypatch.setattr(pool, "hard_cancel", _hard_cancel)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    run = anyio.CancelScope()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _cancel_once_first_runs() -> None:
+            await events.wait_for(lambda: events.started(_HELPER_FIRST))
+            run.cancel()
+
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_cancel_once_first_runs)
+                with run:
+                    await _helper_orchestrate(engine, tmp_path)
+                await events.close()
+
+    assert run.cancelled_caught, "the run should end by its cancel"
+    assert held_at_stop == [True], "the workers were not stopped while first's lock was held"
+    assert _helper_write_free(tmp_path, first_key), "first's artifact lock stayed held"

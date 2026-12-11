@@ -319,6 +319,10 @@ def _prediction(
             }
         predicted.rows["rpc"] = rpc
         predicted["rpc"] = {name: _seen(row, row["waits_on"]) for name, row in rpc.items()}
+    # Every stage cannot run: the only predictions a command may refuse before rendering
+    all_cannot_run = "api" in predicted and {
+        seen.outcome for seen in predicted["api"].values()
+    } == {"cannot_run"}
     command = "run" if run_mode else "repro"
     for surface, options in (
         ("explain_text", ("--explain",)),
@@ -340,20 +344,29 @@ def _prediction(
     if not run_mode and not allow_missing:
         proc = _cli(root, "repro", "--all", "--keep-going", "--dry-run", "--json", *extra)
         predicted.commands["leave_out"] = proc
-        helpers.ok(proc)
-        all_rows = json.loads(proc.stdout)["stages"]
-        refused = {name: row for name, row in all_rows.items() if "outcome" not in row}
-        for name, row in refused.items():
-            assert predicted["api"][name].outcome == "cannot_run"
-            assert row["would_run"] is False
-        rows = {name: row for name, row in all_rows.items() if "outcome" in row}
-        predicted.rows["leave_out"] = rows
-        if not refused:
-            predicted["leave_out"] = {name: _seen(row) for name, row in rows.items()}
+        # A run that leaves out every stage refuses (`MultipleDependencyError`), as one whose one
+        # stage has a missing input does; `_assert_refused` checks its words
+        if proc.returncode == 0 or not all_cannot_run:
+            helpers.ok(proc)
+            all_rows = json.loads(proc.stdout)["stages"]
+            refused = {name: row for name, row in all_rows.items() if "outcome" not in row}
+            for name, row in refused.items():
+                assert predicted["api"][name].outcome == "cannot_run"
+                assert row["would_run"] is False
+            rows = {name: row for name, row in all_rows.items() if "outcome" in row}
+            predicted.rows["leave_out"] = rows
+            if not refused:
+                predicted["leave_out"] = {name: _seen(row) for name, row in rows.items()}
     reference = predicted["api"] if "api" in predicted else predicted["dry_run"]
     text = _cli(root, command, *targets, "--dry-run", *extra)
     predicted.commands["dry_run_text"] = text
-    if text.returncode == 0:
+    # The text dry run refuses where the JSON one does (a missing dependency, a restart proof),
+    # which a prediction gets only when every stage cannot run
+    assert text.returncode == predicted.commands["dry_run"].returncode, text.stderr
+    if text.returncode != 0:
+        assert all_cannot_run, text.stderr
+        assert text.returncode == 1, text.stderr
+    else:
         words = {
             "skip": "would skip",
             "restore": "would restore",
@@ -908,7 +921,11 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
 def _assert_refused(
     root: pathlib.Path, stage: str, reason: str, *, missing_input: str | None = None
 ) -> None:
-    for options in (("--json",), ("--dry-run", "--json"), ("--explain",)):
+    runs: list[tuple[str, ...]] = [("--json",), ("--dry-run", "--json"), ("--explain",)]
+    if missing_input is not None:
+        # The leave-out dry run leaves out the stage, so every stage, and refuses with its words
+        runs.append(("--all", "--keep-going", "--dry-run", "--json"))
+    for options in runs:
         proc = _cli(root, "repro", *options)
         assert proc.returncode == 1
         events = helpers.jsonl_events(proc.stdout) if options == ("--json",) else []

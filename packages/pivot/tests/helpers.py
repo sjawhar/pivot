@@ -1574,8 +1574,6 @@ def hold_write_lock(state_dir: str, held: Event, release: Event) -> None:
 WORKER_STAGE = "skip/consume"
 # The code manifest WORKER_STAGE runs with
 WORKER_FINGERPRINT = {"self:consume": "0123456789abcdef"}
-# A synthetic output hash used by worker tests
-WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface", isexec=False)
 
 
 def registry_stage_info(func: object) -> registry.RegistryStageInfo:

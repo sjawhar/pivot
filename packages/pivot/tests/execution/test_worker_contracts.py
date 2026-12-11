@@ -704,9 +704,10 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
 ) -> None:
     """Under `--no-commit` a run-cache restore commits nothing. It hands the coordinator the
     `nocommit:` record of the outputs it restored and the inputs that chose them, which `pivot
-    commit` records while those inputs are current, and the hashes of the dependency it read and
-    the output it restored, to save: a hash entry is a cache its stat check validates, not part of
-    the commit."""
+    commit` records while those inputs are current, and the hash of the output it restored, to
+    save: a hash entry is a cache its stat check validates, not part of the commit. The hash of
+    the dependency it read is saved by the settle itself, after its first decision, so the
+    decision under WRITE finds it there."""
     raw = project / "raw.txt"
     commit = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     for content in ("v1", "v2"):
@@ -726,7 +727,9 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     assert "file_hash_entries" in deferred
     output = helpers.worker_output_path(project)
     hashed = {pathlib.Path(entry[0]).name: entry[5] for entry in deferred["file_hash_entries"]}
-    assert hashed == {raw.name: cache.hash_file(raw)[0], output.name: cache.hash_file(output)[0]}
+    assert hashed == {output.name: cache.hash_file(output)[0]}
+    with state.StateDB(info["state_dir"], readonly=True) as db:
+        assert db.get(raw, raw.stat()) == cache.hash_file(raw)[0], "raw.txt's hash is recorded"
     assert "no_commit_record" in deferred
     assert deferred["no_commit_record"] == NoCommitRun(
         code_manifest=info["fingerprint"],

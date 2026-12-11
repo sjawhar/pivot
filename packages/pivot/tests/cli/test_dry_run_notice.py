@@ -250,21 +250,25 @@ def _helper_waiting(reason: str, *, outcome: str = "run") -> dict[str, dict[str,
     }
 
 
-def _helper_keyed_rows(root: pathlib.Path, rows: dict[str, object]) -> dict[str, object]:
-    """Add independently computed lock keys to the expected decision rows after the run."""
+def _helper_keyed_rows(
+    root: pathlib.Path, rows: dict[str, object], *, from_locks: bool = False
+) -> dict[str, object]:
+    """Add independently computed run keys to the expected decision rows: a skip's or a
+    restore's from its lock, a run's from the workspace's inputs as they stand
+    (``helpers.workspace_run_key``), none for a stage that waits or cannot run. Read before the
+    run, whose restore can change what a stage reads; with ``from_locks``, after it, every key
+    from the lock the run left."""
     keyed = dict[str, object]()
     for name, row in rows.items():
         assert isinstance(row, dict)
-        keyed[name] = (
-            {
-                **row,
-                "run_key": None
-                if row["outcome"] in ("waits", "cannot_run")
-                else helpers.lock_run_key(root, name),
-            }
-            if "outcome" in row
-            else row
-        )
+        if "outcome" not in row:
+            keyed[name] = row
+        elif row["outcome"] in ("waits", "cannot_run"):
+            keyed[name] = {**row, "run_key": None}
+        elif row["outcome"] == "run" and not from_locks:
+            keyed[name] = {**row, "run_key": helpers.workspace_run_key(root, name)}
+        else:
+            keyed[name] = {**row, "run_key": helpers.lock_run_key(root, name)}
     return keyed
 
 
@@ -543,6 +547,10 @@ class _Row(NamedTuple):
     """Given to the dry run and to the run."""
     read: tuple[str, str] = ("data/raw/dir", "data/raw/dir/f.txt")
     """The path the notice says ``reader`` reads, and the tracked path whose restore changes it."""
+    reads_restored_record: bool = False
+    """Whether a stage that runs reads a missing tracked path whose recorded bytes the run
+    restores before running it: the dry run predicts its key from the record, so the expected
+    keys are the ones the run writes, read after it."""
 
 
 _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
@@ -664,8 +672,8 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
                     _helper_restore_limit_project, code=_MAPPED_OVER_A_READ_DIRECTORY_CODE
                 ),
                 {
-                    "alpha/stage_a": {"would_run": True, "reason": "forced"},
-                    **_helper_waiting("Input dependencies changed"),
+                    "alpha/stage_a": {"would_run": True, "reason": "forced", "outcome": "run"},
+                    **_helper_waiting("forced"),
                 },
                 reader=None,
                 plan="ran",
@@ -681,6 +689,7 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
                 reader=None,
                 plan="ran",
                 expanded=True,
+                reads_restored_record=True,
             ),
             id="no-restore-changed-input-reads-the-tracked-file-itself",
         ),
@@ -711,6 +720,7 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
                 reader=None,
                 plan="ran",
                 expanded=True,
+                reads_restored_record=True,
             ),
             id="member-read-from-the-cached-listing-changed",
         ),
@@ -721,6 +731,7 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
                 reader=None,
                 plan="ran",
                 expanded=True,
+                reads_restored_record=True,
             ),
             id="stale-committed-listing",
         ),
@@ -767,14 +778,17 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notice_agrees_with_the_ru
         dry_run = runner.invoke(
             cli.cli, [*helpers.DRY_RUN_KEEP_GOING, "--checkout-missing", *row.args]
         )
+        # The expected keys, read before the run, whose restore can change what a stage reads,
+        # or after it where the stage reads the restored record itself
+        keyed = None if row.reads_restored_record else _helper_keyed_rows(cwd, row.stages)
         ran = runner.invoke(
             cli.cli, ["repro", "--all", "--keep-going", "--checkout-missing", "--jsonl", *row.args]
         )
+        if keyed is None:
+            keyed = _helper_keyed_rows(cwd, row.stages, from_locks=True)
 
         assert dry_run.exit_code == 0, dry_run.output
-        assert json.loads(dry_run.stdout) == {"stages": _helper_keyed_rows(cwd, row.stages)}, (
-            dry_run.output
-        )
+        assert json.loads(dry_run.stdout) == {"stages": keyed}, dry_run.output
         notices = _helper_notices(dry_run.stderr)
         assert notices == (
             [] if row.reader is None else [_helper_restore_limit_notice(row.reader, *row.read)]
@@ -872,16 +886,16 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notice_limit_restore_diff
         setup(runner, cwd)
 
         dry_run = runner.invoke(cli.cli, [*helpers.DRY_RUN_KEEP_GOING, "--checkout-missing"])
+        # Read before the run, whose restore of f.txt changes what p/plan reads
+        keyed = _helper_keyed_rows(
+            cwd, {"alpha/stage_a": _UNCHANGED, **_helper_waiting("Input dependencies changed")}
+        )
         ran = runner.invoke(
             cli.cli, ["repro", "--all", "--keep-going", "--checkout-missing", "--jsonl"]
         )
 
         assert dry_run.exit_code == 0, dry_run.output
-        assert json.loads(dry_run.stdout) == {
-            "stages": _helper_keyed_rows(
-                cwd, {"alpha/stage_a": _UNCHANGED, **_helper_waiting("Input dependencies changed")}
-            )
-        }, dry_run.output
+        assert json.loads(dry_run.stdout) == {"stages": keyed}, dry_run.output
         assert _helper_notices(dry_run.stderr) == [_helper_restore_limit_notice("p/plan")], (
             dry_run.output
         )

@@ -1189,7 +1189,7 @@ def test_a_pipeline_held_across_a_source_edit_is_refused(
     assert (row["name"], row["status"], row["reason"]) == ("held/value", "stale", "Code changed")
 
 
-@pytest.mark.parametrize("damage", ["removed", "unreadable"])
+@pytest.mark.parametrize("damage", ["removed", "unreadable", "fifo"])
 def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
     tmp_path: pathlib.Path, damage: str
 ) -> None:
@@ -1203,8 +1203,12 @@ def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
         changed.unlink()
         if damage == "unreadable":
             changed.mkdir()
+        if damage == "fifo":
+            os.mkfifo(changed)
         with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
-            _decisions(pipeline)
+            helpers.call_without_waiting(
+                lambda: _decisions(pipeline), lambda: helpers.free_fifo(changed), timeout=10
+            )
         assert str(refused.value) == (
             f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
             "Deciding its stages would use a fingerprint of different code. "

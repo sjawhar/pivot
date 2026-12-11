@@ -1764,11 +1764,16 @@ class _Submitted(NamedTuple):
 
 
 def _submitted(submit: MockType) -> dict[str, _Submitted]:
-    """Each stage's settle, paired with the remote it was asked to read."""
-    return {
-        call.args[0]: _Submitted(call.kwargs["remote"], result)
-        for call, result in zip(submit.call_args_list, submit.spy_return_list, strict=True)
+    """Each stage's settle, paired with the remote it was asked to read. Settles run at once and
+    return in the order they end, so each returned settle is joined to its call by its stage."""
+    remotes = {call.args[0]: call.kwargs["remote"] for call in submit.call_args_list}
+    settled = {
+        result.decision.explanation["stage_name"]: result for result in submit.spy_return_list
     }
+    assert len(remotes) == len(submit.call_args_list), "a stage was settled twice"
+    assert remotes.keys() == settled.keys(), "a settle returned nothing for its stage"
+    assert len(settled) == len(submit.spy_return_list), "a stage's settle returned twice"
+    return {name: _Submitted(remote, settled[name]) for name, remote in remotes.items()}
 
 
 def _chain_project(
@@ -2313,7 +2318,7 @@ def _marked_lock(clone: _Clone, output_queue: mp.Queue[types.OutputMessage]) -> 
             ["", "skip/consume.txt"],
             id="rerun-mark",
         ),
-        pytest.param(_SHOUT, {"force": True}, _nothing, "No previous run", [""], id="force"),
+        pytest.param(_SHOUT, {"force": True}, _nothing, "forced", [""], id="force"),
     ],
 )
 def test_a_stage_the_run_cache_never_restores_reads_no_remote_row(

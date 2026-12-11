@@ -616,7 +616,6 @@ def _helper_lifetime_worker_info(
             cache_dir=str(root / ".pivot" / "cache" / "files"),
             checkout_modes=[cache.CheckoutMode.COPY],
         ),
-        pickle_trials={},
     )
     info["fingerprint"] = dict(info["fingerprint"])
     if "loaded_sources" in info:

@@ -497,7 +497,6 @@ def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worke
             cache_dir=str(root / ".pivot" / "cache" / "files"),
             checkout_modes=[cache.CheckoutMode.COPY],
         ),
-        pickle_trials={},
     )
     info["fingerprint"] = dict(info["fingerprint"])
     if "loaded_sources" in info:
