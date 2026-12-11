@@ -1100,3 +1100,8 @@ def test_manifest_value_reads_loader_methods_under_kind_named_dependencies_and_o
         "out:keyed/make:schema:func:pipeline.decorate",
         "out:keyed/make:default:const:pipeline.SHOUT",
     } <= set(refused), refused
+
+
+def test_manifest_value_refuses_a_values_key() -> None:
+    with pytest.raises(ValueError, match="no object gives"):
+        api.manifest_value("values:default:pipeline._helper.x", object())
