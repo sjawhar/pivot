@@ -635,9 +635,10 @@ async def test_a_config_refused_after_the_reload_check(
         accepted = await session.events.wait_for(
             rpc_tests._helper_is("pipeline_reloaded", run_id="", error=None), start=start
         )
-        active, end = await session.events.wait_for_run(start=accepted)
+        active, _ = await session.events.wait_for_run(start=accepted)
         run_id = session.events.events[active]["run_id"]
-        rejected = await session.rejected(expected.format(file=session.config), _STARTS, end)
+        # A deferred reload reports its refusal before the idle event that ends this run.
+        rejected = await session.rejected(expected.format(file=session.config), _STARTS, active + 1)
 
     run_events = [
         event for event in session.events.events[active:rejected] if event["run_id"] == run_id

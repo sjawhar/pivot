@@ -52,7 +52,7 @@ from pivot.types import FileHash, LockData, OnError, StageStatus, identity_key
 from tests import helpers
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator
+    from collections.abc import Callable, Generator
 
     from pytest_mock import MockerFixture
 
@@ -1903,7 +1903,7 @@ async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
         )
         engine._pipeline_error = "input missing"
 
-        await engine._reload_registry()
+        await engine._reload_registry([])
 
         assert engine.pipeline_error is None, "the good reload should clear the stop"
         assert engine._restart_pending == ([engine_mod._WaitingRequest(stopped)] if queued else [])
@@ -1937,7 +1937,7 @@ async def test_engine_good_reload_in_a_targeted_session_keeps_a_stopped_request(
         )
         engine._pipeline_error = "input missing"
 
-        await engine._reload_registry()
+        await engine._reload_registry([])
 
         assert engine.pipeline_error is None, "the good reload should clear the stop"
         assert engine._restart_pending == [engine_mod._WaitingRequest(stopped)]
@@ -2020,12 +2020,12 @@ async def test_engine_aexit_closes_sinks_when_source_raises() -> None:
 # =============================================================================
 
 
-async def _helper_reload_ok() -> dict[str, RegistryStageInfo]:
+async def _helper_reload_ok(changed_paths: list[str]) -> dict[str, RegistryStageInfo]:
     """Stand-in for Engine._reload_registry: a reload that succeeded with no old stages."""
     return {}
 
 
-async def _helper_reload_failed() -> str:
+async def _helper_reload_failed(changed_paths: list[str]) -> str:
     """Stand-in for Engine._reload_registry: a reload that found the pipeline invalid."""
     return "Failed to load pipeline.py"
 
@@ -2918,16 +2918,6 @@ async def test_data_changed_line_counts_each_path_that_affects_a_stage_once(
     ]
 
 
-def _helper_reload_registry(
-    engine: Engine,
-) -> Callable[[list[str]], Awaitable[dict[str, RegistryStageInfo] | str]]:
-    """``engine._reload_registry``, which takes the paths of the edit that reloads."""
-    return cast(
-        "Callable[[list[str]], Awaitable[dict[str, RegistryStageInfo] | str]]",
-        engine._reload_registry,
-    )
-
-
 _CONFIG_LOADER_FAILURE = RuntimeError("unexpected config loader failure")
 
 
@@ -2949,7 +2939,7 @@ async def test_reload_propagates_unexpected_config_loader_failure(
 
     async with Engine(pipeline=pipeline, parallel=False) as engine:
         with pytest.raises(RuntimeError) as caught:
-            await _helper_reload_registry(engine)([])
+            await engine._reload_registry([])
 
         assert caught.value is _CONFIG_LOADER_FAILURE, f"the reload raised {caught.value!r}"
         assert engine._require_pipeline() is pipeline, "the reload replaced the pipeline"
@@ -3010,7 +3000,7 @@ async def test_reload_invalidates_manifests_in_the_state_dir_it_keeps(
         (root / ".pivot" / "config.yaml").write_text(candidate)
         (root / "unused.py").write_text("def unused():\n    return 'changed helper'\n")
         async with Engine(pipeline=pipeline, parallel=False) as engine:
-            result = await _helper_reload_registry(engine)([str(root / "unused.py")])
+            result = await engine._reload_registry([str(root / "unused.py")])
         fingerprint.flush_and_close()
 
         assert isinstance(result, str) is rejected, f"the reload returned {result!r}"

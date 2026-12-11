@@ -5,7 +5,7 @@ import logging
 import os
 import pathlib
 import re
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 
@@ -46,11 +46,6 @@ def _helper_config(root: pathlib.Path) -> pathlib.Path:
 
 def _helper_global_config() -> pathlib.Path:
     return pathlib.Path.home() / ".config" / "pivot" / "config.yaml"
-
-
-def _helper_reload_config() -> None:
-    """``config.io.reload_config``, looked up when the test calls it."""
-    cast("Callable[[], None]", vars(config_io)["reload_config"])()
 
 
 def _helper_state_dir_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -197,7 +192,7 @@ def test_reload_config_keeps_the_last_good_config(
         )
 
         with pytest.raises(exceptions.ConfigError) as refused:
-            _helper_reload_config()
+            config_io.reload_config()
 
         assert re.fullmatch(re.escape(expected) + refusal.rest, str(refused.value), re.DOTALL), (
             f"the refusal read {refused.value}"
@@ -244,7 +239,7 @@ def test_reload_config_installs_both_good_reads(
         assert state_dir.locate_state_dir(root) == root / "previous"
         prepare(root)
 
-        _helper_reload_config()
+        config_io.reload_config()
 
         assert config_io.get_merged_config() is not previous
         assert config_io.get_merged_config().core.max_workers == workers
@@ -289,9 +284,9 @@ def test_reload_config_keeps_the_invocations_warning_record(
         assert state_dir.locate_state_dir(root) == root / "previous"
         _helper_config(root).write_text(content)
 
-        _helper_reload_config()
+        config_io.reload_config()
         assert state_dir.locate_state_dir(root) == root / ".pivot"
-        _helper_reload_config()
+        config_io.reload_config()
         assert state_dir.locate_state_dir(root) == root / ".pivot"
 
         assert _helper_state_dir_warnings(caplog) == [
@@ -352,7 +347,7 @@ def test_reload_config_keeps_the_last_state_dir_resolution(
         _helper_config(root).write_text("core:\n  max_workers: 4\n  state_dir: other\n")
 
         with pytest.raises(exceptions.ConfigError) as refused:
-            _helper_reload_config()
+            config_io.reload_config()
 
         assert str(refused.value) == expected.format(file=_helper_config(root))
         assert config_io.get_merged_config() is previous, "the merged config changed"
@@ -383,14 +378,14 @@ def test_reload_config_success_invalidates_dependent_records(
         _helper_config(root).write_text("core: [\n")
 
         with pytest.raises(exceptions.ConfigError):
-            _helper_reload_config()
+            config_io.reload_config()
 
         assert state_dir.locate_state_dir(root) == root / "previous"
         assert state_dir.locate_state_dir(other) == other / ".pivot"
         assert state_dir.recorded_cache_roots() == {other / "old-cache": (other / ".pivot", True)}
 
         _helper_config(root).write_text("core:\n  max_workers: 4\n  state_dir: accepted\n")
-        _helper_reload_config()
+        config_io.reload_config()
 
         assert state_dir.locate_state_dir(root) == root / "accepted"
         assert state_dir.locate_state_dir(other) == other / "replaced"
@@ -406,7 +401,7 @@ def test_reload_config_outside_a_record_installs_a_good_config(root: pathlib.Pat
     assert state_dir.recorded_cache_roots() is None, "a test runs outside any record"
     _helper_config(root).write_text("core:\n  max_workers: 4\n  state_dir: next\n")
 
-    _helper_reload_config()
+    config_io.reload_config()
 
     assert config_io.get_merged_config() is not previous
     assert config_io.get_merged_config().core.max_workers == 4
@@ -425,7 +420,7 @@ def test_reload_config_outside_a_record_keeps_the_merged_config_on_a_refusal(
     _helper_config(root).write_text("core: [\n")
 
     with pytest.raises(exceptions.ConfigError):
-        _helper_reload_config()
+        config_io.reload_config()
 
     assert config_io.get_merged_config() is previous, "the merged config changed"
     with pytest.raises(exceptions.ConfigError):

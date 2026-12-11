@@ -4463,17 +4463,8 @@ class Engine:
 
             # Invalidate caches
             self._invalidate_caches()
-            # A reload loads the pipeline as a new command would: it reads the project's
-            # configuration again, `core.state_dir` included, so an edit of it moves the session's
-            # runs to the directory `pivot gc` reads (L3w). Entries the old pipeline produced stay
-            # filed under the directory they were produced in.
-            config_io.clear_config_cache()
-
-            # Invalidate manifest cache entries for changed source files
-            fingerprint.invalidate_manifests_for_paths(event["paths"])
-
             # Reload registry - returns the old stages on success, the error message on failure
-            reload_result = await self._reload_registry()
+            reload_result = await self._reload_registry(event["paths"])
             # Before any other await and before the re-run starts: queued requests lose the
             # stages the reload removed, and a request left with none ends its named id. The
             # cancelled run's request stays apart until it is queued, when it loses them too
@@ -4722,19 +4713,21 @@ class Engine:
         if self._pipeline is not None:
             self._pipeline.invalidate_dag_cache()
 
-    async def _reload_registry(self) -> dict[str, RegistryStageInfo] | str:
-        """Reload the pipeline by re-importing pipeline definition.
+    async def _reload_registry(
+        self, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
+        """Reload configuration and re-import the pipeline definition.
 
         Returns the old pipeline's stages if reload succeeded, or the error message if the
-        pipeline is invalid: it fails to load, one of its stages fails to fingerprint, or
-        ``params.yaml`` fails its checks against it. On failure the last loaded pipeline stays
-        loaded but is marked invalid, so nothing runs until a good reload. The new fingerprints
-        stay cached for the reload event's diff. The caller should emit the reload event using
-        the returned stages.
+        pipeline is invalid: configuration is refused, it fails to load, one of its stages fails
+        to fingerprint, or ``params.yaml`` fails its checks against it. On refusal the last loaded
+        pipeline stays loaded but is marked invalid, so nothing runs until a good reload. The new
+        fingerprints stay cached for the reload event's diff. The caller should emit the reload
+        event using the returned stages.
 
-        The import, the fingerprints and the ``params.yaml`` checks run in one daemon thread
-        (``_load_pipeline``), so the RPC server keeps answering and an exit never waits for an
-        import that hangs; the pipeline swap happens here, on the event loop.
+        Config reads, then the import, fingerprints and ``params.yaml`` checks run in daemon
+        threads, so the RPC server keeps answering and an exit never waits for a read or import
+        that hangs; the pipeline swap happens here, on the event loop.
         """
         old_pipeline = self._pipeline
         old_stages = old_pipeline.snapshot() if old_pipeline else {}
@@ -4755,6 +4748,15 @@ class Engine:
             self._queue_restart(_WaitingRequest(missing.request))
         self._missing_dependency_run = None
         root = project.get_project_root()
+        config_error: str | None = None
+        try:
+            await _run_in_daemon_thread(config_io.reload_config)
+        except exceptions.ConfigError as e:
+            config_error = display.text_of(e)
+        # The config decision keeps either the new state directory or the last good one.
+        fingerprint.invalidate_manifests_for_paths(changed_paths)
+        if config_error is not None:
+            return self._reject_reload(old_pipeline, [config_error])
         try:
             new_pipeline, errors, file_stages = await _run_in_daemon_thread(
                 lambda: self._load_pipeline(root)

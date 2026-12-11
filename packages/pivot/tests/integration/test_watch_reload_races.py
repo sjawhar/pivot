@@ -148,9 +148,11 @@ def _helper_hold_import(monkeypatch: pytest.MonkeyPatch) -> _Hold:
     hold = _Hold()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+    async def _held(
+        eng: engine.Engine, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
         await hold.wait()
-        return await reload_registry(eng)
+        return await reload_registry(eng, changed_paths)
 
     monkeypatch.setattr(engine.Engine, "_reload_registry", _held)
     return hold
@@ -855,9 +857,11 @@ async def test_a_second_edit_during_a_held_reload_runs_after_the_first(
     imports = list[int]()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+    async def _held(
+        eng: engine.Engine, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
         imports.append(len(imports))
-        result = await reload_registry(eng)
+        result = await reload_registry(eng, changed_paths)
         await (first if len(imports) == 1 else second).wait()
         return result
 

@@ -1731,11 +1731,13 @@ def _helper_hold_the_reload_import(
     reached, release = anyio.Event(), anyio.Event()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+    async def _held(
+        eng: engine.Engine, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
         if not reached.is_set():
             reached.set()
             await release.wait()
-        return await reload_registry(eng)
+        return await reload_registry(eng, changed_paths)
 
     monkeypatch.setattr(engine.Engine, "_reload_registry", _held)
     return reached, release
@@ -1750,8 +1752,10 @@ def _helper_hold_the_reload_after_its_import(
     reached, release = anyio.Event(), anyio.Event()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
-        result = await reload_registry(eng)
+    async def _held(
+        eng: engine.Engine, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
+        result = await reload_registry(eng, changed_paths)
         if not reached.is_set():
             reached.set()
             await release.wait()

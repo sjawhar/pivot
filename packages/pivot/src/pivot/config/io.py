@@ -877,6 +877,26 @@ def get_merged_config() -> models.PivotConfig:
     return _merged_config_cache
 
 
+def reload_config() -> None:
+    """Read fresh configuration and state resolution, keeping both caches on refusal."""
+    global _merged_config_cache
+    root = project.get_project_root()
+    merged = _load_merged_config(root)
+    resolution = state_dir_mod.current_resolution(root)
+    if isinstance(resolution, UnicodeDecodeError):
+        raise config_files.not_utf8_error(get_local_config_path(root)) from resolution
+    if isinstance(resolution, exceptions.StateDirTargetError):
+        if not resolution.fallback:
+            raise resolution
+    elif isinstance(resolution, exceptions.ConfigError) and not isinstance(
+        resolution, exceptions.EmptyStateDirError
+    ):
+        raise resolution
+
+    _merged_config_cache = merged
+    state_dir_mod.install_resolution(root, resolution)
+
+
 def _configured_cache_dir(root: pathlib.Path) -> str | None:
     """The given project's configured cache; do not borrow another cwd's cached config."""
     try:
