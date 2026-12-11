@@ -139,7 +139,10 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # `str`s and the count of all of them, none included), which a hit lists again, so an entry
 # written before a function gained or lost a default misses, also inside one
 # `fingerprint_pass()`. The version keys each cached AST hash too, so each is computed once more.
-_CACHE_SCHEMA_VERSION = 47
+# Version 48 leaves the empty `__annotations__` dict CPython writes on a class's first read of
+# `cls.__annotations__` out of the class's identity and of the hash of a class with no source, so
+# such a class's hash changes once.
+_CACHE_SCHEMA_VERSION = 48
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -2953,7 +2956,10 @@ def _user_methods(cls: type) -> list[tuple[str, Any]]:
         found = list[tuple[str, Any]]()
         if not is_user_code(cls):
             return found
-        for name, raw in _class_namespace(cls).items():
+        # A snapshot, which `tuple` builds in C under the GIL: another thread (a pickle writes
+        # `__slotnames__`) or a read the loop makes (`cls.__annotations__`) can add an entry
+        # meanwhile.
+        for name, raw in tuple(_class_namespace(cls).items()):
             for label, member in _class_member_parts(name, raw):
                 if member is None:
                     continue
@@ -3771,7 +3777,8 @@ def _is_user_class(cls: type[Any]) -> bool:
     for klass in _class_mro(cls):
         if klass is object:
             continue
-        for label, raw in _class_namespace(klass).items():
+        # A snapshot, as in `_user_methods`: another thread can add an entry meanwhile.
+        for label, raw in tuple(_class_namespace(klass).items()):
             # `_class_member_parts` returns a member of an exact type in the table unchanged, and
             # none of the forms tested below takes it, so skipping it keeps every verdict.
             raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
@@ -3972,15 +3979,17 @@ def _all_loader_members(
     found = list[tuple[str, Any]]()
     seen = set[str]()
     for klass in loader_type.__mro__:
-        names = [name for name in vars(klass) if name not in seen]
-        seen.update(names)
+        # A snapshot, as in `_user_methods`, so each name keeps the value read with it: another
+        # thread can add or delete an entry meanwhile.
+        members = [(name, raw) for name, raw in tuple(vars(klass).items()) if name not in seen]
+        seen.update(name for name, _ in members)
         if not _is_user_loader_class(klass, user_classes):
             continue
         owner_ref = _definition_ref(klass)
-        for name in names:
+        for name, raw in members:
             if name in _LOADER_METHODS or name in fields or name == "_abc_impl":
                 continue
-            for label, value in _member_values(name, vars(klass)[name]):
+            for label, value in _member_values(name, raw):
                 if name.startswith("__") and name.endswith("__") and not callable(value):
                     continue
                 found.append((f"{owner_ref}.{label}", value))
@@ -6799,7 +6808,8 @@ def _read_layout(cls: type[Any]) -> _Layout:
     for index, klass in enumerate(mro):
         if klass is solid:
             break
-        for name, raw in _class_namespace(klass).items():
+        # A snapshot, as in `_user_methods`: another thread can add an entry meanwhile.
+        for name, raw in tuple(_class_namespace(klass).items()):
             if type(raw) is _MEMBER_DESCRIPTOR and name not in ("__dict__", "__weakref__"):
                 slots.append((f"{index}:{_class_qualname(klass)}.{name}", raw))
     size = _class_basicsize(solid) + _POINTER_SIZE * len(slots)
@@ -6906,7 +6916,8 @@ def _exception_fields(cls: type[Any], value: BaseException) -> list[tuple[str, A
     for klass in _class_mro(cls):
         if klass is object or _class_module(klass) != "builtins":
             continue
-        for name, raw in _class_namespace(klass).items():
+        # A snapshot, as in `_user_methods`: a read the loop makes can add an entry meanwhile.
+        for name, raw in tuple(_class_namespace(klass).items()):
             if name in seen or name in _EXCEPTION_NONVALUE_ATTRIBUTES:
                 continue
             if type(raw) is not _GETSET_DESCRIPTOR and type(raw) is not _MEMBER_DESCRIPTOR:
@@ -7024,6 +7035,14 @@ module_namespace = _module_namespace
 _CLASS_NAMESPACE_NOISE = frozenset(("__dict__", "__weakref__", "__doc__", "_abc_impl"))
 
 
+def _is_empty_annotations(name: str, value: object) -> bool:
+    """Whether a namespace entry is the empty dict CPython 3.13 stores under `__annotations__` the
+    first time `cls.__annotations__` is read on a class that has none, which says nothing of what
+    defines the class. Only an exact `dict` is taken, so no code of a subclass runs, and a dict
+    subclass or a non-empty dict stays an entry."""
+    return name == "__annotations__" and type(value) is dict and not value
+
+
 def _class_key(cls: type[Any], *, in_value: bool = False) -> str:
     """The key a class node's entries take, and the label a form gives the class: its definition
     name (`_definition_ref`).
@@ -7125,10 +7144,17 @@ def _computed_class_identity(cls: type[Any]) -> str:
             _class_key(base, in_value=True) if is_user_code(base) else _definition_ref(base)
             for base in _class_bases(cls)
         ]
+        # A snapshot, as in `_user_methods`, so each name keeps the value read with it: a form
+        # below or another thread can add or delete an entry meanwhile.
+        items = sorted(
+            ((name, value) for name, value in tuple(namespace.items()) if type(name) is str),
+            key=operator.itemgetter(0),
+        )
         entries = [
-            [name, _form(namespace[name]).text]
-            for name in sorted(name for name in namespace if type(name) is str)
+            [name, _form(value).text]
+            for name, value in items
             if name not in _IDENTITY_NOISE
+            and not _is_empty_annotations(name, value)
             and not (pydantic and name.startswith("__pydantic_") and name != "__pydantic_fields__")
         ]
         parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
@@ -7794,8 +7820,9 @@ def _sourceless_parts(cls: type) -> list[Any]:
         parts.extend(_pydantic_model_parts(cls, builder))
     else:
         for name in sorted(namespace):
-            if name not in _CLASS_NAMESPACE_NOISE:
-                parts.append([name, _sourceless_form(namespace[name], builder)])
+            value = namespace[name]
+            if name not in _CLASS_NAMESPACE_NOISE and not _is_empty_annotations(name, value):
+                parts.append([name, _sourceless_form(value, builder)])
     return parts
 
 
@@ -7814,6 +7841,7 @@ def _process_sourceless_namespace(cls: type) -> None:
         value = namespace[name]
         if (
             name in _IDENTITY_NOISE
+            or _is_empty_annotations(name, value)
             or (pydantic and (name in _PYDANTIC_GENERATED or name.startswith("__pydantic_")))
             or inspect.isfunction(value)
             or any(type(value) is wrapper for wrapper in _FUNCTION_WRAPPERS)
