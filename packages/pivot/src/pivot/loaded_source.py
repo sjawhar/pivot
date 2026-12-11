@@ -440,8 +440,11 @@ def execution(
     executor: bool,
     delegate_code: types.CodeType | None = None,
     delegation: source_types.Identity | None = None,
+    preclaim: bool = False,
 ) -> Iterator[source_types.Identity]:
-    """Reserve a loader invocation before source preparation can reenter it."""
+    """Reserve a loader invocation before source preparation can reenter it. With `preclaim`, a
+    fresh reservation holds its compilation in the publication that reserves it
+    (`holds_compilation`), so no ticket is taken for it; a borrowed one is left as it was."""
     fresh = source_types.Identity()
     handle = fresh
     borrowed = False
@@ -505,6 +508,7 @@ def execution(
                 id(loader),
                 delegate_code,
                 executor,
+                compilation_claimed=preclaim,
             )
             candidate = _authority(
                 state,
@@ -601,6 +605,21 @@ def take_compile_ticket(loader: object) -> bool:
             state, active=state.active.set(ticket[0], active._replace(compilation_claimed=True))
         )
     return True
+
+
+def holds_compilation(handle: source_types.Identity, loader: object) -> bool:
+    """Whether reservation `handle` is `loader`'s live, reserved execution in this process and on
+    this thread whose reservation holds its compilation (`execution`'s `preclaim`). Reads the
+    current payload: it publishes nothing and takes no ticket."""
+    active = snapshot().active.get(handle)
+    return (
+        active is not None
+        and active.reserved
+        and active.compilation_claimed
+        and active.pid == os.getpid()
+        and active.thread == threading.get_ident()
+        and active.loader_id == id(loader)
+    )
 
 
 def _note_fork() -> None:

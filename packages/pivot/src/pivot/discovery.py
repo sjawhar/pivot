@@ -123,16 +123,44 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
         self, module: _stdlib_types.ModuleType, delegation: source_types.Identity | None
     ) -> None:
         """Run `module` as one execution scope, delegated from a wrapper's scope when given."""
-        with loaded_source.execution(module, self, executor=True, delegation=delegation) as handle:
+        # Only this class's own `get_code`, bound to this loader outside a wrapper's scope, compiles
+        # under the reservation that preclaims its compilation. A subclass's or a wrapper's
+        # `get_code` is called as before, and takes the ticket of the compiler scope.
+        preclaim = (
+            type(self) is _ProjectSourceLoader
+            and delegation is None
+            and type(method := self.get_code) is _stdlib_types.MethodType
+            and method.__func__ is _ProjectSourceLoader._exact_get_code
+            and method.__self__ is self
+        )
+        with loaded_source.execution(
+            module, self, executor=True, delegation=delegation, preclaim=preclaim
+        ) as handle:
+            # The compiler scope stays on both routes: inside it, a nested call of another
+            # loader's `get_code` cannot take the ticket of an enclosing execution's compilation.
             with loaded_source.compiler(handle, self):
-                code = self.get_code(module.__name__)
+                # A reservation that borrowed an enclosing execution holds no compilation.
+                if preclaim and loaded_source.holds_compilation(handle, self):
+                    code = _ProjectSourceLoader._exact_get_code(
+                        self, module.__name__, _reservation=handle
+                    )
+                else:
+                    code = self.get_code(module.__name__)
             if code is None:
                 raise ImportError(f"cannot load module {module.__name__!r}")
             exec(code, vars(module))
 
     @override
-    def get_code(self, fullname: str) -> _stdlib_types.CodeType | None:
-        recorder = loaded_source.take_compile_ticket(self)
+    def get_code(
+        self, fullname: str, *, _reservation: source_types.Identity | None = None
+    ) -> _stdlib_types.CodeType | None:
+        # `execute` gives the reservation that holds this compilation. A call without one takes
+        # its execution's ticket, or none: a standalone or nested call only compiles.
+        recorder = (
+            loaded_source.take_compile_ticket(self)
+            if _reservation is None
+            else loaded_source.holds_compilation(_reservation, self)
+        )
         source = self.get_filename(fullname)
         if fingerprint.is_library_file(source):
             return super().get_code(fullname)
@@ -149,6 +177,10 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
         prepared = source_compilation.prepare_code(code, source, fullname, data)
         loaded_source.record(source, fullname, data, prepared=prepared, recorder=recorder)
         return prepared.code
+
+    # The class's own `get_code`, the same function object, which `execute` compares the bound
+    # `get_code` with; replacing the class attribute leaves it.
+    _exact_get_code: Final = get_code
 
 
 class _SourceReader(importlib.machinery.SourceFileLoader):
