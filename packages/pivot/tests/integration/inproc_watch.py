@@ -39,6 +39,7 @@ import anyio.lowlevel
 
 from pivot import api, cli
 from pivot.engine import engine, sinks
+from tests.integration import signal_state_probe
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -48,41 +49,6 @@ if TYPE_CHECKING:
 # The longest the probe waits for watch's first completed stage, and then for watch to end, in
 # seconds
 _LIMIT = 60
-
-
-def _handler_names() -> dict[str, str]:
-    return {
-        name: getattr(handler, "__name__", None) or str(handler)
-        for name, handler in (
-            ("SIGINT", signal.getsignal(signal.SIGINT)),
-            ("SIGTERM", signal.getsignal(signal.SIGTERM)),
-        )
-    }
-
-
-def _kernel() -> dict[str, str]:
-    """Return, for SIGINT and SIGTERM, whether the kernel reports each blocked, ignored and
-    caught for this process (SigBlk, SigIgn and SigCgt in /proc/self/status)."""
-    masks = {
-        key: int(value, 16)
-        for key, _, value in (
-            line.partition(":")
-            for line in pathlib.Path("/proc/self/status").read_text().splitlines()
-        )
-        if key in ("SigBlk", "SigIgn", "SigCgt")
-    }
-    return {
-        f"{name}:{key}": "yes" if masks[key] & (1 << (signum - 1)) else "no"
-        for name, signum in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM))
-        for key in ("SigBlk", "SigIgn", "SigCgt")
-    }
-
-
-def _state() -> dict[str, object]:
-    """Return the signal state an application owns, read on the main thread."""
-    wakeup_fd = signal.set_wakeup_fd(-1)
-    signal.set_wakeup_fd(wakeup_fd)
-    return {"handlers": _handler_names(), "kernel": _kernel(), "wakeup_fd": wakeup_fd}
 
 
 def _record_outcome(entry: str, report: dict[str, object]) -> None:
@@ -108,7 +74,10 @@ def _sampling_handle(
 
     async def _handle(sink: sinks.ResultCollectorSink, event: OutputEvent) -> None:
         if event["type"] == "stage_completed" and not sampled.is_set():
-            report["during"] = {"handlers": _handler_names(), "kernel": _kernel()}
+            report["during"] = {
+                "handlers": signal_state_probe.handler_names(),
+                "kernel": signal_state_probe.kernel(),
+            }
             report["sampled_on_loop_thread"] = threading.current_thread() is loop_thread
             sampled.set()
         await handle(sink, event)
@@ -176,14 +145,14 @@ def main() -> None:
     wakeup_reader.setblocking(False)
     wakeup_writer.setblocking(False)
     signal.set_wakeup_fd(wakeup_writer.fileno())
-    report: dict[str, object] = {"before": _state()}
+    report: dict[str, object] = {"before": signal_state_probe.state()}
     sys.argv = ["pivot", "repro", "--watch"]
     if entry == "thread":
         ended = _watch_on_a_thread(report)
     else:
         _watch_on_the_main_thread(entry, report)
         ended = True
-    report["after"] = _state()
+    report["after"] = signal_state_probe.state()
     print(json.dumps(report), flush=True)
     if not ended:
         # Nothing but the process's exit stops watch still running on another thread.

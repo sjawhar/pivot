@@ -90,8 +90,8 @@ from pivot.compose import Pipeline, stage
 def slow() -> str:
     child = subprocess.Popen(["sleep", "600"])
     pathlib.Path({child_pid!r}).write_text(str(child.pid))
-{swallow}    pathlib.Path({started!r}).write_text("started")
-    try:
+{swallow}    try:
+        pathlib.Path({started!r}).write_text("started")
         time.sleep(600)
     except KeyboardInterrupt:
         pathlib.Path({cleaned_up!r}).write_text("cleaned up")
@@ -100,6 +100,39 @@ def slow() -> str:
 
 
 with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    slow()
+"""
+
+# Two independent stages occupy separate workers before fast returns and leaves its worker idle.
+_IDLE_WORKER_PIPELINE = """\
+import pathlib
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def fast() -> str:
+    while not pathlib.Path({started!r}).exists():
+        time.sleep(0.01)
+    return "fast"
+
+
+@stage
+def slow() -> str:
+    try:
+        pathlib.Path({started!r}).write_text("started")
+        time.sleep(600)
+    except KeyboardInterrupt:
+        pathlib.Path({cleanup_started!r}).write_text("cleanup started")
+        time.sleep(1)
+        pathlib.Path({cleanup_complete!r}).write_text("cleanup complete")
+        raise
+    return "slow"
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    fast()
     slow()
 """
 
@@ -127,15 +160,6 @@ def _helper_blocking_import(importing: pathlib.Path, release: pathlib.Path) -> s
         f"\npathlib.Path({str(importing)!r}).write_text('importing')\n"
         + f"pathlib.Path({str(release)!r}).read_text()\n"
     )
-
-
-def _helper_release_fifo(fifo: pathlib.Path) -> None:
-    """Open ``fifo`` for writing without blocking and close it: a reader blocked on it reads EOF."""
-    try:
-        writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError:  # ENXIO: no reader, so no import is still waiting
-        return
-    os.close(writer)
 
 
 def _helper_start_watch(
@@ -257,7 +281,7 @@ def _helper_live_session_members(session: int) -> dict[int, str]:
         if not entry.name.isdigit():
             continue
         try:
-            stat = (entry / "stat").read_text()
+            stat = (entry / "stat").read_text(errors="replace")
         except OSError:  # the process ended during the scan
             continue
         fields = _helper_stat_fields(stat)
@@ -269,7 +293,7 @@ def _helper_live_session_members(session: int) -> dict[int, str]:
 
 def _helper_is_live(pid: int) -> bool:
     try:
-        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text(errors="replace")
     except OSError:
         return False
     return _helper_stat_fields(stat)[0] != "Z"
@@ -504,6 +528,51 @@ def test_plain_watch_sigterm_stops_a_running_stage(
         _helper_kill_session(proc)
 
 
+def test_plain_watch_group_sigterm_preserves_running_stage_cleanup_with_an_idle_worker(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """A group SIGTERM leaves a running stage time to finish its cleanup even when another
+    worker is idle. Nothing from the interrupted stage is committed, and watch stops cleanly."""
+    project = tmp_path / "project"
+    started = tmp_path / "slow-started"
+    cleanup_started = tmp_path / "cleanup-started"
+    cleanup_complete = tmp_path / "cleanup-complete"
+    _helper_create_project(
+        project,
+        _IDLE_WORKER_PIPELINE.format(
+            started=str(started),
+            cleanup_started=str(cleanup_started),
+            cleanup_complete=str(cleanup_complete),
+        ),
+    )
+    (project / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 2\n")
+    stops = "SIGTERM to the process group with test/slow running and test/fast's worker idle"
+    proc = _helper_start_watch(project, tmp_path, private_tmp)
+    try:
+        _helper_wait_until_ready(proc, tmp_path, started, private_tmp)
+        _helper_wait_until(
+            proc, tmp_path, "test/fast completed", (project / "data" / "test" / "fast.txt").exists
+        )
+        os.killpg(proc.pid, signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert cleanup_started.exists(), (
+            f"the running stage did not start its cleanup after {stops}\n{_helper_logs(tmp_path)}"
+        )
+        assert cleanup_complete.exists(), (
+            f"the running stage did not finish its cleanup after {stops}\n{_helper_logs(tmp_path)}"
+        )
+        assert not (project / "data" / "test" / "slow.txt").exists(), (
+            f"the interrupted stage's output was committed after {stops}"
+        )
+        locks = sorted(str(path) for path in (project / ".pivot").rglob("slow.lock"))
+        assert not locks, f"the interrupted stage's lock {locks} was committed after {stops}"
+    finally:
+        _helper_kill_session(proc)
+
+
 def test_plain_watch_sigterm_while_a_reload_import_hangs(
     tmp_path: pathlib.Path, private_tmp: pathlib.Path
 ) -> None:
@@ -539,7 +608,7 @@ def test_plain_watch_sigterm_while_a_reload_import_hangs(
     finally:
         _helper_kill_session(proc)
         # Unblock the import only now: an exit before this point happened while it was blocked.
-        _helper_release_fifo(release)
+        helpers.free_fifo(release)
         release.unlink()
 
 
@@ -658,5 +727,5 @@ def test_plain_watch_sigterm_before_the_engine_starts(
     finally:
         _helper_kill_session(proc)
         # Unblock the import only now: an exit before this point happened while it was blocked.
-        _helper_release_fifo(release)
+        helpers.free_fifo(release)
         release.unlink()
