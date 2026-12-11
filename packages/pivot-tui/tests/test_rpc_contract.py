@@ -207,6 +207,9 @@ async def test_rpc_contract_stage_info_and_explain_success(
                 "param_changes": [],
                 "dep_changes": [],
                 "upstream_stale": [],
+                "outcome": "run",
+                "run_key": "0" * 64,
+                "waits_on": [],
             },
         )
 
