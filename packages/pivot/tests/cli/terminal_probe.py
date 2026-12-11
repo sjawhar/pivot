@@ -715,7 +715,9 @@ def output_case(
         case "update":
             (root / (name + ".pvt")).write_text("invalid\n")
             result = probe.run(root, "update", name + ".pvt")
-            assert result.status == 0, result
+            assert result.status == 1, result
+            assert result.stdout == b"", result
+            assert str(root / (visible + ".pvt")).encode() in result.stderr, result
             _assert_safe(result.stdout + result.stderr, visible)
         case "history":
             history_case(probe, root, row.argv, name, visible)
