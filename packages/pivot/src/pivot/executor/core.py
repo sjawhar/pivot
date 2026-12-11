@@ -335,9 +335,15 @@ class Pickler(cloudpickle.Pickler):
 
     The worker builds a class sent by value only where it does not hold it yet
     (``_make_class_once``), and sets its state in two steps where its dictionary reaches a
-    subclass cloudpickle also sends by value (``_class_state_in_two_steps``)."""
+    subclass sent by value or through a registered metaclass reducer (``_class_state_in_two_steps``).
+
+    ``_queue_table`` is a joblib queue's sending table, set only where ``_JobPickler`` pickles for
+    that send: its reducers then win over Pivot's and cloudpickle's, in the class-state probe too
+    (``_SubclassProbe``). It is None for every other pickle, so the coordinator and
+    standard-library pools keep their precedence."""
 
     _made_modules: dict[int, _MadeModuleRecord]
+    _queue_table: _DispatchTable | None = None
 
     def __init__(
         self,
@@ -362,7 +368,9 @@ class Pickler(cloudpickle.Pickler):
         if not isinstance(obj, type) or not _is_class_reduce(reduced):
             return reduced
         make, args, state, _, _, set_state = reduced
-        steps = _class_state_in_two_steps(obj, state, set_state, self)
+        steps = _class_state_in_two_steps(
+            obj, state, set_state, self.dispatch_table, self._queue_table
+        )
         if steps is None:
             return _make_class_once, (make, args), state, None, None, set_state
         return _make_class_once, (make, args), steps, None, None, _keep_class
@@ -545,19 +553,23 @@ def _make_class_once(make: typing.Callable[..., type], args: tuple[object, ...])
 
 
 def _class_state_in_two_steps(
-    cls: type, state: _ClassState, set_state: _SetState, pickler: pickle.Pickler
+    cls: type,
+    state: _ClassState,
+    set_state: _SetState,
+    dispatch_table: _DispatchTable,
+    queue_table: _DispatchTable | None,
 ) -> _ClassStateInTwoSteps | None:
     """``state``, cloudpickle's state of ``cls``, in two steps where its dictionary reaches a
-    subclass cloudpickle also sends by value: first every attribute that reaches none, then the
-    attributes that reach one, with ``cls``'s ``_SUBCLASS_HOOKS``; None where it reaches none.
+    subclass sent by value or through a registered metaclass reducer: first every attribute that
+    reaches none, then those that reach one, with ``cls``'s ``_SUBCLASS_HOOKS``; None otherwise.
 
-    The worker builds a class cloudpickle sends by value as an empty class through its metaclass,
-    and sets the class's whole dictionary only after it unpickles all of it. A subclass that
-    dictionary reaches (an ``__init_subclass__`` registry, a classmethod that names it, a class
-    variable that holds it) is built while the class is still empty, and pydantic's metaclass
-    reads the bases of the class it builds: a validator of a middle class for a field the base
-    declares, or the base's own validator, which a subclass of a subclass inherits, fails the
-    worker with ``BrokenProcessPool``. Set in two steps, the class lacks only the attributes that
+    The worker builds a class sent by value as an empty class through its metaclass, and sets its
+    whole dictionary only after it unpickles all of it. A subclass that its dictionary reaches
+    (an ``__init_subclass__`` registry, a classmethod that names it, a class variable that holds it)
+    can be rebuilt by value or by a registered metaclass reducer while the class is still empty.
+    Pydantic's metaclass reads the bases of the class it builds: a middle class's validator for
+    a field the base declares, or the base's own validator, which a subclass of a subclass inherits,
+    fails the worker with ``BrokenProcessPool``. In two steps, the class lacks only attributes that
     reach its subclasses while the worker builds them, and its hooks come with those attributes,
     so they do not run on the subclasses it builds empty.
     """
@@ -565,7 +577,7 @@ def _class_state_in_two_steps(
     if not subclasses:
         return None
     class_dict, slot_state = state
-    probe = _SubclassProbe(cls, subclasses, pickler)
+    probe = _SubclassProbe(cls, subclasses, dispatch_table, queue_table)
     reaching = {name for name, value in class_dict.items() if probe.reaches(value)}
     if not reaching:
         return None
@@ -585,18 +597,32 @@ class _SubclassReachedError(Exception):
 @final
 class _SubclassProbe(cloudpickle.Pickler):
     """A pickler that writes nothing and tells whether pickling a value from ``cls``'s state would
-    pickle a direct subclass of ``cls`` (by ``id`` in ``subclasses``) that cloudpickle sends by
-    value (``_sent_by_value``). A deeper one sent by value reaches a direct one through its bases.
-    It pickles with the dispatch table of ``pickler``, which it probes for, and does not pickle the
-    classes of ``cls``'s MRO, which that pickler's stream holds before ``cls``'s state. It keeps its
-    memo across the values it found reaching no such subclass, so within one class's state each
-    object is pickled once; an object that several classes' states hold is pickled once per class
-    (``executor/AGENTS.md`` gives the measured worst case)."""
+    reach a direct subclass of ``cls`` (by ``id`` in ``subclasses``) sent by value
+    (``_sent_by_value``) or handled by a registered reducer for its non-type metaclass in
+    ``dispatch_table``. This includes importable subclasses that the C pickler sends through that
+    table. A deeper reconstructed class can reach a direct one through its bases.
+    It pickles with ``dispatch_table`` and ``queue_table`` (the probed pickler's dispatch table
+    and queue policy) and does not pickle the classes of ``cls``'s MRO, which that pickler's
+    stream holds before ``cls``'s state. It looks for such a subclass before it runs a
+    reducer: one registered for the subclass's metaclass can give only its name and bases,
+    which name ``cls``, not the subclass, so the attribute holding the subclass would go in the
+    first step and the worker would build the subclass while ``cls`` still lacks the state that
+    metaclass reads. Other objects still traverse the queue reducer's result, so the probe finds a
+    subclass reached only through a reducer's arguments, or through the bases they name. It keeps
+    its memo across the values it found reaching no such subclass, so within one class's state
+    each object is pickled once; an object that several classes' states hold is pickled once per
+    class (``executor/AGENTS.md`` gives the measured worst case)."""
 
-    def __init__(self, cls: type, subclasses: set[int], pickler: pickle.Pickler) -> None:
+    def __init__(
+        self,
+        cls: type,
+        subclasses: set[int],
+        dispatch_table: _DispatchTable,
+        queue_table: _DispatchTable | None,
+    ) -> None:
         # The C pickler reads its dispatch table as it is initialized, not later.
-        self.dispatch_table = pickler.dispatch_table
-        self._queue_table = pickler.queue_table if isinstance(pickler, _JobPickler) else None
+        self.dispatch_table = dispatch_table
+        self._queue_table = queue_table
         super().__init__(_Discarded(), protocol=pickle.HIGHEST_PROTOCOL)
         self._in_stream = {id(base) for base in cls.__mro__}
         self._subclasses = subclasses
@@ -615,11 +641,14 @@ class _SubclassProbe(cloudpickle.Pickler):
     def reducer_override(self, obj: object) -> object:
         if id(obj) in self._in_stream:
             return str, ()
+        if isinstance(obj, type) and id(obj) in self._subclasses:
+            if _sent_by_value(obj) or (type(obj) is not type and type(obj) in self.dispatch_table):
+                raise _SubclassReachedError
+            # This is a by-reference leaf; do not make C repeat the metaclass table lookup.
+            return str, ()
         reduced = _queue_reducer_override(obj, self._queue_table)
         if reduced is not NotImplemented:
             return reduced
-        if isinstance(obj, type) and id(obj) in self._subclasses and _sent_by_value(obj):
-            raise _SubclassReachedError
         return super().reducer_override(obj)
 
 
@@ -833,8 +862,10 @@ class _JobPickler(Pickler):
     The standard-library path keeps its sending table's descriptor reducers, except for the
     ``functools.partial`` reducer that drops attributes. Pivot/cloudpickle entries take priority.
     Only a joblib send sets ``queue_first``: that send's entries instead win over those defaults,
-    including modules and explicitly reduced update-open files. ``queue_table`` belongs to this
-    inner pickle and its subclass probe, holds no stage object and is not kept after the send.
+    including modules and explicitly reduced update-open files. Its ``_queue_table`` belongs to
+    this inner pickle and its subclass probe, holds no stage object and is not kept after the send.
+    ``dump_checked_root`` skips the queue lookup of its root alone, which the outer override has
+    made.
 
     A function or module with a module version loads into that version's namespace or module
     (``_dynamic_function_reduce``, ``_module_object_reduce``); one without a version keeps
@@ -843,18 +874,13 @@ class _JobPickler(Pickler):
     joblib table supplies its own module reducer. The probe also follows registered metaclass
     reducers. Exact functions and exact-type classes still bypass queue entries."""
 
-    queue_table: _DispatchTable | None
-    _root_queue_checked: bool
+    # The id of the root ``dump_checked_root`` dumps, until ``reducer_override`` meets that root or
+    # the dump ends: an id only, so the pickler holds no root object.
+    _checked_root: int | None = None
 
     def __init__(
-        self,
-        file: io.BytesIO,
-        forking_table: _DispatchTable,
-        *,
-        queue_first: bool,
-        root_queue_checked: bool = False,
+        self, file: io.BytesIO, forking_table: _DispatchTable, *, queue_first: bool
     ) -> None:
-        self._root_queue_checked = root_queue_checked
         defaults = {
             **Pickler.dispatch_table,
             **_JOB_REDUCERS,
@@ -865,11 +891,10 @@ class _JobPickler(Pickler):
         # C reads this table at initialization. Only joblib's actual sending entries win over
         # the defaults; updating preserves each mode's existing values and key order.
         if queue_first:
-            self.queue_table = forking_table
+            self._queue_table = forking_table
             defaults.update(forking_table)
             self.dispatch_table = defaults
         else:
-            self.queue_table = None
             forking_reducers = dict(forking_table)
             # ForkingPickler's reducer of a partial drops its __dict__; pickle's own keeps it.
             forking_reducers.pop(functools.partial, None)
@@ -879,14 +904,28 @@ class _JobPickler(Pickler):
 
     @override
     def reducer_override(self, obj: object) -> object:
-        if self._root_queue_checked:
-            # The first override sees the root whose queue policy the outer override resolved.
-            self._root_queue_checked = False
+        if id(obj) == self._checked_root:
+            # The outer override resolved this root's queue policy, and a second lookup could
+            # hash its metaclass again. Every other object keeps the policy.
+            self._checked_root = None
         else:
-            reduced = _queue_reducer_override(obj, self.queue_table)
+            reduced = _queue_reducer_override(obj, self._queue_table)
             if reduced is not NotImplemented:
                 return reduced
         return super().reducer_override(obj)
+
+    def dump_checked_root(self, obj: object) -> None:
+        """Dump ``obj``, whose own queue policy the outer override has resolved
+        (``_forking_reducer_override``), skipping that lookup for ``obj`` alone. It matches
+        ``obj`` by its id, which it keeps only until ``reducer_override`` meets ``obj`` or this
+        dump ends. The dump also ends unmatched where ``obj`` never reaches ``reducer_override``
+        (an exact ``list``, ``dict`` or ``tuple``, or an object this pickler's memo holds) or
+        where it raises, so no id outlives it into a later dump of this pickler."""
+        self._checked_root = id(obj)
+        try:
+            self.dump(obj)
+        finally:
+            self._checked_root = None
 
     @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
@@ -1621,13 +1660,11 @@ def _refuse_file_open_for_update(file: io.TextIOWrapper) -> None:
 
 
 def _dumps_by_value(obj: object, forking_table: _DispatchTable, *, queue_first: bool) -> bytes:
-    """Pickle ``obj`` by value with the sending pool's table and its reducer precedence."""
+    """Pickle ``obj`` by value with the sending pool's table and its reducer precedence. The outer
+    override has resolved ``obj``'s own queue policy (``_JobPickler.dump_checked_root``); nested
+    objects and subclass probes still follow it."""
     buffer = io.BytesIO()
-    # The outer override resolved joblib's root queue policy before choosing by value.
-    # Consume that decision once; nested objects and subclass probes still use the queue policy.
-    _JobPickler(
-        buffer, forking_table, queue_first=queue_first, root_queue_checked=queue_first
-    ).dump(obj)
+    _JobPickler(buffer, forking_table, queue_first=queue_first).dump_checked_root(obj)
     return buffer.getvalue()
 
 

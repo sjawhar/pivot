@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import importlib.util
 import io
 import multiprocessing.reduction
 import operator
 import pickle
+import subprocess
+import sys
 import types
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, Any, override
 
-import cloudpickle
 import joblib
 import joblib.pool
 import pytest
@@ -18,7 +20,7 @@ from pivot.executor import core, worker
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Buffer, Callable
 
 
 def _helper_registered(value: object) -> tuple[type[str], tuple[str]]:
@@ -144,10 +146,114 @@ def _helper_bytes(value: object) -> tuple[type[bytes], tuple[bytes]]:
     return bytes, (b"CUSTOM_REDUCER",)
 
 
-def _helper_token_reduce(
-    value: object, *, child: type
-) -> tuple[Callable[[object], object], tuple[type]]:
-    return _helper_identity, (child,)
+class _FailingBytesIO(io.BytesIO):
+    fail_writes: bool = False
+
+    @override
+    def write(self, buffer: Buffer, /) -> int:
+        if self.fail_writes:
+            raise OSError("write-failed")
+        return super().write(buffer)
+
+
+def _helper_sent(buffer: io.BytesIO, send: Callable[[], object]) -> bytes:
+    start = buffer.tell()
+    send()
+    return buffer.getvalue()[start:]
+
+
+# Base's state reaches one class whose metaclass, ReadingMeta, reads Base's required state as it
+# builds the class: Child, its subclass GrandChild, or Token, whose own metaclass's reducer
+# (reduce_token) gives Child only in its arguments. reduce_class rebuilds a ReadingMeta class from
+# its name and bases alone.
+_REDUCER_DEPENDENCIES = """\
+class ReadingMeta(type):
+    def __new__(mcls, name, bases, namespace):
+        for base in bases:
+            if base.__name__ == "Base" and vars(base).get("required") != 21:
+                raise RuntimeError(f"{name} was built before Base.required was set")
+        return type.__new__(mcls, name, bases, namespace)
+
+class TokenMeta(type):
+    pass
+
+def rebuild(name, bases):
+    return ReadingMeta(name, bases, {"__module__": "joblib_reducer_project", "rebuilt": True})
+
+def reduce_class(cls):
+    return rebuild, (cls.__name__, cls.__bases__)
+
+def read_token(child):
+    return child
+
+def reduce_token(token):
+    return read_token, (Child,)
+
+class Base:
+    required = 21
+
+class Child(Base, metaclass=ReadingMeta):
+    pass
+
+class GrandChild(Child):
+    pass
+
+class Token(metaclass=TokenMeta):
+    pass
+"""
+
+
+def _helper_importable_dependencies(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> types.ModuleType:
+    name = "joblib_importable_reducer_project"
+    path = tmp_path / f"{name}.py"
+    # Only Base stays dynamic; its subclasses remain importable from the real module.
+    path.write_text(
+        _REDUCER_DEPENDENCIES
+        + '\nBase.__module__ = "joblib_reducer_project"\n\nclass ExactChild(Base):\n    pass\n'
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Loads Base in a fresh interpreter, which holds none of the sender's classes, so each class
+# loads through its metaclass. Prints Base.required, held.required, whether held defines required
+# itself and whether held's MRO holds the loaded Base, then, for each class from held up to that
+# Base, its name, its metaclass and whether reduce_class rebuilt it.
+_LOAD_HELD = """\
+import pickle, sys
+Base = pickle.load(sys.stdin.buffer)
+held = Base.held
+print(Base.required, held.required, "required" in vars(held), held.__mro__[-2] is Base)
+for cls in held.__mro__[:-2]:
+    print(cls.__name__, type(cls).__name__, vars(cls).get("rebuilt"))
+"""
+
+
+def _helper_load_in_a_fresh_interpreter(
+    data: bytes, *, source: str = _LOAD_HELD, module_path: pathlib.Path | None = None
+) -> tuple[int, str, str]:
+    paths = () if module_path is None else (str(module_path),)
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\nsys.path[:0] = sys.argv[1:]\n" + source,
+            *paths,
+        ],
+        input=data,
+        capture_output=True,
+        check=False,
+        cwd="/",
+        timeout=60,
+    )
+    return done.returncode, done.stdout.decode(), done.stderr.decode()
 
 
 _VALUE_TRANSPORTS = (
@@ -459,41 +565,177 @@ def test_joblib_intercepted_class_avoids_a_repeated_metaclass_lookup(
     )
 
 
-def test_joblib_class_state_follows_registered_reducer_dependencies() -> None:
-    namespace: dict[str, Any] = {"__name__": "joblib_reducer_project", "Meta": _Meta}
-    exec(
-        """\
-class Base:
-    required = 21
+@pytest.mark.parametrize(
+    ("held", "registered", "expected"),
+    [
+        pytest.param(
+            "Child",
+            {},
+            "21 21 False True\nChild ReadingMeta None\n",
+            id="unregistered-subclass",
+        ),
+        pytest.param(
+            "Child",
+            {"ReadingMeta": "reduce_class"},
+            "21 21 False True\nChild ReadingMeta True\n",
+            id="registered-subclass",
+        ),
+        pytest.param(
+            "GrandChild",
+            {"ReadingMeta": "reduce_class"},
+            "21 21 False True\nGrandChild ReadingMeta True\nChild ReadingMeta True\n",
+            id="registered-subclass-of-subclass",
+        ),
+        pytest.param(
+            "Token",
+            {"TokenMeta": "reduce_token"},
+            "21 21 False True\nChild ReadingMeta None\n",
+            id="registered-reduction-args",
+        ),
+    ],
+)
+def test_joblib_class_state_follows_registered_reducer_dependencies(
+    held: str, registered: dict[str, str], expected: str
+) -> None:
+    """A class that Base's state reaches, itself or through what a registered reducer gives,
+    loads in a fresh interpreter only once the new Base holds the state its metaclass reads."""
+    core._install_forking_override()
+    namespace: dict[str, Any] = {"__name__": "joblib_reducer_project"}
+    exec(_REDUCER_DEPENDENCIES, namespace)
+    namespace["Base"].held = namespace[held]
+    reducers = {namespace[meta]: namespace[reducer] for meta, reducer in registered.items()}
 
-class Child(Base):
-    pass
+    data = worker._execute_with_joblib_protection(
+        _helper_dump, {"value": namespace["Base"], "reducers": reducers}
+    )
+    returncode, out, err = _helper_load_in_a_fresh_interpreter(data)
 
-class Token(metaclass=Meta):
-    pass
+    assert returncode == 0, err
+    assert out == expected, "the held class should load on the new Base, after Base's state"
 
-Base.token = Token
+
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [
+        pytest.param(
+            "Child",
+            "21 21 False True\nChild ReadingMeta True\nTrue True\n",
+            id="registered-importable-subclass",
+        ),
+        pytest.param(
+            "GrandChild",
+            "21 21 False True\nGrandChild ReadingMeta True\nChild ReadingMeta True\nTrue True\n",
+            id="registered-importable-subclass-of-subclass",
+        ),
+    ],
+)
+def test_joblib_class_state_follows_importable_registered_subclass_dependencies(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    held: str,
+    expected: str,
+) -> None:
+    """Table-driven subclass reconstruction waits for the new Base's required state."""
+    core._install_forking_override()
+    module = _helper_importable_dependencies(tmp_path, monkeypatch)
+    module.Base.held = getattr(module, held)
+
+    data = worker._execute_with_joblib_protection(
+        _helper_dump,
+        {"value": module.Base, "reducers": {module.ReadingMeta: module.reduce_class}},
+    )
+    returncode, out, err = _helper_load_in_a_fresh_interpreter(
+        data,
+        module_path=tmp_path,
+        source=_LOAD_HELD
+        + """\
+import joblib_importable_reducer_project as module
+print(Base is not module.Base, held is not getattr(module, held.__name__))
 """,
-        namespace,
-    )
-    base, child, token = namespace["Base"], namespace["Child"], namespace["Token"]
-    sender = joblib.pool.CustomizablePickler(
-        io.BytesIO(), {_Meta: functools.partial(_helper_token_reduce, child=child)}
-    )
-    pickler = core._JobPickler(io.BytesIO(), sender.dispatch_table, queue_first=True)
-    _, _, state, _, _, set_state = cast(
-        "core._ClassReduce", cloudpickle.Pickler(io.BytesIO()).reducer_override(base)
     )
 
-    steps = core._class_state_in_two_steps(base, state, set_state, pickler)
+    assert returncode == 0, err
+    assert out == expected, "the registered reducer should rebuild subclasses on the new Base"
 
-    assert steps is not None, "Token's registered reduction should reach Child through its args"
-    reduction: Any = steps.__reduce__()
-    first = reduction[1][2]
-    deferred = reduction[2]
-    assert first[0]["required"] == 21
-    assert "token" not in first[0], "Token must wait until Base's required state has been set"
-    assert deferred[0] == {"token": token}
-    assert first[0] | deferred[0] == state[0]
-    assert first[1] == state[1]
-    assert deferred[1] == {}
+
+@pytest.mark.parametrize(
+    ("held", "reducers"),
+    [
+        pytest.param("Child", None, id="custom-metaclass-absent"),
+        pytest.param("Child", {}, id="custom-metaclass-empty"),
+        pytest.param("Child", {complex: _helper_registered}, id="custom-metaclass-unrelated"),
+        pytest.param("ExactChild", None, id="exact-type-absent"),
+        pytest.param("ExactChild", {}, id="exact-type-empty"),
+        pytest.param("ExactChild", {complex: _helper_registered}, id="exact-type-unrelated"),
+        pytest.param("ExactChild", {type: _helper_raise}, id="exact-type-registered"),
+    ],
+)
+def test_joblib_importable_subclasses_without_a_metaclass_reducer_stay_by_reference(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    held: str,
+    reducers: dict[type, Any] | None,
+) -> None:
+    """Importable subclasses without an applicable reducer keep their module's identity."""
+    core._install_forking_override()
+    module = _helper_importable_dependencies(tmp_path, monkeypatch)
+    module.Base.held = getattr(module, held)
+
+    data = worker._execute_with_joblib_protection(
+        _helper_dump, {"value": module.Base, "reducers": reducers}
+    )
+    returncode, out, err = _helper_load_in_a_fresh_interpreter(
+        data,
+        module_path=tmp_path,
+        source="""\
+import pickle
+import joblib_importable_reducer_project as module
+Base = pickle.load(sys.stdin.buffer)
+held = Base.held
+print(Base.required, held.required, Base is not module.Base,
+      held is getattr(module, held.__name__), held.__bases__[0] is module.Base)
+""",
+    )
+
+    assert returncode == 0, err
+    assert out == "21 21 True True True\n", "the held class should be the module's original class"
+
+
+def test_joblib_container_root_keeps_its_nested_registered_reducer() -> None:
+    cls = _Meta("Reading", (), {"__module__": "joblib_reducer_project"})
+    sender = joblib.pool.CustomizablePickler(io.BytesIO(), {_Meta: _helper_registered})
+
+    data = core._dumps_by_value([cls], sender.dispatch_table, queue_first=True)
+
+    assert pickle.loads(data) == ["CUSTOM_REDUCER"], (
+        "an exact list never reaches reducer_override, so its first nested class is not the root"
+    )
+
+
+def test_joblib_reused_job_pickler_skips_only_each_checked_root() -> None:
+    held = _Meta("Held", (), {"__module__": "joblib_reducer_project"})
+    sender = joblib.pool.CustomizablePickler(io.BytesIO(), {_Meta: _helper_registered})
+    buffer = _FailingBytesIO()
+    pickler = core._JobPickler(buffer, sender.dispatch_table, queue_first=True)
+
+    container = _helper_sent(buffer, functools.partial(pickler.dump_checked_root, [held]))
+    pickler.clear_memo()
+    checked = _helper_sent(buffer, functools.partial(pickler.dump_checked_root, held))
+    # The memo holds the root now, so this dump never offers it to reducer_override.
+    memoized = _helper_sent(buffer, functools.partial(pickler.dump_checked_root, held))
+    pickler.clear_memo()
+    ordinary = _helper_sent(buffer, functools.partial(pickler.dump, held))
+    # The memo holds held now, so this failing dump raises before reducer_override runs.
+    buffer.fail_writes = True
+    with pytest.raises(OSError, match="write-failed"):
+        pickler.dump_checked_root(held)
+    buffer.fail_writes = False
+    pickler.clear_memo()
+    after_error = _helper_sent(buffer, functools.partial(pickler.dump, held))
+
+    assert pickle.loads(container) == ["CUSTOM_REDUCER"], "a nested class is not the root"
+    checked_loads = pickle.Unpickler(io.BytesIO(checked + memoized))
+    assert checked_loads.load() is held, "only the checked root itself should skip the queue"
+    assert checked_loads.load() is held
+    assert pickle.loads(ordinary) == "CUSTOM_REDUCER", "no checked root should outlive its dump"
+    assert pickle.loads(after_error) == "CUSTOM_REDUCER", "a failed dump should keep no root"

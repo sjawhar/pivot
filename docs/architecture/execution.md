@@ -154,8 +154,14 @@ pickler's actual dispatch table take priority over Pivot/cloudpickle defaults, i
 a function or class sent by value. This includes explicit reducers for `ModuleType`, `memoryview`,
 `functools.partial` and update-open text files. Exact functions and exact-type class objects
 still bypass table entries, as in CPython's pickler. The per-send policy reaches only the inner
-pool pickler and its class-state probe; it holds no stage object. The coordinator's pickler and
-standard-library pools keep their existing precedence and file policy.
+pool pickler and its class-state probe; it holds no stage object. Before running a queue reducer,
+the probe detects direct subclasses sent by value or selected by a non-`type` metaclass entry in
+the actual dispatch table, including importable subclasses that a registered reducer reconstructs.
+The base gets its state in two steps: attributes that reach no such subclass first, then those
+that do, so reconstruction can read the base's first-step state. Other importable subclasses stay
+by reference. For other objects, the probe follows reducer arguments, including deeper subclasses'
+bases. The coordinator's pickler and standard-library pools keep their existing precedence and
+file policy.
 
 An explicit `ModuleType` reducer works on a real `CustomizablePickler`, but its reducer-map key
 cannot cross the unchanged default standard-library `spawn` transport because `builtins.module`
