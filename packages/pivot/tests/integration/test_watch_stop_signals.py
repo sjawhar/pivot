@@ -1,0 +1,662 @@
+"""End-to-end tests of how stop signals end plain `pivot repro --watch` (no `--serve`, no `--tui`).
+
+A service manager, GNU `timeout`, a container runtime or a test stops a long-running watch with
+SIGTERM: once, twice, or to the whole process group. Plain watch stops on SIGTERM as it stops on
+Ctrl-C: it exits 0, prints `Watch mode stopped.`, fails nothing during shutdown, and leaves no
+process and no multiprocessing directory behind. A stop signal its launcher ignored stays
+ignored, SIGTERM before the engine starts keeps its default action, and watch run in-process
+changes no signal state of the application that runs it.
+
+Each test starts and signals the real `pivot` process, with its worker pool, so these tests run
+in CI, not on a shared development machine.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import TYPE_CHECKING
+
+import pytest
+
+from tests import helpers
+from tests.integration import serve_test_support
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
+
+pytestmark = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="reads /proc and starts pivot with `env --ignore-signal`",
+)
+
+# Runs plain watch in-process through pivot's embedding entry points; its docstring gives the modes.
+_INPROC_WATCH = pathlib.Path(__file__).with_name("inproc_watch.py")
+
+# pivot's output, under tmp_path: outside the watched project, so writes to it are no watch events
+_STDOUT = "watch.stdout"
+_STDERR = "watch.stderr"
+
+# Text on stderr that shows a stop that was not clean
+_STDERR_FAILURES = (
+    "Traceback",
+    "KeyboardInterrupt",
+    "Exception in callback",
+    "unhandled exception during asyncio.run() shutdown",
+    "leaked semlock",
+    "leaked semaphore",
+)
+
+# One stage, test/copy, whose output is data/test/copy.txt
+_PIPELINE = """\
+from __future__ import annotations
+
+import pathlib
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def copy(input_file: str) -> str:
+    return input_file
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    copy(pipeline.input("input.txt"))
+"""
+
+# One stage, test/slow, that starts a child process and records its pid, runs ``swallow`` (a line
+# that ignores SIGTERM, or nothing), records that it started and sleeps. A KeyboardInterrupt
+# there writes the cleaned-up marker before it propagates. Its output would be data/test/slow.txt.
+_SLOW_PIPELINE = """\
+import pathlib
+import signal
+import subprocess
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def slow() -> str:
+    child = subprocess.Popen(["sleep", "600"])
+    pathlib.Path({child_pid!r}).write_text(str(child.pid))
+{swallow}    pathlib.Path({started!r}).write_text("started")
+    try:
+        time.sleep(600)
+    except KeyboardInterrupt:
+        pathlib.Path({cleaned_up!r}).write_text("cleaned up")
+        raise
+    return "done"
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    slow()
+"""
+
+
+@pytest.fixture
+def private_tmp() -> Generator[pathlib.Path]:
+    """A short TMPDIR of the test's own: multiprocessing binds its manager's socket under TMPDIR,
+    and a socket path holds at most 107 bytes."""
+    path = pathlib.Path(tempfile.mkdtemp(prefix="t", dir="/tmp"))
+    yield path
+    shutil.rmtree(path)
+
+
+def _helper_create_project(project: pathlib.Path, pipeline: str) -> None:
+    """Create a project whose ``pipeline.py`` holds ``pipeline``, with ``data/raw/input.txt``."""
+    serve_test_support.create_project(project, pipeline)
+    (project / "data" / "raw").mkdir(parents=True)
+    (project / "data" / "raw" / "input.txt").write_text("data")
+
+
+def _helper_blocking_import(importing: pathlib.Path, release: pathlib.Path) -> str:
+    """Lines that, appended to a ``pipeline.py``, make its import write ``importing`` and then
+    block until something opens the FIFO ``release`` for writing."""
+    return (
+        f"\npathlib.Path({str(importing)!r}).write_text('importing')\n"
+        + f"pathlib.Path({str(release)!r}).read_text()\n"
+    )
+
+
+def _helper_release_fifo(fifo: pathlib.Path) -> None:
+    """Open ``fifo`` for writing without blocking and close it: a reader blocked on it reads EOF."""
+    try:
+        writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:  # ENXIO: no reader, so no import is still waiting
+        return
+    os.close(writer)
+
+
+def _helper_start_watch(
+    project: pathlib.Path,
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    *extra_args: str,
+    ignored: tuple[str, ...] = (),
+) -> subprocess.Popen[bytes]:
+    """Start the installed `pivot repro --watch` in ``project``, in a session of its own, so its
+    pid is its session and process group id. With ``ignored`` (signal names such as ``"TERM"``),
+    `env --ignore-signal=<name>` starts it as a launcher that ignores those signals does; `env`
+    execs pivot, so the pid stays pivot's."""
+    launcher = ("env", *(f"--ignore-signal={name}" for name in ignored)) if ignored else ()
+    env = helpers.cli_env(
+        tmp_path / "home", TMPDIR=str(private_tmp), PIVOT_CACHE_DIR=str(tmp_path / "cache")
+    )
+    with (
+        (tmp_path / _STDOUT).open("wb") as stdout_file,
+        (tmp_path / _STDERR).open("wb") as stderr_file,
+    ):
+        return subprocess.Popen(
+            [*launcher, helpers.PIVOT, "repro", "--watch", *extra_args],
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            start_new_session=True,
+        )
+
+
+def _helper_logs(tmp_path: pathlib.Path) -> str:
+    """The tails of pivot's stdout and stderr."""
+    return (
+        f"stdout:\n{(tmp_path / _STDOUT).read_text(errors='replace')[-3000:]}\n"
+        + f"stderr:\n{(tmp_path / _STDERR).read_text(errors='replace')[-3000:]}"
+    )
+
+
+def _helper_wait_until(
+    proc: subprocess.Popen[bytes], tmp_path: pathlib.Path, what: str, done: Callable[[], bool]
+) -> None:
+    """Poll ``done`` every 0.1 s for up to 60 s; fail with pivot's logs if pivot exits first or
+    the time runs out."""
+    deadline = time.monotonic() + 60
+    while not done():
+        assert proc.poll() is None, (
+            f"pivot exited {proc.returncode} before {what}\n{_helper_logs(tmp_path)}"
+        )
+        assert time.monotonic() < deadline, (
+            f"{what} did not happen within 60 s (pivot's exit code: {proc.poll()})\n"
+            + _helper_logs(tmp_path)
+        )
+        time.sleep(0.1)
+
+
+def _helper_ready(marker: pathlib.Path, private_tmp: pathlib.Path) -> bool:
+    """Whether ``marker`` exists and multiprocessing's manager has made its directory."""
+    return marker.exists() and any(private_tmp.glob("pymp-*"))
+
+
+def _helper_wait_until_ready(
+    proc: subprocess.Popen[bytes],
+    tmp_path: pathlib.Path,
+    marker: pathlib.Path,
+    private_tmp: pathlib.Path,
+) -> None:
+    """Wait until ``marker`` exists and the output queue's manager started."""
+    _helper_wait_until(
+        proc,
+        tmp_path,
+        f"{marker.name} and a pymp-* directory appeared",
+        functools.partial(_helper_ready, marker, private_tmp),
+    )
+
+
+def _helper_send_stops(proc: subprocess.Popen[bytes], stops: list[tuple[bool, int, float]]) -> None:
+    """Send each ``(to_group, signum, delay)`` stop after its delay in seconds: to the process, or
+    to its whole process group as a service manager does."""
+    for to_group, signum, delay in stops:
+        time.sleep(delay)
+        if to_group:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signum)
+        else:
+            proc.send_signal(signum)
+
+
+def _helper_describe(stops: list[tuple[bool, int, float]]) -> str:
+    return ", then ".join(
+        f"{signal.Signals(signum).name} to the {'process group' if to_group else 'process'}"
+        + f" after {delay:g} s"
+        for to_group, signum, delay in stops
+    )
+
+
+def _helper_wait_for_exit(
+    proc: subprocess.Popen[bytes], timeout: float, stops: str, tmp_path: pathlib.Path
+) -> int:
+    """Pivot's exit code; fail with its logs if it still runs ``timeout`` seconds from now."""
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"pivot still ran {timeout:g} s after {stops}\n{_helper_logs(tmp_path)}")
+
+
+def _helper_stat_fields(stat: str) -> list[str]:
+    """The fields of a ``/proc/<pid>/stat`` line after the command name: state, ppid, pgrp,
+    session and the rest."""
+    return stat[stat.rindex(")") + 1 :].split()
+
+
+def _helper_live_session_members(session: int) -> dict[int, str]:
+    """Each live process whose session id is ``session``, by pid, as ``<command> (<state>)``. A
+    zombie is dead."""
+    members = dict[int, str]()
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:  # the process ended during the scan
+            continue
+        fields = _helper_stat_fields(stat)
+        if fields[0] != "Z" and int(fields[3]) == session:
+            command = stat[stat.index("(") + 1 : stat.rindex(")")]
+            members[int(entry.name)] = f"{command} ({fields[0]})"
+    return members
+
+
+def _helper_is_live(pid: int) -> bool:
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return _helper_stat_fields(stat)[0] != "Z"
+
+
+def _helper_wait_for_nothing_left(
+    session: int, private_tmp: pathlib.Path
+) -> tuple[dict[int, str], list[str]]:
+    """Wait up to 5 s for the last live process of ``session`` to end and for multiprocessing's
+    manager to remove its directory; return the live members and the TMPDIR listing then."""
+    deadline = time.monotonic() + 5
+    while (
+        _helper_live_session_members(session) or any(private_tmp.glob("pymp-*"))
+    ) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    listing = sorted(str(path.relative_to(private_tmp)) for path in private_tmp.rglob("*"))
+    return _helper_live_session_members(session), listing
+
+
+def _helper_kill_session(proc: subprocess.Popen[bytes]) -> None:
+    """SIGKILL pivot's process group if pivot still runs, then each live process left in its
+    session, so a failing test leaves no process behind."""
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    for pid in _helper_live_session_members(proc.pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _helper_is_json_object(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except json.JSONDecodeError:
+        return False
+
+
+def _helper_check_human_stdout(stdout: str, context: str) -> None:
+    """Assert that human output ends with watch's stop message."""
+    assert stdout.rstrip().endswith("Watch mode stopped."), (
+        f"stdout should end with `Watch mode stopped.` {context}"
+    )
+
+
+def _helper_check_jsonl_stdout(stdout: str, context: str) -> None:
+    """Assert that ``--json`` output is one JSON object per line, with no human stop message."""
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    not_objects = [line for line in lines if not _helper_is_json_object(line)]
+    assert not not_objects, f"stdout lines that are not JSON objects: {not_objects} {context}"
+    assert "Watch mode stopped." not in stdout, (
+        f"--json stdout should not hold `Watch mode stopped.` {context}"
+    )
+
+
+def _helper_assert_stopped_cleanly(
+    session: int,
+    exit_code: int,
+    stops: str,
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    check_stdout: Callable[[str, str], None],
+) -> None:
+    """Assert that pivot, ended by ``stops``, stopped as Ctrl-C stops it: exit 0, no failure on
+    stderr, the stdout ``check_stdout`` expects, and within 5 s no live process left in its
+    session and no multiprocessing directory left in its TMPDIR."""
+    logs = _helper_logs(tmp_path)
+    assert exit_code == 0, f"pivot exited {exit_code} after {stops}\n{logs}"
+    stderr = (tmp_path / _STDERR).read_text(errors="replace")
+    failures = [text for text in _STDERR_FAILURES if text in stderr]
+    assert not failures, f"stderr shows {failures} after {stops}\n{logs}"
+    check_stdout((tmp_path / _STDOUT).read_text(errors="replace"), f"after {stops}\n{logs}")
+    members, listing = _helper_wait_for_nothing_left(session, private_tmp)
+    managers = [name for name in listing if name.startswith("pymp-")]
+    assert not members and not managers, (
+        f"5 s after {stops} ended pivot, its session still had live processes {members} and "
+        + f"TMPDIR held {listing}\n{logs}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stops", "ignored", "extra_args", "check_stdout"),
+    [
+        pytest.param(
+            [(False, signal.SIGTERM, 0.0)], (), (), _helper_check_human_stdout, id="sigterm"
+        ),
+        pytest.param(
+            [(False, signal.SIGINT, 0.0)], (), (), _helper_check_human_stdout, id="sigint"
+        ),
+        *(
+            pytest.param(
+                [(False, signal.SIGTERM, 0.0), (False, signal.SIGTERM, delay)],
+                (),
+                (),
+                _helper_check_human_stdout,
+                id=f"sigterm-twice-{int(delay * 1000)}ms-apart",
+            )
+            for delay in (0.0, 0.01, 0.05, 0.1, 0.2, 0.3)
+        ),
+        pytest.param(
+            [(True, signal.SIGTERM, 0.0)],
+            (),
+            (),
+            _helper_check_human_stdout,
+            id="group-sigterm-as-systemctl-stop-does",
+        ),
+        pytest.param(
+            [(False, signal.SIGTERM, 0.0), (True, signal.SIGTERM, 0.1)],
+            (),
+            (),
+            _helper_check_human_stdout,
+            id="sigterm-then-group-as-timeout-does",
+        ),
+        pytest.param(
+            [(False, signal.SIGTERM, 0.0), (False, signal.SIGINT, 0.1)],
+            (),
+            (),
+            _helper_check_human_stdout,
+            id="sigterm-then-sigint",
+        ),
+        pytest.param(
+            [(False, signal.SIGTERM, 0.0)],
+            ("INT",),
+            (),
+            _helper_check_human_stdout,
+            id="sigterm-sigint-ignored",
+        ),
+        pytest.param(
+            [(False, signal.SIGTERM, 0.0)],
+            (),
+            ("--json",),
+            _helper_check_jsonl_stdout,
+            id="sigterm-json",
+        ),
+    ],
+)
+def test_plain_watch_stopped_by_signals_exits_cleanly_and_leaves_nothing_behind(
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    stops: list[tuple[bool, int, float]],
+    ignored: tuple[str, ...],
+    extra_args: tuple[str, ...],
+    check_stdout: Callable[[str, str], None],
+) -> None:
+    """A service manager stops a long-running process with SIGTERM, often more than once (GNU
+    timeout signals the process and then its group) and often to the whole process group
+    (systemd). Plain watch stops as Ctrl-C stops it whatever arrives, also when its launcher
+    ignores Ctrl-C: exit 0, `Watch mode stopped.` (or only JSON with `--json`), nothing failing
+    during shutdown, and neither a process nor multiprocessing's manager directory left."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    proc = _helper_start_watch(project, tmp_path, private_tmp, *extra_args, ignored=ignored)
+    try:
+        _helper_wait_until_ready(
+            proc, tmp_path, project / "data" / "test" / "copy.txt", private_tmp
+        )
+        for name in ignored:
+            disposition = serve_test_support.process_signal_disposition(
+                proc.pid, signal.Signals[f"SIG{name}"]
+            )
+            assert disposition == "ignored", (
+                f"the launcher ignored SIG{name}, but pivot reports it {disposition}\n"
+                + _helper_logs(tmp_path)
+            )
+        _helper_send_stops(proc, stops)
+        described = _helper_describe(stops)
+        exit_code = _helper_wait_for_exit(proc, 20, described, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, described, tmp_path, private_tmp, check_stdout
+        )
+    finally:
+        _helper_kill_session(proc)
+
+
+@pytest.mark.parametrize(
+    ("swallow", "cleans_up"),
+    [
+        pytest.param("", True, id="stage-cleanup-runs"),
+        pytest.param(
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n",
+            False,
+            id="stage-swallows-sigterm",
+        ),
+    ],
+)
+def test_plain_watch_sigterm_stops_a_running_stage(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path, swallow: str, cleans_up: bool
+) -> None:
+    """SIGTERM to plain watch while a stage runs stops the stage and then watch, as Ctrl-C does:
+    the stage's own cleanup runs when the stage lets the interrupt reach it, a stage that ignores
+    SIGTERM is still ended, the processes it started end with it, nothing it made is committed,
+    and watch exits 0 within the workers' grace."""
+    project = tmp_path / "project"
+    child_pid = tmp_path / "child.pid"
+    started = tmp_path / "started"
+    cleaned_up = tmp_path / "cleaned-up"
+    _helper_create_project(
+        project,
+        _SLOW_PIPELINE.format(
+            child_pid=str(child_pid),
+            started=str(started),
+            cleaned_up=str(cleaned_up),
+            swallow=swallow,
+        ),
+    )
+    stops = "SIGTERM to the process while test/slow ran"
+    proc = _helper_start_watch(project, tmp_path, private_tmp)
+    try:
+        _helper_wait_until_ready(proc, tmp_path, started, private_tmp)
+        child = int(child_pid.read_text())
+        proc.send_signal(signal.SIGTERM)
+        signalled = time.monotonic()
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        took = time.monotonic() - signalled
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert took <= 20, (
+            f"pivot took {took:.1f} s to stop after {stops}\n{_helper_logs(tmp_path)}"
+        )
+        assert cleaned_up.exists() == cleans_up, (
+            f"after {stops}, the stage's KeyboardInterrupt cleanup marker exists: "
+            + f"{cleaned_up.exists()}, expected {cleans_up}\n{_helper_logs(tmp_path)}"
+        )
+        assert not _helper_is_live(child), f"the stage's child {child} outlived {stops}"
+        assert not (project / "data" / "test" / "slow.txt").exists(), (
+            f"the interrupted stage's output was committed after {stops}"
+        )
+        locks = sorted(str(path) for path in (project / ".pivot").rglob("slow.lock"))
+        assert not locks, f"the interrupted stage's lock {locks} was committed after {stops}"
+    finally:
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_sigterm_while_a_reload_import_hangs(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """SIGTERM stops plain watch while an edited pipeline.py's import is still blocked, as Ctrl-C
+    does.
+
+    The import blocks on a FIFO that the test opens for writing only after watch exits, so the
+    import cannot finish before the exit: watch exits while it is blocked or not at all. The
+    30 s limit stops a hang. It is not a speed requirement."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    # Outside the project, so neither the marker nor the FIFO is a watch event
+    importing = tmp_path / "importing"
+    release = tmp_path / "release"
+    os.mkfifo(release)
+    stops = "SIGTERM to the process while a reload's import was blocked"
+    proc = _helper_start_watch(project, tmp_path, private_tmp)
+    try:
+        _helper_wait_until_ready(
+            proc, tmp_path, project / "data" / "test" / "copy.txt", private_tmp
+        )
+        helpers.publish_file(
+            project / "pipeline.py",
+            _PIPELINE + _helper_blocking_import(importing, release),
+            staging=tmp_path,
+        )
+        _helper_wait_until(proc, tmp_path, "the reload imported the edit", importing.exists)
+        proc.send_signal(signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+    finally:
+        _helper_kill_session(proc)
+        # Unblock the import only now: an exit before this point happened while it was blocked.
+        _helper_release_fifo(release)
+        release.unlink()
+
+
+def test_plain_watch_keeps_a_launcher_ignored_sigterm(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """A launcher can start pivot with SIGTERM ignored (`trap '' TERM`, `env --ignore-signal`).
+    That launcher owns SIGTERM, so plain watch leaves it ignored: a SIGTERM changes nothing and
+    watch keeps running. Ctrl-C, still at its default, stops watch cleanly."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    stops = "an ignored SIGTERM, then SIGINT"
+    proc = _helper_start_watch(project, tmp_path, private_tmp, ignored=("TERM",))
+    try:
+        _helper_wait_until_ready(
+            proc, tmp_path, project / "data" / "test" / "copy.txt", private_tmp
+        )
+        watching = serve_test_support.process_signal_disposition(proc.pid, signal.SIGTERM)
+        assert watching == "ignored", (
+            f"the launcher ignored SIGTERM, but watch reports it {watching}\n"
+            + _helper_logs(tmp_path)
+        )
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(2)
+        assert proc.poll() is None, (
+            f"the launcher ignored SIGTERM, but SIGTERM stopped watch (exit {proc.returncode})\n"
+            + _helper_logs(tmp_path)
+        )
+        after = serve_test_support.process_signal_disposition(proc.pid, signal.SIGTERM)
+        assert after == "ignored", (
+            f"watch replaced the launcher's ignored SIGTERM after a SIGTERM: it is {after}\n"
+            + _helper_logs(tmp_path)
+        )
+        proc.send_signal(signal.SIGINT)
+        exit_code = _helper_wait_for_exit(proc, 20, stops, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+    finally:
+        _helper_kill_session(proc)
+
+
+@pytest.mark.parametrize("entry", ["main", "api", "thread"])
+def test_plain_watch_in_process_changes_no_signal_state(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path, entry: str
+) -> None:
+    """Only the `pivot` command owns its process. An application that runs plain watch
+    in-process, through `pivot.cli.main()` or `pivot.api.main()` on its main thread or on
+    another thread, keeps its own signal state: while watch runs, SIGTERM's handler and what the
+    kernel reports for SIGINT and SIGTERM are as before, and after watch, every handler, the
+    kernel's state and the wakeup fd are as before."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    env = helpers.cli_env(
+        tmp_path / "home", TMPDIR=str(private_tmp), PIVOT_CACHE_DIR=str(tmp_path / "cache")
+    )
+    result = subprocess.run(
+        [sys.executable, str(_INPROC_WATCH), str(project), entry],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    stderr = result.stderr[-3000:]
+    assert result.returncode == 0, f"the probe exited {result.returncode}:\n{stderr}"
+    assert result.stdout.strip(), f"the probe printed no report:\n{stderr}"
+    report = json.loads(result.stdout.splitlines()[-1])
+    before, after = report["before"], report["after"]
+    assert before["kernel"]["SIGTERM:SigCgt"] == "no", (
+        f"the caller should leave SIGTERM at its default: {report}"
+    )
+    assert before["wakeup_fd"] != -1, f"the caller should have set a wakeup fd: {report}"
+    assert "during" in report, f"watch completed no stage in process: {report}\n{stderr}"
+    # While watch runs, asyncio's runner holds SIGINT's Python handler, which the kernel still
+    # reports caught; SIGTERM stays the caller's.
+    assert report["during"]["kernel"] == before["kernel"], (
+        f"watch changed the kernel's signal state: {report}"
+    )
+    assert report["during"]["handlers"]["SIGTERM"] == before["handlers"]["SIGTERM"], (
+        f"watch took SIGTERM: {report}"
+    )
+    assert after == before, f"watch left the caller's signal state changed: {report}"
+    assert report["outcome"] == "raised SystemExit(0)", f"{report}\n{stderr}"
+    assert report["sampled_on_loop_thread"] is True, (
+        f"the probe sampled off the thread that runs watch's event loop: {report}"
+    )
+
+
+def test_plain_watch_sigterm_before_the_engine_starts(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """While discovery imports pipeline.py, before any worker or manager exists, SIGTERM keeps
+    its default action and ends pivot at once: nothing is there yet to shut down."""
+    project = tmp_path / "project"
+    # Outside the project, so neither the marker nor the FIFO is a watch event
+    importing = tmp_path / "importing"
+    release = tmp_path / "release"
+    os.mkfifo(release)
+    _helper_create_project(project, _PIPELINE + _helper_blocking_import(importing, release))
+    stops = "SIGTERM to the process during discovery"
+    proc = _helper_start_watch(project, tmp_path, private_tmp)
+    try:
+        _helper_wait_until(proc, tmp_path, "discovery imported pipeline.py", importing.exists)
+        proc.send_signal(signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 10, stops, tmp_path)
+        assert exit_code == -signal.SIGTERM, (
+            f"pivot exited {exit_code} after {stops}, not by SIGTERM's default action\n"
+            + _helper_logs(tmp_path)
+        )
+        members, listing = _helper_wait_for_nothing_left(proc.pid, private_tmp)
+        managers = [name for name in listing if name.startswith("pymp-")]
+        assert not members and not managers, (
+            f"after {stops}, pivot's session still had live processes {members} and TMPDIR "
+            + f"held {listing}\n{_helper_logs(tmp_path)}"
+        )
+    finally:
+        _helper_kill_session(proc)
+        # Unblock the import only now: an exit before this point happened while it was blocked.
+        _helper_release_fifo(release)
+        release.unlink()
