@@ -105,7 +105,7 @@ With `return_run_id: true`: `{"run_id": "<id>"}`. The server sends this reply wh
 - When no run or reload is in progress, the request starts a run, and the reply names that run.
 - When a run is in progress, the engine queues a restart for the request and cancels the run, unless the run is already cancelling. The reply names the restart.
 - When a queued restart with the same options waits, the request joins it, and the reply names that restart.
-- When the engine takes a request during a reload, it queues the request. The reply names the reload's re-run when their options match, otherwise the run after it.
+- When the engine takes a request during a reload, it queues the request, and the reply names the queued run. The request joins the reload's re-run when the reload starts one with the same options, and runs after that re-run otherwise. After a rejected reload, the same holds for the re-run of the reload that fixes the pipeline. When a good reload starts no re-run, the request replays once the reload ends. When the reload removes each stage the request names, the engine drops it, and its id ends as rule 1 of [Waiting on a run](#waiting-on-a-run) says.
 
 Every event of that run carries the id in its `run_id` field. [Waiting on a run](#waiting-on-a-run) tells how a client finds the end of the run. While the server waits for the engine, it reads no other line of that connection. A notification (no `id` member) with `return_run_id: true` gets no reply, and the server does not wait for the engine.
 
@@ -271,7 +271,7 @@ A client that sends `run` with `return_run_id: true` gets the id of its run, X. 
 1. Run X ends at the first `engine_state_changed` event after the `engine_state_changed` event with state `active` and `run_id` X. Each id that a reply names gets these events. This includes the id of a queued request that a reload emptied. When a reload removes every stage of a queued request, the engine drops the request. It then emits `engine_state_changed` with state `active`, then with state `idle`, both with `run_id` X and with no stage event and no other `engine_state_changed` event between them.
 2. After an edit of the pipeline's code, the first `pipeline_reloaded` event with an empty `run_id` (`""`) gives the result of the reload. When a run is in progress, the reload waits for the end of that run. Before that end, the run can send `pipeline_reloaded` events of its own: when an input is missing or comes back, or when a config error, a stage over its resource capacity or a bad `params.yaml` stops the run. Each `pipeline_reloaded` event of a run has the id of that run in its `run_id`. Such an event and the event of a reload can have the same `stages`, `stages_added`, `stages_removed`, `stages_modified` and `error`. When the `error` of the reload's event is set, no run starts, and the wait for the run of that edit ends with that error.
 
-The server refuses each `run` that comes during a reload, with error `-32004`. A request accepted before the reload that the engine takes during it waits for the reload's re-run.
+The server refuses each `run` that comes during a reload, with error `-32004`. A request accepted before the reload that the engine takes during it starts no run while the reload runs: it waits, as [run](#run) says.
 
 Rule 2 does not hold in three cases. In these cases, a client cannot tell from the events which `pipeline_reloaded` event gives the result of its edit:
 
@@ -298,7 +298,7 @@ The engine goes to `active` when a run starts. It goes back to `idle` when no ru
 
 ## Thread Safety
 
-A `run` request that arrives during execution cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)). A reload deferred to the end of a run overlaps the input loop. A request the engine takes during the reload waits for its re-run instead of starting during the import. The server still refuses each `run` sent while a reload is in flight with `-32004`.
+A `run` request that arrives during execution cancels the running run, which replays with it once it ends, merged into one run when their options are the same and one after the other when they differ (see [run](#run)). A reload deferred to the end of a run overlaps the input loop. A request the engine takes during the reload starts no run while the reload runs: it waits, as [run](#run) says. The server still refuses each `run` sent while a reload is in flight with `-32004`.
 
 ## Error Codes
 

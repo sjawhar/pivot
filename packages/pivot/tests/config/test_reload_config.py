@@ -326,9 +326,9 @@ def test_reload_config_keeps_the_last_state_dir_resolution(
     mode: int,
     expected: str,
 ) -> None:
-    """read-fails-after-merged-success: the merged read of a good candidate succeeds, then the
-    project file's state-directory read is refused. The refusal names the project file, and
-    neither the merged config nor any resolution of the record changes."""
+    """The merged read of a good candidate succeeds, then the project file's state-directory
+    read is refused. The refusal names the project file, and neither the merged config nor any
+    resolution of the record changes."""
     token = state_dir.begin_invocation(report=True)
     try:
         previous = config_io.get_merged_config()
@@ -360,9 +360,9 @@ def test_reload_config_keeps_the_last_state_dir_resolution(
 def test_reload_config_success_invalidates_dependent_records(
     root: pathlib.Path,
 ) -> None:
-    """success-invalidates-dependent-records: the record holds another project's resolution, an
-    empty value's fallback and a cache root. A refused candidate keeps all three; an accepted
-    one forgets them, so later lookups read the files again."""
+    """The record holds another project's resolution, an empty value's fallback and a cache
+    root. A refused candidate keeps all three; an accepted one forgets them, so later lookups
+    read the files again."""
     other = root / "other-project"
     (other / ".pivot").mkdir(parents=True)
     _helper_config(other).write_text("core:\n  state_dir: ''\n")
@@ -395,8 +395,8 @@ def test_reload_config_success_invalidates_dependent_records(
 
 
 def test_reload_config_outside_a_record_installs_a_good_config(root: pathlib.Path) -> None:
-    """no-record-good: with no record, the merged config is the new one and every state-directory
-    lookup reads the file again."""
+    """With no record, the merged config is the new one and every state-directory lookup reads
+    the file again."""
     previous = config_io.get_merged_config()
     assert state_dir.recorded_cache_roots() is None, "a test runs outside any record"
     _helper_config(root).write_text("core:\n  max_workers: 4\n  state_dir: next\n")
@@ -413,8 +413,8 @@ def test_reload_config_outside_a_record_installs_a_good_config(root: pathlib.Pat
 def test_reload_config_outside_a_record_keeps_the_merged_config_on_a_refusal(
     root: pathlib.Path,
 ) -> None:
-    """no-record-refused: with no record, a refused candidate keeps the last good merged config,
-    and a state-directory lookup reads the file again, so it refuses too."""
+    """With no record, a refused candidate keeps the last good merged config, and a
+    state-directory lookup reads the file again, so it refuses too."""
     previous = config_io.get_merged_config()
     assert state_dir.recorded_cache_roots() is None, "a test runs outside any record"
     _helper_config(root).write_text("core: [\n")

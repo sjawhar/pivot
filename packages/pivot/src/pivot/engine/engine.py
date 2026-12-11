@@ -1927,7 +1927,8 @@ class Engine:
         request left with none, and end the id a reply named for it (``_end_unrun_request``).
         The queue changes before the first await, so requests taken while emptied ids end see
         only the retained requests. The cancelled run's request stays apart, so an explicit
-        cancel can still drop it, and loses them when it is queued (``_queue_cancelled_request``)."""
+        cancel can still drop it, and loses them when it is queued
+        (``_queue_cancelled_request``)."""
         kept_requests = list[_WaitingRequest]()
         emptied = list[_WaitingRequest]()
         for request in self._restart_pending:
@@ -4454,7 +4455,9 @@ class Engine:
         targets the session was started with (``targets``).
 
         New requests wait in the restart queue while the reload holds runs. The hold is released
-        before its re-run starts and on every exit. After a rejected reload, requests wait for a fix.
+        before its re-run starts and on every exit. After a rejected reload, requests wait for a
+        fix.
+
         Returns whether a re-run started: none does when the edit leaves the pipeline invalid,
         when it has no stages, or when a session started with targets has none of them left
         (logged with each target's reason).
