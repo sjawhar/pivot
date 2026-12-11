@@ -123,6 +123,18 @@ Required test cases:
 - Error paths
 - Output formats (`--json`, `--md`)
 
+## Garbage collection at the recursion limit
+
+`test_recursion_gc_guard.py` checks deep-input refusals and fallbacks with cyclic garbage waiting.
+Its finalizers need 20 stack frames and record completion or failure. The tests arm automatic
+collection near the recursion limit with `sys.monitoring`, then compare the result with a clean
+run. They collect explicitly only before and after the walk: `gc.collect()` inside the walk would
+still collect while automatic collection is disabled, so it would not exercise the same case.
+
+Each guarded walk also has cases for a caller that disabled collection, a non-recursion error,
+and overlapping threads. The fork cases use real `os.fork()` and reap their children. Select the
+other test functions by name when the test environment must not fork.
+
 ## Coverage
 
 - Minimum: 90%

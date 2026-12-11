@@ -7,7 +7,9 @@ import threading
 # exit from re-enabling GC during another's walk. A module lock and shared count must own it.
 # CPython cannot report an external gc.disable() during a pause; the last exit undoes that call
 # if GC was enabled before the first pause.
-_lock = threading.Lock()
+# Earlier-registered fork callbacks run while _before_fork holds this lock and may pause GC
+# on the forking thread, so that thread must be able to re-enter.
+_lock = threading.RLock()
 _depth = 0
 _was_enabled = False
 _thread_depths = dict[int, int]()
@@ -71,7 +73,7 @@ def _after_fork_child() -> None:
     # Only the forking thread lives on in the child, so only its pauses still hold the collector
     # off; with none, the collector returns to the state the outermost pause found.
     global _lock, _depth, _was_enabled, _thread_depths
-    _lock = threading.Lock()
+    _lock = threading.RLock()
     ident = threading.get_ident()
     surviving = _thread_depths.get(ident, 0)
     _thread_depths = {ident: surviving} if surviving else dict[int, int]()

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -47,6 +48,11 @@ if TYPE_CHECKING:
     import pathlib
 
     from pytest_mock import MockerFixture
+
+
+# This only bounds a real deadlock, never measures speed. Keep it far above the slowest
+# loaded CI machine.
+_HANG_SECONDS = 300
 
 
 type _Call = Callable[[], object]
@@ -924,10 +930,10 @@ class _OverlapArm:
         # Lock methods stay in C: Event.wait/Barrier.wait would exhaust the remaining frames.
         if index == 0:
             self.a_deep.release()
-            assert self.b_deep.acquire(timeout=10), "B never reached its deep callback"
+            assert self.b_deep.acquire(timeout=_HANG_SECONDS), "B never reached its deep callback"
         else:
             self.b_deep.release()
-            assert self.a_exited.acquire(timeout=10), "A never exited its walk"
+            assert self.a_exited.acquire(timeout=_HANG_SECONDS), "A never exited its walk"
             # A may already have collected its own cycles under a broken per-thread guard.
             # B's fresh gen0 cycles distinguish premature enable from a shared active count.
             gc.set_threshold(10**9, 10**9, 10**9)
@@ -955,7 +961,9 @@ def _helper_thread_walk(index: int, worker: _ThreadRun, overlap: _OverlapArm | N
         worker["outcomes"].append(_helper_outcome(worker["call"]))
         worker["ready"].release()
         ready = True
-        assert worker["start"].acquire(timeout=10), "The controller never released this worker"
+        assert worker["start"].acquire(timeout=_HANG_SECONDS), (
+            "The controller never released this worker"
+        )
         worker["outcomes"].append(_helper_outcome(worker["call"]))
     except BaseException as error:
         worker["errors"].append(error)
@@ -1010,7 +1018,9 @@ def _helper_run_threads(
                 thread.start()
                 threads.append(thread)
             for worker in workers:
-                assert worker["ready"].acquire(timeout=10), "Worker never completed row 1"
+                assert worker["ready"].acquire(timeout=_HANG_SECONDS), (
+                    "Worker never completed row 1"
+                )
             errors = [error for worker in workers for error in worker["errors"]]
             if errors:
                 raise BaseExceptionGroup("Row-1 worker failed", errors)
@@ -1030,7 +1040,9 @@ def _helper_run_threads(
                 else:
                     overlap.start()
                     workers[0]["start"].release()
-                    assert overlap.a_deep.acquire(timeout=10), "A never reached its deep callback"
+                    assert overlap.a_deep.acquire(timeout=_HANG_SECONDS), (
+                        "A never reached its deep callback"
+                    )
                     workers[1]["start"].release()
                 for thread in threads:
                     thread.join()
@@ -1160,7 +1172,7 @@ def _helper_guard_thread(
     try:
         with gc_guard.pause_gc():
             entered.set()
-            assert leave.wait(timeout=10), "The controller never released the pause"
+            assert leave.wait(timeout=_HANG_SECONDS), "The controller never released the pause"
     except BaseException as error:
         errors.append(error)
     finally:
@@ -1169,7 +1181,7 @@ def _helper_guard_thread(
 
 
 def _helper_guard_entered(entered: threading.Event, errors: list[BaseException]) -> None:
-    assert entered.wait(timeout=10), "The worker never entered its pause"
+    assert entered.wait(timeout=_HANG_SECONDS), "The worker never entered its pause"
     if errors:
         raise BaseExceptionGroup("GC guard worker failed", errors)
 
@@ -1262,7 +1274,7 @@ def _helper_fork_gc_guard(
 def _helper_wait_gc_guard_child(child: int) -> int:
     reaped = False
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + _HANG_SECONDS
         while time.monotonic() < deadline:
             pid, status = os.waitpid(child, os.WNOHANG)
             if pid == child:
@@ -1342,3 +1354,58 @@ def test_gc_guard_fork_child_restores_state(
             thread.join()
         gc.set_threshold(*before_thresholds)
         _helper_set_gc_enabled(before_enabled)
+
+
+def test_gc_guard_fork_callback_registered_first_can_pause() -> None:
+    # Job/CI only: this subprocess forks; forking in the shared issue pod can end other agents' work.
+    script = """
+import functools
+import gc
+import importlib
+import os
+
+def _helper_pause(marker: str) -> None:
+    before = gc.isenabled(), gc.get_threshold()
+    with importlib.import_module("pivot.gc_guard").pause_gc():
+        assert not gc.isenabled(), "The fork callback must pause GC"
+    assert (gc.isenabled(), gc.get_threshold()) == before, "The callback changed GC state"
+    print(marker, flush=True)
+
+os.register_at_fork(
+    before=functools.partial(_helper_pause, "before"),
+    after_in_parent=functools.partial(_helper_pause, "after-in-parent"),
+    after_in_child=functools.partial(_helper_pause, "after-in-child"),
+)
+importlib.import_module("pivot.gc_guard")
+before = gc.isenabled(), gc.get_threshold()
+child = os.fork()
+assert (gc.isenabled(), gc.get_threshold()) == before, "Forking changed GC state"
+if child == 0:
+    os.write(1, b"child-state-restored\\n")
+    os._exit(0)
+waited, status = os.waitpid(child, 0)
+assert waited == child, "The parent must reap its exact child"
+assert os.waitstatus_to_exitcode(status) == 0, "The forked child failed"
+print("parent-state-restored", flush=True)
+"""
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join(sys.path)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        timeout=_HANG_SECONDS,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == "", result.stderr
+    assert sorted(result.stdout.splitlines()) == sorted(
+        [
+            "before",
+            "after-in-parent",
+            "after-in-child",
+            "child-state-restored",
+            "parent-state-restored",
+        ]
+    ), result.stdout
