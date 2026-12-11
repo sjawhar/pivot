@@ -345,7 +345,8 @@ def _find_project_root_fast() -> pathlib.Path | None:
 
 @click.command("completion")
 @click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]))
-def completion_cmd(shell: Literal["bash", "zsh", "fish"]) -> None:
+@click.pass_context
+def completion_cmd(ctx: click.Context, shell: Literal["bash", "zsh", "fish"]) -> None:
     """Generate shell completion script.
 
     To enable completions, add to your shell config:
@@ -362,14 +363,19 @@ def completion_cmd(shell: Literal["bash", "zsh", "fish"]) -> None:
     Fish (~/.config/fish/config.fish):
         pivot completion fish | source
     """
-    import os
-    import sys
+    from click import shell_completion
 
-    from pivot.cli import cli
+    from pivot import cli
 
-    prog_name = os.path.basename(sys.argv[0]) if sys.argv else "pivot"
-    complete_var = f"_{prog_name.upper().replace('-', '_')}_COMPLETE"
-    os.environ[complete_var] = f"{shell}_source"
-
-    with contextlib.suppress(SystemExit):
-        cli.main(standalone_mode=False)
+    root = ctx.find_root()
+    # Click's main names the root context after the program it runs as (its prog_name, detected
+    # from argv[0] when not given), the name it hands _main_shell_completion for a request.
+    prog_name = cast("str", root.info_name)
+    # The Choice above admits only shells Click has a completion class for.
+    comp_cls = cast(
+        "type[shell_completion.ShellComplete]", shell_completion.get_completion_class(shell)
+    )
+    comp = comp_cls(root.command, {}, prog_name, cli.completion_variable(prog_name))
+    # Bytes, as _main_shell_completion writes them: Click's text writer strips ANSI sequences
+    # from text sent to a pipe, and the script must keep the program name's exact bytes.
+    click.echo(comp.source().encode(), nl=False)

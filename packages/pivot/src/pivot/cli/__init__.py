@@ -516,6 +516,16 @@ def _plain_logs() -> Generator[None]:
                 handler.close()
 
 
+def completion_variable(prog_name: str) -> str:
+    """The environment variable through which a shell asks the command run as ``prog_name`` for
+    completions, by Click's own default rule. The script ``pivot completion`` writes sets it and
+    ``PivotGroup`` reads requests from it, so the two agree under every name the command runs as.
+    It stays in this module, not ``completion``: every invocation reads it before any command
+    module loads, and ``completion`` imports pydantic-backed config at import time."""
+    complete_name = prog_name.replace("-", "_").replace(".", "_")
+    return f"_{complete_name}_COMPLETE".upper()
+
+
 class _DisplayContext(click.Context):
     """Keep invocation identity raw; escape the root name in Click's display-only command path."""
 
@@ -581,11 +591,11 @@ class PivotGroup(click.Group):
         bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
         Diagnostic protection belongs to ``main`` for embedders and to ``_console_main`` for
         the console process. Completion keeps the same handlers, thresholds and filters as
-        an ordinary command.
+        an ordinary command. The request variable is ``completion_variable(prog_name)`` unless
+        the caller names one.
         """
         if complete_var is None:
-            complete_name = prog_name.replace("-", "_").replace(".", "_")
-            complete_var = f"_{complete_name}_COMPLETE".upper()
+            complete_var = completion_variable(prog_name)
         request = os.environ.get(complete_var)
         if not request:
             return

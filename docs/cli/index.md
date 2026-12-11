@@ -1819,6 +1819,13 @@ Embedded calls restore the previous diagnostic hooks, handler registrations and 
 including on failure. File, queue, socket and in-memory handlers on other streams keep their
 own formats and raw text.
 
+The script registers completion for the name the command was run as, the file name of the
+invoked path, so a link such as `pivot-dev` or `pivot.dev` completes under its own name. Its
+requests reach that command through the environment variable Click derives from that name:
+`_PIVOT_COMPLETE` for `pivot`, with `-` and `.` made `_` (`_PIVOT_DEV_COMPLETE` for both
+`pivot-dev` and `pivot.dev`). `_PIVOT_DEV_COMPLETE=bash_source pivot.dev` writes the same script
+as `pivot.dev completion bash`.
+
 ---
 
 ### `pivot fingerprint`
