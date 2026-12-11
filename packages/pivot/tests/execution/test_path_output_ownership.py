@@ -156,6 +156,7 @@ def test_stage_returning_external_path_dependency_does_not_move_user_file(
         incremental_inputs={},
         unsafe_fingerprint=False,
         no_fingerprint=False,
+        declared_code_files=(),
         loaded_sources_token="",
         remote_run_cache=None,
     )

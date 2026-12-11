@@ -64,9 +64,8 @@ from pivot.engine.types import EngineState
 from pivot.executor import worker
 from pivot.remote import blobs, gcs, keys, protocol, run_cache, storage
 from pivot.storage import artifact_lock, cache, listing, lock, naming, state
-from tests import conftest, test_reads
+from tests import conftest, helpers, test_reads
 from tests.cli import test_shared_run_cache as shared
-from tests.execution import test_worker_contracts as contracts
 from tests.remote import test_gcs_remote
 from tests.remote import test_run_cache_rows as rows
 
@@ -82,7 +81,7 @@ if TYPE_CHECKING:
 
 type _Remote = storage.S3Remote | gcs.GCSRemote
 
-_STAGE = contracts._STAGE
+_STAGE = helpers.WORKER_STAGE
 # A second stage of the same pipeline, for two stages that restore one object
 _TWIN = "skip/twin"
 # The name every project here gives its remote
@@ -172,26 +171,28 @@ class _Stage(NamedTuple):
     incremental_inputs: dict[str, types.ArtifactIdentity] | None = None
 
 
-_COUNTED_OUT = contracts._ref(
+_COUNTED_OUT = helpers.artifact_ref(
     _STAGE, tag=types.ArtifactTag.INCREMENTAL, loader=loaders.JSON[dict[str, int]]()
 )
 
 # One file output
-_SHOUT = _Stage(_shout, [contracts._ref(_STAGE)])
+_SHOUT = _Stage(_shout, [helpers.artifact_ref(_STAGE)])
 # Two file outputs
-_BOTH = _Stage(_both, [contracts._ref(_STAGE, "upper"), contracts._ref(_STAGE, "lower")])
+_BOTH = _Stage(
+    _both, [helpers.artifact_ref(_STAGE, "upper"), helpers.artifact_ref(_STAGE, "lower")]
+)
 # One directory output holding two files
-_TREE = _Stage(_tree, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+_TREE = _Stage(_tree, [helpers.artifact_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
 # One file output, made from the object whose hash raw.txt holds (`pivot.read_by_hash`)
-_PINNED = _Stage(_pinned, [contracts._ref(_STAGE)])
+_PINNED = _Stage(_pinned, [helpers.artifact_ref(_STAGE)])
 # One file output and no dependency
-_FIXED = _Stage(_fixed, [contracts._ref(_STAGE)], deps={})
+_FIXED = _Stage(_fixed, [helpers.artifact_ref(_STAGE)], deps={})
 # A file output and a metric output
 _SCORED = _Stage(
     _scored,
     [
-        contracts._ref(_STAGE, "table"),
-        contracts._ref(_STAGE, "score", tag=types.ArtifactTag.METRIC),
+        helpers.artifact_ref(_STAGE, "table"),
+        helpers.artifact_ref(_STAGE, "score", tag=types.ArtifactTag.METRIC),
     ],
 )
 # An incremental output, which each run continues from
@@ -222,19 +223,21 @@ def _wide(data: str) -> dict[str, str]:
 
 
 # One file output whose bytes differ on each run (a fresh random token ends them)
-_STAMPED = _Stage(_stamped, [contracts._ref(_STAGE)])
+_STAMPED = _Stage(_stamped, [helpers.artifact_ref(_STAGE)])
 # One directory output whose a.txt differs on each run, and whose sub/b.txt does not
-_STAMPED_TREE = _Stage(_stamped_tree, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+_STAMPED_TREE = _Stage(
+    _stamped_tree, [helpers.artifact_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)]
+)
 # Two directory outputs whose bytes differ on each run
 _STAMPED_TWO_TREES = _Stage(
     _stamped_two_trees,
     [
-        contracts._ref(_STAGE, "left", tag=types.ArtifactTag.DIRECTORY),
-        contracts._ref(_STAGE, "right", tag=types.ArtifactTag.DIRECTORY),
+        helpers.artifact_ref(_STAGE, "left", tag=types.ArtifactTag.DIRECTORY),
+        helpers.artifact_ref(_STAGE, "right", tag=types.ArtifactTag.DIRECTORY),
     ],
 )
 # One directory output of as many files as raw.txt says
-_WIDE = _Stage(_wide, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+_WIDE = _Stage(_wide, [helpers.artifact_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
 
 
 # =============================================================================
@@ -484,7 +487,7 @@ def _info(
 ) -> worker.WorkerStageInfo:
     """What the coordinator sends a worker to run ``stage`` in ``clone``, with ``remote`` as the
     run's remote run cache (None: the option is off)."""
-    info = contracts._stage_info(
+    info = helpers.worker_stage_info(
         stage.func,
         clone.root,
         clone.cache,
@@ -1206,7 +1209,7 @@ def test_two_stages_restoring_one_object_both_restore(
     B's cache lacks. While the first stage's download of it is starting, the second stage
     restores to its end: it downloads the object and publishes it. The first stage's download
     then checks its own bytes and keeps the file the second published, and both restore."""
-    twin = _Stage(_shout, [contracts._ref(_TWIN)])
+    twin = _Stage(_shout, [helpers.artifact_ref(_TWIN)])
     pushed = dict[str, _Pushed]()
     for stage_name, stage in ((_STAGE, _SHOUT), (_TWIN, twin)):
         plain = _info(clone_a, stage)
@@ -1689,7 +1692,7 @@ def test_a_failed_row_read_is_a_miss_of_its_kind(
 
     hit, downloaded = asyncio.run(
         run_cache.fetch_row(
-            protocol.open_remote(url), _STAGE, run_key, [contracts._ref(_STAGE)], tmp_path
+            protocol.open_remote(url), _STAGE, run_key, [helpers.artifact_ref(_STAGE)], tmp_path
         )
     )
 
@@ -1721,7 +1724,7 @@ def test_a_row_body_that_breaks_off_is_a_named_miss(
 
     hit, downloaded = asyncio.run(
         run_cache.fetch_row(
-            protocol.open_remote(url), _STAGE, run_key, [contracts._ref(_STAGE)], tmp_path
+            protocol.open_remote(url), _STAGE, run_key, [helpers.artifact_ref(_STAGE)], tmp_path
         )
     )
 

@@ -1535,11 +1535,13 @@ def _helper_send(
     process: as a pool's ``spawn`` child loads it, without the coordinator's records, or, where
     ``in_worker``, as the worker loads what a pool's child sends back, with them. The records are
     restored when the test ends."""
-    monkeypatch.setattr(loaded_source, "_coordinator", None)
+    monkeypatch.setattr(
+        loaded_source, "_state", loaded_source._Publication(loaded_source.snapshot())
+    )
     loaded_source.set_coordinator(records)
     data = reduction.ForkingPickler.dumps(obj)
     if not in_worker:
-        monkeypatch.setattr(loaded_source, "_coordinator", None)
+        loaded_source.set_coordinator(None)
     return pickle.loads(data)
 
 
@@ -1650,7 +1652,7 @@ def test_a_function_goes_on_with_the_version_it_loaded_with(
     it loads into the namespace it loaded into before."""
     get_value = _helper_held_copies(monkeypatch, _SHARED_GLOBAL, "wp_versioned")["get_value"]
     loaded = _helper_send(monkeypatch, get_value, {"wp_versioned": "v1"})
-    monkeypatch.setattr(loaded_source, "_coordinator", None)
+    loaded_source.set_coordinator(None)
 
     again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
 
@@ -1875,7 +1877,7 @@ def test_a_module_goes_on_with_the_version_it_loaded_with(
     it loads as itself."""
     shared = _helper_held_module(monkeypatch, _SHARED_MODULE, "wp_shared")
     loaded = _helper_send(monkeypatch, shared, {"wp_shared": "v1"})
-    monkeypatch.setattr(loaded_source, "_coordinator", None)
+    loaded_source.set_coordinator(None)
 
     again = pickle.loads(reduction.ForkingPickler.dumps(loaded))
 

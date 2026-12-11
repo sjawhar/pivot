@@ -6,9 +6,10 @@ through ``restore_tracked``. The dry run in leave-out mode
 find an entry at the path that the restore in leave-out mode does not replace through one check,
 ``_occupied``, and what the restore links through one read, ``_source``. ``check_tracked``
 predicts the rest of the restore (how it checks each cache object out, which objects it reads,
-whether it can write the path, and where it refuses to link from a cache it could not register
-in) from reads alone; the agreement tests, which give a dry run and a run the same tree, guard
-that prediction.
+whether it can write the path, where it refuses to link from a cache it could not register in,
+and where, with no COPY among the checkout modes, it refuses to link a file to a cache object
+whose owner execute bit is not the one its record holds) from reads alone; the agreement tests,
+which give a dry run and a run the same tree, guard that prediction.
 """
 
 from __future__ import annotations
@@ -146,7 +147,6 @@ def restore_tracked(
         if refusal is not None:
             raise refusal
 
-    # Use default checkout modes (hardlink with copy fallback).
     checkout_modes = config.get_checkout_mode_order()
     try:
         restored = cache.restore_from_cache(
@@ -196,6 +196,20 @@ def check_tracked(
     before it restores file by file, so a member the cache lacks makes it absent there, with no
     warning.
 
+    Where the restore checks its files out one by one, linking no whole tree as it is, with no
+    COPY among the modes it checks them out with, it looks each object up again and stats its
+    owner execute bit before it opens that object through its link
+    (``cache.link_checkout_problem``). The first absence leaves the path absent, with no
+    warning. A bit unlike the one its record holds refuses at that file, even where the user
+    cannot read it. Neither opens that object or a later one. A file's restore first makes the
+    directory that holds the path; a directory's restore stages the directory beside the path
+    before it checks its first file out. Where either cannot write there it fails first
+    (``_write_failure``). The restore of a
+    file whose directory exists refuses a collision before it creates the staged link there,
+    its first write in that directory, so ``_check_linking`` checks the collision before that
+    write. A whole tree linked as it is gives each file the bit of the tree's own file (a
+    private copy where its object's bit differs) and refuses nothing.
+
     With ``links_refused`` (``naming.register_refuses_links``: the run's registration refuses
     links into the cache), the restore checks every object out as ``cache.refused_link_modes``
     says: with COPY alone, opening each one, or, with no COPY among ``checkout_modes``, it
@@ -204,6 +218,10 @@ def check_tracked(
     Raises:
         CacheError: With ``links_refused`` and no COPY among ``checkout_modes``, the refusal
             the restore raises where it reaches a link (``_check_refusing``).
+        CacheModeCollisionError: Without ``links_refused`` and with no COPY among
+            ``checkout_modes``, the refusal the restore raises where it would link a file to a
+            cache object whose owner execute bit is not the one its record holds
+            (``_check_linking``), before it opens that object or any later one.
     """
     if _occupied(path):
         return Check(Outcome.FAILED, set())
@@ -224,7 +242,7 @@ def check_tracked(
         tree = _linked_tree(source, cache_dir, modes)
         if tree is None:
             absent = cache.missing_linked_objects(
-                source.hash, source.members, cache_dir, readable=True
+                source.hash, source.members, cache_dir, readable=cache.CheckoutMode.COPY in modes
             )
         elif state_dir_mod.nearest_entry_problem(path.parent) is not None:
             # The tree's link into a directory it cannot write in fails: the restore then looks
@@ -239,6 +257,8 @@ def check_tracked(
         return Check(Outcome.FAILED, set())
     if absent:
         return Check(Outcome.ABSENT, set())
+    if tree is None and cache.CheckoutMode.COPY not in modes:
+        return _check_linking(path, source, cache_dir)
     failed = _write_failure(path)
     if failed is not None:
         return failed
@@ -256,6 +276,49 @@ def _linked_tree(
     return cache.linked_tree(
         source.hash, source.members, cache_dir, checkout_modes, stat_files=True
     )
+
+
+def _check_linking(path: pathlib.Path, source: _Source, cache_dir: pathlib.Path) -> Check:
+    """``check_tracked`` where the run's restore of missing tracked path ``path`` from
+    ``source`` links each file by itself from ``cache_dir``, with no COPY among its checkout
+    modes and links allowed: it looks each object up and stats its owner execute bit before it
+    opens it through the link (``cache.link_checkout_problem``). The first absence leaves the
+    path absent with no warning; the first file whose bit is not the one its record holds
+    refuses the restore. Neither opens that object or a later one. An ``OSError`` of a lookup,
+    stat or open fails the restore, with its warning, before any later file is read.
+
+    A file's restore makes the directory that holds the path before it checks its object out;
+    a directory's restore stages the directory beside the path before it checks its first
+    file out. Each fails first where it cannot write there (``_write_failure``). A file whose
+    directory exists is refused at a collision before its restore creates the staged link
+    there, the first write it makes in that directory, so that write is checked after the
+    collision. The restore opens the object through the link once it is made
+    (``cache._fstat_staged``), and this opens it before that write check: where the open and
+    the write would both fail, the prediction and the run both fail with a warning, but the two
+    warnings may name different errors.
+
+    Raises:
+        CacheModeCollisionError: The restore reaches a file whose object's bit collides.
+    """
+    at_path = source.members is None and path.parent.is_dir()
+    if not at_path:
+        failed = _write_failure(path)
+        if failed is not None:
+            return failed
+    try:
+        problem = cache.link_checkout_problem(path, source.hash, source.members, cache_dir)
+    except OSError as e:
+        _warn_failed(path, e)
+        return Check(Outcome.FAILED, set())
+    if isinstance(problem, str):
+        return Check(Outcome.ABSENT, set())
+    if problem is not None:
+        raise problem
+    if at_path:
+        failed = _write_failure(path)
+        if failed is not None:
+            return failed
+    return Check(Outcome.RESTORED, _created_inside(source.members))
 
 
 def _check_refusing(

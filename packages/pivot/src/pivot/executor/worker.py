@@ -560,6 +560,32 @@ def _track_stage_imports(covered: frozenset[str]) -> Generator[_StageImports]:
             _uninstall_import_hooks()
 
 
+def _used_modules(
+    stage_info: WorkerStageInfo, manifest: dict[str, str], project_root: pathlib.Path
+) -> tuple[dict[str, str], set[str]]:
+    if stage_info["no_fingerprint"]:
+        files = set(stage_info["declared_code_files"])
+        # The body contributes only file hashes; code and owner entries belong to loaders.
+        # check_stage uses manifest_entries to parse their dependency/output prefixes.
+        loaders = {
+            key: value
+            for key, value in manifest.items()
+            if key.startswith(("dep:", "out:", "owner:"))
+        }
+        skip.mark_unreadable_source(loaders, loaded_source.modules_without_one_run(files))
+        return loaders, loaded_source.modules_from_files(files)
+    used = set[str]()
+    stage_func = inspect.unwrap(stage_info["func"])
+    stage_file = inspect.getsourcefile(stage_func)
+    if (
+        loaded_source.coordinator_record(stage_func.__module__) is not None
+        or isinstance(stage_file, str)
+        and pathlib.Path(stage_file).resolve().is_relative_to(project_root)
+    ):
+        used.add(stage_func.__module__)
+    return manifest, used
+
+
 def _untrusted_modules(
     stage_info: WorkerStageInfo,
     fingerprint_manifest: dict[str, str],
@@ -571,8 +597,8 @@ def _untrusted_modules(
 
     What it used: the modules its manifest hashes (its output keys `output_keys` place its
     outputs' loader entries), the module that defines the stage, and the modules it imported
-    while it ran. A `@no_fingerprint` stage's code is its declared files, so for it the modules
-    loaded from those files count instead of its imports.
+    while it ran. A `@no_fingerprint` stage's body uses only its declared files instead of
+    its imports; its normal loader walks still contribute modules to this trust check.
 
     A worker first judges every user module it loaded that no recorder saw compile, as discovery
     does (`loaded_source.record_unseen_modules`): a module a stage's module loaded with a loader
@@ -582,25 +608,8 @@ def _untrusted_modules(
     loaded_source.record_user_modules()
     if loaded_source.is_worker():
         loaded_source.record_unseen_modules()
-    used = set[str]()
-    manifest = fingerprint_manifest
-    if stage_info["no_fingerprint"]:
-        files = set[str]()
-        for key in fingerprint_manifest:
-            if not key.startswith("file:"):
-                continue
-            files.add(os.path.realpath(project_root / key.removeprefix("file:")))
-        used.update(loaded_source.modules_from_files(files))
-        manifest = {}
-    else:
-        stage_func = inspect.unwrap(stage_info["func"])
-        stage_file = inspect.getsourcefile(stage_func)
-        if (
-            loaded_source.coordinator_record(stage_func.__module__) is not None
-            or isinstance(stage_file, str)
-            and pathlib.Path(stage_file).resolve().is_relative_to(project_root)
-        ):
-            used.add(stage_func.__module__)
+    manifest, used = _used_modules(stage_info, fingerprint_manifest, project_root)
+    if not stage_info["no_fingerprint"]:
         used.update(stage_imports.imported)
         used.update(stage_imports.new_outside_window)
         used.update(stage_imports.added_in_window)
@@ -941,11 +950,12 @@ class WorkerStageInfo(TypedDict):
     incremental_inputs: dict[str, types.ArtifactIdentity]
     # The fingerprint downgraded a refusal to a warning: the run cache is neither read nor written.
     unsafe_fingerprint: bool
-    # The stage is `@no_fingerprint`: its declared files are its code, so imports are not checked.
+    # The stage is `@no_fingerprint`: its declared files are its code, so the imports its body
+    # makes get no coverage check; the source-trust check still reads its declared files and its
+    # loaders' code and `owner:` entries (`_used_modules`).
     no_fingerprint: bool
-    # `loaded_source.token()` of the user code the coordinator loaded when it sent the stage. The
-    # worker got those digests once, when it started (`core._init_worker`); `loaded_sources`
-    # carries them again only when the coordinator loaded code after that.
+    # Original absolute spellings, preserving links and `..`; AST stages declare no code files.
+    declared_code_files: tuple[str, ...]
     loaded_sources_token: str
     loaded_sources: NotRequired[dict[str, str]]
     # The submodules the stage reads through their packages (`RegistryStageInfo.read_submodules`)
@@ -1145,7 +1155,7 @@ def _execute_stage(
         instance_of = stage_info["instance_of"] if "instance_of" in stage_info else None
 
         production_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_info["state_dir"]))
-        current_fingerprint = stage_info["fingerprint"]
+        current_fingerprint = _effective_source_fingerprint(stage_info, stage_info["fingerprint"])
         stage_outs = stage_info["outs"]
 
         params_instance = stage_info["params"]
@@ -1211,7 +1221,7 @@ def _execute_stage(
                         out_paths = [types.identity_key(out.identity) for out in stage_outs]
                         if can_skip_via_generation(
                             stage_name=stage_name,
-                            fingerprint=stage_info["fingerprint"],
+                            fingerprint=current_fingerprint,
                             deps=stage_info["deps"],
                             outs_paths=out_paths,
                             current_params=current_params,
@@ -1484,7 +1494,8 @@ def _execute_stage(
                 read_hashes = recorded.hashes()
                 fetched = recorded.fetched()
                 # A @no_fingerprint stage declares its code as files (`code_deps`); that
-                # declaration is its contract, so its imports are not checked.
+                # declaration is its contract, so its body's imports get no coverage check.
+                # `_untrusted_modules` below still checks its declared files' and loaders' source.
                 uncovered = (
                     set[str]() if stage_info["no_fingerprint"] else stage_imports.uncovered()
                 )
@@ -1525,10 +1536,8 @@ def _execute_stage(
                         edited_modules,
                         commit_note,
                     )
-                    lock_manifest = {
-                        **lock_manifest,
-                        f"{skip.EDITED_SOURCE_KEY_PREFIX}{edited_modules}": "",
-                    }
+                    lock_manifest = dict(lock_manifest)
+                    skip.mark_edited_source(lock_manifest, edited)
                 if unreadable:
                     unreadable_modules = ", ".join(unreadable)
                     logger.warning(
@@ -1541,10 +1550,8 @@ def _execute_stage(
                         unreadable_modules,
                         commit_note,
                     )
-                    lock_manifest = {
-                        **lock_manifest,
-                        f"{skip.UNREADABLE_SOURCE_KEY_PREFIX}{unreadable_modules}": "",
-                    }
+                    lock_manifest = dict(lock_manifest)
+                    skip.mark_unreadable_source(lock_manifest, unreadable)
                 output_hashes = dict[str, HashInfo]()
                 if no_commit:
                     read = list[tuple[pathlib.Path, os.stat_result, str]]()
@@ -2039,6 +2046,28 @@ def restore_outputs_to_hashes(
             to_restore=to_restore,
         )
     return available
+
+
+def _effective_source_fingerprint(
+    stage_info: WorkerStageInfo, manifest: dict[str, str]
+) -> dict[str, str]:
+    outputs = {types.identity_key(out.identity) for out in stage_info["outs"]}
+    checked_manifest, used = _used_modules(stage_info, manifest, stage_info["project_root"])
+    edited, unreadable = loaded_source.check_stage(
+        checked_manifest,
+        outputs,
+        used,
+        stage_info["loaded_sources_token"],
+        stage_info["loaded_sources"] if "loaded_sources" in stage_info else None,
+    )
+    if not edited and not unreadable:
+        return manifest
+    effective = dict(manifest)
+    if edited:
+        skip.mark_edited_source(effective, edited)
+    if unreadable:
+        skip.mark_unreadable_source(effective, unreadable)
+    return effective
 
 
 def _check_skip_or_run(
@@ -3497,6 +3526,8 @@ def can_skip_via_generation(
     is left to the lock comparison, which names them, as is a lock that records a single file
     with no executable bit (``skip.records_no_executable_bits``). Each file dependency's owner
     execute bit, from the stat this takes, must be the one the lock records."""
+    if skip.rerun_mark_reason(fingerprint) is not None:
+        return False
     if lock_data["code_manifest"] != fingerprint:
         return False
     if not skip.params_equal(lock_data["params"], current_params):
@@ -3856,12 +3887,12 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
 
     Whether it may take a row: not with ``force``, a metric output
     (``run_history.run_cache_restores``), an
-    incremental output, an unsafe fingerprint, or a lock with a rerun mark
-    (``skip.rerun_mark_reason``). Which row: the local run cache's at the first 16 characters of
-    its run key (``_run_cache_row``, in ``state_db``, None for none); else, when no lock matches
-    (``skip.check_stage``: a matching lock whose outputs merely cannot be restored reads no
-    remote row), the remote's, read by ``read_remote`` at the 64-hex run key into the cache's
-    object root, filed with the run id
+    incremental output, an unsafe fingerprint, an untrusted current fingerprint or a lock with a
+    rerun mark (``skip.rerun_mark_reason``). Which row: the local run cache's at the first 16
+    characters of its run key (``_run_cache_row``, in ``state_db``, None for none); else, when no
+    lock matches (``skip.check_stage``: a matching lock whose outputs merely cannot be restored
+    reads no remote row), the remote's, read by ``read_remote`` at the 64-hex run key into the
+    cache's object root, filed with the run id
     ``run_history.REMOTE_RUN_ID``. A missing callback or a callback that returns None takes no
     remote row. A local row is never passed over for the remote's. What it restores, inside
     ``unit`` (the worker's naming unit), where the local row is read again (a row a prune
@@ -3883,6 +3914,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         or stage.incremental
         or stage.unsafe_fingerprint
         or not run_history.run_cache_restores(stage.outs)
+        or skip.rerun_mark_reason(stage.code_manifest, current=True) is not None
         or (
             lock_data is not None and skip.rerun_mark_reason(lock_data["code_manifest"]) is not None
         )

@@ -24,12 +24,19 @@ import then imports; and the AD2 hand-off shapes (`threading.Timer`, an asyncio 
 `concurrent.futures.wait`, a daemon thread that outlives the stage).
 """
 
+import json
+import os
 import pathlib
 import subprocess
+import sys
+from typing import cast
 
 import pytest
 import yaml
 from tests import helpers
+from tests.fingerprint import source_races
+
+from pivot import skip
 
 _LINES = "Local Set Default Proof Using\nSet Default Proof Using\nLemma a\n"
 
@@ -503,6 +510,7 @@ def test_thread_a_covered_import_hands_work_to_is_covered(
     project = _handoff_project(tmp_path, shape)
 
     first = _ok(helpers.run_pivot(project, home, "repro"))
+    _assert_plugin_is_readable_in_first_lock(project)
     again = helpers.run_pivot(project, home, "repro", "--json")
     _ok(again)
     lib = project / "helpers" / "lib.py"
@@ -595,3 +603,135 @@ def test_module_the_stage_loads_by_hand_stays_counted_when_a_covered_import_then
     assert "does not cover: late." in first, first
     assert '"stage": "t/count", "status": "ran"' in again.stdout, again.stdout
     assert _value(project) == 104
+
+
+def _manifest(project: pathlib.Path) -> dict[str, str]:
+    document = yaml.safe_load((project / ".pivot" / "stages" / "t" / "count.lock").read_text())
+    return document["code_manifest"]
+
+
+def _assert_plugin_is_readable_in_first_lock(project: pathlib.Path) -> None:
+    manifest = _manifest(project)
+    assert "plugin" not in skip.unreadable_source_modules(manifest), manifest
+
+
+def _race_project(
+    tmp_path: pathlib.Path, order: str, caller: str
+) -> tuple[pathlib.Path, dict[str, str | None]]:
+    project = _handoff_project(tmp_path, "straddle-dunder-work")
+    (project / "plugin.py").write_bytes(source_races.SOURCE)
+    (project / "helpers" / "lib.py").write_text(
+        "import _pivot_source_race\n\n_pivot_source_race.launch_cli_import()\n\nVALUE = 1\n"
+    )
+    (project / "pipeline.py").write_text(_HANDOFF_PIPELINE.format(wait=""))
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        source_races.load_runtime(pathlib.Path(source_races.__file__))
+        + f"_module.install_cli({str(project)!r}, {order!r}, {caller!r})\n"
+    )
+    environment: dict[str, str | None] = {
+        "PYTHONPATH": os.pathsep.join([str(startup), *sys.path]),
+        "SOURCE_RACE_COORDINATOR": None,
+    }
+    return project, environment
+
+
+def _check_race_cli(tmp_path: pathlib.Path, order: str, caller: str) -> dict[str, object]:
+    project, environment = _race_project(tmp_path, order, caller)
+    home = tmp_path / "home"
+    first = _ok(helpers.run_pivot(project, home, "repro", extra_env=environment))
+    _assert_plugin_is_readable_in_first_lock(project)
+    first_manifest = _manifest(project)
+    assert "plugin" not in skip.edited_source_modules(first_manifest), first_manifest
+    reports = [json.loads(path.read_text()) for path in project.glob("source-race-*.json")]
+    assert len(reports) == 1, reports
+    (report,) = reports
+    assert report["record"] == source_races.text(project / "plugin.py", source_races.SOURCE)
+    assert report["unseen"] is False
+    assert report["check"] == [[], []]
+    assert _value(project) == 4
+    again = helpers.run_pivot(project, home, "repro", "--json", extra_env=environment)
+    _ok(again)
+    assert '"stage": "t/count", "status": "cached"' in again.stdout, again.stdout
+    lib = project / "helpers" / "lib.py"
+    lib.write_text(lib.read_text().replace("VALUE = 1\n", "VALUE = 100\n"))
+    edited = _ok(helpers.run_pivot(project, home, "repro", extra_env=environment))
+    assert _value(project) == 103
+    assert "does not cover" not in first, first
+    assert "does not cover" not in edited, edited
+    _assert_plugin_is_readable_in_first_lock(project)
+    return report
+
+
+@pytest.mark.parametrize("order", ("O1", "O2", "O3", "O4"))
+def test_discovery_source_scan_respects_recorder_order(tmp_path: pathlib.Path, order: str) -> None:
+    _check_race_cli(tmp_path, order, "discovery")
+
+
+def test_discovery_source_scan_defers_pending_pivot_source(tmp_path: pathlib.Path) -> None:
+    report = _check_race_cli(tmp_path, "O5", "discovery")
+    assert "plugin" not in cast("dict[str, str]", report["before"])
+    assert report["pending_check"] == [[], []]
+
+
+@pytest.mark.parametrize("order", ("O1", "O2", "O3", "O4"))
+def test_post_stage_source_scan_respects_recorder_order(tmp_path: pathlib.Path, order: str) -> None:
+    _check_race_cli(tmp_path, order, "post-stage")
+
+
+def test_a_pre_record_covered_import_caches_without_an_unreadable_mark(
+    tmp_path: pathlib.Path,
+) -> None:
+    report = _check_race_cli(tmp_path, "O5", "post-stage")
+    assert "plugin" not in cast("dict[str, str]", report["before"])
+    assert report["pending_check"] == [[], []]
+
+
+def _run_pending_difference(
+    tmp_path: pathlib.Path, *, unreadable: bool
+) -> tuple[dict[str, str], str]:
+    project = _handoff_project(tmp_path, "straddle-dunder-work")
+    (project / "plugin.py").write_bytes(source_races.SOURCE)
+    (project / "helpers" / "lib.py").write_text(
+        "import _pivot_source_race\n\nVALUE = _pivot_source_race.different_source_value()\n"
+    )
+    (project / "pipeline.py").write_text(_HANDOFF_PIPELINE.format(wait=""))
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        source_races.load_runtime(pathlib.Path(source_races.__file__))
+        + f"_module.install_difference({str(project)!r}, {unreadable!r})\n"
+    )
+    environment: dict[str, str | None] = {
+        "PYTHONPATH": os.pathsep.join([str(startup), *sys.path]),
+        "SOURCE_RACE_COORDINATOR": None,
+    }
+    home = tmp_path / "home"
+    _ok(helpers.run_pivot(project, home, "repro", extra_env=environment))
+    first = _manifest(project)
+    assert _value(project) == 203, "the worker must execute the changed source, not coordinator A"
+    again = helpers.run_pivot(project, home, "repro", "--json", extra_env=environment)
+    _ok(again)
+    assert '"stage": "t/count", "status": "ran"' in again.stdout, again.stdout
+    assert _value(project) == 203
+    third = helpers.run_pivot(project, home, "repro", "--json", extra_env=environment)
+    _ok(third)
+    return first, third.stdout
+
+
+def test_pending_source_does_not_hide_a_coordinator_worker_code_difference(
+    tmp_path: pathlib.Path,
+) -> None:
+    first, third = _run_pending_difference(tmp_path, unreadable=False)
+    assert "plugin" in skip.edited_source_modules(first), first
+    assert "plugin" not in skip.unreadable_source_modules(first), first
+    assert '"stage": "t/count", "status": "cached"' in third, third
+
+
+def test_pending_source_does_not_hide_an_unreadable_coordinator_record(
+    tmp_path: pathlib.Path,
+) -> None:
+    first, third = _run_pending_difference(tmp_path, unreadable=True)
+    assert "plugin" in skip.unreadable_source_modules(first), first
+    assert '"stage": "t/count", "status": "ran"' in third, third

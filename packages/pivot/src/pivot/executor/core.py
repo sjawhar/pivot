@@ -2087,6 +2087,10 @@ def prepare_worker_info(
 
     # The fingerprint is computed first: it sets `unsafe_fingerprint` and `read_submodules`.
     stage_fingerprint = pipeline.ensure_fingerprint(stage_info["name"])
+    sources_token, sources = loaded_source.stage_records(
+        stage_fingerprint,
+        stage_info["source_evidence"].records if "source_evidence" in stage_info else None,
+    )
     info = worker.WorkerStageInfo(
         func=stage_info["func"],
         fingerprint=stage_fingerprint,
@@ -2108,12 +2112,26 @@ def prepare_worker_info(
         collection_params=stage_info["collection_params"],
         unsafe_fingerprint=stage_info["unsafe_fingerprint"],
         no_fingerprint=stage_info["no_fingerprint"],
-        loaded_sources_token=loaded_source.token(),
+        declared_code_files=(
+            tuple(
+                str(code_file.spelled.absolute())
+                for code_file in registry.code_files(
+                    stage_info["func"],
+                    stage_info["code_deps"],
+                    project_root,
+                    stage_info["name"],
+                )
+            )
+            if stage_info["no_fingerprint"]
+            else ()
+        ),
+        loaded_sources_token=sources_token,
         remote_run_cache=remote_run_cache,
     )
-    # The workers started with other digests: the coordinator loaded user code since then.
-    if (digests := loaded_source.digests_for_stage()) is not None:
-        info["loaded_sources"] = digests
+    # Carry the stage's projected records when their token differs from the initializer's token
+    # (`loaded_source.stage_records`).
+    if sources is not None:
+        info["loaded_sources"] = sources
     if "instance_of" in stage_info:
         info["instance_of"] = stage_info["instance_of"]
     # The submodules the stage reads through their packages (`read_submodules`), sent with the
@@ -2155,9 +2173,9 @@ def _sent_submodules(
     for name in names:
         package, _, attribute = name.rpartition(".")
         parent = sys.modules.get(package)
-        if not isinstance(parent, _stdlib_types.ModuleType):
+        if not issubclass(type(parent), _stdlib_types.ModuleType):
             continue
-        module = fingerprint.bound_submodule(parent, attribute)
+        module = fingerprint.bound_submodule(cast("_stdlib_types.ModuleType", parent), attribute)
         if module is None:
             continue
         if not loaded_source.pickled_by_value(name, by_value):
@@ -2358,9 +2376,12 @@ class MissingTrackedFiles(NamedTuple):
     the path (a socket, a FIFO or a device, or a symlink to one), the local cache holds every
     object its restore links and this user can read each one as the restore reads it, the
     restore can write the path (the nearest existing directory above it is one this user can
-    write in and search), and a tracked directory's listing is available (neither a committed
+    write in and search), a tracked directory's listing is available (neither a committed
     listing that is stale, empty or unreadable with no cached copy, nor a cached copy this user
-    cannot read). Empty without ``checkout_missing``."""
+    cannot read), and, with no COPY among the checkout modes, the restore links no file to a
+    cache object whose owner execute bit is not the one its record holds (where it would,
+    ``find_missing_tracked_files`` raises ``CacheModeCollisionError``). Empty without
+    ``checkout_missing``."""
     restored: dict[str, set[tuple[str, ...]]]
     """Each path of ``restorable``, with every path its restore creates inside it, as the parts
     of that path relative to it (``tracked_restore.Check.created``): for a directory, each file
@@ -2384,10 +2405,12 @@ def find_missing_tracked_files(
     ``track.discover_pvt_files``, which never writes the memo. It restores nothing, registers in
     no cache and writes no state database or workspace file; it predicts whether the run's
     registration refuses links into the cache (``naming.register_refuses_links``). With
-    ``checkout_missing`` it raises where the pre-flight raises: the refusal of a control path,
+    ``checkout_missing`` it raises where the pre-flight raises: the refusal of a control path;
     ``CorruptListingError`` for a missing directory whose listing is corrupt but not
-    unavailable, and, from a cache that refuses links with no COPY among the checkout modes, the
-    refusal to link where the restore reaches a link (``tracked_restore.check_tracked``).
+    unavailable; and, with no COPY among the checkout modes, the refusal to link where the
+    restore reaches a link from a cache that refuses links, and ``CacheModeCollisionError``
+    where it would link a file to a cache object whose owner execute bit is not the one its
+    record holds (``tracked_restore.check_tracked``).
     ``skip`` is as for ``verify_tracked_files``.
     """
     tracked_files = track.discover_pvt_files(project_root, skip=skip)

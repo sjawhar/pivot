@@ -1,11 +1,13 @@
 import ast
 import atexit
+import builtins
 import collections
 import contextlib
 import contextvars
 import dataclasses
 import datetime
 import decimal
+import dis
 import enum
 import fractions
 import functools
@@ -39,7 +41,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, Self, TypedDict, cast
 
 import xxhash
 
@@ -52,11 +54,14 @@ from pivot import (
     loaded_source,
     loaders,
     metrics,
+    skip,
+    source_provenance,
 )
 
 if TYPE_CHECKING:
     import pydantic.json_schema
 
+    from pivot import source_types
     from pivot.storage.state import StateDB
 
 _logger = logging.getLogger(__name__)
@@ -128,9 +133,20 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # which version 43 recorded by the package's name alone, records each submodule read so
 # (`submodule:<name>` entries, which a lock leaves out), and records which submodules each such
 # package holds (`us`), which a hit re-reads.
-_CACHE_SCHEMA_VERSION = 45
+# Version 47 (version 46 was never released) validates the actual provenance of a stage's code,
+# and a cached manifest records the stage's source projection (`p`) and source contributions
+# (`w`), and one read of each walked function's defaults (`ds`: their names that are exact
+# `str`s and the count of all of them, none included), which a hit lists again, so an entry
+# written before a function gained or lost a default misses, also inside one
+# `fingerprint_pass()`. The version keys each cached AST hash too, so each is computed once more.
+_CACHE_SCHEMA_VERSION = 47
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
+# The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
+# as `equals_literal` runs no code of such a value; an instance of a subclass, by identity.
+_EXACT_SCALAR_TYPE_IDS = frozenset(map(id, _SCALAR_TYPES))
+# Source-witness leaves also include complex, Decimal and bytes, unlike JSON-form scalars.
+_SOURCE_FREE_SCALAR_TYPE_IDS = frozenset(map(id, (*_SCALAR_TYPES, complex, decimal.Decimal)))
 
 # Type alias for AST hash cache entry tuple.
 # Format: (rel_path, source_digest, qualname, py_version, schema_version, hash_hex)
@@ -200,19 +216,18 @@ _PIVOT_PACKAGE_DIRS = (pathlib.Path(__file__).resolve().parent, *_pivot_tui_dirs
 # loop and for a `commit` request in a worker thread, waiting only for the startup snapshot and a
 # reload (`Engine.wait_for_fingerprints`), so either can run while a run's skip check, or the
 # other request, fingerprints on another thread, and both use these caches at once.
-_hash_function_ast_cache: weakref.WeakKeyDictionary[Callable[..., Any], str] = (
-    weakref.WeakKeyDictionary()
-)
+_hash_function_ast_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[str]]" = weakref.WeakKeyDictionary()
 
 # Cache for getclosurevars results. This is expensive (~0.5ms per call) and the same
 # function may be visited multiple times during recursive fingerprinting.
-_getclosurevars_cache: weakref.WeakKeyDictionary[Callable[..., Any], inspect.ClosureVars] = (
-    weakref.WeakKeyDictionary()
-)
+_getclosurevars_cache: "weakref.WeakKeyDictionary[Callable[..., Any], loaded_source.CacheEntry[inspect.ClosureVars]]" = weakref.WeakKeyDictionary()
 
 # Cache for is_user_code results. Called 10K+ times for 125 stages, mostly for the same
 # objects. Path resolution is expensive (~0.05ms per call).
 _is_user_code_cache: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
+
+# suppress keeps no per-entry state, so sharing one instance is reentrant.
+_SUPPRESS_TYPE_ERROR = contextlib.suppress(TypeError)
 
 # Cache for get_type_hints results. Called ~10x per stage during fingerprinting.
 _get_type_hints_cache: weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]] = (
@@ -248,6 +263,429 @@ _pending_manifest_writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
 _active_source_map: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "_active_source_map", default=None
 )
+
+type CodeContributions = dict[str, dict[str | None, set[str]]]
+
+
+def _merge_contributions(
+    target: CodeContributions, source: CodeContributions, prefix: str = ""
+) -> None:
+    for key, owners in source.items():
+        destination = target.setdefault(f"{prefix}{key}", {})
+        for owner, hashes in owners.items():
+            destination.setdefault(owner, set[str]()).update(hashes)
+
+
+def _serialized_contributions(contributions: CodeContributions) -> list[list[Any]]:
+    return [
+        [key, owner, sorted(hashes)]
+        for key, owners in sorted(contributions.items())
+        for owner, hashes in sorted(owners.items(), key=lambda pair: json.dumps(pair[0]))
+    ]
+
+
+def _decoded_contributions(raw: object) -> CodeContributions | None:
+    if not isinstance(raw, list):
+        return None
+    result = dict[str, dict[str | None, set[str]]]()
+    for item in cast("list[object]", raw):
+        if not isinstance(item, list):
+            return None
+        fields = cast("list[object]", item)
+        if len(fields) != 3:
+            return None
+        key, owner, listed = fields
+        if type(key) is not str or (owner is not None and type(owner) is not str):
+            return None
+        if not isinstance(listed, list):
+            return None
+        hashes = cast("list[object]", listed)
+        if not hashes or any(type(value) is not str or not value for value in hashes):
+            return None
+        result.setdefault(key, {}).setdefault(owner, set[str]()).update(cast("list[str]", hashes))
+    return result
+
+
+def render_code_owners(
+    manifest: dict[str, str], contributions: CodeContributions, outputs: Collection[str] = ()
+) -> None:
+    """Render flattened code contributions once, after all stage/loader composition."""
+    for key, owners in contributions.items():
+        distinct = set[str]().union(*owners.values())
+        ordinary = _loader_entry(key, outputs) or key
+        label = ordinary.partition(":")[2].partition(":")[0]
+        for owner, hashes in owners.items():
+            if len(distinct) == 1 and (owner is None or label.startswith(f"{owner}.")):
+                continue
+            owner_key = "owner:" + json.dumps([owner, key], separators=(",", ":"))
+            manifest[owner_key] = (
+                next(iter(hashes))
+                if len(hashes) == 1
+                else xxhash.xxh64(
+                    json.dumps(sorted(hashes), separators=(",", ":")).encode()
+                ).hexdigest()
+            )
+
+
+@dataclasses.dataclass(slots=True, frozen=True, eq=False)
+class _ExpectedDefaults:
+    """Defaults an attempt read from one function, checked by value or identity, and the names of
+    all of them (`_defaults_hold`).
+
+    The function is held weakly; `expected` maps each parameter to (comparison object, by identity).
+    Exact builtin scalars compare by value. So does an independent source-literal snapshot, never
+    the live container that can change in place. Every other default is the actual object the
+    computation read, held strongly to prevent identity reuse after reassignment. It may be or
+    contain code, which then stays alive while the memo retains it. `names` holds the name of each
+    default the function had when the attempt listed them (`_expect_default_names`), empty for none,
+    so a default added or removed is seen. Only that listing creates an entry
+    (`_record_default_names`).
+    """
+
+    owner: weakref.ref[types.FunctionType]
+    expected: dict[str, tuple[object, bool]]
+    names: frozenset[str]
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        # Copied registries call the same functions; their identity witnesses must keep the same
+        # default objects, not deep-copy them.
+        return self
+
+
+@dataclasses.dataclass(slots=True, eq=False)
+class SourceEvidence:
+    """The source evidence of one attempt (`source_evidence`). The attempt fills its dicts in place
+    and sets `invalid` once a stale child or a conflicting same-subject observation makes it
+    unusable. It also keeps what a memo of its result needs of each default argument it read, and
+    of the names of each function's defaults it listed (`reusable`), which never makes the attempt
+    itself unusable."""
+
+    revision: "source_types.Identity"
+    records: "dict[str, source_provenance.SourceWitness]"
+    checks: "dict[int, source_provenance.SourceCheck]"
+    contributions: CodeContributions
+    files: dict[str, str | None]
+    sources: dict[str, str]
+    invalid: bool = False
+    # By the id of the plain function that holds the defaults (`_expect_default`,
+    # `_expect_default_names`).
+    defaults: dict[int, _ExpectedDefaults] = dataclasses.field(
+        default_factory=dict[int, _ExpectedDefaults]
+    )
+    # The attempt read a default that nothing a memo holds can witness: one under a name that is
+    # not an exact `str`, of an owner that is not a plain function, that died or whose default
+    # names it had not recorded (a refused listing records none), or as two values; or it listed a
+    # function's defaults from a container that is not exact, or as two sets.
+    unwitnessed_defaults: bool = False
+
+    def current(self) -> bool:
+        # Old subjects can stay alive after their module bindings change on reexecution.
+        return (
+            not self.invalid
+            and loaded_source.source_revision() is self.revision
+            and loaded_source.checks_current(self.checks)
+            and all(
+                loaded_source.file_record(path) == digest for path, digest in self.files.items()
+            )
+            and loaded_source.source_revision() is self.revision
+        )
+
+    def reusable(self) -> bool:
+        """Whether a memo of the attempt's result may be returned again: each function whose
+        defaults it listed still has defaults of exactly those names, each default it read still
+        matches by value or identity (`_defaults_hold`), and its source is `current`.
+        `until_current` asks only `current`, so a default that cannot be witnessed prevents memo
+        reuse, not the computation that read it from returning."""
+        return (
+            not self.unwitnessed_defaults
+            and all(map(_defaults_hold, self.defaults.values()))
+            and self.current()
+        )
+
+
+# The evidence of the innermost active attempt (`source_evidence`), None outside every attempt.
+# `_active_source_map` stays separate: its node-local lifetime differs from the attempt's.
+_active_evidence: contextvars.ContextVar[SourceEvidence | None] = contextvars.ContextVar(
+    "fingerprint_active_evidence", default=None
+)
+_retrying: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fingerprint_retrying", default=False
+)
+
+
+def _invalidate_source_evidence() -> None:
+    if (evidence := _active_evidence.get()) is not None:
+        evidence.invalid = True
+
+
+def _active_evidence_invalid() -> bool:
+    """Whether the active attempt is invalid; False outside every attempt."""
+    return (evidence := _active_evidence.get()) is not None and evidence.invalid
+
+
+def _checks_match(
+    first: "source_provenance.SourceCheck", second: "source_provenance.SourceCheck"
+) -> bool:
+    """Compare two source checks by subject and code identity without invoking user `__eq__`."""
+    subject = first.subject()
+    if subject is None or subject is not second.subject():
+        return False
+    if first.code is None and second.code is None:
+        code_matches = True
+    elif first.code is None or second.code is None:
+        code_matches = False
+    else:
+        code = first.code()
+        code_matches = code is not None and code is second.code()
+    return (
+        code_matches and first.namespace_id == second.namespace_id and first.token == second.token
+    )
+
+
+def _record_check(evidence: SourceEvidence, check: "source_provenance.SourceCheck") -> None:
+    subject = check.subject()
+    if subject is None:
+        evidence.invalid = True
+        return
+    identity = id(subject)
+    previous = evidence.checks.get(identity)
+    if previous is None:
+        evidence.checks[identity] = check
+    elif not _checks_match(previous, check):
+        evidence.invalid = True
+
+
+def _record_file(evidence: SourceEvidence, path: str, digest: str | None) -> None:
+    if path not in evidence.files:
+        evidence.files[path] = digest
+    elif evidence.files[path] != digest:
+        evidence.invalid = True
+
+
+def _expect_default(
+    owner: object, parameter: str, expected: object, *, literal: bool = False
+) -> None:
+    """Record the default the attempt read, or its independent literal snapshot when equal.
+
+    Exact builtin scalars and literal snapshots compare by value; every other default compares
+    by identity. A parameter name must be an exact `str` before it is retained or used as a key.
+    A subclass can run user code even when compared with an exact `str`.
+    """
+    evidence = _active_evidence.get()
+    if evidence is None:
+        return
+    function = owner.__func__ if type(owner) is types.MethodType else owner
+    if type(parameter) is not str or type(function) is not types.FunctionType:
+        evidence.unwitnessed_defaults = True
+        return
+    identity = not literal and id(type(expected)) not in _EXACT_SCALAR_TYPE_IDS
+    _record_default(evidence, function, parameter, expected, identity)
+
+
+def _record_default(
+    evidence: SourceEvidence,
+    owner: types.FunctionType,
+    parameter: str,
+    expected: object,
+    identity: bool,
+) -> None:
+    held = evidence.defaults.get(id(owner))
+    if held is None or held.owner() is not owner:
+        # Its default names were never recorded (only `_record_default_names` creates an entry,
+        # and a refused listing records none), or the entry is a dead function's whose id was
+        # reused within the attempt.
+        evidence.unwitnessed_defaults = True
+        return
+    previous = held.expected.get(parameter)
+    if previous is None:
+        held.expected[parameter] = (expected, identity)
+        return
+    previous_expected, previous_identity = previous
+    if previous_identity != identity or not (
+        expected is previous_expected if identity else equals_literal(expected, previous_expected)
+    ):
+        # The attempt read one default as two values: no single expectation describes it.
+        evidence.unwitnessed_defaults = True
+
+
+def _expect_default_names(owner: object, defaults: list[tuple[str, Any]] | None) -> None:
+    """Record the names of all the defaults of `owner`, which `_function_defaults` listed as
+    `defaults`: the empty set for none, so a memo also sees a first default added
+    (`_defaults_hold`). Where no memo can witness them, record that instead: they were not listed
+    (None), `owner` is not a plain function or a method of one, or a defaults container or a name
+    is not exact. Only exact `str` names are hashed or retained."""
+    evidence = _active_evidence.get()
+    if evidence is None:
+        return
+    function = owner.__func__ if type(owner) is types.MethodType else owner
+    if (
+        defaults is None
+        or type(function) is not types.FunctionType
+        or not _exact_defaults_containers(function)
+        or any(type(name) is not str for name, _ in defaults)
+    ):
+        evidence.unwitnessed_defaults = True
+        return
+    _record_default_names(evidence, function, frozenset(name for name, _ in defaults))
+
+
+def _record_default_names(
+    evidence: SourceEvidence, owner: types.FunctionType, names: frozenset[str]
+) -> None:
+    key = id(owner)
+    held = evidence.defaults.get(key)
+    if held is None:
+        evidence.defaults[key] = _ExpectedDefaults(weakref.ref(owner), {}, names)
+        return
+    if held.owner() is not owner:
+        # A dead function's id was reused within the attempt.
+        evidence.unwitnessed_defaults = True
+        return
+    if held.names != names:
+        # The attempt listed one function's defaults as two sets: no single set describes them.
+        evidence.unwitnessed_defaults = True
+
+
+def _exact_defaults_containers(function: types.FunctionType) -> bool:
+    """Whether `function`'s `__defaults__` and `__kwdefaults__` are each None or an exact `tuple`
+    and `dict`, so listing its defaults (`_function_defaults`) runs no code of a subclass."""
+    positional = function.__defaults__
+    if positional is not None and type(positional) is not tuple:
+        return False
+    keyword = function.__kwdefaults__
+    return keyword is None or type(keyword) is dict
+
+
+def _defaults_hold(expectation: _ExpectedDefaults) -> bool:
+    """Check one function's defaults without running code of their names, values or containers:
+    it still has defaults of exactly the names the attempt listed, and each default the attempt
+    read still matches.
+
+    Index the actual defaults once for this lookup, not once per expected parameter. Only exact
+    containers are enumerated, and only exact `str` names are hashed or compared.
+    """
+    owner = expectation.owner()
+    if owner is None or not _exact_defaults_containers(owner):
+        return False
+    try:
+        defaults = _function_defaults(owner)
+    except ValueError:
+        # A `__defaults__` longer than the positional parameters, which the listing cannot pair:
+        # the walk that computes again refuses it as it would have.
+        return False
+    if any(type(parameter) is not str for parameter, _ in defaults):
+        return False
+    actual = dict(defaults)
+    if actual.keys() != expectation.names:
+        return False
+    for parameter, (expected, identity) in expectation.expected.items():
+        if parameter not in actual:
+            return False
+        value = actual[parameter]
+        if not (value is expected if identity else equals_literal(value, expected)):
+            return False
+    return True
+
+
+@contextlib.contextmanager
+def source_evidence(*, merge: bool = True, prefix: str = "") -> Iterator[SourceEvidence]:
+    evidence = SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {})
+    evidence_token = _active_evidence.set(evidence)
+    sources_token = _active_source_map.set(
+        None if _active_source_map.get() is None else evidence.sources
+    )
+    try:
+        yield evidence
+    finally:
+        _active_evidence.reset(evidence_token)
+        _active_source_map.reset(sources_token)
+    if not merge:
+        return
+    # The enclosing until_current checks revision, all merged checks, files and invalid before
+    # returning or caching. Revision changes and merge conflicts invalidate its attempt now.
+    if (
+        not evidence.invalid
+        and loaded_source.source_revision() is evidence.revision
+        and (_active_evidence.get() is not None or evidence.current())
+    ):
+        _merge_evidence(evidence, prefix=prefix)
+        return
+    # A stale nested attempt still invalidates the enclosing retry owner's attempt.
+    _invalidate_source_evidence()
+
+
+def _merge_evidence(evidence: SourceEvidence, *, prefix: str = "") -> None:
+    if (outer := _active_evidence.get()) is not None:
+        for witness in evidence.records.values():
+            source_provenance.merge_witness(outer.records, witness)
+        for check in evidence.checks.values():
+            _record_check(outer, check)
+        _merge_contributions(outer.contributions, evidence.contributions, prefix)
+        for path, digest in evidence.files.items():
+            _record_file(outer, path, digest)
+        if evidence.unwitnessed_defaults:
+            outer.unwitnessed_defaults = True
+        for expectation in evidence.defaults.values():
+            owner = expectation.owner()
+            if owner is None:
+                outer.unwitnessed_defaults = True
+                continue
+            _record_default_names(outer, owner, expectation.names)
+            for parameter, (expected, identity) in expectation.expected.items():
+                _record_default(outer, owner, parameter, expected, identity)
+    if (sources := _active_source_map.get()) is not None:
+        for path, digest in evidence.sources.items():
+            _merge_source(sources, path, digest)
+
+
+def until_current[T](compute: Callable[[], T], *, prefix: str = "") -> tuple[T, SourceEvidence]:
+    # One retry owner prevents registry -> cached manifest -> walk from restarting each other.
+    if _retrying.get():
+        with source_evidence(prefix=prefix) as evidence:
+            return compute(), evidence
+    token = _retrying.set(True)
+    try:
+        while True:
+            with source_evidence(merge=False) as evidence:
+                result = compute()
+            if evidence.current():
+                _merge_evidence(evidence, prefix=prefix)
+                return result, evidence
+    finally:
+        _retrying.reset(token)
+
+
+def source_file_record(path: str) -> str | None:
+    """Read and retain the bulk file evidence used by a file-hash stage."""
+    digest = loaded_source.file_record(path)
+    if (evidence := _active_evidence.get()) is not None:
+        _record_file(evidence, path, digest)
+    return digest
+
+
+def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
+    previous = sources.get(path)
+    sources[path] = digest if previous is None or previous == digest else ""
+
+
+def _note_source(obj: object) -> "source_provenance.SourceObservation":
+    observation = loaded_source.observe_source(obj)
+    if (evidence := _active_evidence.get()) is not None:
+        if observation.check is not None:
+            _record_check(evidence, observation.check)
+        if observation.witness is not None:
+            source_provenance.merge_witness(evidence.records, observation.witness)
+    return observation
+
+
+def mark_source_trust(
+    manifest: dict[str, str], selection: "Mapping[str, source_provenance.SourceWitness]"
+) -> None:
+    """Merge the current projected unreadability into a stage's native manifest."""
+    skip.mark_unreadable_source(
+        manifest, source_provenance.unreadable_modules(loaded_source.snapshot(), selection)
+    )
+
 
 # Stage name used for error reporting during fingerprinting.
 _current_stage_name: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -318,6 +756,7 @@ class _Node:
     )
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    contributions: CodeContributions = dataclasses.field(default_factory=dict)
 
 
 @typing.final
@@ -335,11 +774,12 @@ class _Walk:
     walk keeps one.
     """
 
-    __slots__ = ("nodes", "pending")
+    __slots__ = ("nodes", "pending", "revision")
 
     def __init__(self) -> None:
         self.nodes = dict[tuple[int, _NodeKind], _Node]()
         self.pending = collections.deque[_Node]()
+        self.revision = loaded_source.source_revision()
 
     def node(self, obj: Any, kind: _NodeKind, key: str) -> _Node:
         """The node of `obj` as `kind`, made with `key` and put on the worklist when it is new."""
@@ -415,9 +855,11 @@ def _memoized[T](kind: str, obj: object, compute: Callable[[], T]) -> T:
     if memo is None:
         return compute()
     key = (kind, id(obj))
-    if key not in memo:
-        memo[key] = (obj, compute())
-    return cast("T", memo[key][1])
+    cached = memo.get(key)
+    if cached is None or not loaded_source.entry_current(cached[1], obj):
+        revision = loaded_source.source_revision()
+        memo[key] = (obj, loaded_source.cache_entry(obj, compute(), revision=revision))
+    return cast("T", memo[key][1].value)
 
 
 class FunctionIdentity(TypedDict):
@@ -611,34 +1053,44 @@ def _source_digest(file: str) -> str:
     if (loaded := loaded_source.digest(file)) is not None:
         return loaded
     memo = _pass_memo.get()
-    key = ("source", file)
+    revision = loaded_source.source_revision()
+    key = (f"source:{id(revision)}", file)
     if memo is not None and key in memo:
-        return cast("str", memo[key])
+        return cast("str", memo[key][1])
     with open(file, "rb") as source:
         digest = xxhash.xxh64(source.read()).hexdigest()
     linecache.cache.pop(file, None)
     if memo is not None:
-        memo[key] = digest
+        memo[key] = (revision, digest)
     return digest
 
 
-def _get_func_source_info(func: Callable[..., Any]) -> tuple[str, str] | None:
+def _get_func_source_info(
+    func: Callable[..., Any], *, observation: "source_provenance.SourceObservation | None" = None
+) -> tuple[str, str] | None:
     """Get (rel_path, content digest) for function source file.
 
     Returns None if source info unavailable (builtins, exec'd code, outside project).
     """
     try:
-        file = inspect.getsourcefile(func)
-        if file is None:
-            return None
-        path = pathlib.Path(file).resolve()
-        if not path.is_file():
-            return None  # exec'd code ("<string>") or a deleted file
+        witness = (_note_source(func) if observation is None else observation).witness
+        if witness is not None:
+            if witness.loaded.digest is None:
+                return None
+            file, digest = witness.loaded.path, witness.loaded.digest
+        else:
+            if _function_code(func) is not None:
+                return None
+            if _has_no_source(func):
+                return None
+            file = inspect.getsourcefile(func)
+            if file is None:
+                return None
+            digest = _source_digest(file)
         from pivot import project
 
-        project_root = project.get_project_root()
-        rel_path = str(path.relative_to(project_root))
-        return (rel_path, _source_digest(file))
+        rel_path = str(pathlib.Path(file).resolve().relative_to(project.get_project_root()))
+        return rel_path, digest
     except (TypeError, OSError, ValueError):
         # TypeError: builtins, exec'd
         # OSError: file unreadable
@@ -715,15 +1167,31 @@ def _record_project_modules(source_map: dict[str, str]) -> None:
     from pivot import project
 
     for rel_path, path in _project_module_files(project.get_project_root()):
-        if rel_path in source_map:
-            continue
+        # Import-time dependencies also validate the latest namespace-producing bytes. A
+        # retained A witness and current B in one file must remain a conflict in the cache.
         try:
-            source_map[rel_path] = _source_digest(str(path))
+            _merge_source(source_map, rel_path, _source_digest(str(path)))
         except OSError:
             continue
 
 
 def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
+    """Validate replay locally; a failed candidate cannot affect the uncached walk."""
+    with source_evidence(merge=False) as evidence:
+        result = _read_manifest_cache(stage_name, func)
+    if result is None:
+        return None
+    # The enclosing retry owner validates merged checks and files before returning or caching.
+    if _active_evidence.get() is not None:
+        if evidence.invalid or loaded_source.source_revision() is not evidence.revision:
+            return None
+    elif not evidence.current():
+        return None
+    _merge_evidence(evidence)
+    return result
+
+
+def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
     """Try to load a cached manifest; returns None on miss.
 
     A hit needs every recorded source file unchanged, every live value the walk read to
@@ -734,6 +1202,7 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     without changing any file the walk read.
     """
     db = _get_state_db()
+    _note_source(func)
     if db is None:
         return None
 
@@ -758,11 +1227,15 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     sources_raw: object = typed_data.get("s")
     reads_raw: object = typed_data.get("r")
     origins_raw: object = typed_data.get("o")
+    projection_raw: object = typed_data.get("p")
+    contributions = _decoded_contributions(typed_data.get("w"))
     if (
         not isinstance(manifest_raw, dict)
         or not isinstance(sources_raw, dict)
         or not isinstance(reads_raw, list)
         or not isinstance(origins_raw, dict)
+        or not isinstance(projection_raw, dict)
+        or contributions is None
     ):
         return None
 
@@ -781,7 +1254,7 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
 
     project_root = project.get_project_root()
     for rel_path, cached_digest in sources.items():
-        if not isinstance(cached_digest, str):
+        if not isinstance(cached_digest, str) or not cached_digest:
             return None  # Corrupted cache entry
         # Guard against path traversal from corrupted/malicious cache entries
         if rel_path.startswith("/") or ".." in pathlib.Path(rel_path).parts:
@@ -797,6 +1270,17 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
         return None
     if _by_name_origins(manifest) != origins_raw:
         return None
+    active = _active_evidence.get()
+    if (
+        active is None
+        or source_provenance.source_descriptions(loaded_source.snapshot(), active.records)
+        != projection_raw
+    ):
+        return None
+    if any(witness.loaded.digest is None for witness in active.records.values()):
+        return None
+    assert contributions is not None
+    _merge_contributions(active.contributions, contributions)
     return manifest
 
 
@@ -903,16 +1387,39 @@ def _value_token(value: Any) -> str:
     return kind.value
 
 
-def _default_token(value: Any) -> str:
-    """Like `_value_token`, for a default argument (see `_process_default_values`): a value it
-    records by its form (`_is_formed_default`) is named by that form."""
-    from pivot import compose
-
-    if _is_formed_default(value):
-        return f"default:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
-    if _is_artifact_handles(value, compose.ArtifactHandle):
+def _default_token(owner: Callable[..., Any], parameter: str, value: Any) -> str:
+    """Like `_value_token`, for the default `value` of `owner`'s `parameter`, by the kind the walk
+    gives it (`_classify_default`), which records what a memo checks the default against: a
+    default the walk records by its form is named by that form, so a cache hit tells a literal
+    default that changed from its unchanged literal and from its other changes."""
+    kind, _ = _classify_default(
+        owner, parameter, value, functools.partial(_default_expressions, owner), record=True
+    )
+    if kind is _DefaultKind.HANDLES:
         return "handles"
+    if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
+        return f"default:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     return _value_token(value)
+
+
+def _default_names_token(owner: Any) -> str:
+    """The token of a `ds` read: the sorted names of `owner`'s defaults that are exact `str`s and
+    the count of all of them, so a default added or removed changes it also beside a name that is
+    not (a `str` subclass `__kwdefaults__` holds as a key), which is never sorted or compared. The
+    defaults are listed once, as the walk lists them (`_process_default_values`) and as the `d:`
+    step reads them (`_read_step`), and recorded for a memo (`_expect_default_names`), which
+    leaves a defaults container or a name that is not exact unwitnessed. The token is `unlisted`
+    where they cannot be listed: `owner` is not a plain function or a method of one, or the
+    listing raised one of `_READ_ERRORS`, which `_read_step` catches too."""
+    function = owner.__func__ if type(owner) is types.MethodType else owner
+    defaults: list[tuple[str, Any]] | None = None
+    if type(function) is types.FunctionType:
+        with contextlib.suppress(*_READ_ERRORS):
+            defaults = _function_defaults(function)
+    _expect_default_names(function, defaults)
+    if defaults is None:
+        return "unlisted"
+    return json.dumps([sorted(name for name, _ in defaults if type(name) is str), len(defaults)])
 
 
 def _is_formed_default(value: Any) -> bool:
@@ -958,8 +1465,9 @@ def _type_of(value: Any) -> type[Any]:
 # body imports, `lc` the native settings of a C cache wrapper, `hc:INDEX` a class in type hints,
 # `fc:INDEX` a class in a model's field annotations, `lm:NAME` a loader class's `load`, `save` or
 # `empty`, `lr:REF` a member those reach, `cfg:NAME` a loader's config field, `sd:NAME` a model's
-# field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints` and
-# `schema` read the visited object itself.
+# field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints`,
+# `schema` and `ds`, a function's exact `str` default names and the count of all its defaults
+# (`_default_names_token`), read the visited object itself.
 #
 # Value steps, from a value to an object inside it (`_form`): `pf`, `pa:INDEX` and `pk:KEY` a
 # partial's parts, `i:INDEX` a list's, tuple's or deque's item, `s:RANK` a set's member by its
@@ -974,6 +1482,16 @@ def _type_of(value: Any) -> type[Any]:
 # `nf:INDEX` an item of an object array, `to` and `ta` a type alias's origin and arguments, and
 # `px` the mapping a `MappingProxyType` shows.
 _UNREAD = object()
+# What reading a step raises where nothing is there (`_read_step`, `_default_names_token`).
+_READ_ERRORS = (
+    AttributeError,
+    KeyError,
+    IndexError,
+    ValueError,
+    TypeError,
+    StopIteration,
+    ImportError,
+)
 
 
 def _read_step(owner: Any, step: str) -> Any:
@@ -982,7 +1500,7 @@ def _read_step(owner: Any, step: str) -> Any:
     try:
         match kind:
             case "g":
-                return owner.__globals__[arg]
+                return _dict_get(owner.__globals__, arg, _UNREAD)
             case "c":
                 return owner.__closure__[owner.__code__.co_freevars.index(arg)].cell_contents
             case "d":
@@ -1032,15 +1550,7 @@ def _read_step(owner: Any, step: str) -> Any:
                 return cast("type[Any]", type(owner))
             case _:
                 return _value_part(owner, kind, arg)
-    except (
-        AttributeError,
-        KeyError,
-        IndexError,
-        ValueError,
-        TypeError,
-        StopIteration,
-        ImportError,
-    ):
+    except _READ_ERRORS:
         return _UNREAD
 
 
@@ -1133,6 +1643,8 @@ def _read_token(owner: Any, step: str) -> str:
     the value itself. A value the walk records by its form is named by that form, which holds
     the key of each class in it, so a cache hit forms it again and walks no code in it.
     """
+    if step == "source":
+        return _note_source(owner).token
     if step == "hints":
         parts = _hint_parts(owner)
         library = (f"byname:{name}" for name in parts.modules)
@@ -1142,6 +1654,8 @@ def _read_token(owner: Any, step: str) -> str:
             return "absent"
         field_classes = "|".join(_value_token(cls) for cls in _model_field_classes(owner))
         return f"{_schema_hash(owner)}|{field_classes}"
+    if step == "ds":
+        return _default_names_token(owner)
     if step.startswith("fd:"):
         return _dataclass_field_token(owner, step.partition(":")[2])
     value = _read_step(owner, step)
@@ -1152,7 +1666,7 @@ def _read_token(owner: Any, step: str) -> str:
     if step == "wr" and _is_user_class_instance(value):
         return f"wrapped:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     if step.startswith("d:"):
-        return _default_token(value)
+        return _default_token(owner, step.partition(":")[2], value)
     if step.startswith("ca:") and _is_user_enum_member(value):
         return f"enum:{_enum_member_text(value)}"
     return _value_token(value)
@@ -1404,19 +1918,30 @@ def _stage_manifest(
     that projection takes."""
     # Public callers need the same identity sharing as an engine's surrounding pass. Otherwise
     # each ancestor's class key restarts its complete base walk, multiplying deep-MRO work.
+    # Only the outermost retry owner marks: inside the registry, it marks the complete stage once.
+    owner = not _retrying.get()
     with fingerprint_pass():
-        walk = _Walk()
-        root = walk.node(func, _NodeKind.FUNCTION, _definition_ref(func))
-        walk.run()
-        manifest = {f"self:{getattr(func, '__name__', '<lambda>')}": hash_function_ast(func)}
-        reads = _project(root, manifest, recording=recording)
-        # Decided by its module, not `is_user_code(func)`: a user function the walk records by
-        # name for a mark (`_recorded_by_name`) is not library code.
-        module = _get_module(func)
-        if module is not None and not is_user_code(module):
-            # Its body is hashed (`self:`), the rest of its module is not: a worker imports it.
-            _mark_by_name(_reached_library_module(func), manifest)
-        return manifest, reads
+        (manifest, reads), evidence = until_current(
+            functools.partial(_walk_stage_manifest, func, recording=recording)
+        )
+    if owner:
+        mark_source_trust(manifest, evidence.records)
+    return manifest, reads
+
+
+def _walk_stage_manifest(
+    func: Callable[..., Any], *, recording: bool
+) -> tuple[dict[str, str], list[tuple[tuple[str, ...], str]]]:
+    walk = _Walk()
+    root = walk.node(func, _NodeKind.FUNCTION, _definition_ref(func))
+    walk.run()
+    manifest = {f"self:{getattr(func, '__name__', '<lambda>')}": hash_function_ast(func)}
+    reads = _project(root, manifest, recording=recording)
+    # A mark changes object policy, not the classification of the module that defines it.
+    module = _get_module(func)
+    if module is not None and not is_user_code(module):
+        _mark_by_name(_reached_library_module(func), manifest)
+    return manifest, reads
 
 
 def _expand(node: _Node, walk: _Walk) -> None:
@@ -1430,6 +1955,10 @@ def _expand(node: _Node, walk: _Walk) -> None:
     expanding_token = _expanding.set((node, walk))
     path_token = _walk_path.set(())
     try:
+        if node.kind is _NodeKind.FUNCTION or (
+            node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
+        ):
+            _note_source(node.obj)
         match node.kind:
             case _NodeKind.FUNCTION:
                 _expand_function(node.obj)
@@ -1458,12 +1987,21 @@ def _project(
     seen = {id(root)}
     while queue:
         node, path = queue.popleft()
+        has_witness = node.kind is _NodeKind.FUNCTION or (
+            node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
+        )
+        if has_witness:
+            _note_source(node.obj)
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
+        if (evidence := _active_evidence.get()) is not None:
+            _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
             for rel_path, digest in node.sources.items():
-                active_sources.setdefault(rel_path, digest)
+                _merge_source(active_sources, rel_path, digest)
         if recording:
+            if has_witness:
+                reads.append(((*path, "source"), _read_token(node.obj, "source")))
             reads.extend(
                 ((*path, *steps), _read_token(owner, step)) for steps, owner, step in node.reads
             )
@@ -1653,6 +2191,7 @@ class StageFingerprintScope(TypedDict):
     """What `stage_fingerprint_scope` learned about one stage's fingerprint."""
 
     unsafe: bool  # a refusal in it was downgraded to a warning by unsafe fingerprinting
+    source_evidence: SourceEvidence
 
 
 @contextlib.contextmanager
@@ -1664,12 +2203,16 @@ def stage_fingerprint_scope(stage_name: str) -> Generator[StageFingerprintScope]
     in loader config is reported with the stage's own refusals. The loaders are walked in one
     node table (`_Walk`, `_loaders_walk`), so code two of them reach is walked once.
     """
-    scope = StageFingerprintScope(unsafe=False)
+    scope = StageFingerprintScope(
+        unsafe=False,
+        source_evidence=SourceEvidence(loaded_source.source_revision(), {}, {}, {}, {}, {}),
+    )
     token = _current_stage_name.set(stage_name)
     scope_token = _stage_scope.set(scope)
     walk_token = _loaders_walk.set(_Walk())
     try:
-        with _collected_capture_errors():
+        with source_evidence() as evidence, _collected_capture_errors():
+            scope["source_evidence"] = evidence
             yield scope
     finally:
         _loaders_walk.reset(walk_token)
@@ -1678,6 +2221,15 @@ def stage_fingerprint_scope(stage_name: str) -> Generator[StageFingerprintScope]
 
 
 def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> dict[str, str]:
+    """Compute a manifest and its source projection in one validated attempt."""
+    owner = not _retrying.get()
+    manifest, evidence = until_current(functools.partial(_cached_stage_manifest, stage_name, func))
+    if owner:
+        mark_source_trust(manifest, evidence.records)
+    return manifest
+
+
+def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[str, str]:
     """Like get_stage_fingerprint, but with manifest-level caching.
 
     A hit skips the walk; `_try_manifest_cache_hit` says what it checks. On a miss the walk
@@ -1688,6 +2240,7 @@ def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> d
     from pivot import state_dir as state_dir_mod
 
     _t = metrics.start()
+    revision = loaded_source.source_revision()
     with state_dir_mod.entry_invocation():
         # Try cache hit
         cached = _try_manifest_cache_hit(stage_name, func)
@@ -1708,22 +2261,34 @@ def get_stage_fingerprint_cached(stage_name: str, func: Callable[..., Any]) -> d
 
             # Inside a stage_fingerprint_scope, refusals are raised later; never cache them.
             refused = errors is not None and len(errors) > errors_before
-            state_dir = None if _unsafe_capture_warning.get() or refused else _producing_state_dir()
+            state_dir = (
+                None
+                if _unsafe_capture_warning.get() or refused or _active_evidence_invalid()
+                else _producing_state_dir()
+            )
             if state_dir is not None:
                 _record_project_modules(source_map)
                 key = _make_manifest_cache_key(stage_name, func)
+                active = _active_evidence.get()
                 value = json.dumps(
                     {
                         "m": manifest,
                         "s": source_map,
                         "r": [[list(path), read_token] for path, read_token in reads],
                         "o": _by_name_origins(manifest),
+                        "p": source_provenance.source_descriptions(
+                            loaded_source.snapshot(), {} if active is None else active.records
+                        ),
+                        "w": _serialized_contributions(
+                            {} if active is None else active.contributions
+                        ),
                     },
                     separators=(",", ":"),
                 ).encode()
-                _pending_manifest_writes.setdefault(state_dir, list[tuple[bytes, bytes]]()).append(
-                    (key, value)
-                )
+                if not _active_evidence_invalid() and loaded_source.source_revision() is revision:
+                    _pending_manifest_writes.setdefault(
+                        state_dir, list[tuple[bytes, bytes]]()
+                    ).append((key, value))
 
             return manifest
         finally:
@@ -1759,7 +2324,7 @@ def _collect_nested_code_globals(code: types.CodeType) -> set[str]:
 
 
 def _nested_globals(
-    code: types.CodeType, namespace: Mapping[str, Any], read: Collection[str]
+    code: types.CodeType, namespace: dict[str, Any], read: Collection[str]
 ) -> dict[str, Any]:
     """The globals the code nested in `code` names (`_collect_nested_code_globals`), but the names
     `read`, which the caller took from `code`'s own: each in sorted order, with the value the
@@ -1767,9 +2332,19 @@ def _nested_globals(
     (`_expand_function`) and the scan of a `@no_fingerprint` stage (`submodule_entries`) read
     beyond `code`'s own names."""
     return {
-        name: namespace[name] if name in namespace else _UNREAD
+        name: _dict_get(namespace, name, _UNREAD)
         for name in sorted(_collect_nested_code_globals(code).difference(read))
     }
+
+
+def _memoized_source[T](kind: str, func: Any, compute: Callable[[], T]) -> T:
+    target = loaded_source.source_target(func, follow_wrapped=False)
+    admission = _note_source(target).token
+    if type(target) is not types.FunctionType:
+        return _memoized(f"{kind}:object:{admission}", target, compute)
+    # Retain the function as well as its code: namespace ids cannot be reused during this pass.
+    kind = f"{kind}:function:{id(target.__globals__)}:{admission}"
+    return _memoized(kind, target.__code__, lambda: (target, compute()))[1]
 
 
 def _source_tree(func: Callable[..., Any]) -> ast.Module | None:
@@ -1787,11 +2362,10 @@ def _source_tree(func: Callable[..., Any]) -> ast.Module | None:
         code = getattr(func, "__code__", None)
         if not isinstance(code, types.CodeType):
             return None
-        return _memoized("source_tree:wrapper", code, lambda: _parse_source(code))
-    function_code = _function_code(func)
-    if function_code is None:
-        return _memoized("source_tree:object", func, lambda: _parse_source(func))
-    return _memoized("source_tree:function", function_code, lambda: _parse_source(func))
+        return _memoized_source(
+            "source_tree:wrapper", func, lambda: _parse_source(func, follow_wrapped=False)
+        )
+    return _memoized_source("source_tree", func, lambda: _parse_source(func))
 
 
 def _function_code(obj: object) -> types.CodeType | None:
@@ -1803,10 +2377,14 @@ def _function_code(obj: object) -> types.CodeType | None:
     return obj.__code__ if type(obj) is types.FunctionType else None
 
 
-def _parse_source(target: Callable[..., Any] | types.CodeType) -> ast.Module | None:
+def _parse_source(
+    target: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool = True
+) -> ast.Module | None:
     """The parse of `target`'s source; None when it has none or it does not parse."""
     try:
-        return ast.parse(textwrap.dedent(loaded_source.getsource(target)))
+        return ast.parse(
+            textwrap.dedent(loaded_source.getsource(target, follow_wrapped=follow_wrapped))
+        )
     except (OSError, TypeError, SyntaxError):
         return None
 
@@ -1818,7 +2396,7 @@ def _wrapped_source_tree(func: Callable[..., Any]) -> ast.Module | None:
     target = _source_object(func)
     if target is None:
         return None
-    return _parse_source(target)
+    return _parse_source(target, follow_wrapped=False)
 
 
 def _check_dynamic_name_access(
@@ -1904,7 +2482,16 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     if isinstance(module_name, str):
         _mark_module_covered(module_name, entries)
     child = _add_child(value, kind, key)
-    entries[f"{prefix}:{child.key}"] = hash_function_ast(value)
+    entry = f"{prefix}:{child.key}"
+    digest = hash_function_ast(value)
+    entries[entry] = digest
+    _record_code_contribution(entry, value, digest)
+
+
+def _record_code_contribution(key: str, obj: Any, digest: str) -> None:
+    witness = _note_source(obj).witness
+    owner = None if witness is None or witness.loaded.digest is None else witness.loaded.module
+    _current_node().contributions.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
 
 
 def _add_loader_class(loader_type: type, key: str) -> None:
@@ -1920,6 +2507,45 @@ def _check_dynamic_access(obj: Any, tree: ast.Module) -> None:
         _check_dynamic_name_access(obj, tree)
     except exceptions.StageDefinitionError as error:
         _record_refusal(display.text_of(error), downgradable=False)
+
+
+def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
+    """Read a Python function's dependencies without dispatching to globals-dict overrides."""
+    if type(func) is types.MethodType:
+        func = cast("types.MethodType", func).__func__
+    if type(func) is not types.FunctionType:
+        raise TypeError("object is not a Python function")
+    code = func.__code__
+    nonlocals = {
+        name: cell.cell_contents
+        for name, cell in zip(code.co_freevars, func.__closure__ or (), strict=True)
+    }
+    namespace = func.__globals__
+    builtin_namespace = _dict_get(namespace, "__builtins__", vars(builtins))
+    if issubclass(type(builtin_namespace), types.ModuleType):
+        builtin_namespace = _module_namespace(cast("types.ModuleType", builtin_namespace))
+    elif type(builtin_namespace) is types.MappingProxyType:
+        builtin_namespace = _proxied_mapping(builtin_namespace)
+    if not issubclass(type(builtin_namespace), dict):
+        builtin_namespace = {}
+    globals_found = dict[str, Any]()
+    builtins_found = dict[str, Any]()
+    unbound = set[str]()
+    names = set[str]()
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == "LOAD_ATTR":
+            unbound.add(instruction.argval)
+        elif instruction.opname == "LOAD_GLOBAL":
+            names.add(instruction.argval)
+    for name in names:
+        value = _dict_get(namespace, name, _UNREAD)
+        if value is not _UNREAD:
+            globals_found[name] = value
+        elif (value := _dict_get(builtin_namespace, name, _UNREAD)) is not _UNREAD:
+            builtins_found[name] = value
+        else:
+            unbound.add(name)
+    return inspect.ClosureVars(nonlocals, globals_found, builtins_found, unbound)
 
 
 def _expand_function(func: Callable[..., Any]) -> None:
@@ -1971,11 +2597,15 @@ def _expand_function(func: Callable[..., Any]) -> None:
             _check_dynamic_access(func, check_tree)
     _t_closure = metrics.start()
     try:
-        # Use cached result if available (getclosurevars is expensive at ~0.5ms)
-        closure_vars = _getclosurevars_cache.get(func)
-        if closure_vars is None:
-            closure_vars = inspect.getclosurevars(func)
-            _getclosurevars_cache[func] = closure_vars
+        cached_closure = _getclosurevars_cache.get(func)
+        if cached_closure is None or not loaded_source.entry_current(cached_closure, func):
+            revision = loaded_source.source_revision()
+            closure_vars = _closure_vars(func)
+            _getclosurevars_cache[func] = loaded_source.cache_entry(
+                func, closure_vars, revision=revision
+            )
+        else:
+            closure_vars = cached_closure.value
     except (TypeError, AttributeError):
         metrics.end("fingerprint.getclosurevars", _t_closure)
         if not user_code:
@@ -2169,6 +2799,8 @@ def _class_member_parts(name: str, raw: Any) -> list[tuple[str, Any]]:
     """Return the concrete callable values one class-dict member can execute, decided on the
     member's real type, so no `__class__` it defines is read."""
     raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
+    if raw_type is types.FunctionType:
+        return [(name, raw)]
     if issubclass(raw_type, property) or raw_type is enum.property:
         return [(name, raw.fget), (f"{name}.fset", raw.fset), (f"{name}.fdel", raw.fdel)]
     if issubclass(raw_type, functools.cached_property):
@@ -2207,9 +2839,44 @@ def _is_user_source_file(filename: str) -> bool:
     return path.is_file() and not is_library_file(filename)
 
 
+def _function_module_from_globals(function: types.FunctionType) -> types.ModuleType | None:
+    namespace = function.__globals__
+    raw_name = _dict_get(namespace, "__name__")
+    actual = sys.modules.get(raw_name) if type(raw_name) is str else None
+    if (
+        issubclass(type(actual), types.ModuleType)
+        and _module_namespace(cast("types.ModuleType", actual)) is namespace
+    ):
+        return cast("types.ModuleType", actual)
+    return next(
+        (
+            cast("types.ModuleType", candidate)
+            for candidate in cast("dict[str, object]", sys.modules.copy()).values()
+            if issubclass(type(candidate), types.ModuleType)
+            and _module_namespace(cast("types.ModuleType", candidate)) is namespace
+        ),
+        None,
+    )
+
+
 def _written_in_user_source(function: types.FunctionType) -> bool:
-    """Whether a function's own code object was compiled from a user source file."""
-    return _is_user_source_file(function.__code__.co_filename)
+    """Whether the function's own code should be treated as user source, not library or generated
+    code."""
+    filename = function.__code__.co_filename
+    if _is_user_source_file(filename):
+        return True
+    if is_library_file(filename):
+        # A borrowed library filename does not make user-module or detached globals library code.
+        module = _function_module_from_globals(function)
+        return module is None or is_user_code(module)
+    witness = loaded_source.source_witness(function)
+    # Recorded ZIP code has no filesystem file. Unknown code at a module origin must also be
+    # walked so source admission can refuse it; that origin alone grants no source bytes.
+    return witness is not None and (
+        witness.loaded.digest is not None
+        and not is_library_file(witness.loaded.filename)
+        or loaded_source.has_module_origin(filename)
+    )
 
 
 def _user_member_value(value: Any) -> Any:
@@ -2310,7 +2977,7 @@ class _BodyImport(typing.NamedTuple):
 def _body_imports(func: Callable[..., Any], tree: ast.Module) -> list[_BodyImport]:
     """Return imports in `func`'s own body, resolving relative names without executing them."""
     globals_dict = getattr(func, "__globals__", {})
-    package = globals_dict.get("__package__")
+    package = _dict_get(globals_dict, "__package__")
     found = list[_BodyImport]()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -2485,10 +3152,10 @@ def _reached_library_module(value: object) -> str | None:
     if module_name.partition(".")[0] in sys.stdlib_module_names:
         return None
     module = sys.modules.get(module_name)
-    if not isinstance(module, types.ModuleType):
+    if not issubclass(type(module), types.ModuleType):
         return module_name
     # Read through the module's namespace, so no code of a module subclass runs.
-    file = _module_namespace(module).get("__file__")
+    file = _module_namespace(cast("types.ModuleType", module)).get("__file__")
     if isinstance(file, str) and _in_pivot_packages(file):
         return None
     return module_name
@@ -2812,9 +3479,9 @@ def _process_class_body_dependencies(cls: type) -> None:
 
     module_name = _class_module(cls)
     module = sys.modules.get(module_name) if type(module_name) is str else None
-    if module is None:
+    if not issubclass(type(module), types.ModuleType):
         return
-    ns = vars(module)
+    ns = _module_namespace(cast("types.ModuleType", module))
 
     names = set[str]()
     dotted_refs = list[tuple[str, ...]]()
@@ -2898,6 +3565,15 @@ def _method_function(method: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
+    """Fingerprint a loader with fresh source and contribution evidence on every attempt."""
+    owner = not _retrying.get()
+    manifest, evidence = until_current(functools.partial(_loader_manifest, loader))
+    if owner:
+        mark_source_trust(manifest, evidence.records)
+    return manifest
+
+
+def _loader_manifest(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> dict[str, str]:
     """Generate fingerprint manifest for a loader instance.
 
     Handles Reader, Writer, and Loader (which inherits from both) instances.
@@ -2921,7 +3597,11 @@ def get_loader_fingerprint(loader: loaders.Writer[Any] | loaders.Reader[Any]) ->
     reaches again (its config holds it) is a node that exists, and code two loaders of a stage
     reach is walked once.
     """
-    walk = _loaders_walk.get() or _Walk()
+    walk = _loaders_walk.get()
+    if walk is None or walk.revision is not loaded_source.source_revision():
+        walk = _Walk()
+        if _loaders_walk.get() is not None:
+            _loaders_walk.set(walk)
     root = walk.node(loader, _NodeKind.LOADER, _definition_ref(type(cast("object", loader))))
     walk.run()
     manifest = dict[str, str]()
@@ -2981,6 +3661,19 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
 
     entries = _entries()
     for klass in _class_mro(loader_type):
+        # A class whose plain metadata (a `str` label naming a loaded plain module whose
+        # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
+        # (the standard library, pivot's own packages) gets no entry whatever classifying it
+        # decides, so it is not classified. Any other class is classified first and its module
+        # read again for the entry, since classifying a class may run code that changes it.
+        name = _class_module(klass)
+        module = sys.modules.get(name) if type(name) is str else None
+        if (
+            type(module) is types.ModuleType
+            and type(_module_namespace(module).get("__file__")) in (str, type(None))
+            and _reached_library_module(klass) is None
+        ):
+            continue
         if not is_user_code(klass):
             _mark_by_name(_reached_library_module(klass), entries)
 
@@ -3006,6 +3699,12 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                         _method_function(methods.empty)
                     )
                     break
+    for method_name in _LOADER_METHODS:
+        entry = f"loader:{key}:{method_name}"
+        if entry in entries:
+            method = _method_function(getattr(methods, method_name))
+            if is_user_code(method):
+                _record_code_contribution(entry, method, entries[entry])
 
 
 def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
@@ -3021,7 +3720,11 @@ def merge_loader_fingerprint(
     """Add `loader`'s manifest (`get_loader_fingerprint`) to a stage's `manifest`: each entry
     under `prefix` (`dep:<parameter>:`, `out:<output>:`), but the `byname:` and `submodule:`
     entries as they are (`_merge_prefixed`)."""
-    _merge_prefixed(manifest, prefix, get_loader_fingerprint(loader))
+    owner = not _retrying.get()
+    entries, evidence = until_current(functools.partial(_loader_manifest, loader), prefix=prefix)
+    if owner:
+        mark_source_trust(entries, evidence.records)
+    _merge_prefixed(manifest, prefix, entries)
 
 
 def _merge_prefixed(manifest: dict[str, str], prefix: str, entries: Mapping[str, str]) -> None:
@@ -3031,7 +3734,7 @@ def _merge_prefixed(manifest: dict[str, str], prefix: str, entries: Mapping[str,
     a top-level key (`_left_out_of_lock`), which a lock leaves out, and a dependency or output
     named `byname` or `submodule` keeps every entry of its own."""
     for key, value in entries.items():
-        if _left_out_of_lock(key):
+        if _left_out_of_lock(key) or key.startswith(skip.UNREADABLE_SOURCE_KEY_PREFIX):
             manifest.setdefault(key, value)
         else:
             manifest[f"{prefix}{key}"] = value
@@ -3043,12 +3746,61 @@ def _is_pivot_loader_class(cls: type[Any]) -> bool:
     return any(klass is loaders.Reader or klass is loaders.Writer for klass in _class_mro(cls))
 
 
+def _wraps_user_function(member: Any) -> bool:
+    """Whether `member`'s wrapper chain reaches a user function, or fails chain validation."""
+    try:
+        return any(
+            type(function) is types.FunctionType and is_user_code(function)
+            for function in wrapper_chain(member, stop=fingerprinted_by_name, follow_partials=True)
+        )
+    except _WrapperChainError:
+        return True
+
+
 def _is_user_class(cls: type[Any]) -> bool:
-    """Whether `cls` is user code, decided from the module that defines it (its `__module__`, read
-    through `type`'s own descriptor), so no code of its metaclass runs (`is_user_code`)."""
+    """Whether the module label or actual source and methods establish user-class origin."""
     name = _class_module(cls)
     module = sys.modules.get(name) if type(name) is str and name != "builtins" else None
-    return module is not None and is_user_code(module)
+    if module is not None and is_user_code(module):
+        return True
+    witness = loaded_source.source_witness(cls)
+    if witness is not None and witness.loaded.digest is not None:
+        return not is_library_file(witness.loaded.filename)
+    # Assigning __module__ removes __firstlineno__ in CPython. Its real functions retain their
+    # own globals and provenance even after that assignment removes the class marker.
+    for klass in _class_mro(cls):
+        if klass is object:
+            continue
+        for label, raw in _class_namespace(klass).items():
+            # `_class_member_parts` returns a member of an exact type in the table unchanged, and
+            # none of the forms tested below takes it, so skipping it keeps every verdict.
+            raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
+            if id(raw_type) in _CODE_FREE_MEMBER_TYPE_IDS:
+                continue
+            if raw_type is types.FunctionType:
+                cached = _is_user_code_cache.get(raw)
+                if cached is None:
+                    cached = is_user_code(raw)
+                if cached or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
+                    return True
+                continue
+            for _, member in _class_member_parts(label, raw):
+                if type(member) is types.FunctionType:
+                    # The wrapper follower's first test, made without its generators. A function
+                    # that is not user code needs the follower only when it wraps another, read
+                    # after that test as the follower reads it; the follower's own first test of
+                    # it is then a hit of `is_user_code`'s cache.
+                    if is_user_code(member):
+                        return True
+                    if not hasattr(member, "__wrapped__"):
+                        continue
+                elif type(member) not in (types.MethodType, _LRU_CACHE_TYPE) and (
+                    not issubclass(type(member), functools.partial)
+                ):
+                    continue
+                if _wraps_user_function(member):
+                    return True
+    return False
 
 
 def loader_config_text(loader: loaders.Writer[Any] | loaders.Reader[Any]) -> str:
@@ -3106,11 +3858,12 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
     def collect() -> list[tuple[str, Any]]:
         mro = _class_mro(loader_type)
         fields = _dataclass_field_names(loader_type)
+        user_classes = dict[int, bool]()
         found = list[tuple[str, Any]]()
         seen = set[tuple[int, str]]()
         work = list[tuple[Any, type, bool]]()  # a function, its class, whether it takes self
         for name in _LOADER_METHODS:
-            resolved = _loader_member(mro, name, 0, fields)
+            resolved = _loader_member(mro, name, 0, fields, user_classes)
             if resolved is None:
                 continue
             owner, raw = resolved
@@ -3125,10 +3878,10 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
                 continue
             reads, dynamic = _member_reads(tree, takes_self)
             if dynamic:
-                return _all_loader_members(loader_type, fields)
+                return _all_loader_members(loader_type, fields, user_classes)
             for via_super, name in reads:
                 start = _mro_index(mro, defined_in) + 1 if via_super else 0
-                resolved = _loader_member(mro, name, start, fields)
+                resolved = _loader_member(mro, name, start, fields, user_classes)
                 if resolved is None:
                     continue
                 owner, raw = resolved
@@ -3200,7 +3953,16 @@ def _mro_index(mro: tuple[type, ...], cls: type) -> int:
     return next(index for index, klass in enumerate(mro) if klass is cls)
 
 
-def _all_loader_members(loader_type: type, fields: set[str]) -> list[tuple[str, Any]]:
+def _is_user_loader_class(klass: type, user_classes: dict[int, bool]) -> bool:
+    key = id(klass)
+    if key not in user_classes:
+        user_classes[key] = is_user_code(klass)
+    return user_classes[key]
+
+
+def _all_loader_members(
+    loader_type: type, fields: set[str], user_classes: dict[int, bool]
+) -> list[tuple[str, Any]]:
     """Every user member of a loader class but `load`, `save` and `empty` (which the loader's
     walk hashes itself) and its dataclass fields: each callable part user code owns and each
     plain value (`_member_values`) that a user class on the MRO defines and no earlier class
@@ -3212,7 +3974,7 @@ def _all_loader_members(loader_type: type, fields: set[str]) -> list[tuple[str, 
     for klass in loader_type.__mro__:
         names = [name for name in vars(klass) if name not in seen]
         seen.update(names)
-        if not is_user_code(klass):
+        if not _is_user_loader_class(klass, user_classes):
             continue
         owner_ref = _definition_ref(klass)
         for name in names:
@@ -3226,7 +3988,11 @@ def _all_loader_members(loader_type: type, fields: set[str]) -> list[tuple[str, 
 
 
 def _loader_member(
-    mro: tuple[type, ...], name: str, start: int, fields: set[str]
+    mro: tuple[type, ...],
+    name: str,
+    start: int,
+    fields: set[str],
+    user_classes: dict[int, bool],
 ) -> tuple[type, Any] | None:
     """The user class on `mro[start:]` that holds `name` and the raw member it holds, as an
     attribute lookup finds it; None for a dataclass field, an absent name, or a name a library
@@ -3235,7 +4001,9 @@ def _loader_member(
         return None
     for klass in mro[start:]:
         if name in vars(klass):
-            return (klass, vars(klass)[name]) if is_user_code(klass) else None
+            return (
+                (klass, vars(klass)[name]) if _is_user_loader_class(klass, user_classes) else None
+            )
     return None
 
 
@@ -3606,6 +4374,7 @@ def _attribute_or_none(value: Any, name: str) -> Any:
 # ends at its real length.
 _class_mro = cast("Callable[[Any], tuple[type, ...]]", type.__dict__["__mro__"].__get__)
 _class_namespace = cast("Callable[[type], Mapping[str, Any]]", type.__dict__["__dict__"].__get__)
+class_namespace = _class_namespace
 # `type`'s own descriptors for a class's `__module__`, `__qualname__`, `__name__` and
 # `__bases__`, read so too.
 _class_module = cast("Callable[[type], object]", type.__dict__["__module__"].__get__)
@@ -3876,15 +4645,15 @@ def _attributes_read(func: Callable[..., Any], chain: str) -> list[str]:
     read uses each Python function's own code, not the metadata chain's terminal function.
     """
     target = (
-        func.__code__
+        func
         if type(func) is types.FunctionType and hasattr(func, "__wrapped__")
-        else _source_object(func)
+        else (_source_object(func))
     )
     if target is None:
         return []
     prefix = f"{chain}."
     found = dict[str, None]()
-    for owner, path in ast_utils.extract_module_attr_usage(target):
+    for owner, path in ast_utils.extract_module_attr_usage(target, follow_wrapped=False):
         expression = f"{owner}.{path}"
         if expression.startswith(prefix):
             found[expression.removeprefix(prefix).split(".", 1)[0]] = None
@@ -3971,24 +4740,34 @@ def _process_default_values(func: Callable[..., Any]) -> None:
 
     A default is evaluated once, when its module loads, so `cols=COLUMNS` puts the name
     `COLUMNS` in the AST and never its value. A scalar, a user subclass of a scalar type
-    included, is recorded by its repr, as on main; a StageParams instance by the hash of its form
-    (`_form`): a stage's own params hash does not cover a StageParams default on a helper. The
-    form of either, when it is a user class's instance (`_is_formed_default`), is then admitted
+    included, is recorded by its repr; a StageParams instance by the hash of its form (`_form`):
+    a stage's own params hash does not cover a StageParams default on a helper. The form of
+    either, when it is a user class's instance (`_is_formed_default`), is then admitted
     (`_admit`): its class's code is walked and its unreadable state refuses the stage. An
     ArtifactHandle default, or a list or tuple of them, is skipped: the pipeline wires it as a
-    real input, which is hashed as a dependency. Any other value is treated like a captured
-    module value, unless its default is a literal that the function's AST hash already
-    records, such as `keys=("a", "b")`.
+    real input, which is hashed as a dependency. A default the `def` writes as a literal, such as
+    `keys=("a", "b")`, is skipped while its value equals that literal with the same types at
+    every level (`equals_literal`): the function's AST hash records the literal. Once it no
+    longer does (a `__defaults__` assigned after load, a list the function appends to), it is
+    recorded by its immutable text, or else by the hash of its form, which is admitted as above,
+    so a changed list, dict or set default reruns its stage instead of being refused as a
+    non-scalar capture. Any other value is recorded by its immutable text, or else treated like a
+    captured module value (`_process_captured_value`). `_classify_default` makes each decision,
+    for a cache hit's token and `manifest_value` too, and, for the walk and a cache hit, records
+    what a memo of the stage's fingerprint checks the default against (`_expect_default`).
+    The names of all the defaults, none included, are recorded first (`_expect_default_names`,
+    the `ds` read), so a memo and a cache hit also see a default added, a first one included,
+    or removed.
     """
     defaults = _function_defaults(func)
+    _expect_default_names(func, defaults)
+    _record_read(func, "ds")
     if not defaults:
         return
-    from pivot import compose
-
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     func_ref = _current_node().key
     entries = _entries()
-    expressions: dict[str, ast.expr] | None = None
+    expressions = functools.cache(functools.partial(_default_expressions, func))
     for parameter, value in defaults:
         binding_ref = f"{func_ref}.{parameter}"
         step = f"d:{parameter}"
@@ -3996,21 +4775,15 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         scalar = issubclass(type(value), _SCALAR_TYPES)
         if scalar:
             entries[f"default:{binding_ref}"] = repr(value)
-        if _is_formed_default(value):
+        kind, expression = _classify_default(func, parameter, value, expressions, record=True)
+        if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
             form = _form(value)
             if not scalar:
                 entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
             with _walking(step):
                 _admit(form, binding_ref, _bound_opaque_message(binding_ref))
             continue
-        if scalar:
-            continue
-        if _is_artifact_handles(value, compose.ArtifactHandle):
-            continue
-        if expressions is None:
-            expressions = _default_expressions(func)
-        expression = expressions.get(parameter)
-        if expression is not None and _is_literal(expression):
+        if kind is not _DefaultKind.OTHER:
             continue
         text = _immutable_value_text(value)
         if text is not None:
@@ -4027,6 +4800,58 @@ def _process_default_values(func: Callable[..., Any]) -> None:
                 chain=parameter,
                 parameter=parameter,
             )
+
+
+class _DefaultKind(enum.Enum):
+    """The kind of a default argument, which decides how the walk records it
+    (`_process_default_values`)."""
+
+    FORMED = "formed"
+    SCALAR = "scalar"
+    HANDLES = "handles"
+    LITERAL = "literal"  # equal to the literal its `def` writes (`equals_literal`)
+    CHANGED_LITERAL = "changed_literal"  # no longer equal to its literal, with no immutable text
+    OTHER = "other"
+
+
+def _classify_default(
+    owner: Callable[..., Any],
+    parameter: str,
+    value: Any,
+    expressions: Callable[[], Mapping[str, ast.expr]],
+    *,
+    record: bool,
+) -> tuple[_DefaultKind, ast.expr | None]:
+    """The kind of the default `value` of `owner`'s `parameter`. Every kind is decided here, by
+    the table `_process_default_values` states, for the walk, a cache hit's token
+    (`_default_token`) and `manifest_value` alike. Only with `record` does it record what a memo
+    checks the default against (`_expect_default`): the literal's snapshot for a default equal
+    to its literal, else the value. `expressions` gives the function's default expressions
+    (`_default_expressions`); it is called only for a default that reaches the literal check.
+    Also returns the default's expression (None where there is none or that check was not
+    reached), which the walk unparses for an `OTHER` default it treats as a captured value."""
+    from pivot import compose
+
+    expression: ast.expr | None = None
+    expected: object = value
+    if _is_formed_default(value):
+        kind = _DefaultKind.FORMED
+    elif issubclass(type(value), _SCALAR_TYPES):
+        kind = _DefaultKind.SCALAR
+    elif _is_artifact_handles(value, compose.ArtifactHandle):
+        kind = _DefaultKind.HANDLES
+    else:
+        expression = expressions().get(parameter)
+        literal = _literal_value(expression)
+        if literal is not _NOT_A_LITERAL and equals_literal(value, literal):
+            kind, expected = _DefaultKind.LITERAL, literal
+        elif literal is not _NOT_A_LITERAL and _immutable_value_text(value) is None:
+            kind = _DefaultKind.CHANGED_LITERAL
+        else:
+            kind = _DefaultKind.OTHER
+    if record:
+        _expect_default(owner, parameter, expected, literal=kind is _DefaultKind.LITERAL)
+    return kind, expression
 
 
 def _is_artifact_handles(value: object, handle_type: type) -> bool:
@@ -4065,8 +4890,6 @@ def manifest_value(key: str, obj: Any) -> str | None:
     way the walk computes it: `pivot.api.manifest_value` says what `obj` is for each kind of key.
     None where the walk records no text for `obj`; LookupError for a `default:` key whose owner
     has no such default; ValueError for a key no single object gives."""
-    from pivot import compose
-
     kind, _, ref = key.partition(":")
     if kind in ("dep", "out") and _LOADER_METHOD_KEY.search(key):
         return hash_function_ast(_method_function(obj))
@@ -4098,10 +4921,9 @@ def manifest_value(key: str, obj: Any) -> str | None:
         if name not in own or field.default is dataclasses.MISSING:
             return None
         return xxhash.xxh64(_form(field.default).text.encode()).hexdigest()
-    # `_process_default_values`: a scalar by its repr, a formed default by the digest of its
-    # form, handles and a literal the code hash records by nothing, anything else by its
-    # immutable text. A decorated function's defaults are keyed under the function it wraps,
-    # a wrapper's own under its `<binding>.<wrapper>` key.
+    # As `_process_default_values` records it: a scalar by its repr, any other default by the kind
+    # `_classify_default` decides. A decorated function's defaults are keyed under the function it
+    # wraps, a wrapper's own under its `<binding>.<wrapper>` key.
     wrapper_key = ref.rpartition(".")[0].endswith(".<wrapper>")
     owner = obj if wrapper_key else unwrap(obj)
     defaults = dict(_function_defaults(owner))
@@ -4112,12 +4934,12 @@ def manifest_value(key: str, obj: Any) -> str | None:
     value = defaults[name]
     if issubclass(type(value), _SCALAR_TYPES):
         return repr(value)
-    if _is_formed_default(value):
+    default_kind, _ = _classify_default(
+        owner, name, value, functools.partial(_default_expressions, owner), record=False
+    )
+    if default_kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
         return xxhash.xxh64(_form(value).text.encode()).hexdigest()
-    if _is_artifact_handles(value, compose.ArtifactHandle):
-        return None
-    expression = _default_expressions(owner).get(name)
-    if expression is not None and _is_literal(expression):
+    if default_kind is not _DefaultKind.OTHER:
         return None
     return _immutable_value_text(value)
 
@@ -4149,10 +4971,11 @@ def _function_ast(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFuncti
     none. Within one `fingerprint_pass()` each is parsed once: a function's or method's by its code
     object (`_function_code`), so the closures one factory makes for each stage share it, and
     anything else as itself, in a kind of its own."""
-    function_code = _function_code(func)
-    if function_code is None:
-        return _memoized("function_ast:object", func, lambda: _parse_function(func))
-    return _memoized("function_ast:function", function_code, lambda: _parse_function(func))
+    try:
+        target = loaded_source.source_target(func) if _function_code(func) is not None else func
+    except ValueError:
+        return None
+    return _memoized_source("function_ast", target, lambda: _parse_function(func))
 
 
 def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -4163,13 +4986,82 @@ def _parse_function(func: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunc
         return None
 
 
-def _is_literal(expression: ast.expr) -> bool:
-    """Return whether `expression` is a Python literal, fully recorded by the AST."""
+# What `_literal_value` gives when there is no expression or it is not a Python literal.
+_NOT_A_LITERAL = object()
+
+
+def _literal_value(expression: ast.expr | None) -> object:
+    """The value of `expression` when it is a Python literal, which the AST records in full;
+    `_NOT_A_LITERAL` when there is no expression, when it is not a literal, or when this process
+    lacks the memory or the stack to evaluate it."""
+    if expression is None:
+        return _NOT_A_LITERAL
     try:
-        ast.literal_eval(expression)
+        return ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return _NOT_A_LITERAL
+
+
+# The exact types of a literal's scalars that `equals_literal` compares with `==`; a float or a
+# complex compares by its repr instead, which tells `0.0` from `-0.0`.
+_EQUAL_LITERAL_TYPE_IDS = frozenset(
+    map(id, (int, bool, str, bytes, types.NoneType, types.EllipsisType))
+)
+_REPR_LITERAL_TYPE_IDS = frozenset(map(id, (float, complex)))
+
+
+def equals_literal(value: object, literal: object) -> bool:
+    """Whether `value` equals `literal`, a value `ast.literal_eval` gives, with the same exact type
+    at every level: a tuple or a list item by item, a dict item by item in order, since a program
+    can observe that order, a set by its size and then by matching its members with the literal's
+    (`_equals_literal_set`), a float or a complex by its repr, and any other scalar with `==`.
+    Each type is compared before anything of `value` is read, and only exact builtin types are
+    read, so no `__eq__`, `__hash__` or `__repr__` of user code runs. Each container's size is
+    compared before its items. The recursion follows `literal`: member-comparison work in
+    Python is linear in its size without sets and at most quadratic with sets, independent
+    of the replacement's width or depth. Native set and dict iteration separately scans
+    their storage, which can exceed their member count after removals. Each set comparison
+    scans its live table once to snapshot immediate member references before pairwise
+    matching; dict keys and values are read in separate ordered passes."""
+    kind = type(literal)
+    if type(value) is not kind:
         return False
-    return True
+    if kind is tuple or kind is list:
+        items = cast("Sequence[object]", value)
+        expected = cast("Sequence[object]", literal)
+        return len(items) == len(expected) and all(map(equals_literal, items, expected))
+    if kind is dict:
+        mapping = cast("dict[object, object]", value)
+        expected_mapping = cast("dict[object, object]", literal)
+        return (
+            len(mapping) == len(expected_mapping)
+            and all(map(equals_literal, mapping, expected_mapping))
+            and all(map(equals_literal, mapping.values(), expected_mapping.values()))
+        )
+    if kind is set:
+        return _equals_literal_set(cast("set[object]", value), cast("set[object]", literal))
+    if id(kind) in _REPR_LITERAL_TYPE_IDS:
+        return repr(value) == repr(literal)
+    return id(kind) in _EQUAL_LITERAL_TYPE_IDS and value == literal
+
+
+def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
+    """Compare set sizes and member coverage in both directions with `equals_literal`.
+
+    Distinct NaNs with the same repr share a canonical key, so coverage must not require
+    one-to-one matching. Each member comparison follows the literal member's shape.
+    """
+    if len(value) != len(literal):
+        return False
+    # Read once: each member of `literal` is matched against every member, and a set's table,
+    # which iteration scans whole, can be far larger than its size after removals.
+    members = tuple(value)
+    try:
+        if not all(any(equals_literal(member, item) for member in members) for item in literal):
+            return False
+        return all(any(equals_literal(member, item) for item in literal) for member in members)
+    except RecursionError:
+        return False
 
 
 def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
@@ -4215,8 +5107,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
                 result = eval(annotation, globalns)
             except Exception:
                 continue
-            if isinstance(result, str) and result in globalns:
-                result = globalns[result]
+            if isinstance(result, str):
+                result = _dict_get(globalns, result, result)
             resolved[name] = result
         else:
             resolved[name] = annotation
@@ -4524,6 +5416,34 @@ def _partial_forms(partial_obj: Any) -> tuple[_Form, _Form]:
 # The ids of the exact types whose instances are their own form (`None`, `bool`, `int`, `float`,
 # `str`): a container whose items' types all have one of these ids is written as its items.
 _SCALAR_TYPE_IDS = frozenset(map(id, (type(None), bool, int, float, str)))
+# The ids of the exact builtin types whose class-dict members `_is_user_class` skips: the scalars
+# and the other builtin values and C descriptors that `object`, `ABC` and `Generic` fill a class
+# dict with. `_class_member_parts` returns such a member unchanged, and it is not a function,
+# method, cache wrapper or partial, so the member loop finds no user code in it. Membership is by
+# exact type identity (these types live as long as the interpreter, so an id stays theirs): a
+# subclass, a Python-level class and an instance that reports another `__class__` are never
+# skipped.
+_CODE_FREE_MEMBER_TYPE_IDS = _SCALAR_TYPE_IDS | frozenset(
+    map(
+        id,
+        (
+            bytes,
+            complex,
+            list,
+            tuple,
+            dict,
+            set,
+            frozenset,
+            types.GetSetDescriptorType,
+            types.MemberDescriptorType,
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+            types.ClassMethodDescriptorType,
+            types.MethodWrapperType,
+            types.BuiltinFunctionType,
+        ),
+    )
+)
 # The depth a cycle met nowhere points to (`_FormBuilder.low`).
 _NO_CYCLE = sys.maxsize
 # The step a set member or a dict key takes while its form is built: its step (`s:RANK`,
@@ -5832,6 +6752,13 @@ _PARTIAL_ARGS = cast("Callable[[Any], tuple[Any, ...]]", functools.partial.__dic
 _PARTIAL_KEYWORDS = cast(
     "Callable[[Any], dict[str, Any]]", functools.partial.__dict__["keywords"].__get__
 )
+
+
+class _RawDictGet(Protocol):
+    def __call__(self, mapping: dict[str, Any], key: str, default: object = None, /) -> Any: ...
+
+
+_dict_get = cast("_RawDictGet", dict.get)
 # The built-in types' own C methods `_SOLID_READERS` and `_mapping_items` read a value through,
 # typed for any receiver: an override in a subclass does not run.
 _tuple_iter = cast("Callable[[Any], Iterator[Any]]", tuple.__iter__)
@@ -6091,6 +7018,7 @@ _module_namespace = cast(
     "Callable[[types.ModuleType], dict[str, Any]]",
     _class_namespace(types.ModuleType)["__dict__"].__get__,
 )
+module_namespace = _module_namespace
 # Namespace entries every class has whose text says nothing of what defines it; `_abc_impl` is
 # the ABC machinery's cache of registered and checked subclasses.
 _CLASS_NAMESPACE_NOISE = frozenset(("__dict__", "__weakref__", "__doc__", "_abc_impl"))
@@ -6121,9 +7049,9 @@ def _resolves_by_name(cls: type[Any]) -> bool:
     name, read through the module's and the classes' namespaces, so no code of either runs."""
     module_name = _class_module(cls)
     module = sys.modules.get(module_name) if type(module_name) is str else None
-    if module is None:
+    if not issubclass(type(module), types.ModuleType):
         return False
-    namespace: Mapping[str, Any] = _module_namespace(module)
+    namespace: Mapping[str, Any] = _module_namespace(cast("types.ModuleType", module))
     found: Any = None
     for part in _class_qualname(cls).split("."):
         found = namespace.get(part)
@@ -6213,7 +7141,9 @@ def _computed_class_identity(cls: type[Any]) -> str:
         scope.free[id(cls)] = (cls, identity)
         if (memo := _pass_memo.get()) is not None:
             memo[("free-class-identity", id(cls))] = (cls, identity)
-            memo.setdefault(("class-identity", id(cls)), (cls, identity))
+            memo.setdefault(
+                ("class-identity", id(cls)), (cls, loaded_source.cache_entry(cls, identity))
+            )
     return identity
 
 
@@ -6429,7 +7359,11 @@ def submodule_entries(func: Callable[..., Any]) -> dict[str, str]:
     target = unwrap(func)
     code = target.__code__
     namespace = cast("dict[str, Any]", target.__globals__)
-    values = {name: namespace[name] for name in code.co_names if name in namespace}
+    values = {
+        name: value
+        for name in code.co_names
+        if (value := _dict_get(namespace, name, _UNREAD)) is not _UNREAD
+    }
     for name, value in _nested_globals(code, namespace, values).items():
         if value is not _UNREAD:
             values[name] = value
@@ -6443,6 +7377,11 @@ def submodule_entries(func: Callable[..., Any]) -> dict[str, str]:
         if issubclass(type(value), types.ModuleType) and not is_user_code(value):
             _scan_user_submodules(name, value, target, entries)
     return entries
+
+
+def is_source_free_scalar(value: object) -> bool:
+    """Whether this exact scalar value and its raw attributes cannot carry user source."""
+    return id(type(value)) in _SOURCE_FREE_SCALAR_TYPE_IDS
 
 
 def _scan_user_submodules(
@@ -6501,7 +7440,7 @@ def _definition_ref(obj: Any) -> str:
 def _binding_ref(func: Callable[..., Any], name: str) -> str:
     """Return a module-qualified reference for a value reached through `func`."""
     globals_dict = getattr(func, "__globals__", {})
-    module = globals_dict.get("__name__") or getattr(func, "__module__", None) or "<unknown>"
+    module = _dict_get(globals_dict, "__name__") or getattr(func, "__module__", None) or "<unknown>"
     return f"{module}.{name}"
 
 
@@ -6559,16 +7498,19 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
     (file_path, source content digest, qualname, py_version, schema_version)
     for automatic invalidation on file changes or Python upgrades.
 
-    Limitation: Lambdas and functions without source code fall back to id(func),
-    which is non-deterministic across runs. This causes unnecessary re-runs for
-    stages using lambdas. Mitigation: Use named functions instead of lambdas in
-    pipeline stages for stable fingerprinting.
+    Python code shown to have no source file of its own (`exec`, `eval`) is hashed by its code
+    object (`_hash_code_object`), the same in every session. When Pivot cannot certify the source
+    of user code it reaches, the stage gets the native `unreadable-source:` mark
+    (`mark_source_trust`) and reruns on every run. Only a non-class callable with neither
+    readable source nor `__code__` falls back to `id(func)`, which differs between sessions.
     """
+    observation: source_provenance.SourceObservation | None = None
     if (active_sources := _active_source_map.get()) is not None:
-        info = _get_func_source_info(func)
+        observation = _note_source(func)
+        info = _get_func_source_info(func, observation=observation)
         if info is not None:
             rel_path, digest = info
-            active_sources.setdefault(rel_path, digest)
+            _merge_source(active_sources, rel_path, digest)
     _t = metrics.start()
     try:
         # 0. The mark decision (`_mark_decision`): an object the walk records by name gets a
@@ -6583,6 +7525,11 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             if decision is _MarkDecision.BY_NAME or decision is _MarkDecision.REFUSED:
                 return _by_name_hash(func)
 
+        revision = loaded_source.source_revision()
+        observation = _note_source(func) if observation is None else observation
+        admission = observation.token
+        check = observation.check
+
         # 1. Check in-memory WeakKeyDictionary cache first (fastest)
         # WeakKeyDictionary raises TypeError for non-weakly-referenceable functions (builtins).
         # A class whose metaclass defines `__hash__` or `__eq__` is not a key: the lookup would
@@ -6594,9 +7541,11 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         ):
             return _compute_function_hash(func)
         try:
-            if (cached := _hash_function_ast_cache.get(func)) is not None:
+            if (
+                cached := _hash_function_ast_cache.get(func)
+            ) is not None and loaded_source.entry_current(cached, func, admission):
                 metrics.count("fingerprint.hash_function_ast.memory_cache_hit")
-                return cached
+                return cached.value
         except TypeError:
             # Not weakly referenceable (builtins), compute directly
             return _compute_function_hash(func)
@@ -6606,7 +7555,7 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         qualname: str | None = None
 
         if not _should_skip_persistent_cache(func):
-            source_info = _get_func_source_info(func)
+            source_info = _get_func_source_info(func, observation=observation)
             if source_info is not None:
                 qualname = _get_qualname_for_cache(func)
                 db = _get_state_db()
@@ -6619,7 +7568,9 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                         if persistent_cached is not None:
                             metrics.count("fingerprint.hash_function_ast.persistent_cache_hit")
                             # Store in memory cache too
-                            _hash_function_ast_cache[func] = persistent_cached
+                            _hash_function_ast_cache[func] = loaded_source.cache_entry(
+                                func, persistent_cached, admission, revision=revision
+                            )
                             return persistent_cached
                     except Exception:
                         # LMDB errors shouldn't break fingerprinting
@@ -6628,13 +7579,22 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         # 3. Compute hash. It never refuses: a class with no source that holds a value no form
         # reads is refused by its node's `ns:` edges (`_process_sourceless_namespace`).
         result = _compute_function_hash(func)
+        current = (
+            not _active_evidence_invalid()
+            and loaded_source.source_revision() is revision
+            and (check is None or loaded_source.checks_current({id(func): check}))
+            and loaded_source.source_revision() is revision
+        )
 
         # 4. Store in memory cache
-        _hash_function_ast_cache[func] = result
+        if current:
+            _hash_function_ast_cache[func] = loaded_source.cache_entry(
+                func, result, admission, revision=revision
+            )
 
         # 5. Queue persistent write under this run's state directory (if source info
         # available and not skipping)
-        if source_info is not None and qualname is not None:
+        if source_info is not None and qualname is not None and current:
             state_dir = _producing_state_dir()
             if state_dir is not None:
                 rel_path, digest = source_info
@@ -6653,13 +7613,19 @@ _PORTABLE_CO_FILENAME = "<pivot>"
 
 def _hash_code_object(code: types.CodeType) -> str:
     """Hash code while excluding absolute source paths."""
-    return xxhash.xxh64(marshal.dumps(_replace_code_filenames(code))).hexdigest()
+    markers = loaded_source.snapshot().markers
+    return xxhash.xxh64(marshal.dumps(_replace_code_filenames(code, markers))).hexdigest()
 
 
-def _replace_code_filenames(code: types.CodeType) -> types.CodeType:
-    """Replace the source filename in `code` and nested code constants."""
+def _replace_code_filenames(
+    code: types.CodeType, markers: "Mapping[int, source_types.ClassMarker]"
+) -> types.CodeType:
+    """Replace the source filename in `code` and nested code constants, and each class marker
+    constant with its original value, read from one captured marker root (`markers`)."""
     constants = tuple(
-        _replace_code_filenames(value) if isinstance(value, types.CodeType) else value
+        _replace_code_filenames(value, markers)
+        if isinstance(value, types.CodeType)
+        else source_provenance.original_constant(markers, value)
         for value in code.co_consts
     )
     return code.replace(co_filename=_PORTABLE_CO_FILENAME, co_consts=constants)
@@ -6668,14 +7634,14 @@ def _replace_code_filenames(code: types.CodeType) -> types.CodeType:
 def _resolve_static_callee(expr: ast.expr, globals_dict: dict[str, Any]) -> object | None:
     """Resolve a name or dotted attribute without executing user code."""
     if isinstance(expr, ast.Name):
-        return globals_dict.get(expr.id)
+        return _dict_get(globals_dict, expr.id)
     if not isinstance(expr, ast.Attribute):
         return None
     owner = _resolve_static_callee(expr.value, globals_dict)
     if not isinstance(owner, types.ModuleType):
         return None
     namespace = object.__getattribute__(owner, "__dict__")
-    return namespace.get(expr.attr)
+    return _dict_get(namespace, expr.attr)
 
 
 def _strip_stage_decorator(tree: ast.Module, globals_dict: dict[str, Any]) -> None:
@@ -6727,7 +7693,7 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
             return _by_name_hash(func)
         _t_source = metrics.start()
         try:
-            source = loaded_source.getsource(target)
+            source = loaded_source.getsource(target, follow_wrapped=False)
         except (OSError, TypeError):
             metrics.end("fingerprint.inspect_getsource", _t_source)
             if isinstance(target, types.CodeType):
@@ -6738,8 +7704,6 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
                 return _hash_code_object(func.__code__)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType] - hasattr guards access
             if isinstance(func, type):
                 return _sourceless_class_hash(func)
-            # KNOWN ISSUE: Using id(func) is non-deterministic across runs
-            # This affects lambdas without source code, causing unnecessary re-runs
             if is_user_code(func):
                 message = (
                     "Cannot get source for '%s'. Using non-deterministic fallback — "
@@ -6976,11 +7940,11 @@ def _sourceless_form(value: Any, builder: _FormBuilder) -> Any:
 
 def _sourceless_function_form(function: types.FunctionType, builder: _FormBuilder) -> Any:
     """A function a class with no source holds: by its identity (code hash, cells and defaults)
-    when it was compiled from a user source file, by its name when from a library file, and
-    otherwise (code generated by `exec`, as `namedtuple` and `make_dataclass` make it) by its
-    code object and defaults."""
+    when its own code names user source, by its name when from a library file, and otherwise
+    (code generated by `exec`, as `namedtuple` and `make_dataclass` make it) by its code object
+    and defaults."""
     filename = function.__code__.co_filename
-    if _is_user_source_file(filename):
+    if _written_in_user_source(function):
         return ["function", builder.identity(function)]
     if os.path.isfile(filename):
         return ["external", f"{function.__module__}.{function.__qualname__}"]
@@ -7361,9 +8325,9 @@ def _source_object(func: Any) -> Any:
     mark on the chain this returns that end, so the read is the one main makes. With a mark,
     `_mark_decision` decides: an object recorded by name, or a chain with a user class instance
     above the mark (which the walk refuses), gives None. Otherwise the unwrap stops at
-    `_stop_at_mark`: for a user function decorator above the mark this returns the decorator's
-    code object, whose own lines `inspect.getsource` reads (a code object has no
-    `__wrapped__`); for the mark itself it returns None. No source read reaches a marked body.
+    `_stop_at_mark`: for a user function decorator above the mark this returns the decorator,
+    whose own lines are read with `follow_wrapped=False`; for the mark itself it returns None.
+    No source read reaches a marked body.
     Invalid chains have no source target; their function nodes own the named refusal.
     """
     decision = _mark_decision(func)
@@ -7375,8 +8339,6 @@ def _source_object(func: Any) -> Any:
         return None
     if fingerprinted_by_name(target):
         return None
-    if _stop_at_mark(target):
-        return target.__code__
     return target
 
 
@@ -7400,13 +8362,13 @@ def is_user_code(obj: Any) -> bool:
             return not (_marks_made and fingerprinted_by_name(obj)) and _is_user_class(obj)
 
         # Check cache (TypeError if obj not weakly referenceable)
-        with contextlib.suppress(TypeError):
+        with _SUPPRESS_TYPE_ERROR:
             if (cached := _is_user_code_cache.get(obj)) is not None:
                 return cached
 
         result = _is_user_code_impl(obj)
 
-        with contextlib.suppress(TypeError):
+        with _SUPPRESS_TYPE_ERROR:
             _is_user_code_cache[obj] = result
 
         return result
@@ -7431,8 +8393,8 @@ def is_user_source_module(module: object) -> bool:
 def _hashes_by_identity(cls: type[Any]) -> bool:
     """Whether hashing class `cls` or comparing it for equality runs no Python code: its
     metaclass keeps `type`'s identity `__hash__` and `__eq__`, read along the metaclass's real
-    MRO (`_class_mro`). Only such a class is a key of the weak caches (`is_user_code`,
-    `hash_function_ast`)."""
+    MRO (`_class_mro`). Only such a class is a key of the weak AST hash cache
+    (`hash_function_ast`)."""
     meta = type(cls)
     if meta is type:
         return True
@@ -7449,13 +8411,14 @@ def _is_user_code_impl(obj: Any) -> bool:
     # records it by name and never descends into its body.
     if _recorded_by_name(obj):
         return False
-    # wraps copies the target's module, not ownership of the wrapper's Python code.
-    if (
-        type(obj) is types.FunctionType
-        and "__wrapped__" in obj.__dict__
-        and _written_in_user_source(obj)
-    ):
-        return True
+    # A metadata label cannot hide a user source origin or the function's actual user globals.
+    # Globals classify generated code conservatively but do not give it source of its own.
+    if type(obj) is types.FunctionType:
+        if _written_in_user_source(obj):
+            return True
+        actual = _function_module_from_globals(obj)
+        if actual is not None and is_user_code(actual):
+            return True
 
     module = _get_module(obj)
     if module is None:
@@ -7592,8 +8555,8 @@ def _pivot_dir_names() -> list[str]:
 
 
 def _get_module(obj: Any) -> types.ModuleType | None:
-    """Get module for an object, handling both modules and module members."""
-    if isinstance(obj, types.ModuleType):
+    """Get the real module for an object, handling both modules and module members."""
+    if issubclass(type(obj), types.ModuleType):
         return obj
 
     if not hasattr(obj, "__module__"):
@@ -7603,4 +8566,5 @@ def _get_module(obj: Any) -> types.ModuleType | None:
     if module_name == "builtins":
         return None
 
-    return sys.modules.get(module_name)
+    module = sys.modules.get(module_name)
+    return cast("types.ModuleType", module) if issubclass(type(module), types.ModuleType) else None

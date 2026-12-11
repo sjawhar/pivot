@@ -28,6 +28,7 @@ from pivot import (
     loaded_source,
     metrics,
     project,
+    source_compilation,
     types,
 )
 from pivot import state_dir as state_dir_mod
@@ -38,6 +39,8 @@ from pivot.storage import store as store_mod
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from importlib.abc import PathEntryFinder
+
+    from pivot import source_types
 
 logger = logging.getLogger(__name__)
 
@@ -105,38 +108,63 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
     by value, even when the file is edited after the import.
     """
 
-    # The bytes the last ``get_data`` call read from this loader's source file.
-    _source_read: bytes | None = None
+    @override
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> _stdlib_types.ModuleType:
+        """The object the import system makes when a loader gives none, noted as Pivot's
+        (`loaded_source.note_created`)."""
+        module = _stdlib_types.ModuleType(spec.name)
+        loaded_source.note_created(module)
+        return module
+
+    @override
+    def exec_module(self, module: _stdlib_types.ModuleType) -> None:
+        self.execute(module, None)
+
+    def execute(
+        self, module: _stdlib_types.ModuleType, delegation: source_types.Identity | None
+    ) -> None:
+        """Run `module` as one execution scope, delegated from a wrapper's scope when given."""
+        with loaded_source.execution(module, self, executor=True, delegation=delegation) as handle:
+            with loaded_source.compiler(handle, self):
+                code = self.get_code(module.__name__)
+            if code is None:
+                raise ImportError(f"cannot load module {module.__name__!r}")
+            exec(code, vars(module))
+
+    @override
+    def get_code(self, fullname: str) -> _stdlib_types.CodeType | None:
+        recorder = loaded_source.take_compile_ticket(self)
+        source = self.get_filename(fullname)
+        if fingerprint.is_library_file(source):
+            return super().get_code(fullname)
+        # The public loader may be shared by simultaneous invocations. Only this reader owns
+        # the bytes `read_code` used, including the source that validates a checked pyc.
+        reader = _SourceReader(fullname, source)
+        code = reader.read_code(fullname, source)
+        data = reader.source_read
+        if data is None:
+            data = reader.get_data(source)
+            code = reader.source_to_code(data, source)
+        if code is None:
+            return None
+        prepared = source_compilation.prepare_code(code, source, fullname, data)
+        loaded_source.record(source, fullname, data, prepared=prepared, recorder=recorder)
+        return prepared.code
+
+
+class _SourceReader(importlib.machinery.SourceFileLoader):
+    """A per-call reader that keeps the source bytes its own `get_data` read."""
+
+    source_read: bytes | None = None
 
     @override
     def get_data(self, path: str) -> bytes:
         data = super().get_data(path)
         if path == self.path:
-            self._source_read = data
+            self.source_read = data
         return data
 
-    @property
-    def recorded_source(self) -> bytes | None:
-        """The bytes this loader compiled or validated the checked-hash bytecode against."""
-        return self._source_read
-
-    @override
-    def get_code(self, fullname: str) -> _stdlib_types.CodeType | None:
-        source = self.get_filename(fullname)
-        if fingerprint.is_library_file(source):
-            return super().get_code(fullname)
-        self._source_read = None
-        code = self._user_code(fullname, source)
-        data = self._source_read
-        if data is None:
-            # The import accepted bytecode without reading the source: another process replaced
-            # the checked cache with one no import checks. Compile the source this loader reads.
-            data = self.get_data(source)
-            code = self.source_to_code(data, source)
-        loaded_source.record(source, fullname, data)
-        return code
-
-    def _user_code(self, fullname: str, source: str) -> _stdlib_types.CodeType | None:
+    def read_code(self, fullname: str, source: str) -> _stdlib_types.CodeType | None:
         """Compile ``source``, or load bytecode checked against the source bytes it reads."""
         cached = importlib.util.cache_from_source(source)
         if not _is_checked_hash_pyc(cached):
@@ -168,49 +196,53 @@ class _RecordingLoader(importlib.abc.Loader):
         self._loader = loader
 
     @override
-    def create_module(
-        self, spec: importlib.machinery.ModuleSpec
-    ) -> _stdlib_types.ModuleType | None:
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> _stdlib_types.ModuleType:
+        """The wrapped loader's module, or, when it gives none, the object the import system
+        makes, noted as Pivot's (`loaded_source.note_created`). The wrapped loader's own module is
+        not noted: Pivot cannot show that an object another loader returns has not run."""
         create = getattr(self._loader, "create_module", None)
-        return None if create is None else create(spec)
+        module = None if create is None else create(spec)
+        if module is None:
+            module = _stdlib_types.ModuleType(spec.name)
+            loaded_source.note_created(module)
+        return module
 
     @override
     def exec_module(self, module: _stdlib_types.ModuleType) -> None:
         spec = getattr(module, "__spec__", None)
         origin = getattr(spec, "origin", None)
-        # Pivot trusts a module's recorded source only where the code that runs is the code it
-        # read, and records every other loader's module unreadable, so a loader no one listed is
-        # safe by default. For CPython's exact SourceFileLoader and a zip archive's `.py` member,
-        # Pivot runs the source itself. SourceFileLoader may run a timestamp-valid old pyc, so the
-        # checked-hash loader Pivot uses for every other user `.py` takes its place and records
-        # the bytes it executes.
-        if type(self._loader) is importlib.machinery.SourceFileLoader and isinstance(origin, str):
-            loader = _ProjectSourceLoader(module.__name__, origin)
-            loader.exec_module(module)
-            loaded_source.record_loaded_module(module, loader.recorded_source)
-            return
-        data, reason = self._zip_source(origin)
-        if data is not None and isinstance(origin, str):
-            # A zip importer's `exec_module` searches the archive again, whatever the spec's
-            # origin says (a finder may build the spec itself), and runs a matching `.pyc` member
-            # before the `.py` one. Pivot compiles the member's bytes it read, as zipimport
-            # compiles a source member (line endings normalized), and runs them: the bytes it
-            # records are the code that runs, and no rewrite of the archive falls between the two.
-            source = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-            exec(compile(source, origin, "exec", dont_inherit=True), vars(module))
-            loaded_source.record_loaded_module(module, data)
-            return
-        marker = loaded_source.record_marker(module.__name__)
-        self._loader.exec_module(module)
-        # A loader that wraps Pivot's own, as dd-trace-py's ModuleWatchdog wraps the loader it
-        # finds on `sys.meta_path` (which holds Pivot's recorder), ran it inside: the record that
-        # recorder made during this execution stands. It is readable where Pivot's loader compiled
-        # the source, and unreadable, naming the real loader, where the recorder judged one it does
-        # not trust. A record from before (an earlier import, under `importlib.reload`) does not
-        # stand, nor the one a worker's import hook makes while the module's body imports a
-        # submodule.
-        if not loaded_source.recorded_since(module.__name__, marker):
-            loaded_source.record_loaded_module(module, None, reason)
+        inner = self._loader.exec_module
+        delegate_code = getattr(inner, "__code__", None)
+        zip_executor = type(cast("object", self._loader)) is zipimport.zipimporter
+        with loaded_source.execution(
+            module, self, executor=zip_executor, delegate_code=delegate_code
+        ) as handle:
+            # CPython may accept a stale timestamp pyc. Pivot's checked-hash loader records
+            # the bytes it actually compiled or validated, before running the module body.
+            if type(self._loader) is importlib.machinery.SourceFileLoader and isinstance(
+                origin, str
+            ):
+                _ProjectSourceLoader(module.__name__, origin).execute(module, handle)
+                return
+            data, reason = self._zip_source(origin)
+            if data is not None and isinstance(origin, str):
+                # zipimport searches again and may prefer a pyc. Execute these captured bytes
+                # instead so an archive rewrite cannot separate the record from the code.
+                source = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                code = compile(source, origin, "exec", dont_inherit=True)
+                prepared = source_compilation.prepare_code(code, origin, module.__name__, data)
+                loaded_source.record(
+                    origin, module.__name__, data, prepared=prepared, recorder=False
+                )
+                exec(prepared.code, vars(module))
+                loaded_source.record_loaded_module(module, data, prepared=prepared)
+                return
+            marker = loaded_source.record_marker(module.__name__)
+            inner(module)
+            # A proxy can delegate to Pivot's recorder. Its current-execution result stands,
+            # including unreadability, but neither an earlier run nor a scanner can supply it.
+            if not loaded_source.recorded_since(module.__name__, marker):
+                loaded_source.record_loaded_module(module, None, reason)
 
     def _zip_source(self, origin: object) -> tuple[bytes | None, str | None]:
         """The `.py` member a zip importer's module comes from, which Pivot compiles and runs
