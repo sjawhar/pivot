@@ -17,6 +17,7 @@ import ruamel.yaml.comments
 import conftest
 from pivot import cli, config_files, exceptions, state_dir
 from pivot.cli import completion
+from pivot.config import round_trip
 from pivot.remote import config as remote_config
 from tests.cli import config_file_cases
 
@@ -1195,10 +1196,6 @@ _BASE_P3_N12_WRITES: dict[str, tuple[_Outcome, str]] = {
     ),
     "remove-remote": ((0, "None", ""), "cache:\n  dir: x\n"),
 }
-# The refusal of a write whose text does not read back, in `_written_text`'s words, which it
-# raises after its `try` statement, so with no cause or context: what P3's writes at n = 30 and
-# row 15's give, which no test runs at the base, as the base reads no file that deep in a test's
-# time
 _CANNOT_WRITE = (
     "Cannot write <tmp>/.pivot/config.yaml without changing what it means; the file is unchanged"
 )
@@ -1545,7 +1542,7 @@ _EXIT_STATUS = slice(1)
 def _inventory_params() -> list[Any]:
     """The inventory test's cases: each reader but the writers and `pivot import` (row 10) on
     each file of rows 1 to 3, 4b and P1 (P4 and P5 among them), in each scope it reads; then the
-    writers on P3's files."""
+    writers on P3's files at n = 12."""
     params = list[Any]()
     for row, (builder, depths) in _COUNTED_FILES.items():
         for n, scope in itertools.product(depths, ("local", "global")):
@@ -1570,10 +1567,9 @@ def _inventory_params() -> list[Any]:
     for row in ("row1", "row2", "row3"):
         builder = _COUNTED_FILES[row][0]
         at_12 = {"local": _p3(builder(12))}
-        at_30 = {"local": _p3(builder(30))}
         for reader in _WRITERS:
             outcome, rest = _BASE_P3_N12_WRITES[reader]
-            params += [
+            params.append(
                 pytest.param(
                     at_12,
                     "local",
@@ -1582,18 +1578,19 @@ def _inventory_params() -> list[Any]:
                     _WHOLE_OUTCOME,
                     {"local": _BASE_P3_N12_KEYS[row] + rest},
                     id=f"p3-{row}-n12-local-{reader}",
-                ),
-                pytest.param(
-                    at_30,
-                    "local",
-                    reader,
-                    _CANNOT_WRITE_OUTCOMES[reader],
-                    _WHOLE_OUTCOME,
-                    at_30,
-                    id=f"p3-{row}-n30-local-{reader}",
-                ),
-            ]
+                )
+            )
     return params
+
+
+def _p3_n30_params() -> list[Any]:
+    """The writers on P3's files of rows 1 to 3 at n = 30, whose keys are too long for ruamel's
+    line width."""
+    return [
+        pytest.param(row, reader, id=f"p3-{row}-n30-local-{reader}")
+        for row in ("row1", "row2", "row3")
+        for reader in _WRITERS
+    ]
 
 
 def _base_output_params() -> list[Any]:
@@ -1823,9 +1820,8 @@ def test_each_config_reader_computes_each_key_hash_from_its_items_once(
     through aliases or written out, around a list key in row 3), row 4b (a list key holding
     them), P1 (them as a resource's or a remote's name), P4 (completion) and P5
     (`state_dir_is_configured`), each ending as the base ends at n = 2 (in full where that
-    outcome shows no key, else in its exit status) and writing nothing; and P3's writes, which at
-    n = 12 give the base's outcome and bytes, and at n = 30 refuse with `Cannot write <file>
-    without changing what it means; the file is unchanged`, leaving the file as it was."""
+    outcome shows no key, else in its exit status) and writing nothing; and P3's writes at
+    n = 12, which give the base's outcome and bytes."""
     paths = _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
@@ -1833,6 +1829,28 @@ def test_each_config_reader_computes_each_key_hash_from_its_items_once(
     assert key_hash_counter.repeats == [], key_hash_counter.repeats
     assert outcome[compared] == expected[compared], _helper_shown(outcome)
     assert {scope: paths[scope].read_text() for scope in after} == after
+
+
+@pytest.mark.parametrize(("row", "reader"), _p3_n30_params())
+def test_a_write_beside_keys_30_deep_hashes_each_once_and_keeps_what_they_mean(
+    config_project: pathlib.Path, key_hash_counter: _KeyHashCounter, row: str, reader: str
+) -> None:
+    """P3's writes on rows 1 to 3 at n = 30, whose keys do not fit on one line, compute the hash
+    of each mapping key and list key from their items at most once, give the outcome the base
+    gives at n = 12, and leave a file that reads as the keys of the file before the write, then
+    the text the base writes after them at n = 12: the keys keep what they mean and the write
+    makes its own edit, in whatever text it writes the keys."""
+    keys = _COUNTED_FILES[row][0](30)
+    _helper_write_files(config_project, {"local": _p3(keys)})
+    outcome, rest = _BASE_P3_N12_WRITES[reader]
+
+    got = _helper_run(reader, "local", config_project)
+
+    assert key_hash_counter.repeats == [], key_hash_counter.repeats
+    assert got == outcome, _helper_shown(got)
+    written = _helper_parse_project_file(config_project)
+    intended = config_files.parse_yaml(keys + rest, "src", as_dict=False)
+    assert round_trip.same_meaning(written, intended), "The write changed what the file means"
 
 
 @pytest.mark.parametrize("n", [pytest.param(n, id=f"row10-n{n}") for n in (2, 12, 30)])
