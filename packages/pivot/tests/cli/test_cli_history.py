@@ -1,9 +1,3 @@
-"""Tests for pivot history and show CLI commands.
-
-Verifies both commands read from the same StateDB data source and agree
-on run records. Restored after deletion during pipeline-unification.
-"""
-
 from __future__ import annotations
 
 import json
@@ -193,7 +187,6 @@ def test_history_json_output(
     options: tuple[str, ...],
     expected_run_ids: list[str],
 ) -> None:
-    """History --json should output exactly the requested runs, newest first."""
     result = runner.invoke(cli.cli, ["history", "--json", *options])
 
     assert result.exit_code == 0

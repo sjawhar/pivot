@@ -64,7 +64,6 @@ def test_cli_update_no_imports_found(
     runner: CliRunner,
     pipeline_dir: pathlib.Path,
 ) -> None:
-    """Implicit discovery with only ordinary tracked files succeeds without changing them."""
     data_path = pipeline_dir / "local.csv"
     data_path.write_bytes(b"local content")
     pvt_path = track.get_pvt_path(data_path)
