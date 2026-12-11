@@ -309,6 +309,40 @@ def _listing_expands_a_mapping_twice(key: object, value: object) -> bool:
     return False
 
 
+def _listing_has_state_dir_row(data: dict[str, Any]) -> bool:
+    """Whether the original listing has a ``core.state_dir``-prefixed row, without rendering it.
+
+    Empty mapping-only branches contribute no rows. Both walks memoize mappings by identity,
+    so aliases do not multiply the work and the walk never uses Python's call stack.
+    """
+    seen_cores = set[int]()
+    pending = list[tuple[object, object]]()
+    for key, core in data.items():
+        if (
+            config_files.key_text(key) != _STATE_DIR_PATH[0]
+            or not _listing_expands(key, core)
+            or id(core) in seen_cores
+        ):
+            continue
+        seen_cores.add(id(core))
+        pending.extend(
+            (name, item)
+            for name, item in cast("dict[object, object]", core).items()
+            if _starts_at_state_dir((key, name))
+        )
+
+    seen = set[int]()
+    while pending:
+        key, value = pending.pop()
+        if not _listing_expands(key, value):
+            return True
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        pending += cast("dict[object, object]", value).items()
+    return False
+
+
 def _flatten_config(data: dict[str, Any], path: tuple[Any, ...] = ()) -> dict[tuple[Any, ...], Any]:
     """Flatten a nested config dict to the key path of each value, as the file nests them,
     expanding each mapping a listing expands (``_listing_expands``).
@@ -381,6 +415,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # `<state dir>/cache`, which the merged config does not hold.
         data["cache"]["dir"], _ = config.get_path_value(("cache", "dir"), files)
 
+    # Abbreviation can hide a state-directory row without changing its warning.
+    has_global_state_dir_row = use_global and not output_json and _listing_has_state_dir_row(data)
+
     # The line where each top-level entry's value starts, in entry order: the loop below can
     # replace a value with text that starts at no line, and a later walk of the entry, its key's
     # included, is still refused at the line of the value the file holds.
@@ -441,9 +478,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # Inside a project, every `--global` row that comes from the file's `core.state_dir` entry,
     # whatever that value's type, is ignored: a mapping there flattens to several rows.
     global_state_dir_ignored = (
-        use_global
-        and any(_starts_at_state_dir(path) for _, path, _ in flat)
-        and state_dir_mod.report_ignored_global_state_dir()
+        use_global and has_global_state_dir_row and state_dir_mod.report_ignored_global_state_dir()
     )
     # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
     # rows that show one text keep their file order (the sort is stable). Each is written before

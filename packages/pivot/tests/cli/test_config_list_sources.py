@@ -391,6 +391,12 @@ def test_merged_config_list_labels_many_resources_within_30_seconds(
 # `core.state_dir`
 _GLOBAL_STATE_DIR_IGNORED = "core.state_dir in <global file> is ignored; set it in <project file>\n"
 _GLOBAL_CORE_WITH_SHARED_MAPPING = b"core: {state_dir: /globalstate, a: &m {x: 1}, b: *m}\n"
+_GLOBAL_CORE_WITH_SHARED_EMPTY_DAG = (
+    config_file_cases.mappings_doubled(40)
+    .replace("foo:\n", "core:\n", 1)
+    .replace("{v: 1}", "{}", 1)
+    + "  state_dir: *m39\n"
+).encode()
 
 
 @pytest.mark.parametrize(
@@ -477,6 +483,141 @@ def test_global_state_dir_is_ignored_inside_a_project_whatever_its_key_s_tag(
                 "Error: Invalid YAML in <global file>: cannot build the value at line 1002\n",
             ),
             id="later-refusal-without-warning",
+        ),
+        pytest.param(
+            b"core: {state_dir: {}, max_workers: 2}\n",
+            (),
+            (0, "core.max_workers = 2 (global)\n", ""),
+            id="empty-map-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: {}, max_workers: 2}\n",
+            ("--json",),
+            (0, json.dumps({"core": {"state_dir": {}, "max_workers": 2}}, indent=2) + "\n", ""),
+            id="empty-map-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: {leaf: {}}, max_workers: 2}\n",
+            (),
+            (0, "core.max_workers = 2 (global)\n", ""),
+            id="nested-empty-map-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: {leaf: {}}, max_workers: 2}\n",
+            ("--json",),
+            (
+                0,
+                json.dumps({"core": {"state_dir": {"leaf": {}}, "max_workers": 2}}, indent=2)
+                + "\n",
+                "",
+            ),
+            id="nested-empty-map-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: {leaf: {}}, a: &m {x: 1}, b: *m}\n",
+            (),
+            (0, "core = a mapping (global)\n", ""),
+            id="nested-empty-map-abbreviated-core-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: {leaf: {}}, a: &m {x: 1}, b: *m}\n",
+            ("--json",),
+            (0, json.dumps({"core": "a mapping"}, indent=2) + "\n", ""),
+            id="nested-empty-map-abbreviated-core-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: {}, a: &m {x: 1}, b: *m}\n",
+            (),
+            (0, "core = a mapping (global)\n", ""),
+            id="empty-map-abbreviated-core-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: {}, a: &m {x: 1}, b: *m}\n",
+            ("--json",),
+            (0, json.dumps({"core": "a mapping"}, indent=2) + "\n", ""),
+            id="empty-map-abbreviated-core-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: {leaf: null}, max_workers: 2}\n",
+            (),
+            (
+                0,
+                "core.max_workers = 2 (global)\ncore.state_dir.leaf = (not set) (global, ignored)\n",
+                _GLOBAL_STATE_DIR_IGNORED,
+            ),
+            id="null-leaf-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: {leaf: null}, max_workers: 2}\n",
+            ("--json",),
+            (
+                0,
+                json.dumps({"core": {"state_dir": {"leaf": None}, "max_workers": 2}}, indent=2)
+                + "\n",
+                "",
+            ),
+            id="null-leaf-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: [], max_workers: 2}\n",
+            (),
+            (
+                0,
+                "core.max_workers = 2 (global)\ncore.state_dir =  (global, ignored)\n",
+                _GLOBAL_STATE_DIR_IGNORED,
+            ),
+            id="empty-list-leaf-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: [], max_workers: 2}\n",
+            ("--json",),
+            (0, json.dumps({"core": {"state_dir": [], "max_workers": 2}}, indent=2) + "\n", ""),
+            id="empty-list-leaf-json",
+        ),
+        pytest.param(
+            b"core: {max_workers: 2}\n",
+            (),
+            (0, "core.max_workers = 2 (global)\n", ""),
+            id="absent-state-dir-plain",
+        ),
+        pytest.param(
+            b"core: {max_workers: 2}\n",
+            ("--json",),
+            (0, json.dumps({"core": {"max_workers": 2}}, indent=2) + "\n", ""),
+            id="absent-state-dir-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: {remotes: {}}, max_workers: 2}\n",
+            (),
+            (
+                0,
+                "core.max_workers = 2 (global)\ncore.state_dir.remotes = {} (global, ignored)\n",
+                _GLOBAL_STATE_DIR_IGNORED,
+            ),
+            id="opaque-empty-remotes-leaf-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: {remotes: {}}, max_workers: 2}\n",
+            ("--json",),
+            (
+                0,
+                json.dumps({"core": {"state_dir": {"remotes": {}}, "max_workers": 2}}, indent=2)
+                + "\n",
+                "",
+            ),
+            id="opaque-empty-remotes-leaf-json",
+        ),
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_EMPTY_DAG,
+            (),
+            (0, "core = a mapping (global)\n", ""),
+            id="shared-empty-dag-plain",
+        ),
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_EMPTY_DAG,
+            ("--json",),
+            (0, json.dumps({"core": "a mapping"}, indent=2) + "\n", ""),
+            id="shared-empty-dag-json",
         ),
     ],
 )
