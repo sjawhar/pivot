@@ -366,7 +366,9 @@ class WorkerPool:
 
         The workers are first taken out of loky's executor. Its manager thread takes a worker
         that exits without being asked to for a broken pool and SIGKILLs every worker the
-        executor still lists, so the first worker to exit would cut the others' cleanup off.
+        executor still lists, so the first worker to exit would cut the others' cleanup off. A
+        worker exits on its own only once it is out (``worker.permit_exit``), so a SIGTERM that
+        reached the workers first, sent to Pivot's whole process group, cannot do that either.
         """
         self._accepting = False
         self._in_run = False
@@ -392,9 +394,9 @@ class WorkerPool:
 
     @staticmethod
     def _stop_workers(executor: loky.ProcessPoolExecutor) -> None:
-        """Take ``executor``'s workers out of it, send each SIGTERM (``worker.terminate``),
-        and SIGKILL with its descendants any worker still alive after
-        ``worker.TERMINATION_GRACE_S``.
+        """Take ``executor``'s workers out of it, let each exit (``worker.permit_exit``) and send
+        it SIGTERM (``worker.terminate``), and SIGKILL with its descendants any worker still
+        alive after ``worker.TERMINATION_GRACE_S``.
 
         A send that fails is logged and the pass goes on, so one worker can never cost the
         others their signal, or the grace, the join and the SIGKILL that bound every stop."""
@@ -406,6 +408,9 @@ class WorkerPool:
         for process in processes:
             if process.pid is not None:
                 try:
+                    # The worker may exit on its own only now that the executor no longer lists
+                    # it; the SIGTERM also ends a worker that took a group SIGTERM and waits.
+                    worker.permit_exit(process)
                     worker.terminate(process.pid)
                 except ProcessLookupError:
                     pass

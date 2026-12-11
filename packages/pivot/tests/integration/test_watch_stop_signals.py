@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from pivot.executor import worker
 from tests import helpers
 from tests.integration import serve_test_support
 
@@ -297,6 +298,14 @@ def _helper_is_live(pid: int) -> bool:
     except OSError:
         return False
     return _helper_stat_fields(stat)[0] != "Z"
+
+
+def _helper_holds(path: pathlib.Path, text: str) -> bool:
+    """Whether ``path`` holds ``text``; False while it is missing."""
+    try:
+        return path.read_text() == text
+    except FileNotFoundError:
+        return False
 
 
 def _helper_wait_for_nothing_left(
@@ -642,6 +651,60 @@ def test_plain_watch_keeps_a_launcher_ignored_sigterm(
             f"watch replaced the launcher's ignored SIGTERM after a SIGTERM: it is {after}\n"
             + _helper_logs(tmp_path)
         )
+        proc.send_signal(signal.SIGINT)
+        exit_code = _helper_wait_for_exit(proc, 20, stops, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+    finally:
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_with_launcher_ignored_sigterm_keeps_working_after_a_group_sigterm(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """A launcher that ignores SIGTERM owns it, so a SIGTERM to the whole process group (systemd,
+    GNU `timeout`) leaves plain watch running and working: its workers ignore that SIGTERM too,
+    so later runs, also after the workers' stop grace has passed, run and commit their stages.
+    Ctrl-C still stops watch cleanly."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    copied = project / "data" / "test" / "copy.txt"
+    stops = "a group SIGTERM that pivot's launcher ignored, then SIGINT"
+    proc = _helper_start_watch(project, tmp_path, private_tmp, ignored=("TERM",))
+    try:
+        _helper_wait_until_ready(proc, tmp_path, copied, private_tmp)
+        os.killpg(proc.pid, signal.SIGTERM)
+        signalled = time.monotonic()
+        time.sleep(2)
+        assert proc.poll() is None, (
+            "the launcher ignored SIGTERM, but a group SIGTERM stopped watch "
+            + f"(exit {proc.returncode})\n{_helper_logs(tmp_path)}"
+        )
+        after = serve_test_support.process_signal_disposition(proc.pid, signal.SIGTERM)
+        assert after == "ignored", (
+            f"watch replaced the launcher's ignored SIGTERM after a group SIGTERM: it is {after}\n"
+            + _helper_logs(tmp_path)
+        )
+        raw = project / "data" / "raw" / "input.txt"
+        helpers.publish_file(raw, "edited after the group SIGTERM", staging=tmp_path)
+        _helper_wait_until(
+            proc,
+            tmp_path,
+            "a run after the group SIGTERM committed test/copy",
+            functools.partial(_helper_holds, copied, "edited after the group SIGTERM"),
+        )
+        # Past the stop grace a worker that took the SIGTERM as a stop would have exited at.
+        time.sleep(max(0.0, signalled + worker.TERMINATION_GRACE_S + 1 - time.monotonic()))
+        helpers.publish_file(raw, "edited after the workers' grace", staging=tmp_path)
+        _helper_wait_until(
+            proc,
+            tmp_path,
+            "a run after the workers' grace committed test/copy",
+            functools.partial(_helper_holds, copied, "edited after the workers' grace"),
+        )
+        locks = sorted((project / ".pivot").rglob("copy.lock"))
+        assert locks, f"no lock of test/copy after {stops}\n{_helper_logs(tmp_path)}"
         proc.send_signal(signal.SIGINT)
         exit_code = _helper_wait_for_exit(proc, 20, stops, tmp_path)
         _helper_assert_stopped_cleanly(

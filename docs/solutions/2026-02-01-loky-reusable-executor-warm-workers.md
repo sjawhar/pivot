@@ -157,13 +157,21 @@ process group (systemd, GNU `timeout`) would otherwise kill it before its finali
 discovery's checked loader):
 
 - SIGTERM raises `worker.WorkerTerminated` (a `KeyboardInterrupt`) in the running stage, so its
-  cleanup runs, and the worker exits once the stage has unwound, or after
-  `worker.TERMINATION_GRACE_S` (10 s) whatever the stage does. An idle worker exits at once.
+  cleanup runs. Once the coordinator has taken the worker out of loky's executor, or has died,
+  the worker exits as soon as the stage has unwound, and an idle worker exits at once. A SIGTERM
+  to the whole process group (systemd, GNU `timeout`) reaches a worker the executor still lists:
+  that worker waits, running no stage, until the coordinator takes it out and sends its own
+  SIGTERM, or dies. Loky's manager thread takes a listed worker that exits for a broken pool and
+  SIGKILLs every worker it still lists, which would cut a running stage's cleanup off. Either
+  way the worker exits `worker.TERMINATION_GRACE_S` (10 s) after the first stop whatever the
+  stage does; a worker still listed then breaks the pool, which the next run replaces.
 - SIGINT (Ctrl-C at a terminal reaches the coordinator and its workers together) only raises
-  `WorkerTerminated` in the running stage; the worker stays up until the coordinator stops it.
-  loky's manager thread takes a worker that exits unasked for a broken pool and SIGKILLs every
-  worker it still lists, so a worker exiting on SIGINT would cut the others' cleanup off. A
-  SIGINT inherited as ignored (a background job of a non-interactive shell) stays ignored.
+  `WorkerTerminated` in the running stage; the worker stays up until the coordinator stops it,
+  for the same reason. A SIGINT inherited as ignored (a background job of a non-interactive
+  shell) stays ignored. A SIGTERM inherited as ignored (a launcher's `trap '' TERM`, which the
+  coordinator keeps) is ignored too while the executor lists the worker and the coordinator
+  lives, so a SIGTERM to the process group leaves watch running and its workers taking stages;
+  the coordinator's own stop and its death still stop the worker.
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
 - `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its
@@ -173,9 +181,13 @@ discovery's checked loader):
   that detached from that tree is not reached.
 
 `WorkerPool.hard_cancel` (an Engine leaving on an exception, such as Ctrl-C) takes the workers
-out of the executor's `_processes` first, for the reason above, then sends each worker's main
-thread SIGTERM (`worker.terminate`), waits up to the same grace, and SIGKILLs any worker left with
-its descendants (by pid: loky's process object has no `kill()`). Once `_processes` is cleared,
+out of the executor's `_processes` first, for the reason above, then releases each worker's
+`_worker_exit_lock` (`worker.permit_exit`), which lets it exit, and sends its main thread SIGTERM
+(`worker.terminate`), waits up to the same grace, and SIGKILLs any worker left with its
+descendants (by pid: loky's process object has no `kill()`). The release is loky's own clean-exit
+handshake: `_adjust_process_count` gives each worker that semaphore acquired, and loky releases
+it only for a worker it has dropped from `_processes`; an upgrade must recheck it
+(`executor/AGENTS.md`). Once `_processes` is cleared,
 only `executor.shutdown` wakes loky's manager thread, so `hard_cancel` calls it in a `finally`: a
 coordinator whose manager thread is left waiting never exits. Start any new long-lived child
 process with one of these initializers.

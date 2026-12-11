@@ -131,7 +131,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 
 - Stop a worker with `worker.terminate`, which sends SIGTERM to its main thread (tgkill), not
   with `os.kill`: the kernel can give a process signal to another thread, such as a NumPy
-  OpenBLAS thread, and the stage then never stops.
+  OpenBLAS thread, and the stage then never stops. Call `worker.permit_exit` first, and only
+  once the worker is out of the executor's `_processes`: a worker exits on its own only after
+  that release, so its exit never makes loky SIGKILL the workers it still lists.
 - Ask loky for an executor only through `core.py` (`create_executor`, `create_fresh_executor`),
   and replace a pool's executor only through `WorkerPool._replace_executor`, which stops the held
   executor first. loky 3.7 keeps one reusable executor per thread, and a watch reload restarts
@@ -145,9 +147,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   so a worker never runs an edited module's old code.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
   `_max_workers`, `_flags`, `queue_size`, and `_pending_work_items` with each record's `fn`,
-  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count).
-  Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
-  `packages/pivot/pyproject.toml`.
+  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count),
+  and so do `WorkerPool._stop_workers` (`_processes`, `_processes_management_lock`) and the
+  worker's stop (`worker._ExitLock`): each worker process's `_worker_exit_lock`, the semaphore
+  `ProcessPoolExecutor._adjust_process_count` gives it acquired, which the worker inherits and
+  loky releases only for a worker it has dropped from `_processes` (`process_result_item`,
+  `shutdown_workers`). Check them against a new loky release before widening
+  `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`: read those functions in its
+  `process_executor.py` and run `packages/pivot/tests/integration/test_watch_stop_signals.py`.
   Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
 
 ## Nested parallelism
