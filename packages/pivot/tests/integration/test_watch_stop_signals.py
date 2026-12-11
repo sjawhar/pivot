@@ -33,7 +33,7 @@ from tests import helpers
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
@@ -173,6 +173,67 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     slow()
 """
 
+# Two stages shaped as _IDLE_WORKER_PIPELINE's slow; one runs while the other's worker starts.
+_TWO_STAGE_PIPELINE = """\
+import pathlib
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def first() -> str:
+    try:
+        pathlib.Path({markers!r}, "first-started").write_text("started")
+        time.sleep(600)
+    except KeyboardInterrupt:
+        pathlib.Path({markers!r}, "first-cleanup-started").write_text("cleanup started")
+        time.sleep(1)
+        pathlib.Path({markers!r}, "first-cleanup-complete").write_text("cleanup complete")
+        raise
+    return "first"
+
+
+@stage
+def second() -> str:
+    try:
+        pathlib.Path({markers!r}, "second-started").write_text("started")
+        time.sleep(600)
+    except KeyboardInterrupt:
+        pathlib.Path({markers!r}, "second-cleanup-started").write_text("cleanup started")
+        time.sleep(1)
+        pathlib.Path({markers!r}, "second-cleanup-complete").write_text("cleanup complete")
+        raise
+    return "second"
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    first()
+    second()
+"""
+
+# The stages of _TWO_STAGE_PIPELINE
+_TWO_STAGES = ("first", "second")
+
+# A sitecustomize, loaded through PYTHONPATH into pivot and every process it starts, that lets the
+# first loky worker start and holds each later one before its interpreter finishes starting (so
+# before its initializer installs the worker's signal handlers) until `release` exists in the gate.
+_STARTING_WORKER_GATE = """\
+import os
+import pathlib
+import sys
+import time
+
+if "loky.backend.popen_loky_posix" in sys.orig_argv:
+    gate = pathlib.Path({gate!r})
+    try:
+        os.close(os.open(gate / "first", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        (gate / ("held-" + str(os.getpid()))).write_text("held")
+        while not (gate / "release").exists():
+            time.sleep(0.01)
+"""
+
 
 @pytest.fixture
 def private_tmp() -> Generator[pathlib.Path]:
@@ -205,14 +266,19 @@ def _helper_start_watch(
     private_tmp: pathlib.Path,
     *extra_args: str,
     ignored: tuple[str, ...] = (),
+    extra_env: Mapping[str, str | None] | None = None,
 ) -> subprocess.Popen[bytes]:
     """Start the installed `pivot repro --watch` in ``project``, in a session of its own, so its
     pid is its session and process group id. With ``ignored`` (signal names such as ``"TERM"``),
     `env --ignore-signal=<name>` starts it as a launcher that ignores those signals does; `env`
-    execs pivot, so the pid stays pivot's."""
+    execs pivot, so the pid stays pivot's. ``extra_env`` goes to ``helpers.cli_env``: a string
+    value sets its variable, ``None`` removes it."""
     launcher = ("env", *(f"--ignore-signal={name}" for name in ignored)) if ignored else ()
     env = helpers.cli_env(
-        tmp_path / "home", TMPDIR=str(private_tmp), PIVOT_CACHE_DIR=str(tmp_path / "cache")
+        tmp_path / "home",
+        TMPDIR=str(private_tmp),
+        PIVOT_CACHE_DIR=str(tmp_path / "cache"),
+        **(extra_env or {}),
     )
     with (
         (tmp_path / _STDOUT).open("wb") as stdout_file,
@@ -272,6 +338,15 @@ def _helper_wait_until_ready(
         f"{marker.name} and a pymp-* directory appeared",
         functools.partial(_helper_ready, marker, private_tmp),
     )
+
+
+def _helper_runs_beside_a_held_worker(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path, gate: pathlib.Path
+) -> bool:
+    """Whether a stage of ``_TWO_STAGE_PIPELINE`` started, multiprocessing's manager has made its
+    directory, and the startup gate in ``gate`` holds a starting worker."""
+    started = any(_helper_ready(tmp_path / f"{name}-started", private_tmp) for name in _TWO_STAGES)
+    return started and any(gate.glob("held-*"))
 
 
 def _helper_send_stops(proc: subprocess.Popen[bytes], stops: list[tuple[bool, int, float]]) -> None:
@@ -673,6 +748,74 @@ def test_plain_watch_group_sigterm_preserves_cleanup_beside_a_stage_that_unwinds
                 f"the interrupted stage test/{name}'s lock {locks} was committed after {stops}"
             )
     finally:
+        _helper_kill_session(proc)
+
+
+@pytest.mark.parametrize(
+    "signum",
+    [pytest.param(signal.SIGTERM, id="sigterm"), pytest.param(signal.SIGINT, id="sigint")],
+)
+def test_plain_watch_group_stop_preserves_cleanup_while_a_worker_starts(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path, signum: signal.Signals
+) -> None:
+    """A stop signal to the whole process group while one worker runs a stage and a second is
+    still starting leaves the running stage's cleanup to finish; nothing is committed and watch
+    stops cleanly. The `sitecustomize` gate only holds the starting worker in that window, so the
+    test is deterministic."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _TWO_STAGE_PIPELINE.format(markers=str(tmp_path)))
+    (project / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 2\n")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    release = gate / "release"
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_STARTING_WORKER_GATE.format(gate=str(gate)))
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    try:
+        _helper_wait_until(
+            proc,
+            tmp_path,
+            "a stage started, a pymp-* directory appeared and the gate held a starting worker",
+            functools.partial(_helper_runs_beside_a_held_worker, tmp_path, private_tmp, gate),
+        )
+        started = [name for name in _TWO_STAGES if (tmp_path / f"{name}-started").exists()]
+        assert len(started) == 1, (
+            f"stages {started} started though the gate held every worker but the first\n"
+            + _helper_logs(tmp_path)
+        )
+        (running,) = started
+        stops = (
+            f"{signum.name} to the process group with test/{running} running and a second "
+            + "worker starting"
+        )
+        os.killpg(proc.pid, signum)
+        # The held worker stays mid-start while the running stage takes the stop, then may finish.
+        cleanup_started = tmp_path / f"{running}-cleanup-started"
+        deadline = time.monotonic() + 5
+        while not cleanup_started.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release.touch()
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        assert (tmp_path / f"{running}-cleanup-complete").exists(), (
+            f"the running stage did not finish its cleanup after {stops}\n{_helper_logs(tmp_path)}"
+        )
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        for name in _TWO_STAGES:
+            assert not (project / "data" / "test" / f"{name}.txt").exists(), (
+                f"the interrupted stage test/{name}'s output was committed after {stops}"
+            )
+            locks = sorted(str(path) for path in (project / ".pivot").rglob(f"{name}.lock"))
+            assert not locks, (
+                f"the interrupted stage test/{name}'s lock {locks} was committed after {stops}"
+            )
+    finally:
+        release.touch()
         _helper_kill_session(proc)
 
 
