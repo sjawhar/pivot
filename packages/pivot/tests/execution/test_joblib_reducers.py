@@ -10,7 +10,7 @@ import pickle
 import subprocess
 import sys
 import types
-from typing import TYPE_CHECKING, Any, cast, override
+from typing import TYPE_CHECKING, Any, override
 
 import joblib
 import joblib.pool
@@ -66,6 +66,18 @@ def _helper_class_with_payload(value: object) -> type:
         base, "child", type("Child", (base,), {"__module__": "joblib_reducer_project"})
     )
     return base
+
+
+def _helper_importable_wrapper(
+    monkeypatch: pytest.MonkeyPatch, module: str, kind: type[functools.partial[str]]
+) -> Callable[..., str]:
+    library = types.ModuleType(module)
+    wrapped = functools.update_wrapper(kind(str, "original"), _helper_identity)
+    wrapped.__module__ = library.__name__
+    wrapped.__qualname__ = "wrapped"
+    vars(library)["wrapped"] = wrapped
+    monkeypatch.setitem(sys.modules, library.__name__, library)
+    return wrapped
 
 
 def _helper_dump(value: object, reducers: dict[type, Any] | None) -> bytes:
@@ -293,6 +305,11 @@ _ERROR_TRANSPORTS = (
     pytest.param(_helper_capture, operator.attrgetter("__cause__"), id="captured"),
 )
 
+_WRAPPER_TRANSPORTS = (
+    pytest.param(_helper_capture, _helper_call, id="captured"),
+    pytest.param(_helper_class_with_payload, operator.attrgetter("payload"), id="class-state"),
+)
+
 
 @pytest.mark.parametrize(
     ("family", "outgoing", "observe"),
@@ -330,25 +347,14 @@ def test_joblib_registered_reducers_preserve_queue_behavior(
         assert observe(pickle.loads(data)) == "CUSTOM_REDUCER"
 
 
-@pytest.mark.parametrize(
-    ("outgoing", "observe"),
-    (
-        pytest.param(_helper_capture, _helper_call, id="captured"),
-        pytest.param(_helper_class_with_payload, operator.attrgetter("payload"), id="class-state"),
-    ),
-)
+@pytest.mark.parametrize(("outgoing", "observe"), _WRAPPER_TRANSPORTS)
 def test_joblib_registered_reducers_precede_importable_wrapper_references(
     monkeypatch: pytest.MonkeyPatch,
     outgoing: Callable[[Any], Any],
     observe: Callable[[Any], Any],
 ) -> None:
     core._install_forking_override()
-    library = types.ModuleType("joblib_reference_wrapper")
-    wrapped = functools.update_wrapper(functools.partial(str, "original"), _helper_identity)
-    wrapped.__module__ = library.__name__
-    wrapped.__qualname__ = "wrapped"
-    vars(library)["wrapped"] = wrapped
-    monkeypatch.setitem(sys.modules, library.__name__, library)
+    wrapped = _helper_importable_wrapper(monkeypatch, "joblib_reference_wrapper", functools.partial)
 
     data = worker._execute_with_joblib_protection(
         _helper_dump,
@@ -367,13 +373,7 @@ def test_joblib_registered_reducers_precede_importable_wrapper_references(
 
 
 @pytest.mark.parametrize("failure", ["hash", "eq"])
-@pytest.mark.parametrize(
-    ("outgoing", "observe"),
-    (
-        pytest.param(_helper_capture, _helper_call, id="captured"),
-        pytest.param(_helper_class_with_payload, operator.attrgetter("payload"), id="class-state"),
-    ),
-)
+@pytest.mark.parametrize(("outgoing", "observe"), _WRAPPER_TRANSPORTS)
 def test_joblib_registered_lookup_key_errors_do_not_fall_back_to_wrapper_references(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
@@ -381,20 +381,18 @@ def test_joblib_registered_lookup_key_errors_do_not_fall_back_to_wrapper_referen
     observe: Callable[[Any], Any],
 ) -> None:
     core._install_forking_override()
-    library = types.ModuleType("joblib_lookup_wrapper")
-    collision = _LookupKeyError("Collision", (), {})
-    kind = cast(
-        "type[functools.partial[str]]", _LookupKeyError("Wrapper", (functools.partial,), {})
-    )
-    wrapped = functools.update_wrapper(kind(str, "original"), _helper_identity)
-    wrapped.__module__ = library.__name__
-    wrapped.__qualname__ = "wrapped"
-    vars(library)["wrapped"] = wrapped
-    monkeypatch.setitem(sys.modules, library.__name__, library)
+
+    class Collision(metaclass=_LookupKeyError):
+        pass
+
+    class Wrapper(functools.partial[str], metaclass=_LookupKeyError):
+        pass
+
+    wrapped = _helper_importable_wrapper(monkeypatch, "joblib_lookup_wrapper", Wrapper)
     value = outgoing(wrapped)
     buffer = io.BytesIO()
     sender = joblib.pool.CustomizablePickler(
-        buffer, {collision: _helper_raise, kind: _helper_registered}
+        buffer, {Collision: _helper_raise, Wrapper: _helper_registered}
     )
     native = pickle.Pickler(io.BytesIO(), protocol=pickle.HIGHEST_PROTOCOL)
     native.dispatch_table = sender.dispatch_table

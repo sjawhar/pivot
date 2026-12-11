@@ -136,7 +136,8 @@ Unbounded `readline()` sequences still match.
 
 ### Joblib backends inside a stage
 
-Joblib is optional. Pivot defaults to its threading backend; a stage can select another backend.
+Joblib is optional. Pivot runs a stage under joblib's threading backend by default; a stage can
+select another backend.
 See [Joblib backends inside a stage](joblib.md) for backend selection, task and result
 serialization, queue reducer precedence and memmapping.
 
