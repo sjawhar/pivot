@@ -16,7 +16,12 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Mapping  # noqa: TC003 - used in signatures
+from collections.abc import (  # noqa: TC003 - used in signatures
+    Awaitable,
+    Callable,
+    Collection,
+    Mapping,
+)
 from typing import TYPE_CHECKING
 
 import anyio
@@ -703,8 +708,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
 
                 await eng.run(exit_on_completion=False)
 
-        with contextlib.suppress(KeyboardInterrupt):
-            anyio.run(watch_main)
+        _run_until_stopped(watch_main)
 
 
 def _run_serve_mode(
@@ -788,74 +792,87 @@ def _run_serve_mode(
                 # Run until interrupted (watch mode never exits on its own)
                 await eng.run(exit_on_completion=False)
 
-        stop_signals = list[signal.Signals]()
-        if is_standalone_invocation() and threading.current_thread() is threading.main_thread():
-            # Serve takes a stop signal only at its default, as Python sets it at start when
-            # nothing else did. Any other disposition was set by whatever launched pivot, which
-            # owns that signal: SIG_IGN (`env --ignore-signal`, `trap ''`, a background job of a
-            # non-interactive shell), a C handler installed before Python started (getsignal()
-            # is None), or a Python handler.
-            for signum, default in (
-                (signal.SIGTERM, signal.SIG_DFL),
-                (signal.SIGINT, signal.default_int_handler),
-            ):
-                if signal.getsignal(signum) is default:
-                    stop_signals.append(signum)
-        if not stop_signals:
-            # Only the `pivot` command owns its process, and only on the main thread may Python
-            # install handlers. Called in-process (`pivot.cli.main()` or the Click group), off
-            # the main thread, or with both stop signals owned by its launcher, serve changes no
-            # signal disposition, wakeup fd or mask, and its caller owns shutdown.
-            with contextlib.suppress(KeyboardInterrupt):
-                anyio.run(_serve)
-            return
+        _run_until_stopped(_serve)
 
-        # A service manager stops a server with SIGTERM, often more than once (GNU timeout
-        # signals the process and then its group). Serve installs its own handler for each stop
-        # signal and its own signal wakeup fd: whichever thread the kernel picks runs Python's
-        # C-level handler, which writes the signal's number to that fd, and the event loop reads
-        # it there. The first stop cancels the serve task group, so the engine unwinds, removes
-        # the socket and shuts down the worker pool; later ones are no-ops. No stop signal is
-        # reset to its default action, which would let one kill the process mid-shutdown.
-        stop_numbers = {int(signum) for signum in stop_signals}
-        wakeup_reader, wakeup_writer = socket.socketpair()
-        wakeup_reader.setblocking(False)
-        wakeup_writer.setblocking(False)
 
-        async def serve_main() -> None:
-            async with anyio.create_task_group() as tg:
+def _run_until_stopped(main: Callable[[], Awaitable[None]]) -> None:
+    """Run ``main``, a watch or serve session, until it returns or a stop signal ends it.
 
-                async def _cancel_on_stop() -> None:
-                    while True:
-                        await anyio.wait_readable(wakeup_reader)
-                        with contextlib.suppress(BlockingIOError):
-                            if stop_numbers.intersection(wakeup_reader.recv(4096)):
-                                tg.cancel_scope.cancel()
-                                return
+    Under the `pivot` command, on the main thread, the session takes each of SIGTERM and SIGINT
+    still at its default and reads it from a wakeup fd of its own: the first stop cancels
+    ``main``, so the engine unwinds, the taken signals stay ignored through shutdown, and the call
+    returns. With no signal to take, it runs ``main`` with KeyboardInterrupt suppressed and
+    changes no signal disposition, wakeup fd or mask.
+    """
+    stop_signals = list[signal.Signals]()
+    if is_standalone_invocation() and threading.current_thread() is threading.main_thread():
+        # The session takes a stop signal only at its default, as Python sets it at start when
+        # nothing else did. Any other disposition was set by whatever launched pivot, which owns
+        # that signal: SIG_IGN (`env --ignore-signal`, `trap ''`, a background job of a
+        # non-interactive shell), a C handler installed before Python started (getsignal() is
+        # None), or a Python handler.
+        for signum, default in (
+            (signal.SIGTERM, signal.SIG_DFL),
+            (signal.SIGINT, signal.default_int_handler),
+        ):
+            if signal.getsignal(signum) is default:
+                stop_signals.append(signum)
+    if not stop_signals:
+        # Only the `pivot` command owns its process, and only on the main thread may Python
+        # install handlers. Called in-process (`pivot.cli.main()` or the Click group), off the
+        # main thread, or with both stop signals owned by its launcher, watch and serve change no
+        # signal disposition, wakeup fd or mask, and their caller owns shutdown.
+        with contextlib.suppress(KeyboardInterrupt):
+            anyio.run(main)
+        return
 
-                tg.start_soon(_cancel_on_stop)
-                await _serve()
-                tg.cancel_scope.cancel()
+    # A service manager stops a long-running process with SIGTERM, often more than once (GNU
+    # timeout signals the process and then its group). Watch and serve install their own handler
+    # for each stop signal and their own signal wakeup fd: whichever thread the kernel picks runs
+    # Python's C-level handler, which writes the signal's number to that fd, and the event loop
+    # reads it there. The first stop cancels the session's task group, so the engine unwinds,
+    # shuts down the worker pool and, in serve, removes the socket; later ones are no-ops. No
+    # stop signal is reset to its default action, which would let one kill the process
+    # mid-shutdown.
+    stop_numbers = {int(signum) for signum in stop_signals}
+    wakeup_reader, wakeup_writer = socket.socketpair()
+    wakeup_reader.setblocking(False)
+    wakeup_writer.setblocking(False)
 
-        with wakeup_reader, wakeup_writer:
-            # After the first stop nothing drains the pair, so a full buffer is expected.
-            signal.set_wakeup_fd(wakeup_writer.fileno(), warn_on_full_buffer=False)
+    async def session_main() -> None:
+        async with anyio.create_task_group() as tg:
+
+            async def _cancel_on_stop() -> None:
+                while True:
+                    await anyio.wait_readable(wakeup_reader)
+                    with contextlib.suppress(BlockingIOError):
+                        if stop_numbers.intersection(wakeup_reader.recv(4096)):
+                            tg.cancel_scope.cancel()
+                            return
+
+            tg.start_soon(_cancel_on_stop)
+            await main()
+            tg.cancel_scope.cancel()
+
+    with wakeup_reader, wakeup_writer:
+        # After the first stop nothing drains the pair, so a full buffer is expected.
+        signal.set_wakeup_fd(wakeup_writer.fileno(), warn_on_full_buffer=False)
+        for signum in stop_signals:
+            signal.signal(signum, _leave_stop_to_the_loop)
+            # As asyncio's own signal handling does: interrupted system calls restart.
+            signal.siginterrupt(signum, False)
+        try:
+            anyio.run(session_main)
+        finally:
+            # Stop signals stay ignored through the rest of the process's shutdown.
             for signum in stop_signals:
-                signal.signal(signum, _leave_stop_to_the_loop)
-                # As asyncio's own signal handling does: interrupted system calls restart.
-                signal.siginterrupt(signum, False)
-            try:
-                anyio.run(serve_main)
-            finally:
-                # Stop signals stay ignored through the rest of the process's shutdown.
-                for signum in stop_signals:
-                    signal.signal(signum, signal.SIG_IGN)
-                # No signal may write to the pair's descriptor once it is closed and reused.
-                signal.set_wakeup_fd(-1)
+                signal.signal(signum, signal.SIG_IGN)
+            # No signal may write to the pair's descriptor once it is closed and reused.
+            signal.set_wakeup_fd(-1)
 
 
 def _leave_stop_to_the_loop(_signum: int, _frame: FrameType | None) -> None:
-    """Do nothing: serve's event loop reads the stop signal from its wakeup fd."""
+    """Do nothing: the event loop of watch or serve reads the stop signal from its wakeup fd."""
 
 
 def _run_oneshot_mode(

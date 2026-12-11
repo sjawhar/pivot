@@ -144,7 +144,10 @@ failure and run beside the next run's workers, one beyond the cap.
 The Engine shuts its workers and manager down when it exits. An atexit fallback remains useful
 when code creates a reusable executor outside an Engine context.
 
-Neither path runs when the coordinator is killed (SIGKILL, or a SIGTERM with no handler).
+The `pivot` command's plain watch and serve mode take SIGTERM as Ctrl-C, so their Engine shuts
+its workers and manager down. Neither path runs when the coordinator is killed: SIGKILL, or a
+SIGTERM to a command or mode that leaves it at its default (a one-shot run, the TUI, or an
+embedder's process).
 The output-queue manager therefore starts with `_init_manager`, which runs
 `_exit_when_parent_dies`, a thread that exits it once its parent pid changes. It also makes the
 manager ignore SIGTERM, as multiprocessing makes it ignore SIGINT: a stop sent to the whole

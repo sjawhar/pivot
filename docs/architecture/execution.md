@@ -798,15 +798,15 @@ The Agent RPC `cancel` command sends a `CancelRequested` event, so an external t
 
 These events stop running stages mid-stage:
 
-- `Ctrl+C` at a terminal (outside the TUI).
+- `Ctrl+C` at a terminal (outside the TUI), and a `SIGTERM` to the `pivot` command's `repro --watch` (plain watch, without `--tui`) or `repro --watch --serve`, which those modes handle as `Ctrl+C`.
 - A confirmed quit of the TUI in run mode (`pivot run --tui`, `pivot repro --tui`). The command stops its engine, and `Engine.__aexit__` stops the workers with `WorkerPool.hard_cancel`, as on `Ctrl+C`.
-- The death of the Pivot process: `SIGKILL`, or `SIGTERM`. Pivot does not handle `SIGTERM` outside the `pivot` command's `repro --watch --serve`, and that serve mode handles `SIGTERM` as `Ctrl+C`.
+- The death of the Pivot process: `SIGKILL`, or a `SIGTERM` to any other command or mode, which Pivot leaves at its default.
 
 Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
 
 - The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.
 - The worker exits once the stage has unwound, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Before exiting, it kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
-- Pivot itself (on `Ctrl+C` or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
+- Pivot itself (on `Ctrl+C`, a `SIGTERM` that it handles as `Ctrl+C`, or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
 
 A cleanup that must finish therefore has 10 s: remove a container with `docker rm --force`, which takes about a second, not `docker stop`, which waits 10 s for the container by default.
 
