@@ -335,7 +335,8 @@ class Pickler(cloudpickle.Pickler):
 
     The worker builds a class sent by value only where it does not hold it yet
     (``_make_class_once``), and sets its state in two steps where its dictionary reaches a
-    subclass sent by value or through a registered metaclass reducer (``_class_state_in_two_steps``).
+    subclass sent by value or through a registered metaclass reducer
+    (``_class_state_in_two_steps``).
 
     ``_queue_table`` is a joblib queue's sending table, set only where ``_JobPickler`` pickles for
     that send: its reducers then win over Pivot's and cloudpickle's, in the class-state probe too
