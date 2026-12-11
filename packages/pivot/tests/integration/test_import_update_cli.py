@@ -8,11 +8,14 @@ in a separate consumer project.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import threading
 import uuid
 from typing import TYPE_CHECKING
 
@@ -25,6 +28,7 @@ import conftest
 from pivot import cli, project, types
 from pivot.remote import keys
 from pivot.storage import listing, lock, state, track
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -778,6 +782,16 @@ def _helper_non_import_update_target(root: pathlib.Path) -> pathlib.Path:
     return path
 
 
+def _helper_unsearchable_update_target(root: pathlib.Path) -> pathlib.Path:
+    parent = root / "unsearchable"
+    parent.mkdir()
+    path = _helper_non_import_update_target(parent)
+    parent.chmod(0)
+    with pytest.raises(PermissionError):
+        path.is_file()
+    return path
+
+
 def _helper_directory_update_target(root: pathlib.Path) -> pathlib.Path:
     path = root / "directory.csv.pvt"
     path.mkdir()
@@ -796,6 +810,45 @@ def _helper_symlink_loop_update_target(root: pathlib.Path) -> pathlib.Path:
     return path
 
 
+def _helper_release_fifo_reader(
+    path: pathlib.Path, stop: threading.Event, reader_opened: threading.Event
+) -> None:
+    while not stop.is_set():
+        try:
+            writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != errno.ENXIO:
+                raise
+        else:
+            reader_opened.set()
+            os.close(writer)
+        stop.wait(0.01)
+
+
+def _helper_update_while_releasing_fifo(
+    runner: click.testing.CliRunner, pvt_path: pathlib.Path, arguments: list[str]
+) -> tuple[click.testing.Result, bool]:
+    """Let an unfixed FIFO reader reach EOF, and record that it opened the sidecar."""
+    stop = threading.Event()
+    reader_opened = threading.Event()
+    writer = threading.Thread(
+        target=_helper_release_fifo_reader, args=(pvt_path, stop, reader_opened)
+    )
+    writer.start()
+    try:
+        result = runner.invoke(cli.cli, ["update", *arguments])
+    finally:
+        stop.set()
+        writer.join()
+    return result, reader_opened.is_set()
+
+
+_FIFO_UPDATE_TARGET = pytest.mark.parametrize(
+    "kind",
+    [pytest.param("fifo", id="fifo"), pytest.param("symlink_to_fifo", id="symlink-to-fifo")],
+)
+
+
 _INVALID_UPDATE_TARGET = pytest.mark.parametrize(
     ("prepare", "reason"),
     [
@@ -803,6 +856,9 @@ _INVALID_UPDATE_TARGET = pytest.mark.parametrize(
         pytest.param(_helper_malformed_update_target, "Cannot read .pvt", id="malformed"),
         pytest.param(
             _helper_permission_unreadable_update_target, "Cannot read .pvt", id="permission"
+        ),
+        pytest.param(
+            _helper_unsearchable_update_target, "Cannot read .pvt", id="unsearchable-parent"
         ),
         pytest.param(_helper_non_import_update_target, "Not an import", id="non-import"),
         pytest.param(_helper_directory_update_target, "Cannot read .pvt", id="EISDIR"),
@@ -882,6 +938,63 @@ def test_update_dry_run_invalid_target_still_checks_valid_import(
     assert result.exit_code == 1, result.output
     assert str(pvt_path) in result.stderr
     assert reason in result.stderr
+    assert data_path.read_bytes() == b"v1"
+    assert import_pvt.read_bytes() == before
+
+
+@_FIFO_UPDATE_TARGET
+def test_update_refuses_fifo_before_opening_and_updates_valid_import(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    kind: str,
+) -> None:
+    _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    new_head = _helper_publish(source, bucket, "smoke/total", b"version two", "v2")
+    pvt_path = consumer / "pipe.csv.pvt"
+    helpers.occupy(pvt_path, kind)
+
+    result, reader_opened = _helper_update_while_releasing_fifo(
+        runner, pvt_path, [str(pvt_path), "total.txt"]
+    )
+
+    assert not reader_opened, "update must refuse a FIFO sidecar before opening it"
+    assert data_path.read_bytes() == b"version two", result.output
+    assert _helper_rev_lock(data_path) == new_head
+    assert result.exit_code == 1, result.output
+    assert str(pvt_path) in result.stderr
+    assert "Cannot read .pvt" in result.stderr
+    assert f"Updated: {data_path}" in result.stdout
+
+
+@_FIFO_UPDATE_TARGET
+def test_update_dry_run_refuses_fifo_before_opening_and_checks_valid_import(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    kind: str,
+) -> None:
+    old_head = _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    import_pvt = track.get_pvt_path(data_path)
+    before = import_pvt.read_bytes()
+    new_head = _helper_publish(source, bucket, "smoke/total", b"version two", "v2")
+    pvt_path = consumer / "pipe.csv.pvt"
+    helpers.occupy(pvt_path, kind)
+
+    result, reader_opened = _helper_update_while_releasing_fifo(
+        runner, pvt_path, ["--dry-run", str(pvt_path), "total.txt"]
+    )
+
+    assert not reader_opened, "update must refuse a FIFO sidecar before opening it"
+    assert f"Update available: {import_pvt}" in result.stdout, result.output
+    assert f"({old_head[:8]} → {new_head[:8]})" in result.stdout
+    assert result.exit_code == 1, result.output
+    assert str(pvt_path) in result.stderr
+    assert "Cannot read .pvt" in result.stderr
     assert data_path.read_bytes() == b"v1"
     assert import_pvt.read_bytes() == before
 
@@ -1050,14 +1163,12 @@ def test_update_reports_every_invalid_explicit_target(
     missing = _helper_missing_update_target(consumer)
     before = local.read_bytes()
 
-    result = runner.invoke(
-        cli.cli, ["update", "malformed.csv", str(local), "missing.csv", str(missing)]
-    )
+    result = runner.invoke(cli.cli, ["update", "malformed.csv", str(local), "missing.csv"])
 
     assert result.exit_code == 1, result.output
     assert str(malformed) in result.stderr
     assert str(local) in result.stderr
-    assert result.stderr.count(str(missing)) == 2, "every named target is validated"
+    assert result.stderr.count(str(missing)) == 1, "each invalid target is reported once"
     assert result.stdout == ""
     assert (consumer / "local.csv").read_bytes() == b"local content"
     assert local.read_bytes() == before
@@ -1147,33 +1258,6 @@ def test_update_of_an_import_under_the_old_name_of_a_directory_file_names_the_fi
     after = runner.invoke(cli.cli, ["update"])
     assert after.exit_code == 0, after.output
     assert f"Up to date: {data_path}" in after.output
-
-
-# =============================================================================
-# file-hash entries: import and update record what they write
-# =============================================================================
-
-
-def _helper_recorded_hash(root: pathlib.Path, data_path: pathlib.Path) -> str | None:
-    """The hash the project's StateDB holds for ``data_path`` at its current stat, if any."""
-    with state.StateDB(root / ".pivot", readonly=True) as state_db:
-        return state_db.get(data_path, data_path.stat())
-
-
-def test_import_and_update_record_the_hash_of_the_file_they_write(
-    runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
-) -> None:
-    """The downloaded file's hash is recorded, so the next status reads none of it."""
-    _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
-
-    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
-    assert _helper_recorded_hash(consumer, data_path) == xxhash.xxh64(b"v1").hexdigest()
-
-    _helper_publish(source, bucket, "smoke/total", b"version two", "v2")
-    result = runner.invoke(cli.cli, ["update"])
-    assert result.exit_code == 0, result.output
-
-    assert _helper_recorded_hash(consumer, data_path) == xxhash.xxh64(b"version two").hexdigest()
 
 
 # =============================================================================

@@ -461,8 +461,10 @@ pivot history [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--limit` / `-n N` | Number of runs to show |
+| `--limit N` / `-n N` | Maximum number of runs to show (at least 1; default: 10) |
 | `--json` | Output as JSON |
+
+Limits below 1 are usage errors and exit 2.
 
 ---
 
@@ -1141,6 +1143,9 @@ malformed, or non-import sidecar is reported on stderr with its actual `.pvt` pa
 imports still update, but the command exits 1 if any named target is invalid, including when none
 are valid. With `--dry-run`, valid imports are checked without modifying files; invalid named
 targets still make the command exit 1.
+
+A named sidecar must be a regular file (symlinks are followed). A FIFO or any other
+non-regular sidecar is reported as unreadable without being opened.
 
 **Arguments:**
 
