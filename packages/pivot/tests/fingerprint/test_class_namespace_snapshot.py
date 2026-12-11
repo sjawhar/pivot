@@ -331,6 +331,21 @@ class Slots(tuple):
     pass
 """
 
+# A `str` subclass for a slot name, whose `__eq__` records each call and says it equals any name:
+# copyreg returns a cached list holding it as it is, and a copy then reads the slot its own text
+# names, so a list of it is never the canonical list, whatever its `__eq__` answers.
+_ANY_NAME = """\
+CALLS = []
+
+
+class Name(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        CALLS.append(other)
+        return True
+"""
+
 _EMPTY_SLOTS_SOURCE = """\
 import functools
 
@@ -959,6 +974,11 @@ def test_annotations_held_in_a_dict_subclass_change_the_manifest(
         pytest.param(
             functools.partial(_slotted_class, 'frozenset({"x"})'), ["x"], id="frozenset-slots"
         ),
+        pytest.param(
+            functools.partial(_slotted_class, '("x", "__weakref__", "__dict__")'),
+            ["x"],
+            id="weakref-and-dict-slots",
+        ),
         pytest.param(_sourceless_class, [], id="sourceless-class"),
         pytest.param(_sourceless_empty_slots_class, [], id="sourceless-empty-slots"),
     ],
@@ -984,6 +1004,12 @@ def test_a_copy_that_caches_the_canonical_slotnames_keeps_the_manifest(
             ["x", "x"],
             ["x", "y"],
             id="locals-class",
+        ),
+        pytest.param(
+            functools.partial(_slotted_class, '("x", "y")'),
+            ["y", "x"],
+            ["x", "y"],
+            id="locals-class-reordered",
         ),
         pytest.param(_sourceless_class, ["x"], [], id="sourceless-class"),
     ],
@@ -1048,6 +1074,19 @@ def test_the_slotnames_check_runs_no_eq_of_a_str_subclass_key(
 
     assert lazy is False
     assert case.module.CALLS == [], "The check ran the key's `__eq__`"
+
+
+def test_a_slotnames_list_of_a_str_subclass_changes_the_manifest_and_runs_no_eq(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _slotted_class('("x",)', tmp_path, monkeypatch, prelude=_ANY_NAME)
+    before = case.manifest()
+
+    case.cls.__slotnames__ = [case.module.Name("other")]
+    case.module.CALLS.clear()
+
+    assert case.manifest() != before, "A list copyreg does not compute should be hashed"
+    assert case.module.CALLS == [], "The check ran a slot name's `__eq__`"
 
 
 def test_a_sourceless_class_holding_a_lock_under_slotnames_is_refused(
