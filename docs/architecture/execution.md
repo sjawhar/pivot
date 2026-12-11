@@ -159,8 +159,7 @@ standard-library pools keep their existing precedence and file policy.
 
 An explicit `ModuleType` reducer works on a real `CustomizablePickler`, but its reducer-map key
 cannot cross the unchanged default standard-library `spawn` transport because `builtins.module`
-is absent. `tests/execution/test_joblib_reducers.py` covers its four arms (forward/backward,
-direct/captured) on that pickler without a pool process.
+is absent.
 
 Joblib's array reducers still choose memmapping: an array's `nbytes` must be strictly greater
 than `max_nbytes`, and `max_nbytes=None` disables automatic memmapping. The explicit

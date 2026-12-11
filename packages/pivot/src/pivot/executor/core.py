@@ -709,8 +709,9 @@ _TYPES_ONLY_CLOUDPICKLE_PICKLES: Final[frozenset[type]] = frozenset(
 )
 # The ids of those types, which the override's selection looks ``type(obj)`` up by without a
 # type hash. The dispatch table hashes a nonintercepted object's type once, as without the
-# override; a metaclass's ``__hash__`` can answer once and fail the next time. Each listed type is
-# held by ``_TYPES_ONLY_CLOUDPICKLE_PICKLES`` for the process's life, so its id names no other object.
+# override; a metaclass's ``__hash__`` can answer once and fail the next time. Each listed type
+# is held by ``_TYPES_ONLY_CLOUDPICKLE_PICKLES`` for the process's life, so its id names no other
+# object.
 _TYPE_IDS_ONLY_CLOUDPICKLE_PICKLES: Final = frozenset(map(id, _TYPES_ONLY_CLOUDPICKLE_PICKLES))
 
 

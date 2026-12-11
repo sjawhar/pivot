@@ -2246,8 +2246,8 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
     forking_override = getattr(multiprocessing.reduction.ForkingPickler, "reducer_override", None)
     joblib_pool = sys.modules.get("joblib.pool")
     if forking_override is not None and joblib_pool is not None:
-        # Its sending table gets priority only at this joblib boundary, also inside by-value code.
-        # Inspect the installed version and its sending-table construction with:
+        # Queues with reducers pickle with this pickler, not ForkingPickler, so it needs the hook.
+        # Inspect the installed version and its per-send pickler construction with:
         # python -c 'import inspect, joblib, joblib.pool as p; print(joblib.__version__);
         # print(inspect.getsource(p.CustomizablePicklingQueue._make_methods))'
         joblib_pool.CustomizablePickler.reducer_override = forking_override

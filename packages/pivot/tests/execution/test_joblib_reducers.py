@@ -371,7 +371,7 @@ def test_coordinator_pickler_keeps_pivot_precedence() -> None:
     assert pickle.loads(buffer.getvalue())() == b"original"
 
 
-def test_joblib_reviewer_bytes_task_uses_registered_reducer() -> None:
+def test_joblib_bytes_task_uses_registered_memoryview_reducer() -> None:
     core._install_forking_override()
     task = joblib.delayed(bytes)(memoryview(b"original"))
 
