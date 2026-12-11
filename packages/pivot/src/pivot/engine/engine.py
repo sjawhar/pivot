@@ -4391,15 +4391,17 @@ class Engine:
             await self._handle_run_requested(missing.request, recover_missing=True)
             return
 
-        affected = self._get_affected_stages_for_paths(filtered_paths)
+        coordinator = self._get_watch_coordinator()
+        if coordinator is None:
+            return
+        impact = coordinator.get_change_impact(filtered_paths)
+        affected = impact["stages"]
         if not affected:
             return
 
-        coordinator = self._get_watch_coordinator()
-        assert coordinator is not None, "affected stages require a watch coordinator"
         _logger.info(
             "Data changed: %d file(s) affect %d stage(s)",
-            coordinator.count_affecting_paths(filtered_paths),
+            impact["affecting_path_count"],
             len(affected),
         )
         await self._execute_affected_stages(affected)
@@ -4684,20 +4686,6 @@ class Engine:
                 detail=detail,
             )
         )
-
-    def _get_affected_stages_for_paths(self, filtered_paths: list[pathlib.Path]) -> list[str]:
-        """Get all stages affected by multiple path changes (including downstream).
-
-        Args:
-            filtered_paths: Paths that have already been filtered through
-                ``_should_filter_path`` to exclude executing-stage outputs.
-        """
-        coordinator = self._get_watch_coordinator()
-        if coordinator is None:
-            return []
-        if not filtered_paths:
-            return []
-        return coordinator.get_affected_stages(filtered_paths)
 
     # =========================================================================
     # Registry Reload

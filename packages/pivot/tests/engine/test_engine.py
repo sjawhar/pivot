@@ -70,14 +70,6 @@ def _helper_watch_total(scaled: dict[str, int]) -> dict[str, int]:
 
 
 @stage
-def _helper_watch_merge(
-    first: dict[str, int],
-    second: dict[str, int],
-) -> dict[str, int]:
-    return {**first, **second}
-
-
-@stage
 def _helper_cancel_first() -> str:
     return "first"
 
@@ -903,52 +895,6 @@ async def test_engine_should_filter_path_returns_false_for_input_artifacts(
 
         # Input artifact should not be filtered (no producer)
         assert engine._should_filter_path(input_path) is False
-
-
-@pytest.mark.anyio
-async def test_engine_get_affected_stages_for_paths_returns_empty_without_graph() -> None:
-    """_get_affected_stages_for_paths() returns empty list when graph is None."""
-    async with Engine() as engine:
-        assert engine._graph is None
-        assert engine._get_affected_stages_for_paths([pathlib.Path("any/path.csv")]) == []
-
-
-@pytest.mark.anyio
-async def test_engine_get_affected_stages_for_paths_deduplicates(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Multiple changed inputs affecting one stage are returned once."""
-    (tmp_path / ".pivot").mkdir()
-    (tmp_path / ".git").mkdir()
-    raw_dir = tmp_path / "data" / "raw"
-    raw_dir.mkdir(parents=True)
-    (raw_dir / "first.json").write_text('{"first": 1}')
-    (raw_dir / "second.json").write_text('{"second": 2}')
-    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
-
-    with Pipeline("watch", root=tmp_path) as pipeline:
-        first = pipeline.input(
-            "first.json",
-            path="data/raw/first.json",
-            t=cast("type[dict[str, int]]", dict),
-        )
-        second = pipeline.input(
-            "second.json",
-            path="data/raw/second.json",
-            t=cast("type[dict[str, int]]", dict),
-        )
-        _helper_watch_merge(first, second)
-
-    async with Engine(pipeline=pipeline) as engine:
-        affected = engine._get_affected_stages_for_paths(
-            [
-                raw_dir / "first.json",
-                raw_dir / "second.json",
-            ]
-        )
-
-    assert affected == ["watch/_helper_watch_merge"]
 
 
 @pytest.mark.anyio

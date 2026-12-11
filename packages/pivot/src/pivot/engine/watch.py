@@ -21,7 +21,7 @@ from __future__ import annotations
 import os
 import pathlib
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from pivot import ignore, project
 from pivot import types as pivot_types
@@ -36,7 +36,14 @@ if TYPE_CHECKING:
     from pivot.registry import RegistryStageInfo
     from pivot.storage.store import WorkspaceStore
 
-__all__ = ["WatchCoordinator", "build_artifact_paths", "get_watch_paths"]
+__all__ = ["WatchCoordinator", "WatchImpact", "build_artifact_paths", "get_watch_paths"]
+
+
+class WatchImpact(TypedDict):
+    """Affected stages and the count of distinct normalized paths with consumers."""
+
+    stages: list[str]
+    affecting_path_count: int
 
 
 def build_artifact_paths(
@@ -204,7 +211,12 @@ class WatchCoordinator:
 
     def get_affected_stages(self, paths: list[pathlib.Path]) -> list[str]:
         """Get all stages affected by the changed paths, including downstream."""
-        affected = set[str]()
+        return self.get_change_impact(paths)["stages"]
+
+    def get_change_impact(self, paths: list[pathlib.Path]) -> WatchImpact:
+        """Calculate affected stages and distinct affecting-path count in one pass."""
+        direct_consumers = set[str]()
+        affecting_paths = set[pathlib.Path]()
         for path in paths:
             self._refresh_resolved_path_indexes_for(path)
             output_identities = set(self._matching_resolved_output_identities(path))
@@ -218,20 +230,21 @@ class WatchCoordinator:
                     for identity in logical_identities
                 ):
                     identities.update(self._matching_resolved_input_identities(path))
+            path_affects_stage = False
             for identity in identities:
                 if self._is_ignored_input_change(identity, path):
                     continue
                 consumers = engine_graph.get_consumers(self._graph, identity)
-                affected.update(consumers)
-                for stage in consumers:
-                    affected.update(engine_graph.get_downstream_stages(self._graph, stage))
-        return sorted(affected)
+                if consumers:
+                    path_affects_stage = True
+                    direct_consumers.update(consumers)
+            if path_affects_stage:
+                affecting_paths.add(project.normalize_path(path))
 
-    def count_affecting_paths(self, paths: list[pathlib.Path]) -> int:
-        """Count distinct normalized paths that affect at least one stage."""
-        return len(
-            {project.normalize_path(path) for path in paths if self.get_affected_stages([path])}
-        )
+        affected = direct_consumers.copy()
+        for stage in direct_consumers:
+            affected.update(engine_graph.get_downstream_stages(self._graph, stage))
+        return WatchImpact(stages=sorted(affected), affecting_path_count=len(affecting_paths))
 
     def _is_ignored_input_change(
         self, identity: pivot_types.ArtifactIdentity, path: pathlib.Path
