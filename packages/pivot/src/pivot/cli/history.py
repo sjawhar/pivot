@@ -68,7 +68,13 @@ def _shown_run(run: RunManifest) -> RunManifest:
 
 
 @cli_decorators.pivot_command(auto_discover=False)
-@click.option("--limit", "-n", default=10, help="Number of runs to show")
+@click.option(
+    "--limit",
+    "-n",
+    type=click.IntRange(min=1),
+    default=10,
+    help="Number of runs to show (at least 1)",
+)
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")
 @click.pass_context
 def history(ctx: click.Context, limit: int, output_json: bool) -> None:
