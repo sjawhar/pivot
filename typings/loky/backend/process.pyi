@@ -16,3 +16,6 @@ class LokyProcess(BaseProcess):
         init_main_module: bool = False,
         env: Mapping[str, str] | None = None,
     ) -> None: ...
+    # Starts the process; returns the loky Popen object that started it.
+    @staticmethod
+    def _Popen(process_obj: BaseProcess) -> object: ...  # noqa: N802 - matches loky API

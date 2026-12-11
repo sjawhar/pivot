@@ -172,6 +172,11 @@ discovery's checked loader):
   coordinator keeps) is ignored too while the executor lists the worker and the coordinator
   lives, so a SIGTERM to the process group leaves watch running and its workers taking stages;
   the coordinator's own stop and its death still stop the worker.
+- Each worker starts with SIGTERM and SIGINT blocked (`core._WorkerProcess`, the process class of
+  the context `_get_executor` passes to loky) and `worker.unwind_when_stopped` unblocks them once
+  both handlers are installed. Loky lists a worker before that, so a stop sent to the whole
+  process group while a worker is still starting waits until that worker can handle it, and
+  cannot break the pool.
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
 - `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its

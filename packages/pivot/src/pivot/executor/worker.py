@@ -632,6 +632,11 @@ TERMINATION_GRACE_S = 10.0
 # (``_exit_when_permitted``).
 _EXIT_PERMIT_POLL_S = 1.0
 
+# The signals that stop a worker (``_stop_worker``, ``_interrupt_stage``). Each worker starts with
+# them blocked (``core._WorkerProcess``) and unblocks them once its handlers are installed
+# (``unwind_when_stopped``), so a stop sent while it starts waits for those handlers.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
 
 class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as KeyboardInterrupt does
     """Raised in a worker's running stage when its run is cancelled or its Pivot process dies.
@@ -883,12 +888,14 @@ def _stop_worker(_signum: int, _frame: object) -> None:
     idle worker that may exit exits at once.
 
     A SIGTERM to Pivot's whole process group (systemd, GNU ``timeout``) reaches the worker while
-    loky's executor still lists it. The worker then waits to exit until Pivot takes it out and
-    sends its own SIGTERM (``WorkerPool._stop_workers``), or dies, and runs no stage meanwhile
-    (``execute_stage``). A worker that inherited SIGTERM as ignored, from a Pivot process that
-    ignores it, ignores such a SIGTERM entirely, as ``unwind_when_stopped`` keeps an inherited
-    ignored SIGINT ignored: that Pivot keeps running and needs its workers. Pivot's own stop and
-    its death still stop the worker."""
+    loky's executor still lists it, also one sent while the worker was still starting: the worker
+    starts with SIGTERM blocked, and ``unwind_when_stopped`` unblocks it only once this handler is
+    installed. The worker then waits to exit until Pivot takes it out and sends its own SIGTERM
+    (``WorkerPool._stop_workers``), or dies, and runs no stage meanwhile (``execute_stage``). A
+    worker that inherited SIGTERM as ignored, from a Pivot process that ignores it, ignores such a
+    SIGTERM entirely, as ``unwind_when_stopped`` keeps an inherited ignored SIGINT ignored: that
+    Pivot keeps running and needs its workers. Pivot's own stop and its death still stop the
+    worker."""
     if _stop.sigterm_ignored and not _exit_permitted(keep=False):
         return
     _stop.stop_requested = True
@@ -930,10 +937,19 @@ def unwind_when_stopped(parent_pid: int) -> None:
     ignored (a launcher's ``trap '' TERM``, which pivot keeps) is ignored too until Pivot takes
     the worker out of loky's executor or dies, so a SIGTERM to the whole process group leaves
     watch working; Pivot's own stop still reaches the worker (``_stop_worker``).
+
+    The worker starts with SIGTERM and SIGINT (``STOP_SIGNALS``) blocked (``core._WorkerProcess``),
+    since loky lists it before this runs: a stop sent to the whole process group in between would
+    kill it, and loky would take the pool for broken and SIGKILL every other worker it lists,
+    cutting a running stage's cleanup off. Such a stop stays pending until this unblocks both
+    signals, once their handlers are installed, and then reaches them as it would reach an idle
+    worker. The watchdog thread starts before that and keeps both blocked, so a stop sent to the
+    process reaches the main thread.
     """
     _stop.parent_pid = parent_pid
     # Read before ``_stop_worker`` replaces it: exec keeps an ignored signal ignored, so the
-    # worker of a Pivot process that ignores SIGTERM starts with it ignored.
+    # worker of a Pivot process that ignores SIGTERM starts with it ignored. Starting with it
+    # blocked changes no disposition.
     _stop.sigterm_ignored = signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
     # A process that multiprocessing did not start, which runs this initializer directly, is no
     # loky worker and holds no semaphore.
@@ -957,6 +973,9 @@ def unwind_when_stopped(parent_pid: int) -> None:
     _start_pivot_thread(
         threading.Thread(target=_watch_parent, daemon=True, name="pivot-parent-watch")
     )
+    # Only now, with both handlers installed and the watchdog started with both still blocked: a
+    # stop sent while the worker started is delivered here, to those handlers.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
 
 
 class _QueueLoggingHandler(logging.Handler):

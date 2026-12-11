@@ -810,6 +810,11 @@ stops nothing. Pivot keeps it ignored, and its workers, which inherit it ignored
 a `SIGTERM` sent to the whole process group, as both keep an inherited ignored `SIGINT`
 ignored. The workers keep taking stages; Pivot's own stop and its death still stop them.
 
+A stop sent to the whole process group (systemd, GNU `timeout`, `Ctrl+C` at a terminal) while a
+worker is still starting waits until that worker can handle it, so it cannot break the pool: each
+worker starts with `SIGTERM` and `SIGINT` blocked and unblocks them once its handlers are
+installed, then takes the stop as an idle worker does.
+
 Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
 
 - The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.

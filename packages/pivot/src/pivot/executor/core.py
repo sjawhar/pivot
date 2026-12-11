@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypedDict, ca
 
 import cloudpickle
 import loky
+import loky.backend.context
+import loky.backend.process
 import loky.backend.resource_tracker
 import loky.reusable_executor
 from cloudpickle import cloudpickle as cloudpickle_module
@@ -50,6 +52,7 @@ from pivot.types import OnError, OutputMessage, StageResult, StageStatus
 if TYPE_CHECKING:
     import concurrent.futures
     from collections.abc import Container, Generator, Iterable, Mapping, Sequence
+    from multiprocessing.process import BaseProcess
 
     from _typeshed import SupportsWrite
 
@@ -1681,6 +1684,51 @@ def _load_by_value(data: bytes) -> object:
     return pickle.loads(data)
 
 
+@final
+class _WorkerProcess(loky.backend.process.LokyProcess):
+    """A worker of Pivot's executor: loky's process, started with SIGTERM and SIGINT
+    (``worker.STOP_SIGNALS``) blocked, which the worker unblocks once its stop handlers are
+    installed (``worker.unwind_when_stopped``).
+
+    loky lists a worker in its executor when it starts it, before the worker runs
+    ``_init_worker``. A stop sent to the whole process group (systemd, GNU ``timeout``, Ctrl-C at
+    a terminal) in between would otherwise kill the starting worker, at SIGTERM's default action
+    or through Python's ``KeyboardInterrupt``, and loky would take the pool for broken and SIGKILL
+    every worker it lists, cutting a running stage's cleanup off. A blocked signal stays pending,
+    and the mask survives the fork and exec that start the worker, so the stop waits for those
+    handlers.
+
+    Whichever thread starts the worker (the submitting thread, loky's ``_resize``, or loky's
+    manager thread when it replaces a worker that timed out) blocks both only while it starts it.
+    Module-level, as the worker unpickles this process object by its class's qualified name.
+    """
+
+    @staticmethod
+    @override
+    def _Popen(process_obj: BaseProcess) -> object:
+        # Launching a resource tracker unblocks both signals in the launching thread on loky 3.5.6,
+        # so launch any that is not running before blocking them.
+        start_resource_trackers()
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, worker.STOP_SIGNALS)
+        try:
+            return loky.backend.process.LokyProcess._Popen(process_obj)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@final
+class _WorkerContext(loky.backend.context.LokyContext):
+    """loky's context, with ``_WorkerProcess`` as its process class. Module-level, as is that
+    class; ``_WORKER_CONTEXT`` is its one instance."""
+
+    Process = _WorkerProcess
+
+
+# The context of Pivot's executor. One instance, passed on every call, so loky's ``reuse="auto"``
+# comparison of creation arguments, and ``is_executor_usable``'s, still match.
+_WORKER_CONTEXT: Final = _WorkerContext()
+
+
 def _requested_reusable_executor_kwargs(
     idle_timeout_s: float | None, user_code_root: pathlib.Path | None
 ) -> dict[str, object]:
@@ -1690,10 +1738,11 @@ def _requested_reusable_executor_kwargs(
     (``loaded_source.digests()``): each worker gets them once, when it starts, and loky replaces
     a pool whose workers started with other digests. ``_JOB_REDUCERS`` pickles the bound methods
     of each call, and of each result (loky uses the job reducers for results when
-    ``result_reducers`` is None), with ``_reduce_bound_method``.
+    ``result_reducers`` is None), with ``_reduce_bound_method``. The context is the one
+    ``_WORKER_CONTEXT``, so it compares equal on every call.
     """
     return {
-        "context": None,
+        "context": _WORKER_CONTEXT,
         "timeout": idle_timeout_s,
         "job_reducers": _JOB_REDUCERS,
         "result_reducers": None,
@@ -1743,7 +1792,10 @@ def _get_executor(
     also imports user code as that discovery did (``discovery.install_user_code_loader``), so a
     worker never runs an edited module's previous code; loky replaces a live pool whose
     initializer arguments differ. loky pickles each call and result with ``Pickler``: its
-    pickler is process-wide, and each call carries its name to the worker.
+    pickler is process-wide, and each call carries its name to the worker. Every worker is a
+    ``_WorkerProcess`` of ``_WORKER_CONTEXT``: it starts with SIGTERM and SIGINT blocked and
+    unblocks them once its stop handlers are installed, so a stop sent to the whole process group
+    while it starts cannot break the pool.
     """
     root = discovery.import_session_root()
     _ensure_deterministic_environment()
@@ -1760,6 +1812,7 @@ def _get_executor(
         kill_workers=kill_workers,
         reuse=False if kill_workers else "auto",
         job_reducers=_JOB_REDUCERS,
+        context=_WORKER_CONTEXT,
         initializer=_init_worker,
         initargs=typing.cast("tuple[object, ...]", requested_kwargs["initargs"]),
     )
