@@ -25,7 +25,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `pd.Timestamp.now` pickles no other way.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
-  cloudpickle's, except for a function, a module and a class sent by value. Its function hook
+  cloudpickle's, except for a function, a module and a class sent by value, and for an object
+  that is none of these by its own type (next item). Its function hook
   (`_dynamic_function_reduce`, which overrides cloudpickle's private method) and its module hook
   (`_module_object_reduce`, which `reducer_override` calls for an exact `ModuleType`) load a
   function sent by value and the module it belongs to on one dictionary: one pickle makes one
@@ -71,10 +72,11 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   class, which any other form leaves alone, and its private class tracker
   `_DYNAMIC_CLASS_TRACKER_BY_ID`, which `core.py` reads at import, refusing a release without it
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
-  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them and for the internals of a
+  `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them, for the internals of a
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
-  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`; keep
-  `core._SUPPORTED_CLOUDPICKLE` in step); check each before widening it.
+  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for the names of
+  the globals it sends with a function by value (`core._CODE_GLOBALS`); keep
+  `core._SUPPORTED_CLOUDPICKLE` in step, and check each before widening it.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
   function's reduce or whether a module of the four kinds that
   `test_pivot_sends_a_module_by_value_where_cloudpickle_does` lists goes by value, and its control
@@ -82,6 +84,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
+- `core.Pickler.reducer_override`, `core._SubclassProbe.reducer_override`, `core._JobPickler`
+  and `core._ModuleTrialPickler` share one serialization policy: a change to one affects all.
+  Read their docstrings and `docs/architecture/execution.md`, "Library wrappers and values Pivot
+  cannot send", before changing it.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler` for
   standard-library stage pools. `worker._execute_with_joblib_protection` separately binds the
@@ -94,10 +100,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `tests/integration/test_stage_process_pools.py` and
   `tests/integration/test_stage_joblib_multiprocessing.py`.
   Rules an agent would miss:
-  - The override and the job-code search (`core._code_reached`) sort an object by `type(obj)`
-    alone (`core._of_type`), but `core._sent_by_value`, which the coordinator's pickler shares,
-    reads `__class__` as cloudpickle does, which no test pins. `core.py` reads the dictionary of
-    each module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
+  - The override, the job-code search (`core._code_reached`), `core._sent_by_value` and the
+    `reducer_override` of `core.Pickler` and `core._SubclassProbe` sort an object by `type(obj)`
+    alone (`core._of_type`), never by its `__class__`. `core.py` reads the dictionary of each
+    module it keeps, makes for a job or sends only through `core._MODULE_DICT`.
   - `core._JobPickler` subclasses `core.Pickler`, so a change to `core.Pickler` changes both what
     the coordinator sends and what a worker's pools send by value. Its function and module hooks
     keep versioned namespaces (`core._module_version`); without a version they take

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import _compat_pickle
 import abc
 import atexit
 import builtins
 import collections
 import contextlib
+import copyreg
 import functools
+import importlib
 import io
 import logging
 import multiprocessing as mp
 import multiprocessing.reduction
 import multiprocessing.resource_tracker
+import operator
 import os
 import pathlib
 import pickle
@@ -21,11 +25,23 @@ import types as _stdlib_types
 import typing
 import weakref
 from multiprocessing import managers
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypedDict, cast, final, override
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    NamedTuple,
+    TypedDict,
+    cast,
+    final,
+    override,
+)
 
 import cloudpickle
 import loky
 import loky.backend.resource_tracker
+import loky.process_executor
 import loky.reusable_executor
 from cloudpickle import cloudpickle as cloudpickle_module
 
@@ -158,23 +174,52 @@ def is_executor_usable(
     )
 
 
+# The names of a program's own module, which another process does not import by that name:
+# ``__main__``, and ``__mp_main__``, as ``multiprocessing`` names it in a process it starts.
+_MAIN_MODULES: Final = frozenset({"__main__", "__mp_main__"})
+
+
+def _module_holds(module_name: str, qualname: str, obj: object) -> bool:
+    """Whether the module that ``sys.modules`` maps ``module_name`` to holds ``obj`` itself
+    (``is``, never ``==``) under the dotted ``qualname``, each part read with ``getattr``, as the
+    loading process finds it (``_load_reference``): nothing where ``sys.modules`` maps the name to
+    no module, by its own type, such as None; nothing where a part is empty or a read raises. A
+    program's own module (``_MAIN_MODULES``) holds what it holds: each caller decides which of
+    those names it takes."""
+    found: object = sys.modules.get(module_name)
+    if not _of_type(found, _stdlib_types.ModuleType):
+        return False
+    try:
+        for part in qualname.split("."):
+            if not part:
+                return False
+            found = getattr(found, part)
+    except Exception:  # noqa: BLE001 - an attribute can raise anything; it then holds nothing there
+        return False
+    return found is obj
+
+
 def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> bool:
     """Whether ``obj``, a class, a function or a ``typing.TypeVar``, is one cloudpickle would
     pickle by value (``_should_pickle_by_reference``, and ``_typevar_reduce`` for a ``TypeVar``),
-    decided through public interfaces only: no module in ``sys.modules`` holds it by its name, a
-    class's or a function's qualified name or a ``TypeVar``'s ``__name__`` (one defined in
-    ``__main__``, a lambda, one defined in a function or built at run time by
+    decided through public interfaces only: its module is ``__main__``, no module holds it by its
+    name, a class's or a function's qualified name or a ``TypeVar``'s ``__name__``
+    (``_module_holds``: a lambda, one defined in a function or built at run time by
     ``pydantic.create_model``, or a copy unpickled by value, whose module is not imported or holds
     another object by that name), or its module is registered by value (discovery registers the
-    project's modules, ``discovery._track_root_modules``). Where ``obj.__module__`` is None, its
+    project's modules, ``discovery._track_root_modules``). As cloudpickle does, it excludes
+    ``__main__`` alone: one that ``__mp_main__`` holds, as ``multiprocessing`` names a program's
+    own module in a process it starts, goes by reference. Where ``obj.__module__`` is None, its
     module is the one ``_module_holding`` finds, as cloudpickle's ``_whichmodule`` finds it.
+    Unlike cloudpickle, it takes nothing that ``sys.modules`` maps a name to that is no module, and
+    no part of a name whose read raises, for a module that holds ``obj``.
     This answers ``True`` for some builtin types that cloudpickle does not send by value, such as
     ``types.FunctionType`` and ``types.ModuleType``, which it sends by their names in ``types``,
     and ``NoneType``, which cloudpickle sends as ``type(None)``. For ``_reduce_bound_method``,
     nothing binds a method to ``None``, and a method bound to a function or a module loads from
     the form it gives; ``_forking_reducer_override`` leaves every builtin type to
     ``ForkingPickler`` without asking this."""
-    name = obj.__name__ if isinstance(obj, typing.TypeVar) else obj.__qualname__
+    name = obj.__name__ if _of_type(obj, typing.TypeVar) else obj.__qualname__
     # Typeshed declares ``str``, but a function made with globals that lack ``__name__`` has None.
     module_name = cast("str | None", obj.__module__)
     if module_name is None:
@@ -182,12 +227,8 @@ def _sent_by_value(obj: type | _stdlib_types.FunctionType | typing.TypeVar) -> b
         module_name = _module_holding(obj, name)
         if module_name is None:
             return True
-    else:
-        found: object = None if module_name == "__main__" else sys.modules.get(module_name)
-        for part in name.split("."):
-            found = getattr(found, part, None)
-        if found is not obj:
-            return True
+    elif module_name == "__main__" or not _module_holds(module_name, name, obj):
+        return True
     return loaded_source.pickled_by_value(module_name, cloudpickle.list_registry_pickle_by_value())
 
 
@@ -205,16 +246,16 @@ def _module_sent_by_value(name: str) -> bool:
 
 
 def _module_holding(obj: object, path: str) -> str | None:
-    """The name of the first module in ``sys.modules``, other than ``__main__`` and
-    ``__mp_main__``, that holds ``obj`` by the dotted name ``path``, or None: the module
-    cloudpickle's ``_whichmodule`` gives an object whose ``__module__`` is None. A module whose
-    attributes raise while it is searched is skipped, as cloudpickle skips it."""
+    """The name of the first module in ``sys.modules``, other than a program's own
+    (``_MAIN_MODULES``), a module by its own type, that holds ``obj`` by the dotted name ``path``,
+    or None: the module cloudpickle's ``_whichmodule`` gives an object whose ``__module__`` is None.
+    A module whose attributes raise while it is searched is skipped, as cloudpickle skips it."""
     parts = path.split(".")
     # A copy, since a module's attribute can import. Typed ``dict[str, ModuleType]``, but a
     # program can put any object in ``sys.modules``.
     modules = cast("dict[str, object]", sys.modules.copy())
     for name, module in modules.items():
-        if name in {"__main__", "__mp_main__"} or not isinstance(module, _stdlib_types.ModuleType):
+        if name in _MAIN_MODULES or not _of_type(module, _stdlib_types.ModuleType):
             continue
         found: object = module
         try:
@@ -247,7 +288,7 @@ def _reduce_bound_method(
     ``pd.Timestamp.now``, only through its class.
     """
     owner = method.__self__
-    owner_class: type = owner if isinstance(owner, type) else type(owner)
+    owner_class: type = owner if _of_type(owner, type) else type(owner)
     name = method.__name__
     if _sent_by_value(owner_class):
         definer = next((cls for cls in owner_class.__mro__ if name in vars(cls)), None)
@@ -302,14 +343,21 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # the worker would load registries of empty classes silently, the builder and the state setter
 # its reduce of a function names (``_make_function``, ``_function_setstate``), which ``Pickler``
 # checks for before it loads a function on its module's dictionary or into its module version's
-# namespace, and its reduce of a module (``_module_reduce``), which ``Pickler`` keeps for a
-# module it sends by reference and ``_JobPickler``'s dispatch table for a module that has no
-# module version (``_reduce_module``).
+# namespace, its reduce of a module (``_module_reduce``), which ``Pickler`` keeps for a module it
+# sends by reference and ``_JobPickler``'s dispatch table for a module that has no module version
+# (``_reduce_module``), and the names of the globals a code object reads
+# (``_extract_code_globals``), whose values it sends with a function by value, which
+# ``_Bindings.add_module`` takes for each function of a module sent whole before any attribute
+# of the module pickles, and ``_Bindings.add_class`` for each function a class sent by value
+# carries before any entry of the class's dictionary pickles. ``Pickler.dump`` defers the first
+# own-reduction failure that is not yet a direct read and continues the same, already-failed dump
+# to find later reads. It never replays a pickle or a failed reducer to diagnose that failure.
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
     _MAKE_FUNCTION: Final = cloudpickle_module._make_function  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
     _FUNCTION_SETSTATE: Final = cloudpickle_module._function_setstate  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
     _MODULE_REDUCE: Final = cloudpickle_module._module_reduce  # pyright: ignore[reportPrivateUsage] - cloudpickle's dispatch table names it for a module
+    _CODE_GLOBALS: Final = cloudpickle_module._extract_code_globals  # pyright: ignore[reportPrivateUsage] - the globals cloudpickle sends with a function by value
 except AttributeError as error:
     raise ImportError(
         f"Pivot supports {_SUPPORTED_CLOUDPICKLE}, and cloudpickle {cloudpickle.__version__} is "
@@ -321,7 +369,7 @@ except AttributeError as error:
 class Pickler(cloudpickle.Pickler):
     """loky's pickler for each call and its result (``_get_executor`` names this module to
     ``loky.set_loky_pickler``): cloudpickle's, except for a function, a module and a class
-    cloudpickle sends by value.
+    cloudpickle sends by value, and for what is none of these by its own type.
 
     A function and a module that cloudpickle sends by value load on one dictionary where the
     sender holds them on one: for each sender dictionary that one pickle reaches, as a function's
@@ -339,12 +387,38 @@ class Pickler(cloudpickle.Pickler):
     subclass sent by value or through a registered metaclass reducer
     (``_class_state_in_two_steps``).
 
+    It sorts what it pickles by its own type, never by the ``__class__`` it reports, as a
+    ``wrapt`` wrapper reports the class of the function it wraps. It takes an exact module itself
+    (``_module_object_reduce``) and a class through ``_cloudpickle_class_reduce``, which keeps
+    the reads of the functions a class sent by value carries before its dictionary pickles, and
+    sends every other object by ``_reduce_other_object``: a function and a module of a subclass of
+    ``ModuleType`` as cloudpickle does, and any other object by reference where its module holds
+    it under the qualified name it advertises as the same object, else with its own reduction:
+    the dispatch table's entry, else ``__reduce_ex__``, else ``__reduce__`` where the former is
+    absent. It runs every check the C pickler makes of that reduction, and every read of the
+    object's or the constructor's metadata those checks make, once (``_prepared_reduction``),
+    then hands the C pickler a form that loads as pickle loads the reduction and needs no such
+    read again. ``exceptions.UnsendableValueError`` refuses an object that advertises such a
+    name, or that code sent by value reads directly (``_refuses_unsendable_reads``), whose
+    reduction or its checks fail, naming its binding (``_Bindings``). A failure not yet read
+    directly is retained while that same, already-failed serialization continues with
+    placeholders to find later direct reads. At dump exit that exact object's error is raised,
+    contextual only if traversal completed and found a direct read; otherwise a ``RecursionError``
+    keeps cloudpickle's ``PicklingError`` wrapper. No pickle is replayed for diagnosis.
+
     ``_queue_table`` is a joblib queue's sending table, set only where ``_JobPickler`` pickles for
     that send: its reducers then win over Pivot's and cloudpickle's, in the class-state probe too
-    (``_SubclassProbe``). It is None for every other pickle, so the coordinator and
-    standard-library pools keep their precedence."""
+    (``_SubclassProbe``), and before an object's importable-identity reference. It is None for
+    every other pickle, so the coordinator and standard-library pools keep their precedence."""
+
+    # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
+    # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
+    # which the coordinator sends. A module's trial pickle (``_ModuleTrialPickler``) and a stage's
+    # pool (``_JobPickler``) keep pickle's own error for such a value.
+    _refuses_unsendable_reads: ClassVar[bool] = True
 
     _made_modules: dict[int, _MadeModuleRecord]
+    _bindings: _Bindings
     _queue_table: _DispatchTable | None = None
 
     def __init__(
@@ -353,29 +427,82 @@ class Pickler(cloudpickle.Pickler):
         protocol: int | None = None,
         buffer_callback: typing.Callable[[pickle.PickleBuffer], object] | None = None,
     ) -> None:
+        # Interpret once as C does, before cloudpickle's ``int`` can use an override instead.
+        if protocol is not None:
+            protocol = operator.index(protocol)
         super().__init__(file, protocol, buffer_callback)
+        # cloudpickle retains negative aliases in ``proto`` after its C base selects the highest.
+        if self.proto < 0:
+            self.proto: int = pickle.HIGHEST_PROTOCOL
         # The module made at load for each sender dictionary this pickler has reached, by the
         # dictionary's id, beside the dictionary, which keeps that id from going to another
         # dictionary while the pickler lasts, as cloudpickle keys the namespace it makes for a
         # function's globals.
         self._made_modules = dict[int, _MadeModuleRecord]()
+        self._bindings = _Bindings(self._refuses_unsendable_reads)
 
+    @override
+    def dump(self, obj: object) -> None:
+        """Record one refusal, finishing an already-failed dump to discover later direct reads.
+
+        Only a failure of an object's own reduction or of its checks can start continuation with
+        placeholders. A failure while pickle saves what a reduction holds keeps its own error. If
+        traversal cannot finish, retain the first error, with cloudpickle's ``PicklingError``
+        wrapper for a ``RecursionError``. Never start another serialization.
+
+        The supported loky range depends on ``_CallItem.fn`` retaining the submitted callable.
+        """
+        receiver: StageCall | None = None
+        if type(obj) is loky.process_executor._CallItem and type(obj.fn) is StageCall:  # pyright: ignore[reportPrivateUsage] - loky's feeder keeps the submitted callable here
+            receiver = cast("StageCall", obj.fn)
+        try:
+            completed = False
+            try:
+                super().dump(obj)
+                completed = True
+            except Exception:  # noqa: BLE001 - a retained earlier failure keeps precedence
+                if self._bindings.failure is None:
+                    raise
+            failure = self._bindings.failure
+            if failure is not None:
+                value, error = failure
+                if completed and self._bindings.read_directly(value):
+                    raise exceptions.UnsendableValueError(
+                        _refusal_message(self._bindings.binding(value), value, None)
+                    ) from error
+                if _of_type(error, RecursionError):
+                    raise pickle.PicklingError(
+                        "Could not pickle object as excessively deep recursion required."
+                    ) from error
+                raise error
+        except exceptions.UnsendableValueError as error:
+            if receiver is not None and receiver.refusal is None:
+                receiver.refusal = str(error)
+            raise
+        finally:
+            receiver = None
+
+    # Its actual-type probe: `pytest packages/pivot/tests/execution/test_worker_pickling.py::
+    # test_pickler_preserves_actual_object_type`.
     @override
     def reducer_override(self, obj: object) -> object:
         # By its exact type, as cloudpickle's dispatch table takes a module: an instance of a
-        # subclass of ``ModuleType`` goes as cloudpickle sends it.
+        # subclass of ``ModuleType`` goes as cloudpickle sends it. cloudpickle's own override
+        # sees a class alone: it takes a function by ``isinstance``, which reads ``__class__``.
         if type(obj) is _stdlib_types.ModuleType:
             return self._module_object_reduce(obj)
-        reduced = super().reducer_override(obj)
-        if not isinstance(obj, type) or not _is_class_reduce(reduced):
-            return reduced
-        make, args, state, _, _, set_state = reduced
-        steps = _class_state_in_two_steps(
-            obj, state, set_state, self.dispatch_table, self._queue_table
-        )
-        if steps is None:
-            return _make_class_once, (make, args), state, None, None, set_state
-        return _make_class_once, (make, args), steps, None, None, _keep_class
+        if _of_type(obj, type):
+            reduced = _cloudpickle_class_reduce(self, self._bindings, obj)
+            if not _is_class_reduce(reduced):
+                return reduced
+            make, args, state, _, _, set_state = reduced
+            steps = _class_state_in_two_steps(
+                obj, state, set_state, self.dispatch_table, self._queue_table, self._bindings
+            )
+            if steps is None:
+                return _make_class_once, (make, args), state, None, None, set_state
+            return _make_class_once, (make, args), steps, None, None, _keep_class
+        return _reduce_other_object(self, self._bindings, obj, self._queue_table)
 
     @override
     def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
@@ -386,7 +513,9 @@ class Pickler(cloudpickle.Pickler):
         on one dictionary. A module that this makes first starts with cloudpickle's own
         ``base_globals``, the module attributes it sends with a function (``__package__``,
         ``__name__``, ``__path__`` and ``__file__``, where the sender holds them)."""
-        make, args, state, listitems, dictitems, set_state = self._cloudpickle_function_reduce(func)
+        make, args, state, listitems, dictitems, set_state = _cloudpickle_function_reduce(
+            self, self._bindings, func
+        )
         code, base_globals, name, argdefs, closure = args
         made = self._made_module(func.__globals__, base_globals)
         return (
@@ -402,36 +531,26 @@ class Pickler(cloudpickle.Pickler):
         """The reduce of ``module``, an exact ``ModuleType`` (``reducer_override``): where
         cloudpickle sends it by value (``_module_sent_by_value``), it loads as the module made at
         load for its dictionary (``_made_module``), which pickle memoizes before the module's
-        contents (``_module_contents``), which go as its state (``_set_made_module_contents``).
-        Else, and where its ``__name__`` is missing or not a ``str``, it goes as cloudpickle sends
-        it (``_module_reduce``), whose rule reads that name."""
+        contents (``_module_contents``), which go as its state (``_set_made_module_contents``),
+        each named through the module, with what each function the module carries reads directly
+        kept first (``_Bindings.add_module``). Else, and where its ``__name__`` is missing or not a
+        ``str``, it goes as cloudpickle sends it (``_module_reduce``), whose rule reads that
+        name."""
         namespace = _MODULE_DICT(module)
         name = _namespace_name(namespace)
         if name is None or not _module_sent_by_value(name):
             return _MODULE_REDUCE(module)
         made = self._made_module(namespace, {})
+        contents = _module_contents(namespace)
+        self._bindings.add_module(name, namespace, contents)
         return (
             _made_module_itself,
             (made.module,),
-            _module_contents(namespace),
+            contents,
             None,
             None,
             _set_made_module_contents,
         )
-
-    def _cloudpickle_function_reduce(self, func: _stdlib_types.FunctionType) -> _FunctionReduce:
-        """cloudpickle's own reduce of ``func``, which it sends by value, in the form
-        ``_FunctionReduce`` (``_is_function_reduce``): a reduce of another form raises
-        ``pickle.PicklingError`` naming the installed cloudpickle and ``_SUPPORTED_CLOUDPICKLE``,
-        so nothing of the function reaches the loading process."""
-        reduced = cloudpickle.Pickler._dynamic_function_reduce(self, func)
-        if not _is_function_reduce(reduced):
-            raise pickle.PicklingError(
-                f"cloudpickle {cloudpickle.__version__} reduces {func!r} in a form Pivot does not "
-                + "read, so Pivot cannot load it into its module's namespace. Pivot supports "
-                + f"{_SUPPORTED_CLOUDPICKLE}."
-            )
-        return reduced
 
     def _made_module(
         self, namespace: dict[str, object], base: dict[str, object]
@@ -445,6 +564,746 @@ class Pickler(cloudpickle.Pickler):
             record = _MadeModuleRecord(namespace, module, _MadeModuleDict(module))
             self._made_modules[id(namespace)] = record
         return record
+
+
+def _cloudpickle_function_reduce(
+    pickler: cloudpickle.Pickler, bindings: _Bindings, func: _stdlib_types.FunctionType
+) -> _FunctionReduce:
+    """cloudpickle's own reduce of ``func``, which it sends by value, in the form
+    ``_FunctionReduce`` (``_is_function_reduce``): a reduce of another form raises
+    ``pickle.PicklingError`` naming the installed cloudpickle and ``_SUPPORTED_CLOUDPICKLE``,
+    so nothing of the function reaches the loading process. ``bindings`` then keep each value
+    the function's code reads from outside its body (``_Bindings.add_function``), before pickle
+    reaches any of them. ``Pickler``, ``_JobPickler`` and ``_SubclassProbe`` reduce a function
+    sent by value here."""
+    reduced = cloudpickle.Pickler._dynamic_function_reduce(pickler, func)
+    if not _is_function_reduce(reduced):
+        raise pickle.PicklingError(
+            f"cloudpickle {cloudpickle.__version__} reduces {func!r} in a form Pivot does not "
+            + "read, so Pivot cannot load it into its module's namespace. Pivot supports "
+            + f"{_SUPPORTED_CLOUDPICKLE}."
+        )
+    _, slot_state = cast("_FunctionState", reduced[2])
+    bindings.add_function(func, cast("dict[str, object]", slot_state["__globals__"]))
+    return reduced
+
+
+def _cloudpickle_class_reduce(
+    pickler: cloudpickle.Pickler, bindings: _Bindings, cls: type
+) -> object:
+    """cloudpickle's own reduce of ``cls``, a class by its own type, as its pickler's
+    ``reducer_override`` gives it. Where that sends ``cls`` by value (``_is_class_reduce``),
+    ``bindings`` then keep each entry of the class's dictionary, the one the reduce carries, and
+    what each function of it that the pickle sends by value reads directly
+    (``_Bindings.add_class``), before pickle reaches any entry. ``Pickler``, ``_JobPickler`` and
+    ``_SubclassProbe`` reduce a class here."""
+    reduced = cloudpickle.Pickler.reducer_override(pickler, cls)
+    if _is_class_reduce(reduced):
+        bindings.add_class(cls.__qualname__, reduced[2][0])
+    return reduced
+
+
+class _Binding(NamedTuple):
+    """An object one pickle reached (``_Bindings``) and its binding: ``name``, in the module or
+    the class whose name or qualified name ``owner`` is, or of a function's code where it is
+    None."""
+
+    value: object
+    owner: str | None
+    name: object
+
+    def text(self) -> str:
+        """The binding as the refusal names it: ``W``, ``company.local.W``, ``Holder.fn``."""
+        return f"{self.name}" if self.owner is None else f"{self.owner}.{self.name}"
+
+
+@final
+class _Bindings:
+    """The bindings through which one pickle reaches what it sends, kept as it reaches the places
+    that bind them, for the refusal, ``exceptions.UnsendableValueError``
+    (``_reduce_other_object``), to name what holds the object it refuses (``binding``): each global
+    (cloudpickle's extracted ``__globals__``), positional default, keyword-only default and closure
+    variable of a function sent by value, by its name (``add_function``), and each attribute of a
+    module and each entry of the dictionary of a class sent by value, through the module's name or
+    the class's qualified name (``add_namespace``, ``add_module``, ``add_class``). An object's
+    first binding stays its own. Where ``reads`` is set, the values that a function's code reads
+    directly are kept apart too (``read_directly``): the refusal reaches them whatever their type.
+    ``_reduce_other_object`` retains the first failure of an object's own reduction or of its
+    checks that is not yet read directly (``failure``) and continues that same, already-failed
+    dump with placeholders, so later functions and their direct reads are reached, including
+    through the shared subclass probe. Each object is kept by its id beside the object, so no
+    lookup runs its ``__eq__`` or ``__hash__``."""
+
+    def __init__(self, reads: bool) -> None:
+        self._names = dict[int, _Binding]()
+        self._reads = dict[int, object]() if reads else None
+        self.reads = reads
+        self.failure: tuple[object, Exception] | None = None
+
+    def add_function(
+        self, func: _stdlib_types.FunctionType, globals_read: dict[str, object]
+    ) -> None:
+        """Keep, as read directly by ``func``'s code, the globals it reads (``globals_read``),
+        by name, its positional defaults, by the names its code gives the last parameters, its
+        keyword-only defaults, by name, and the values of its closure, by its free variables'
+        names; an empty cell is a variable not bound yet. Its defaults and closure are read with
+        ``tuple``'s and ``dict``'s own iteration, as ``_function_parts`` reads them."""
+        code = func.__code__
+        for name, value in globals_read.items():
+            self._add_read(name, value)
+        defaults = func.__defaults__
+        if defaults is not None:
+            parameters = code.co_varnames[: code.co_argcount]
+            values = tuple(_TUPLE_ITEMS(defaults))
+            for name, value in zip(reversed(parameters), reversed(values), strict=False):
+                self._add_read(name, value)
+        keyword_defaults = func.__kwdefaults__
+        if keyword_defaults is not None:
+            for name, value in tuple(_DICT_ITEMS(keyword_defaults)):
+                self._add_read(name, value)
+        closure = func.__closure__
+        if closure is not None:
+            for name, cell in zip(code.co_freevars, _CLOSURE_CELLS(closure), strict=False):
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                self._add_read(name, value)
+
+    def add_namespace(self, owner: str, namespace: dict[str, object]) -> None:
+        """Keep each entry of ``namespace``, the dictionary of a module or a class sent by value,
+        bound through ``owner``, the module's name or the class's qualified name. A snapshot,
+        which ``tuple`` builds in C under the GIL: a thread can set an attribute meanwhile."""
+        for name, value in tuple(_DICT_ITEMS(namespace)):
+            key = id(value)
+            if key not in self._names:
+                self._names[key] = _Binding(value, owner, name)
+
+    def add_module(
+        self, owner: str, namespace: dict[str, object], attributes: dict[str, object]
+    ) -> None:
+        """Keep ``attributes``, those of a module sent by value whose dictionary is
+        ``namespace``, bound through ``owner``, the module's name (``add_namespace``); then, where
+        reads are kept, what each function the module carries reads directly
+        (``_functions_carried``, ``_add_carried``), before pickle reaches any attribute. Pickle
+        sends the attributes in the order the module defined them, so a value defined above a
+        function that reads it would otherwise reach the pickle before the function."""
+        self.add_namespace(owner, attributes)
+        if self._reads is None:
+            return
+        for func in _functions_carried(owner, namespace, attributes):
+            self._add_carried(func)
+
+    def add_class(self, owner: str, namespace: dict[str, object]) -> None:
+        """Keep each entry of ``namespace``, the dictionary that cloudpickle sends with a class it
+        sends by value, bound through ``owner``, the class's qualified name (``add_namespace``);
+        then, where reads are kept, what each function of the class that the pickle sends by
+        value reads directly (``_functions_sent_with_class``, ``_add_carried``), before pickle
+        reaches any entry. cloudpickle sends the entries in the order of their names (its
+        ``_extract_class_dict`` sorts them), so a value whose name sorts before that of a function
+        that captures it, as a default or a closure variable, would otherwise reach the pickle
+        before the function. A function of the class that goes by reference, as a library's
+        does, goes without what it captures, which stays unread."""
+        self.add_namespace(owner, namespace)
+        if self._reads is None:
+            return
+        for func in _functions_sent_with_class(namespace):
+            self._add_carried(func)
+
+    def read_directly(self, obj: object) -> bool:
+        """Whether the code of a function this pickle sends by value reads ``obj`` directly."""
+        return self._reads is not None and id(obj) in self._reads
+
+    def binding(self, obj: object) -> str | None:
+        """What the refusal names as holding ``obj``: its own binding, quoted, else the first
+        kept that holds it one level down (``_binding_inside``); None where none does."""
+        own = self._names.get(id(obj))
+        if own is not None:
+            return f"'{own.text()}'"
+        for held in self._names.values():
+            inside = _binding_inside(held.value, held.text(), obj)
+            if inside is not None:
+                return inside
+        return None
+
+    def _add_read(self, name: object, value: object) -> None:
+        key = id(value)
+        if key not in self._names:
+            self._names[key] = _Binding(value, None, name)
+        if self._reads is not None:
+            self._reads[key] = value
+
+    def _add_carried(self, func: _stdlib_types.FunctionType) -> None:
+        """Keep what ``func``, a function the pickle sends by value, reads directly
+        (``add_function``), its globals being those cloudpickle sends with it
+        (``_CODE_GLOBALS``), as ``func.__globals__`` holds them."""
+        namespace = func.__globals__
+        names = _CODE_GLOBALS(func.__code__)
+        self.add_function(func, {name: namespace[name] for name in names if name in namespace})
+
+
+def _functions_carried(
+    owner: str, namespace: dict[str, object], attributes: dict[str, object]
+) -> list[_stdlib_types.FunctionType]:
+    """The functions that a module sent by value carries, each of which the pickle sends by value:
+    among ``attributes``, the module's, each that is a function by its own type whose globals are
+    ``namespace``, the module's dictionary, and, one level down, each such function in the
+    dictionary of a class among them whose own ``__module__`` is ``owner``, the module's name,
+    plain, that of a ``staticmethod`` or a ``classmethod`` or an accessor of a ``property``
+    (``_functions_of_member``), read through ``type``'s own descriptor (``_CLASS_DICT``)."""
+    carried = list[_stdlib_types.FunctionType]()
+    for value in tuple(_DICT_VALUES(attributes)):
+        candidates: tuple[object, ...] = (value,)
+        if _of_type(value, type):
+            members = _CLASS_DICT(value)
+            module_name = members.get("__module__")
+            if not _of_type(module_name, str) or str.__str__(module_name) != owner:
+                continue
+            candidates = tuple(
+                function
+                for member in tuple(members.values())
+                for function in _functions_of_member(member)
+            )
+        for candidate in candidates:
+            if type(candidate) is _stdlib_types.FunctionType and candidate.__globals__ is namespace:
+                carried.append(candidate)
+    return carried
+
+
+def _functions_sent_with_class(namespace: dict[str, object]) -> list[_stdlib_types.FunctionType]:
+    """The functions that a class sent by value carries in ``namespace``, the dictionary
+    cloudpickle sends with it, each that the pickle sends by value itself (``_sent_by_value``),
+    as cloudpickle decides it where it reaches the function: each entry that is a function by its
+    own type, the function of a ``staticmethod`` or a ``classmethod`` entry and each accessor of a
+    ``property`` entry (``_functions_of_member``)."""
+    carried = list[_stdlib_types.FunctionType]()
+    for member in tuple(_DICT_VALUES(namespace)):
+        for candidate in _functions_of_member(member):
+            if type(candidate) is _stdlib_types.FunctionType and _sent_by_value(candidate):
+                carried.append(candidate)
+    return carried
+
+
+def _functions_of_member(member: object) -> tuple[object, ...]:
+    """The functions of ``member``, an entry of a class's dictionary, read through their own
+    descriptors: that of a ``staticmethod`` or a ``classmethod`` (``_STATICMETHOD_FUNC``,
+    ``_CLASSMETHOD_FUNC``), the getter, setter and deleter of a ``property``, each None where it
+    has none (``_PROPERTY_FGET``, ``_PROPERTY_FSET``, ``_PROPERTY_FDEL``); else ``member``
+    itself."""
+    kind = type(member)
+    if issubclass(kind, staticmethod):
+        return (_STATICMETHOD_FUNC(member),)
+    if issubclass(kind, classmethod):
+        return (_CLASSMETHOD_FUNC(member),)
+    if issubclass(kind, property):
+        return (_PROPERTY_FGET(member), _PROPERTY_FSET(member), _PROPERTY_FDEL(member))
+    return (member,)
+
+
+def _binding_inside(container: object, name: str, obj: object) -> str | None:
+    """How the refusal names ``obj`` where ``container``, bound as ``name``, holds it one level
+    down, by their exact types, read with no method of a subclass: ``'name[0]'`` in a ``list`` or
+    a ``tuple``, ``'name[key]'``, with the key's ``repr``, among a ``dict``'s values,
+    ``an element of 'name'`` in a ``set`` or a ``frozenset``, and ``'name.func'``,
+    ``'name.args[0]'`` or ``'name.keywords[key]'`` in a ``functools.partial``; else None."""
+    kind = type(container)
+    if kind is list or kind is tuple:
+        for index, item in enumerate(cast("Sequence[object]", container)):
+            if item is obj:
+                return f"'{name}[{index}]'"
+    elif kind is dict:
+        for key, item in cast("dict[object, object]", container).items():
+            if item is obj:
+                return f"'{name}[{key!r}]'"
+    elif kind is set or kind is frozenset:
+        if any(item is obj for item in cast("Iterable[object]", container)):
+            return f"an element of '{name}'"
+    elif kind is functools.partial:
+        if _PARTIAL_FUNC(container) is obj:
+            return f"'{name}.func'"
+        for index, item in enumerate(_PARTIAL_ARGS(container)):
+            if item is obj:
+                return f"'{name}.args[{index}]'"
+        for key, item in _PARTIAL_KEYWORDS(container).items():
+            if item is obj:
+                return f"'{name}.keywords[{key!r}]'"
+    return None
+
+
+def _function_metadata(obj: object) -> tuple[str, str] | None:
+    """The module and the qualified name ``obj`` advertises, as a function does, where its
+    ``__qualname__`` and then its ``__module__`` are each a non-empty string, a ``str`` or an
+    object of a subclass of it by its own type (``_of_type``), normalized to an exact ``str``
+    through ``str``'s own ``__str__``, so no ``__hash__``, ``__eq__`` or ``split`` of a subclass
+    runs where the name is checked and looked up; else None, also where a read raises, as a lazy
+    proxy's does where its target fails to load."""
+    try:
+        advertised: object = getattr(obj, "__qualname__", None)
+        if not _of_type(advertised, str):
+            return None
+        qualname = str.__str__(advertised)
+        if not qualname:
+            return None
+        advertised = getattr(obj, "__module__", None)
+    except Exception:  # noqa: BLE001 - a proxy's read can raise anything; it then advertises none
+        return None
+    if not _of_type(advertised, str):
+        return None
+    module_name = str.__str__(advertised)
+    if not module_name:
+        return None
+    return module_name, qualname
+
+
+def _sent_by_reference(obj: object, module_name: str, qualname: str) -> bool:
+    """Whether ``obj``, which advertises ``module_name`` and ``qualname`` (``_function_metadata``),
+    goes by reference (``_load_reference``): the module is no program's own (``_MAIN_MODULES``),
+    which another process does not import by that name, ``qualname`` names no function's local,
+    neither the module nor a package of it is registered by value
+    (``loaded_source.pickled_by_value``), whose copy the worker would not import, and the module
+    holds ``obj`` itself under ``qualname`` (``_module_holds``)."""
+    return (
+        module_name not in _MAIN_MODULES
+        and "<locals>" not in qualname
+        and not loaded_source.pickled_by_value(
+            module_name, cloudpickle.list_registry_pickle_by_value()
+        )
+        and _module_holds(module_name, qualname, obj)
+    )
+
+
+def _load_reference(module_name: str, qualname: str) -> object:
+    """What an object sent by reference loads as (``_reduce_other_object``): module
+    ``module_name``, imported, then each dotted part of ``qualname`` read with ``getattr``."""
+    found: object = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        found = getattr(found, part)
+    return found
+
+
+# An attribute or an entry that is absent, told apart from a present None.
+_ABSENT: Final = object()
+
+
+def _own_reduction(pickler: cloudpickle.Pickler, obj: object) -> object:
+    """Run pickle's own lookup once: dispatch table, __reduce_ex__, then absent-only __reduce__."""
+    reducer = pickler.dispatch_table.get(type(obj), _ABSENT)
+    if reducer is not _ABSENT:
+        return cast("typing.Callable[[object], object]", reducer)(obj)
+    method: object = getattr(obj, "__reduce_ex__", _ABSENT)
+    if method is not _ABSENT:
+        return cast("typing.Callable[[int], object]", method)(pickler.proto)
+    method = getattr(obj, "__reduce__", _ABSENT)
+    if method is not _ABSENT:
+        return cast("typing.Callable[[], object]", method)()
+    raise pickle.PicklingError(f"can't pickle '{_type_name(type(obj))}' object: {obj!r}")
+
+
+def _check_reduction(reduced: object) -> str | tuple[object, ...]:
+    """Refuse ``reduced``, an object's own reduce value, with the C pickler's message where the C
+    pickler refuses its shape: neither a ``str`` nor a ``tuple``, a tuple of fewer than 2 or more
+    than 6 items, a first item not callable, a second not a ``tuple``, a fourth or fifth neither
+    None nor an iterator, or a sixth neither None nor callable. It runs no code of the object, of
+    a ``tuple`` subclass (``_TUPLE_ITEMS``) or of an item's type, and advances neither items
+    iterator. Return the string or native tuple for ``_prepared_reduction``'s metadata checks."""
+    if _of_type(reduced, str):
+        return reduced
+    if not _of_type(reduced, tuple):
+        # NotImplemented returned from reducer_override would run the object's reduce again.
+        raise pickle.PicklingError("__reduce__ must return a string or tuple")
+    items = tuple(_TUPLE_ITEMS(cast("tuple[object, ...]", reduced)))
+    if not 2 <= len(items) <= 6:
+        raise pickle.PicklingError("tuple returned by __reduce__ must contain 2 through 6 elements")
+    if not callable(items[0]):
+        raise pickle.PicklingError(
+            "first item of the tuple returned by __reduce__ must be callable"
+        )
+    if not _of_type(items[1], tuple):
+        raise pickle.PicklingError(
+            "second item of the tuple returned by __reduce__ must be a tuple"
+        )
+    for index, position in ((3, "fourth"), (4, "fifth")):
+        if len(items) <= index or items[index] is None:
+            continue
+        kind = type(items[index])
+        # PyIter_Check reads tp_iternext, not __iter__, and accepts an inherited __next__ too.
+        if not any("__next__" in _CLASS_DICT(base) for base in _CLASS_MRO(kind)):
+            raise pickle.PicklingError(
+                f"{position} element of the tuple returned by __reduce__ must be an iterator, "
+                + f"not {_type_name(kind)}"
+            )
+    if len(items) == 6 and items[5] is not None and not callable(items[5]):
+        raise pickle.PicklingError(
+            "sixth element of the tuple returned by __reduce__ must be a function, "
+            + f"not {_type_name(type(items[5]))}"
+        )
+    return items
+
+
+def _prepared_reduction(protocol: int, obj: object, reduced: object) -> tuple[object, ...]:
+    """``reduced``, ``obj``'s own reduce value at ``protocol``, checked as the C pickler checks it
+    (``_check_reduction``), its header resolved as the C pickler resolves it, and given back in a
+    form the C pickler then writes without reading any metadata of ``obj`` or of what ``reduced``
+    names, so each read that code of either can answer runs once, here.
+
+    The header is what the C pickler reads before it saves what ``reduced`` holds: the global a
+    string names (``_prepared_global``), and for a tuple, at protocol 2 and later, its callable's
+    ``__name__``, which makes ``copyreg.__newobj__`` (``_prepared_new``) and
+    ``copyreg.__newobj_ex__`` (``_prepared_new_ex``) reductions pickle's own NEWOBJ and NEWOBJ_EX.
+    Any other tuple goes as a call of its callable with its arguments (``_load_called``). Each form
+    names only a loader of this module and passes the reduction's own parts, items iterators,
+    state and state setter unchanged, so pickle saves them as it saves them from ``reduced``, in
+    the same order. A failure raises the C pickler's error; the caller decides whether it refuses
+    ``obj`` (``_reduce_other_object``)."""
+    checked = _check_reduction(reduced)
+    if _of_type(checked, str):
+        return _prepared_global(protocol, obj, checked)
+    items = checked
+    func, arguments, rest = items[0], cast("tuple[object, ...]", items[1]), items[2:]
+    kind = None
+    if protocol >= 2:
+        name: object = getattr(func, "__name__", None)
+        kind = str.__str__(name) if _of_type(name, str) else None
+    if kind == "__newobj_ex__":
+        return (*_prepared_new_ex(protocol, arguments), *rest)
+    if kind == "__newobj__":
+        return (*_prepared_new(obj, arguments), *rest)
+    return (_load_called, (func, arguments), *rest)
+
+
+def _prepared_new(obj: object, arguments: tuple[object, ...]) -> tuple[object, ...]:
+    """The C pickler's checks of a ``copyreg.__newobj__`` reduction of ``obj`` with
+    ``arguments``, the class and then its own arguments: a class first, which is ``obj``'s
+    ``__class__``, read once (its type where the read finds none); then the form that loads as
+    pickle's NEWOBJ builds the object (``_load_new``)."""
+    parts = tuple(_TUPLE_ITEMS(arguments))
+    if not parts:
+        raise pickle.PicklingError("__newobj__ arglist is empty")
+    cls = parts[0]
+    if not _of_type(cls, type):
+        raise pickle.PicklingError("args[0] from __newobj__ args is not a type")
+    reported: object = getattr(obj, "__class__", _ABSENT)
+    if (type(obj) if reported is _ABSENT else reported) is not cls:
+        raise pickle.PicklingError("args[0] from __newobj__ args has the wrong class")
+    return _load_new, (cls, parts[1:])
+
+
+def _prepared_new_ex(protocol: int, arguments: tuple[object, ...]) -> tuple[object, ...]:
+    """The C pickler's checks of a ``copyreg.__newobj_ex__`` reduction with ``arguments``: a class,
+    a ``tuple`` and a ``dict``; then, from protocol 4, the form that loads as pickle's NEWOBJ_EX
+    builds the object (``_load_new_ex``), and before it, as the C pickler sends it there, a call of
+    a ``functools.partial`` of the class's ``__new__``, read once, here."""
+    parts = tuple(_TUPLE_ITEMS(arguments))
+    if len(parts) != 3:
+        raise pickle.PicklingError(
+            f"length of the NEWOBJ_EX argument tuple must be exactly 3, not {len(parts)}"
+        )
+    cls, args, kwargs = parts
+    if not _of_type(cls, type):
+        raise pickle.PicklingError(
+            "first item from NEWOBJ_EX argument tuple must be a class, "
+            + f"not {_type_name(type(cls))}"
+        )
+    if not _of_type(args, tuple):
+        raise pickle.PicklingError(
+            "second item from NEWOBJ_EX argument tuple must be a tuple, "
+            + f"not {_type_name(type(args))}"
+        )
+    if not _of_type(kwargs, dict):
+        raise pickle.PicklingError(
+            "third item from NEWOBJ_EX argument tuple must be a dict, "
+            + f"not {_type_name(type(kwargs))}"
+        )
+    native_args = cast("tuple[object, ...]", args)
+    keywords = cast("dict[str, object]", kwargs)
+    if protocol >= 4:
+        return _load_new_ex, (cls, native_args, keywords)
+    made = functools.partial(cls.__new__, cls, *_TUPLE_ITEMS(native_args), **keywords)
+    return _load_called, (made, ())
+
+
+def _prepared_global(protocol: int, obj: object, name: str) -> tuple[object, ...]:
+    """The C pickler's resolution of ``name``, the global ``obj`` reduces to, at ``protocol``, and
+    the form that loads it as pickle loads the global the C pickler writes for it.
+
+    The C pickler's ``save_global``: the dotted ``name`` with no ``<locals>`` part, the module
+    ``obj``'s ``__module__`` names, read once, or else the first in ``sys.modules`` that holds
+    ``obj`` there (``_module_named``), imported with ``__import__``, which holds ``obj`` itself at
+    ``name``. From protocol 2, ``copyreg``'s extension code for the global, where it registers one
+    (``_load_extension``). Else the module and the name, the last part only where the module
+    itself holds ``obj`` (``_load_global``); before protocol 4, the first part and then the
+    attributes, with protocol 2's names of Python 2 and the encoding each protocol takes, which
+    fails for a name it cannot encode."""
+    path = str.split(name, ".")
+    if "<locals>" in path:
+        raise AttributeError(f"Can't get local object {name!r}")
+    module_name = _module_named(obj, path)
+    # What ``__module__`` gives, whatever it is: an import of anything but a ``str`` fails.
+    imported = cast("str", module_name)
+    try:
+        __import__(imported, globals(), globals(), ["__doc__"], 0)
+        module: object = sys.modules[imported]
+    except Exception:  # noqa: BLE001 - the C pickler reports any failed import alike
+        module = _ABSENT
+    if module is _ABSENT:
+        raise pickle.PicklingError(f"Can't pickle {obj!r}: import of module {module_name!r} failed")
+    try:
+        found, parent = _attribute_at(module, path)
+    except Exception:  # noqa: BLE001 - the C pickler reports any failed lookup alike
+        found, parent = _ABSENT, None
+    if found is _ABSENT:
+        raise pickle.PicklingError(
+            f"Can't pickle {obj!r}: attribute lookup {name!s} on {module_name!s} failed"
+        )
+    if found is not obj:
+        raise pickle.PicklingError(
+            f"Can't pickle {obj!r}: it's not the same object as {module_name!s}.{name!s}"
+        )
+    if protocol >= 2:
+        code: object = _EXTENSION_REGISTRY.get((module_name, name), _ABSENT)
+        if code is not _ABSENT:
+            number = operator.index(cast("typing.SupportsIndex", code))
+            if not 0 < number <= 0x7FFFFFFF:
+                raise RuntimeError(f"extension code {number} is out of range")
+            return _load_extension, (protocol, number)
+    attributes: tuple[str, ...] = ()
+    if parent is module:
+        name = path[-1]
+    elif protocol < 4:
+        name, attributes = path[0], tuple(path[1:])
+    if protocol >= 4:
+        return _load_global, (protocol, module_name, name, attributes)
+    return _load_global, (protocol, *_global_names(protocol, module_name, name), attributes)
+
+
+def _module_named(obj: object, path: list[str]) -> object:
+    """The module the C pickler takes ``obj``, a global at the dotted ``path``, from: its
+    ``__module__``, read once, where that is not None; else the name of the first module in
+    ``sys.modules`` but ``__main__`` that holds ``obj`` itself at ``path`` (``_attribute_at``);
+    else ``__main__``. A read that raises other than ``AttributeError`` propagates."""
+    named: object = getattr(obj, "__module__", None)
+    if named is not None:
+        return named
+    for module_name, module in tuple(_DICT_ITEMS(sys.modules)):
+        if module is None or (
+            _of_type(module_name, str) and str.__str__(module_name) == "__main__"
+        ):
+            continue
+        if _attribute_at(module, path)[0] is obj:
+            return module_name
+    return "__main__"
+
+
+def _attribute_at(obj: object, path: Sequence[str]) -> tuple[object, object]:
+    """What ``obj`` holds at the dotted ``path``, each part read with ``getattr``, and what holds
+    it, as the C pickler reads a global: ``_ABSENT`` where a read raises ``AttributeError``; any
+    other error propagates."""
+    parent: object = None
+    for part in path:
+        parent = obj
+        obj = getattr(parent, part, _ABSENT)
+        if obj is _ABSENT:
+            break
+    return obj, parent
+
+
+def _global_names(protocol: int, module_name: object, name: str) -> tuple[str, str]:
+    """The module and the global name the C pickler writes before protocol 4: the names Python 2
+    gave them where protocol 2 or earlier maps them (``_compat_pickle``), each in the encoding the
+    protocol takes, UTF-8 at protocol 3 and ASCII before it, as an exact ``str``; a name it cannot
+    encode fails as the C pickler fails it."""
+    module_text = str.__str__(cast("str", module_name))
+    if protocol < 3:
+        mapped = _compat_pickle.REVERSE_NAME_MAPPING.get((module_text, name))
+        if mapped is not None:
+            module_text, name = mapped
+        else:
+            module_text = _compat_pickle.REVERSE_IMPORT_MAPPING.get(module_text, module_text)
+    encoding = "utf-8" if protocol == 3 else "ascii"
+    for text, what in ((module_text, "module"), (name, "global")):
+        try:
+            _ = str.encode(text, encoding)
+        except UnicodeEncodeError:
+            raise pickle.PicklingError(
+                f"can't pickle {what} identifier '{text}' using pickle protocol {protocol}"
+            ) from None
+    return module_text, name
+
+
+def _reduce_other_object(
+    pickler: cloudpickle.Pickler,
+    bindings: _Bindings,
+    obj: object,
+    queue_table: _DispatchTable | None,
+) -> object:
+    """The reduce of ``obj``, no class by its own type, in ``Pickler``, which takes an exact module
+    before it, and in ``_SubclassProbe``, which keeps the sending pickler's ``bindings``: the
+    actual-type policy both share. A function by its own type goes as cloudpickle sends it
+    (``pickler._function_reduce``), by value through the pickler's own
+    ``_dynamic_function_reduce``. A module by its own type goes as cloudpickle sends it
+    (``NotImplemented``): in ``Pickler``, a module of a subclass of ``ModuleType``; in the probe,
+    an exact module too, which the sending pickler's dispatch table takes. Of every other object,
+    one that advertises a module and a qualified name (``_function_metadata``) under which its
+    module holds it as the same object goes by reference (``_sent_by_reference``), whatever its
+    type, unless the sending joblib ``queue_table`` supplies a reducer. That entry runs once,
+    before the reference; otherwise its own reduce never runs, though it would raise, as a
+    ``wrapt`` wrapper's does. Any other object, when reads are kept or it advertises function
+    metadata, uses the C pickler's own reduction: ``_own_reduction`` calls its dispatch table's
+    entry, else ``__reduce_ex__``, else ``__reduce__`` only where the former's lookup raises
+    AttributeError.
+    ``_prepared_reduction`` makes every check the C pickler makes of it, and every read of
+    metadata those checks make, once, without pickling its parts or consuming its iterators, and
+    gives the form the C pickler then writes without those reads. A failure of either refuses an
+    object with metadata or already read directly. Otherwise it retains that first object and
+    error in ``bindings.failure``, and continues the same, already-failed dump with placeholders
+    to reach later direct reads. Once a failure is retained, later failures cannot replace it,
+    and that object's reducer never runs again, including through the subclass probe's shared
+    bindings. ``Pickler.dump`` raises the retained error at exit, contextual only if traversal
+    completed and found it read directly, otherwise wrapping a ``RecursionError`` as cloudpickle
+    does. A failure while pickle saves what the form holds is that part's own. A stage pool's and
+    a module trial's bindings keep no reads, so every object without metadata keeps pickle's own
+    reduction and error."""
+    if type(obj) is _stdlib_types.FunctionType:
+        return pickler._function_reduce(obj)
+    if _of_type(obj, _stdlib_types.ModuleType):
+        return NotImplemented
+    if bindings.failure is not None and bindings.failure[0] is obj:
+        return tuple, ()
+    metadata = _function_metadata(obj)
+    if metadata is not None:
+        if _sent_by_reference(obj, *metadata):
+            if queue_table is not None:
+                reduced = _registered_reduce(obj, queue_table)
+                if reduced is not NotImplemented:
+                    return reduced
+            return _load_reference, metadata
+    elif not bindings.reads:
+        return NotImplemented
+    try:
+        return _prepared_reduction(pickler.proto, obj, _own_reduction(pickler, obj))
+    except Exception as error:  # noqa: BLE001 - retain or refuse any own-reduction failure
+        if bindings.failure is not None:
+            return tuple, ()
+        if metadata is None and not bindings.read_directly(obj):
+            bindings.failure = (obj, error)
+            return tuple, ()
+        raise exceptions.UnsendableValueError(
+            _refusal_message(bindings.binding(obj), obj, metadata)
+        ) from error
+
+
+@final
+class _TrustedLoad(pickle.Unpickler):
+    """The C unpickler running ``program``, one of this module's fixed programs (``_PART``), over
+    ``parts``, objects the enclosing load has made already, which ``persistent_load`` gives by
+    index: so what a loader of ``_prepared_reduction``'s forms makes, pickle's own opcode makes,
+    from those very objects, with no part pickled or read again."""
+
+    def __init__(self, program: bytes, parts: tuple[object, ...]) -> None:
+        super().__init__(io.BytesIO(program))
+        self._parts = parts
+
+    @override
+    def persistent_load(self, pid: object) -> object:
+        return self._parts[cast("int", pid)]
+
+
+# The steps of the fixed programs ``_TrustedLoad`` runs, never built from what a pickle holds:
+# push part 0, 1 or 2 (``_TrustedLoad.persistent_load``).
+_PART: Final = tuple(pickle.BININT1 + bytes((index,)) + pickle.BINPERSID for index in range(3))
+# A protocol's opening, which sets the protocol the C unpickler finds a global by, as the
+# enclosing pickle's opening set it: none before protocol 2, as the C pickler writes none.
+_OPENING: Final = tuple(
+    pickle.PROTO + bytes((protocol,)) if protocol >= 2 else b""
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+)
+_CALL_PROGRAM: Final = _PART[0] + _PART[1] + pickle.REDUCE + pickle.STOP
+_NEW_PROGRAM: Final = _PART[0] + _PART[1] + pickle.NEWOBJ + pickle.STOP
+_NEW_EX_PROGRAM: Final = _PART[0] + _PART[1] + _PART[2] + pickle.NEWOBJ_EX + pickle.STOP
+_GLOBAL_PROGRAMS: Final = tuple(
+    opening + _PART[0] + _PART[1] + pickle.STACK_GLOBAL + pickle.STOP for opening in _OPENING
+)
+_PROTOCOL_PROGRAMS: Final = tuple(opening + pickle.NONE + pickle.STOP for opening in _OPENING)
+# ``copyreg``'s extension registry, its inverse and the cache of what each code loaded as, the
+# dictionaries the C pickler and unpickler read (``_prepared_global``, ``_load_extension``).
+_EXTENSION_REGISTRY: Final = cast(
+    "dict[tuple[object, object], object]", vars(copyreg)["_extension_registry"]
+)
+_INVERTED_REGISTRY: Final = cast("dict[int, object]", vars(copyreg)["_inverted_registry"])
+_EXTENSION_CACHE: Final = cast("dict[int, object]", vars(copyreg)["_extension_cache"])
+
+
+def _load_called(func: object, arguments: object) -> object:
+    """What ``_prepared_reduction`` sends as a call loads as: pickle's own REDUCE of ``func`` with
+    ``arguments``, which passes a ``tuple`` subclass as it is, without iterating it."""
+    return _TrustedLoad(_CALL_PROGRAM, (func, arguments)).load()
+
+
+def _load_new(cls: object, arguments: object) -> object:
+    """What ``_prepared_new`` sends loads as: pickle's own NEWOBJ of ``cls`` with ``arguments``,
+    which calls the class's ``tp_new`` without reading its ``__new__`` through its metaclass."""
+    return _TrustedLoad(_NEW_PROGRAM, (cls, arguments)).load()
+
+
+def _load_new_ex(cls: object, arguments: object, keywords: object) -> object:
+    """What ``_prepared_new_ex`` sends from protocol 4 loads as: pickle's own NEWOBJ_EX of
+    ``cls`` with ``arguments`` and ``keywords``."""
+    return _TrustedLoad(_NEW_EX_PROGRAM, (cls, arguments, keywords)).load()
+
+
+def _load_global(
+    protocol: int, module_name: object, name: object, attributes: tuple[str, ...]
+) -> object:
+    """What ``_prepared_global`` sends without an extension code loads as: the global pickle's own
+    STACK_GLOBAL finds as ``name`` in ``module_name`` under ``protocol``'s rules, then each of
+    ``attributes`` read from it in turn, as the C pickler sends a dotted name before protocol 4."""
+    found: object = _TrustedLoad(_GLOBAL_PROGRAMS[protocol], (module_name, name)).load()
+    for attribute in attributes:
+        found = getattr(found, attribute)
+    return found
+
+
+def _load_extension(protocol: int, code: int) -> object:
+    """What ``_prepared_global`` sends by an extension code loads as, as pickle loads the code:
+    ``copyreg``'s cache of it, else the global its registry gives it, found as the C unpickler
+    finds a global under ``protocol``'s rules and then cached; an unknown code fails as pickle's
+    load fails it."""
+    found = _EXTENSION_CACHE.get(code, _ABSENT)
+    if found is not _ABSENT:
+        return found
+    pair = _INVERTED_REGISTRY.get(code, _ABSENT)
+    if pair is _ABSENT:
+        raise ValueError(f"unregistered extension code {code}")
+    names = tuple(_TUPLE_ITEMS(cast("tuple[object, ...]", pair))) if _of_type(pair, tuple) else ()
+    if len(names) != 2 or not all(_of_type(part, str) for part in names):
+        raise ValueError(f"_inverted_registry[{code}] isn't a 2-tuple of strings")
+    finder = _TrustedLoad(_PROTOCOL_PROGRAMS[protocol], ())
+    _ = finder.load()
+    found = finder.find_class(cast("str", names[0]), cast("str", names[1]))
+    _EXTENSION_CACHE[code] = found
+    return found
+
+
+def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str] | None) -> str:
+    kind = type(obj)
+    name = str.__str__(_CLASS_QUALNAME(kind))
+    try:
+        module = _CLASS_MODULE(kind)
+    except AttributeError:
+        module = None
+    if _of_type(module, str):
+        module = str.__str__(module)
+        if module != "builtins":
+            name = f"{module}.{name}"
+    if metadata is not None:
+        name = f"{name} standing for {metadata[0]}.{metadata[1]}"
+    why = (
+        "which the worker cannot import as the same object and which its own type cannot pickle. "
+        + "Make it inside the stage's code."
+    )
+    if binding is None:
+        return f"Pivot cannot send a value the stage reads to the worker: it holds a {name}, {why}"
+    return f"Pivot cannot send {binding} to the worker: it is a {name}, {why}"
 
 
 class _MadeModuleRecord(NamedTuple):
@@ -560,6 +1419,7 @@ def _class_state_in_two_steps(
     set_state: _SetState,
     dispatch_table: _DispatchTable,
     queue_table: _DispatchTable | None,
+    bindings: _Bindings,
 ) -> _ClassStateInTwoSteps | None:
     """``state``, cloudpickle's state of ``cls``, in two steps where its dictionary reaches a
     subclass sent by value or through a registered metaclass reducer: first every attribute that
@@ -573,13 +1433,15 @@ def _class_state_in_two_steps(
     a field the base declares, or the base's own validator, which a subclass of a subclass inherits,
     fails the worker with ``BrokenProcessPool``. In two steps, the class lacks only attributes that
     reach its subclasses while the worker builds them, and its hooks come with those attributes,
-    so they do not run on the subclasses it builds empty.
+    so they do not run on the subclasses it builds empty. The probe sends or refuses what it
+    reaches with the sending pickler's ``dispatch_table``, ``queue_table`` and shared ``bindings``
+    (``_SubclassProbe``).
     """
     subclasses = {id(subclass) for subclass in type.__subclasses__(cls)}
     if not subclasses:
         return None
     class_dict, slot_state = state
-    probe = _SubclassProbe(cls, subclasses, dispatch_table, queue_table)
+    probe = _SubclassProbe(cls, subclasses, dispatch_table, queue_table, bindings)
     reaching = {name for name, value in class_dict.items() if probe.reaches(value)}
     if not reaching:
         return None
@@ -613,7 +1475,15 @@ class _SubclassProbe(cloudpickle.Pickler):
     subclass reached only through a reducer's arguments, or through the bases they name. It keeps
     its memo across the values it found reaching no such subclass, so within one class's state
     each object is pickled once; an object that several classes' states hold is pickled once per
-    class (``executor/AGENTS.md`` gives the measured worst case)."""
+    class (``executor/AGENTS.md`` gives the measured worst case).
+
+    It sorts what it pickles by its own type: it reduces a class through
+    ``_cloudpickle_class_reduce`` and sends or refuses every other object through
+    ``_reduce_other_object``, with the sending pickler's ``bindings``, which keep the reads of
+    each function and the dictionary of each class it sends by value, with what each function of
+    such a class that goes by value reads. A known refusal leaves the probe and the dump that
+    asked; an unsent object not yet read directly is retained in those bindings while the same,
+    already-failed dump reaches later reads."""
 
     def __init__(
         self,
@@ -621,6 +1491,7 @@ class _SubclassProbe(cloudpickle.Pickler):
         subclasses: set[int],
         dispatch_table: _DispatchTable,
         queue_table: _DispatchTable | None,
+        bindings: _Bindings,
     ) -> None:
         # The C pickler reads its dispatch table as it is initialized, not later.
         self.dispatch_table = dispatch_table
@@ -628,6 +1499,7 @@ class _SubclassProbe(cloudpickle.Pickler):
         super().__init__(_Discarded(), protocol=pickle.HIGHEST_PROTOCOL)
         self._in_stream = {id(base) for base in cls.__mro__}
         self._subclasses = subclasses
+        self._bindings = bindings
 
     def reaches(self, value: object) -> bool:
         """Whether pickling ``value`` would pickle one of the subclasses."""
@@ -643,7 +1515,7 @@ class _SubclassProbe(cloudpickle.Pickler):
     def reducer_override(self, obj: object) -> object:
         if id(obj) in self._in_stream:
             return str, ()
-        if isinstance(obj, type) and id(obj) in self._subclasses:
+        if _of_type(obj, type) and id(obj) in self._subclasses:
             if _sent_by_value(obj) or (type(obj) is not type and type(obj) in self.dispatch_table):
                 raise _SubclassReachedError
             # This is a by-reference leaf; do not make C repeat the metaclass table lookup.
@@ -651,7 +1523,15 @@ class _SubclassProbe(cloudpickle.Pickler):
         reduced = _queue_reducer_override(obj, self._queue_table)
         if reduced is not NotImplemented:
             return reduced
-        return super().reducer_override(obj)
+        if _of_type(obj, type):
+            return _cloudpickle_class_reduce(self, self._bindings, obj)
+        return _reduce_other_object(self, self._bindings, obj, self._queue_table)
+
+    @override
+    def _dynamic_function_reduce(self, func: _stdlib_types.FunctionType) -> tuple[object, ...]:
+        """cloudpickle's reduce of ``func``, which it sends by value, whose reads the sending
+        pickler's bindings keep (``_cloudpickle_function_reduce``)."""
+        return _cloudpickle_function_reduce(self, self._bindings, func)
 
 
 @final
@@ -830,13 +1710,11 @@ type _DispatchTable = Mapping[type, typing.Callable[[Any], str | tuple[Any, ...]
 
 
 def _registered_reduce(obj: object, table: _DispatchTable) -> object:
-    """Use a sending queue's entry once, preserving invalid entries and reducer failures."""
-    try:
-        reducer = table[type(obj)]
-    except KeyError:
+    """Use a sending queue's entry once, preserving invalid entries and lookup/reducer failures."""
+    reducer = table.get(type(obj), _ABSENT)
+    if reducer is _ABSENT:
         return NotImplemented
-    # Keep the call outside the lookup's except: a reducer can itself raise KeyError.
-    reduced = reducer(obj)
+    reduced = cast("typing.Callable[[object], object]", reducer)(obj)
     if reduced is NotImplemented:
         # Returning this sentinel from reducer_override would silently try another serializer.
         raise pickle.PicklingError("__reduce__ must return a string or tuple")
@@ -864,17 +1742,28 @@ class _JobPickler(Pickler):
     The standard-library path keeps its sending table's descriptor reducers, except for the
     ``functools.partial`` reducer that drops attributes. Pivot/cloudpickle entries take priority.
     Only a joblib send sets ``queue_first``: that send's entries instead win over those defaults,
-    including modules and explicitly reduced update-open files. Its ``_queue_table`` belongs to
-    this inner pickle and its subclass probe, holds no stage object and is not kept after the send.
-    ``dump_checked_root`` skips the queue lookup of its root alone, which the outer override has
-    made.
+    including modules, explicitly reduced update-open files and importable-identity references.
+    Its ``_queue_table`` belongs to this inner pickle and its subclass probe, holds no stage
+    object and is not kept after the send. ``dump_checked_root`` skips the queue lookup of its
+    root alone, which the outer override has made.
 
     A function or module with a module version loads into that version's namespace or module
     (``_dynamic_function_reduce``, ``_module_object_reduce``); one without a version keeps
     ``Pickler``'s shared dictionary within the pickle. The default ``ModuleType: _reduce_module``
     table entry lets ``_SubclassProbe`` follow the same versioned contents, unless the sending
     joblib table supplies its own module reducer. The probe also follows registered metaclass
-    reducers. Exact functions and exact-type classes still bypass queue entries."""
+    reducers. Exact functions and exact-type classes still bypass queue entries.
+
+    It reduces a class and sends or refuses every other object as ``Pickler`` does
+    (``_cloudpickle_class_reduce``, ``_reduce_other_object``), but keeps pickle's error for a
+    value that a function it sends by value reads directly, also one that a function of a class
+    it sends by value captures (``_refuses_unsendable_reads``). Without a joblib queue entry, a
+    text file open for update keeps ``_refuse_file_open_for_update``'s ``TypeError``."""
+
+    # A stage's pool sends what it does: a file open for update that a task reads keeps the
+    # refusal that says to pass its path, and a lock keeps pickle's own, as the stage's code made
+    # neither for the pool.
+    _refuses_unsendable_reads: ClassVar[bool] = False
 
     # The id of the root ``dump_checked_root`` dumps, until ``reducer_override`` meets that root or
     # the dump ends: an id only, so the pickler holds no root object.
@@ -944,7 +1833,7 @@ class _JobPickler(Pickler):
         if version is None:
             return super()._dynamic_function_reduce(func)
         _, (code, base_globals, name, argdefs, closure), state, listitems, dictitems, _ = (
-            self._cloudpickle_function_reduce(func)
+            _cloudpickle_function_reduce(self, self._bindings, func)
         )
         return (
             _make_function_in_namespace,
@@ -959,12 +1848,15 @@ class _JobPickler(Pickler):
     def _module_object_reduce(self, module: _stdlib_types.ModuleType) -> tuple[object, ...]:
         """The reduce ``_reduce_module`` gives ``module`` where it has a module version
         (``_module_version``), which loads it as the module of that version in the loading
-        process, even where ``sys.modules`` holds another module of its name; else
+        process, even where ``sys.modules`` holds another module of its name, each of its
+        attributes named through the module (``_Bindings.add_namespace``; this pickler keeps no
+        direct reads, ``_refuses_unsendable_reads``, so it takes no function's reads here); else
         ``Pickler``'s."""
         namespace = _MODULE_DICT(module)
         version = _module_version(namespace)
         if version is None:
             return super()._module_object_reduce(module)
+        self._bindings.add_namespace(version[0], namespace)
         return _reduce_module_of_version(namespace, version)
 
 
@@ -1066,10 +1958,40 @@ def execute_stage_as_job(
     cache_dir: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
 ) -> StageResult:
-    """What the engine submits to a worker for each stage: ``worker.execute_stage``, run as a job
-    of the worker whose sent stage info is ``stage_info`` (``_job_scope``)."""
+    """What a worker runs for each stage, which the engine submits as a ``StageCall`` that loads as
+    this function there: ``worker.execute_stage``, run as a job of the worker whose sent stage info
+    is ``stage_info`` (``_job_scope``)."""
     with _job_scope(stage_info):
         return worker.execute_stage(stage_name, stage_info, cache_dir, output_queue)
+
+
+@final
+class StageCall:
+    """Keep one submission's sending refusal in the parent, never in the worker's pickle."""
+
+    __slots__ = ("refusal",)
+
+    def __init__(self) -> None:
+        self.refusal: str | None = None
+
+    def __call__(
+        self,
+        stage_name: str,
+        stage_info: worker.WorkerStageInfo,
+        cache_dir: pathlib.Path,
+        output_queue: mp.Queue[OutputMessage],
+    ) -> StageResult:
+        return execute_stage_as_job(stage_name, stage_info, cache_dir, output_queue)
+
+    @override
+    def __reduce__(self) -> tuple[typing.Callable[..., object], tuple[str, str]]:
+        return _load_reference, (__name__, execute_stage_as_job.__qualname__)
+
+    def refusal_for(self, error: Exception) -> Exception:
+        """Select this submission's refusal only for a sending pickle failure."""
+        if isinstance(error, pickle.PicklingError) and self.refusal is not None:
+            return exceptions.UnsendableValueError(self.refusal)
+        return error
 
 
 def _of_type[T](obj: object, kind: type[T]) -> typing.TypeIs[T]:
@@ -1104,6 +2026,17 @@ _CLASS_DICT: Final = cast(
 _CLASS_BASES: Final = cast(
     "typing.Callable[[type], tuple[type, ...]]", vars(type)["__bases__"].__get__
 )
+_CLASS_MRO: Final = cast("typing.Callable[[type], tuple[type, ...]]", vars(type)["__mro__"].__get__)
+# A class's names, module and flags, read through ``type``'s own descriptors, which no metaclass's
+# ``__getattribute__`` answers (``_type_name``, ``_refusal_message``).
+_CLASS_NAME: Final = cast("typing.Callable[[type], str]", vars(type)["__name__"].__get__)
+_CLASS_QUALNAME: Final = cast("typing.Callable[[type], str]", vars(type)["__qualname__"].__get__)
+_CLASS_MODULE: Final = cast("typing.Callable[[type], object]", vars(type)["__module__"].__get__)
+_CLASS_FLAGS: Final = cast("typing.Callable[[type], int]", vars(type)["__flags__"].__get__)
+# ``Py_TPFLAGS_IMMUTABLETYPE`` and ``Py_TPFLAGS_HEAPTYPE``: of a class a class statement makes,
+# only the latter, and its C ``tp_name`` is its ``__name__``.
+_IMMUTABLE_TYPE: Final = 1 << 8
+_HEAP_TYPE: Final = 1 << 9
 _METHOD_FUNC: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__func__"].__get__)
 _METHOD_SELF: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__self__"].__get__)
 _STATICMETHOD_FUNC: Final = cast("_MemberRead", vars(staticmethod)["__func__"].__get__)
@@ -1118,17 +2051,33 @@ _PARTIAL_ARGS: Final = cast(
 _PARTIAL_KEYWORDS: Final = cast(
     "typing.Callable[[object], dict[str, object]]", vars(functools.partial)["keywords"].__get__
 )
-# ``dict``'s own ``values``, iteration and ``get``, and ``tuple``'s own iteration, typed for the
-# receivers here: a dictionary that a stage hands over (a function's globals, keyword defaults or
-# attributes, an instance's ``__dict__``) can be a subclass of ``dict``, and a function's closure
-# a subclass of ``tuple``, whose own methods would run its code.
+# ``dict``'s own ``values``, ``items``, iteration and ``get``, and ``tuple``'s own iteration,
+# typed for the receivers here: a dictionary that a stage hands over (a function's globals,
+# keyword defaults or attributes, an instance's ``__dict__``) can be a subclass of ``dict``, and a
+# function's closure or defaults a subclass of ``tuple``, whose own methods would run its code.
 _DICT_VALUES: Final = cast("typing.Callable[[object], Iterable[object]]", dict.values)
+_DICT_ITEMS: Final = cast("typing.Callable[[object], Iterable[tuple[object, object]]]", dict.items)
 _DICT_KEYS: Final = cast("typing.Callable[[object], Iterable[object]]", dict.__iter__)
 _DICT_GET: Final = cast("typing.Callable[[dict[str, object], str], object]", dict.get)
 _CLOSURE_CELLS: Final = cast(
     "typing.Callable[[tuple[_stdlib_types.CellType, ...]], Iterable[_stdlib_types.CellType]]",
     tuple.__iter__,
 )
+_TUPLE_ITEMS: Final = cast(
+    "typing.Callable[[tuple[object, ...]], Iterable[object]]", tuple.__iter__
+)
+
+
+def _type_name(kind: type) -> str:
+    """``kind``'s C ``tp_name``, by which the C pickler's messages name a type: the ``__name__`` of
+    a class a class statement made, else its module and name unless the module is ``builtins``,
+    each read through ``type``'s own descriptors."""
+    name = _CLASS_NAME(kind)
+    flags = _CLASS_FLAGS(kind)
+    if flags & _HEAP_TYPE and not flags & _IMMUTABLE_TYPE:
+        return name
+    module = _CLASS_MODULE(kind)
+    return name if module == "builtins" else f"{module}.{name}"
 
 
 def _namespace_name(namespace: dict[str, object]) -> str | None:
@@ -2160,11 +3109,12 @@ def create_fresh_executor(
     return _get_executor(max_workers, idle_timeout_s=idle_timeout_s, kill_workers=True)
 
 
-# The trial pickle's result for each module cloudpickle pickles by value that a stage reads
-# through its package (`_pickles_alone`), by module object, kept for one engine run: the engine
-# makes one for each run (`Engine._orchestrate_execution`), so a module that many stages read, as a
-# matrix's do, is tried once in a run, and a later run, whose module may hold other values, or be
-# another object after a reload, tries again.
+# Whether the coordinator sends each module cloudpickle pickles by value that a stage reads through
+# its package, as its trial pickle with `_ModuleTrialPickler` decides (`_pickles_alone`), by module
+# object, kept for one engine run: the engine makes one for each run
+# (`Engine._orchestrate_execution`), so a module that many stages read, as a matrix's do, is tried
+# once in a run, and a later run, whose module may hold other values, or be another object after a
+# reload, tries again.
 type PickleTrials = dict[_stdlib_types.ModuleType, bool]
 
 
@@ -2257,6 +3207,16 @@ class _Discarded:
         return len(data)
 
 
+@final
+class _ModuleTrialPickler(Pickler):
+    """``Pickler`` for the trial pickle of a module (``_pickles_alone``), which keeps pickle's own
+    error for a value that a function of the module reads directly
+    (``_refuses_unsendable_reads``): only the refusal of an object that advertises a function's
+    name counts the module as sent."""
+
+    _refuses_unsendable_reads: ClassVar[bool] = False
+
+
 def _sent_submodules(
     names: Sequence[str], pickle_trials: PickleTrials
 ) -> tuple[_stdlib_types.ModuleType | str, ...]:
@@ -2270,18 +3230,20 @@ def _sent_submodules(
     sent by its name, with no trial pickle, for the worker to import before anything of the stage
     runs (`worker._sent_submodules_bound`), not as it unpickles the call, where an import that
     fails would break the pool. One that cloudpickle pickles by value is sent as the module, in
-    the stage's pickle, where it pickles alone (`_pickles_alone`). A module whose pickling raises,
-    as one holding a `threading.Lock` does, is not sent: the worker's call, which would carry it
-    whole, could not be pickled. Why: `docs/architecture/fingerprinting.md`, "Imports a Stage
-    Makes While It Runs"."""
+    the stage's pickle, where it pickles alone or its trial pickle refuses an object it holds that
+    advertises a function's name (`_pickles_alone`), a refusal that the stage's own pickle then
+    raises before the stage runs. A module whose trial pickle raises another error, as one holding
+    a `threading.Lock` does, whether or not a function of it reads the lock, is not sent: the
+    worker's call, which would carry it whole, could not be pickled. Why:
+    `docs/architecture/fingerprinting.md`, "Imports a Stage Makes While It Runs"."""
     by_value = cloudpickle.list_registry_pickle_by_value()
     sent = list[_stdlib_types.ModuleType | str]()
     for name in names:
         package, _, attribute = name.rpartition(".")
         parent = sys.modules.get(package)
-        if not issubclass(type(parent), _stdlib_types.ModuleType):
+        if not _of_type(parent, _stdlib_types.ModuleType):
             continue
-        module = fingerprint.bound_submodule(cast("_stdlib_types.ModuleType", parent), attribute)
+        module = fingerprint.bound_submodule(parent, attribute)
         if module is None:
             continue
         if not loaded_source.pickled_by_value(name, by_value):
@@ -2292,13 +3254,25 @@ def _sent_submodules(
 
 
 def _pickles_alone(module: _stdlib_types.ModuleType, pickle_trials: PickleTrials) -> bool:
-    """Whether cloudpickle pickles `module`, which it pickles by value, alone: its whole namespace,
-    written nowhere, in the coordinator's event loop, once per module object in an engine run
-    (`pickle_trials`)."""
+    """Whether the coordinator sends `module`, which cloudpickle pickles by value, in the stage's
+    pickle: where Pivot's own pickler pickles it alone, its whole namespace, written nowhere, in the
+    coordinator's event loop, once per module object in an engine run (`pickle_trials`), or
+    refuses there an object it holds that advertises a function's name
+    (`exceptions.UnsendableValueError`), which the stage's own pickle then raises before the stage
+    runs. The trial pickles with `_ModuleTrialPickler`, which keeps pickle's own error for a value
+    that a function of the module reads directly, so a module that holds a value pickle cannot
+    send, such as a lock, is left out whether or not its functions read it; the stage's own pickle
+    still refuses such a value that a function it sends by value reads directly. A module left out
+    reaches the worker only where code there imports it itself, as a helper the worker imports by
+    name can, from the module's file; code there that reads it through its package alone then
+    fails in the stage's body. No error leaves the trial, which runs outside the engine's path for
+    a stage that fails."""
     if (known := pickle_trials.get(module)) is not None:
         return known
     try:
-        cloudpickle.dump(module, _Discarded())
+        _ModuleTrialPickler(_Discarded()).dump(module)
+    except exceptions.UnsendableValueError:
+        pickles = True
     except Exception:  # noqa: BLE001 - a module that does not pickle alone is not sent
         pickles = False
     else:
