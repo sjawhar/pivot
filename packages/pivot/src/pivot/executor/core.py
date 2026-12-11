@@ -1264,7 +1264,10 @@ def _load_extension(protocol: int, code: int) -> object:
 def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str] | None) -> str:
     kind = type(obj)
     name = str.__str__(_CLASS_QUALNAME(kind))
-    module = _CLASS_MODULE(kind)
+    try:
+        module = _CLASS_MODULE(kind)
+    except AttributeError:
+        module = None
     if _of_type(module, str):
         module = str.__str__(module)
         if module != "builtins":

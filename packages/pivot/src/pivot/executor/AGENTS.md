@@ -156,7 +156,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     diagnosis, so neither successful nor failed reducers are replayed. Refusal type names use
     `type`'s own module and qualified-name descriptors and `str`'s own implementation, never a
     metaclass lookup or a string subclass's overrides. Only a string module other than `builtins`
-    prefixes the type's qualified name. Non-string module values are never compared or formatted.
+    prefixes the type's qualified name. Absent or non-string module values omit the prefix and
+    are never compared or formatted.
   - The refusal reaches the engine through `core.StageCall`, one per submission:
     `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), whether
     raised immediately or after collecting later direct reads, since loky's feeder replaces the

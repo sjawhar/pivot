@@ -3916,18 +3916,6 @@ class Base:
     assert buffer.getvalue(), "the base should pickle"
 
 
-# The nested identity route extends the source shared with the installed CLI tests.
-_NESTED_WRAPPER_NAMESPACE = """
-
-
-class Namespace:
-    class Inner:
-        @staticmethod
-        @add_thousand
-        def static_square(x):
-            return x * x
-"""
-
 # The refusal (`exceptions.UnsendableValueError`) of an object that the worker cannot import as the
 # same object and whose own type cannot pickle it, whose binding the pickle found (`binding`,
 # quoted) or did not; `kind` names the object's own type and, where it advertises a module and a
@@ -3947,9 +3935,7 @@ _RUNTIME_WRAPPER = "FunctionWrapper standing for wp_wlib.plain_square"
 
 def _helper_wrapt_library(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """The shared wrapper library as module ``wp_wlib``, held until the test ends."""
-    return _helper_imported_module(
-        monkeypatch, shared_wrappers.LIBRARY_SOURCE + _NESTED_WRAPPER_NAMESPACE, "wp_wlib"
-    )
+    return _helper_imported_module(monkeypatch, shared_wrappers.LIBRARY_SOURCE, "wp_wlib")
 
 
 def _square(value: int) -> int:
@@ -6332,22 +6318,39 @@ class _HelperIndexedProtocol:
         return 5
 
 
+_PROTOCOL_PICKLERS = (
+    (pickle.Pickler, "stdlib", pickle.DEFAULT_PROTOCOL),
+    (cloudpickle.Pickler, "cloudpickle", cloudpickle.DEFAULT_PROTOCOL),
+    (executor_core.Pickler, "pivot", cloudpickle.DEFAULT_PROTOCOL),
+)
+_HEADER_BEARING_PROTOCOLS = (
+    *[(value, value, f"native-{value}") for value in range(2, 6)],
+    (-1, 5, "negative-one"),
+    (-2, 5, "negative-two"),
+    (_HelperMisleadingProtocol(5), 5, "int-subclass-five"),
+    (_HelperMisleadingProtocol(-2), 5, "int-subclass-negative"),
+)
+_PROTOCOL_VALUE = """\
+class Value:
+    def __init__(self):
+        self.protocols = []
+
+    def __reduce_ex__(self, protocol):
+        self.protocols.append(protocol)
+        return int, (1009,)
+"""
+
+
 @pytest.mark.parametrize(
     ("pickler", "protocol", "selected"),
     [
         pytest.param(pickler, protocol, selected, id=f"{name}-{case}")
-        for pickler, name, default in [
-            (pickle.Pickler, "stdlib", pickle.DEFAULT_PROTOCOL),
-            (cloudpickle.Pickler, "cloudpickle", cloudpickle.DEFAULT_PROTOCOL),
-            (executor_core.Pickler, "pivot", cloudpickle.DEFAULT_PROTOCOL),
-        ]
+        for pickler, name, default in _PROTOCOL_PICKLERS
         for protocol, selected, case in [
             (None, default, "default"),
-            *[(value, value, f"native-{value}") for value in range(6)],
-            (-1, 5, "negative-one"),
-            (-2, 5, "negative-two"),
-            (_HelperMisleadingProtocol(5), 5, "int-subclass-five"),
-            (_HelperMisleadingProtocol(-2), 5, "int-subclass-negative"),
+            (0, 0, "native-0"),
+            (1, 1, "native-1"),
+            *_HEADER_BEARING_PROTOCOLS,
         ]
     ],
 )
@@ -6357,26 +6360,42 @@ def test_an_accepted_protocol_reaches_the_reducer_and_stream_unchanged(
     selected: int,
     pickler: type[pickle.Pickler],
 ) -> None:
-    source = """\
-class Value:
-    def __init__(self):
-        self.protocols = []
-
-    def __reduce_ex__(self, protocol):
-        self.protocols.append(protocol)
-        return int, (1009,)
-"""
-    value = _helper_held_copies(monkeypatch, source, "wp_protocol")["Value"]()
+    value = _helper_held_copies(monkeypatch, _PROTOCOL_VALUE, "wp_protocol")["Value"]()
     buffer = io.BytesIO()
 
     pickler(buffer, protocol=protocol).dump(value)
 
     assert value.protocols == [selected], "the reducer must receive the C-selected protocol once"
     assert pickle.loads(buffer.getvalue()) == 1009, "the selected reduction must load whole"
-    if selected >= 2:
-        assert buffer.getvalue()[:2] == bytes((0x80, selected)), (
-            "the stream and reducer must use the same protocol"
-        )
+
+
+@pytest.mark.parametrize(
+    ("pickler", "protocol", "selected"),
+    [
+        pytest.param(pickler, protocol, selected, id=f"{name}-{case}")
+        for pickler, name, default in _PROTOCOL_PICKLERS
+        for protocol, selected, case in [
+            (None, default, "default"),
+            *_HEADER_BEARING_PROTOCOLS,
+        ]
+    ],
+)
+def test_a_header_bearing_protocol_emits_the_c_selected_stream_header(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: int | None,
+    selected: int,
+    pickler: type[pickle.Pickler],
+) -> None:
+    value = _helper_held_copies(monkeypatch, _PROTOCOL_VALUE, "wp_protocol")["Value"]()
+    buffer = io.BytesIO()
+
+    pickler(buffer, protocol=protocol).dump(value)
+
+    assert value.protocols == [selected], "the reducer must receive the C-selected protocol once"
+    assert pickle.loads(buffer.getvalue()) == 1009, "the selected reduction must load whole"
+    assert buffer.getvalue()[:2] == bytes((0x80, selected)), (
+        "the stream and reducer must use the same protocol"
+    )
 
 
 def test_an_int_subclass_protocol_uses_the_c_selected_reduction_header(
@@ -6568,6 +6587,24 @@ def call():
     [
         pytest.param("__qualname__", "", "wp_diagnostic.Outer.Value", id="metaclass-qualname"),
         pytest.param("__module__", "", "wp_diagnostic.Outer.Value", id="metaclass-module"),
+        pytest.param(
+            "__module__",
+            'type.__delattr__(Outer.Value, "__module__")\n',
+            "Outer.Value",
+            id="absent-module",
+        ),
+        pytest.param(
+            None,
+            "namespace = {}\n"
+            + 'exec(\'Value = type("Value", (), {"__qualname__": "Outer.Value"})\', namespace)\n'
+            + 'assert "__name__" not in namespace\n'
+            + 'assert "__module__" not in vars(namespace["Value"])\n'
+            + 'namespace["Value"].__init__ = Outer.Value.__init__\n'
+            + 'namespace["Value"].__reduce_ex__ = Outer.Value.__reduce_ex__\n'
+            + 'Outer.Value = namespace["Value"]\n',
+            "Outer.Value",
+            id="absent-module-empty-namespace",
+        ),
         pytest.param(
             None,
             'Outer.Value.__module__ = Text("wp_diagnostic")\n'
