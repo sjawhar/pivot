@@ -712,3 +712,46 @@ def test_a_helper_that_imports_a_module_whose_function_reads_a_lock_runs_as_pyth
     project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
 
     _helper_assert_runs_as_python(project, code, command)
+
+
+@pytest.mark.parametrize("command", _COMMANDS)
+def test_a_capture_with_only_reduce_fallback_runs_as_python(
+    wlib_venv: installed_dists.Venv,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+) -> None:
+    """A missing __reduce_ex__ must retain pickle's working __reduce__ fallback."""
+    code = _HelperCode(
+        """\
+class Value:
+    def __getattribute__(self, name):
+        if name == "__reduce_ex__":
+            raise AttributeError(name)
+        return object.__getattribute__(self, name)
+
+    def __reduce__(self):
+        return type(self), ()
+
+    def __call__(self, x):
+        return x * x + 1000
+
+
+VALUE = Value()
+""",
+        "VALUE(3)",
+        _UNSAFE,
+    )
+    project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
+    plain = helpers.run_cli(
+        project.root,
+        project.home,
+        str(project.venv.python),
+        "-c",
+        "import pickle, pipeline; print(pickle.loads(pickle.dumps(pipeline.VALUE))(3))",
+    )
+    assert (plain.returncode, plain.stdout.strip()) == (0, _CALLED), (
+        f"standard pickle must send this value with __reduce__:\n{installed_dists.shown(plain)}"
+    )
+
+    _helper_assert_runs_as_python(project, code, command)
