@@ -24,7 +24,17 @@ class ScalarNode(Node):
         anchor: Any = None,
     ) -> None: ...
 
-class CollectionNode(Node): ...
+class CollectionNode(Node):
+    def __init__(
+        self,
+        tag: Any,
+        value: Any,
+        start_mark: Any = None,
+        end_mark: Any = None,
+        flow_style: Any = None,
+        comment: Any = None,
+        anchor: Any = None,
+    ) -> None: ...
 
 class MappingNode(CollectionNode):
     value: list[tuple[Node, Node]]
