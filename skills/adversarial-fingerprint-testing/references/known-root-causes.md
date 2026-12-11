@@ -70,10 +70,19 @@ reads retain absence, as do declared parameters without defaults and own datacla
 without defaults or factories. Dataclass fields remain a separate producer; skipped reads,
 unreadable paths and refusals gain no extra missing-name members.
 
+Held-loader replay retains the defining owner's MRO position in `lr:INDEX:REF` reads. Without
+that index, same-named bases collapse in a reference-only lookup: a present member can hide
+another base's absence, so adding an equal value wrongly replays the old row. One pass-memoized
+`_owned_loader_member_lookup` indexes present and absent members by `(INDEX, REF)` for O(1)
+replay lookups. The present-pair `_reachable_loader_members` interface stays unchanged.
+D32 holds such a loader in a partial: unchanged states hit; adding an equal member misses and
+removes `values:`; deleting it misses and restores `values:`; each rebuilt replay matches a
+fresh walk.
+
 `_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
 rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
-existing eligibility of stage/cache inner functions. Schema 48 prevents replay of old AST and
-manifest rows.
+existing eligibility of stage/cache inner functions. Schema 49 prevents replay of old AST and
+manifest rows, including schema-47 and schema-48 manifests missing `values:`.
 
 Limit: one holder that writes two values under one key still gets no `values:` entry, so an
 earlier write can remain hidden. This is not a new code-multiplicity fix: repeated code bodies
@@ -83,6 +92,7 @@ separate.
 Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage`,
 `::test_a_shared_key_value_in_a_loader_reruns_the_stage`,
 `::test_missing_name_invalidates_manifest_cache`,
+`::test_held_loader_same_named_mro_owners_invalidate_manifest_cache` (D32),
 `::test_live_loader_missing_name_changes_manifest`,
 `::test_a_second_process_on_a_warm_state_gives_the_cold_manifest`,
 `::test_only_an_object_its_name_holds_uses_the_persistent_row`,

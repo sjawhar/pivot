@@ -114,6 +114,20 @@ loader-member tag also includes `mro:<i>`, the defining class's index on the que
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
 before hashing makes the digest independent of object addresses and process identity.
 
+Loader-member cache reads use `lr:INDEX:REF`, where `INDEX` is the defining owner's MRO position
+and `REF` is its manifest reference. Replaying `lr:REF` alone would merge same-named bases: a
+present `Base.X` could hide another base's missing `Base.X`. `_owned_loader_member_lookup`
+indexes all present and absent members once per loader class per fingerprint pass; each replay
+then looks up `(INDEX, REF)` in O(1) time. `_reachable_loader_members` keeps its present-pair view
+for other callers. Refusal messages show only the member reference, not the index.
+
+The D32 regression holds a `Reads(_FIRST_BASE, Base)` loader in a partial, with two same-named
+`Base` classes. One supplies `X = 1`; its `load` reads `self.X` and catches a missing `super().X`
+on the other. Adding `Base.X = 1` invalidates the stored manifest and removes
+`values:const:pipeline.Base.X`; deleting it invalidates the row and restores that entry.
+Unchanged states replay, and each cold, invalidated or replayed manifest matches a fresh walk.
+Schema 49 rejects stale schema-47 and schema-48 rows that lack shared-value entries.
+
 Missing-name observations follow the producer's existing read paths:
 
 | Producer | Binding considered when no value is written |
@@ -1466,6 +1480,12 @@ read per user class on the searched MRO. Collection retains those records plus t
 value pairs; rendering sorts the observations for each shared key. A manifest-cache hit replays
 the extra reads to check that a missing name is still missing. This adds in-memory collection
 and replay work even when no `values:` entry is rendered; it is not only a rendering cost.
+
+Parameter reads use `_read_default_step` instead of listing every default for every read.
+For plain functions with exact code, defaults containers and keyword names, it checks keyword
+defaults first, then only the positional-default tail of `co_varnames`.
+An absent parameter allocates no slices, dicts or lists. Other shapes retain the full
+`_function_defaults` path, including its hooks and exceptions.
 
 The `dist:` keys are not in the manifest cache (`sm:`): `registry._compute_fingerprint` adds them after `fingerprint.get_stage_fingerprint_cached` returns, on a hit and a miss alike, because a reinstall to the same path changes no source file, read or by-name origin that a hit re-checks. What they need is read once per process by `installed_distributions`, under a lock, for one worker `sys.path` and one set of pivot's package directories: the metadata directories on the path and each `direct_url.json`; when a stage's keys are first asked for, and only when one of those distributions is installed from git, a local path or a local archive, or cannot be classified, every distribution's requirements (its `Requires-Dist` headers, and an `.egg-info` directory's `requires.txt` when its metadata has none) and RECORD for the distributions that can give a key or a refusal (those, each one whose requirements cannot be read, and each one that requires one of them, directly or through others); every RECORD of a directory, and the files under a reached package's or namespace package's directory, only for the refusal check of [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path), when that section says; the RECORD of each editable distribution of a directory, its paths not resolved, and no other RECORD, once, when `fingerprint.is_library_file` first asks about a file linked there ([Files Linked into site-packages](#files-linked-into-site-packages)); and a keyed distribution's files only when a stage first reaches it. Each RECORD is read once, whichever of these needs it first. A process that asks only about linked files, as a worker does while it imports, reads no requirement and builds no index of those distributions. Each path a RECORD lists for a key or a refusal, and each file under such a directory, is resolved to the path `os.path.realpath` gives, a name at a time from the nearest directory above it already resolved (an entry of the path, or one resolved for an earlier path): each new name, of a directory or of the file, costs one `os.path.islink`, and only a name that is a symbolic link, or is empty, `.` or `..`, is given to `realpath`, with the path up to it. The exception is a RECORD path of PATH_MAX bytes or more in its directory: it is given to `realpath` whole, which keeps nothing from one path to the next; the index still keeps every directory above each listed file, so one RECORD row costs memory of the order of its names times its length, bounded only by installed metadata, which Pivot trusts. Such a path can still name a file, a long name in a shorter directory (as a venv moved into a deep directory leaves it), which the walk lists and which can be a module's origin: it owns that file, and that file is not refused as one that no RECORD lists; its digest, where it is hashed, is `null` when `os.open` refuses the path as that long, so a change to its bytes changes no key. A RECORD path that can name no file (one with a NUL character or a name the filesystem encoding cannot encode) is not resolved: it owns no file, and its digest, where it is hashed, is `null`, as a missing file's is. A manifest with no `byname:` entry reads nothing, and on a path with no distribution installed from git, a local path or a local archive, and none Pivot cannot classify, `fingerprint.add_distribution_keys` looks up no module's origin.
 

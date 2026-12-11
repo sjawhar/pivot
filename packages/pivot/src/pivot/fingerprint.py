@@ -1487,10 +1487,10 @@ def _type_of(value: Any) -> type[Any]:
 # (`_statement_bases`), `fd:NAME` a dataclass field default, `bi:MODULE` a loaded module a function
 # body imports, `lc` the native settings of a C cache wrapper, `hc:INDEX` a class in type hints,
 # `fc:INDEX` a class in a model's field annotations, `lm:NAME` a loader class's `load`, `save` or
-# `empty`, `lr:REF` a member those reach, `cfg:NAME` a loader's config field, `sd:NAME` a model's
-# field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints`,
-# `schema` and `ds`, a function's exact `str` default names and the count of all its defaults
-# (`_default_names_token`), read the visited object itself.
+# `empty`, `lr:INDEX:REF` a member those reach, indexed by its owner on the loader's MRO,
+# `cfg:NAME` a loader's config field, `sd:NAME` a model's field default, and `ns:NAME` an entry of
+# the namespace of a class with no source. `hints`, `schema` and `ds`, a function's exact `str`
+# default names and the count of all its defaults (`_default_names_token`), read the object itself.
 #
 # Value steps, from a value to an object inside it (`_form`): `pf`, `pa:INDEX` and `pk:KEY` a
 # partial's parts, `i:INDEX` a list's, tuple's or deque's item, `s:RANK` a set's member by its
@@ -1527,7 +1527,7 @@ def _read_step(owner: Any, step: str) -> Any:
             case "c":
                 return owner.__closure__[owner.__code__.co_freevars.index(arg)].cell_contents
             case "d":
-                return dict(_function_defaults(owner))[arg]
+                return _read_default_step(owner, arg)
             case "a" | "cfg":
                 return getattr(owner, arg)
             case "sub":
@@ -1566,7 +1566,8 @@ def _read_step(owner: Any, step: str) -> Any:
                 method = _user_defined_method(owner, arg)
                 return _UNREAD if method is None else method
             case "lr":
-                return dict(_reachable_loader_members(owner)).get(arg, _UNREAD)
+                index_text, _, ref = arg.partition(":")
+                return _owned_loader_member_lookup(owner).get((int(index_text), ref), _UNREAD)
             case "u":
                 return unwrap(owner, stop=_stop_at_mark)
             case "cls":
@@ -2198,6 +2199,8 @@ def _with_reach(message: str, paths: list[tuple[str, ...]]) -> str:
         words = list[str]()
         for step in path:
             kind, _, arg = step.partition(":")
+            if kind == "lr":
+                _, _, arg = arg.partition(":")
             phrase = _STEP_WORDS.get(kind, step)
             words.append(phrase.format(arg) if "{}" in phrase else phrase)
         line = f"Reached through: {' -> '.join(words)}."
@@ -3768,14 +3771,15 @@ def _expand_loader(loader: Any, key: str) -> None:
 
 def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     """The edges of a loader-class node (`_Walk`): the walks of its user-defined `load`, `save`
-    and `empty` (`lm:NAME`) and of the members they reach (`lr:REF`,
-    `_reachable_loader_members`), and the hashes of its `load`, `save` and overridden `empty`
-    (`loader:<key>:load`, `:save`, `:empty`). A member the class itself defines is keyed under
-    the node's key. The module of each library class on its MRO, a library loader class's own
-    included, is recorded by name (`_reached_library_module`): the code those classes' methods
-    call is not walked."""
+    and `empty` (`lm:NAME`) and of the members they reach (`lr:INDEX:REF`, indexed by the owner's
+    MRO position, `_owned_loader_members`), and the hashes of its `load`, `save` and overridden
+    `empty` (`loader:<key>:load`, `:save`, `:empty`). A member the class itself defines is keyed
+    under the node's key. The module of each library class on its MRO, a library loader class's
+    own included, is recorded by name (`_reached_library_module`): the code those classes'
+    methods call is not walked."""
     stage_name = _current_stage_name.get() or _class_qualname(loader_type)
     own = f"{_definition_ref(loader_type)}."
+    mro = _class_mro(loader_type)
     for method_name in _LOADER_METHODS:
         method = _user_defined_method(loader_type, method_name)
         if method is not None:
@@ -3784,7 +3788,7 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             with _walking(step):
                 _add_callable(method, f"{key}.{method_name}")
     for owner, ref, member in _owned_loader_members(loader_type):
-        step = f"lr:{ref}"
+        step = f"lr:{_mro_index(mro, owner)}:{ref}"
         binding = f"{key}.{ref.removeprefix(own)}" if owner is loader_type else ref
         _record_read(loader_type, step)
         with _binding_scope("loader-member", binding, step, owner), _walking(step):
@@ -3794,7 +3798,7 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                 )
 
     entries = _entries()
-    for klass in _class_mro(loader_type):
+    for klass in mro:
         # A class whose plain metadata (a `str` label naming a loaded plain module whose
         # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
         # (the standard library, pivot's own packages) gets no entry whatever classifying it
@@ -3967,13 +3971,28 @@ def _user_defined_method(cls: type, name: str) -> Callable[..., Any] | None:
 _LOADER_METHODS = ("load", "save", "empty")
 
 
-def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
+def _reachable_loader_members(  # pyright: ignore[reportUnusedFunction] - Used by loader tests.
+    loader_type: type,
+) -> list[tuple[str, Any]]:
     """The present-member pair view of the shared owner-aware loader traversal."""
     return [
         (reference, value)
         for _, reference, value in _owned_loader_members(loader_type)
         if value is not _UNREAD
     ]
+
+
+def _owned_loader_member_lookup(loader_type: type) -> dict[tuple[int, str], Any]:
+    """Index each reached loader member by its owner's MRO position and manifest reference."""
+
+    def collect() -> dict[tuple[int, str], Any]:
+        mro = _class_mro(loader_type)
+        return {
+            (_mro_index(mro, owner), reference): value
+            for owner, reference, value in _owned_loader_members(loader_type)
+        }
+
+    return _memoized("loader-member-lookup", loader_type, collect)
 
 
 def _owned_loader_members(loader_type: type) -> list[tuple[type, str, Any]]:
@@ -5056,6 +5075,34 @@ def _is_artifact_handles(value: object, handle_type: type) -> bool:
         items = cast("list[object] | tuple[object, ...]", value)
         return bool(items) and all(issubclass(type(item), handle_type) for item in items)
     return False
+
+
+def _read_default_step(func: Any, name: str) -> Any:
+    """Read one default without materializing every default for an absent parameter."""
+    # Other callables may expose defaults through hooks; preserve their original reads.
+    if type(func) is not types.FunctionType:
+        return dict(_function_defaults(func))[name]
+    code = func.__code__
+    positional = func.__defaults__
+    keyword = func.__kwdefaults__
+    if (
+        type(code) is not types.CodeType
+        or (positional is not None and type(positional) is not tuple)
+        or (keyword is not None and type(keyword) is not dict)
+        or (keyword is not None and any(type(key) is not str for key in keyword))
+        or (positional is not None and len(positional) > code.co_argcount)
+    ):
+        return dict(_function_defaults(func))[name]
+    if keyword is not None and name in keyword:
+        return keyword[name]
+    if positional is not None:
+        count = len(positional)
+        argcount = code.co_argcount
+        # A hand-built code object can repeat a name; dict(_function_defaults(...)) keeps the last.
+        for offset in range(count - 1, -1, -1):
+            if code.co_varnames[argcount - count + offset] == name:
+                return positional[offset]
+    return _UNREAD
 
 
 def _function_defaults(func: Callable[..., Any]) -> list[tuple[str, Any]]:

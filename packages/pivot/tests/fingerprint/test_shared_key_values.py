@@ -1431,6 +1431,122 @@ def test_missing_name_invalidates_manifest_cache(
     _helper_script(tmp_path, case, _MISSING_CACHE_SCRIPT, kind)
 
 
+_HELD_LOADER_CACHE_SCRIPT = r"""
+import pathlib
+import sys
+from unittest import mock
+from pivot import api, discovery, fingerprint
+from pivot.storage import state
+
+root = pathlib.Path.cwd()
+with state.StateDB(root / ".pivot"):
+    pass
+with api.project_scope(root):
+    registered = discovery.discover_pipeline(project_root=root, all_pipelines=True, strict_all=True)
+    assert registered is not None
+    info = registered.get_stage("probe/result")
+    pipeline = sys.modules["pipeline"]
+    values_key = "values:const:pipeline.Base.X"
+    original = fingerprint._try_manifest_cache_hit
+    hits = []
+
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        hits.append(result is not None)
+        return result
+
+    def compute(expected_hit):
+        hits.clear()
+        manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+        assert hits and all(hit is expected_hit for hit in hits), (expected_hit, hits)
+        return manifest
+
+    manifests = []
+    patched = mock.patch.object(
+        fingerprint, "_try_manifest_cache_hit", autospec=True, side_effect=observe
+    )
+    with patched:
+        for index, expected_output in enumerate(("1:missing", "1:1", "1:missing")):
+            if index == 1:
+                pipeline.Base.X = 1
+            elif index == 2:
+                del pipeline.Base.X
+            current = compute(False)
+            fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+            assert current == fresh, "A cold or invalidated row must match a fresh walk"
+            assert info["func"]() == expected_output
+            assert current["const:pipeline.Base.X"] == "1"
+            assert (values_key in current) is (index != 1), current
+            manifests.append(current)
+
+            fingerprint.flush_ast_hash_cache()
+            fingerprint.flush_manifest_cache()
+            db = fingerprint._get_state_db()
+            assert db is not None, "A missing database proves no cache property"
+            cache_key = fingerprint._make_manifest_cache_key("probe/result", info["func"])
+            assert cache_key.startswith(b"sm:")
+            assert db.get_raw(cache_key) is not None, "Every state must have a stored manifest row"
+            replay = compute(True)
+            assert replay == current, "Each unchanged state must replay its stored row"
+            fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+            assert replay == fresh, "A rebuilt row's replay must match a fresh walk"
+    assert manifests[0] != manifests[1], "Binding the missing owner's member changes the manifest"
+    assert manifests[2] == manifests[0], "Deleting the member restores the missing state"
+"""
+
+
+def test_held_loader_same_named_mro_owners_invalidate_manifest_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    case = _Case(
+        before="""\
+import functools
+import pathlib
+from pivot import Pipeline, loaders, stage
+
+
+class Base(loaders.Reader[str]):
+    X = 1
+
+    def load(self, path):
+        try:
+            second = str(super().X)
+        except AttributeError:
+            second = "missing"
+        return str(self.X) + ":" + second
+
+
+_FIRST_BASE = Base
+
+
+class Base(loaders.Reader[str]):
+    pass
+
+
+class Reads(_FIRST_BASE, Base):
+    pass
+
+
+def _read(reader):
+    return reader.load(pathlib.Path("unused"))
+
+
+_BOUND = functools.partial(_read, Reads())
+
+
+@stage
+def result() -> str:
+    return _BOUND()
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+    )
+    _helper_project(tmp_path, case)
+    _helper_script(tmp_path, case, _HELD_LOADER_CACHE_SCRIPT)
+
+
 _LIVE_LOADER_SCRIPT = r"""
 import pathlib
 import sys
@@ -1774,32 +1890,37 @@ def test_a_manifest_cached_under_schema_47_is_not_replayed(
     module = route.load(monkeypatch)
     pipeline = module.pipeline
     info = pipeline.get_stage("probe/result")
-    with monkeypatch.context() as legacy_version:
-        legacy_version.setattr(fingerprint, "_CACHE_SCHEMA_VERSION", 47)
-        legacy = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-        fingerprint.flush_ast_hash_cache()
-        fingerprint.flush_manifest_cache()
-        fingerprint._close_state_db()
-        legacy_key = fingerprint._make_manifest_cache_key("probe/result", info["func"])
-        with state.StateDB(same_stat_project / ".pivot") as db:
-            stored = db.get_raw(legacy_key)
-            assert stored is not None, "The schema-47 control must have a real cached row"
-            row = cast("dict[str, Any]", json.loads(stored))
-            row["m"] = {
+    for version in (47, 48):
+        with monkeypatch.context() as legacy_version:
+            legacy_version.setattr(fingerprint, "_CACHE_SCHEMA_VERSION", version)
+            legacy = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+            fingerprint.flush_ast_hash_cache()
+            fingerprint.flush_manifest_cache()
+            fingerprint._close_state_db()
+            legacy_key = fingerprint._make_manifest_cache_key("probe/result", info["func"])
+            with state.StateDB(same_stat_project / ".pivot") as db:
+                stored = db.get_raw(legacy_key)
+                assert stored is not None, (
+                    f"The schema-{version} control must have a real cached row"
+                )
+                row = cast("dict[str, Any]", json.loads(stored))
+                row["m"] = {
+                    key: value
+                    for key, value in row["m"].items()
+                    if not key.startswith("values:") and ":values:" not in key
+                }
+                db.put_raw(legacy_key, json.dumps(row, separators=(",", ":")).encode())
+            replay = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+            assert "values:default:pipeline._helper.x" not in replay, (
+                f"Schema {version} must replay the planted stale row"
+            )
+            assert replay == {
                 key: value
-                for key, value in row["m"].items()
+                for key, value in legacy.items()
                 if not key.startswith("values:") and ":values:" not in key
             }
-            db.put_raw(legacy_key, json.dumps(row, separators=(",", ":")).encode())
-        replay = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-        assert "values:default:pipeline._helper.x" not in replay, (
-            "Schema 47 must replay the planted stale row"
+        current = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+        assert "values:default:pipeline._helper.x" in current, (
+            f"The schema-{version} stale row must not replay under schema 49"
         )
-        assert replay == {
-            key: value
-            for key, value in legacy.items()
-            if not key.startswith("values:") and ":values:" not in key
-        }
-    current = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert "values:default:pipeline._helper.x" in current, "The schema-47 stale row must not replay"
-    _helper_retains_inner_keys(current)
+        _helper_retains_inner_keys(current)
