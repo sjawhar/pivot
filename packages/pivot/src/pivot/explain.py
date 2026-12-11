@@ -97,11 +97,11 @@ def stages_dir(
 
 
 type ReadListings = dict[
-    tuple[pathlib.Path | None, str],
+    tuple[pathlib.Path | None, str, str],
     listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError,
 ]
-"""Each directory listing read (``listing.read``), by its committed listing file and its
-directory hash: the listing, or why it could not be read (``listed_file_hashes``)."""
+"""Each directory listing read (``listing.read``), by its committed file, directory hash and
+``recorded_by`` words: the listing, or why it could not be read (``listed_file_hashes``)."""
 
 
 class WalkListing(NamedTuple):
@@ -180,8 +180,9 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
     once per directory, so a fresh clone needs no pull; ``read``, when given, keeps each listing
     read, so a caller that asks for many stages reads each one once. If the listing is missing
     or its committed file cannot be used (``listing.read``), the files are left to be hashed on
-    disk. For an unusable committed listing, ``unreadable`` receives the reason for each
-    dependency on it. It is the consumer's problem, not every stage's.
+    disk. For an unusable listing, ``unreadable`` receives the reason for each dependency on it.
+    Hash, count and size refusals name the run-cache row for a producer a row resolved, its lock
+    otherwise. It is the consumer's problem, not every stage's.
     """
     hashes = dict[ArtifactIdentity, HashInfo]()
     wanted = dict[ArtifactIdentity, set[ArtifactIdentity]]()
@@ -197,15 +198,17 @@ def listed_file_hashes(  # noqa: PLR0913 - one value per place a listing can com
         if members is None:
             # None, the cache's object, for a producer a row resolved: what its restore reads
             committed: pathlib.Path | None = None
+            recorded_by = listing.RUN_CACHE_ROW_RECORDS
             if walked is None:
                 committed = listing.output_listing_path(
                     lock.current_stages_dir(stages_dirs[directory.producer], directory.producer),
                     directory,
                 )
+                recorded_by = listing.LOCK_OR_PVT_RECORDS
                 producer_lock = locks.get(directory.producer)
                 if producer_lock is not None:
                     committed = lock.committed_listing(producer_lock, committed)
-            found = _read_listing(committed, record, cache_dir, read)
+            found = _read_listing(committed, record, cache_dir, read, recorded_by=recorded_by)
             if isinstance(found, exceptions.ListingMissingError):
                 continue
             if isinstance(found, exceptions.CorruptListingError):
@@ -225,16 +228,18 @@ def _read_listing(
     record: types.DirHash,
     cache_dir: pathlib.Path | None,
     read: ReadListings | None,
+    *,
+    recorded_by: str = listing.LOCK_OR_PVT_RECORDS,
 ) -> listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError:
-    """The listing ``record`` names (``listing.read``), or why it cannot be read; the one in
-    ``read`` when it holds it, else read and kept there."""
-    key = (committed, record["hash"])
+    """The listing or its read error, reused from ``read`` when present. Hash, count and size
+    refusals name ``recorded_by`` (``listing.read``)."""
+    key = (committed, record["hash"], recorded_by)
     if read is not None and key in read:
         return read[key]
     try:
         members: (
             listing.DirListing | exceptions.ListingMissingError | exceptions.CorruptListingError
-        ) = listing.read(committed, record, cache_dir)
+        ) = listing.read(committed, record, cache_dir, recorded_by=recorded_by)
     except (exceptions.ListingMissingError, exceptions.CorruptListingError) as e:
         members = e
     if read is not None:

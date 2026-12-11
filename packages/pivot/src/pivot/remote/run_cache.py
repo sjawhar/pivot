@@ -284,9 +284,10 @@ async def _read_entry(
 
 def _members(record: types.DirHash, files_dir: pathlib.Path) -> listing.DirListing | RowMiss:
     """The listing of a directory a row names, at ``record``, from the object root
-    ``files_dir``; or the miss that says it cannot be read."""
+    ``files_dir``; or why it cannot be read. Hash, count and size refusals name the run-cache
+    row."""
     try:
-        return listing.read(None, record, files_dir)
+        return listing.read(None, record, files_dir, recorded_by=listing.RUN_CACHE_ROW_RECORDS)
     except (exceptions.CorruptListingError, exceptions.ListingMissingError) as e:
         return RowMiss(
             "object_corrupt",

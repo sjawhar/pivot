@@ -817,16 +817,19 @@ def tree_path(cache_dir: pathlib.Path, directory_hash: str) -> pathlib.Path:
     return get_cache_path(tree_root(cache_dir), directory_hash)
 
 
-def cached_listing(cache_dir: pathlib.Path, record: DirHash) -> listing.DirListing | None:
-    """Return a directory listing from the configured cache or the legacy cache fallback."""
+def cached_listing(
+    cache_dir: pathlib.Path, record: DirHash, *, recorded_by: str = listing.LOCK_OR_PVT_RECORDS
+) -> listing.DirListing | None:
+    """Return a directory listing from the configured cache or the legacy cache fallback.
+    Hash, count and size refusals name ``recorded_by`` (``listing.read``)."""
     try:
-        return listing.read(None, record, cache_dir)
+        return listing.read(None, record, cache_dir, recorded_by=recorded_by)
     except exceptions.ListingMissingError:
         other_files_dir = state_dir_mod.other_cache_files_dir_for(cache_dir)
         if other_files_dir is None:
             return None
         try:
-            members = listing.read(None, record, other_files_dir)
+            members = listing.read(None, record, other_files_dir, recorded_by=recorded_by)
         except exceptions.ListingMissingError:
             return None
         state_dir_mod.report_legacy_state_dir(cache_dir.parent.parent)
