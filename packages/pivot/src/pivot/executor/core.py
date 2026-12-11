@@ -1708,13 +1708,11 @@ type _DispatchTable = Mapping[type, typing.Callable[[Any], str | tuple[Any, ...]
 
 
 def _registered_reduce(obj: object, table: _DispatchTable) -> object:
-    """Use a sending queue's entry once, preserving invalid entries and reducer failures."""
-    try:
-        reducer = table[type(obj)]
-    except KeyError:
+    """Use a sending queue's entry once, preserving invalid entries and lookup/reducer failures."""
+    reducer = table.get(type(obj), _ABSENT)
+    if reducer is _ABSENT:
         return NotImplemented
-    # Keep the call outside the lookup's except: a reducer can itself raise KeyError.
-    reduced = reducer(obj)
+    reduced = cast("typing.Callable[[object], object]", reducer)(obj)
     if reduced is NotImplemented:
         # Returning this sentinel from reducer_override would silently try another serializer.
         raise pickle.PicklingError("__reduce__ must return a string or tuple")
