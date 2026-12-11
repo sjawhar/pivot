@@ -1254,11 +1254,6 @@ def _load_extension(protocol: int, code: int) -> object:
 
 
 def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str] | None) -> str:
-    """The message of the refusal of ``obj``, ``exceptions.UnsendableValueError``, on one line:
-    what holds it, ``binding`` (``_Bindings.binding``), or, where none was found, a value the stage
-    reads; its own type, named with its module unless that is ``builtins``, and what it stands for
-    where it advertises a module and a qualified name (``metadata``); and the fix, to make it
-    inside the stage's code."""
     kind = type(obj)
     name = kind.__qualname__
     if kind.__module__ != "builtins":

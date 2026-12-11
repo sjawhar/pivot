@@ -1,26 +1,3 @@
-"""How a stage calls a function of an installed library behind a `wrapt` decorator, through the
-installed `pivot` CLI, against what a plain `python` run of the same code prints.
-
-The library `wlib` (`_WLIB`) is a small setuptools distribution installed into a venv over this
-test environment, never put on `PYTHONPATH`. Its decorator adds 1000 to what the function it wraps
-returns, so a call of the wrapper gives 1009, and a wrapper sent to the worker as the plain
-function it wraps gives 9. A wrapper the worker can import by its module and qualified name as the
-same object runs as plain Python does, however the pipeline imports or binds it. A wrapper that the
-stage reads from outside its own body, that the worker cannot import as the same object and whose
-own type cannot be pickled whole fails the stage before its body runs, with one error that names
-the binding, the wrapper's own type and the fix (make it inside the stage's code); so does a value
-the stage's code reads directly that cannot be pickled (a lock, under unsafe fingerprinting, also
-one that a static method of a class sent by value captures as its default). An unsendable value
-reached only inside another value keeps the generic error of a task that cannot be pickled.
-
-Every stage body writes the file `body-entered` first, so a refusal test sees whether the body
-ran. Each test makes its own project and runs `pivot repro` or `pivot run -f`, so no cache hit can
-pass it. The venv is made once for the module (`wlib_venv`). The routes that need unsafe
-fingerprinting set `core.unsafe_fingerprinting` in the project's config, the switch that
-`PIVOT_UNSAFE_FINGERPRINTING=1` also sets, since `installed_dists.run_pivot` keeps every `PIVOT*`
-variable from the command it runs.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -104,9 +81,6 @@ class ReboundHolder:
         return x * x
 """
 
-# The project's `pipeline.py`: after the lines `{imports}`, the stage `installed_dists.STAGE`
-# writes the file `{sentinel}` (`_SENTINEL`) in the project's root and then returns the text of
-# `{expression}`, which `installed_dists.OUTPUT` holds once it runs.
 _SENTINEL = "body-entered"
 _PIPELINE = """\
 import pathlib
@@ -126,9 +100,7 @@ with Pipeline("p") as pipeline:
     make()
 """
 
-# What every call of a wrapper gives, as the stage writes it and a plain run prints it.
 _CALLED = "1009"
-# The fix that the refusal of an object the worker cannot get ends with.
 _FIX = "inside the stage"
 # What loky gives in place of every other error of a task that cannot be pickled.
 _GENERIC = "Could not pickle the task to send it to the workers."
@@ -212,17 +184,12 @@ helper = maker({fn})"""
 
 @dataclasses.dataclass(frozen=True)
 class _HelperCode:
-    """A project whose `pipeline.py` (`_PIPELINE`) holds `imports` and whose stage returns the text
-    of `expression`, with `files` in its root and `extra_files` in a `PYTHONPATH` entry outside it
-    (`shared_namespace.pythonpath_entry`), each path relative to the directory that holds it."""
-
     imports: str
     expression: str
     files: Mapping[str, str] = dataclasses.field(default_factory=dict[str, str])
     extra_files: Mapping[str, str] = dataclasses.field(default_factory=dict[str, str])
 
 
-# The two commands that run the stage, each in a new project.
 _COMMANDS = [
     pytest.param(("repro",), id="repro"),
     pytest.param(("run", "-f", installed_dists.STAGE), id="run"),
@@ -231,9 +198,6 @@ _COMMANDS = [
 
 @pytest.fixture(scope="module")
 def wlib_venv(tmp_path_factory: pytest.TempPathFactory) -> installed_dists.Venv:
-    """A venv over this test environment (`installed_dists.make_venv`) into which `wlib`
-    (`_WLIB`), and `company-client` and `Fix_Lib` for the sent-submodule routes
-    (`shared_namespace.install_client_and_fixlib`), are installed from their paths."""
     root = tmp_path_factory.mktemp("wlib")
     venv = installed_dists.make_venv(root / "venv")
     shared_namespace.install_client_and_fixlib(venv, root / "src", shared_namespace.CLIENT_FILES)
@@ -249,7 +213,6 @@ def _helper_project(
     venv: installed_dists.Venv,
     code: _HelperCode,
 ) -> installed_dists.Project:
-    """A new project (`installed_dists.make_project_in`) run by `venv`, of `code`."""
     project = installed_dists.make_project_in(
         tmp_path,
         venv,
@@ -264,14 +227,11 @@ def _helper_project(
 
 
 def _helper_written(project: installed_dists.Project) -> str | None:
-    """What the stage wrote to `installed_dists.OUTPUT`, None where it wrote nothing."""
     output = project.root / installed_dists.OUTPUT
     return output.read_text() if output.exists() else None
 
 
 def _helper_plain_run(project: installed_dists.Project, code: _HelperCode) -> str:
-    """What the venv's plain `python`, run in the project's root, which is on its path, prints of
-    `code`'s imports and expression; the test fails unless it exits 0."""
     ran = helpers.run_cli(
         project.root,
         project.home,
@@ -288,8 +248,6 @@ def _helper_plain_run(project: installed_dists.Project, code: _HelperCode) -> st
 def _helper_assert_runs_as_python(
     project: installed_dists.Project, code: _HelperCode, command: tuple[str, ...]
 ) -> None:
-    """`pivot <command> --json` exits 0 and runs `installed_dists.STAGE` once, which writes what a
-    plain run of `code` prints (`_helper_plain_run`), and both are `_CALLED`."""
     ran = installed_dists.run_pivot(project, *command, "--json")
     statuses = [
         event["status"]
@@ -306,14 +264,10 @@ def _helper_assert_runs_as_python(
 
 
 def _helper_names(text: str, name: str) -> bool:
-    """Whether `text` holds `name` as a whole word: no word character next to it."""
     return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text) is not None
 
 
 def _helper_reason(ran: subprocess.CompletedProcess[str], _type_name: str = "") -> str:
-    """The reason of the one `stage_complete` event of `installed_dists.STAGE` that `pivot ...
-    --json`, run as `ran`, printed; the test fails unless there is one and its stage failed.
-    `_type_name` goes unread: it gives the signature of the readers of `_FORMATS`."""
     events = [
         event
         for event in installed_dists.stage_complete_events(ran)
@@ -326,8 +280,6 @@ def _helper_reason(ran: subprocess.CompletedProcess[str], _type_name: str = "") 
 
 
 def _helper_line_of_type(ran: subprocess.CompletedProcess[str], type_name: str) -> str:
-    """The one line of a plain `pivot ...` run, `ran`, that names `type_name` as a whole word; the
-    test fails unless there is one and the run reports `installed_dists.STAGE` failed once."""
     failed = ran.stdout.count(f"{installed_dists.STAGE} FAILED")
     assert failed == 1, (
         f"{installed_dists.STAGE} must be reported failed once, not {failed} times:\n"
@@ -342,9 +294,6 @@ def _helper_line_of_type(ran: subprocess.CompletedProcess[str], type_name: str) 
     return named[0]
 
 
-# The two output formats of a refusal: the command's flags, and how the diagnostic is read of its
-# output, the stage being failed (the reason of its `stage_complete` event, or the one plain line
-# that names the refused object's type).
 _FORMATS = [
     pytest.param((), _helper_line_of_type, id="plain"),
     pytest.param(("--json",), _helper_reason, id="jsonl"),
@@ -354,8 +303,6 @@ _FORMATS = [
 def _helper_assert_never_ran(
     project: installed_dists.Project, ran: subprocess.CompletedProcess[str], what: str
 ) -> None:
-    """`pivot ...`, run as `ran` (`what` in a failure), exits nonzero, and its stage
-    `installed_dists.STAGE` neither entered its body, nor wrote its output, nor has a lock."""
     found = (
         ran.returncode != 0,
         (project.root / _SENTINEL).exists(),
@@ -399,14 +346,6 @@ def test_installed_wrapper_calls_match_python(
     code: _HelperCode,
     command: tuple[str, ...],
 ) -> None:
-    """A stage that calls `wlib`'s wrapped function imported by name (`by-name`), through the
-    module (`module`), as a library class's method (`library-class`), behind `functools.wraps`
-    (`functools-wraps`), rebound to a project global (`rebound`), made inside the stage's body
-    (`runtime-in-body`), as a stable static method bound under a dotted name (`dotted-static`), or
-    as a rebound static method called through its class inside the body
-    (`rebound-static-in-body`): `pivot repro` and `pivot run -f` run it once and it writes 1009, as
-    a plain `python` run of the same code prints. Were an importable wrapper pickled with its own
-    reduce, the stage would fail with loky's generic pickling error."""
     project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
 
     _helper_assert_runs_as_python(project, code, command)
@@ -538,23 +477,6 @@ def test_unsendable_capture_fails_before_body(
     flags: tuple[str, ...],
     diagnostic_of: Callable[[subprocess.CompletedProcess[str], str], str],
 ) -> None:
-    """A stage that reads from outside its body an object that the worker cannot import as the
-    same object and whose own type cannot be pickled whole: a runtime wrapper as a global
-    (`runtime-global`), the library's runtime wrapper imported under another name
-    (`import-alias`), a new bound wrapper of a static method (`rebound-static`), a lock read
-    directly (`unsafe-lock-global`), a runtime wrapper inside a list global
-    (`unsafe-wrapper-in-list`), held by the project's part of a namespace package that only the
-    coordinator sends (`sent-submodule`), a helper's global, positional default, keyword-only
-    default or closure variable (`helper-*`), a partial's function (`partial`), a by-value class's
-    attribute that the subclass probe reads (`class-state`), a lock that a by-value class's static
-    method captures as its default, named through the class (`unsafe-class-default`), or a wrapper
-    a project module defines (`project-wrapper`). `pivot repro` and `pivot run -f` exit nonzero,
-    the stage fails before its body runs, writing nothing and leaving no lock, and its one error
-    names the binding `binding`, the object's own type `type_name` and the fix, to make it inside
-    the stage's code, in plain output and in the JSONL `stage_complete` reason alike, with no
-    traceback and not loky's generic pickling error. Were the wrapper sent as the function it
-    wraps, the stage would run and write 9; were the class's lock pickled before its static
-    method's default is taken, the stage would fail with loky's generic error."""
     project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
     what = shlex.join((*command, *flags))
 
@@ -637,14 +559,6 @@ def test_wrapper_binding_forms_match_python(
     code: _HelperCode,
     command: tuple[str, ...],
 ) -> None:
-    """The success twin of each route of `test_unsendable_capture_fails_before_body` that has one,
-    holding the importable wrapper `lsquare`: imported under another name (`import-alias`), a
-    helper's global, positional default, keyword-only default or closure variable (`helper-*`), a
-    partial's function (`partial`), a by-value class's attribute that the subclass probe reads
-    (`class-state`), held by the project's part of a namespace package that only the coordinator
-    sends (`sent-submodule`), or inside a list global (`unsafe-wrapper-in-list`). `pivot repro` and
-    `pivot run -f` run the stage once and it writes 1009, as a plain `python` run of the same code
-    prints."""
     project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
 
     _helper_assert_runs_as_python(project, code, command)
