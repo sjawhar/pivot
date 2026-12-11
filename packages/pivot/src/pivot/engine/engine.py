@@ -2457,10 +2457,13 @@ class Engine:
         # A template holds no resource: it runs nothing, its instances do
         stage_resources.update({name: {} for name in run_templates})
 
-        # Load config. Startup and every reload check params.yaml, so in watch mode an error
-        # here is an edit the watcher has not reported yet: the pipeline becomes invalid.
+        # Load config. Startup and every reload check params.yaml, so in watch mode an error here
+        # is an edit the watcher has not reported yet: the pipeline becomes invalid. A value the
+        # params class of one of the pipeline's own stages rejects is no error here: that stage's
+        # settle decides cannot_run and sends it to no worker. No instance is added yet, so each
+        # instance key's values are checked here.
         try:
-            overrides = parameters.load_params_yaml(pipeline)
+            overrides = parameters.load_params_yaml(pipeline, validate_values=False)
         except (pivot_exceptions.ParamsError, pivot_exceptions.PipelineConfigError) as exc:
             if not self._watches_filesystem():
                 raise

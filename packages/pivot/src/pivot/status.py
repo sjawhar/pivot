@@ -637,7 +637,9 @@ def walk_run_cache(  # noqa: PLR0913 - the explanations' options beside the walk
                 all_stages=all_stages,
                 stage_dag=stage_dag,
                 store=store,
-                overrides=parameters.load_params_yaml(pipeline),
+                # A value the params class of one of the pipeline's own stages rejects makes that
+                # stage cannot_run (``skip.decide``), not the whole walk an error
+                overrides=parameters.load_params_yaml(pipeline, validate_values=False),
                 default_state_dir=default_state_dir,
                 lock_producers=_Producers.of(locks),
                 producers=_Producers.of({**locks, **result.restored_locks}),
