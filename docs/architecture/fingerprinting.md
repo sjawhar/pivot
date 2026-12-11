@@ -512,7 +512,17 @@ computation read, on a cold walk, a successful manifest-cache hit or a loader-me
 - A default that equaled its file literal when the memo was made compares with an independent
   snapshot of that literal, with exact types at every level. The snapshot comes from
   `ast.literal_eval`, not from the live default, so the first in-place change to a literal list
-  is detected. The source literal's size bounds the comparison work.
+  is detected. Each container's size is compared before its items. A tuple, list or dict
+  compares item by item; a set requires equal sizes and member coverage in both directions.
+  Each live member must match a literal member, and each literal member must match a live
+  member. Matches need not be one-to-one: distinct NaNs with the same repr compare alike.
+  Every member comparison keeps the literal member as its second argument. Member-comparison
+  work in Python is linear in the source literal's size without sets and at most quadratic
+  with sets, including sets inside lists or tuples. It does not grow with the replacement's
+  width or depth. Native iteration has a separate cost: CPython scans the live set's or dict's
+  storage, which can exceed its member count after removals. Each set comparison snapshots
+  immediate member references in one native scan before pairwise matching; dict keys and
+  values use separate ordered passes.
 - Every other valid default compares by identity (`is`) with the actual object the computation
   read. This includes a changed literal container, a `StageParams` instance, any scalar subclass,
   a tuple or frozenset of scalars named by the `def`, a regex, a function, a class, a module, a

@@ -4991,11 +4991,16 @@ _REPR_LITERAL_TYPE_IDS = frozenset(map(id, (float, complex)))
 def equals_literal(value: object, literal: object) -> bool:
     """Whether `value` equals `literal`, a value `ast.literal_eval` gives, with the same exact type
     at every level: a tuple or a list item by item, a dict item by item in order, since a program
-    can observe that order, a set by its size and then its members (`_literal_set_members`), a
-    float or a complex by its repr, and any other scalar with `==`. Each type is compared before
-    anything of `value` is read, and only exact builtin types are read, so no `__eq__`, `__hash__`
-    or `__repr__` of user code runs. The recursion follows `literal`, whose depth its source
-    bounds."""
+    can observe that order, a set by its size and then by matching its members with the literal's
+    (`_equals_literal_set`), a float or a complex by its repr, and any other scalar with `==`.
+    Each type is compared before anything of `value` is read, and only exact builtin types are
+    read, so no `__eq__`, `__hash__` or `__repr__` of user code runs. Each container's size is
+    compared before its items. The recursion follows `literal`: member-comparison work in
+    Python is linear in its size without sets and at most quadratic with sets, independent
+    of the replacement's width or depth. Native set and dict iteration separately scans
+    their storage, which can exceed their member count after removals. Each set comparison
+    scans its live table once to snapshot immediate member references before pairwise
+    matching; dict keys and values are read in separate ordered passes."""
     kind = type(literal)
     if type(value) is not kind:
         return False
@@ -5012,46 +5017,29 @@ def equals_literal(value: object, literal: object) -> bool:
             and all(map(equals_literal, mapping.values(), expected_mapping.values()))
         )
     if kind is set:
-        members = cast("set[object]", value)
-        expected_members = cast("set[object]", literal)
-        if len(members) != len(expected_members):
-            return False
-        keys = _literal_set_members(members)
-        return keys is not None and keys == _literal_set_members(expected_members)
+        return _equals_literal_set(cast("set[object]", value), cast("set[object]", literal))
     if id(kind) in _REPR_LITERAL_TYPE_IDS:
         return repr(value) == repr(literal)
     return id(kind) in _EQUAL_LITERAL_TYPE_IDS and value == literal
 
 
-def _literal_set_members(members: set[object]) -> set[object] | None:
-    """Each of `members` as a key of its exact type and its value (`_literal_key`), so members of
-    equal value and other types differ; None when one has a type no literal set holds, or nests
-    deeper than this process can follow."""
-    keys = set[object]()
+def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
+    """Compare set sizes and member coverage in both directions with `equals_literal`.
+
+    Distinct NaNs with the same repr share a canonical key, so coverage must not require
+    one-to-one matching. Each member comparison follows the literal member's shape.
+    """
+    if len(value) != len(literal):
+        return False
+    # Read once: each member of `literal` is matched against every member, and a set's table,
+    # which iteration scans whole, can be far larger than its size after removals.
+    members = tuple(value)
     try:
-        for member in members:
-            key = _literal_key(member)
-            if key is None:
-                return None
-            keys.add(key)
+        if not all(any(equals_literal(member, item) for member in members) for item in literal):
+            return False
+        return all(any(equals_literal(member, item) for item in literal) for member in members)
     except RecursionError:
-        return None
-    return keys
-
-
-def _literal_key(member: object) -> object | None:
-    """A hashable key of `member`, a member of a set: its exact type with its value, a float's or a
-    complex's value as its repr, and a tuple's members' keys in order; None for any other type.
-    Only exact builtin types are hashed, so no `__hash__` or `__eq__` of user code runs."""
-    kind = type(member)
-    if id(kind) in _REPR_LITERAL_TYPE_IDS:
-        return (kind, repr(member))
-    if id(kind) in _EQUAL_LITERAL_TYPE_IDS:
-        return (kind, member)
-    if kind is tuple:
-        items = [_literal_key(item) for item in cast("tuple[object, ...]", member)]
-        return None if any(item is None for item in items) else (tuple, tuple(items))
-    return None
+        return False
 
 
 def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
