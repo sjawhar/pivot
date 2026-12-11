@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from pivot import discovery, exceptions, hooks, metrics
+from pivot import discovery, display, exceptions, hooks, metrics
 from pivot.cli import errors
 
 logger = logging.getLogger(__name__)
@@ -117,7 +117,7 @@ def pivot_command(
                         finally:
                             metrics.end("cli.discover", _t_discover)
                     except discovery.DiscoveryError as e:
-                        raise click.ClickException(str(e)) from e
+                        raise click.ClickException(display.text_of(e)) from e
                 # Store all_pipelines flag so Engine can use it for watch mode reload
                 if use_all:
                     _store_all_pipelines_in_context(use_all)

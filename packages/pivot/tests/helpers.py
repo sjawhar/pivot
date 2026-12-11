@@ -8,12 +8,13 @@ swapped once its lookup found it, a path removed before a call reads it, a copy 
 through userspace, hard links to one cache object refused, failed or filled to the filesystem's
 limit, a directory made writable for a block, a tree member or every member of a tree made a
 private copy, a tree marked for another listing, the commands that delete a project or a tree a
-commit refused, values that fail the test when they are turned into text, a YAML alias chain that
-doubles at each level, the characters that reorder or break a line, a module imported before Pivot's
-import recorder is installed, venvs that CI-only tests install with uv, a stage's registry entry
-with one JSON dependency, what the coordinator sends a worker to run a stage on raw.txt and that
-run with its deferred writes applied, a stage that ran once for the worker's generation tier, and
-an edit a file watcher sees as one change."""
+commit refused, values that fail the test when they are turned into text, values whose text
+holds a line feed or whose conversion raises, a YAML alias chain that doubles at each level, the
+characters that reorder or break a line, a module imported before Pivot's import recorder is
+installed, venvs that CI-only tests install with uv, a stage's registry entry with one JSON
+dependency, what the coordinator sends a worker to run a stage on raw.txt and that run with its
+deferred writes applied, a stage that ran once for the worker's generation tier, and an edit a
+file watcher sees as one change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -730,6 +731,27 @@ LAYOUT_CONTROLS = [
 ]
 
 
+class MultilineText:
+    """A value whose ``str()`` and ``repr()`` each hold a line feed: outside text that a
+    conversion makes before its control characters are escaped."""
+
+    @override
+    def __str__(self) -> str:
+        return "a\nb"
+
+    @override
+    def __repr__(self) -> str:
+        return "<a\nb>"
+
+
+class FailedConversion:
+    """A value whose ``str()`` raises ``ValueError("conversion failed")``."""
+
+    @override
+    def __str__(self) -> str:
+        raise ValueError("conversion failed")
+
+
 def _converted(calls: list[str], conversion: str) -> NoReturn:
     """Record in ``calls`` that a trap was turned into text by ``conversion``, and fail."""
     calls.append(conversion)
@@ -892,12 +914,10 @@ def run_pivot(
 
 @contextlib.contextmanager
 def restored_cli_logging() -> Iterator[None]:
-    """Lend the root logger to the CLI's logging setup (``cli._setup_logging``) for the block,
-    then give back the root's handlers and level and the ``watchfiles`` logger's level.
+    """Temporarily detach root handlers for a block that configures logging.
 
-    The root's handlers (pytest's capture among them) leave it first, so the setup's
-    ``logging.basicConfig(force=True)`` does not close them; the handlers the block installed
-    leave it at the end.
+    The block may change the root's handlers and level and the ``watchfiles`` logger's level.
+    Restore those saved handlers and levels when the block ends.
     """
     root = logging.getLogger()
     watchfiles_logger = logging.getLogger("watchfiles")

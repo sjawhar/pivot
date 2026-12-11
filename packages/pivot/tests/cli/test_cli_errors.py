@@ -1,11 +1,16 @@
+import collections.abc
+import functools
 import pathlib
 import pickle
+from typing import NoReturn
 
 import click
+import click.testing
 import pytest
 
 from pivot import exceptions
 from pivot.cli import errors as cli_errors
+from tests.cli import probe_helpers
 
 # =============================================================================
 # handle_pivot_error Tests
@@ -310,3 +315,218 @@ def test_targets_left_out_error_survives_pickling() -> None:
     )
     assert "Unknown stage" not in cli_errors.format_pivot_error(restored)
     assert restored.get_suggestion() == original.get_suggestion()
+
+
+# =============================================================================
+# Click errors through PivotGroup.main
+# =============================================================================
+
+# Builds a group that calls the given function while Click parses its command line or runs its
+# command, with the arguments that reach that point
+type _Route = collections.abc.Callable[
+    [type[click.Group], collections.abc.Callable[[], NoReturn]], tuple[click.Group, list[str]]
+]
+
+
+def _helper_refuse_option(
+    refuse: collections.abc.Callable[[], NoReturn],
+    _ctx: click.Context,
+    _param: click.Parameter,
+    _value: object,
+) -> NoReturn:
+    """An option callback: Click calls it while it parses the group's own options."""
+    refuse()
+
+
+def _helper_refusing_while_parsing(
+    group_type: type[click.Group],
+    refuse: collections.abc.Callable[[], NoReturn],
+) -> tuple[click.Group, list[str]]:
+    """A group whose own option calls ``refuse`` while ``make_context`` parses the command line."""
+    option = click.Option(
+        ["--refuse"],
+        is_flag=True,
+        expose_value=False,
+        callback=functools.partial(_helper_refuse_option, refuse),
+    )
+    return group_type(name="pivot", params=[option]), ["--refuse"]
+
+
+def _helper_refusing_in_its_command(
+    group_type: type[click.Group],
+    refuse: collections.abc.Callable[[], NoReturn],
+) -> tuple[click.Group, list[str]]:
+    """A group whose command ``refuse`` calls ``refuse`` when ``invoke`` runs it."""
+    group = group_type(name="pivot")
+    group.add_command(click.Command("refuse", callback=refuse))
+    return group, ["refuse"]
+
+
+def _helper_raise_from_linked(error: click.ClickException, linked: OSError) -> NoReturn:
+    """Raise ``error`` from ``linked`` while handling it: ``linked`` is its cause and its
+    suppressed context."""
+    try:
+        raise linked
+    except OSError:
+        raise error from linked
+
+
+def _helper_raise_while_handling(error: click.ClickException, linked: OSError) -> NoReturn:
+    """Raise ``error`` while handling ``linked``: ``linked`` is its context, not suppressed."""
+    try:
+        raise linked
+    except OSError:
+        raise error  # noqa: B904 - the implicit context is the chain under test
+
+
+def _helper_raise_from_none(error: click.ClickException, linked: OSError) -> NoReturn:
+    """Raise ``error`` from None while handling ``linked``: ``linked`` is its suppressed context."""
+    try:
+        raise linked
+    except OSError:
+        raise error from None
+
+
+def _helper_raise_alone(error: click.ClickException, _linked: OSError) -> NoReturn:
+    """Raise ``error`` with nothing being handled: it has no cause and no context."""
+    raise error
+
+
+def _helper_return(value: object) -> object:
+    """A command callback that returns ``value``."""
+    return value
+
+
+_ROUTES = (
+    pytest.param(_helper_refusing_while_parsing, id="parsing"),
+    pytest.param(_helper_refusing_in_its_command, id="invocation"),
+)
+_CLICK_ERRORS = (
+    pytest.param(click.ClickException, 1, id="ordinary"),
+    pytest.param(click.UsageError, 2, id="usage"),
+)
+_ERROR_CHAINS = (
+    pytest.param(_helper_raise_from_linked, (True, True, True), id="explicit-cause"),
+    pytest.param(_helper_raise_while_handling, (False, True, False), id="implicit-context"),
+    pytest.param(_helper_raise_from_none, (False, True, True), id="suppressed-context"),
+    pytest.param(_helper_raise_alone, (False, False, False), id="no-chain"),
+)
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize(("error_type", "exit_code"), _CLICK_ERRORS)
+@pytest.mark.parametrize(("raise_error", "chain"), _ERROR_CHAINS)
+def test_embedded_click_error_keeps_its_own_chain(
+    route: _Route,
+    error_type: type[click.ClickException],
+    exit_code: int,
+    raise_error: collections.abc.Callable[[click.ClickException, OSError], NoReturn],
+    chain: tuple[bool, bool, bool],
+) -> None:
+    """Without standalone mode, ``PivotGroup.main`` raises the Click error that parsing or the
+    command raised as Click does: the same object, with its own cause, context and suppression
+    (``chain``: the cause is ``linked``, the context is ``linked``, the context is suppressed),
+    arguments, notes and exit code, and no other exception anywhere in its chain."""
+    linked = OSError("linked")
+    error = error_type("refused")
+    error.add_note("kept note")
+    group, args = route(probe_helpers.ProbeGroup, functools.partial(raise_error, error, linked))
+
+    with pytest.raises(error_type) as raised:
+        group.main(args=args, prog_name="pivot", standalone_mode=False)
+
+    emerged = raised.value
+    links = (emerged.__cause__, emerged.__context__)
+    seen = (links[0] is linked, links[1] is linked, emerged.__suppress_context__)
+    assert emerged is error, f"{type(emerged).__name__} escaped in place of the error raised"
+    assert seen == chain, f"links {links!r}, suppressed {emerged.__suppress_context__}"
+    assert set(links) <= {linked, None}, f"a link other than the command's own: {links!r}"
+    assert (linked.__cause__, linked.__context__) == (None, None), "linked gained a link"
+    assert emerged.args == ("refused",), emerged.args
+    assert emerged.__notes__ == ["kept note"], emerged.__notes__
+    assert emerged.exit_code == exit_code, emerged.exit_code
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize(("error_type", "exit_code"), _CLICK_ERRORS)
+@pytest.mark.parametrize(("raise_error", "chain"), _ERROR_CHAINS)
+def test_embedded_click_error_keeps_its_chain_in_active_except(
+    route: _Route,
+    error_type: type[click.ClickException],
+    exit_code: int,
+    raise_error: collections.abc.Callable[[click.ClickException, OSError], NoReturn],
+    chain: tuple[bool, bool, bool],
+) -> None:
+    """An embedder's active exception must not replace the chain plain Click propagates."""
+    embedder = RuntimeError("embedder")
+    linked = OSError("linked")
+    reference = error_type("refused")
+    reference.add_note("kept note")
+    error = error_type("refused")
+    error.add_note("kept note")
+    plain_group, plain_args = route(click.Group, functools.partial(raise_error, reference, linked))
+    group, args = route(probe_helpers.ProbeGroup, functools.partial(raise_error, error, linked))
+
+    try:
+        raise embedder
+    except RuntimeError:
+        with pytest.raises(error_type) as plain_raised:
+            plain_group.main(args=plain_args, prog_name="pivot", standalone_mode=False)
+        reference_cause = plain_raised.value.__cause__
+        reference_context = plain_raised.value.__context__
+        reference_suppressed = plain_raised.value.__suppress_context__
+        linked_context = linked.__context__
+        embedder_context = embedder.__context__
+
+        with pytest.raises(error_type) as raised:
+            group.main(args=args, prog_name="pivot", standalone_mode=False)
+
+    emerged = raised.value
+    links = (emerged.__cause__, emerged.__context__)
+    seen = (links[0] is linked, links[1] is linked, emerged.__suppress_context__)
+    assert plain_raised.value is reference, "plain Click must propagate the reference error"
+    assert emerged is error, f"{type(emerged).__name__} escaped in place of the error raised"
+    assert emerged.__cause__ is reference_cause, "the error's cause differs from plain Click"
+    assert emerged.__context__ is reference_context, "the error's context differs from plain Click"
+    assert emerged.__suppress_context__ is reference_suppressed, "context suppression changed"
+    assert reference_context is not None, "the active embedder must be represented in the chain"
+    assert seen == chain, f"links {links!r}, suppressed {emerged.__suppress_context__}"
+    assert set(links) <= {linked, embedder, None}, f"an unexpected chain link: {links!r}"
+    assert linked.__cause__ is None, "linked gained a cause"
+    assert linked.__context__ is linked_context, "linked's context changed"
+    assert embedder.__cause__ is None, "the embedder gained a cause"
+    assert embedder.__context__ is embedder_context, "the embedder's context changed"
+    assert emerged.args == reference.args == ("refused",), emerged.args
+    assert emerged.__notes__ == reference.__notes__ == ["kept note"], emerged.__notes__
+    assert emerged.exit_code == reference.exit_code == exit_code, emerged.exit_code
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+@pytest.mark.parametrize(("error_type", "exit_code"), _CLICK_ERRORS)
+def test_standalone_click_error_is_shown_escaped(
+    runner: click.testing.CliRunner,
+    route: _Route,
+    error_type: type[click.ClickException],
+    exit_code: int,
+) -> None:
+    """In standalone mode a chained Click error from parsing or the command is still shown with
+    its outside text escaped, and exits with its own code."""
+    error = error_type("refused \x1b[31m")
+    group, args = route(
+        probe_helpers.ProbeGroup,
+        functools.partial(_helper_raise_from_linked, error, OSError("linked")),
+    )
+
+    result = runner.invoke(group, args)
+
+    assert result.exit_code == exit_code, result.output
+    assert result.stderr.endswith("Error: refused \\x1b[31m\n"), repr(result.stderr)
+
+
+def test_embedded_group_returns_its_commands_value() -> None:
+    """Without standalone mode, ``PivotGroup.main`` returns what the command returned."""
+    answer = object()
+    group = probe_helpers.ProbeGroup(name="pivot")
+    group.add_command(click.Command("answer", callback=functools.partial(_helper_return, answer)))
+
+    assert group.main(args=["answer"], prog_name="pivot", standalone_mode=False) is answer

@@ -41,12 +41,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, Self, TypedDict, cast
 
 import xxhash
 
 from pivot import (
     ast_utils,
+    display,
     exceptions,
     import_origin,
     installed_distributions,
@@ -829,7 +830,7 @@ _pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], Any] | None] = (
 
 
 @contextlib.contextmanager
-def fingerprint_pass() -> Iterator[None]:
+def fingerprint_pass() -> Generator[None]:
     """Share function identities, type-hint classes, user-class members, mark decisions, class
     identities and source digests across one pass over many stages.
 
@@ -1098,7 +1099,7 @@ def _get_func_source_info(
 
 
 @contextlib.contextmanager
-def _collecting_sources() -> Iterator[dict[str, str]]:
+def _collecting_sources() -> Generator[dict[str, str]]:
     """Scope a source map for the duration of a fingerprint walk.
 
     Saves and restores any previously active source map, so nested calls
@@ -1680,7 +1681,7 @@ def _record_read(owner: Any, step: str) -> None:
 
 
 @contextlib.contextmanager
-def _walking(*steps: str) -> Iterator[None]:
+def _walking(*steps: str) -> Generator[None]:
     """Visit the value that `steps` reach from the object being visited."""
     token = _walk_path.set((*_walk_path.get(), *steps))
     try:
@@ -2092,8 +2093,12 @@ def _with_reach(message: str, paths: list[tuple[str, ...]]) -> str:
     shown = lines[:_REACHES_SHOWN]
     if len(lines) > _REACHES_SHOWN:
         shown.append(f"Reached through {len(lines) - _REACHES_SHOWN} more paths too.")
+    return display.rewrite_messages(_insert_reach, message, display.join("\n", shown))
+
+
+def _insert_reach(message: str, reaches: str) -> str:
     head, newline, rest = message.partition("\n")
-    return "\n".join([head, *shown]) + f"{newline}{rest}"
+    return "\n".join([head, reaches] if reaches else [head]) + f"{newline}{rest}"
 
 
 def _merged_refusals(refusals: list[_Refusal]) -> list[str]:
@@ -2106,8 +2111,12 @@ def _merged_refusals(refusals: list[_Refusal]) -> list[str]:
     return [_with_reach(message, paths) for message, paths in reaches.items()]
 
 
+# What `_collected_capture_errors` joins a stage's refusals with, raised together: a blank line.
+_REFUSAL_SEPARATOR: Final = "\n\n"
+
+
 @contextlib.contextmanager
-def _collected_capture_errors() -> Iterator[None]:
+def _collected_capture_errors() -> Generator[None]:
     """Collect unsafe-capture errors and raise them together, unless a caller already does.
 
     Each projection reports the refusals of the nodes it reaches, so one variable read by a
@@ -2124,11 +2133,9 @@ def _collected_capture_errors() -> Iterator[None]:
     finally:
         _capture_errors.reset(token)
     if errors:
-        raise exceptions.StageDefinitionError(_REFUSAL_SEPARATOR.join(_merged_refusals(errors)))
-
-
-# What `_collected_capture_errors` joins a stage's refusals with, raised together: a blank line.
-_REFUSAL_SEPARATOR = "\n\n"
+        raise exceptions.StageDefinitionError(
+            display.join(_REFUSAL_SEPARATOR, _merged_refusals(errors))
+        )
 
 
 def without_stage_prefix(message: str, stage_name: str) -> str:
@@ -2136,7 +2143,12 @@ def without_stage_prefix(message: str, stage_name: str) -> str:
     stage before it: each refusal in it (one, or several joined by `_REFUSAL_SEPARATOR`) that
     starts with the stage's name (`_prefix_of`) is given without that start, and all other text
     as it is."""
-    prefix = _prefix_of(stage_name)
+    return display.rewrite_messages(
+        functools.partial(_remove_stage_prefix, prefix=_prefix_of(stage_name)), message
+    )
+
+
+def _remove_stage_prefix(message: str, *, prefix: str) -> str:
     return _REFUSAL_SEPARATOR.join(
         refusal.removeprefix(prefix) for refusal in message.split(_REFUSAL_SEPARATOR)
     )
@@ -2183,7 +2195,7 @@ class StageFingerprintScope(TypedDict):
 
 
 @contextlib.contextmanager
-def stage_fingerprint_scope(stage_name: str) -> Iterator[StageFingerprintScope]:
+def stage_fingerprint_scope(stage_name: str) -> Generator[StageFingerprintScope]:
     """Name the stage being fingerprinted, raise all of its unsafe-capture errors together, and
     report whether unsafe fingerprinting downgraded any of them to a warning (`unsafe`).
 
@@ -2494,7 +2506,7 @@ def _check_dynamic_access(obj: Any, tree: ast.Module) -> None:
     try:
         _check_dynamic_name_access(obj, tree)
     except exceptions.StageDefinitionError as error:
-        _record_refusal(str(error), downgradable=False)
+        _record_refusal(display.text_of(error), downgradable=False)
 
 
 def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
@@ -2554,7 +2566,7 @@ def _expand_function(func: Callable[..., Any]) -> None:
             for _ in chain:
                 pass
         except _WrapperChainError as error:
-            _record_refusal(str(error), downgradable=False)
+            _record_refusal(display.text_of(error), downgradable=False)
             return
         if type(func) is _LRU_CACHE_TYPE:
             _record_read(func, "lc")
@@ -2600,7 +2612,7 @@ def _expand_function(func: Callable[..., Any]) -> None:
             try:
                 unwrapped = unwrap(func, stop=_stop_at_mark)
             except _WrapperChainError as error:
-                _record_refusal(str(error), downgradable=False)
+                _record_refusal(display.text_of(error), downgradable=False)
                 return
             if unwrapped is not func and inspect.isfunction(unwrapped):
                 _record_read(func, "u")
@@ -3370,7 +3382,7 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
         if module is None:
             if _is_user_module_name(body_import.module):
                 error = _unloaded_body_import_error(func, body_import.module)
-                _record_refusal(str(error), downgradable=False)
+                _record_refusal(display.text_of(error), downgradable=False)
                 continue
             _mark_by_name(body_import.module, entries)
             continue
@@ -3397,7 +3409,7 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
         if target is None:
             if _is_user_module_name(body_import.target):
                 error = _unloaded_body_import_error(func, body_import.target)
-                _record_refusal(str(error), downgradable=False)
+                _record_refusal(display.text_of(error), downgradable=False)
                 continue
             _mark_by_name(body_import.target, entries)
             continue
@@ -4248,13 +4260,17 @@ def _check_non_scalar_capture(
     subject = f"captures non-scalar variable '{var_name}'"
     if parameter is not None:
         subject += f" as the default of parameter '{parameter}'"
-    message = (
-        f"{_prefix_of(stage_name)}{subject} (type: {type(value).__name__}).\n"
+    message = display.compose(
+        "{prefix}{subject} (type: {kind}).\n"
         + "Pivot tracks module-level bool, int, float, str, bytes, and None values, tuples and "
         + "frozensets of them, and compiled regexes. Other values may change without a reliable "
         + "fingerprint, which can cause silent wrong outputs.\n"
         + "Fix: move this value into the stage's StageParams, or read it from a pipeline input.\n"
-        + _SUPPRESSION
+        + "{suppression}",
+        prefix=_prefix_of(stage_name),
+        subject=subject,
+        kind=type(value).__name__,
+        suppression=_SUPPRESSION,
     )
     _record_refusal(message, downgradable=True)
 
@@ -4280,17 +4296,19 @@ def _field_opaque_message(binding: str) -> Callable[[tuple[str, ...], Any], str]
     of field `binding` (a dataclass field, a `ClassVar`, a pydantic model's field)."""
 
     def message(_path: tuple[str, ...], value: Any) -> str:
-        return (
-            _stage_prefix()
-            + f"the default of field '{binding}' keeps state pivot cannot "
-            + f"read (type: {_definition_ref(type(value))}).\n"
+        return display.compose(
+            "{prefix}the default of field '{binding}' keeps state pivot cannot "
+            + "read (type: {kind}).\n"
             + "Pivot hashes a class-level default by its value, its attributes and its slots; "
             + "this one keeps its state elsewhere (in C), so a change to it would go unseen, which "
             + "can cause silent wrong outputs.\n"
             + "Fix: for a field, build the value with dataclasses.field(default_factory=...); for "
             + "a ClassVar, which takes no factory, create the value where a method uses it; or "
-            + "move the value into the stage's StageParams.\n"
-            + _SUPPRESSION
+            + "move the value into the stage's StageParams.\n{suppression}",
+            prefix=_stage_prefix(),
+            binding=binding,
+            kind=_definition_ref(type(value)),
+            suppression=_SUPPRESSION,
         )
 
     return message
@@ -4301,16 +4319,17 @@ def _bound_opaque_message(binding: str) -> Callable[[tuple[str, ...], Any], str]
     partial's arguments, a loader's config field, a `StageParams` default."""
 
     def message(path: tuple[str, ...], value: Any) -> str:
-        return (
-            _stage_prefix()
-            + f"bound value '{_binding_text(binding, path)}' keeps state Pivot "
-            + f"cannot read (type: {_definition_ref(type(value))}).\n"
+        return display.compose(
+            "{prefix}bound value '{binding}' keeps state Pivot cannot read (type: {kind}).\n"
             + "Pivot fingerprints a value through its attributes, its slots and the value types "
             + "it knows; this value keeps its state outside them (in C), so a change to it could "
             + "leave an old output cached.\n"
             + "Fix: move the value into the stage's StageParams or read it from a pipeline "
-            + "input.\n"
-            + _SUPPRESSION
+            + "input.\n{suppression}",
+            prefix=_stage_prefix(),
+            binding=_binding_text(binding, path),
+            kind=_definition_ref(type(value)),
+            suppression=_SUPPRESSION,
         )
 
     return message
@@ -4321,15 +4340,18 @@ def _sourceless_opaque_message(ref: str, name: str) -> Callable[[tuple[str, ...]
     namespace of class `ref`, which has no source of its own."""
 
     def message(_path: tuple[str, ...], value: Any) -> str:
-        return (
-            _stage_prefix()
-            + f"class '{ref}', which has no source of its own, holds a value "
-            + f"whose state pivot cannot read in '{name}' (type: {_definition_ref(type(value))}).\n"
+        return display.compose(
+            "{prefix}class '{ref}', which has no source of its own, holds a value "
+            + "whose state pivot cannot read in '{name}' (type: {kind}).\n"
             + "Pivot hashes such a class by what defines it; this value keeps its state elsewhere "
             + "(in C), so a change to it would go unseen, which can cause silent wrong outputs.\n"
             + "Fix: define the class with a class statement and build the value with a "
-            + "default_factory, or move the value into the stage's StageParams.\n"
-            + _SUPPRESSION
+            + "default_factory, or move the value into the stage's StageParams.\n{suppression}",
+            prefix=_stage_prefix(),
+            ref=ref,
+            name=name,
+            kind=_definition_ref(type(value)),
+            suppression=_SUPPRESSION,
         )
 
     return message
@@ -6543,31 +6565,35 @@ def _hooked_class_message(cls: type[Any]) -> str:
     (`_attribute_hook`)."""
     hook = _attribute_hook(cls)
     meta = _definition_ref(hook) if hook is not None else "?"
-    return (
-        _stage_prefix()
-        + f"class '{_definition_ref(cls)}' has the metaclass '{meta}', whose "
+    return display.compose(
+        "{prefix}class '{ref}' has the metaclass '{meta}', whose "
         + "`__getattribute__` or `__getattr__` is user code, so reading the class runs it.\n"
         + "Pivot reads a class through `type`'s own descriptors and runs none of its code; this "
         + "class answers attribute reads with code, so what it holds could change unseen, which "
         + "can cause silent wrong outputs.\n"
         + "Fix: remove `__getattribute__` and `__getattr__` from the metaclass, or move the "
-        + "values the stage needs into its StageParams.\n"
-        + _SUPPRESSION
+        + "values the stage needs into its StageParams.\n{suppression}",
+        prefix=_stage_prefix(),
+        ref=_definition_ref(cls),
+        meta=meta,
+        suppression=_SUPPRESSION,
     )
 
 
 def _proxy_message(binding: str, value: Any) -> str:
     """The refusal of library instance `value`, a proxy (`_forwards_attributes`), at `binding`."""
-    return (
-        _stage_prefix()
-        + f"value '{binding}' is a proxy (type: "
-        + f"{_definition_ref(type(value))}) whose class computes its attributes (`__getattr__` "
-        + "or `__getattribute__`).\n"
+    return display.compose(
+        "{prefix}value '{binding}' is a proxy (type: {kind}) whose class computes its attributes "
+        + "(`__getattr__` or `__getattribute__`).\n"
         + "Pivot reads a value through its state and runs none of its code, so what the proxy "
         + "forwards to (a value built when it is first used, or read from a file) would go "
         + "unseen, which can cause silent wrong outputs.\n"
         + "Fix: read the value from a pipeline input, or move it into a StageParams field.\n"
-        + _SUPPRESSION
+        + "{suppression}",
+        prefix=_stage_prefix(),
+        binding=binding,
+        kind=_definition_ref(type(value)),
+        suppression=_SUPPRESSION,
     )
 
 
@@ -8091,8 +8117,13 @@ def wrapper_chain(
             problem = "loop" if looped else f"depth limit ({limit}) exceeded"
             remedy = "break the wrapper loop" if looped else "shorten the wrapper chain"
             raise _WrapperChainError(
-                f"__wrapped__ {problem} involving {', '.join(dict.fromkeys(names))}.\n"
-                + f"Fix: {remedy} or move this value into the stage's StageParams."
+                display.compose(
+                    "__wrapped__ {problem} involving {names}.\n"
+                    + "Fix: {remedy} or move this value into the stage's StageParams.",
+                    problem=problem,
+                    names=", ".join(dict.fromkeys(names)),
+                    remedy=remedy,
+                )
             )
         memo[id(below)] = below
         current = below
@@ -8242,17 +8273,20 @@ def _class_above_mark_message(value: Any) -> str:
     helper = _library_name(marked) if marked is not None else _definition_ref(instance)
     stage = _current_stage_name.get()
     prefix = _prefix_of(stage) if stage else ""
-    return (
-        f"{prefix}the class-based decorator '{decorator}' is above '{helper}', which is marked "
+    return display.compose(
+        "{prefix}the class-based decorator '{decorator}' is above '{helper}', which is marked "
         + "@fingerprint_by_name.\n"
-        + f"The mark records '{helper}' by name only, and Pivot cannot fingerprint the code and "
-        + f"state of a class-based decorator, so an edit to '{decorator}' would leave the stage "
+        + "The mark records '{helper}' by name only, and Pivot cannot fingerprint the code and "
+        + "state of a class-based decorator, so an edit to '{decorator}' would leave the stage "
         + "cached with an old output.\n"
         + "Fix one of:\n"
         + "  - put @fingerprint_by_name above the class-based decorator, so Pivot records the "
         + "whole helper by name;\n"
         + "  - replace the class with a function decorator built with functools.wraps, which "
-        + "Pivot fingerprints by its own code."
+        + "Pivot fingerprints by its own code.",
+        prefix=prefix,
+        decorator=decorator,
+        helper=helper,
     )
 
 

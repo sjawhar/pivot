@@ -278,19 +278,18 @@ def test_import_refuses_a_source_config_with_a_duplicate_key(
         pytest.param(
             "foo: *s3://u:wJalr/K7MDENG@bucket/x\n",
             re.escape(
-                "Error: Invalid YAML in remote config: found undefined alias 's3://***'\n"
+                "Error: Invalid YAML in remote config: found undefined alias 's3://***'\\x0a"
                 + '  in "<file>", line 1, column 6\n'
             ),
             id="undefined-alias-named-by-the-key-rule",
         ),
         pytest.param(
             "a: &s3://u:wJalr/K7MDENG@bucket/x 1\nb: &s3://u:wJalr/K7MDENG@bucket/x 2\n",
-            # Python starts a warning with the file and line of ruamel's code that composes the
-            # node, and ends it with that line of code
-            r"\S+: ReusedAnchorWarning: \n"
+            # Python's framing newlines stay real. The warning payload's newlines are escaped.
+            r"\S+: ReusedAnchorWarning: "
             + re.escape(
-                "found duplicate anchor 's3://***'\n"
-                + 'first occurrence   in "<file>", line 1, column 4\n'
+                "\\x0afound duplicate anchor 's3://***'\\x0a"
+                + 'first occurrence   in "<file>", line 1, column 4\\x0a'
                 + 'second occurrence   in "<file>", line 2, column 4\n'
             )
             + r"  \S.*\n"
@@ -300,9 +299,9 @@ def test_import_refuses_a_source_config_with_a_duplicate_key(
         pytest.param(
             "foo: [1, 2\n",
             re.escape(
-                "Error: Invalid YAML in remote config: while parsing a flow sequence\n"
-                + '  in "<file>", line 1, column 6\n'
-                + "expected ',' or ']', but got '<stream end>'\n"
+                "Error: Invalid YAML in remote config: while parsing a flow sequence\\x0a"
+                + '  in "<file>", line 1, column 6\\x0a'
+                + "expected ',' or ']', but got '<stream end>'\\x0a"
                 + '  in "<file>", line 2, column 1\n'
             ),
             id="parser-error",
@@ -322,7 +321,8 @@ def test_import_marks_a_source_config_error_by_line_and_column_alone(
     """`pivot import` reads the source config as a config file is read: an undefined alias, an
     anchor given twice and a parser error name each line and column they mark and show no line
     of the config, so an alias's or anchor's name shows by the config key rule alone, and a key
-    that is a list, held twice, shows by its kind and its lines alone. The import fails, exit 1,
+    that is a list, held twice, shows by its kind and its lines alone. Payload newlines are
+    escaped. Warning framing and the final error newline stay real. The import fails, exit 1,
     with nothing on stdout, and reads no lock."""
     result, consumer = _helper_import(tmp_path, text)
 

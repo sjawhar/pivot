@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import pydantic
 
-from pivot import exceptions, parameters, project, reads, registry, skip, types
+from pivot import display, exceptions, parameters, project, reads, registry, skip, types
 from pivot.executor import worker
 from pivot.storage import listing, lock, state, track
 from pivot.storage import store as store_mod
@@ -467,8 +467,10 @@ def get_stage_explanation(
             stage_name=stage_name,
             will_run=True,
             is_forced=force,
-            reason="Invalid params.yaml:\n"
-            + parameters.describe_validation_error(type(params_instance), error),
+            reason=display.compose(
+                "Invalid params.yaml:\n{error}",
+                error=parameters.describe_validation_error(type(params_instance), error),
+            ),
             code_changes=[],
             param_changes=[],
             dep_changes=[],

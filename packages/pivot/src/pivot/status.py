@@ -269,12 +269,18 @@ def _failed_explanation(stage_name: str, error: Exception) -> StageExplanation:
     """The explanation of a stage whose explanation failed with ``error``: it runs, its reason
     names the error, and a warning says so."""
     message = exceptions.describe_error(error)
-    logger.warning(f"Failed to get explanation for {stage_name}: {message}")
+    logger.warning(
+        display.compose(
+            "Failed to get explanation for {stage}: {message}",
+            stage=stage_name,
+            message=message,
+        )
+    )
     return StageExplanation(
         stage_name=stage_name,
         will_run=True,
         is_forced=False,
-        reason=f"Error: {message}",
+        reason=display.compose("Error: {message}", message=message),
         code_changes=list[CodeChange](),
         param_changes=list[ParamChange](),
         dep_changes=list[DepChange](),
@@ -665,7 +671,11 @@ class _Walk:
                 return explanation
             self.result.misses[stage_name] = taken
             missed = explanation.copy()
-            missed["reason"] = f"{explanation['reason']}; remote run cache: {taken.detail}"
+            missed["reason"] = display.compose(
+                "{reason}; remote run cache: {detail}",
+                reason=explanation["reason"],
+                detail=taken.detail,
+            )
             return missed
         self.result.restored_locks[stage_name] = taken.lock_data
         self.producers.replace(stage_name, taken.lock_data)
@@ -1112,7 +1122,7 @@ def not_expanded_status(
         PipelineStatusInfo(
             name=name,
             status=PipelineStatus.NOT_EXPANDED,
-            reason=f"{NOT_EXPANDED_REASON_PREFIX}: {why}",
+            reason=display.compose("{prefix}: {why}", prefix=NOT_EXPANDED_REASON_PREFIX, why=why),
             upstream_stale=[],
         )
         for name, why in result["not_expanded"].items()

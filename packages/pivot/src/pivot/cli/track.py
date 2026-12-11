@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 import click
 
-from pivot import config, discovery, git, project
+from pivot import config, discovery, display, git, project
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 from pivot.storage import cache, listing, member_skip, naming, ownership, state
@@ -197,7 +197,7 @@ def _track_single_path(
     orphan = orphaned_member(path)
     if orphan is not None:
         raise click.ClickException(_orphan_refusal(path_str, orphan))
-    warning = "\n".join(warnings) if warnings else None
+    warning = display.join("\n", warnings) if warnings else None
 
     # Hash and publish before the naming unit, so reading and copying a large file or directory
     # holds no lock that a waiting collection would turn into a stall for every other commit on
@@ -269,7 +269,11 @@ def _track_single_path(
             f"Warning: git ignores {names}; commit {'it' if len(ignored) == 1 else 'them'} "
             + "with the data path's other tracking files (un-ignore them, or `git add -f`)"
         )
-        warning = ignored_warning if warning is None else f"{warning}\n{ignored_warning}"
+        warning = (
+            ignored_warning
+            if warning is None
+            else display.compose("{warning}\n{ignored}", warning=warning, ignored=ignored_warning)
+        )
 
     # Update existing_tracked for subsequent paths
     existing_tracked[abs_path_str] = pvt_data
@@ -324,8 +328,8 @@ def track(ctx: click.Context, paths: tuple[str, ...], force: bool) -> None:
         )
         if not quiet:
             if result["warning"]:
-                click.echo(result["warning"], err=True)
-            click.echo(f"Tracked: {result['tracked_path']}")
+                click.echo(display.terminal_message(result["warning"]), err=True)
+            click.echo(f"Tracked: {display.escape_control(result['tracked_path'])}")
     # The hashes read to track, so the next status reads none of these files. Saved where #503's
     # resolver writes state, which the save creates only when it has a hash to save.
     state.save_file_hashes(config.locate_state_dir(), read, create=True)

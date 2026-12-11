@@ -40,7 +40,7 @@ def _format_value(value: Any) -> str:
         text = ", ".join(_plain_text(item) for item in items)
     else:
         text = _plain_text(value)
-    return display.redact_url_credentials(display.escape_control(text))
+    return display.safe_line(text)
 
 
 def _plain_text(value: Any) -> str:
@@ -637,15 +637,15 @@ def config_set(key: str, value: str, use_global: bool) -> None:
     try:
         validated = config.validate_config_value(key, value)
     except exceptions.ConfigValidationError as e:
-        raise click.ClickException(str(e)) from e
+        raise click.ClickException(display.text_of(e)) from e
 
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     try:
         notices = config.set_config_value(key, validated, scope)
     except exceptions.ConfigValidationError as e:
-        raise click.ClickException(str(e)) from e
+        raise click.ClickException(display.text_of(e)) from e
     for notice in notices:
-        click.echo(notice)
+        click.echo(display.terminal_message(notice))
     shown = _redact_default_remote(validated) if key == "default_remote" else validated
     click.echo(f"Set {key} = {_format_value(shown)} in {scope} config")
 
@@ -662,7 +662,7 @@ def config_unset(key: str, use_global: bool) -> None:
     scope = config.ConfigScope.GLOBAL if use_global else config.ConfigScope.LOCAL
     removed, notices = config.unset_config_value(key, scope)
     for notice in notices:
-        click.echo(notice)
+        click.echo(display.terminal_message(notice))
 
     if removed:
         click.echo(f"Removed {key} from {scope} config")

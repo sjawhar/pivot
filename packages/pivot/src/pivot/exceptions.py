@@ -4,6 +4,8 @@ from collections.abc import Collection
 from difflib import get_close_matches
 from typing import ClassVar, override
 
+from pivot import display
+
 # Fuzzy matching constants
 _FUZZY_CUTOFF = 0.6
 _FUZZY_MIN_LENGTH = 3
@@ -21,8 +23,9 @@ class PivotError(Exception):
     """Base exception for Pivot errors."""
 
     def format_user_message(self) -> str:
-        """Format a user-friendly error message."""
-        return str(self)
+        """Format a user-friendly error message: its text, a composed message kept as such
+        (``display.text_of``)."""
+        return display.text_of(self)
 
     def get_suggestion(self) -> str | None:
         """Return actionable suggestion for resolving the error."""
@@ -147,9 +150,9 @@ class DependencyNotFoundError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        msg = str(self)
+        msg = display.text_of(self)
         if match := _fuzzy_suggest(self._dep, self._available):
-            msg += f"\n  Did you mean: '{match}'?"
+            msg = display.compose("{msg}\n  Did you mean: '{match}'?", msg=msg, match=match)
         return msg
 
     @override
@@ -200,10 +203,12 @@ class MultipleDependencyError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        lines = [f"{len(self._errors)} missing dependency error(s):"]
-        for err in self._errors:
-            lines.append(f"  - {err.format_user_message()}")
-        return "\n".join(lines)
+        header = f"{len(self._errors)} missing dependency error(s):"
+        lines = [
+            display.compose("  - {message}", message=err.format_user_message())
+            for err in self._errors
+        ]
+        return display.join("\n", [header, *lines])
 
     @override
     def get_suggestion(self) -> str:
@@ -231,7 +236,7 @@ class StageNotFoundError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        msg = str(self)
+        msg = display.text_of(self)
         if self._available:
             # Limit to 3 suggestions to avoid overwhelming output
             suggestions = [
@@ -240,9 +245,17 @@ class StageNotFoundError(DAGError):
                 if (m := _fuzzy_suggest(u, self._available))
             ]
             if suggestions:
-                msg += f"\n  Did you mean: {', '.join(suggestions)}?"
+                msg = display.compose(
+                    "{msg}\n  Did you mean: {suggestions}?",
+                    msg=msg,
+                    suggestions=", ".join(suggestions),
+                )
                 if len(self._unknown) > 3:
-                    msg += f"\n  (showing first 3 of {len(self._unknown)} unknown stages)"
+                    msg = display.compose(
+                        "{msg}\n  (showing first 3 of {count} unknown stages)",
+                        msg=msg,
+                        count=len(self._unknown),
+                    )
         return msg
 
     @override
@@ -267,7 +280,7 @@ class TargetsLeftOutError(DAGError):
         noun = "target" if len(causes) == 1 else "targets"
         lines = [f"The run left out {len(causes)} {noun} for a missing input:"]
         lines.extend(f"  - {target}: {cause}" for target, cause in causes.items())
-        super().__init__("\n".join(lines))
+        super().__init__(display.join("\n", lines))
 
     @override
     def get_suggestion(self) -> str:
@@ -579,12 +592,16 @@ class TrackedFileMissingError(CacheError):
                 "A 'Cannot restore' warning above names the cause of each restore that failed. "
                 + "The other files are not in local cache."
             )
-        missing_list = "\n".join(lines)
-        message = f"The following tracked files are missing:\n{missing_list}\n\n{reason}"
+        message = display.compose(
+            "The following tracked files are missing:\n{missing}\n\n{reason}",
+            missing=display.join("\n", lines),
+            reason=reason,
+        )
         if self._overlaps:
-            message += (
-                "\nPivot does not run a stage whose output overlaps a file above. "
-                + "That stage replaces its output when it runs."
+            message = display.compose(
+                "{message}\nPivot does not run a stage whose output overlaps a file above. "
+                + "That stage replaces its output when it runs.",
+                message=message,
             )
         return message
 
@@ -743,7 +760,7 @@ class StateDirTargetError(ConfigError):
 
     @override
     def __reduce__(self) -> tuple[type, tuple[str, pathlib.Path, bool]]:
-        return (self.__class__, (str(self), self.path, self.fallback))
+        return (self.__class__, (display.text_of(self), self.path, self.fallback))
 
 
 class ConfigValidationError(ConfigError):
@@ -798,13 +815,14 @@ class HiddenDependencyError(PivotError):
 def describe_error(error: BaseException) -> str:
     """The text a user reads for ``error``, never a Python repr.
 
-    A PivotError keeps its own message. An OSError is the operating system's message and the
-    path or paths it names, with no exception class: ``<strerror>: <path>``,
-    ``<strerror>: <path> -> <path2>``, or ``<strerror>`` when it names no path; one raised with
-    its own message and no error number keeps that message. Any other exception is one pivot did
-    not expect, named by its type: ``Unexpected <type>: <message>``.
+    A PivotError keeps its own message, a composed one kept as such (``display.text_of``). An
+    OSError is the operating system's message and the path or paths it names, with no exception
+    class: ``<strerror>: <path>``, ``<strerror>: <path> -> <path2>``, or ``<strerror>`` when it
+    names no path; one raised with its own message and no error number keeps that message. Any
+    other exception is one pivot did not expect, named by its type: ``Unexpected <type>:
+    <message>``.
     """
-    message = str(error)
+    message = display.text_of(error)
     if isinstance(error, PivotError):
         return message or type(error).__name__
     if isinstance(error, OSError):
@@ -815,7 +833,9 @@ def describe_error(error: BaseException) -> str:
         if message:
             return message
     kind = type(error).__name__
-    return f"Unexpected {kind}: {message}" if message else f"Unexpected {kind}"
+    if not message:
+        return f"Unexpected {kind}"
+    return display.compose("Unexpected {kind}: {message}", kind=kind, message=message)
 
 
 def _path_text(name: object) -> str:

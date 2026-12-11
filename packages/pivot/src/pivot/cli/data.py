@@ -196,7 +196,7 @@ def get(
         try:
             pipeline = discovery.discover_pipeline()
         except (discovery.DiscoveryError, exceptions.PipelineConfigError) as e:
-            logger.warning(f"Pipeline not loaded, so every target is read as a file: {e}")
+            logger.warning("Pipeline not loaded, so every target is read as a file: %s", e)
         if pipeline is not None:
             cli_decorators.store_pipeline_in_context(pipeline)
     all_stages = {} if pipeline is None else cli_helpers.get_all_stages()
@@ -233,7 +233,7 @@ def get(
 
     # A message names user paths and files, which may hold control characters
     for msg in messages:
-        click.echo(display.safe_message(msg))
+        click.echo(display.terminal_message(msg))
 
     if not success:
         raise SystemExit(1)

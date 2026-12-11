@@ -356,15 +356,18 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
         click.echo("Would run:")
         for exp in explained.explanations:
             status = "would run" if exp["will_run"] else "would skip"
-            reason = display.safe_message(exp["reason"] or "unchanged")
-            click.echo(f"  {exp['stage_name']}: {status} ({reason})")
+            reason = display.terminal_message(exp["reason"] or "unchanged")
+            name = display.escape_control(exp["stage_name"])
+            click.echo(f"  {name}: {status} ({reason})")
         for row in explained.rows:
-            reason = display.safe_message(row.reason)
-            click.echo(f"  {row.name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
+            reason = display.terminal_message(row.reason)
+            name = display.escape_control(row.name)
+            click.echo(f"  {name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
         if removals:
             click.echo("Would remove:")
             for name, reason in removals.items():
-                click.echo(f"  {name}: {display.escape_control(reason, keep_newlines=True)}")
+                shown = display.terminal_message(reason)
+                click.echo(f"  {display.escape_control(name)}: {shown}")
     if explained.left_out_targets:
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 
@@ -1077,7 +1080,13 @@ def _run_oneshot_mode(
     push_failures = sorted(stage for stage, row in pushed.items() if row.outcome == "failed")
     for stage in push_failures:
         click.echo(
-            display.safe_message(f"Run-cache push failed for {stage}: {pushed[stage].detail}"),
+            display.terminal_message(
+                display.compose(
+                    "Run-cache push failed for {stage}: {detail}",
+                    stage=stage,
+                    detail=pushed[stage].detail,
+                )
+            ),
             err=True,
         )
 
@@ -1313,9 +1322,10 @@ def repro(
 
             registered = sorted(cli_helpers.list_stages())
             unresolved_str = ", ".join(f"'{t}'" for t in unresolved)
-            msg = (
-                f"Unknown target(s): {unresolved_str}\n"
-                f"  Targets can be stage names or output file paths.\n"
+            msg = display.compose(
+                "Unknown target(s): {targets}\n"
+                + "  Targets can be stage names or output file paths.\n",
+                targets=unresolved_str,
             )
             # Add fuzzy suggestions for unresolved targets that are reasonably long
             suggestions: list[str] = []
@@ -1325,17 +1335,27 @@ def repro(
                     if matches:
                         suggestions.append(f"'{target}' -> '{matches[0]}'")
             if suggestions:
-                msg += f"  Did you mean: {', '.join(suggestions)}?\n"
-            available = ", ".join(registered[:5])
-            msg += f"  Available stages: {available}"
-            if len(registered) > 5:
-                msg += f" (and {len(registered) - 5} more)"
-            if not_expanded:
-                msg += (
-                    f"\n  Mapped stages not yet expanded: {', '.join(not_expanded)} (an instance's"
-                    + " output path names it once its producer is current)"
+                msg = display.compose(
+                    "{msg}  Did you mean: {suggestions}?\n",
+                    msg=msg,
+                    suggestions=", ".join(suggestions),
                 )
-            msg += "\n  Run 'pivot list' to see all stages."
+            available = ", ".join(registered[:5])
+            msg = display.compose(
+                "{msg}  Available stages: {available}", msg=msg, available=available
+            )
+            if len(registered) > 5:
+                msg = display.compose(
+                    "{msg} (and {count} more)", msg=msg, count=len(registered) - 5
+                )
+            if not_expanded:
+                msg = display.compose(
+                    "{msg}\n  Mapped stages not yet expanded: {names} (an instance's"
+                    + " output path names it once its producer is current)",
+                    msg=msg,
+                    names=", ".join(not_expanded),
+                )
+            msg = display.compose("{msg}\n  Run 'pivot list' to see all stages.", msg=msg)
             raise click.ClickException(msg)
         stages_list = sorted(resolved)
 

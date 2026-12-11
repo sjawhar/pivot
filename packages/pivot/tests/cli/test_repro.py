@@ -20,6 +20,8 @@ import time
 import typing
 from typing import TYPE_CHECKING, Annotated
 
+import click
+import click.testing
 import numpy as np
 import pandas as pd
 import pytest
@@ -33,12 +35,12 @@ from pivot.engine import agent_rpc, engine, sinks
 from pivot.engine import types as engine_types
 from pivot.storage import cache, track
 from tests import helpers
+from tests.cli import probe_helpers
 from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    import click.testing
     from pytest_mock import MockerFixture
 
 
@@ -1330,15 +1332,6 @@ def test_repro_watch_tui_no_commit_session_writes_no_lock(
             proc.wait()
 
 
-def _helper_setup_logging_through_main(flags: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """`pivot <flags> list --help` through `pivot.cli.main()`: click runs the group's callback,
-    which sets up logging, before `list` parses `--help` and exits."""
-    monkeypatch.setattr(sys, "argv", ["pivot", *flags, "list", "--help"])
-    with pytest.raises(SystemExit) as exited:
-        cli.main()
-    assert exited.value.code == 0, f"`pivot {flags} list --help` exited {exited.value.code}"
-
-
 def _helper_rewrite_until(path: pathlib.Path, seen: threading.Event, stop: threading.Event) -> None:
     """Rewrite ``path`` every 50 ms until ``seen`` is set; after 10 s give up and set ``stop``."""
     for count in range(200):
@@ -1366,65 +1359,86 @@ def _helper_first_watch_batch(directory: pathlib.Path) -> set[tuple[watchfiles.C
         batches.close()
 
 
+def _helper_assert_watchfiles_logging(
+    tmp_path: pathlib.Path,
+    stderr: io.StringIO,
+    pivot_info_printed: str,
+    pivot_debug_printed: str,
+) -> None:
+    printed = stderr.getvalue()
+    batch = _helper_first_watch_batch(tmp_path)
+    assert batch is not None, "watchfiles yielded no batch within 10s"
+    assert {path for _change, path in batch} == {str(tmp_path / "notes.txt")}
+    assert stderr.getvalue() == printed, (
+        f"a watch batch printed {stderr.getvalue().removeprefix(printed)!r}"
+    )
+
+    # A warning still prints, with its outside text escaped.
+    logging.getLogger("watchfiles.main").warning("stopping watch of %s", "dir\x1b[2J")
+    assert stderr.getvalue() == printed + "stopping watch of dir\\x1b[2J\n", (
+        "a watchfiles warning goes through the CLI's handler, which escapes control characters"
+    )
+
+    printed = stderr.getvalue()
+    logging.getLogger("pivot.engine.engine").info(
+        "Data changed: %d file(s) affect %d stage(s)", 1, 1
+    )
+    assert stderr.getvalue() == printed + pivot_info_printed
+
+    printed = stderr.getvalue()
+    logging.getLogger("pivot.engine.engine").debug("Watch batch: %d file(s)", 1)
+    assert stderr.getvalue() == printed + pivot_debug_printed
+
+
 @pytest.mark.parametrize(
-    ("flags", "root_level", "pivot_info_printed"),
+    ("flags", "pivot_info_printed", "pivot_debug_printed"),
     [
-        pytest.param([], logging.INFO, "Data changed: 1 file(s) affect 1 stage(s)\n", id="default"),
+        pytest.param([], "Data changed: 1 file(s) affect 1 stage(s)\n", "", id="default"),
         pytest.param(
             ["--verbose"],
-            logging.DEBUG,
             "Data changed: 1 file(s) affect 1 stage(s)\n",
+            "Watch batch: 1 file(s)\n",
             id="verbose",
         ),
-        pytest.param(["--quiet"], logging.WARNING, "", id="quiet"),
+        pytest.param(["--quiet"], "", "", id="quiet"),
     ],
 )
 def test_setup_logging_shows_watchfiles_warnings_only(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     flags: list[str],
-    root_level: int,
     pivot_info_printed: str,
+    pivot_debug_printed: str,
 ) -> None:
-    """At each verbosity the CLI's logging keeps Pivot's own level and prints watchfiles'
-    warnings only:
+    """During an active CLI invocation, each verbosity prints watchfiles warnings only:
 
     - an edit of a file no stage reads prints no line (no watchfiles `1 change detected` or
       `N changes detected`);
     - a watchfiles warning prints through the CLI's handler, its control characters escaped as
       in Pivot's own lines.
 
-    Logging is set up through `pivot.cli.main()`, the embedder entry.
+    The group's real CLI callback configures logging before the test command runs.
     """
     stderr = io.StringIO()
     # The CLI's handler writes to whatever sys.stderr is when a record is emitted
     monkeypatch.setattr(sys, "stderr", stderr)
+    group = probe_helpers.ProbeGroup(
+        name="pivot", callback=cli.cli.callback, params=list(cli.cli.params)
+    )
+    group.add_command(
+        click.Command(
+            "check-logging",
+            callback=functools.partial(
+                _helper_assert_watchfiles_logging,
+                tmp_path,
+                stderr,
+                pivot_info_printed,
+                pivot_debug_printed,
+            ),
+        )
+    )
     with helpers.restored_cli_logging():
-        _helper_setup_logging_through_main(flags, monkeypatch)
-        root = logging.getLogger()
-        assert len(root.handlers) == 1, "the CLI's setup installs its stderr handler on the root"
-        assert root.level == root_level, "Pivot's own level is the one the verbosity sets"
-
-        printed = stderr.getvalue()
-        batch = _helper_first_watch_batch(tmp_path)
-        assert batch is not None, "watchfiles yielded no batch within 10s"
-        assert {path for _change, path in batch} == {str(tmp_path / "notes.txt")}
-        assert stderr.getvalue() == printed, (
-            f"a watch batch printed {stderr.getvalue().removeprefix(printed)!r}"
-        )
-
-        # Cut off from the root's handler, the record would reach Python's last-resort handler,
-        # which prints it raw
-        logging.getLogger("watchfiles.main").warning("stopping watch of %s", "dir\x1b[2J")
-        assert stderr.getvalue() == printed + "stopping watch of dir\\x1b[2J\n", (
-            "a watchfiles warning goes through the CLI's handler, which escapes control characters"
-        )
-
-        printed = stderr.getvalue()
-        logging.getLogger("pivot.engine.engine").info(
-            "Data changed: %d file(s) affect %d stage(s)", 1, 1
-        )
-        assert stderr.getvalue() == printed + pivot_info_printed
+        group.main(args=[*flags, "check-logging"], prog_name="pivot", standalone_mode=False)
 
 
 # Matches both forms of watchfiles' line for each batch: `1 change detected`, `N changes detected`

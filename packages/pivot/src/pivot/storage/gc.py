@@ -40,12 +40,12 @@ import pathlib
 import socket
 import stat
 import time
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, LiteralString, NamedTuple, TypedDict, cast
 
 import lmdb
 import yaml
 
-from pivot import exceptions, project, run_history, yaml_config
+from pivot import display, exceptions, project, run_history, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, member_skip, naming, state, track
 from pivot.storage import mounts as mounts_mod
@@ -187,8 +187,9 @@ class GcResult(TypedDict):
 # What the user can do about each kind of refusal over a project gc cannot read. Each refusal
 # names its own remedy: deleting a register entry is right only for a project that is gone, and
 # the steps that bring a listing back depend on the kind of record that names its directory and
-# on why its listing cannot be used (``_listing_remedy``).
-REMEDY_REGISTER = (
+# on why its listing cannot be used (``_listing_remedy``). Each remedy with a line break is
+# composed (``display.compose``), so its own line breaks stay where a refusal shows it.
+REMEDY_REGISTER = display.compose(
     "That project may hold outputs this run would remove. Restore access to it, or, for a "
     + "project that is gone\nfor good, delete the register entry named above."
 )
@@ -197,20 +198,20 @@ REMEDY_ACCESS = (
     + "again."
 )
 REMEDY_CONFIG = "Fix that project's configuration, then collect again."
-REMEDY_RECORD = (
+REMEDY_RECORD = display.compose(
     "A record pivot cannot fully read may name any object in this cache. Fix or resolve that "
     + "record\n(finish the merge that left it, or restore it from git), then collect again; or "
     + "collect with the\npivot that wrote it."
 )
-_LISTING_BACK = (
+_LISTING_BACK: LiteralString = (
     "That directory's files are unknown until its listing is back. For a listing that cannot\nbe "
     + "read, give access back to the path named above (the file, or a directory above it).\n"
 )
-_OTHER_BYTES_BACK = (
+_OTHER_BYTES_BACK: LiteralString = (
     "That directory's files are unknown until its listing is back. The cache's copy named\n"
     + "above holds bytes that hash to another value than the directory hash: remove that copy.\n"
 )
-_LOCK_STEPS = (
+_LOCK_STEPS: LiteralString = (
     "If the remote holds the listings of the output directories in the current stage locks,\n"
     + "`pivot pull --all` fetches them. Restore a committed listing with\n"
     + "`git checkout <revision> -- <file>` from a revision that holds it. After\n"
@@ -227,7 +228,7 @@ _LOCK_STEPS = (
     + "run-cache row of the same stage can still name that directory: the collection then\n"
     + "refuses over the row and gives the steps for it."
 )
-_ROW_STEPS = (
+_ROW_STEPS: LiteralString = (
     "Restore that listing from a backup, or rebuild the directory: with the code, inputs and\n"
     + "parameters that produced it, `pivot repro --force <stage>` writes its listing again when\n"
     + "the run reproduces the directory. When a pipeline run ends with more than\n"
@@ -237,7 +238,7 @@ _ROW_STEPS = (
     + "removes one run-cache row yet. After a restore, a rebuild or a run that drops the row,\n"
     + "collect again."
 )
-_PVT_STEPS = (
+_PVT_STEPS: LiteralString = (
     "If the remote holds the listing, `pivot pull <path>` fetches the listing of the tracked\n"
     + "directory at `<path>`, and `pivot pull --all` fetches the listing of every tracked\n"
     + "directory. Restore a committed listing with `git checkout <revision> -- <file>` from a\n"
@@ -248,10 +249,10 @@ _PVT_STEPS = (
     + "named above and the `.pvt.listing` beside it. A collection can then\nremove each object "
     + "that only they named. Then collect again."
 )
-REMEDY_LOCK_LISTING = _LISTING_BACK + _LOCK_STEPS
-REMEDY_ROW_LISTING = _LISTING_BACK + _ROW_STEPS
-REMEDY_PVT_LISTING = _LISTING_BACK + _PVT_STEPS
-REMEDY_TREE_LINK = (
+REMEDY_LOCK_LISTING = display.compose(_LISTING_BACK + _LOCK_STEPS)
+REMEDY_ROW_LISTING = display.compose(_LISTING_BACK + _ROW_STEPS)
+REMEDY_PVT_LISTING = display.compose(_LISTING_BACK + _PVT_STEPS)
+REMEDY_TREE_LINK = display.compose(
     "That directory's files are unknown until its listing can be read. Remove the workspace "
     + "link\nnamed above (a killed run's backup, .pivot_backup_<token>.*, can leave one), or "
     + "make the listing\nreadable: give access back to the path named above (the file, or a "
@@ -261,7 +262,7 @@ REMEDY_TREE_LINK = (
 # For a listing whose bytes hash to the directory but that does not fit its record (or this
 # pivot): the listing can be the directory's, so the one step that removes it is a `.pvt`'s last
 # way out, which removes the `.pvt` with it.
-REMEDY_LOCK_MISMATCH = (
+REMEDY_LOCK_MISMATCH = display.compose(
     "The listing named above holds the bytes of the directory the lock records, but not the\n"
     + "lock's file count or size, or this pivot cannot decode it. If a newer pivot wrote the\n"
     + "listing, collect with that pivot. Otherwise the lock is wrong: keep the listing, and\n"
@@ -275,7 +276,7 @@ REMEDY_LOCK_MISMATCH = (
     + "the directory, and the collection refuses over it with its own steps.\n"
     + "Then collect again."
 )
-REMEDY_ROW_MISMATCH = (
+REMEDY_ROW_MISMATCH = display.compose(
     "The listing named above holds the bytes of the directory the run-cache row records, but\n"
     + "not the row's file count or size, or this pivot cannot decode it. If a newer pivot wrote\n"
     + "the listing, collect with that pivot. Otherwise the row is wrong: keep the listing. A\n"
@@ -287,7 +288,7 @@ REMEDY_ROW_MISMATCH = (
     + "older pivot's `__committed__`. No command removes one run-cache row yet. After a run\n"
     + "that replaces or drops the row, collect again."
 )
-REMEDY_PVT_MISMATCH = (
+REMEDY_PVT_MISMATCH = display.compose(
     "The listing named above holds the bytes of the directory the `.pvt` records, but not the\n"
     + "`.pvt`'s file count or size, or this pivot cannot decode it. If a newer pivot wrote the\n"
     + "listing, collect with that pivot. Otherwise the `.pvt` is wrong: restore it with\n"
@@ -299,13 +300,13 @@ REMEDY_PVT_MISMATCH = (
     + "collection can then remove each object that only they named.\n"
     + "Then collect again."
 )
-REMEDY_TREE_LINK_MISMATCH = (
+REMEDY_TREE_LINK_MISMATCH = display.compose(
     "The listing of the tree named above hashes to the tree's key, but this pivot cannot\n"
     + "decode it. If a newer pivot wrote it, collect with that pivot. Otherwise remove the\n"
     + "workspace link named above (a killed run's backup, .pivot_backup_<token>.*, can leave\n"
     + "one). Then collect again."
 )
-REMEDY_PVT_COLLISION = (
+REMEDY_PVT_COLLISION = display.compose(
     "Two copies of that directory's listing, the committed `.pvt.listing` and the cache's\n"
     + "copy named above, hash to the directory hash but hold other bytes (an XXH64 collision,\n"
     + "or a forged file), so pivot cannot tell which one is that directory's listing. Keep both\n"
@@ -339,13 +340,13 @@ _RecordKind = Literal["lock", "row", "pvt", "link"]
 # Only a `.pvt`'s read compares a committed copy with the cache's, so only it meets a collision
 _REMEDY_BY_KIND_AND_CAUSE: dict[tuple[_RecordKind, _ListingCause], str] = {
     ("lock", _ListingCause.UNAVAILABLE): REMEDY_LOCK_LISTING,
-    ("lock", _ListingCause.OTHER_BYTES): _OTHER_BYTES_BACK + _LOCK_STEPS,
+    ("lock", _ListingCause.OTHER_BYTES): display.compose(_OTHER_BYTES_BACK + _LOCK_STEPS),
     ("lock", _ListingCause.MISMATCH): REMEDY_LOCK_MISMATCH,
     ("row", _ListingCause.UNAVAILABLE): REMEDY_ROW_LISTING,
-    ("row", _ListingCause.OTHER_BYTES): _OTHER_BYTES_BACK + _ROW_STEPS,
+    ("row", _ListingCause.OTHER_BYTES): display.compose(_OTHER_BYTES_BACK + _ROW_STEPS),
     ("row", _ListingCause.MISMATCH): REMEDY_ROW_MISMATCH,
     ("pvt", _ListingCause.UNAVAILABLE): REMEDY_PVT_LISTING,
-    ("pvt", _ListingCause.OTHER_BYTES): _OTHER_BYTES_BACK + _PVT_STEPS,
+    ("pvt", _ListingCause.OTHER_BYTES): display.compose(_OTHER_BYTES_BACK + _PVT_STEPS),
     ("pvt", _ListingCause.COLLISION): REMEDY_PVT_COLLISION,
     ("pvt", _ListingCause.MISMATCH): REMEDY_PVT_MISMATCH,
     ("link", _ListingCause.UNAVAILABLE): REMEDY_TREE_LINK,
@@ -783,14 +784,16 @@ def read_register(
 
 def refusal_external(cache_dir: pathlib.Path, project_root: pathlib.Path) -> str:
     """What a collection says when an external cache records no project that uses it."""
-    return (
-        f"Refusing to collect {cache_dir}: it is outside this project\n"
-        f"({project_root}), so other projects can hold outputs\n"
-        "in it, and the cache records no project that uses it. Name every project that shares "
-        "this cache; pivot\nrecords them under <cache>/projects/ and later runs need no flag:\n"
-        "  pivot gc --projects /path/to/other-project --projects /path/to/another\n"
-        "If this project is the only user, run: pivot gc --projects .\n"
-        "Nothing was removed."
+    return display.compose(
+        "Refusing to collect {cache_dir}: it is outside this project\n"
+        + "({project_root}), so other projects can hold outputs\n"
+        + "in it, and the cache records no project that uses it. Name every project that shares "
+        + "this cache; pivot\nrecords them under <cache>/projects/ and later runs need no flag:\n"
+        + "  pivot gc --projects /path/to/other-project --projects /path/to/another\n"
+        + "If this project is the only user, run: pivot gc --projects .\n"
+        + "Nothing was removed.",
+        cache_dir=cache_dir,
+        project_root=project_root,
     )
 
 
@@ -798,21 +801,24 @@ def refusal_unshared_store(cache_dir: pathlib.Path, layout: naming.StoreLayout) 
     """What a collection says when the cache's object store is the root of a mount of its own,
     so that the register cannot follow it (``naming.StoreLayout.unshared``): ``files/`` is
     itself a mount point, or a link to one. Writers refuse it with the same text."""
-    return (
-        f"Refusing to collect {cache_dir}: "
-        + naming.unshared_store_problem(cache_dir, layout)
-        + "\nNothing was removed."
+    return display.compose(
+        "Refusing to collect {cache_dir}: {problem}\nNothing was removed.",
+        cache_dir=cache_dir,
+        problem=naming.unshared_store_problem(cache_dir, layout),
     )
 
 
 def refusal_store_moved(snapshot: StoreSnapshot, reason: str) -> str:
     """What a collection says when the cache no longer resolves to the store it resolved at its
     start (``StoreSnapshot.check``)."""
-    return (
-        f"Refusing to go on collecting {snapshot.cache_dir}: {reason}. This collection read the "
-        f"register,\nthe records and the plan for the store {snapshot.object_root}, and removes "
-        "nothing once the\ncache's layout has changed under it: a files/ link re-pointed or a "
-        "store directory replaced\nwhile it ran. Run pivot gc again. Nothing further was removed."
+    return display.compose(
+        "Refusing to go on collecting {cache_dir}: {reason}. This collection read the "
+        + "register,\nthe records and the plan for the store {object_root}, and removes "
+        + "nothing once the\ncache's layout has changed under it: a files/ link re-pointed or a "
+        + "store directory replaced\nwhile it ran. Run pivot gc again. Nothing further was removed.",
+        cache_dir=snapshot.cache_dir,
+        reason=reason,
+        object_root=snapshot.object_root,
     )
 
 
@@ -823,11 +829,13 @@ def scope_label(scope: ProjectScope) -> str:
 
 def refusal_not_a_project(cache_dir: pathlib.Path, path: pathlib.Path) -> str:
     """What a collection says when a ``--projects`` path is not a pivot project it can read."""
-    return (
-        f"Refusing to collect {cache_dir}: --projects {path} is not a pivot project; it has "
-        "no readable .pivot\nstate directory, so it names no records and cannot protect "
-        "anything in this cache. Name every\nproject that shares this cache by its root (the "
-        "directory that holds .pivot). Nothing was removed."
+    return display.compose(
+        "Refusing to collect {cache_dir}: --projects {path} is not a pivot project; it has "
+        + "no readable .pivot\nstate directory, so it names no records and cannot protect "
+        + "anything in this cache. Name every\nproject that shares this cache by its root (the "
+        + "directory that holds .pivot). Nothing was removed.",
+        cache_dir=cache_dir,
+        path=path,
     )
 
 
@@ -841,9 +849,12 @@ def refusal_unreadable(
         f"Refusing to collect {cache_dir}: it records {recorded} projects and "
         + f"{len(unreadable)} cannot be read:"
     ]
-    lines.extend(f"  {label}: {reason}" for label, reason in unreadable)
-    lines.append(f"{remedy} Nothing was removed.")
-    return "\n".join(lines)
+    lines.extend(
+        display.compose("  {label}: {reason}", label=label, reason=reason)
+        for label, reason in unreadable
+    )
+    lines.append(display.compose("{remedy} Nothing was removed.", remedy=remedy))
+    return display.join("\n", lines)
 
 
 def resolve_scopes(

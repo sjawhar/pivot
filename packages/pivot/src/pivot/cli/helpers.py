@@ -36,11 +36,11 @@ class NoPipelineError(exceptions.PivotError):
 
     @override
     def format_user_message(self) -> str:
-        return (
+        return display.compose(
             "No pipeline definition found.\n"
-            "\n"
-            "This command requires a pipeline to be defined in one of:\n"
-            "  - pipeline.py"
+            + "\n"
+            + "This command requires a pipeline to be defined in one of:\n"
+            + "  - pipeline.py"
         )
 
 
@@ -279,7 +279,7 @@ def refuse_template_output_targets(targets: list[str]) -> None:
             + f"each instance writes its own ({written})"
         )
     if refusals:
-        raise click.ClickException("\n".join(refusals))
+        raise click.ClickException(display.join("\n", refusals))
 
 
 def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
@@ -304,6 +304,14 @@ def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
     return named
 
 
+def not_expanded_target_message(name: str, result: Expansion) -> str:
+    """The refusal of a target naming mapped stage ``name``, which ``result`` did not expand,
+    saying what it waits for."""
+    return display.compose(
+        "'{name}' is not yet expanded: {reason}", name=name, reason=result["not_expanded"][name]
+    )
+
+
 def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tuple[str, ...]:
     """``mapped_target_names`` for a command that transfers or restores outputs, which a mapped
     stage not yet expanded has none of.
@@ -315,9 +323,7 @@ def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tup
     waiting = dict.fromkeys(name for name in named if name in result["not_expanded"])
     if waiting:
         raise click.ClickException(
-            "; ".join(
-                f"'{name}' is not yet expanded: {result['not_expanded'][name]}" for name in waiting
-            )
+            display.join("; ", (not_expanded_target_message(name, result) for name in waiting))
         )
     return tuple(named)
 
@@ -329,7 +335,7 @@ def not_expanded_note(waiting: Mapping[str, str]) -> str:
     hidden."""
     lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
     for name, why in waiting.items():
-        shown = display.redact_url_credentials(display.escape_control(why))
+        shown = display.safe_line(why)
         lines.extend((f"  {name}", f"    {shown}"))
     return "\n".join(lines)
 
@@ -786,6 +792,7 @@ def print_transfer_errors(errors: list[str], max_shown: int = 5) -> None:
     if not errors:
         return
     for err in errors[:max_shown]:
-        click.echo(f"  Error: {display.safe_message(err)}", err=True)
+        shown = display.safe_line(err)
+        click.echo(f"  Error: {shown}", err=True)
     if len(errors) > max_shown:
         click.echo(f"  ... and {len(errors) - max_shown} more errors", err=True)

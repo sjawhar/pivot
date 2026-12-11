@@ -181,7 +181,7 @@ def _print_run_detail(run: RunManifest) -> None:
                 icon = "\u2717"
 
         shown_name = display.escape_control(name)
-        shown_reason = display.redact_url_credentials(display.escape_control(reason))
+        shown_reason = display.safe_line(reason)
         click.echo(f"  {icon} {shown_name:<24} {status:<8} {duration_str:>8}  {shown_reason}")
 
 

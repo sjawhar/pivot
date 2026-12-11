@@ -1280,12 +1280,15 @@ def refuse_workspace_paths_in_cache(
             )
     if refused:
         raise exceptions.ConfigError(
-            f"The cache directory {cache_dir} holds paths Pivot reads or writes in the "
-            + "workspace:\n"
-            + "\n".join(refused)
-            + "\nA cache directory in the project is kept out of git as a whole, so these would "
-            + "be hidden too. Give the cache a directory of its own (cache.dir, or "
-            + "PIVOT_CACHE_DIR)."
+            display.compose(
+                "The cache directory {cache_dir} holds paths Pivot reads or writes in the "
+                + "workspace:\n{refused}\n"
+                + "A cache directory in the project is kept out of git as a whole, so these would "
+                + "be hidden too. Give the cache a directory of its own (cache.dir, or "
+                + "PIVOT_CACHE_DIR).",
+                cache_dir=cache_dir,
+                refused=display.join("\n", refused),
+            )
         )
 
 

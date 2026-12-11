@@ -359,8 +359,8 @@ def test_a_user_stages_traceback_escapes_the_control_characters_it_carries(
 def test_a_remote_url_is_named_in_the_one_line_with_its_cause(tmp_path: pathlib.Path) -> None:
     """A pivot error naming a remote URL prints that URL and keeps the cause's own text. A remote
     URL takes no user-info, so a configured URL holds none to hide; the CLI's one line goes
-    through `display.safe_message`, which hides any URL's user-info all the same
-    (test_display.py, test_safe_message_escapes_then_redacts)."""
+    through `display.terminal_message`, which hides any URL's user-info all the same
+    (test_display.py, test_terminal_message_escapes_then_redacts)."""
     root = _project(tmp_path, _BIG)
     url = "s3://bucket/prefix"
     assert _pivot(root, "config", "set", "remotes.origin", url).returncode == 0

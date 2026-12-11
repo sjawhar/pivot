@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import lmdb
 
-from pivot import exceptions, incremental_checks, path_policy, project, registry, types
+from pivot import display, exceptions, incremental_checks, path_policy, project, registry, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, ownership
 from pivot.storage import state as state_mod
@@ -152,11 +152,18 @@ def refusal_reason(source: types.ArtifactIdentity, error: exceptions.PivotError)
     is."""
     shown = types.identity_key(source)
     if isinstance(error, exceptions.ListingMissingError):
-        return (
-            f"the listing of '{shown}' is missing ({error}): `pivot pull` fetches it from a "
-            + f"remote that holds it, and `pivot repro --force {source.producer}` writes it again"
+        return display.compose(
+            "the listing of '{shown}' is missing ({error}): `pivot pull` fetches it from a "
+            + "remote that holds it, and `pivot repro --force {producer}` writes it again",
+            shown=shown,
+            error=display.text_of(error),
+            producer=source.producer,
         )
-    return f"cannot expand over the files of '{shown}': {error}"
+    return display.compose(
+        "cannot expand over the files of '{shown}': {error}",
+        shown=shown,
+        error=display.text_of(error),
+    )
 
 
 def plan_instances(
@@ -461,7 +468,9 @@ def expand_current(
             continue
         if producer not in locks:
             why = waiting[producer] if producer in waiting else "it has not run"
-            result["not_expanded"][name] = f"waits for '{producer}': {why}"
+            result["not_expanded"][name] = display.compose(
+                "waits for '{producer}': {why}", producer=producer, why=why
+            )
             continue
         read = read_by_source.get(source)
         if read is None:

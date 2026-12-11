@@ -40,8 +40,9 @@ All commands support:
 
 **Output.** Three rules hold for every command:
 
-- **URL credentials are hidden.** Any URL Pivot prints — an import's repository URL, a remote
-  cache URL, a URL in a warning, a log line or an error — shows `***` in place of its user-info:
+- **URL credentials are hidden, with logging exceptions below.** URLs Pivot prints — an import's
+  repository URL, a remote cache URL, a URL in a warning, its own log lines, native
+  `logging.Formatter` output or an error — show `***` in place of their user-info:
   `https://user:token@host/repo.git` prints as `https://***@host/repo.git`. So does a URL in a
   stage's reason or an error text in `--json` and `--jsonl` output, in the reason `pivot list`
   and `pivot params` give a mapped stage not yet expanded, in the
@@ -65,14 +66,78 @@ All commands support:
   source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
   or a control character, and as written otherwise:
   `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
-- **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
-  file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
-  character as visible text (`\x1b`), tab and newline included, so one value stays on one line
-  and a crafted repository cannot drive the terminal. Control characters here are C0 (U+0000
-  to U+001F), DEL (U+007F), C1 (U+0080 to U+009F), and the 11 Unicode layout characters U+202A
-  to U+202E, U+2066 to U+2069, U+2028 and U+2029. A code point below 0x100 prints as `\xNN`;
-  the others print as `\uNNNN` with lower-case hexadecimal digits (`\u202e` for U+202E).
-  `--json` output is unchanged: JSON escapes these characters itself.
+  A custom log formatter's output keeps URL credentials as written. So does the collected
+  terminal output of a `StreamHandler` subclass with its own `emit` or `handle`, even with a
+  native formatter; on a pipe, that subclass's native formatter hides credentials as usual.
+- **Control characters are escaped in plain text output.** Every text Pivot did not write itself
+  — a file name or path, a command-line argument, a value read from a file (a `.pvt` file, a lock
+  file, `.pivot/config.yaml`, `params.yaml`, a remote listing), or a library's error, log or
+  warning message — prints each control character as visible text (`\x1b`), tab (`\x09`),
+  carriage return (`\x0d`) and newline (`\x0a`) included, so one value stays on one line and a
+  crafted name or message cannot restyle the terminal or inject extra lines. Pivot's own words,
+  numbers, ANSI colours and authored multi-line layout (lists, `Tip:` lines, traceback frames)
+  stay as written. Control characters here are C0 (U+0000 to U+001F), DEL (U+007F), C1 (U+0080 to
+  U+009F), and the 11 Unicode layout characters U+202A to U+202E, U+2066 to U+2069, U+2028 and
+  U+2029. A code point below 0x100 prints as `\xNN`; the others print as `\uNNNN` with lower-case
+  hexadecimal digits (`\u202e` for U+202E). Stored paths (in locks, `.pvt` files and restored
+  files), `--json` / `--jsonl` output, agent RPC payloads, and TUI / Rich console output keep the
+  original raw value (JSON escapes control characters itself, and Rich / TUI output escapes
+  controls and markup through its own renderer).
+  The invoked executable's name is escaped in usage, help and `Try '... --help'` hints too.
+  Its actual name, command-line arguments and generated shell completion source stay unchanged.
+  Stream handlers on the process's standard output or standard error, including Python's
+  `lastResort` handler, follow the rules below without changing the record or its values.
+  With a native `logging.Formatter` (or Pivot's own), each outside field is escaped and the
+  handler keeps its own format, prefixes and layout, on a terminal and a pipe alike.
+  A custom formatter's text has every control character escaped on a terminal, its own colours,
+  tabs and line breaks included, and prints as written on a pipe or a redirected file.
+  The handler's terminator stays as written.
+  For a `StreamHandler` subclass with its own `emit` or its own `handle`, defined on its class
+  or bound on the instance, Pivot collects writes to the handler's `stream` on a terminal when a
+  logger, a `logging.handlers.QueueListener` or the flush of a `logging.handlers.MemoryHandler`
+  hands it a record; an own `emit` is also collected when other code calls the handler's base
+  `handle`. Collection lasts for the whole call of a subclass's own `handle`, with or without an
+  `emit` of its own, including writes before and after `emit`.
+  The combined text appears when `emit`, or an own `handle`, returns or raises. Every control
+  character is escaped except one final line feed. This escapes even a native formatter's own
+  tabs and colours and a terminator tab written by `super().emit`. URL credentials in this
+  collected terminal output stay as written; on a pipe, the native formatter hides them.
+  While the TUI runs, a plain handler keeps the native formatting and an own `handle` is still
+  collected. Any wrapper of `handle` other than Pivot's own, such as a `functools.partial`,
+  counts as an own `handle`.
+  A stream object that the handler's code reads from `stream` during a collecting call and keeps
+  stays bound to its original stream: later writes through it collect into a collecting call of
+  that same handler on that stream, and otherwise pass unchanged to that stream, even after
+  `setStream`. The handler's class never changes. While a collecting call of a class's instances
+  runs, and until any writes queued behind its end are written, the class's own attributes show
+  Pivot's wrapper in place of its `stream` property, also on a subclass that inherits the
+  property; the class's attributes are as before once that work ends.
+  On a pipe or a redirected file, writes appear immediately and formatting follows the
+  native or custom rule above. Four cases are outside this output rule: writes to another
+  stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
+  `handle` by other code, not through a logger, a `QueueListener` or a `MemoryHandler`'s flush,
+  whose base `handle` then emits as it does for a handler without an own `handle`; writes that
+  a subclass's own `handle` makes to its stream after another thread replaced that stream during
+  the call, with `setStream` or by assignment, which reach the terminal as written, and a
+  `setStream` from another thread that lands while Pivot swaps its collector in or puts the
+  stream back, which can be undone (do not swap a handler's stream from another thread while it
+  logs); and a call whose stream descriptor's defining class and handler class are both
+  immutable. That last call runs unchanged.
+  Collection also costs a stall where a stream's `flush()` waits for another thread's write to
+  it: when a thread started in a context copied during a collecting call on a terminal logs
+  through the handler and then waits in that `flush()` for a third thread's write straight to the
+  handler's stream, Pivot queues that write behind the waiting thread's text, so the `flush()`
+  waits until it gives up, or for ever if it never does; a terminal's, a file's or a pipe's
+  `flush()` never waits on another writer.
+  `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
+  Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
+  filename, function name and source text. Their raw stack text and caller metadata stay unchanged.
+  Opaque stack strings and cached exception text are escaped as outside text.
+  The console command protects logs and warnings through process exit.
+  Embedded invocations restore the caller's diagnostic hooks, log handlers and levels.
+  File, queue, socket and in-memory handlers on other streams, and raw stage stdout and stderr,
+  keep the original values. [CLI Development](../contributing/cli.md#diagnostic-messages)
+  describes how Pivot applies these rules.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -483,6 +548,7 @@ Every committed listing file a stage's lock records, its outputs' and its direct
 hash to its record; one that does not fails that stage, naming the file and how to put it right.
 With no stage named, `pivot verify` also checks each tracked directory's `<path>.pvt.listing`
 against its `.pvt`, whether or not a stage reads it, and fails naming that path.
+The plain-text result row escapes control characters in that path; `--json` keeps the raw path.
 
 **Arguments:**
 
@@ -1735,6 +1801,23 @@ eval "$(pivot completion zsh)"
 # Fish (~/.config/fish/config.fish)
 pivot completion fish | source
 ```
+
+Shell-completion candidates are argument data for shell insertion, not terminal display lines, so
+accepted values are emitted as exact UTF-8 bytes without escaping or ANSI stripping. Candidates
+that a shell's completion protocol cannot represent as one item are omitted instead: any candidate
+containing a newline (`\n`) is omitted in bash, zsh and fish, and fish also omits candidates
+containing a tab (`\t`) or comma (`,`). Every other candidate — including carriage return (`\r`),
+ESC and Unicode layout controls — is returned verbatim.
+
+Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
+shell code, not display lines. Their source and command identities stay unchanged.
+During completion, warnings and logs on standard error or standard output use the same plain-CLI
+rules in every thread. Stream handlers on these streams follow the native-formatter,
+custom-formatter and own-`emit` rules above, including their terminal-versus-pipe differences.
+The console command keeps this protection through process exit.
+Embedded calls restore the previous diagnostic hooks, handler registrations and logger levels,
+including on failure. File, queue, socket and in-memory handlers on other streams keep their
+own formats and raw text.
 
 ---
 

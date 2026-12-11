@@ -29,6 +29,7 @@ from typing import (
 from typing_extensions import is_typeddict
 
 from . import (
+    display,
     exceptions,
     fingerprint,
     parameters,
@@ -1424,12 +1425,16 @@ class Pipeline:
                     "p.previous() must be passed as an argument to a stage call."
                 )
         if self._validation_errors:
-            msg = (
-                f'Pipeline "{self._name}" has {len(self._validation_errors)} '
-                + "validation error(s):\n\n"
+            details = display.join(
+                "",
+                [display.compose("  {error}\n", error=error) for error in self._validation_errors],
             )
-            for err in self._validation_errors:
-                msg += f"  {err}\n"
+            msg = display.compose(
+                'Pipeline "{name}" has {count} validation error(s):\n\n{details}',
+                name=self._name,
+                count=len(self._validation_errors),
+                details=details,
+            )
             raise exceptions.StageDefinitionError(msg)
 
     def _foreign_reads(self, node: _StageNode) -> list[tuple[Pipeline, _StageNode]]:

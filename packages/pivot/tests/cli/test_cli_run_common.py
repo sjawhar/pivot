@@ -1087,7 +1087,8 @@ def test_run_tui_with_engine_prints_a_warning_once_when_logged_before_and_during
 ) -> None:
     """A watch session checks the tracked files on every run. When the engine's first check
     logs its warning before the main thread starts the TUI, and a later run logs the same
-    warning while the TUI runs, the user sees it once."""
+    warning while the TUI runs, the user sees it once. It runs under Pivot's logging hooks,
+    which the CLI installs before any command runs."""
     import anyio
 
     app = _FakeApp()
@@ -1122,9 +1123,10 @@ def test_run_tui_with_engine_prints_a_warning_once_when_logged_before_and_during
     root.addHandler(handler)
     result_future: concurrent.futures.Future[str] = concurrent.futures.Future()
     try:
-        _run_common.run_tui_with_engine(
-            app, _engine_fn, tmp_path / "pivot.sock", result_future=result_future
-        )
+        with cli._plain_logs():
+            _run_common.run_tui_with_engine(
+                app, _engine_fn, tmp_path / "pivot.sock", result_future=result_future
+            )
     finally:
         root.removeHandler(handler)
 
@@ -1198,7 +1200,8 @@ def test_run_tui_with_engine_watch_prints_a_repeated_warning_once(
     checks_before_tui: bool,
 ) -> None:
     """A watch session checks the tracked files on every run. Its warning reaches the terminal
-    once, whether the startup run's check comes before the TUI holds console output or after."""
+    once, whether the startup run's check comes before the TUI holds console output or after.
+    It runs under Pivot's logging hooks, which the CLI installs before any command runs."""
     import time
 
     import anyio
@@ -1236,13 +1239,14 @@ def test_run_tui_with_engine_watch_prints_a_repeated_warning_once(
     mocker.patch.object(pivot_tui.rpc_client_impl, "RpcPivotClient", _FakeRpcPivotClient)
     mocker.patch.object(pivot_tui.event_poller, "EventPoller", _FakeEventPoller)
     try:
-        _run_common.run_tui_with_engine(
-            app,
-            _engine_fn,
-            tmp_path / "pivot.sock",
-            oneshot=False,
-            suppress_keyboard_interrupt=True,
-        )
+        with cli._plain_logs():
+            _run_common.run_tui_with_engine(
+                app,
+                _engine_fn,
+                tmp_path / "pivot.sock",
+                oneshot=False,
+                suppress_keyboard_interrupt=True,
+            )
     finally:
         root.removeHandler(handler)
 
@@ -1439,7 +1443,8 @@ def test_run_tui_with_engine_prints_a_warning_the_engine_was_writing_as_the_tui_
     """The engine thread's warning passes the console handler's filters just before the TUI
     starts, and the handler writes it only after the TUI took over stderr (a descheduled thread
     on a busy machine). The user sees the warning once after the TUI exits, as for a warning
-    logged while the TUI runs, and also when a watch session's later run logs it again."""
+    logged while the TUI runs, and also when a watch session's later run logs it again. It runs
+    under Pivot's logging hooks, which the CLI installs before any command runs."""
     import io
 
     app = _FakeApp()
@@ -1508,9 +1513,10 @@ def test_run_tui_with_engine_prints_a_warning_the_engine_was_writing_as_the_tui_
     root.addHandler(handler)
     result_future: concurrent.futures.Future[str] = concurrent.futures.Future()
     try:
-        _run_common.run_tui_with_engine(
-            app, _engine_fn, tmp_path / "pivot.sock", result_future=result_future
-        )
+        with cli._plain_logs():
+            _run_common.run_tui_with_engine(
+                app, _engine_fn, tmp_path / "pivot.sock", result_future=result_future
+            )
     finally:
         root.removeHandler(handler)
 

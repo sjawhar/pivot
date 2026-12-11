@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 import xxhash
 import yaml
 
-from pivot import config, exceptions, git, project, types, yaml_config
+from pivot import config, display, exceptions, git, project, types, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, naming, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
@@ -343,8 +343,8 @@ def _replace_checked[T](
 def _reason(error: exceptions.PivotError | OSError) -> str:
     """``error``'s message, followed on the next line by the tip a pivot error carries."""
     if isinstance(error, exceptions.PivotError) and (tip := error.get_suggestion()):
-        return f"{error}\n  Tip: {tip}"
-    return str(error)
+        return display.compose("{message}\n  Tip: {tip}", message=display.text_of(error), tip=tip)
+    return display.text_of(error)
 
 
 def _download_error(failed: list[TransferResult]) -> exceptions.RemoteError:
@@ -500,7 +500,11 @@ def restore_file(
         )
     except exceptions.OutputOwnershipError as error:
         return RestoreResult(
-            status=RestoreStatus.ERROR, path=str(dest_path), message=f"Error: {dest_path} - {error}"
+            status=RestoreStatus.ERROR,
+            path=str(dest_path),
+            message=display.compose(
+                "Error: {path} - {error}", path=dest_path, error=display.text_of(error)
+            ),
         )
 
 
@@ -655,7 +659,11 @@ def _restore_from_sources(
             failure = RestoreResult(
                 status=RestoreStatus.ERROR,
                 path=path_str,
-                message=f"Error: {dest_path} - failed to download from remote: {_reason(e)}",
+                message=display.compose(
+                    "Error: {path} - failed to download from remote: {reason}",
+                    path=dest_path,
+                    reason=_reason(e),
+                ),
             )
             if remote is not None and isinstance(e, exceptions.RemoteUnreachableError):
                 failure["unreachable_remote"] = remote.url
@@ -664,7 +672,12 @@ def _restore_from_sources(
             return RestoreResult(
                 status=RestoreStatus.ERROR,
                 path=path_str,
-                message=f"Error: {dest_path} - failed to restore from {source}: {_reason(e)}",
+                message=display.compose(
+                    "Error: {path} - failed to restore from {source}: {reason}",
+                    path=dest_path,
+                    source=source,
+                    reason=_reason(e),
+                ),
             )
         if success:
             if recorded is not None:

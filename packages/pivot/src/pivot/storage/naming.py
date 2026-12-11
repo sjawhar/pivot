@@ -27,7 +27,7 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast
 
-from pivot import config, exceptions
+from pivot import config, display, exceptions
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache
 from pivot.storage import mounts as mounts_mod
@@ -234,15 +234,16 @@ def unshared_store_problem(cache_root: pathlib.Path, layout: StoreLayout) -> str
     else:
         store = os.path.realpath(cache_root / OBJECTS_DIR)
         where = f"its files/ ({store}) is a mount of its own"
-    return (
-        f"{where}\n(a mount point or a bind mount). Pivot keeps a cache's register beside its "
-        "object store, in\nthe directory that holds it, so that every cache root using one store "
-        "shares one register.\nHere that directory is on another filesystem, which other hosts "
-        "and mount namespaces that\nmount the store do not reach, so the register stays at the "
-        "cache root and cannot show every\nproject that names objects in the store. Supported "
-        "layouts: mount the filesystem at the cache\nroot (or set cache.dir to a directory "
-        "inside it), so files/ is a plain directory of it; or keep\nthe objects in a directory "
-        "inside the mounted filesystem and link files/ to that directory."
+    return display.compose(
+        "{where}\n(a mount point or a bind mount). Pivot keeps a cache's register beside its "
+        + "object store, in\nthe directory that holds it, so that every cache root using one store "
+        + "shares one register.\nHere that directory is on another filesystem, which other hosts "
+        + "and mount namespaces that\nmount the store do not reach, so the register stays at the "
+        + "cache root and cannot show every\nproject that names objects in the store. Supported "
+        + "layouts: mount the filesystem at the cache\nroot (or set cache.dir to a directory "
+        + "inside it), so files/ is a plain directory of it; or keep\nthe objects in a directory "
+        + "inside the mounted filesystem and link files/ to that directory.",
+        where=where,
     )
 
 
@@ -1236,9 +1237,11 @@ def require_shared_store(cache_dir: pathlib.Path) -> StoreLayout:
     layout = store_layout(cache_dir)
     if layout.unshared:
         raise exceptions.CacheError(
-            f"Refusing to name objects in {cache_dir}: "
-            + unshared_store_problem(cache_dir, layout)
-            + "\nNothing was recorded."
+            display.compose(
+                "Refusing to name objects in {cache_dir}: {problem}\nNothing was recorded.",
+                cache_dir=cache_dir,
+                problem=unshared_store_problem(cache_dir, layout),
+            )
         )
     return layout
 

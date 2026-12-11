@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import functools
 import importlib
+import linecache
 import logging
+import logging.handlers
+import os
 import sys
-from typing import TextIO, TypedDict, override
+import traceback
+import warnings
+from typing import IO, TYPE_CHECKING, Any, TextIO, TypedDict, cast, override
 
 import click
 
 from pivot import display
+from pivot.cli import _own_emit, _terminal_values
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, MutableMapping
+    from types import FrameType, TracebackType
 
 # Command categories for organized help output
 COMMAND_CATEGORIES = {
@@ -33,7 +45,7 @@ _LAZY_COMMANDS: dict[str, tuple[str, str, str]] = {
     "run": ("pivot.cli.run", "run", "Execute pipeline stages."),
     "repro": ("pivot.cli.repro", "repro", "Reproduce pipeline with full DAG resolution."),
     "dag": ("pivot.cli.dag", "dag_cmd", "Visualize pipeline DAG."),
-    "list": ("pivot.cli.list", "list_cmd", "List registered stages."),
+    "list": ("pivot.cli.list_cmd", "list_cmd", "List registered stages."),
     "import": (
         "pivot.cli.import_cmd",
         "import_cmd",
@@ -91,10 +103,21 @@ _LAZY_COMMANDS: dict[str, tuple[str, str, str]] = {
 
 
 _standalone_invocation = contextvars.ContextVar("standalone_invocation", default=False)
+# Set by the console entry point for its own ``PivotGroup.main`` call, which takes it: a call
+# nested inside that one finds it unset and restores what it found, as an embedder's call does.
+_console_call = contextvars.ContextVar("console_call", default=False)
+# The handler whose ``StreamHandler.emit`` hook runs in this context, with the text its
+# ``Handler.format`` hook last returned in that call. The emit hook leaves alone only that same
+# string, returned unchanged, so no text is treated twice and no text added after the hook goes
+# untreated. A ``format`` call outside that emission records nothing.
+_formatted_text: contextvars.ContextVar[tuple[logging.Handler, str | None] | None] = (
+    contextvars.ContextVar("formatted_text", default=None)
+)
 
 
 def is_standalone_invocation() -> bool:
-    """Return whether the console-script entry point invoked the current command."""
+    """Return whether the current command runs under the console-script entry point, which owns
+    the process."""
     return _standalone_invocation.get()
 
 
@@ -105,8 +128,491 @@ class CliContext(TypedDict):
     quiet: bool
 
 
+class _ShownError(click.ClickException):
+    """A Click error as the plain CLI shows it: its message, with Click's late fields filled in,
+    passed through ``display.terminal_message``, and its exit code. ``error`` is the error
+    raised; it is not changed."""
+
+    error: click.ClickException
+
+    def __init__(self, error: click.ClickException) -> None:
+        super().__init__(error.message)
+        self.error = error
+        # Click reads the exit code from the error it shows, and types it as a class variable
+        vars(self)["exit_code"] = error.exit_code
+
+    @override
+    def format_message(self) -> str:
+        return display.terminal_message(self.error.format_message())
+
+
+class _ShownUsageError(click.UsageError):
+    """A usage error as the plain CLI shows it: Click's usage and help hint, then its message,
+    late fields filled in, passed through ``display.terminal_message``, and its exit code.
+    ``error`` is the error raised; it is not changed."""
+
+    error: click.UsageError
+
+    def __init__(self, error: click.UsageError) -> None:
+        super().__init__(error.message, error.ctx)
+        self.error = error
+        vars(self)["exit_code"] = error.exit_code
+
+    @override
+    def format_message(self) -> str:
+        if isinstance(self.error, click.MissingParameter):
+            return display.terminal_message(_missing_parameter_message(self.error))
+        return display.terminal_message(self.error.format_message())
+
+    @override
+    def show(self, file: IO[Any] | None = None) -> None:
+        # An error that prints in its own way (Click's NoArgsIsHelpError prints the help) does so
+        if type(self.error).show is not click.UsageError.show:
+            self.error.show(file)
+            return
+        super().show(file)
+
+
+def _missing_parameter_message(error: click.MissingParameter) -> str:
+    """Click's message for a missing parameter, with the list its type adds at the end (a
+    ``Choice``'s ``Choose from:``, then each choice on a line of its own after a tab) laid out
+    as Click lays it out. The text between that list's line breaks and tabs, and the rest of
+    the message (the parameter's hint, the error's own message), are outside text."""
+    message = error.format_message()
+    param = error.param
+    listed = None if param is None else param.type.get_missing_message(param=param, ctx=error.ctx)
+    if not listed or not message.endswith(listed):
+        return message
+    return display.compose(
+        "{head}{listed}",
+        head=message.removesuffix(listed),
+        listed=display.join("\n\t", listed.split("\n\t")),
+    )
+
+
+def _shown(error: click.ClickException) -> click.ClickException:
+    """``error`` as the plain CLI shows it, with its exit code; an error already shown that way
+    as it is."""
+    if isinstance(error, (_ShownError, _ShownUsageError)):
+        return error
+    return _ShownUsageError(error) if isinstance(error, click.UsageError) else _ShownError(error)
+
+
+def _format_warning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    line: str | None = None,
+) -> str:
+    """``warnings.formatwarning`` for the plain CLI: Python's layout (``<file>:<line>:
+    <category>: <message>``, then the source line indented), with the file name, the category's
+    name, the message and the source line each escaped as outside text. The source line is read
+    by the raw file name, as Python reads it."""
+    if line is None:
+        line = linecache.getline(filename, lineno)
+    shown_message = display.terminal_message(display.text_of(message))
+    shown = (
+        f"{display.escape_control(filename)}:{lineno}: "
+        + f"{display.escape_control(category.__name__)}: {shown_message}\n"
+    )
+    if line:
+        shown += f"  {display.escape_control(line.strip())}\n"
+    return shown
+
+
+@contextlib.contextmanager
+def _plain_warnings() -> Generator[None]:
+    """Show Python warnings with ``_format_warning`` for one invocation, then put back the
+    formatter it found, unless something else replaced it meanwhile. A nested invocation finds
+    ``_format_warning`` and puts it back, so the outer one keeps it."""
+    previous = warnings.formatwarning
+    warnings.formatwarning = _format_warning
+    try:
+        yield
+    finally:
+        if warnings.formatwarning is _format_warning:
+            warnings.formatwarning = previous
+
+
+def _loggers() -> list[logging.Logger]:
+    """The root logger and every logger created so far."""
+    root = logging.getLogger()
+    return [root] + [
+        item for item in list(root.manager.loggerDict.values()) if isinstance(item, logging.Logger)
+    ]
+
+
+def _handler_text(
+    handler: logging.Handler, record: logging.LogRecord, text: str | None = None
+) -> str:
+    """The text ``handler`` writes for ``record``, decided at this call in this order:
+    a stream other than the process's stdout or stderr keeps logging's own behaviour; a native
+    formatter's line is the native path's; a custom formatter's text is escaped whole on a
+    terminal and kept as written elsewhere. ``text`` is a subclass's own ``format`` result,
+    unless it returned ``logging.Handler.format``'s text unchanged, and takes the custom rule.
+    Inside a collected call of a subclass's own ``emit``, the text stays as the formatter wrote
+    it: the collector escapes the whole call once."""
+    stream = _own_emit.process_stream(handler)
+    collected = _own_emit.collection_for(handler) is not None
+    if text is None:
+        # logging's own Handler.format: the handler's formatter, else logging's default one
+        formatter = handler.formatter or cast(
+            "logging.Formatter", vars(logging)["_defaultFormatter"]
+        )
+        if (
+            stream is not None
+            and not collected
+            and _terminal_values.is_native_formatter(formatter, _SafeFormatter)
+        ):
+            # _SafeFormatter's own format is the native path; logging's would write the record
+            return (
+                formatter.format(record)
+                if type(formatter) is _SafeFormatter
+                else _terminal_values.native_line(formatter, record)
+            )
+        text = formatter.format(record)
+    if stream is None or collected or not _terminal_values.is_terminal(stream):
+        return text
+    return display.escape_control(text)
+
+
+def _format_record(self: logging.Handler, record: logging.LogRecord) -> str:
+    """Record the treated text, inside this handler's own ``_emit_record`` call only, so
+    ``emit`` can recognize an unchanged passthrough."""
+    result = _handler_text(self, record)
+    current = _formatted_text.get()
+    if current is not None and current[0] is self:
+        _formatted_text.set((self, result))
+    return result
+
+
+def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord) -> None:
+    """``logging.StreamHandler.emit``: one write of the text and the terminator, then a flush;
+    a RecursionError goes on and any other error goes to ``handleError``. A subclass's own
+    ``format`` result takes the custom formatter's rule unless it returns the base hook's text
+    unchanged; the terminator is the handler's own and is never escaped. A failed format or
+    write, not a failed flush, leaves the warning unmarked by the TUI's console deferral."""
+    token = _formatted_text.set((self, None))
+    written = False
+    try:
+        text = self.format(record)
+        recorded = _formatted_text.get()
+        if not (recorded is not None and recorded[0] is self and recorded[1] is text):
+            text = _handler_text(self, record, text)
+        stream = self.stream
+        stream.write(text + self.terminator)
+        written = True
+        self.flush()
+    except RecursionError:  # StreamHandler.emit lets it propagate
+        raise
+    except Exception:  # what StreamHandler.emit reports
+        if not written:
+            _own_emit.note_write_failed(self)
+        self.handleError(record)
+    finally:
+        _formatted_text.reset(token)
+
+
+def _handle_logging_error(self: logging.Handler, record: logging.LogRecord) -> None:
+    """Python's default error path, with safe stderr diagnostics and the record left unchanged."""
+    _ = self  # Preserve handleError(self=..., record=...) keyword calls.
+    # Like Python's handleError, this is called while handling the emit failure.
+    _report_logging_error(record, cast("BaseException", sys.exception()))
+
+
+def _report_logging_error(record: logging.LogRecord, error: BaseException) -> None:
+    """Write Python's default logging error report, escaping its outside text before layout.
+
+    The report always goes to ``sys.stderr``, including a handler on another stream. The
+    error uses ``_terminal_values.shown_traceback``, the call stack uses ``shown_frame``,
+    and the message and arguments are escaped without modifying the record. Respect
+    ``logging.raiseExceptions``, RecursionError from the message's repr, and OSError from stderr.
+    """
+    stderr = sys.stderr
+    if not (logging.raiseExceptions and stderr):
+        return
+    trace = error.__traceback__
+    # Skip Pivot's logging hooks and native path as well as logging's frames, so the call stack
+    # starts at the caller's logging call.
+    frame = None if trace is None else trace.tb_frame
+    package = os.path.dirname(logging.__file__)
+    while frame is not None and (
+        os.path.dirname(frame.f_code.co_filename) == package
+        or frame.f_code
+        in (
+            _emit_record.__code__,
+            _format_record.__code__,
+            _handler_text.__code__,
+            _SafeFormatter.format.__code__,
+        )
+        or frame.f_code.co_filename in (_terminal_values.__file__, _own_emit.__file__)
+    ):
+        frame = frame.f_back
+    if frame is None:
+        origin = display.compose(
+            "Logged from file {filename}, line {lineno}\n",
+            filename=record.filename,
+            lineno=record.lineno,
+        )
+    else:
+        stack = traceback.StackSummary.from_list(
+            [_terminal_values.shown_frame(item) for item in traceback.extract_stack(frame)]
+        )
+        # Outside fields were escaped before Python supplied these layout separators.
+        origin = display.join("\n", "".join(stack.format()).split("\n"))
+    try:
+        report = display.compose(
+            "--- Logging error ---\n{trace}\nCall stack:\n{origin}",
+            trace=_terminal_values.shown_traceback(error, trace),
+            origin=origin,
+        )
+        stderr.write(display.terminal_message(report))
+        try:
+            details = display.compose(
+                "Message: {message}\nArguments: {arguments}\n",
+                message=repr(record.msg),
+                arguments=str(record.args),
+            )
+            stderr.write(display.terminal_message(details))
+        except RecursionError:  # Python's report lets it propagate
+            raise
+        except Exception:  # Python's own words for a message or arguments it cannot show
+            details = display.compose(
+                "Unable to print the message and arguments - possible formatting error.\n"
+                + "Use the traceback above to help find the error.\n"
+            )
+            stderr.write(display.terminal_message(details))
+    except OSError:  # Python's report gives up on a stream it cannot write
+        pass
+
+
+def _find_caller(
+    self: logging.Logger, stack_info: bool = False, stacklevel: int = 1
+) -> tuple[str, int, str, str | None]:
+    """Select Python's native caller and capture stack fields before formatting loses them."""
+    _ = self  # Keep the native findCaller(self=...) keyword signature.
+    # Typeshed omits None, but native findCaller handles an unavailable current frame.
+    frame = cast("FrameType | None", logging.currentframe())
+    if frame is None:
+        return "(unknown file)", 0, "(unknown function)", None
+    is_internal = cast("Callable[[FrameType], bool]", vars(logging)["_is_internal_frame"])
+    # This replaces findCaller rather than wrapping it, so stacklevel counts the same frames.
+    while stacklevel > 0:
+        parent = frame.f_back
+        if parent is None:
+            break
+        frame = parent
+        if not is_internal(frame):
+            stacklevel -= 1
+    code = frame.f_code
+    stack_text = None
+    if stack_info:
+        stack = traceback.extract_stack(frame)
+        outside = list[str]()
+        for item in stack:
+            outside.extend((str(item.filename), str(item.name)))
+            lines = cast("str | None", getattr(item, "_original_lines"))  # noqa: B009 - Python 3.13's property is absent from typeshed
+            if lines is not None:
+                outside.extend(lines.split("\n"))
+        fields = tuple(outside)
+        stack_text = _terminal_values.NativeStack(
+            display.rewrite_messages(functools.partial(_format_stack, stack, fields), *fields)
+        )
+    return code.co_filename, frame.f_lineno, code.co_name, stack_text
+
+
+def _format_stack(stack: traceback.StackSummary, outside: tuple[str, ...], *fields: str) -> str:
+    """Lay out the same native stack using either its raw fields or their terminal views."""
+    if fields != outside:
+        replacements = dict(zip(outside, fields, strict=True))
+        stack = traceback.StackSummary.from_list(
+            [
+                _terminal_values.shown_frame(frame, rewrite=replacements.__getitem__)
+                for frame in stack
+            ]
+        )
+    # Native findCaller writes this header, calls print_stack, then removes one final LF.
+    return ("Stack (most recent call last):\n" + "".join(stack.format())).removesuffix("\n")
+
+
+_LOG_HOOKS: tuple[tuple[type[object], str, object], ...] = (
+    (logging.Logger, "callHandlers", _own_emit.call_handlers),
+    (logging.Handler, "handle", _own_emit.handle_record),
+    (logging.handlers.QueueListener, "handle", _own_emit.queue_listener_handle),
+    (logging.handlers.MemoryHandler, "flush", _own_emit.memory_handler_flush),
+    (logging.Handler, "format", _format_record),
+    (logging.StreamHandler, "emit", _emit_record),
+    (logging.Logger, "findCaller", _find_caller),
+    (logging.Handler, "handleError", _handle_logging_error),
+)
+
+
+def _install_log_hooks() -> None:
+    """Install output-boundary hooks, preserving host callers and error hooks."""
+    for owner, name, hook in _LOG_HOOKS:
+        # Only the method that the owner's own module defines is replaced.
+        namespace = vars(sys.modules[owner.__module__])
+        if getattr(vars(owner)[name], "__globals__", None) is namespace:
+            setattr(owner, name, hook)
+
+
+@contextlib.contextmanager
+def _plain_logs() -> Generator[None]:
+    """Protect handlers on the process's stdout or stderr and restore an embedder's logging state.
+
+    The ``Logger.callHandlers``, ``Handler.handle``, ``QueueListener.handle`` and
+    ``MemoryHandler.flush`` hooks collect a subclass's own stream writes for each call.
+    ``Handler.format`` and ``StreamHandler.emit`` treat a record's text at the output boundary
+    for those streams, including ``lastResort`` and handlers added during the invocation;
+    other transports keep logging's own behaviour.
+    ``Logger.findCaller`` captures stack provenance before flattening. ``Handler.handleError``
+    escapes outside text in Python's default stderr reports; custom error handlers stay. Of the
+    newly attached handlers, only those whose own type is a ``logging.Handler`` subclass are
+    closed. Each hook found replaced by other code stays, and a nested invocation restores the
+    outer one's hooks, handler lists and levels.
+    """
+    loggers = _loggers()
+    previous_handlers = {logger: (logger.handlers, logger.handlers.copy()) for logger in loggers}
+    previous_levels = {logger: logger.level for logger in loggers}
+    # Python 3.13 registers unattached handlers here too; the runtime probe confirms that shape.
+    references = cast(
+        "list[Callable[[], logging.Handler | None]]",
+        vars(logging)["_handlerList"],
+    )
+    held = {
+        id(handler): handler
+        for reference in references.copy()
+        if (handler := reference()) is not None
+    }
+    previous_hooks = list[object]()
+    for owner, name, _hook in _LOG_HOOKS:
+        previous_hooks.append(vars(owner)[name])
+    _install_log_hooks()
+    try:
+        yield
+    finally:
+        for (owner, name, hook), previous in zip(_LOG_HOOKS, previous_hooks, strict=True):
+            if vars(owner)[name] is hook:
+                setattr(owner, name, previous)
+        added = dict[int, logging.Handler]()
+        for logger in _loggers():
+            added.update(
+                (id(handler), handler) for handler in logger.handlers if id(handler) not in held
+            )
+            if logger in previous_handlers:
+                original, contents = previous_handlers[logger]
+                original[:] = contents
+                logger.handlers = original
+            else:
+                logger.handlers.clear()
+            level = previous_levels.get(logger, logging.NOTSET)
+            if logger.level != level:
+                logger.setLevel(level)
+        for handler in added.values():
+            # Logging takes any object with level and handle, and logging.shutdown closes only
+            # the Handler instances it registered. A Mock's spec changes __class__, not its type.
+            if logging.Handler in type(handler).__mro__:
+                handler.close()
+
+
+class _DisplayContext(click.Context):
+    """Keep invocation identity raw; escape the root name in Click's display-only command path."""
+
+    @property
+    @override
+    def command_path(self) -> str:
+        if self.parent is not None:
+            return super().command_path
+        # Escape before Click's lstrip so a leading control character remains visible.
+        return display.escape_control(self.info_name or "").lstrip()
+
+
 class PivotGroup(click.Group):
-    """Custom Group with lazy command loading and categorized help."""
+    """Custom Group with lazy command loading and categorized help.
+
+    It is the plain CLI's terminal boundary: a Click error raised while parsing the command line
+    or running a command is shown through ``display.terminal_message`` (``_ShownError``), and a
+    Python warning a command emits through ``_format_warning``. A shell's completion request is
+    answered with each candidate's exact bytes, leaving out a candidate the shell's script cannot
+    read as one (``_main_shell_completion``).
+    """
+
+    context_class: type[click.Context] = _DisplayContext
+
+    @override
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        """Protect one embedded invocation and keep Click's non-standalone exception semantics.
+
+        The console entry point's own call leaves the process's protection installed. Every
+        other call restores what it found, one nested inside the console's command included.
+        """
+        with contextlib.ExitStack() as stack:
+            if _console_call.get():
+                _console_call.set(False)
+            else:
+                stack.enter_context(_plain_warnings())
+                stack.enter_context(_plain_logs())
+            try:
+                return super().main(*args, **kwargs)
+            except (_ShownError, _ShownUsageError) as shown:
+                error = shown.error
+                original_context = error.__context__
+            # Not inside the handler, where Python would make the wrapper the error's context,
+            # and with no ``from``, which would set its cause and suppress its context.
+            try:
+                raise error
+            finally:
+                # Re-raising under an embedder's active handler would replace this context.
+                error.__context__ = original_context
+
+    @override
+    def _main_shell_completion(
+        self,
+        ctx_args: MutableMapping[str, Any],
+        prog_name: str,
+        complete_var: str | None = None,
+    ) -> None:
+        """Answer a shell's completion request as Click does, then exit; with no request, return.
+
+        A candidate is argument data the shell inserts, not a line of display: one the shell's
+        script cannot read as one candidate is left out (``completion.allow_completion_value``),
+        custom and built-in completions alike, and every other is written as its exact UTF-8
+        bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
+        Diagnostic protection belongs to ``main`` for embedders and to ``_console_main`` for
+        the console process. Completion keeps the same handlers, thresholds and filters as
+        an ordinary command.
+        """
+        if complete_var is None:
+            complete_name = prog_name.replace("-", "_").replace(".", "_")
+            complete_var = f"_{complete_name}_COMPLETE".upper()
+        request = os.environ.get(complete_var)
+        if not request:
+            return
+
+        from click import shell_completion
+
+        from pivot.cli import completion
+
+        shell, _, instruction = request.partition("_")
+        comp_cls = shell_completion.get_completion_class(shell)
+        if comp_cls is None:
+            sys.exit(1)
+        comp = comp_cls(self, ctx_args, prog_name, complete_var)
+        if instruction == "source":
+            click.echo(comp.source().encode(), nl=False)
+            sys.exit(0)
+        if instruction != "complete":
+            sys.exit(1)
+        with completion.completing_for(shell):
+            args, incomplete = comp.get_completion_args()
+            out = [
+                comp.format_completion(item)
+                for item in comp.get_completions(args, incomplete)
+                if completion.allow_completion_value(str(item.value), shell)
+            ]
+        click.echo("\n".join(out).encode())
+        sys.exit(0)
 
     @override
     def list_commands(self, ctx: click.Context) -> list[str]:
@@ -124,14 +630,26 @@ class PivotGroup(click.Group):
         return getattr(module, attr_name)
 
     @override
+    def make_context(
+        self,
+        info_name: str | None,
+        args: list[str],
+        parent: click.Context | None = None,
+        **extra: Any,
+    ) -> click.Context:
+        """Parse the command line; an error in it is shown with its outside text escaped."""
+        try:
+            return super().make_context(info_name, args, parent, **extra)
+        except click.ClickException as error:
+            raise _shown(error) from error
+
+    @override
     def invoke(self, ctx: click.Context) -> object:
-        """Run the command; an error it raises is printed with control characters escaped and
-        URL credentials hidden, wherever its message came from."""
+        """Run the command and show a Click error with its outside text escaped."""
         try:
             return super().invoke(ctx)
-        except click.ClickException as e:
-            e.message = display.safe_message(e.message)
-            raise
+        except click.ClickException as error:
+            raise _shown(error) from error
 
     @override
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
@@ -185,12 +703,21 @@ class _StderrHandler(logging.StreamHandler[TextIO]):
 
 
 class _SafeFormatter(logging.Formatter):
-    """Formats a record as its message (and traceback), safe to print: control characters
-    escaped except line breaks, URL credentials hidden."""
+    """Pivot's own formatter: the native path's line (``_terminal_values.native_line``), inside
+    and outside a handler, with URL credentials hidden in the whole line. It changes no
+    attribute of the record."""
 
     @override
     def format(self, record: logging.LogRecord) -> str:
-        return display.safe_message(super().format(record))
+        return display.redact_url_credentials(_terminal_values.native_line(self, record))
+
+    @override
+    def formatException(
+        self,
+        ei: tuple[type[BaseException], BaseException, TracebackType | None]
+        | tuple[None, None, None],
+    ) -> str:
+        return _terminal_values.shown_traceback(ei[1], ei[2])
 
 
 def _setup_logging(verbose: bool, quiet: bool) -> None:
@@ -203,7 +730,10 @@ def _setup_logging(verbose: bool, quiet: bool) -> None:
         level = logging.INFO
     handler = _StderrHandler()
     handler.setFormatter(_SafeFormatter("%(message)s"))
-    logging.basicConfig(level=level, handlers=[handler], force=True)
+    # The invocation detaches an embedder's handlers without closing resources it still owns.
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(level)
     # watchfiles logs every batch of changes it sees, so a log of the session's own output kept
     # inside the watched project would log its own writes without end
     logging.getLogger("watchfiles").setLevel(logging.WARNING)
@@ -257,12 +787,15 @@ def main() -> None:
 
 
 def _console_main() -> None:
-    """Run the `pivot` command, which owns its process: serve mode takes over SIGTERM and Ctrl-C
-    and keeps them ignored through process shutdown."""
+    """Own the console process's diagnostics and serve-mode signals through process shutdown."""
     token = _standalone_invocation.set(True)
+    console = _console_call.set(True)
+    warnings.formatwarning = _format_warning
+    _install_log_hooks()
     try:
         cli()
     finally:
+        _console_call.reset(console)
         _standalone_invocation.reset(token)
 
 
