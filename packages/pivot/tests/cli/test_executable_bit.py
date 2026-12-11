@@ -7,7 +7,10 @@ nothing. A lock, a ``.pvt``, a local row or a remote row an older Pivot wrote ho
 never counts as current for a file that is executable now. Under a checkout mode order with no
 ``copy``, a file that needs another bit than its cache object has (an object downloaded from a
 remote has none) is not linked to it: Pivot refuses with ``CacheModeCollisionError``, naming the
-file, and a refused restore leaves the workspace path as it stood.
+file, and a refused restore leaves the workspace path as it stood. The leave-out dry run (`pivot
+repro --all --keep-going --checkout-missing --dry-run`) predicts that refusal for a missing
+tracked file, alone or a directory's member, as the run meets it, and predicts the restore where
+the checkout mode order or the object gives the file its bit.
 
 Each test drives the installed ``pivot`` (``helpers.run_pivot``) as a user does, on the projects
 and clones of ``tests/cli/test_shared_run_cache.py``. A test with a remote runs on the moto server
@@ -33,7 +36,7 @@ import pytest
 import yaml
 
 from pivot.remote import keys
-from pivot.storage import cache, state
+from pivot.storage import cache, state, track
 from tests import helpers
 from tests.cli import test_format_compatibility as compat
 from tests.cli import test_shared_run_cache as shared
@@ -1129,3 +1132,263 @@ def test_a_pvt_pivot_0_14_0_wrote_never_reads_unchanged_for_an_executable_file(
     assert modified == [{"path": str(_NOTES), "status": "modified", "size": size}]
     assert _pvt(root) == _tracked_record(notes, True)
     assert clean == [{"path": str(_NOTES), "status": "clean", "size": size}]
+
+
+# =============================================================================
+# A leave-out dry run's prediction of a tracked file's bit
+# =============================================================================
+
+
+def _reader_pipeline(name: str) -> str:
+    """Pipeline t, whose stage t/run reads data/raw/``name`` and returns a file's text
+    upper-cased, or a directory's entry names, sorted and joined with commas. Its output is never
+    the bytes of the file it reads: an output of those bytes, which needs no executable bit,
+    could not be linked to their object published executable under a checkout mode order with
+    no ``copy``."""
+    return f"""\
+import pathlib
+
+from pivot import Pipeline, stage
+
+
+@stage
+def run(data: pathlib.Path) -> str:
+    if data.is_dir():
+        return ",".join(sorted(entry.name for entry in data.iterdir()))
+    return data.read_text().upper()
+
+
+with Pipeline("t") as pipeline:
+    run(pipeline.input("{name}", t=pathlib.Path))
+"""
+
+
+# Pipeline p, whose stage p/tree writes the directory output data/p/tree/, holding run.sh alone,
+# with ``_TOOL_TEXT`` and mode 0755: the listing of the tracked directory data/raw/tools
+_TREE_PIPELINE = f"""\
+import pathlib
+import tempfile
+from typing import Annotated
+
+from pivot import Pipeline, directory, stage
+
+
+@stage
+def tree() -> Annotated[dict[str, pathlib.Path], directory]:
+    run = pathlib.Path(tempfile.mkdtemp()) / "run.sh"
+    run.write_text({_TOOL_TEXT!r})
+    run.chmod(0o755)
+    return {{"run.sh": run}}
+
+
+with Pipeline("p") as pipeline:
+    tree()
+"""
+
+
+class _MissingTracked(NamedTuple):
+    """A project whose tracked path, which t/run reads, is missing: its root, the home its
+    commands run with, the tracked path, and the file in it that needs its owner execute bit,
+    both relative to the root."""
+
+    root: pathlib.Path
+    home: pathlib.Path
+    tracked: pathlib.Path
+    needs_bit: pathlib.Path
+
+
+def _missing_tracked(
+    tmp_path: pathlib.Path, kind: str, object_bit: bool, order: str, *, whole_tree: bool = False
+) -> _MissingTracked:
+    """The project of ``_reader_pipeline`` whose t/run reads a tracked path: the file
+    data/raw/notes.sh (``kind`` ``file``), or the directory data/raw/tools holding run.sh
+    (``member``). The file that needs its bit holds ``_TOOL_TEXT`` with mode 0755, and its
+    record (the ``.pvt``, or the directory's listing) holds ``isexec: true``. With
+    ``object_bit`` False, data/raw/same.sh, of the same bytes and mode 0644, is tracked first,
+    so the cache object of those bytes is published without the owner execute bit and keeps it;
+    with True, the object is published executable. `pivot track` runs under the default
+    checkout mode order; then the tracked path is removed and the order set to ``order``.
+
+    With ``whole_tree`` (``kind`` ``member``), the cache then gets the whole tree of
+    data/raw/tools, which only a stage's commit publishes (`pivot track` publishes none): p/tree
+    of ``_TREE_PIPELINE``, run in place of pipeline t under a symlink-first checkout mode order,
+    writes a directory of the same listing, and its commit makes the tree's run.sh a private
+    executable copy of the object, which keeps its mode. Pipeline t is then put back, and the
+    link to the tree that the commit left at p/tree's output is removed, the tree kept."""
+    name = "notes.sh" if kind == "file" else "tools"
+    root, home, _ = _local_project(tmp_path, _reader_pipeline(name), {})
+    tracked = pathlib.Path("data/raw") / name
+    needs_bit = tracked if kind == "file" else tracked / "run.sh"
+    if not object_bit:
+        same = root / "data" / "raw" / "same.sh"
+        same.parent.mkdir(parents=True, exist_ok=True)
+        same.write_text(_TOOL_TEXT)
+        same.chmod(0o644)
+        helpers.ok(helpers.run_pivot(root, home, "track", "data/raw/same.sh"))
+    script = root / needs_bit
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(_TOOL_TEXT)
+    script.chmod(0o755)
+    helpers.ok(helpers.run_pivot(root, home, "track", str(tracked)))
+
+    record = track.read_pvt_file(track.get_pvt_path(root / tracked))
+    assert record is not None, f"pivot track wrote no .pvt for {tracked}"
+    cache_dir = root / ".pivot" / "cache" / "files"
+    if kind == "file":
+        isexec, object_hash = record.get("isexec"), record["hash"]
+    else:
+        members = track.tracked_members(root / tracked, record, cache_dir)["files"]
+        entry = next(entry for entry in members if entry["relpath"] == "run.sh")
+        isexec, object_hash = entry["isexec"], entry["hash"]
+    cache_object = cache.get_cache_path(cache_dir, object_hash)
+    assert (isexec, _owner_exec(cache_object)) == (True, object_bit), (
+        f"{needs_bit}'s recorded isexec, and the owner execute bit of its object {cache_object}"
+    )
+    if whole_tree:
+        pipeline = root / "pipeline.py"
+        reader = pipeline.read_text()
+        pipeline.write_text(_TREE_PIPELINE)
+        helpers.ok(
+            helpers.run_pivot(
+                root, home, "config", "set", "cache.checkout_mode", "symlink,hardlink,copy"
+            )
+        )
+        helpers.ok(helpers.run_pivot(root, home, "repro"))
+        pipeline.write_text(reader)
+        tree = cache.tree_path(cache_dir, record["hash"])
+        made = root / "data" / "p" / "tree"
+        assert made.is_symlink() and made.resolve() == tree.resolve(), (
+            f"p/tree's commit did not link {made} to the tree {tree}"
+        )
+        member = tree / "run.sh"
+        assert _owner_exec(member) and not member.samefile(cache_object), (
+            f"{member} is not a private executable copy of {cache_object}"
+        )
+        assert not _owner_exec(cache_object), f"p/tree's commit gave {cache_object} the bit"
+        made.unlink()
+
+    cache.remove_output(root / tracked)
+    helpers.ok(helpers.run_pivot(root, home, "config", "set", "cache.checkout_mode", order))
+    return _MissingTracked(root, home, tracked, needs_bit)
+
+
+def _dry_run_and_run(
+    case: _MissingTracked,
+) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+    """The leave-out dry run in ``case``'s project, after which the tracked path must still be
+    absent, then the leave-out run."""
+    dry_run = helpers.run_pivot(
+        case.root, case.home, *helpers.DRY_RUN_KEEP_GOING, "--checkout-missing"
+    )
+    assert not os.path.lexists(case.root / case.tracked), "the dry run restored the tracked path"
+    ran, _ = helpers.run_keep_going(case.root, case.home, "--checkout-missing")
+    return dry_run, ran
+
+
+def _assert_nothing_left_out(*procs: subprocess.CompletedProcess[str]) -> None:
+    """No command of ``procs`` leaves a stage out (a `Skipping:` line) or warns that it cannot
+    restore a tracked path (`Cannot restore`)."""
+    for proc in procs:
+        out = proc.stdout + proc.stderr
+        assert helpers.skipping_lines(out) == [], out
+        assert helpers.restore_warnings(proc.stderr) == [], out
+
+
+@pytest.mark.parametrize("order", ["hardlink", "symlink"])
+@pytest.mark.parametrize("kind", ["file", "member"])
+def test_a_leave_out_dry_run_refuses_the_link_only_restore_the_run_refuses(
+    tmp_path: pathlib.Path, kind: str, order: str
+) -> None:
+    """t/run reads a missing tracked path: a file that needs its owner execute bit (``file``),
+    or a directory whose member run.sh needs it (``member``). The cache object of the file's
+    bytes, published first for another file without the bit, lacks it, and the checkout mode
+    order is ``order`` alone, with no ``copy``. The leave-out run (`pivot repro --all
+    --keep-going --checkout-missing --jsonl`) cannot link the file to that object: it exits 1
+    with one ``CacheModeCollisionError`` line naming the file, and completes no stage. Its dry
+    run (``--dry-run``) predicts that: it exits 1 with the same line and prints no document.
+    Neither prints a `Skipping:` line or a `Cannot restore` warning, and the path stays absent."""
+    case = _missing_tracked(tmp_path, kind, False, order)
+
+    dry_run, ran = _dry_run_and_run(case)
+
+    dry_out = dry_run.stdout + dry_run.stderr
+    run_out = ran.stdout + ran.stderr
+    refused = _refusals(run_out, case.needs_bit, True)
+    assert ran.returncode == 1, run_out
+    assert len(refused) == 1, run_out
+    assert helpers.completed_stages(ran.stdout) == {}, run_out
+    assert dry_run.returncode == 1, dry_out
+    assert _refusals(dry_out, case.needs_bit, True) == refused, dry_out
+    assert dry_run.stdout == "", dry_out
+    _assert_nothing_left_out(dry_run, ran)
+    assert not os.path.lexists(case.root / case.tracked), "the refused run left an entry"
+
+
+@pytest.mark.parametrize(
+    ("order", "object_bit"),
+    [
+        pytest.param(_DEFAULT_ORDER, False, id="default-order"),
+        pytest.param("hardlink", True, id="hardlink-executable-object"),
+        pytest.param("symlink", True, id="symlink-executable-object"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["file", "member"])
+def test_a_leave_out_dry_run_predicts_the_restore_that_gives_the_file_its_bit(
+    tmp_path: pathlib.Path, kind: str, order: str, object_bit: bool
+) -> None:
+    """t/run reads a missing tracked path whose file needs its owner execute bit, alone
+    (``file``) or as a directory's member (``member``), and the restore can give it the bit:
+    the default checkout mode order copies it from an object without the bit, and ``hardlink``
+    or ``symlink`` alone links it to an object published executable. The leave-out dry run
+    exits 0, predicting that t/run would run, and leaves the path absent; the leave-out run
+    exits 0 and runs t/run, and the restored file has its owner execute bit. Neither prints a
+    `Skipping:` line or a `Cannot restore` warning."""
+    case = _missing_tracked(tmp_path, kind, object_bit, order)
+
+    dry_run, ran = _dry_run_and_run(case)
+
+    dry_out = dry_run.stdout + dry_run.stderr
+    run_out = ran.stdout + ran.stderr
+    assert dry_run.returncode == 0, dry_out
+    assert json.loads(dry_run.stdout) == {
+        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+    }, dry_out
+    assert ran.returncode == 0, run_out
+    assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
+    _assert_nothing_left_out(dry_run, ran)
+    assert _owner_exec(case.root / case.needs_bit), "the restored file lacks its bit"
+
+
+def test_a_leave_out_dry_run_predicts_the_restore_that_links_the_whole_tree(
+    tmp_path: pathlib.Path,
+) -> None:
+    """t/run reads the missing tracked directory data/raw/tools, whose member run.sh needs its
+    owner execute bit. The cache object of run.sh's bytes, published first for another file
+    without the bit, lacks it, and the cache holds the whole tree of data/raw/tools, which a
+    stage's commit under a symlink-first checkout mode order published: the tree's run.sh is a
+    private executable copy of that object. Under ``symlink`` alone the restore links that tree
+    as it is and links no file to the object. The leave-out dry run exits 0, predicting that
+    t/run would run, and leaves the path absent; the leave-out run exits 0, runs t/run, and
+    leaves data/raw/tools a symlink to the tree, whose run.sh has its owner execute bit.
+    Neither prints a `Skipping:` line or a `Cannot restore` warning."""
+    case = _missing_tracked(tmp_path, "member", False, "symlink", whole_tree=True)
+
+    dry_run, ran = _dry_run_and_run(case)
+
+    dry_out = dry_run.stdout + dry_run.stderr
+    run_out = ran.stdout + ran.stderr
+    assert dry_run.returncode == 0, dry_out
+    assert json.loads(dry_run.stdout) == {
+        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+    }, dry_out
+    assert ran.returncode == 0, run_out
+    assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
+    _assert_nothing_left_out(dry_run, ran)
+    record = track.read_pvt_file(track.get_pvt_path(case.root / case.tracked))
+    assert record is not None, f"the run removed the .pvt of {case.tracked}"
+    tree = cache.tree_path(case.root / ".pivot" / "cache" / "files", record["hash"])
+    restored = case.root / case.tracked
+    assert restored.is_symlink() and restored.resolve() == tree.resolve(), (
+        f"the run did not link {case.tracked} to its whole tree {tree}"
+    )
+    assert _owner_exec(case.root / case.needs_bit), "the restored file lacks its bit"
