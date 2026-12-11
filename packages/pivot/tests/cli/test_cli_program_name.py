@@ -32,13 +32,10 @@ def _click_floor() -> str:
     return specifier.version
 
 
-# The lowest Click release pivot accepts and the installed one, which CI installs from the lock,
-# so a script is checked at both ends of the range users get; one release when they coincide.
+# Both ends of the Click range users get: pivot's floor and the locked release CI installs.
 _SUPPORTED_CLICK = tuple(dict.fromkeys((_click_floor(), importlib.metadata.version("click"))))
 
-# A child that writes Click's own completion script for the program name and shell in its argv,
-# with a NUL where Click puts the variable that carries a request. NUL can be neither an
-# environment variable's name nor part of one, so it marks that place and nothing else.
+# NUL cannot occur in an environment-variable name, so it marks the substitution unambiguously.
 _CLICK_SCRIPT_SOURCE = (
     "import sys\nimport click.shell_completion\nfrom pivot import cli\n"
     + "name, shell = sys.argv[1:]\n"
@@ -60,8 +57,7 @@ _TWO_STAGES = (
 def _click_script(
     probe: terminal_probe.Probe, name: str, shell: str, env: Mapping[str, str]
 ) -> bytes:
-    """Click's own completion script for the command ``name`` in ``shell``, with one NUL where
-    Click puts the variable that carries a request."""
+    """Render Click's script with a NUL request-variable marker."""
     result = probe.run(
         probe.work,
         "-c",
@@ -80,11 +76,7 @@ def _click_script(
 def _completion_script(
     probe: terminal_probe.Probe, executable: str, name: str, shell: str, env: Mapping[str, str]
 ) -> tuple[bytes, str]:
-    """The script ``executable completion shell`` writes, and the variable its requests set.
-
-    The script must be Click's own script for the command ``name``, and whatever stands where
-    Click puts the variable is the variable its requests set.
-    """
+    """Capture source and its request variable without copying Click's naming rule."""
     result = probe.run(probe.work, "completion", shell, executable=executable, extra_env=env)
     assert result == terminal_probe.Capture(0, result.stdout, b""), result
     script = result.stdout
@@ -323,9 +315,7 @@ def test_plain_pivot_completion_source_is_clicks_script_for_pivot(
     completion_click_path: tuple[str, str],
     shell: str,
 ) -> None:
-    """The installed ``pivot completion`` writes Click's own script for ``pivot``, carrying
-    ``_PIVOT_COMPLETE``, the variable plain pivot's script has always set, so scripts users
-    already sourced keep working."""
+    """Plain pivot keeps ``_PIVOT_COMPLETE``, so scripts users already sourced keep working."""
     probe = terminal_probe_driver
     _version, path = completion_click_path
     env = {"PYTHONPATH": path} if path else {}
@@ -341,7 +331,6 @@ def test_plain_pivot_completion_source_is_clicks_script_for_pivot(
 @pytest.mark.parametrize(
     ("invocation", "name"),
     [
-        # The installed console script, found by name on PATH.
         pytest.param("pivot", "pivot", id="installed"),
         pytest.param("pivot-dev", "pivot-dev", id="hyphen"),
         pytest.param("pivot.dev", "pivot.dev", id="one-period"),
@@ -356,8 +345,6 @@ def test_completion_script_of_each_executable_name_answers_its_requests(
     invocation: str,
     name: str,
 ) -> None:
-    """Under each name pivot is run by, ``completion`` writes Click's script for that name, and
-    a request through the variable that script sets gets the pipeline's stage names."""
     probe = terminal_probe_driver
     _version, path = completion_click_path
     links = probe.work / "links"

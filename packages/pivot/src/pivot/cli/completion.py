@@ -351,14 +351,8 @@ def answer_instruction(
     shell: str,
     instruction: str,
 ) -> int:
-    """Answer ``shell``'s completion ``instruction`` as Click does; return the exit status.
-
-    A candidate is argument data the shell inserts, not a line of display: one the shell's
-    script cannot read as one candidate is left out (``_allow_completion_value``), custom and
-    built-in completions alike, and every other is written as its exact UTF-8 bytes, since
-    Click 8.3's text writer strips ANSI sequences from text sent to a pipe. The script the
-    ``source`` instruction writes goes out as bytes too, keeping the program name's exact bytes.
-    """
+    """Answer a shell-completion instruction, returning its exit status."""
+    # Click's text writer strips ANSI on pipes; source and candidates must keep their exact bytes.
     comp_cls = shell_completion.get_completion_class(shell)
     if comp_cls is None:
         return 1
@@ -402,10 +396,9 @@ def completion_cmd(ctx: click.Context, shell: Literal["bash", "zsh", "fish"]) ->
     from pivot import cli
 
     root = ctx.find_root()
-    # Click's main names the root context after the program it runs as (its prog_name, detected
-    # from argv[0] when not given), the name it hands _main_shell_completion for a request.
+    # Root info_name honors Click's explicit prog_name; argv[0] may be an embedding launcher.
     prog_name = cast("str", root.info_name)
-    # Status 0 for every Choice shell; not returned, so main(standalone_mode=False) returns None.
+    # Do not return the status: embedded non-standalone calls must still return None.
     answer_instruction(
         root.command, {}, prog_name, cli.completion_variable(prog_name), shell, "source"
     )
