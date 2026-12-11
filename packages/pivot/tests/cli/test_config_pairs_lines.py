@@ -511,31 +511,16 @@ def test_pair_key_collision_precedence_ignores_aliases_in_other_entries(
     assert paths[scope].read_bytes() == raw_config, "The read rewrote config"
 
 
-def _helper_chain_in_pairs(prefix: str, first: str, held: str, levels: int) -> str:
-    """``levels`` values, each the value of a pair of `p: !!pairs` (line 1): `<prefix>0` holds
-    ``first`` on line 2, and `<prefix><n>` on line `n + 2` holds ``held`` with each `<previous>`
-    an alias of the value before it. The scoped read keeps a pair's value as the file read it, so
-    only an alias outside `p` makes that read walk the chain."""
-    return f"p: !!pairs\n  - {prefix}0: &{prefix}0 {first}\n" + "".join(
-        f"  - {prefix}{level}: &{prefix}{level} "
-        + held.replace("<previous>", f"*{prefix}{level - 1}")
-        + "\n"
-        for level in range(1, levels)
-    )
-
-
 # Lists, then mappings, 1,000 deep that only pairs of `p` define, each holding the one before it
 # twice, the last at `cache.dir` (`a999` on line 1001, `cache:` on 1002, `dir` on 1003) or at
-# `resources`; then the lists again, each holding the one before it once, the last at `cache.dir`
+# `resources`
 _DOUBLED_LISTS_IN_PAIRS = (
-    _helper_chain_in_pairs("a", "[1]", "[<previous>, <previous>]", 1000) + "cache:\n  dir: *a999\n"
+    config_file_cases.chain_in_pairs("a", "[1]", "[<previous>, <previous>]", 1000)
+    + "cache:\n  dir: *a999\n"
 ).encode()
 _DOUBLED_MAPPINGS_IN_PAIRS = (
-    _helper_chain_in_pairs("m", "{v: 1}", "{a: <previous>, b: <previous>}", 1000)
+    config_file_cases.chain_in_pairs("m", "{v: 1}", "{a: <previous>, b: <previous>}", 1000)
     + "resources: *m999\n"
-).encode()
-_SINGLE_LISTS_IN_PAIRS = (
-    _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000) + "cache:\n  dir: *a999\n"
 ).encode()
 
 
@@ -622,7 +607,9 @@ def test_scoped_reads_refuse_a_deep_chain_only_pairs_define_that_holds_nothing_t
     holds no list twice, so showing it walks 1,000 levels and is refused, never as `Unexpected`,
     at the line where the walked value starts: the list `a999` (line 1001) for `config get` and
     the plain row, the mapping of `cache` (line 1003) for the JSON listing's entry."""
-    root, home, paths = helpers.git_project_with_config(tmp_path, {scope: _SINGLE_LISTS_IN_PAIRS})
+    root, home, paths = helpers.git_project_with_config(
+        tmp_path, {scope: config_file_cases.SINGLE_LISTS_IN_PAIRS}
+    )
     scoped_command = tuple(part.replace("<scope>", f"--{scope}") for part in command)
 
     proc = config_file_cases.timed_read(root, home, scoped_command)
@@ -632,7 +619,9 @@ def test_scoped_reads_refuse_a_deep_chain_only_pairs_define_that_holds_nothing_t
         "",
         f"Error: Invalid YAML in {paths[scope]}: cannot build the value at line {line}\n",
     )
-    assert paths[scope].read_bytes() == _SINGLE_LISTS_IN_PAIRS, "The read rewrote config"
+    assert paths[scope].read_bytes() == config_file_cases.SINGLE_LISTS_IN_PAIRS, (
+        "The read rewrote config"
+    )
 
 
 @pytest.mark.parametrize("scope", ["local", "global"])
@@ -659,7 +648,7 @@ def test_scoped_get_of_ordinary_value_ignores_unrelated_deep_chain(
     tmp_path: pathlib.Path, scope: str, levels: int, format_args: tuple[str, ...], stdout: str
 ) -> None:
     raw_config = (
-        _helper_chain_in_pairs("a", "[1]", "[<previous>]", levels)
+        config_file_cases.chain_in_pairs("a", "[1]", "[<previous>]", levels)
         + f"unrelated: *a{levels - 1}\n"
         + "cache: {dir: /tmp/ordinary-cache}\n"
     ).encode()
@@ -682,7 +671,7 @@ def test_scoped_listings_still_refuse_an_unrelated_deep_chain(
     tmp_path: pathlib.Path, scope: str, format_args: tuple[str, ...]
 ) -> None:
     raw_config = (
-        _helper_chain_in_pairs("a", "[1]", "[<previous>]", 1000)
+        config_file_cases.chain_in_pairs("a", "[1]", "[<previous>]", 1000)
         + "unrelated: *a999\n"
         + "cache: {dir: /tmp/ordinary-cache}\n"
     ).encode()

@@ -73,6 +73,24 @@ def mappings_doubled(levels: int) -> str:
     )
 
 
+def chain_in_pairs(prefix: str, first: str, held: str, levels: int) -> str:
+    """``levels`` values, each the value of a pair of `p: !!pairs` (line 1): `<prefix>0` holds
+    ``first`` on line 2, and `<prefix><n>` on line `n + 2` holds ``held`` with each `<previous>`
+    an alias of the value before it. The scoped read keeps a pair's value as the file read it, so
+    only an alias outside `p` makes that read walk the chain."""
+    return f"p: !!pairs\n  - {prefix}0: &{prefix}0 {first}\n" + "".join(
+        f"  - {prefix}{level}: &{prefix}{level} "
+        + held.replace("<previous>", f"*{prefix}{level - 1}")
+        + "\n"
+        for level in range(1, levels)
+    )
+
+
+SINGLE_LISTS_IN_PAIRS = (
+    chain_in_pairs("a", "[1]", "[<previous>]", 1000) + "cache:\n  dir: *a999\n"
+).encode()
+
+
 TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
 URL_KEY_RESOURCES = b"resources:\n  'https://someuser@h': 1\n"
 URL_KEYS_AT_TOP_AND_IN_A_LIST = (

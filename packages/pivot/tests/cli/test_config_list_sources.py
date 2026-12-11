@@ -619,6 +619,47 @@ def test_global_state_dir_is_ignored_inside_a_project_whatever_its_key_s_tag(
             (0, json.dumps({"core": "a mapping"}, indent=2) + "\n", ""),
             id="shared-empty-dag-json",
         ),
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_MAPPING + config_file_cases.SINGLE_LISTS_IN_PAIRS,
+            (),
+            (
+                1,
+                "",
+                "Error: Invalid YAML in <global file>: cannot build the value at line 1002\n",
+            ),
+            id="hidden-core-value-refusal-plain",
+        ),
+        pytest.param(
+            b"core: {state_dir: /globalstate}\n" + config_file_cases.SINGLE_LISTS_IN_PAIRS,
+            (),
+            (
+                1,
+                "",
+                _GLOBAL_STATE_DIR_IGNORED
+                + "Error: Invalid YAML in <global file>: cannot build the value at line 1002\n",
+            ),
+            id="visible-core-value-refusal-plain",
+        ),
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_MAPPING + config_file_cases.SINGLE_LISTS_IN_PAIRS,
+            ("--json",),
+            (
+                1,
+                "",
+                "Error: Invalid YAML in <global file>: cannot build the value at line 1004\n",
+            ),
+            id="hidden-core-value-refusal-json",
+        ),
+        pytest.param(
+            b"core: {state_dir: /globalstate}\n" + config_file_cases.SINGLE_LISTS_IN_PAIRS,
+            ("--json",),
+            (
+                1,
+                "",
+                "Error: Invalid YAML in <global file>: cannot build the value at line 1004\n",
+            ),
+            id="visible-core-value-refusal-json",
+        ),
     ],
 )
 def test_global_listing_keeps_ignored_state_dir_warning(
@@ -627,7 +668,7 @@ def test_global_listing_keeps_ignored_state_dir_warning(
     options: tuple[str, ...],
     expected: tuple[int, str, str],
 ) -> None:
-    """Only a successful plain global listing warns about an ignored state directory."""
+    """Recovered hidden-row warnings need successful formatting; visible rows warn before it."""
     root, home, paths = helpers.git_project_with_config(tmp_path, {"global": raw_config})
     code, stdout, stderr = expected
     warned = stderr.replace("<global file>", str(paths["global"])).replace(
