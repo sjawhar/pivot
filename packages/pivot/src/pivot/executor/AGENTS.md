@@ -103,15 +103,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     keep versioned namespaces (`core._module_version`); without a version they take
     `core.Pickler`'s path. Its default `ModuleType: core._reduce_module` table entry lets
     `core._SubclassProbe` follow the same versioned contents.
-    Only a joblib `CustomizablePickler` send gives its actual sending table priority over
-    Pivot/cloudpickle defaults, in the outer override, `_JobPickler` and its probe. An explicit
-    `ModuleType` reducer replaces that default on a real `CustomizablePickler`. Its reducer-map key
-    cannot cross the unchanged default standard-library `spawn` transport because `builtins.module`
-    is absent. `tests/execution/test_joblib_reducers.py` covers its four arms
-    (forward/backward, direct/captured) on that pickler without a pool process. Exact functions
-    and exact-type classes keep CPython's table-skipping behavior. The policy lives for one send,
-    holds no stage object, imports no joblib and never changes coordinator or standard-library
-    pool precedence.
+    Joblib's non-function queue reducers take priority for one send; see `core` docstrings and
+    `tests/execution/test_joblib_reducers.py`. Coordinator and stdlib precedence stay unchanged.
   - Without an explicit joblib queue registration, each type of
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of its own type,
     but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a text file open
@@ -155,15 +148,7 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count).
   Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
   `packages/pivot/pyproject.toml`.
-  The joblib bindings also bind `joblib.pool.CustomizablePickler` and rely on
-  `joblib.pool.CustomizablePicklingQueue._make_methods` to construct a pickler with each queue's
-  reducers on every send.
-  To inspect the installed version and queue implementation:
-
-  ```bash
-  python -c 'import inspect, joblib, joblib.pool as p; print(joblib.__version__);
-  print(inspect.getsource(p.CustomizablePicklingQueue._make_methods))'
-  ```
+  Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
 
 ## Nested parallelism
 
