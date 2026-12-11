@@ -786,3 +786,37 @@ def test_zero_targets_keeps_empty_success(
 
         assert result.exit_code == 0, result.output
         assert result.output == f"Discovered {pathlib.Path.cwd() / 'pipeline.py'}\n"
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",), ("--only-missing",)])
+def test_selected_mapped_listing_failure_finishes_healthy_selected_targets(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    """A failed selected mapped source cannot prevent the other selected restores."""
+    with isolated_pivot_dir(runner, tmp_path):
+        files = _helper_mapped_project(runner)
+        other = _helper_plain_missing(runner)
+        directory = pathlib.Path("data/p/bad")
+        record = cache.hash_directory(directory)["record"]
+        cut = pathlib.Path("data/p/cut@a.txt")
+        later = pathlib.Path("data/p/later@b.txt")
+        plain = pathlib.Path("data/p/plain.txt")
+        for path in (cut, later, plain):
+            path.unlink()
+        _helper_listing_fault(monkeypatch, record)
+
+        result = runner.invoke(
+            cli.cli, ["checkout", *flags, "p/cut", "p/later", "p/plain", str(other)]
+        )
+
+        _helper_assert_other_restored(other, result)
+        assert later.read_bytes() == files[later], result.output
+        assert plain.read_bytes() == files[plain], result.output
+        assert (directory / "a.txt").read_bytes() == files[directory / "a.txt"]
+        assert not cut.exists(), result.output
+        _helper_assert_lookup_failure(result, "data/p/bad")
+        assert "p/cut" in result.output
+        assert "Restored 3 file(s)" in result.output
