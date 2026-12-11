@@ -589,6 +589,60 @@ def test_terminal_plain_text_is_unchanged(
     terminal_probe.output_case(terminal_probe_driver, row, "plain.txt", "plain.txt")
 
 
+@pytest.mark.parametrize("terminal", (False, True), ids=("pipe", "pty"))
+def test_verify_tracked_directory_result_name_is_escaped(
+    terminal_probe_driver: terminal_probe.Probe, terminal: bool
+) -> None:
+    """`cli.verify._output_text` escapes tracked result names, keeping JSON and files raw."""
+    probe = terminal_probe_driver
+    root = probe.project("verify-tracked-directory")
+    (root / "plain.txt").write_text("input")
+    (root / "pipeline.py").write_text(terminal_probe.pipeline_code("plain.txt"))
+    reproduced = probe.run(root, "repro")
+    assert reproduced.status == 0, reproduced
+
+    name = "assets-" + cases.FRAGMENT + "\n  ✓ forged: passed\n"
+    visible = "assets-" + cases.VISIBLE_FRAGMENT + r"\x0a  ✓ forged: passed\x0a"
+    directory = root / name
+    directory.mkdir()
+    (directory / "a.txt").write_bytes(b"first member\n")
+    (directory / "b.txt").write_bytes(b"second member\x00\xff\n")
+    tracked = probe.run(root, "track", name)
+    assert tracked.status == 0, tracked
+
+    pvt_path = root / (name + ".pvt")
+    listing_path = root / (name + ".pvt.listing")
+    pvt_before = pvt_path.read_bytes()
+    good_listing = listing_path.read_bytes()
+    corrupt_listing = good_listing.splitlines(keepends=True)[0]
+    assert corrupt_listing != good_listing
+    listing_path.write_bytes(corrupt_listing)
+    members_before = {member.name: member.read_bytes() for member in directory.iterdir()}
+
+    verified = probe.run(root, "verify", terminal=terminal)
+    assert verified.status == 1, verified
+    lines = verified.stdout.splitlines()
+    expected_row = f"  ✗ {visible}: failed".encode()
+    assert lines.count(expected_row) == 1, verified
+    assert "  ✓ demo/read: passed".encode() in lines, verified
+    forged_row = "  ✓ forged: passed".encode()
+    assert forged_row not in (verified.stdout + verified.stderr).splitlines(), verified
+
+    serialized = probe.run(root, "verify", "--json", terminal=terminal)
+    assert serialized.status == 1, serialized
+    document = json.loads(serialized.stdout)
+    assert document["passed"] is False, document
+    failed_names = [row["name"] for row in document["stages"] if row["status"] == "failed"]
+    assert failed_names == [name], document
+
+    quiet = probe.run(root, "--quiet", "verify", terminal=terminal)
+    assert quiet.status == 1, quiet
+    assert quiet.stdout == quiet.stderr == b"", quiet
+    assert pvt_path.read_bytes() == pvt_before
+    assert listing_path.read_bytes() == corrupt_listing
+    assert {member.name: member.read_bytes() for member in directory.iterdir()} == members_before
+
+
 @pytest.mark.parametrize("owner", cases.COMMAND_LAYOUT_CASES, ids=lambda value: "M1-" + value)
 def test_terminal_command_message_layout(
     terminal_probe_driver: terminal_probe.Probe, owner: str

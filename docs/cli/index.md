@@ -548,6 +548,7 @@ Every committed listing file a stage's lock records, its outputs' and its direct
 hash to its record; one that does not fails that stage, naming the file and how to put it right.
 With no stage named, `pivot verify` also checks each tracked directory's `<path>.pvt.listing`
 against its `.pvt`, whether or not a stage reads it, and fails naming that path.
+The plain-text result row escapes control characters in that path; `--json` keeps the raw path.
 
 **Arguments:**
 
