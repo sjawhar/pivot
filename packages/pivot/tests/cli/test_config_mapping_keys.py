@@ -1719,10 +1719,6 @@ def _row14_merged(
 def _row14_listing(
     layout: str, files: collections.abc.Mapping[str, str], reader: str, scope: str
 ) -> tuple[tuple[_Outcome, ...], _Refusals]:
-    """The outcomes row 14 accepts from the scoped listing ``reader`` of the file of ``scope`` in
-    ``files`` of ``layout``: (k)'s, (l1)'s and (l2)'s listing by kind (`_ROW14_KIND_LISTINGS`)
-    alone; else R4's refusal naming that file, at the line `_ROW14_LISTING_LINES` holds for
-    ``layout`` where it names one, at any of its lines otherwise."""
     if layout in _ROW14_KIND_LISTINGS:
         return (_ROW14_KIND_LISTINGS[layout][(scope, reader)],), frozenset()
     if layout in _ROW14_LISTING_LINES:
@@ -2197,12 +2193,12 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     Invalid YAML in <file>: cannot build the value at line <n>`. `_ROW14_LISTING_LINES` holds the
     exact line asserted for each layout it names, where the deep key's top-level value starts:
     for (c), whose deep key is part of a row's key path, in the project file and in the global
-    file; any line of the file passes for the others. The scoped listings of (k), (l1) and (l2)
-    show in place of the refusal this test is named for: one displayed value holds the whole
-    chain and each deep key, as a list's items under nested keys (k) or the pairs of a `!!pairs`
-    value under nested keys (l1) or at the top level (l2), and through keys it shows in full it
-    holds a mapping of the chain more than once, so they show it by its kind, `a list`, with exit
-    status 0 and no stderr (`_ROW14_KIND_LISTINGS`). The merged readers end as the base ends at
+    file; any line of the file passes for the others. In (k), (l1) and (l2), one displayed value
+    holds the whole chain and each deep key, as a list's items under nested keys (k) or the pairs
+    of a `!!pairs` value under nested keys (l1) or at the top level (l2), and through keys it
+    shows in full it holds a mapping of the chain more than once, so their scoped listings show it
+    by its kind, `a list`, with exit status 0 and no stderr (`_ROW14_KIND_LISTINGS`). The merged
+    readers end as the base ends at
     n = 2 where one file holds keys the model ignores, and otherwise refuse so, naming the
     project file; `config get` ends as at n = 2 at the base or refuses so. No output says
     `Unexpected`, no command ends with a traceback, and no file changes."""

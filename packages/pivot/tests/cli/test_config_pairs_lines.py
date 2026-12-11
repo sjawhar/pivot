@@ -91,7 +91,6 @@ def _helper_assert_commands(
 def test_scoped_list_shows_deep_doubled_pairs_by_kind(
     tmp_path: pathlib.Path, scope: str, raw_config: bytes, outputs: dict[str, str]
 ) -> None:
-    """Scoped listings show the doubled pairs by kind, including under nested keys."""
     _helper_assert_commands(
         tmp_path, scope, raw_config, {reader: (0, output, "") for reader, output in outputs.items()}
     )
@@ -120,7 +119,6 @@ def test_scoped_list_shows_deep_doubled_pairs_by_kind(
 def test_config_get_shows_deep_doubled_pairs_by_kind(
     tmp_path: pathlib.Path, raw_config: bytes, readers: tuple[str, ...]
 ) -> None:
-    """Scoped and merged gets show doubled pairs by kind, through their alias too."""
     shown = "cache.dir = a list (local)\n"
     shown_json = json.dumps({"key": "cache.dir", "value": "a list", "source": "local"}) + "\n"
     outputs: dict[str, str] = {
@@ -291,7 +289,6 @@ def test_ignored_global_state_dir_pairs_show_by_kind_with_their_warning(
 def test_ordinary_doubled_lists_show_by_kind_without_the_pairs_tag(
     tmp_path: pathlib.Path, scope: str, raw_config: bytes, outputs: dict[str, str]
 ) -> None:
-    """Removing the pairs tag still leaves doubled values, which show by kind."""
     _helper_assert_commands(
         tmp_path, scope, raw_config, {reader: (0, output, "") for reader, output in outputs.items()}
     )
