@@ -142,21 +142,32 @@ default, so an unqualified `joblib.Parallel(n_jobs=2)` uses threads in the stage
 memmapping avoids resource-tracker cleanup races between Pivot's and joblib's loky pools.
 A stage can override either context with its own `parallel_config` or an explicit backend.
 
-An explicit `joblib.Parallel(backend="multiprocessing", n_jobs=2)` keeps that backend. Its
-task and result queues use the same by-value override as a stage's standard-library pools:
-`worker._execute_with_joblib_protection` binds the installed override to an already-loaded
+An explicit `joblib.Parallel(backend="multiprocessing", n_jobs=2)` keeps that backend.
+`worker._execute_with_joblib_protection` binds the pool override to an already-loaded
 `joblib.pool.CustomizablePickler`, and `core._load_by_value` binds it in a child before loading
-the task's code. The child can then send project functions and instances back to the current
-stage's namespace, with the code and class identity described below. Neither binding imports
-joblib into a process that has not loaded it.
+the task's code. Both task and result queues can then send project functions and instances by
+value, back into the current stage's namespace with the code and class identity described below.
+Neither binding imports joblib into a process that has not loaded it.
 
-The override leaves joblib's queue dispatch tables in place and passes the sending table into
-Pivot's by-value serializer. Joblib's array reducers therefore still choose memmapping:
-an array's `nbytes` must be strictly greater than `max_nbytes`, and `max_nbytes=None` disables
-automatic memmapping. The explicit multiprocessing backend keeps the call's `max_nbytes` and
-`temp_folder` settings, including when Pivot's surrounding context selects loky with memmapping
-disabled. Serialization, task and memmap-storage errors propagate; Pivot does not retry them
-on another backend.
+For a joblib `CustomizablePickler` send only, registered non-function reducers in the sending
+pickler's actual dispatch table take priority over Pivot/cloudpickle defaults, including inside
+a function or class sent by value. This includes explicit reducers for `ModuleType`, `memoryview`,
+`functools.partial` and update-open text files. Exact functions and exact-type class objects
+still bypass table entries, as in CPython's pickler. The per-send policy reaches only the inner
+pool pickler and its class-state probe; it holds no stage object. The coordinator's pickler and
+standard-library pools keep their existing precedence and file policy.
+
+An explicit `ModuleType` reducer works on a real `CustomizablePickler`, but its reducer-map key
+cannot cross the unchanged default standard-library `spawn` transport because `builtins.module`
+is absent. `tests/execution/test_joblib_reducers.py` covers its four arms (forward/backward,
+direct/captured) on that pickler without a pool process.
+
+Joblib's array reducers still choose memmapping: an array's `nbytes` must be strictly greater
+than `max_nbytes`, and `max_nbytes=None` disables automatic memmapping. The explicit
+multiprocessing backend keeps the call's `max_nbytes` and `temp_folder` settings, including when
+Pivot's surrounding context selects loky with memmapping disabled. Invalid registered reducers,
+serialization, task and memmap-storage errors propagate; Pivot does not retry them on another
+backend or send the original value when its registered reducer fails.
 
 ### Module globals in a stage's pool
 
@@ -200,9 +211,11 @@ that defines `__dict__` itself without a base descriptor, or a class whose only 
 A class sent by value gets the sender's class attributes on each load, undoing a task's change
 to one.
 
-The override sorts an object by `type(obj)`, never by its `__class__`, and hashes no type itself:
-it tells the types it sends with cloudpickle apart by their ids, so `ForkingPickler`'s own dispatch
-hashes the type of what the override leaves to it once, as without the override. Pivot reads the
+For standard-library pools, the override sorts an object by `type(obj)`, never by its
+`__class__`, and hashes no type itself: it tells the types it sends with cloudpickle apart by
+their ids, so `ForkingPickler` hashes a nonintercepted object's type once, as without the override.
+The joblib path likewise leaves nonintercepted types to its C-pickler table without an extra
+lookup, both outside and inside by-value code. Pivot reads the
 dictionary of each module it keeps for a version, makes for a job or sends through `ModuleType`'s
 own `__dict__` descriptor, since a task can change a kept module's class. Code of what a stage
 hands over still runs in these places: the pickle of what goes by value, which runs the reducers

@@ -2223,13 +2223,14 @@ def _set_deterministic_seeds() -> None:
 
 
 def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Execute stage with joblib threading backend to avoid nested multiprocessing issues.
+    """Run a stage with nested-parallelism defaults and install the loaded joblib queue hook.
 
-    By default, configures joblib to use threading backend, which works well for
-    GIL-releasing code (NumPy, pandas) and avoids resource_tracker race conditions.
+    By default, configure joblib to use threading, which works well for GIL-releasing code
+    (NumPy, pandas) and avoids resource_tracker race conditions.
 
-    Users can override via PIVOT_NESTED_PARALLELISM=processes env var, or by wrapping
-    their Parallel calls in their own parallel_config() context.
+    Users can override via PIVOT_NESTED_PARALLELISM=processes or by wrapping their Parallel calls
+    in their own parallel_config() context. Bind an already-loaded joblib.pool.CustomizablePickler
+    to the installed pool override so its queues also send project code by value.
     """
     try:
         from joblib import parallel_config
@@ -2240,12 +2241,14 @@ def _execute_with_joblib_protection(func: Callable[..., Any], kwargs: dict[str, 
         logger.debug("joblib not installed - nested parallelism protection disabled")
         return func(**kwargs)
 
+    # core imports worker, so read its installed hook through ForkingPickler instead of importing
+    # core here. An absent hook means initialization did not run, as in a direct in-process call.
     forking_override = getattr(multiprocessing.reduction.ForkingPickler, "reducer_override", None)
     joblib_pool = sys.modules.get("joblib.pool")
     if forking_override is not None and joblib_pool is not None:
-        # Nonempty queue reducers use this private pickler, not ForkingPickler. Keep its table.
-        # Recheck joblib 1.5.3's queue dispatch with:
-        # python -c 'import inspect, joblib, joblib.pool as p; assert joblib.__version__ == "1.5.3";
+        # Its sending table gets priority only at this joblib boundary, also inside by-value code.
+        # Inspect the installed version and its sending-table construction with:
+        # python -c 'import inspect, joblib, joblib.pool as p; print(joblib.__version__);
         # print(inspect.getsource(p.CustomizablePicklingQueue._make_methods))'
         joblib_pool.CustomizablePickler.reducer_override = forking_override
 

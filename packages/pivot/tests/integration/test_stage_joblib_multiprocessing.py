@@ -9,6 +9,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
+    import subprocess
 
 pytestmark = [
     pytest.mark.parametrize("command", ["repro", "run"]),
@@ -33,6 +34,8 @@ _HELPERS = (
 import multiprocessing
 import os
 
+import numpy
+
 
 """
     + _PROJECT_TASK
@@ -41,6 +44,15 @@ import os
 
 def held_add(x: int) -> tuple[int, int]:
     return x + 10, os.getpid()
+
+
+def array_report(array: numpy.ndarray) -> dict[str, object]:
+    return {
+        "sum": int(array.sum()),
+        "memmap": type(array) is numpy.memmap,
+        "ndarray": type(array) is numpy.ndarray,
+        "pid": os.getpid(),
+    }
 """
 )
 _PIPELINE = """\
@@ -58,7 +70,7 @@ import numpy
 
 from pivot import Pipeline, stage
 
-from helpers import held_add
+from helpers import array_report, held_add
 
 
 PROJECT_TASK
@@ -86,15 +98,6 @@ def current_offset() -> int:
 
 def make_reading(x: int) -> tuple[Reading, Callable[[], int], int]:
     return Reading(x, x * x), current_offset, os.getpid()
-
-
-def array_report(array: numpy.ndarray) -> dict[str, object]:
-    return {
-        "sum": int(array.sum()),
-        "memmap": type(array) is numpy.memmap,
-        "ndarray": type(array) is numpy.ndarray,
-        "pid": os.getpid(),
-    }
 
 
 @stage
@@ -205,13 +208,7 @@ import numpy
 from pivot import Pipeline, stage
 
 
-def array_report(array: numpy.ndarray) -> dict[str, object]:
-    return {
-        "sum": int(array.sum()),
-        "memmap": type(array) is numpy.memmap,
-        "ndarray": type(array) is numpy.ndarray,
-        "pid": os.getpid(),
-    }
+from helpers import array_report
 
 
 @stage
@@ -287,6 +284,117 @@ with Pipeline("pools") as pipeline:
 """
 
 
+_REGISTERED_PIPELINE = """\
+import functools
+import io
+import json
+import os
+import pathlib
+from collections.abc import Callable
+
+import joblib
+
+from pivot import Pipeline, stage
+
+
+OFFSET = 10
+
+
+def forward(value: object) -> tuple:
+    return str, ("FORWARD_REDUCER",)
+
+
+def backward(value: object) -> tuple:
+    return str, ("BACKWARD_REDUCER",)
+
+
+def fail_reducer(value: object) -> tuple:
+    raise ValueError("registered-reducer-failed")
+
+
+def payload(family: str, path: str) -> object:
+    if family == "memoryview":
+        return memoryview(b"original")
+    if family == "partial":
+        return functools.partial(str, "original")
+    if family == "update-file":
+        return open(path, "r+")
+    raise ValueError(f"Unknown payload family: {family}")
+
+
+def capture(value: object) -> Callable:
+    def read() -> tuple:
+        return value, OFFSET
+    return read
+
+
+def direct(value: object) -> tuple:
+    return value, os.getpid()
+
+
+def captured(read: Callable) -> tuple:
+    return read(), os.getpid()
+
+
+def return_direct(family: str, path: str) -> tuple:
+    return payload(family, path), os.getpid()
+
+
+def return_captured(family: str, path: str) -> tuple:
+    return capture(payload(family, path)), os.getpid()
+
+
+@stage
+def registered_reducers() -> str:
+    global OFFSET
+    path = pathlib.Path("update.txt")
+    path.write_text("original")
+    reducers = {memoryview: forward, functools.partial: forward, io.TextIOWrapper: forward}
+    backward_reducers = {
+        memoryview: backward, functools.partial: backward, io.TextIOWrapper: backward,
+    }
+    arm = "__ARM__"
+    family = "__FAMILY__"
+    value = payload(family, str(path))
+    try:
+        if arm == "forward-direct":
+            task = joblib.delayed(direct)(value)
+        elif arm == "forward-captured":
+            task = joblib.delayed(captured)(capture(value))
+        elif arm == "backward-direct":
+            task = joblib.delayed(return_direct)(family, str(path))
+        else:
+            task = joblib.delayed(return_captured)(family, str(path))
+        [(received, pid)] = joblib.Parallel(
+            n_jobs=2, backend="multiprocessing", timeout=60,
+            forward_reducers=reducers, backward_reducers=backward_reducers,
+        )([task])
+        OFFSET = 20
+        if arm == "backward-captured":
+            received = received()
+        return json.dumps(
+            {"received": received, "pid": pid, "stage_pid": os.getpid()}, default=repr,
+        )
+    finally:
+        if family == "update-file":
+            value.close()
+
+
+@stage
+def reducer_failure() -> str:
+    results = joblib.Parallel(
+        n_jobs=2, backend="multiprocessing", timeout=60,
+        forward_reducers={memoryview: fail_reducer},
+    )([joblib.delayed(bytes)(memoryview(b"original"))])
+    return repr(results)
+
+
+with Pipeline("pools") as pipeline:
+    registered_reducers()
+    reducer_failure()
+"""
+
+
 @pytest.fixture
 def joblib_environment(
     tmp_path_factory: pytest.TempPathFactory, setting: str | None
@@ -307,6 +415,18 @@ def _helper_project(
 
 def _helper_output(root: pathlib.Path, stage: str) -> Any:
     return json.loads((root / "data" / "pools" / f"{stage}.txt").read_text())
+
+
+def _helper_assert_stage_failure(
+    proc: subprocess.CompletedProcess[str], root: pathlib.Path, stage: str, *messages: str
+) -> None:
+    """Check a stage's nonzero exit, diagnostics and absent output/success lock."""
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0, out
+    for message in messages:
+        assert message in out, out
+    assert not (root / "data" / "pools" / f"{stage}.txt").exists(), out
+    assert not (root / ".pivot" / "stages" / "pools" / f"{stage}.lock").exists(), out
 
 
 @pytest.mark.parametrize(
@@ -378,12 +498,7 @@ def test_explicit_multiprocessing_reports_task_failure(
         root, home, command, "pools/task_failure", extra_env=joblib_environment
     )
 
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0, out
-    assert "ValueError" in out, out
-    assert "joblib-task-failed" in out, out
-    assert not (root / "data" / "pools" / "task_failure.txt").exists(), out
-    assert not (root / ".pivot" / "stages" / "pools" / "task_failure.lock").exists(), out
+    _helper_assert_stage_failure(proc, root, "task_failure", "ValueError", "joblib-task-failed")
 
 
 def test_explicit_multiprocessing_keeps_held_code_until_a_fresh_run(
@@ -502,8 +617,50 @@ def test_explicit_multiprocessing_reports_array_storage_failure(
         root, home, command, "pools/array_storage_failure", extra_env=joblib_environment
     )
 
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0, out
-    assert "Not a directory" in out, out
-    assert not (root / "data" / "pools" / "array_storage_failure.txt").exists(), out
-    assert not (root / ".pivot" / "stages" / "pools" / "array_storage_failure.lock").exists(), out
+    _helper_assert_stage_failure(proc, root, "array_storage_failure", "Not a directory")
+
+
+@pytest.mark.parametrize(
+    ("arm", "expected"),
+    [
+        pytest.param("forward-direct", "FORWARD_REDUCER", id="forward-direct"),
+        pytest.param("forward-captured", ["FORWARD_REDUCER", 10], id="forward-captured"),
+        pytest.param("backward-direct", "BACKWARD_REDUCER", id="backward-direct"),
+        pytest.param("backward-captured", ["BACKWARD_REDUCER", 20], id="backward-captured"),
+    ],
+)
+@pytest.mark.parametrize("family", ["memoryview", "partial", "update-file"])
+def test_explicit_multiprocessing_preserves_registered_reducers(
+    tmp_path: pathlib.Path,
+    command: str,
+    joblib_environment: dict[str, str | None],
+    arm: str,
+    expected: object,
+    family: str,
+) -> None:
+    source = _REGISTERED_PIPELINE.replace("__ARM__", arm).replace("__FAMILY__", family)
+    root, home = _helper_project(tmp_path, source)
+
+    out = helpers.ok(
+        helpers.run_pivot(
+            root, home, command, "pools/registered_reducers", extra_env=joblib_environment
+        )
+    )
+
+    observed = _helper_output(root, "registered_reducers")
+    assert observed["received"] == expected, (arm, family, observed, out)
+    assert observed["pid"] != observed["stage_pid"], observed
+
+
+def test_explicit_multiprocessing_reports_registered_reducer_failure(
+    tmp_path: pathlib.Path, command: str, joblib_environment: dict[str, str | None]
+) -> None:
+    root, home = _helper_project(tmp_path, _REGISTERED_PIPELINE)
+
+    proc = helpers.run_pivot(
+        root, home, command, "pools/reducer_failure", extra_env=joblib_environment
+    )
+
+    _helper_assert_stage_failure(
+        proc, root, "reducer_failure", "ValueError", "registered-reducer-failed"
+    )
