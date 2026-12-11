@@ -4866,23 +4866,16 @@ def test_module_trial_counts_a_wrapper_refusal_as_sent(
     assert trials == {module: sent}, "the engine run's record should keep the answer"
 
 
-def _helper_dump_error(obj: object) -> tuple[type[Exception], str] | None:
-    """The type and the message of the error the coordinator's pickler raises for ``obj``, or None
-    where it pickles it."""
-    try:
-        executor_core.Pickler(io.BytesIO()).dump(obj)
-    except Exception as error:  # noqa: BLE001 - the error's type and message are the outcome compared
-        return type(error), str(error)
-    return None
-
-
-def _helper_pickle_error(
-    pickler: type[pickle.Pickler], obj: object, protocol: int
+def _helper_dump_error(
+    obj: object,
+    *,
+    pickler: type[pickle.Pickler] = executor_core.Pickler,
+    protocol: int | None = None,
 ) -> tuple[type[Exception], str] | None:
     """The type and the message of the error that ``pickler`` raises for ``obj`` at ``protocol``,
     or None where it pickles it."""
     try:
-        pickler(io.BytesIO(), protocol).dump(obj)
+        pickler(io.BytesIO(), protocol=protocol).dump(obj)
     except Exception as error:  # noqa: BLE001 - the error's type and message are the outcome compared
         return type(error), str(error)
     return None
@@ -6141,9 +6134,9 @@ def test_an_invalid_reduction_header_only_inside_a_capture_keeps_pickles_error(
     found = _helper_dump_error(call)
 
     assert found is not None and found[0] is cause, f"pickle's own error should stand: {found}"
-    assert found == _helper_pickle_error(cloudpickle.Pickler, call, cloudpickle.DEFAULT_PROTOCOL), (
-        "the error should be the one cloudpickle's pickler raises"
-    )
+    assert found == _helper_dump_error(
+        call, pickler=cloudpickle.Pickler, protocol=cloudpickle.DEFAULT_PROTOCOL
+    ), "the error should be the one cloudpickle's pickler raises"
 
 
 @pytest.mark.parametrize(
@@ -6366,8 +6359,8 @@ def test_a_global_reduction_inside_a_capture_keeps_pickles_rule_for_each_protoco
     """A value only inside a capture whose own reduction names a global that is not ASCII pickles,
     or fails with the same error, at each protocol as with cloudpickle's pickler."""
     with _helper_project_module(monkeypatch, _NON_ASCII_GLOBAL, "wp_non_ascii") as module:
-        found = _helper_pickle_error(executor_core.Pickler, module.call, protocol)
-        standard = _helper_pickle_error(cloudpickle.Pickler, module.call, protocol)
+        found = _helper_dump_error(module.call, protocol=protocol)
+        standard = _helper_dump_error(module.call, pickler=cloudpickle.Pickler, protocol=protocol)
 
     assert found == standard, "both picklers should give the same outcome"
     assert (found is None) == (protocol < 0 or protocol >= 3), (
