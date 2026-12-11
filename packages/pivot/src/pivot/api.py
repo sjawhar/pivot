@@ -130,7 +130,17 @@ def stage_fingerprint(
     included; ``use_manifest_cache=False`` walks the stage's code even where that cache holds it.
     Raises ``pivot.exceptions.PivotError`` naming the stage when Pivot refuses to fingerprint it.
     """
-    computed, _evidence = fingerprint.until_current(
+    computed, _evidence = _fingerprint_with_evidence(
+        stage_name, info, use_manifest_cache=use_manifest_cache
+    )
+    return computed
+
+
+def _fingerprint_with_evidence(
+    stage_name: str, info: registry.RegistryStageInfo, *, use_manifest_cache: bool = True
+) -> tuple[ComputedFingerprint, fingerprint.SourceEvidence]:
+    """``stage_fingerprint``, with the source evidence the fingerprint was computed from."""
+    return fingerprint.until_current(
         functools.partial(
             registry._compute_fingerprint,  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
             stage_name,
@@ -138,7 +148,6 @@ def stage_fingerprint(
             use_manifest_cache=use_manifest_cache,
         )
     )
-    return computed
 
 
 def stage_decisions(
@@ -228,27 +237,31 @@ def stage_decisions(
         known = set(remembered) | set(current_sources)
         for decision in decisions:
             name = decision["stage"]
-            info = (
-                pipeline.get_template(name)["info"]
-                if name in templates
-                else pipeline.get_stage(name)
-            )
-            manifest = (
-                stage_fingerprint(name, info).manifest
-                if name in templates
-                else pipeline.ensure_fingerprint(name)
-            )
+            if name in templates:
+                info = pipeline.get_template(name)["info"]
+                computed, evidence = _fingerprint_with_evidence(name, info)
+                manifest = computed.manifest
+            else:
+                info = pipeline.get_stage(name)
+                manifest = pipeline.ensure_fingerprint(name)
+                evidence = info["source_evidence"] if "source_evidence" in info else None
             for module in loaded_source.manifest_modules(
                 manifest, [types.identity_key(out.identity) for out in info["outs"]], known
             ):
                 source = remembered.get(module, current_sources.get(module))
                 if source is not None:
                     files.add(source)
-            if "source_evidence" in info:
+            if evidence is not None:
+                # The bytes each code record the fingerprint used was compiled from: the stage's
+                # own function among them, which its manifest names by no module (`self:<name>`).
+                # Two baselines for one file both stay: the disk can match at most one of them.
                 files.update(
-                    (filename, digest)
-                    for filename, digest in info["source_evidence"].files.items()
-                    if digest
+                    (witness.loaded.filename, witness.loaded.digest)
+                    for witness in evidence.records.values()
+                    if witness.loaded.digest is not None
+                )
+                files.update(
+                    (filename, digest) for filename, digest in evidence.files.items() if digest
                 )
         discovery.require_source_files_on_disk(pipeline, files)
         return decisions
