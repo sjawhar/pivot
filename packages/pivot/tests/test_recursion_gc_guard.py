@@ -5,8 +5,12 @@ import contextlib
 import functools
 import gc
 import io
+import json
+import os
+import signal
 import sys
 import threading
+import time
 import types
 import typing
 from collections.abc import Callable
@@ -25,6 +29,7 @@ from pivot import (
     display,
     exceptions,
     fingerprint,
+    gc_guard,
     installed_distributions,
     loaded_source,
     parameters,
@@ -1098,3 +1103,242 @@ def test_row6_concurrent_threads_preserve_outcome_and_gc_state(
             check(observation["outcome"])
         _helper_assert_row2(baseline, observation)
     assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"
+
+
+def _helper_set_gc_enabled(enabled: bool) -> None:
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+
+@pytest.mark.parametrize(
+    "enabled", [pytest.param(True, id="enabled-before"), pytest.param(False, id="disabled-before")]
+)
+def test_gc_guard_nested_scopes_restore_state(enabled: bool) -> None:
+    before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
+    try:
+        gc.set_threshold(711, 11, 11)
+        _helper_set_gc_enabled(enabled)
+        with gc_guard.pause_gc():
+            assert not gc.isenabled(), "The outer pause must disable automatic GC"
+            assert gc.get_threshold() == (711, 11, 11), "The outer pause changed thresholds"
+            with gc_guard.pause_gc():
+                assert not gc.isenabled(), "A nested pause must keep automatic GC disabled"
+                assert gc.get_threshold() == (711, 11, 11), "The inner pause changed thresholds"
+            assert not gc.isenabled(), "The inner exit must leave the outer pause active"
+            assert gc.get_threshold() == (711, 11, 11), "The inner exit changed thresholds"
+        assert gc.isenabled() is enabled, "The outer exit must restore the caller's GC state"
+        assert gc.get_threshold() == (711, 11, 11), "The outer exit changed thresholds"
+
+        with (
+            pytest.raises(RuntimeError, match="nested pause failure"),
+            gc_guard.pause_gc(),
+        ):
+            try:
+                with gc_guard.pause_gc():
+                    assert not gc.isenabled(), "The raising inner pause must disable GC"
+                    assert gc.get_threshold() == (711, 11, 11), (
+                        "The raising inner pause changed thresholds"
+                    )
+                    raise RuntimeError("nested pause failure")
+            finally:
+                assert not gc.isenabled(), "The raising inner exit ended the outer pause"
+                assert gc.get_threshold() == (711, 11, 11), (
+                    "The raising inner exit changed thresholds"
+                )
+        assert gc.isenabled() is enabled, "An exception must still restore the caller's GC state"
+        assert gc.get_threshold() == (711, 11, 11), "The raising outer exit changed thresholds"
+    finally:
+        gc.set_threshold(*before_thresholds)
+        _helper_set_gc_enabled(before_enabled)
+
+
+def _helper_guard_thread(
+    entered: threading.Event, leave: threading.Event, errors: list[BaseException]
+) -> None:
+    try:
+        with gc_guard.pause_gc():
+            entered.set()
+            assert leave.wait(timeout=10), "The controller never released the pause"
+    except BaseException as error:
+        errors.append(error)
+    finally:
+        # Wake the controller on failure as well, so it can propagate the worker's exception.
+        entered.set()
+
+
+def _helper_guard_entered(entered: threading.Event, errors: list[BaseException]) -> None:
+    assert entered.wait(timeout=10), "The worker never entered its pause"
+    if errors:
+        raise BaseExceptionGroup("GC guard worker failed", errors)
+
+
+@pytest.mark.parametrize(
+    "enabled", [pytest.param(True, id="enabled-before"), pytest.param(False, id="disabled-before")]
+)
+def test_gc_guard_thread_overlap_keeps_gc_disabled_until_last_thread_exits(enabled: bool) -> None:
+    before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
+    a_entered, b_entered = threading.Event(), threading.Event()
+    a_leave, b_leave = threading.Event(), threading.Event()
+    errors = list[BaseException]()
+    a = threading.Thread(target=_helper_guard_thread, args=(a_entered, a_leave, errors))
+    b = threading.Thread(target=_helper_guard_thread, args=(b_entered, b_leave, errors))
+    started = list[threading.Thread]()
+    try:
+        gc.set_threshold(711, 11, 11)
+        _helper_set_gc_enabled(enabled)
+        a.start()
+        started.append(a)
+        _helper_guard_entered(a_entered, errors)
+        assert not gc.isenabled(), "A must disable automatic GC before B enters"
+        assert gc.get_threshold() == (711, 11, 11), "A changed thresholds on entry"
+        b.start()
+        started.append(b)
+        _helper_guard_entered(b_entered, errors)
+        assert not gc.isenabled(), "Overlapping pauses must keep automatic GC disabled"
+        assert gc.get_threshold() == (711, 11, 11), "B changed thresholds on entry"
+        a_leave.set()
+        a.join()
+        if errors:
+            raise BaseExceptionGroup("GC guard worker failed", errors)
+        assert not gc.isenabled(), "A exiting must not enable GC while B is paused"
+        assert gc.get_threshold() == (711, 11, 11), "A changed thresholds on exit"
+        b_leave.set()
+        b.join()
+        if errors:
+            raise BaseExceptionGroup("GC guard worker failed", errors)
+        assert gc.isenabled() is enabled, "The last thread must restore the original GC state"
+        assert gc.get_threshold() == (711, 11, 11), "B changed thresholds on exit"
+    finally:
+        a_leave.set()
+        b_leave.set()
+        for thread in started:
+            thread.join()
+        gc.set_threshold(*before_thresholds)
+        _helper_set_gc_enabled(before_enabled)
+
+
+def _helper_fork_gc_guard(
+    scope: Callable[[], contextlib.AbstractContextManager[None]], read_fd: int, write_fd: int
+) -> int:
+    child: int | None = None
+    observations = dict[str, object]()
+    try:
+        with scope():
+            child = os.fork()
+            if child == 0:
+                os.close(read_fd)
+                observations["at_fork"] = gc.isenabled()
+                observations["thresholds_at_fork"] = list(gc.get_threshold())
+    except BaseException as error:
+        if child != 0:
+            raise
+        observations["error"] = repr(error)
+    if child != 0:
+        assert child is not None, "The scope did not reach the fork"
+        return child
+
+    try:
+        observations["after_inherited"] = gc.isenabled()
+        observations["thresholds_after_inherited"] = list(gc.get_threshold())
+        with gc_guard.pause_gc():
+            observations["fresh_inside"] = gc.isenabled()
+            observations["thresholds_fresh_inside"] = list(gc.get_threshold())
+        observations["fresh_after"] = gc.isenabled()
+        observations["thresholds_fresh_after"] = list(gc.get_threshold())
+    except BaseException as error:
+        observations["error"] = repr(error)
+    exit_code = 1
+    try:
+        with os.fdopen(write_fd, "w") as stream:
+            json.dump(observations, stream)
+        exit_code = 1 if "error" in observations else 0
+    finally:
+        # The child must never return to pytest or run its inherited teardown.
+        os._exit(exit_code)
+
+
+def _helper_wait_gc_guard_child(child: int) -> int:
+    reaped = False
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pid, status = os.waitpid(child, os.WNOHANG)
+            if pid == child:
+                reaped = True
+                return status
+            time.sleep(0.01)
+        pytest.fail("The forked child did not finish; its GC guard may hold a stuck lock")
+    finally:
+        if not reaped:
+            # Reap this exact child on failure; no process from this test may outlive teardown.
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+
+
+@pytest.mark.parametrize(
+    ("scope", "enabled", "expected_at_fork"),
+    [
+        pytest.param(contextlib.nullcontext, True, True, id="outside-pause-enabled-before"),
+        pytest.param(contextlib.nullcontext, False, False, id="outside-pause-disabled-before"),
+        pytest.param(gc_guard.pause_gc, True, False, id="inside-pause-enabled-before"),
+        pytest.param(gc_guard.pause_gc, False, False, id="inside-pause-disabled-before"),
+    ],
+)
+def test_gc_guard_fork_child_restores_state(
+    scope: Callable[[], contextlib.AbstractContextManager[None]],
+    enabled: bool,
+    expected_at_fork: bool,
+) -> None:
+    # Job/CI only: forking or reaping in the shared issue pod can end other agents' work.
+    before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
+    entered, leave = threading.Event(), threading.Event()
+    errors = list[BaseException]()
+    thread = threading.Thread(target=_helper_guard_thread, args=(entered, leave, errors))
+    started = False
+    try:
+        gc.set_threshold(711, 11, 11)
+        _helper_set_gc_enabled(enabled)
+        thread.start()
+        started = True
+        _helper_guard_entered(entered, errors)
+        assert not gc.isenabled(), "The other thread must hold the collector paused before fork"
+        read_fd, write_fd = os.pipe()
+        try:
+            try:
+                child = _helper_fork_gc_guard(scope, read_fd, write_fd)
+            finally:
+                os.close(write_fd)
+            parent_paused = not gc.isenabled()
+            status = _helper_wait_gc_guard_child(child)
+            observations = json.loads(os.read(read_fd, 65536))
+        finally:
+            os.close(read_fd)
+        assert os.waitstatus_to_exitcode(status) == 0, f"The child failed: {observations}"
+        assert observations == {
+            "at_fork": expected_at_fork,
+            "thresholds_at_fork": [711, 11, 11],
+            "after_inherited": enabled,
+            "thresholds_after_inherited": [711, 11, 11],
+            "fresh_inside": False,
+            "thresholds_fresh_inside": [711, 11, 11],
+            "fresh_after": enabled,
+            "thresholds_fresh_after": [711, 11, 11],
+        }, "The child must discard vanished threads' pauses but keep and balance its own"
+        assert parent_paused, "Forking must not end the other thread's pause in the parent"
+        assert not gc.isenabled(), "The parent must remain paused until the other thread exits"
+        assert gc.get_threshold() == (711, 11, 11), "Forking changed the parent's thresholds"
+        leave.set()
+        thread.join()
+        if errors:
+            raise BaseExceptionGroup("GC guard worker failed", errors)
+        assert gc.isenabled() is enabled, "The parent must restore GC after its last pause ends"
+        assert gc.get_threshold() == (711, 11, 11), "The parent's last exit changed thresholds"
+    finally:
+        leave.set()
+        if started:
+            thread.join()
+        gc.set_threshold(*before_thresholds)
+        _helper_set_gc_enabled(before_enabled)
