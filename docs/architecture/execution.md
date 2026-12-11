@@ -136,43 +136,10 @@ Unbounded `readline()` sequences still match.
 
 ### Joblib backends inside a stage
 
-Joblib is optional. When installed, Pivot runs a stage under joblib's threading backend by
-default, so an unqualified `joblib.Parallel(n_jobs=2)` uses threads in the stage's worker.
-`PIVOT_NESTED_PARALLELISM=processes` instead selects loky with `max_nbytes=None`: disabling
-memmapping avoids resource-tracker cleanup races between Pivot's and joblib's loky pools.
-A stage can override either context with its own `parallel_config` or an explicit backend.
-
-An explicit `joblib.Parallel(backend="multiprocessing", n_jobs=2)` keeps that backend.
-`worker._execute_with_joblib_protection` binds the pool override to an already-loaded
-`joblib.pool.CustomizablePickler`, and `core._load_by_value` binds it in a child before loading
-the task's code. Both task and result queues can then send project functions and instances by
-value, back into the current stage's namespace with the code and class identity described below.
-Neither binding imports joblib into a process that has not loaded it.
-
-For a joblib `CustomizablePickler` send only, registered non-function reducers in the sending
-pickler's actual dispatch table take priority over Pivot/cloudpickle defaults, including inside
-a function or class sent by value. This includes explicit reducers for `ModuleType`, `memoryview`,
-`functools.partial` and update-open text files. Exact functions and exact-type class objects
-still bypass table entries, as in CPython's pickler. The per-send policy reaches only the inner
-pool pickler and its class-state probe; it holds no stage object. Before running a queue reducer,
-the probe detects direct subclasses sent by value or selected by a non-`type` metaclass entry in
-the actual dispatch table, including importable subclasses that a registered reducer reconstructs.
-The base gets its state in two steps: attributes that reach no such subclass first, then those
-that do, so reconstruction can read the base's first-step state. Other importable subclasses stay
-by reference. For other objects, the probe follows reducer arguments, including deeper subclasses'
-bases. The coordinator's pickler and standard-library pools keep their existing precedence and
-file policy.
-
-An explicit `ModuleType` reducer works on a real `CustomizablePickler`, but its reducer-map key
-cannot cross the unchanged default standard-library `spawn` transport because `builtins.module`
-is absent.
-
-Joblib's array reducers still choose memmapping: an array's `nbytes` must be strictly greater
-than `max_nbytes`, and `max_nbytes=None` disables automatic memmapping. The explicit
-multiprocessing backend keeps the call's `max_nbytes` and `temp_folder` settings, including when
-Pivot's surrounding context selects loky with memmapping disabled. Invalid registered reducers,
-serialization, task and memmap-storage errors propagate; Pivot does not retry them on another
-backend or send the original value when its registered reducer fails.
+Joblib is optional. Pivot runs a stage under joblib's threading backend by default; a stage can
+select another backend.
+See [Joblib backends inside a stage](joblib.md) for backend selection, task and result
+serialization, queue reducer precedence and memmapping.
 
 ### Module globals in a stage's pool
 
@@ -188,9 +155,9 @@ whose copies the worker holds with the coordinator's record of it (`core._MODULE
 sent by value loads into it and a module object sent by value loads as its module, so a pool's
 initializer and per-child state in module globals work as in a plain `multiprocessing` program;
 without a record each load gets its own. A `fork` child differs (below). In the worker, a
-version's namespace is the job's own for the length of the job
-(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
-into the globals the stage's own code of that module runs in, found in the stage info the
+version's namespace is the job's own for the length of the job (`core.execute_stage_as_job`, as
+which the `core.StageCall` the engine submits for each stage loads there): what a pool returns
+loads into the globals the stage's own code of that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
 their instances, bound methods, static and class methods and properties, partials, and dict,
 list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
@@ -224,16 +191,20 @@ lookup, both outside and inside by-value code. Pivot reads the
 dictionary of each module it keeps for a version, makes for a job or sends through `ModuleType`'s
 own `__dict__` descriptor, since a task can change a kept module's class. Code of what a stage
 hands over still runs in these places: the pickle of what goes by value, which runs the reducers
-of what it reaches, as cloudpickle's does; the text-file rule above, which reads a file's `mode`
-and `name`; the error that names an object whose pickle by value failed; and two reads that Pivot
-accepts as a limit, although plain `ForkingPickler` or plain Python can succeed where they fail.
+of what it reaches, as cloudpickle's does, and reads the `__qualname__`, then the `__module__`, of
+an object that is no function, class or module by its own type, through the object's own
+attribute lookup (`core._function_metadata`, see the next section); the text-file rule above,
+which reads a file's `mode` and `name`; the error that names an object whose pickle by value
+failed; and two reads that Pivot accepts as a limit, although plain `ForkingPickler` or plain
+Python can succeed where they fail.
 To decide whether a function, a class or a `TypeVar` goes by value, in the override, and for a
-class or an instance's class in the search, `core._sent_by_value` reads its `__module__`, its
-`__qualname__` or `__name__` and its `__class__` through its metaclass, and calls the methods of
-the strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only
-a class's `__module__` and `__qualname__`. A lookup of `__name__`, `__dict__` or `__slots__` in a
-dictionary a stage handed over (a function's globals, a class's namespace) compares a stored key
-of the same hash by that key's own `__eq__`.
+class or an instance's class in the search, `core._sent_by_value` reads its `__module__` and its
+`__qualname__` or `__name__`, a class's through its metaclass, and calls the methods of the
+strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only a
+class's `__module__` and `__qualname__`; it tells a `TypeVar` by its type alone (`core._of_type`).
+A lookup of `__name__`, `__dict__` or `__slots__` in a dictionary a stage handed over (a
+function's globals, a class's namespace) compares a stored key of the same hash by that key's own
+`__eq__`.
 
 A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
 so for its life what it loads goes into that job's namespaces and modules, not into ones of its
@@ -258,6 +229,144 @@ and leaves as they are:
    wrapper of a project module's function, goes by its module's name and its qualified name. It
    reads the module object that the worker imports from the module's file, not the copy sent by
    value, so a value the stage sets on that copy does not reach it.
+
+### Library wrappers and values Pivot cannot send
+
+The coordinator pickles each stage's call with `core.Pickler`, which sorts what it pickles by the
+object's own type (`type(obj)`), never by the `__class__` the object reports. cloudpickle's own
+hook takes an object for a function by `isinstance`, which reads that `__class__`, and a `wrapt`
+wrapper reports there the class of the function it wraps. A class or a module by its own type
+goes as cloudpickle sends it, with Pivot's changes for one sent by value (`core.Pickler`; a class
+through `core._cloudpickle_class_reduce`). `core._reduce_other_object` decides for every other
+object that reaches the hook (`reducer_override`) of `core.Pickler` or of `core._SubclassProbe`,
+which pickles a class's state to find its subclasses. A function by its own type goes there as
+cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other object goes:
+
+- **By reference.** An object that advertises a module and a qualified name as a function does
+  (each a non-empty string, normalized to `str` through `str`'s own implementation, so a
+  subclass's methods never run) goes by reference, whatever its own type, where the worker can
+  import it by them as the same object: the qualified name names no function's local, neither
+  the module nor a package of it is registered for pickling by value, and the module holds the
+  object itself under that dotted name. The worker imports the module and reads each part of the
+  name (`core._load_reference`). So a function of an installed library behind a `wrapt` decorator
+  runs as in plain Python however the stage holds it: as a global, under another name, as a
+  default, a closure variable or a partial's function, in a class's namespace, or, under
+  `PIVOT_UNSAFE_FINGERPRINTING=1`, in a list (default fingerprinting refuses a list global that a
+  stage reads). So does a wrapped static method that the stage reads by its dotted name
+  (`Holder.static_square`), where each read of it on the class gives the same object.
+- **By its own type, or refused.** Any other object that advertises such a name, and any value
+  that a function the coordinator sends by value reads directly, as a global, a positional or
+  keyword-only default, or a closure variable, goes with its own reduction: the pickler's dispatch
+  table entry for the type, else the object's `__reduce_ex__`, else its `__reduce__` where the
+  `__reduce_ex__` lookup raises `AttributeError`. A present value of `None` is called, not treated
+  as absent; any other lookup error propagates. Pivot then makes every check the C pickler makes
+  of that reduction (`core._prepared_reduction`), without pickling its parts or consuming its
+  listitems or dictitems iterators: its shape (a string, or a tuple of 2 to 6 items whose first
+  is callable, whose second is a tuple, whose fourth and fifth are iterators or None and whose
+  sixth is callable or None), and the checks that read metadata, each read once: for a string,
+  the module the object's `__module__` names and the global there, which must be the object
+  itself, with the extension code and the name encoding of the pickle's protocol; for a tuple,
+  the constructor's `__name__`, and the object's `__class__` for `copyreg.__newobj__`. So an
+  object whose own code answers those reads goes as pickle sends it. For a module sent whole,
+  Pivot takes the reads of each of its
+  functions, and of each plain, static and class method and property accessor of its classes,
+  before any of its attributes, so the order of the module's definitions does not change the
+  outcome. For a class sent by value, also one sent without its module, Pivot takes the reads of
+  each of its functions, static and class methods and property accessors that goes by value
+  itself before any entry of its dictionary, which cloudpickle sends in the order of the entries'
+  names, so a lock that sorts before the static method whose default it is, as `LOCK` does
+  before `use`, is refused too; a library's function that the class holds goes by reference, and
+  what it captures is not read. Where that reduction and its checks succeed, the object loads as
+  the reduction says (the form it goes in is below), with no second call to its reducer: a
+  `functools.cache` wrapper of a project module's function goes by its name (the second limit
+  above). Where either fails, the stage fails before anything of it runs, with one
+  error, `exceptions.UnsendableValueError`, that names the binding through which the stage
+  reaches the object (where it finds none, it says that a value the stage reads holds the
+  object), the object's own qualified type, the module and qualified name it advertises, if any,
+  and the fix, as in the example below. The type's names come from `type`'s own descriptors, not
+  metaclass lookups. String subclasses use `str`'s own implementation. Only a string module
+  other than `builtins` prefixes the type's qualified name. Absent or non-string module values
+  omit the prefix and are never compared or formatted. Pivot never sends, in place of a wrapper
+  it refuses, the function that the wrapper wraps. A submodule that
+  the coordinator sends with the stage because the stage reads it through its package goes only
+  where its trial pickle succeeds or refuses an object that advertises such a name: the trial
+  keeps pickle's own error for a lock that one of the
+  submodule's functions reads, which leaves the submodule out (see
+  [Imports a Stage Makes While It Runs](fingerprinting.md#imports-a-stage-makes-while-it-runs)).
+- **Pickle's error.** An object that no function sent by value reads directly, reached only inside
+  another value (a lock in a list global, in a module sent whole that nothing in it reads, or in a
+  class sent by value that no function it sends by value captures), keeps pickle's own error, which
+  loky gives as `Could not pickle the task to send it to the workers.`
+
+The pickle can reach an unsendable value before a helper whose code reads it directly. If the
+value's own reduction or one of its checks fails before a direct read is known, Pivot retains
+that exact object and error. Only then, when the dump is certain to fail, it substitutes a
+placeholder and continues the same serialization to collect later function bindings. The
+subclass probe shares those bindings. Later failures cannot replace the first one, and that
+object's reducer is never called again, including through the probe. If traversal finishes and
+a function sent by value reads that object directly, Pivot raises the named refusal, caused by
+the retained error. If traversal cannot finish, or finds no such read, Pivot raises that first
+error with cloudpickle's outward contract: a `RecursionError` becomes
+`PicklingError("Could not pickle object as excessively deep recursion required.")`, chained to
+the original error; every other error stays unchanged. A failure while pickle saves what a
+reduction holds (a part, an items iterator, the state) belongs to that part, never to the object
+whose reduction holds it, and keeps its own error. Pivot never starts a second serialization for
+diagnosis: neither successful nor failed reducers are replayed.
+
+`core.Pickler.__init__` interprets an explicit protocol once with `operator.index`, as the C
+constructor does, before passing it to cloudpickle. The C constructor still validates it and
+selects the protocol; Pivot normalizes negative aliases to `pickle.HIGHEST_PROTOCOL` for its
+own reductions. The object's `__reduce_ex__` and the reduction's header checks use that same
+protocol, including for an `int` subclass whose `__int__` returns a different number. `None`
+keeps cloudpickle's default.
+
+Once a reduction and its checks succeed, Pivot gives the C pickler a form of it that needs none
+of those reads again: a private loader of `core` with the reduction's own parts, items
+iterators, state and state setter, which pickle saves as it saves them from the reduction, in
+the same order. In the worker, each loader builds the object with pickle's own C unpickler,
+which runs one fixed program of `core` over the parts the load has made already
+(`core._TrustedLoad`): REDUCE for a call, NEWOBJ for `copyreg.__newobj__`, NEWOBJ_EX for
+`copyreg.__newobj_ex__` from protocol 4, STACK_GLOBAL for a global under the pickle's protocol,
+and `copyreg`'s registry for an extension code. So the object loads as from pickle's own
+pickle: a `tuple` subclass of arguments is passed as it is, never iterated, and a class is
+built through its own allocator, with no read of `__new__` through its metaclass. Only Pivot
+loads these pickles, in a worker or in a stage's pool's child; the stage's arguments, the
+worker's entry (`core.execute_stage_as_job`), `core.StageCall` and the engine's events are
+unchanged.
+
+For `W = wlib.runtime()`, a wrapper of `wlib.plain_square` that a library `wlib` makes at run
+time, which a stage reads as a global, the stage fails with:
+
+```text
+Pivot cannot send 'W' to the worker: it is a FunctionWrapper standing for wlib.plain_square, which the worker cannot import as the same object and which its own type cannot pickle. Make it inside the stage's code.
+```
+
+So is a `wrapt` wrapper of a function of the project, whose modules go by value; the new bound
+wrapper that each read gives of a `wrapt` decorator applied over `@staticmethod`, held as a global
+(`sq = wlib.ReboundHolder.static_square`); and, under `PIVOT_UNSAFE_FINGERPRINTING=1`, a
+`threading.Lock` that the stage reads as a global, or that a static method of a class the stage
+reads captures as its default, named through the class (`'Holder.LOCK'`). Making the object
+inside the stage's code, which runs in the worker, sends nothing of it: a stage whose body calls
+`ReboundHolder.static_square(3)` runs as in plain Python.
+
+A stage's process pools pickle what goes by value with `core._JobPickler`, a subclass of
+`core.Pickler`: an object that advertises a module and a qualified name goes as above, but a
+value read directly keeps pickle's own error, without continuing past it. The submodule trial's
+`core._ModuleTrialPickler` also keeps that error and never continues a failed dump.
+
+loky pickles each call in its feeder thread, and where that pickle raises, it fails the call's
+future with its own `PicklingError`, `Could not pickle the task to send it to the workers.`, whose
+cause holds the refusal only as formatted traceback text. So the engine submits for each stage a
+new `core.StageCall` with the arguments `core.execute_stage_as_job` takes. Its pickle is a
+reference that loads as `execute_stage_as_job` in the worker, so its `refusal` slot never leaves
+the coordinator. While the feeder pickles the call, `core.Pickler.dump` finds that `StageCall` in
+loky's queued call (`_CallItem.fn`) and records in it the message of the first refusal. Once the
+future fails, the engine takes the stage's error from `StageCall.refusal_for`: the recorded
+refusal where there is one and the future's error is a `pickle.PicklingError`, else the future's
+own error. The stage fails with that error as any stage whose call fails does: one log line names
+the stage and the refusal, its reason (the `stage_complete` event's under `--json`) is the
+refusal's line, its dependents are blocked, and the run's error mode decides whether other stages
+start.
 
 ### Waiting for a stage's pools and children
 

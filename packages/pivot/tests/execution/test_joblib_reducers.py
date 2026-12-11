@@ -60,6 +60,26 @@ def _helper_capture(value: object) -> Callable[[], Any]:
     return namespace["make"](value)
 
 
+def _helper_class_with_payload(value: object) -> type:
+    base = type("Base", (), {"__module__": "joblib_reducer_project", "payload": value})
+    type.__setattr__(
+        base, "child", type("Child", (base,), {"__module__": "joblib_reducer_project"})
+    )
+    return base
+
+
+def _helper_importable_wrapper(
+    monkeypatch: pytest.MonkeyPatch, module: str, kind: type[functools.partial[str]]
+) -> Callable[..., str]:
+    library = types.ModuleType(module)
+    wrapped = functools.update_wrapper(kind(str, "original"), _helper_identity)
+    wrapped.__module__ = library.__name__
+    wrapped.__qualname__ = "wrapped"
+    vars(library)["wrapped"] = wrapped
+    monkeypatch.setitem(sys.modules, library.__name__, library)
+    return wrapped
+
+
 def _helper_dump(value: object, reducers: dict[type, Any] | None) -> bytes:
     buffer = io.BytesIO()
     joblib.pool.CustomizablePickler(buffer, reducers).dump(value)
@@ -140,6 +160,25 @@ class _CountsHashes(type):
 
 class _CountedMeta(type, metaclass=_CountsHashes):
     pass
+
+
+class _LookupKeyError(type):
+    failure: str | None = None
+    lookup_started: bool = False
+
+    @override
+    def __hash__(cls) -> int:
+        _LookupKeyError.lookup_started = True
+        if _LookupKeyError.failure == "hash":
+            raise KeyError("queue-lookup-hash")
+        return 0
+
+    @override
+    def __eq__(cls, other: object) -> bool:
+        # Inner-table construction copies cached hashes; fail only after a lookup hashes a key.
+        if _LookupKeyError.failure == "eq" and _LookupKeyError.lookup_started:
+            raise KeyError("queue-lookup-eq")
+        return cls is other
 
 
 def _helper_bytes(value: object) -> tuple[type[bytes], tuple[bytes]]:
@@ -266,6 +305,11 @@ _ERROR_TRANSPORTS = (
     pytest.param(_helper_capture, operator.attrgetter("__cause__"), id="captured"),
 )
 
+_WRAPPER_TRANSPORTS = (
+    pytest.param(_helper_capture, _helper_call, id="captured"),
+    pytest.param(_helper_class_with_payload, operator.attrgetter("payload"), id="class-state"),
+)
+
 
 @pytest.mark.parametrize(
     ("family", "outgoing", "observe"),
@@ -301,6 +345,75 @@ def test_joblib_registered_reducers_preserve_queue_behavior(
         )
 
         assert observe(pickle.loads(data)) == "CUSTOM_REDUCER"
+
+
+@pytest.mark.parametrize(("outgoing", "observe"), _WRAPPER_TRANSPORTS)
+def test_joblib_registered_reducers_precede_importable_wrapper_references(
+    monkeypatch: pytest.MonkeyPatch,
+    outgoing: Callable[[Any], Any],
+    observe: Callable[[Any], Any],
+) -> None:
+    core._install_forking_override()
+    wrapped = _helper_importable_wrapper(monkeypatch, "joblib_reference_wrapper", functools.partial)
+
+    data = worker._execute_with_joblib_protection(
+        _helper_dump,
+        {"value": outgoing(wrapped), "reducers": {functools.partial: _helper_registered}},
+    )
+    plain = worker._execute_with_joblib_protection(
+        _helper_dump, {"value": outgoing(wrapped), "reducers": {}}
+    )
+
+    assert observe(pickle.loads(data)) == "CUSTOM_REDUCER", (
+        "a queue registration should win even where function metadata permits an identity reference"
+    )
+    assert observe(pickle.loads(plain)) is wrapped, (
+        "without a queue registration the wrapper should keep its importable identity"
+    )
+
+
+@pytest.mark.parametrize("failure", ["hash", "eq"])
+@pytest.mark.parametrize(("outgoing", "observe"), _WRAPPER_TRANSPORTS)
+def test_joblib_registered_lookup_key_errors_do_not_fall_back_to_wrapper_references(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    outgoing: Callable[[Any], Any],
+    observe: Callable[[Any], Any],
+) -> None:
+    core._install_forking_override()
+
+    class Collision(metaclass=_LookupKeyError):
+        pass
+
+    class Wrapper(functools.partial[str], metaclass=_LookupKeyError):
+        pass
+
+    wrapped = _helper_importable_wrapper(monkeypatch, "joblib_lookup_wrapper", Wrapper)
+    value = outgoing(wrapped)
+    buffer = io.BytesIO()
+    sender = joblib.pool.CustomizablePickler(
+        buffer, {Collision: _helper_raise, Wrapper: _helper_registered}
+    )
+    native = pickle.Pickler(io.BytesIO(), protocol=pickle.HIGHEST_PROTOCOL)
+    native.dispatch_table = sender.dispatch_table
+    # Loading a dynamic class updates its sender's state, so the control needs a separate root.
+    worker._execute_with_joblib_protection(functools.partial(sender.dump, outgoing(wrapped)), {})
+    assert observe(pickle.loads(buffer.getvalue())) == "CUSTOM_REDUCER"
+    sender.clear_memo()
+
+    # Registration and both constructors finish before either lookup can fail.
+    monkeypatch.setattr(_LookupKeyError, "failure", failure)
+    monkeypatch.setattr(_LookupKeyError, "lookup_started", False)
+    with pytest.raises(KeyError, match=f"queue-lookup-{failure}") as native_error:
+        native.dump(wrapped)
+    monkeypatch.setattr(_LookupKeyError, "lookup_started", False)
+
+    with pytest.raises(pickle.PicklingError, match=f"queue-lookup-{failure}") as raised:
+        worker._execute_with_joblib_protection(functools.partial(sender.dump, value), {})
+
+    cause = raised.value.__cause__
+    assert type(cause) is KeyError, raised.value
+    assert cause.args == native_error.value.args, raised.value
 
 
 @pytest.mark.parametrize(

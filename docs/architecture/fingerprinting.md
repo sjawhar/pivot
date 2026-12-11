@@ -40,7 +40,7 @@ Pivot's fingerprinting system:
 | Default arguments | Yes (value) | `__defaults__`/`__kwdefaults__` checked like module-level values. A default the `def` writes as a literal records nothing while its live value equals that literal with the same types at every level (the AST hash covers it); once it differs (a `__defaults__` assigned after load, a literal list or dict the function mutates) it is recorded by value and its stage reruns. See [Module-Level Values](#module-level-values) |
 | `functools.partial` | Yes | Bound args + underlying function; functions and classes in bound args walked like stage helpers |
 | Library functions and classes | Yes (name) | A global, closure cell, default or partial holding `np.mean` records `ext:<binding>` → `numpy.mean`, so rebinding it to `np.median` reruns the stage; the walk does not hash the callable's code (when it comes from a library installed from git, a local path or a local archive, the library's installed files are hashed: see the `dist:` row below) |
-| Library modules | Yes (name, not in the lock) | A library module read as a global (`np` in `np.mean(x)`) or imported in a function body, and the module that defines each library callable, is recorded by the walk as `byname:<module>`, which the worker-import check and the manifest cache read. So is the module of the library code a stage reaches where no other entry names it (`fingerprint._reached_library_module`): a library base class of a user class, a library class in a type hint or a class-body annotation, a library class, instance, enum member or exception inside a value (a partial, a default, a loader's config), each library class on a pivot loader class's MRO, a stage function that is library code, and a library callable whose `__module__` is not a string (recorded as the library module that binds it under its own name). At those places a standard-library module (`builtins` included) and a module in one of pivot's own packages are not recorded. The worker-import check covers these entries too, so a project file that shadows such a module is refused as one that shadows a module read as a global is. The stage fingerprint a lock records leaves these entries out (`fingerprint.as_locked`), so locks written before they existed stay current. Its attributes and code are not read, but for a submodule bound on it through which user code is reached (`fingerprint.bound_submodule`: a plain module, not a module subclass such as six's lazy `six.moves`, that `sys.modules` holds under its name; user code there is a user module with a source file, or a package that holds one): the project's part of a package it shares with an installed library, read through the package's name (`company.local.f()` after `import company.local`, where `company` is a namespace package with a directory in `site-packages`, or a library package whose `__init__` extends its `__path__`), is walked as a user module read as a global is (`module:company.local`, `func:company.local.f`), and a library submodule on the way (`company.sub` in `company.sub.local.f()`) is recorded by name and followed in turn (`fingerprint._process_user_submodules`). Each submodule read so gets a `submodule:<name>` key, which a lock leaves out as it leaves out the `byname:` entries, and the coordinator sends each such module with the stage, by name where cloudpickle pickles it by reference, for the worker to import before anything of the stage runs, and as the module where cloudpickle pickles it by value and it pickles alone, tried once per engine run; the worker binds each on its package (see [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs)); a manifest cache hit re-reads which such submodules each package holds, so one bound on it since is walked |
+| Library modules | Yes (name, not in the lock) | A library module read as a global (`np` in `np.mean(x)`) or imported in a function body, and the module that defines each library callable, is recorded by the walk as `byname:<module>`, which the worker-import check and the manifest cache read. So is the module of the library code a stage reaches where no other entry names it (`fingerprint._reached_library_module`): a library base class of a user class, a library class in a type hint or a class-body annotation, a library class, instance, enum member or exception inside a value (a partial, a default, a loader's config), each library class on a pivot loader class's MRO, a stage function that is library code, and a library callable whose `__module__` is not a string (recorded as the library module that binds it under its own name). At those places a standard-library module (`builtins` included) and a module in one of pivot's own packages are not recorded. The worker-import check covers these entries too, so a project file that shadows such a module is refused as one that shadows a module read as a global is. The stage fingerprint a lock records leaves these entries out (`fingerprint.as_locked`), so locks written before they existed stay current. Its attributes and code are not read, but for a submodule bound on it through which user code is reached (`fingerprint.bound_submodule`: a plain module, not a module subclass such as six's lazy `six.moves`, that `sys.modules` holds under its name; user code there is a user module with a source file, or a package that holds one): the project's part of a package it shares with an installed library, read through the package's name (`company.local.f()` after `import company.local`, where `company` is a namespace package with a directory in `site-packages`, or a library package whose `__init__` extends its `__path__`), is walked as a user module read as a global is (`module:company.local`, `func:company.local.f`), and a library submodule on the way (`company.sub` in `company.sub.local.f()`) is recorded by name and followed in turn (`fingerprint._process_user_submodules`). Each submodule read so gets a `submodule:<name>` key, which a lock leaves out as it leaves out the `byname:` entries, and the coordinator sends each such module with the stage, by name where cloudpickle pickles it by reference, for the worker to import before anything of the stage runs, and as the module where cloudpickle pickles it by value and Pivot's own pickler pickles it alone or refuses an object it holds that advertises a function's name, tried once per engine run; the worker binds each on its package (see [Imports a Stage Makes While It Runs](#imports-a-stage-makes-while-it-runs)); a manifest cache hit re-reads which such submodules each package holds, so one bound on it since is walked |
 | Libraries installed from git, a local path or a local archive | Yes (installed files, `dist:<name>`) | Each distribution that owns the module of one of the stage's `byname:` entries (a loader's included) and whose `direct_url.json` (PEP 610) has `vcs_info`, `dir_info` without `editable: true`, or `archive_info` with a `file:` URL (a local wheel or sdist), and each such distribution a reached one requires, directly or through others, gives the stage's manifest a `dist:<name>` key: a hash of the distribution's own installed files, read from disk. The lock records it, so a change to those files reruns the stage, and a reinstall of the same files from another commit, path, installer or virtual environment reruns nothing. See [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path) |
 | Libraries from a package index or a remote archive; editable installs; pivot | No key | A distribution with no `direct_url.json` (a package-index or `--find-links` install), with `archive_info` and a URL whose scheme is not `file`, or with `dir_info` and `editable: true` gets no `dist:` key, so a version bump of a package-index library reruns what it reran before this key existed: only a change to an entry the walk records for it (an `ext:` definition name, the `self:` hash of a stage function it defines, a loader's `load`, `save` and `empty`). Nor does pivot's own distribution (one with a RECORD file in one of pivot's package directories) get a key, and its requirements are not followed. An editable install whose source lies outside the interpreter's prefix and outside every `site-packages` or `dist-packages` directory is user code, walked like the project's own |
 | Secrets outside a stage's params | Yes (digest) | A `SecretStr`, `SecretBytes` or `Secret[T]` in a `StageParams` default on a helper, a loader config field or a partial argument hashes as its keyed `hmac:` digest, the one the lock file records (`parameters.secret_digest`), so changing it reruns the stage without its value in any manifest |
@@ -240,16 +240,27 @@ registered for pickling by value, else by reference (`loaded_source.pickled_by_v
 else is pickled again, and a stage that reads none pays nothing.
 
 - A module cloudpickle pickles by value (the project's part, which discovery registers) is sent as
-  the module, where it pickles alone. The coordinator tries that once for each module object in
-  an engine run (`core.PickleTrials`): it pickles the module's whole namespace with cloudpickle,
-  writing nothing, on the engine's event loop, so a module that many stages read, as a matrix's
-  stages do, is tried once, and the next run, whose module may hold other values or be another
-  object after a reload, tries again. A sent module travels in the stage's pickle, so its whole
-  namespace is pickled and sent again with each stage that reads it, and pickle's memo makes it
-  the module whose functions and classes the rest of that pickle carries by value: the stage, and
-  the helpers and loaders it holds, see one copy of each of its functions and classes; those
-  functions load with the sent module's dictionary as their globals (`core.Pickler`), so a value
-  the stage sets on the module is the one they read.
+  the module where Pivot's own pickler (`core.Pickler`, with which the coordinator pickles the
+  stage's call) pickles it alone, and where that pickler refuses an object the module holds that
+  advertises a function's name, as it refuses a wrapper the worker cannot import as the same
+  object (see
+  [Library wrappers and values Pivot cannot send](execution.md#library-wrappers-and-values-pivot-cannot-send)):
+  the stage's own pickle then raises that refusal before anything of the stage runs. The
+  coordinator tries that once for each module object in an engine run (`core.PickleTrials`): it
+  pickles the module's whole namespace with a subclass of that pickler
+  (`core._ModuleTrialPickler`), writing nothing, on the engine's event loop, so a module that many
+  stages read, as a matrix's stages do, is tried once, and the next run, whose module may hold
+  other values or be another object after a reload, tries again. The trial counts only that
+  refusal as sent: it keeps pickle's own error for a value that a function of the module reads
+  directly, so a module that holds an ordinary object pickle cannot send, such as a
+  `threading.Lock`, is not sent even where one of its functions reads it (the first limit below).
+  A function that the stage's own pickle sends by value still has such a value that it reads
+  directly refused. A sent module travels in the stage's pickle, so its whole namespace is pickled
+  and sent again with each stage that reads it, and pickle's memo makes it the module whose
+  functions and classes the rest of that pickle carries by value: the stage, and the helpers and
+  loaders it holds, see one copy of each of its functions and classes; those functions load with
+  the sent module's dictionary as their globals (`core.Pickler`), so a value the stage sets on the
+  module is the one they read.
   Where a helper the worker imports by name imports the module itself, the sent copy is not bound
   on the package, as that import bound the module first (below); what the stage holds of it stays
   the sent copy (the second limit below).
@@ -285,15 +296,18 @@ still holds that module, so no later stage of the worker finds it.
 
 Stated limits, which Pivot 0.10.4 has too, with the same outcome unless the item says otherwise:
 
-- A submodule whose pickling alone raises (it holds a `threading.Lock`) is not sent. Code the
-  worker gets by reference that reads it through its package (a helper in a `PYTHONPATH` entry)
-  finds it where that code's module imports it itself (`import company.local`), which loads it
-  from its file in the worker; where that module imports the package alone (`import company`),
-  the stage fails there with `AttributeError: module 'company' has no attribute 'local'`. A stage
-  whose own code reads such a module through its package fails as its worker's call fails to
-  pickle (`Could not pickle the task to send it to the workers.`): cloudpickle carries, with a
-  function it pickles by value, each submodule of a package the function holds where the
-  function's own code names the submodule.
+- A submodule whose trial pickle raises an error other than Pivot's refusal of an object that
+  advertises a function's name (it holds a `threading.Lock`, which a function of it may read) is
+  not sent. Code the worker gets by reference that reads it through its package (a helper in a
+  `PYTHONPATH` entry) finds it where that code's module imports it itself (`import company.local`),
+  which loads it from its file in the worker; where that module imports the package alone
+  (`import company`), the stage fails there with
+  `AttributeError: module 'company' has no attribute 'local'`. A stage whose own code reads such a
+  module through its package fails before it runs, since cloudpickle carries, with a function it
+  pickles by value, each submodule of a package the function holds where the function's own code
+  names the submodule: with Pivot's refusal naming the lock where a function of the module reads
+  it, else as its worker's call fails to pickle
+  (`Could not pickle the task to send it to the workers.`).
 - Code that cloudpickle pickles by value and code the worker imports by name that both hold such
   a module hold two copies of it: the stage holds `Mode` (`from company.local import Mode`),
   pickled by value, while a helper the worker imports by name runs `import company.local` itself,

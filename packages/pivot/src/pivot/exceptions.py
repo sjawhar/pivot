@@ -1,5 +1,6 @@
 import os
 import pathlib
+import pickle
 from collections.abc import Collection
 from difflib import get_close_matches
 from typing import ClassVar, override
@@ -301,6 +302,21 @@ class PivotDBWriteTimeoutError(PivotError):
 
 class ExecutionError(PivotError):
     """Raised when pipeline execution fails."""
+
+
+class UnsendableValueError(PivotError, pickle.PicklingError):
+    """Raised while the coordinator pickles a stage for its worker, before the stage runs, for an
+    object the stage reads from outside its own body that the worker cannot import as the same
+    object and whose own type cannot pickle it whole (``executor.core.Pickler``). Its message is
+    one line: the binding that holds the object, the object's own type and the fix, to make it
+    inside the stage's code. The error the pickler raises has as its ``__cause__`` the pickle error
+    that refused the object. loky's feeder replaces that error with its own, so for the engine's
+    output ``executor.core.StageCall.refusal_for`` builds a new one from the recorded message
+    alone, with no cause and no traceback. The pickler of a stage's own process pools raises it
+    too (``executor.core._JobPickler``), for an object that advertises a function's name and that
+    the pool can neither send by reference nor pickle with its own type's reduce; there it reaches
+    the stage as the ``__cause__`` of the ``pickle.PicklingError`` that
+    ``executor.core._forking_reducer_override`` raises."""
 
 
 class CacheError(PivotError):

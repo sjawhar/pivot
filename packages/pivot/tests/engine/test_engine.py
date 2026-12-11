@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import functools
+import io
 import logging
 import multiprocessing
 import pathlib
+import pickle
+import queue
 import shutil
+import sys
+import threading
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, final, override
 from unittest.mock import MagicMock
 
 import anyio
+import cloudpickle
+import loky.process_executor
 import networkx as nx
 import pytest
 
@@ -36,6 +44,7 @@ from pivot.engine.types import (
 )
 from pivot.engine.worker_pool import WorkerPool
 from pivot.executor import core as executor_core
+from pivot.executor import worker
 from pivot.storage import cache, lock
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
@@ -43,6 +52,8 @@ from pivot.types import FileHash, LockData, OnError, StageStatus, identity_key
 from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
+
     from pytest_mock import MockerFixture
 
     from pivot.registry import RegistryStageInfo
@@ -89,6 +100,310 @@ def _helper_cancel_other() -> str:
 async def _helper_pool(pool: WorkerPool) -> WorkerPool:
     """`Engine._ensure_worker_pool` for a test that hands the engine its own pool."""
     return pool
+
+
+_REFUSED_LOCK = threading.Lock()
+_HELD_LOCK = list[threading.Lock]()
+_FEEDER_ERROR = "Could not pickle the task to send it to the workers."
+_LOCK_REFUSAL = (
+    "Pivot cannot send '_REFUSED_LOCK' to the worker: it is a _thread.lock, which the worker "
+    "cannot import as the same object and which its own type cannot pickle. "
+    "Make it inside the stage's code."
+)
+
+
+@stage
+def _helper_refused_stage() -> str:
+    return str(_REFUSED_LOCK.locked())
+
+
+@stage
+def _helper_unrelated_pickle_failure() -> str:
+    return str(_HELD_LOCK[0].locked())
+
+
+@pytest.fixture
+def _helper_pickled_stages(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    monkeypatch.setenv("PIVOT_UNSAFE_FINGERPRINTING", "1")
+    monkeypatch.setitem(globals(), "_REFUSED_LOCK", threading.Lock())
+    monkeypatch.setitem(globals(), "_HELD_LOCK", [threading.Lock()])
+    module = sys.modules[__name__]
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        yield
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
+class _HelperOutputQueue(queue.Queue[types.OutputMessage | None]):
+    """An in-process output queue whose transport starts no manager."""
+
+    @override
+    def __reduce__(self) -> tuple[type[_HelperOutputQueue], tuple[()]]:
+        return type(self), ()
+
+
+class _HelperFeederFuture(concurrent.futures.Future[types.StageResult]):
+    cancel_scope: anyio.CancelScope | None = None
+
+    @override
+    def result(self, timeout: float | None = None) -> types.StageResult:
+        if self.cancel_scope is not None:
+            self.cancel_scope.cancel()
+        return super().result(timeout)
+
+
+@final
+class _HelperFeeder:
+    """Run loky's sending pickle, then complete a future as its feeder or worker would."""
+
+    def __init__(self) -> None:
+        self.calls = dict[str, executor_core.StageCall]()
+        self.failures = dict[str, tuple[type[Exception], str]]()
+        self.future_errors = dict[str, Exception]()
+        self.cancel_scope: anyio.CancelScope | None = None
+
+    def submit(
+        self,
+        fn: Callable[..., types.StageResult],
+        stage_name: str,
+        info: worker.WorkerStageInfo,
+        cache_dir: pathlib.Path,
+        output_queue: object,
+        *,
+        prestart_target: int,
+    ) -> concurrent.futures.Future[types.StageResult]:
+        assert type(fn) is executor_core.StageCall, "each stage needs its own submission callable"
+        self.calls[stage_name] = cast("executor_core.StageCall", fn)
+        item = loky.process_executor._CallItem(
+            len(self.calls), fn, (stage_name, info, cache_dir, output_queue), {}
+        )
+        future = _HelperFeederFuture()
+        future.cancel_scope = self.cancel_scope
+        try:
+            executor_core.Pickler(io.BytesIO()).dump(item)
+        except Exception as error:  # noqa: BLE001 - this is loky's feeder boundary
+            self.failures[stage_name] = type(error), str(error)
+            future.set_exception(
+                self.future_errors.get(stage_name, pickle.PicklingError(_FEEDER_ERROR))
+            )
+        else:
+            future.set_result(
+                types.StageResult(
+                    status=StageStatus.RAN,
+                    reason="worker completed",
+                    input_hash=None,
+                    output_lines=[],
+                )
+            )
+        return future
+
+
+def _helper_feeder_pool(feeder: _HelperFeeder) -> MagicMock:
+    pool = MagicMock(spec=WorkerPool)
+    pool.in_run = True
+    pool.remote_unreachable_event = None
+    pool.output_queue.return_value = _HelperOutputQueue()
+    pool.shutdown_event.return_value = threading.Event()
+    pool.submit.side_effect = feeder.submit
+    return pool
+
+
+def _helper_submission_pipeline(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, two_failures: bool = False
+) -> Pipeline:
+    (tmp_path / ".pivot").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    with Pipeline("submission", root=tmp_path) as pipeline:
+        refused = _helper_refused_stage()
+        _helper_cancel_second(refused)
+        _helper_cancel_other()
+        if two_failures:
+            _helper_unrelated_pickle_failure()
+    return pipeline
+
+
+async def _helper_orchestrate_submissions(
+    engine: Engine,
+    pool: WorkerPool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    *,
+    on_error: OnError,
+    max_workers: int,
+) -> tuple[dict[str, executor_core.ExecutionSummary], list[OutputEvent]]:
+    monkeypatch.setattr(engine, "_ensure_worker_pool", functools.partial(_helper_pool, pool))
+    # The real pool owner assigns this when it starts the pool.
+    engine._worker_pool = pool
+    results = await engine._orchestrate_execution(
+        stages=None,
+        force=True,
+        single_stage=False,
+        parallel=True,
+        max_workers=max_workers,
+        resource_capacity={},
+        no_commit=True,
+        on_error=on_error,
+        cache_dir=tmp_path / ".pivot" / "cache",
+    )
+    assert engine._output_send is not None, "the engine should own its output stream"
+    assert engine._output_recv is not None, "the engine should own its output receiver"
+    await engine._output_send.aclose()
+    return results, [event async for event in engine._output_recv]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_helper_pickled_stages")
+async def test_wrapper_refusals_do_not_cross_submissions(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pipeline = _helper_submission_pipeline(tmp_path, monkeypatch, two_failures=True)
+    feeder = _HelperFeeder()
+    pool = _helper_feeder_pool(feeder)
+    refused = "submission/_helper_refused_stage"
+    unrelated = "submission/_helper_unrelated_pickle_failure"
+    async with Engine(pipeline=pipeline) as engine:
+        with caplog.at_level(logging.DEBUG, logger=engine_mod.__name__):
+            results, events = await _helper_orchestrate_submissions(
+                engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
+            )
+
+    expected = {refused: _LOCK_REFUSAL, unrelated: _FEEDER_ERROR}
+    assert {name: results[name]["reason"] for name in expected} == expected, (
+        "only the matching failed submission should receive the refusal"
+    )
+    assert {
+        event["stage"]: event["reason"]
+        for event in events
+        if event["type"] == "stage_completed" and event["status"] == StageStatus.FAILED
+    } == expected, "completion events should retain each submission's own reason"
+    assert sorted(
+        record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
+    ) == sorted(
+        [
+            f"Stage {refused} failed: {_LOCK_REFUSAL}",
+            f"Stage {unrelated} failed: Unexpected PicklingError: {_FEEDER_ERROR}",
+        ]
+    ), "the one-line errors should select the refusal only for its own stage"
+    assert feeder.failures == {
+        refused: (exceptions.UnsendableValueError, _LOCK_REFUSAL),
+        unrelated: (TypeError, "cannot pickle '_thread.lock' object"),
+    }, "the real sending pickle should produce two different failures"
+    assert len({id(call) for call in feeder.calls.values()}) == len(feeder.calls), (
+        "each submission should own a distinct callable"
+    )
+    tracebacks = [record.exc_info for record in caplog.records if record.exc_info is not None]
+    assert [type(info[1]) for info in tracebacks] == [pickle.PicklingError] * 2, (
+        "verbose logging should retain loky's original exceptions"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_helper_pickled_stages")
+async def test_unrelated_errors_keep_their_original_reason(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pipeline = _helper_submission_pipeline(tmp_path, monkeypatch, two_failures=True)
+    feeder = _HelperFeeder()
+    refused = "submission/_helper_refused_stage"
+    unrelated = "submission/_helper_unrelated_pickle_failure"
+    feeder.future_errors[refused] = RuntimeError("worker body failed")
+    pool = _helper_feeder_pool(feeder)
+    async with Engine(pipeline=pipeline) as engine:
+        with caplog.at_level(logging.ERROR, logger=engine_mod.__name__):
+            results, _ = await _helper_orchestrate_submissions(
+                engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=3
+            )
+
+    assert {name: results[name]["reason"] for name in (refused, unrelated)} == {
+        refused: "worker body failed",
+        unrelated: _FEEDER_ERROR,
+    }, "neither a non-pickling error nor a pickle without a refusal should be replaced"
+    assert sorted(
+        record.getMessage() for record in caplog.records if record.levelno == logging.ERROR
+    ) == sorted(
+        [
+            f"Stage {refused} failed: Unexpected RuntimeError: worker body failed",
+            f"Stage {unrelated} failed: Unexpected PicklingError: {_FEEDER_ERROR}",
+        ]
+    ), "unrelated failures should keep their existing display text"
+    assert feeder.calls[refused].refusal == _LOCK_REFUSAL, (
+        "the non-pickling exception should win even beside a real recorded refusal"
+    )
+    assert feeder.calls[unrelated].refusal is None, "the ordinary pickle should record no refusal"
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_helper_pickled_stages")
+@pytest.mark.parametrize(
+    ("on_error", "other_status", "submitted"),
+    [
+        pytest.param(
+            OnError.KEEP_GOING,
+            StageStatus.RAN,
+            ["submission/_helper_refused_stage", "submission/_helper_cancel_other"],
+            id="keep-going",
+        ),
+        pytest.param(
+            OnError.FAIL, StageStatus.BLOCKED, ["submission/_helper_refused_stage"], id="fail-fast"
+        ),
+    ],
+)
+async def test_wrapper_refusal_keeps_other_stages_runnable(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_error: OnError,
+    other_status: StageStatus,
+    submitted: list[str],
+) -> None:
+    pipeline = _helper_submission_pipeline(tmp_path, monkeypatch)
+    feeder = _HelperFeeder()
+    pool = _helper_feeder_pool(feeder)
+    refused = "submission/_helper_refused_stage"
+    dependent = "submission/_helper_cancel_second"
+    other = "submission/_helper_cancel_other"
+    async with Engine(pipeline=pipeline) as engine:
+        results, events = await _helper_orchestrate_submissions(
+            engine, pool, monkeypatch, tmp_path, on_error=on_error, max_workers=1
+        )
+        assert results[refused] == executor_core.ExecutionSummary(
+            status=StageStatus.FAILED, reason=_LOCK_REFUSAL, input_hash=None
+        ), "the refused stage should use ordinary failed completion with its diagnostic"
+        assert results[dependent] == executor_core.ExecutionSummary(
+            status=StageStatus.BLOCKED, reason=f"upstream '{refused}' failed", input_hash=None
+        ), "a refused stage's dependent should remain blocked"
+        assert results[other]["status"] == other_status, "the run should honor its error mode"
+        assert list(feeder.calls) == submitted, "only scheduler-admitted stages should submit"
+        assert sorted(
+            event["stage"] for event in events if event["type"] == "stage_completed"
+        ) == sorted([refused, dependent, other]), "every stage should complete exactly once"
+        engine._scheduler.set_state(refused, StageExecutionState.READY)
+        assert engine._scheduler.can_start(refused), "failed submission should release its permits"
+        pool.release_consumers.assert_any_call(refused)
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_helper_pickled_stages")
+async def test_cancellation_wins_over_a_recorded_wrapper_refusal(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pipeline = _helper_submission_pipeline(tmp_path, monkeypatch)
+    feeder = _HelperFeeder()
+    pool = _helper_feeder_pool(feeder)
+    async with Engine(pipeline=pipeline) as engine:
+        with anyio.CancelScope() as scope:
+            feeder.cancel_scope = scope
+            await _helper_orchestrate_submissions(
+                engine, pool, monkeypatch, tmp_path, on_error=OnError.KEEP_GOING, max_workers=1
+            )
+        assert scope.cancelled_caught, "the pending cancellation should win at the failure boundary"
+        assert feeder.calls["submission/_helper_refused_stage"].refusal == _LOCK_REFUSAL, (
+            "the failure should have a real refusal before cancellation is checked"
+        )
+        assert [
+            record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR
+        ] == [], "deliberate cancellation should not log a stage failure"
 
 
 def _helper_watch_pipeline(
