@@ -58,6 +58,13 @@ class SourceRequest(NamedTuple):
     namespace: dict[str, Any] | None
 
 
+class ExactPositive(NamedTuple):
+    """A prepared exact-namespace code witness, reusable only within its authority revision."""
+
+    revision: source_types.Identity
+    witness: SourceWitness
+
+
 class SourceCheck(NamedTuple):
     """Weak runtime admission evidence; never owns a globals dictionary."""
 
@@ -65,6 +72,7 @@ class SourceCheck(NamedTuple):
     code: weakref.ReferenceType[types.CodeType] | None
     namespace_id: int | None
     token: str
+    exact: ExactPositive | None = None
 
 
 class SourceObservation(NamedTuple):
@@ -141,9 +149,10 @@ def _accepted(
     )
 
 
-def code_witness(state: source_types.Payload, request: SourceRequest) -> SourceWitness | None:
-    """The earliest run that recorded the request's code object with its actual globals, or None
-    when no run did."""
+def code_witness(
+    state: source_types.Payload, request: SourceRequest
+) -> tuple[SourceWitness | None, ExactPositive | None]:
+    """Select the earliest matching run and its optional exact-positive authority receipt."""
     filename = request.code.co_filename
     # `state.code_ids` is a superset of the code identities in `state.runs`: a miss matches no run.
     if id(request.code) in state.code_ids:
@@ -166,8 +175,21 @@ def code_witness(state: source_types.Payload, request: SourceRequest) -> SourceW
                     earliest = serial, run
         if earliest is not None:
             run = earliest[1]
-            return _accepted(state, run.loaded, run.owner, initial=run.initial)
-    return None
+            witness = _accepted(state, run.loaded, run.owner, initial=run.initial)
+            exact = (
+                ExactPositive(state.revision, witness)
+                if path == filename
+                and run.root is not None
+                and not run.initial
+                and run.namespace_id is not None
+                and request.namespace is not None
+                and run.namespace_id == id(request.namespace)
+                and witness.loaded.data is not None
+                and witness_valid(state, witness)
+                else None
+            )
+            return witness, exact
+    return None, None
 
 
 def class_witness(

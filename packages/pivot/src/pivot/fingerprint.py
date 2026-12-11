@@ -668,8 +668,13 @@ def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
 
 
 def _note_source(obj: object) -> "source_provenance.SourceObservation":
-    observation = loaded_source.observe_source(obj)
-    if (evidence := _active_evidence.get()) is not None:
+    evidence = _active_evidence.get()
+    observation = loaded_source.observe_source(
+        obj,
+        previous=None if evidence is None else evidence.checks.get(id(obj)),
+        revision=None if evidence is None else evidence.revision,
+    )
+    if evidence is not None:
         if observation.check is not None:
             _record_check(evidence, observation.check)
         if observation.witness is not None:
@@ -1989,8 +1994,7 @@ def _project(
         has_witness = node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
         )
-        if has_witness:
-            _note_source(node.obj)
+        observation = _note_source(node.obj) if has_witness else None
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
         if (evidence := _active_evidence.get()) is not None:
@@ -1999,8 +2003,8 @@ def _project(
             for rel_path, digest in node.sources.items():
                 _merge_source(active_sources, rel_path, digest)
         if recording:
-            if has_witness:
-                reads.append(((*path, "source"), _read_token(node.obj, "source")))
+            if observation is not None:
+                reads.append(((*path, "source"), observation.token))
             reads.extend(
                 ((*path, *steps), _read_token(owner, step)) for steps, owner, step in node.reads
             )

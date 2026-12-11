@@ -1098,7 +1098,7 @@ def getsource(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool 
     request = (
         _source_request(target, follow_wrapped=False) if _python_code(target) is not None else None
     )
-    witness, admission = _source_witness(target, request=request)
+    witness, admission, _exact = _source_witness(target, request=request)
     if witness is None:
         if admission is not None or (
             request is not None and _no_source_file(request, snapshot(), None)
@@ -2271,10 +2271,44 @@ def source_witness(
     return _source_witness(obj, request=request)[0]
 
 
-def observe_source(obj: object) -> source_provenance.SourceObservation:
-    """Read one source decision and its weak check without repeating source-free admission."""
-    witness, admission = _source_witness(obj)
+def observe_source(
+    obj: object,
+    *,
+    previous: source_provenance.SourceCheck | None = None,
+    revision: source_types.Identity | None = None,
+) -> source_provenance.SourceObservation:
+    """Read source evidence, reusing only an exact function's same-revision positive check."""
+    if (
+        type(obj) is types.FunctionType
+        and previous is not None
+        and previous.subject() is obj
+        and previous.code is not None
+        and previous.code() is obj.__code__
+        and previous.namespace_id == id(obj.__globals__)
+        and previous.exact is not None
+        and previous.exact.revision is revision
+        and source_revision() is revision
+    ):
+        return source_provenance.SourceObservation(previous.exact.witness, previous, previous.token)
+    request = (
+        source_provenance.SourceRequest(obj.__code__, obj.__globals__)
+        if type(obj) is types.FunctionType
+        else None
+    )
+    witness, admission, exact = _source_witness(obj, request=request)
     check = source_check(obj, witness, admission=admission)
+    if (
+        exact is not None
+        and request is not None
+        and check is not None
+        and check.code is not None
+        and check.code() is request.code
+        and check.namespace_id == id(request.namespace)
+        and type(obj) is types.FunctionType
+        and obj.__code__ is request.code
+        and obj.__globals__ is request.namespace
+    ):
+        check = check._replace(exact=exact)
     token = (
         check.token
         if check is not None
@@ -2285,28 +2319,34 @@ def observe_source(obj: object) -> source_provenance.SourceObservation:
 
 def _source_witness(
     obj: object, *, request: source_provenance.SourceRequest | None = None
-) -> tuple[source_provenance.SourceWitness | None, str | None]:
+) -> tuple[
+    source_provenance.SourceWitness | None, str | None, source_provenance.ExactPositive | None
+]:
     obj = _unbound(obj)
     if not issubclass(type(obj), (type, types.ModuleType)) and _python_code(obj) is None:
         seen = set[int]()
         while not issubclass(type(obj), (type, types.ModuleType)) and _python_code(obj) is None:
             if id(obj) in seen:
-                return None, None
+                return None, None, None
             seen.add(id(obj))
             obj = _unbound(inspect.getattr_static(obj, "__wrapped__", None))
             if obj is None:
-                return None, None
+                return None, None, None
     state = snapshot()
     if issubclass(type(obj), type):
-        return _class_source_witness(cast("type", obj), state), None
+        return _class_source_witness(cast("type", obj), state), None, None
     if source_provenance.is_real_module(obj):
         module_name = _DICT_GET(fingerprint.module_namespace(obj), "__name__")
         loaded = state.by_module.get(module_name) if type(module_name) is str else None
-        return (None if loaded is None else source_provenance.SourceWitness(loaded, None)), None
+        return (
+            None if loaded is None else source_provenance.SourceWitness(loaded, None),
+            None,
+            None,
+        )
     request = request if request is not None else _source_request(obj, follow_wrapped=False)
-    witness = source_provenance.code_witness(state, request)
+    witness, exact = source_provenance.code_witness(state, request)
     if witness is not None:
-        return witness, None
+        return witness, None, exact
     filename = request.code.co_filename
     raw_name = None if request.namespace is None else _DICT_GET(request.namespace, "__name__")
     name = raw_name if type(raw_name) is str else "<unknown>"
@@ -2330,7 +2370,7 @@ def _source_witness(
         )
     if module is not None:
         if _library_code(module, name, request.code):
-            return None, None
+            return None, None, None
         source_file = _module_file(module)
         if (
             source_file is not None
@@ -2343,13 +2383,13 @@ def _source_witness(
             return _source_witness(obj, request=request)
         current = state.by_module.get(name)
         if current is not None and current.digest is None:
-            return source_provenance.SourceWitness(current, None), None
+            return source_provenance.SourceWitness(current, None), None, None
     origin = None if request.namespace is None else _origin_from_namespace(request.namespace)
     if _no_source_file(request, state, modules, origin=origin):
         tag, value = _origin_token(origin)
         no_file = source_provenance.WitnessKind.NO_FILE
-        return None, f"N\x00{no_file}\x00{tag}\x00{'' if value is None else value}"
-    return source_provenance.unknown(filename, name), None
+        return None, f"N\x00{no_file}\x00{tag}\x00{'' if value is None else value}", None
+    return source_provenance.unknown(filename, name), None, None
 
 
 def _class_source_witness(
@@ -2498,7 +2538,9 @@ def checks_current(checks: Mapping[int, source_provenance.SourceCheck]) -> bool:
             type(obj) is not types.FunctionType or id(obj.__globals__) != check.namespace_id
         ):
             return False
-        witness, admission = _source_witness(obj)
+        if check.exact is not None and check.exact.revision is source_revision():
+            continue
+        witness, admission, _exact = _source_witness(obj)
         if (validation_token(obj, witness) if admission is None else admission) != check.token:
             return False
     return True
