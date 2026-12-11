@@ -197,12 +197,14 @@ def check_tracked(
     warning.
 
     Where the restore checks its files out one by one, linking no whole tree as it is, with no
-    COPY among the modes it checks them out with, it stats each object's owner execute bit
-    before it opens that object through its link (``cache.link_mode_collision``). A bit unlike
-    the one its record holds refuses at that file, even where the user cannot read it, and no
-    later object is opened. A file's restore first makes the directory that holds the path, and
-    a directory's restore stages the directory beside the path before it checks its first file
-    out. Where either cannot write there it fails first (``_write_failure``). The restore of a
+    COPY among the modes it checks them out with, it looks each object up again and stats its
+    owner execute bit before it opens that object through its link
+    (``cache.link_checkout_problem``). The first absence leaves the path absent, with no
+    warning. A bit unlike the one its record holds refuses at that file, even where the user
+    cannot read it. Neither opens that object or a later one. A file's restore first makes the
+    directory that holds the path; a directory's restore stages the directory beside the path
+    before it checks its first file out. Where either cannot write there it fails first
+    (``_write_failure``). The restore of a
     file whose directory exists refuses a collision before it creates the staged link there,
     its first write in that directory, so ``_check_linking`` checks the collision before that
     write. A whole tree linked as it is gives each file the bit of the tree's own file (a
@@ -279,10 +281,11 @@ def _linked_tree(
 def _check_linking(path: pathlib.Path, source: _Source, cache_dir: pathlib.Path) -> Check:
     """``check_tracked`` where the run's restore of missing tracked path ``path`` from
     ``source`` links each file by itself from ``cache_dir``, with no COPY among its checkout
-    modes and links allowed: it stats each object's owner execute bit before it opens it
-    through the link, and refuses at the first file whose bit is not the one its record holds
-    (``cache.link_mode_collision``). An ``OSError`` of a lookup, stat or open fails the restore,
-    with its warning, before any later file is read.
+    modes and links allowed: it looks each object up and stats its owner execute bit before it
+    opens it through the link (``cache.link_checkout_problem``). The first absence leaves the
+    path absent with no warning; the first file whose bit is not the one its record holds
+    refuses the restore. Neither opens that object or a later one. An ``OSError`` of a lookup,
+    stat or open fails the restore, with its warning, before any later file is read.
 
     A file's restore makes the directory that holds the path before it checks its object out;
     a directory's restore stages the directory beside the path before it checks its first
@@ -303,12 +306,14 @@ def _check_linking(path: pathlib.Path, source: _Source, cache_dir: pathlib.Path)
         if failed is not None:
             return failed
     try:
-        collision = cache.link_mode_collision(path, source.hash, source.members, cache_dir)
+        problem = cache.link_checkout_problem(path, source.hash, source.members, cache_dir)
     except OSError as e:
         _warn_failed(path, e)
         return Check(Outcome.FAILED, set())
-    if collision is not None:
-        raise collision
+    if isinstance(problem, str):
+        return Check(Outcome.ABSENT, set())
+    if problem is not None:
+        raise problem
     if at_path:
         failed = _write_failure(path)
         if failed is not None:

@@ -5,6 +5,7 @@ outside leave-out mode still stops as in 0.10.4."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 import stat
@@ -21,9 +22,13 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
     import click.testing
+    from pytest_mock import MockerFixture
+
+    from pivot import types
+    from pivot.storage import listing
 
 
 @pytest.fixture
@@ -487,6 +492,123 @@ def test_a_link_only_restore_refuses_an_unreadable_object_before_opening_it(
     assert str(dry_run_error.value) == str(run_error.value)
     assert dry_run_warnings == []
     assert run_warnings == []
+    assert not os.path.lexists(data_path)
+
+
+def _helper_remove_after_availability(
+    lookup: Callable[..., list[str]],
+    cache_object: pathlib.Path,
+    output_hash: types.HashInfo,
+    members: listing.DirListing | None,
+    cache_dir: pathlib.Path,
+    *,
+    readable: bool = False,
+) -> list[str]:
+    """Remove an object after the real availability pass finds every object."""
+    missing = lookup(output_hash, members, cache_dir, readable=readable)
+    assert missing == []
+    assert not readable
+    cache_object.unlink()
+    return missing
+
+
+def test_a_link_only_restore_loses_its_file_object_between_the_predictions_passes(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    mocker: MockerFixture,
+) -> None:
+    """An object lost after availability leaves the file absent, as in the run, without warning."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
+    data_path = pipeline_dir / "cached.sh"
+    data_path.write_text("#!/bin/sh\necho cached\n")
+    data_path.chmod(0o755)
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    record = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert record is not None
+    cache_dir = pipeline_dir / ".pivot" / "cache" / "files"
+    cache_object = cache.get_cache_path(cache_dir, record["hash"])
+    mocker.patch.object(
+        cache,
+        "missing_linked_objects",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_remove_after_availability, cache.missing_linked_objects, cache_object
+        ),
+    )
+
+    with _caught_warnings(caplog) as dry_run_warnings:
+        found = executor_core.find_missing_tracked_files(pipeline_dir, checkout_missing=True)
+    with _caught_warnings(caplog) as run_warnings:
+        missing = executor_core.verify_tracked_files(
+            pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
+        )
+
+    expected = ownership.MissingTracked(paths=[str(data_path)], checkout_attempted=True)
+    assert found == executor_core.MissingTrackedFiles(missing=expected, restorable={}, restored={})
+    assert missing == expected
+    assert dry_run_warnings == []
+    assert run_warnings == []
+    assert not cache_object.exists()
+    assert not os.path.lexists(data_path)
+
+
+def test_a_link_only_restore_loses_its_first_member_before_a_later_collision(
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    mocker: MockerFixture,
+) -> None:
+    """The first member's absence wins over a later collision, as in the run, without warning."""
+    (pipeline_dir / ".pivot" / "config.yaml").write_text("cache:\n  checkout_mode: [hardlink]\n")
+    data_path = pipeline_dir / "tools"
+    data_path.mkdir()
+    for name in ("a.sh", "b.sh"):
+        script = data_path / name
+        script.write_text(f"#!/bin/sh\necho {name}\n")
+        script.chmod(0o755)
+    helpers.track_then_remove(runner, pipeline_dir, data_path.name)
+    record = track.read_pvt_file(track.get_pvt_path(data_path))
+    assert record is not None
+    cache_dir = pipeline_dir / ".pivot" / "cache" / "files"
+    members = track.tracked_members(data_path, record, cache_dir)
+    assert [entry["relpath"] for entry in members["files"]] == ["a.sh", "b.sh"]
+    assert all(entry["isexec"] for entry in members["files"])
+    first_object, later_object = (
+        cache.get_cache_path(cache_dir, entry["hash"]) for entry in members["files"]
+    )
+    mocker.patch.object(
+        cache,
+        "missing_linked_objects",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_remove_after_availability, cache.missing_linked_objects, first_object
+        ),
+    )
+    mode = stat.S_IMODE(later_object.stat().st_mode)
+
+    later_object.chmod(0o444)
+    try:
+        with _caught_warnings(caplog) as dry_run_warnings:
+            try:
+                found = executor_core.find_missing_tracked_files(
+                    pipeline_dir, checkout_missing=True
+                )
+            except exceptions.CacheModeCollisionError as error:
+                found = error
+        with _caught_warnings(caplog) as run_warnings:
+            missing = executor_core.verify_tracked_files(
+                pipeline_dir, checkout_missing=True, tolerate_missing=True, outputs={}
+            )
+    finally:
+        later_object.chmod(mode)
+
+    expected = ownership.MissingTracked(paths=[str(data_path)], checkout_attempted=True)
+    assert found == executor_core.MissingTrackedFiles(missing=expected, restorable={}, restored={})
+    assert missing == expected
+    assert dry_run_warnings == []
+    assert run_warnings == []
+    assert not first_object.exists()
     assert not os.path.lexists(data_path)
 
 
