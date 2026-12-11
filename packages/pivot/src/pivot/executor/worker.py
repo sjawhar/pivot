@@ -647,9 +647,9 @@ class _ExitLock(Protocol):
     """The semaphore loky's executor gives each worker it starts, already acquired, as the
     process object's ``_worker_exit_lock``; the worker holds the same semaphore
     (``ProcessPoolExecutor._adjust_process_count`` in loky's ``process_executor.py``). loky
-    releases it once it has taken the worker out of its table of workers, and the worker's own
-    clean exit waits for that release: a worker that exits while the table still lists it makes
-    loky's manager thread take the pool for broken and SIGKILL every worker it lists. In
+    releases it when accepting a clean worker exit or shutting down the executor. Pivot
+    releases it only after detaching the worker: an unannounced exit while loky still lists it
+    would make loky SIGKILL the other workers and cut off their cleanup. In
     ``tests/integration/test_watch_stop_signals.py``,
     ``test_plain_watch_group_sigterm_preserves_running_stage_cleanup_with_an_idle_worker`` fails
     when a loky release breaks that."""
@@ -827,10 +827,10 @@ def permit_exit(process: BaseProcess) -> None:
 
 
 def _exit_permitted(*, keep: bool) -> bool:
-    """Whether this worker may exit on its own: Pivot has taken it out of loky's executor and
-    released its semaphore (``permit_exit``), Pivot's process died, or this process holds no
-    semaphore (``unwind_when_stopped``). While the executor lists the worker, its exit would
-    make loky take the pool for broken and SIGKILL the other workers, cutting their cleanup off.
+    """Whether the executor has authorized this worker's exit by releasing its semaphore
+    (``permit_exit`` for Pivot's stop), Pivot's process died, or this process holds no semaphore
+    (``unwind_when_stopped``). An unannounced exit before authorization would make loky take
+    the pool for broken and SIGKILL the other workers, cutting their cleanup off.
 
     With ``keep``, a True answer keeps the semaphore: pass it only right before exiting. Without
     it the check gives the semaphore back, so a later check answers the same."""

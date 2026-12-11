@@ -366,9 +366,10 @@ class WorkerPool:
 
         The workers are first taken out of loky's executor. Its manager thread takes a worker
         that exits without being asked to for a broken pool and SIGKILLs every worker the
-        executor still lists, so the first worker to exit would cut the others' cleanup off. A
-        worker exits on its own only once it is out (``worker.permit_exit``), so a SIGTERM that
-        reached the workers first, sent to Pivot's whole process group, cannot do that either.
+        executor still lists, so the first worker to exit would cut the others' cleanup off.
+        Before its grace expires, a worker whose coordinator still lives waits for permission
+        to exit (``worker.permit_exit``), so a group SIGTERM cannot end its cleanup early merely
+        because an idle sibling received the signal first.
         """
         self._accepting = False
         self._in_run = False

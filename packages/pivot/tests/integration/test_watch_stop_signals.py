@@ -137,6 +137,42 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     slow()
 """
 
+# Two running stages unwind on interruption; only slow spends time on cleanup.
+_QUICK_UNWIND_PIPELINE = """\
+import pathlib
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def quick() -> str:
+    try:
+        pathlib.Path({quick_started!r}).write_text("started")
+        time.sleep(600)
+    except KeyboardInterrupt:
+        raise
+    return "quick"
+
+
+@stage
+def slow() -> str:
+    try:
+        pathlib.Path({slow_started!r}).write_text("started")
+        time.sleep(600)
+    except KeyboardInterrupt:
+        pathlib.Path({cleanup_started!r}).write_text("cleanup started")
+        time.sleep(1)
+        pathlib.Path({cleanup_complete!r}).write_text("cleanup complete")
+        raise
+    return "slow"
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    quick()
+    slow()
+"""
+
 
 @pytest.fixture
 def private_tmp() -> Generator[pathlib.Path]:
@@ -562,10 +598,16 @@ def test_plain_watch_group_sigterm_preserves_running_stage_cleanup_with_an_idle_
         _helper_wait_until(
             proc, tmp_path, "test/fast completed", (project / "data" / "test" / "fast.txt").exists
         )
+        signalled = time.monotonic()
         os.killpg(proc.pid, signal.SIGTERM)
         exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        took = time.monotonic() - signalled
         _helper_assert_stopped_cleanly(
             proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert took < worker.TERMINATION_GRACE_S, (
+            "the stop waited for the workers' grace instead of the coordinator's release "
+            + f"({took:.1f} s after {stops})\n{_helper_logs(tmp_path)}"
         )
         assert cleanup_started.exists(), (
             f"the running stage did not start its cleanup after {stops}\n{_helper_logs(tmp_path)}"
@@ -578,6 +620,58 @@ def test_plain_watch_group_sigterm_preserves_running_stage_cleanup_with_an_idle_
         )
         locks = sorted(str(path) for path in (project / ".pivot").rglob("slow.lock"))
         assert not locks, f"the interrupted stage's lock {locks} was committed after {stops}"
+    finally:
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_group_sigterm_preserves_cleanup_beside_a_stage_that_unwinds_at_once(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """A group SIGTERM lets a stage finish cleanup beside a stage that unwinds at once.
+    Pausing only the coordinator models it waiting for CPU, not different stop semantics.
+    Neither interrupted stage commits its output or lock, and watch stops cleanly."""
+    project = tmp_path / "project"
+    quick_started = tmp_path / "quick-started"
+    slow_started = tmp_path / "slow-started"
+    cleanup_started = tmp_path / "cleanup-started"
+    cleanup_complete = tmp_path / "cleanup-complete"
+    _helper_create_project(
+        project,
+        _QUICK_UNWIND_PIPELINE.format(
+            quick_started=str(quick_started),
+            slow_started=str(slow_started),
+            cleanup_started=str(cleanup_started),
+            cleanup_complete=str(cleanup_complete),
+        ),
+    )
+    (project / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 2\n")
+    stops = "SIGTERM to the process group with test/quick and test/slow running"
+    proc = _helper_start_watch(project, tmp_path, private_tmp)
+    try:
+        _helper_wait_until_ready(proc, tmp_path, slow_started, private_tmp)
+        _helper_wait_until(proc, tmp_path, "test/quick started", quick_started.exists)
+        try:
+            os.kill(proc.pid, signal.SIGSTOP)
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(0.25)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(proc.pid, signal.SIGCONT)
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert cleanup_complete.exists(), (
+            f"the running stage did not finish its cleanup after {stops}\n{_helper_logs(tmp_path)}"
+        )
+        for name in ("quick", "slow"):
+            assert not (project / "data" / "test" / f"{name}.txt").exists(), (
+                f"the interrupted stage test/{name}'s output was committed after {stops}"
+            )
+            locks = sorted(str(path) for path in (project / ".pivot").rglob(f"{name}.lock"))
+            assert not locks, (
+                f"the interrupted stage test/{name}'s lock {locks} was committed after {stops}"
+            )
     finally:
         _helper_kill_session(proc)
 

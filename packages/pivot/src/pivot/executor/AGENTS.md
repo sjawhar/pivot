@@ -132,8 +132,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - Stop a worker with `worker.terminate`, which sends SIGTERM to its main thread (tgkill), not
   with `os.kill`: the kernel can give a process signal to another thread, such as a NumPy
   OpenBLAS thread, and the stage then never stops. Call `worker.permit_exit` first, and only
-  once the worker is out of the executor's `_processes`: a worker exits on its own only after
-  that release, so its exit never makes loky SIGKILL the workers it still lists.
+  once the worker is out of the executor's `_processes`: before its grace expires, a worker
+  whose coordinator still lives waits for that release before exiting. The grace watchdog
+  remains unconditional, including when the coordinator never detaches the worker.
 - Ask loky for an executor only through `core.py` (`create_executor`, `create_fresh_executor`),
   and replace a pool's executor only through `WorkerPool._replace_executor`, which stops the held
   executor first. loky 3.7 keeps one reusable executor per thread, and a watch reload restarts
@@ -150,9 +151,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count),
   and so do `WorkerPool._stop_workers` (`_processes`, `_processes_management_lock`) and the
   worker's stop (`worker._ExitLock`): each worker process's `_worker_exit_lock`, the semaphore
-  `ProcessPoolExecutor._adjust_process_count` gives it acquired, which the worker inherits and
-  loky releases only for a worker it has dropped from `_processes` (`process_result_item`,
-  `shutdown_workers`). Check them against a new loky release before widening
+  `ProcessPoolExecutor._adjust_process_count` gives it acquired, which the worker inherits.
+  Loky releases it when accepting a clean worker exit (`process_result_item`) or shutting down
+  the executor (`shutdown_workers`). Check these against a new loky release before widening
   `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`: read those functions in its
   `process_executor.py` and run `packages/pivot/tests/integration/test_watch_stop_signals.py`.
   Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.

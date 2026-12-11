@@ -185,9 +185,10 @@ out of the executor's `_processes` first, for the reason above, then releases ea
 `_worker_exit_lock` (`worker.permit_exit`), which lets it exit, and sends its main thread SIGTERM
 (`worker.terminate`), waits up to the same grace, and SIGKILLs any worker left with its
 descendants (by pid: loky's process object has no `kill()`). The release is loky's own clean-exit
-handshake: `_adjust_process_count` gives each worker that semaphore acquired, and loky releases
-it only for a worker it has dropped from `_processes`; an upgrade must recheck it
-(`executor/AGENTS.md`). Once `_processes` is cleared,
+handshake: `_adjust_process_count` gives each worker that semaphore acquired. Loky releases it
+when accepting a worker's clean exit or shutting down its executor; Pivot's stop releases it
+only after detaching the worker. An upgrade must recheck this handshake (`executor/AGENTS.md`).
+Once `_processes` is cleared,
 only `executor.shutdown` wakes loky's manager thread, so `hard_cancel` calls it in a `finally`: a
 coordinator whose manager thread is left waiting never exits. Start any new long-lived child
 process with one of these initializers.
