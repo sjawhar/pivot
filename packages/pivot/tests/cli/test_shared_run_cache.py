@@ -67,7 +67,7 @@ if TYPE_CHECKING:
 # The project's chain, in the order it runs; each stage reads the output of the one before
 _CHAIN = ("p/first", "p/second", "p/third")
 # What `pivot repro --jsonl` reports for a stage restored from a remote row
-_REMOTE_HIT = ("cached", "unchanged (remote run cache)")
+_REMOTE_HIT = ("cached", "remote run cache")
 # The prefix of the remote in every bucket these tests make (`<bucket>/cache`)
 _PREFIX = "cache/"
 
@@ -619,7 +619,6 @@ def _local_rows_for_moved_map(
             assert entry is not None, stage
             new_db.apply_deferred_writes(
                 stage,
-                [],
                 types.DeferredWrites(
                     run_cache_input_hash=input_hash,
                     run_cache_entry=entry,
@@ -658,8 +657,8 @@ def _remote_rows_for_moved_map(
 @pytest.mark.parametrize(
     ("arrange", "restore_reason"),
     [
-        pytest.param(_local_rows_for_moved_map, "unchanged (run cache)", id="local"),
-        pytest.param(_remote_rows_for_moved_map, "unchanged (remote run cache)", id="remote"),
+        pytest.param(_local_rows_for_moved_map, "local run cache", id="local"),
+        pytest.param(_remote_rows_for_moved_map, "remote run cache", id="remote"),
     ],
 )
 @pytest.mark.parametrize(
@@ -870,7 +869,7 @@ def test_a_local_restore_from_a_remote_row_keeps_its_run_id(
 
     back = _repro(made.b, made, bucket.remote)
 
-    assert _outcomes(back.stdout) == dict.fromkeys(_CHAIN, ("cached", "unchanged (run cache)"))
+    assert _outcomes(back.stdout) == dict.fromkeys(_CHAIN, ("cached", "local run cache"))
     assert _ran(made.log) == ran_before, "no stage function ran"
     current = _rows(made.b)
     assert {name: current[name] for name in expected if name in current} == expected
@@ -891,10 +890,10 @@ def test_a_local_restore_from_a_local_row_is_as_today(tmp_path: pathlib.Path) ->
     back = helpers.run_pivot(root, home, "repro", "--jsonl")
 
     helpers.ok(back)
-    assert _outcomes(back.stdout) == dict.fromkeys(_CHAIN, ("cached", "unchanged (run cache)"))
+    assert _outcomes(back.stdout) == dict.fromkeys(_CHAIN, ("cached", "local run cache"))
     assert _ran(log) == ran_before, "no stage function ran"
     (restoring,) = [
-        run for run in _runs(root) if run["stages"]["p/first"]["reason"] == "unchanged (run cache)"
+        run for run in _runs(root) if run["stages"]["p/first"]["reason"] == "local run cache"
     ]
     current = _rows(root)
     for stage in _CHAIN:
@@ -1891,11 +1890,11 @@ def _observed(outcome: tuple[object, object]) -> object:
     """What `pivot repro --remote-run-cache --jsonl` did with a stage, by its status and reason;
     the outcome itself when it is none of them."""
     match outcome:
-        case ("cached", "unchanged (remote run cache)"):
+        case ("cached", "remote run cache"):
             return _REMOTE_ROW
-        case ("cached", "unchanged (run cache)"):
+        case ("cached", "local run cache"):
             return _LOCAL_ROW
-        case ("cached", "unchanged" | "unchanged (generation)"):
+        case ("cached", "unchanged" | "restore outputs from cache"):
             return _LOCK
         case ("ran", _):
             return _RUNS
@@ -2036,9 +2035,9 @@ def test_status_and_repro_agree_on_every_walk_row(
 ) -> None:
     """Table C's preamble: in each row's project, `pivot status --remote-run-cache --json`, then
     `pivot repro --remote-run-cache --jsonl`. A stage the status calls ``cached`` with ``source:
-    remote`` is one the run restores as ``unchanged (remote run cache)``; ``cached`` with
-    ``source: local`` and reason ``local run cache``, one it restores as ``unchanged (run
-    cache)``; ``cached`` with ``source: local`` and another reason, one its lock skips; and a
+    remote`` is one the run restores as ``remote run cache``; ``cached`` with
+    ``source: local`` and reason ``local run cache``, one it restores from a local row;
+    ``cached`` with ``source: local`` and another reason, one its lock skips; and a
     ``stale`` stage, one that runs. Each row's project gives the stated outcome for each stage,
     and status and run agree on each."""
     bucket = _s3_bucket(moto_services["s3"])
@@ -2098,7 +2097,13 @@ def test_reporting_predicts_a_remote_hit_for_corrupt_file_bytes_then_repro_names
     )
     helpers.ok(dry_run)
     assert json.loads(dry_run.stdout)["stages"] == {
-        stage: {"would_run": False, "source": "remote", "reason": "remote run cache"}
+        stage: {
+            "would_run": False,
+            "reason": "remote run cache",
+            "outcome": "run_cache",
+            "run_key": helpers.lock_run_key(made.a, stage),
+            "source": "remote",
+        }
         for stage in _CHAIN
     }
     assert requests.call_count > 0, "the HTTP recorder must see the run-cache row reads"
@@ -2206,11 +2211,17 @@ def test_reporting_warns_of_no_listing_file_a_local_row_restore_of_its_producer_
     assert {str(row["name"]): _predicted(row) for row in status} == expected, reports[0].stdout
     assert {str(row["name"]): _predicted(row) for row in explained} == expected, reports[1].stdout
     assert dry_run == {
-        "p/plan": {"would_run": False, "reason": "local run cache", "source": "local"},
-        **dict.fromkeys(
-            ("p/pick", "p/cut@a", "p/cut@b"),
-            {"would_run": False, "reason": "unchanged", "source": "local"},
-        ),
+        "p/plan": {
+            "would_run": False,
+            "reason": "local run cache",
+            "outcome": "run_cache",
+            "run_key": helpers.lock_run_key(made.a, "p/plan"),
+            "source": "local",
+        },
+        **{
+            name: {**helpers.unchanged_row(helpers.lock_run_key(made.a, name)), "source": "local"}
+            for name in ("p/pick", "p/cut@a", "p/cut@b")
+        },
     }, reports[2].stdout
     observed = {stage: _observed(outcome) for stage, outcome in _outcomes(ran.stdout).items()}
     assert observed == expected, ran.stdout
@@ -2331,7 +2342,7 @@ def test_pull_of_a_stage_with_no_lock_fetches_its_row_and_objects(
 
     restored = _repro(made.b, made, bucket.remote, "p/first")
 
-    assert _outcomes(restored.stdout) == {"p/first": ("cached", "unchanged (run cache)")}
+    assert _outcomes(restored.stdout) == {"p/first": ("cached", "local run cache")}
     assert _ran(made.log) == list(_CHAIN), "no stage function ran in clone B"
     assert _outputs(made.b) == {"p/first": _outputs(made.a)["p/first"]}
 
@@ -2572,7 +2583,7 @@ def test_untargeted_pull_files_the_rows_of_every_stage_without_a_lock(
 
     restored = _repro(made.b, made, bucket.remote)
 
-    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, ("cached", "unchanged (run cache)"))
+    assert _outcomes(restored.stdout) == dict.fromkeys(_CHAIN, ("cached", "local run cache"))
     assert _ran(made.log) == list(_CHAIN), "no stage function ran in clone B"
 
 

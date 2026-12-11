@@ -216,7 +216,6 @@ class _HelperFeeder:
 def _helper_feeder_pool(feeder: _HelperFeeder) -> MagicMock:
     pool = MagicMock(spec=WorkerPool)
     pool.in_run = True
-    pool.remote_unreachable_event = None
     pool.output_queue.return_value = _HelperOutputQueue()
     pool.shutdown_event.return_value = threading.Event()
     pool.submit.side_effect = feeder.submit
@@ -382,7 +381,17 @@ async def test_wrapper_refusal_keeps_other_stages_runnable(
             engine, pool, monkeypatch, tmp_path, on_error=on_error, max_workers=1
         )
         assert results[refused] == executor_core.ExecutionSummary(
-            status=StageStatus.FAILED, reason=_LOCK_REFUSAL, input_hash=None
+            status=StageStatus.FAILED,
+            reason=_LOCK_REFUSAL,
+            input_hash=None,
+            outcome="run",
+            run_key=run_history.stage_run_key(
+                skip.strip_rerun_marks(pipeline.ensure_fingerprint(refused)),
+                {},
+                [],
+                {},
+                pipeline.get_stage(refused)["outs"],
+            ),
         ), "the refused stage should use ordinary failed completion with its diagnostic"
         assert results[dependent] == executor_core.ExecutionSummary(
             status=StageStatus.BLOCKED, reason=f"upstream '{refused}' failed", input_hash=None
@@ -2597,6 +2606,7 @@ def _helper_write_free(tmp_path: pathlib.Path, key: str) -> bool:
     on it is held. It opens the lock file ``artifact_lock.LocalFlockLockService`` uses for the
     key, and closing it gives back what it took."""
     path = tmp_path / ".pivot" / "locks" / hashlib.sha256(key.encode()).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3403,7 +3413,7 @@ async def test_fail_fast_cancels_a_stage_whose_settle_returns_run_after_a_failur
         _HELPER_OTHER: (StageStatus.CANCELLED, "cancelled"),
     }
     assert collections.Counter(stage for stage, _ in events.completed()) == collections.Counter(
-        results
+        results.keys()
     )
     assert (pool.starts, pool.submitted) == (0, [])
     assert _helper_write_free(tmp_path, other_key), "other's artifact lock stayed held"

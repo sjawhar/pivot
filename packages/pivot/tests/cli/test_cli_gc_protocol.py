@@ -701,7 +701,6 @@ def test_pivot_gc_keeps_an_object_a_run_cache_row_written_before_its_lock_names(
             )
             db.apply_deferred_writes(
                 "late/stage",
-                [],
                 types.DeferredWrites(
                     run_cache_input_hash="0123456789abcdef",
                     run_cache_entry=run_history.RunCacheEntry(

@@ -1316,7 +1316,7 @@ def test_stage_decisions_names_a_missing_dependency_cannot_run(tmp_path: pathlib
         [_helper_decision_read],
         path=root,
         names={"_helper_decision_read": "read"},
-        args={"read": {"raw": "pipeline.input('absent.txt')"}},
+        args={"read": {"raw": "pipeline.input('data/raw/absent.txt', path='data/raw/absent.txt')"}},
     )
     with api.project_scope(root):
         (row,) = _decisions(_load_decision_pipeline(root))

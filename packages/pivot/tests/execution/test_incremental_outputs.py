@@ -10,6 +10,7 @@ import yaml
 from pivot import loaders, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock
+from tests import helpers
 
 
 def _incremental_tag() -> types.ArtifactTag:
@@ -116,7 +117,6 @@ def _worker_info(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
 
@@ -139,7 +139,9 @@ def test_incremental_first_run_injects_loader_empty_and_forced_run_restores_prev
     assert loaders.JSON[dict[str, int]]().load(_output_path(tmp_path, "cache")) == {"count": 1}
 
     second_info = _worker_info(_increment, tmp_path, output, force=True)
-    second = worker.execute_stage("incremental/cache", second_info, worker_env, output_queue)
+    second, _ = helpers.settle_and_execute(
+        "incremental/cache", second_info, worker_env, output_queue
+    )
 
     assert second["status"] is types.StageStatus.RAN
     assert loaders.JSON[dict[str, int]]().load(_output_path(tmp_path, "cache")) == {"count": 2}
@@ -156,11 +158,11 @@ def test_unchanged_incremental_stage_is_cached_and_restores_missing_workspace_ou
     info = _worker_info(_counting_increment, tmp_path, output)
 
     first = worker.execute_stage("incremental/cached", info, worker_env, output_queue)
-    second = worker.execute_stage("incremental/cached", info, worker_env, output_queue)
+    second, _ = helpers.settle_and_execute("incremental/cached", info, worker_env, output_queue)
 
     output_path = _output_path(tmp_path, "cached")
     output_path.unlink()
-    restored = worker.execute_stage("incremental/cached", info, worker_env, output_queue)
+    restored, _ = helpers.settle_and_execute("incremental/cached", info, worker_env, output_queue)
 
     assert first["status"] is types.StageStatus.RAN
     assert second["status"] is types.StageStatus.CACHED
@@ -198,13 +200,11 @@ def test_incremental_stage_never_restores_an_older_run_cache_entry(
         is types.StageStatus.RAN
     )
     input_path.write_text("two")
-    assert (
-        worker.execute_stage("incremental/history", info, worker_env, output_queue)["status"]
-        is types.StageStatus.RAN
-    )
+    second, _ = helpers.settle_and_execute("incremental/history", info, worker_env, output_queue)
+    assert second["status"] is types.StageStatus.RAN
     input_path.write_text("one")
 
-    third = worker.execute_stage("incremental/history", info, worker_env, output_queue)
+    third, _ = helpers.settle_and_execute("incremental/history", info, worker_env, output_queue)
 
     assert third["status"] is types.StageStatus.RAN
     assert loaders.JSON[dict[str, int]]().load(_output_path(tmp_path, "history")) == {"count": 3}
@@ -228,7 +228,7 @@ def test_incremental_missing_cache_reports_recovery_steps(
     cache.remove_output(cache.get_cache_path(worker_env, output_hash["hash"]))
     _output_path(tmp_path, "missing").unlink()
 
-    result = worker.execute_stage(
+    result, _ = helpers.settle_and_execute(
         "incremental/missing",
         _worker_info(_increment, tmp_path, output, force=True),
         worker_env,
@@ -392,8 +392,8 @@ def test_an_incremental_stage_with_a_lock_without_bits_runs_from_its_previous_ou
     )
     info = _worker_info(_increment, tmp_path, output)
 
-    first = worker.execute_stage("incremental/carried", info, worker_env, output_queue)
-    second = worker.execute_stage("incremental/carried", info, worker_env, output_queue)
+    first, _ = helpers.settle_and_execute("incremental/carried", info, worker_env, output_queue)
+    second, _ = helpers.settle_and_execute("incremental/carried", info, worker_env, output_queue)
 
     assert (first["status"], first["reason"]) == (
         types.StageStatus.RAN,

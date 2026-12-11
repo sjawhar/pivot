@@ -1353,7 +1353,7 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_gives_the_file_its_bit(
     run_out = ran.stdout + ran.stderr
     assert dry_run.returncode == 0, dry_out
     assert json.loads(dry_run.stdout) == {
-        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+        "stages": {"t/run": helpers.run_row(case.root, "t/run")}
     }, dry_out
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out
@@ -1381,7 +1381,7 @@ def test_a_leave_out_dry_run_predicts_the_restore_that_links_the_whole_tree(
     run_out = ran.stdout + ran.stderr
     assert dry_run.returncode == 0, dry_out
     assert json.loads(dry_run.stdout) == {
-        "stages": {"t/run": {"would_run": True, "reason": "No previous run"}}
+        "stages": {"t/run": helpers.run_row(case.root, "t/run")}
     }, dry_out
     assert ran.returncode == 0, run_out
     assert helpers.stage_statuses(ran.stdout) == {"t/run": "ran"}, run_out

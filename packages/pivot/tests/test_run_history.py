@@ -633,7 +633,6 @@ def _seed_run_cache(
     """Write a run cache entry through the coordinator's deferred-write path."""
     db.apply_deferred_writes(
         stage_name,
-        [],
         DeferredWrites(run_cache_input_hash=input_hash, run_cache_entry=entry),
     )
 
@@ -836,7 +835,7 @@ def remote_row_project(set_project_root: pathlib.Path) -> _RemoteRowProject:
                     _REMOTE_STAGE: run_history.StageRunRecord(
                         input_hash=_REMOTE_KEY,
                         status=StageStatus.CACHED,
-                        reason="unchanged (remote run cache)",
+                        reason="remote run cache",
                         duration_ms=0,
                     )
                 },

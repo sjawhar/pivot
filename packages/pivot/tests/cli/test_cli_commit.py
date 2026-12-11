@@ -1216,7 +1216,7 @@ def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathli
     (raw / "revisited.txt").write_text("revisited")
     output = root / "data" / "demo" / "edited.txt"
     output.unlink()  # the output links to a read-only cache object
-    output.write_text("EDITED")
+    output.write_text("HAND EDITED")
     (raw / "changed.txt").write_text("changed again")
 
 
@@ -1255,7 +1255,7 @@ def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_no
         assert f"Committed {len(committed)} stage(s):" in result.output
         assert {stage for stage in outcomes if f"  {stage}\n" in result.output} == committed
         assert {name: _helper_lock_bytes(root, name) for name in left} == locks_before
-        assert (root / "data" / "demo" / "edited.txt").read_text() == "EDITED"
+        assert (root / "data" / "demo" / "edited.txt").read_text() == "HAND EDITED"
         with state.StateDB(root / ".pivot", readonly=True) as db:
             assert db.get_no_commit_record("demo/recorded") is None
 

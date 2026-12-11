@@ -1694,7 +1694,6 @@ def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entr
     with state.StateDB(state_dir) as state_db:
         state_db.apply_deferred_writes(
             stage.name,
-            [],
             DeferredWrites(
                 run_cache_input_hash=run_history.local_run_cache_key(run_key), run_cache_entry=entry
             ),

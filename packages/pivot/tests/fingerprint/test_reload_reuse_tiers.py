@@ -231,20 +231,6 @@ _REUSE_FINGERPRINTS = (
 
 
 @pytest.mark.parametrize(("current", "reusable"), _REUSE_FINGERPRINTS)
-def test_the_generation_tier_never_reuses_an_identical_native_unreadable_fingerprint(
-    tmp_path: pathlib.Path, current: dict[str, str], reusable: bool
-) -> None:
-    """The lock already holds the same marked manifest, and every generation and input is
-    unchanged: only the mark itself can refuse reuse."""
-    (tmp_path / ".pivot" / "cache" / "files").mkdir(parents=True)
-    with state.StateDB(tmp_path / ".pivot") as database:
-        case = helpers.GenerationCase(tmp_path, database)
-        case.lock_data["code_manifest"] = dict(current)
-
-        assert case.can_skip(fingerprint=dict(current)) is reusable
-
-
-@pytest.mark.parametrize(("current", "reusable"), _REUSE_FINGERPRINTS)
 def test_the_lock_tier_never_reuses_an_identical_native_unreadable_fingerprint(
     current: dict[str, str], reusable: bool
 ) -> None:
@@ -254,9 +240,8 @@ def test_the_lock_tier_never_reuses_an_identical_native_unreadable_fingerprint(
 _LATE_MODULE = "late_helper"
 _LATE_REASON = "its loader could not supply the source it executed"
 _TIER_REUSE_REASON = {
-    "generation": "unchanged (generation)",
     "lock": "unchanged",
-    "run-cache": "unchanged (run cache)",
+    "run-cache": "local run cache",
 }
 
 
@@ -302,8 +287,6 @@ def _helper_reuse_after(
     )
     assert first["status"] == StageStatus.RAN, first["reason"]
     match tier:
-        case "generation":
-            helpers.record_dep_generation(root)
         case "run-cache":
             raw.write_text("v2")
             other = helpers.run_and_apply(
@@ -408,8 +391,6 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
     first = helpers.run_and_apply(info, worker_env, output_queue)
     assert first["status"] == StageStatus.RAN, first["reason"]
     match tier:
-        case "generation":
-            helpers.record_dep_generation(tmp_path)
         case "run-cache":
             raw.write_text("v2")
             other = helpers.run_and_apply(info, worker_env, output_queue)

@@ -19,8 +19,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final, override
 
 import xxhash
 
-from pivot import discovery, fingerprint, loaded_source, skip
-from pivot.executor import core, worker
+from pivot import discovery, explain, fingerprint, loaded_source, skip
+from pivot.executor import core
 from pivot.storage import store as store_mod
 from pivot.types import LockData
 
@@ -819,41 +819,40 @@ def run_cache_reached(manifest: dict[str, str], lock: LockData | None) -> bool:
     )
     remote_calls = list[str]()
 
-    def read_remote(run_key: str, _objects_root: pathlib.Path) -> None:
+    def read_remote(_stage: skip.DecisionStage, run_key: str) -> None:
         remote_calls.append(run_key)
         return None
 
-    taken = worker.take_run_cache_row(
-        worker.RunCacheStage(
+    decision = skip.decide(
+        skip.DecisionStage(
             name="reuse/stage",
             deps={},
             outs=[],
             incremental=False,
             unsafe_fingerprint=False,
-            force=False,
-            code_manifest=dict(manifest),
-            params={},
-            dep_hashes={},
-            lock_data=lock,
+            fingerprint=dict(manifest),
+            params_instance=None,
+            overrides=None,
             instance_of=None,
         ),
-        store,
-        None,
-        state_dir=root / ".pivot",
-        project_root=root,
-        read_remote=read_remote,
-        restore=False,
-        unit=contextlib.nullcontext,
-        commit=lambda restored: restored,
+        lock,
+        explain.WorkspaceObserver(
+            store,
+            None,
+            state_dir=root / ".pivot",
+            project_root=root,
+            read_remote=read_remote,
+        ),
+        force=False,
     )
-    assert taken is None
+    assert decision.outcome == "run"
     return bool(remote_calls)
 
 
 def assert_reuse(manifest: dict[str, str], *, reusable: bool) -> None:
     lock = LockData(code_manifest=manifest, params={}, dep_hashes={}, output_hashes={})
-    for explain in (False, True):
-        decision = skip.check_stage(lock, dict(manifest), {}, {}, [], explain=explain)
+    for with_diffs in (False, True):
+        decision = skip.check_stage(lock, dict(manifest), {}, {}, [], explain=with_diffs)
         assert decision["changed"] is not reusable
     assert run_cache_reached(manifest, None) is reusable
     if not reusable:

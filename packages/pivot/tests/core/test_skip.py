@@ -13,7 +13,7 @@ from pivot import exceptions, loaders, parameters, run_history, skip, stage_def
 from pivot import explain as explain_mod
 from pivot.executor import worker
 from pivot.remote import run_cache
-from pivot.storage import lock
+from pivot.storage import lock, state
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
@@ -28,6 +28,7 @@ from pivot.types import (
     Recovery,
     UnavailableReads,
 )
+from tests import helpers
 
 if TYPE_CHECKING:
     import pathlib
@@ -543,9 +544,8 @@ def test_carry_rerun_marks_onto_a_marked_manifest_of_the_same_static_code_keeps_
     ],
 )
 def test_marked_lock_reruns_with_its_reason(mark: str, reason: str) -> None:
-    """A lock with either mark never matches its fingerprint, and names why. That the run cache
-    never restores it either is ``worker.take_run_cache_row``'s rule
-    (``test_worker_skip_tiers.py::test_a_marked_lock_never_restores_from_the_run_cache``)."""
+    """A lock with either mark never matches its fingerprint, and names why. The decision
+    also refuses run-cache rows for it (``test_decide_reads_no_row_for_an_ineligible_stage``)."""
     fingerprint = {"self:count": "aa"}
     lock_data = LockData(
         code_manifest={**fingerprint, mark: ""},
@@ -1560,3 +1560,48 @@ def test_decide_remote_miss_preserves_the_matching_locks_read_recovery() -> None
     assert decision.miss == _MISS_OBJECT
     assert "recovery" in decision.explanation
     assert decision.explanation["recovery"] is Recovery.PULL_READS
+
+
+@pytest.mark.parametrize("with_dep", [False, True], ids=["no-deps", "with-dep"])
+def test_decide_declines_a_lock_without_executable_bits(
+    tmp_path: pathlib.Path, with_dep: bool
+) -> None:
+    locked = _helper_read_lock(tmp_path, _NO_BITS_LOCK)
+    assert locked is not None
+    locked["params"] = dict(_PARAMS)
+    hashes = _HASHES if with_dep else explain_mod.DependencyHashes({}, [], [])
+    locked["dep_hashes"] = hashes.hashes
+    stage = _helper_stage(deps={"a": _DEP_REF} if with_dep else {})
+    decision = skip.decide(stage, locked, _Observer(hashes), force=False)
+    assert (decision.outcome, decision.reason) == ("run", skip.NO_EXECUTABLE_BITS_REASON)
+
+
+@pytest.mark.parametrize(
+    ("mode", "outcome"),
+    [pytest.param(0o744, "run", id="owner-bit"), pytest.param(0o654, "skip", id="group-bit")],
+)
+def test_decide_declines_an_owner_bit_change_of_a_dependency(
+    tmp_path: pathlib.Path, mode: int, outcome: str
+) -> None:
+    workspace = helpers.workspace_store(tmp_path, {})
+    dep = helpers.artifact_ref("skip/produce")
+    path = workspace.resolve_display_path(dep)
+    path.parent.mkdir(parents=True)
+    path.write_text("produced")
+    path.chmod(0o644)
+    with state.StateDB(tmp_path / ".pivot") as db:
+        hashed = workspace.hash_artifact(dep, db)
+        locked = _helper_last_lock(dep_hashes={dep.identity: hashed})
+        locked["output_hashes"] = {}
+        path.chmod(mode)
+        assert db.get(path, path.stat()) == hashed["hash"], "the content hash remains cached"
+        decision = skip.decide(
+            _helper_stage(deps={"a": dep}, outs=()),
+            locked,
+            explain_mod.WorkspaceObserver(
+                workspace, db, state_dir=tmp_path / ".pivot", project_root=tmp_path
+            ),
+            force=False,
+        )
+    assert decision.outcome == outcome
+    assert decision.reason == ("unchanged" if outcome == "skip" else "Input dependencies changed")

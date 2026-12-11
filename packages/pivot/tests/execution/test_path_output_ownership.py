@@ -158,7 +158,6 @@ def test_stage_returning_external_path_dependency_does_not_move_user_file(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
     result = worker.execute_stage("pathret/passthrough", stage_info, worker_env, output_queue)

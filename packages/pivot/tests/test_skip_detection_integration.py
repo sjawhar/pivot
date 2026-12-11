@@ -1,13 +1,4 @@
-"""Integration tests for skip detection pipeline end-to-end.
-
-These tests exercise the full three-tier skip detection algorithm:
-1. O(1) generation check
-2. O(n) lock file comparison
-3. Run cache lookup
-
-Unlike unit tests that mock internals, these tests use the actual execute_stage()
-function and simulate coordinator behavior (applying deferred writes) between runs.
-"""
+"""Integration tests for lock comparison, run-cache reuse and coordinator write-back."""
 
 from __future__ import annotations
 
@@ -15,13 +6,10 @@ import inspect
 import shutil
 from typing import TYPE_CHECKING
 
-import lmdb
-
-from pivot import executor, loaders, stage_def
-from pivot.executor import worker
+from pivot import executor, explain, loaders, stage_def
 from pivot.storage import cache, lock, state
 from pivot.storage import store as store_mod
-from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag, identity_key
+from pivot.types import ArtifactIdentity, ArtifactRef, ArtifactTag
 from tests import helpers
 
 if TYPE_CHECKING:
@@ -118,7 +106,6 @@ def _make_stage_info(
         "no_fingerprint": False,
         "declared_code_files": (),
         "loaded_sources_token": "",
-        "remote_run_cache": None,
     }
 
 
@@ -138,88 +125,8 @@ def _apply_deferred_writes(
     deferred = result["deferred_writes"]
     state_dir = stage_info["state_dir"]
 
-    out_paths = [identity_key(out.identity) for out in stage_info["outs"]]
-
     with state.StateDB(state_dir) as state_db:
-        state_db.apply_deferred_writes(stage_name, out_paths, deferred)
-
-
-# =============================================================================
-# Test: Generation skip with Pivot-produced deps
-# =============================================================================
-
-
-def test_generation_skip_with_pivot_produced_deps(
-    worker_env: pathlib.Path,
-    output_queue: mp.Queue[OutputMessage],
-    tmp_path: pathlib.Path,
-    mocker: MockerFixture,
-) -> None:
-    """Stage with all Pivot-produced deps skips via generation (no hashing).
-
-    Two-stage pipeline: step1 produces output, step2 consumes it.
-    After both run and deferred writes are applied, step2's second run should
-    skip via generation check (Tier 1) without hashing any files.
-    """
-    (tmp_path / "input.txt").write_text("data")
-
-    def step1_func(_0: str) -> str:
-        return _0.upper()
-
-    def step2_func(_0: str) -> str:
-        output = f"Final: {_0}"
-        (tmp_path / "final.txt").write_text(output)
-        return output
-
-    step1_info = _make_stage_info(
-        step1_func,
-        tmp_path,
-        fingerprint={"self:step1": "fp1"},
-        deps={"_0": _input_ref("input.txt")},
-        outs=[_output_ref("step1")],
-    )
-    step2_info = _make_stage_info(
-        step2_func,
-        tmp_path,
-        fingerprint={"self:step2": "fp2"},
-        deps={"_0": _output_ref("step1")},
-        outs=[_output_ref("step2")],
-    )
-
-    # First run: both stages execute
-    result1_step1 = executor.execute_stage("step1", step1_info, worker_env, output_queue)
-    assert result1_step1["status"] == "ran"
-    _apply_deferred_writes("step1", step1_info, result1_step1)
-
-    result1_step2 = executor.execute_stage("step2", step2_info, worker_env, output_queue)
-    assert result1_step2["status"] == "ran"
-    _apply_deferred_writes("step2", step2_info, result1_step2)
-
-    assert (tmp_path / "final.txt").read_text() == "Final: DATA"
-
-    # Second run: step1 skips (external dep falls through to hash check)
-    result2_step1 = executor.execute_stage("step1", step1_info, worker_env, output_queue)
-    assert result2_step1["status"] == "cached"
-    # No need to re-apply deferred writes for skipped stages (no deferred_writes in result)
-
-    # Second run: step2 should skip via generation check (intermediate.txt is Pivot-produced)
-    hash_spy = mocker.patch(
-        "pivot.executor.worker.hash_dependencies",
-        autospec=True,
-        wraps=worker.hash_dependencies,
-    )
-    result2_step2 = executor.execute_stage("step2", step2_info, worker_env, output_queue)
-
-    assert result2_step2["status"] == "cached", f"Expected skip, got: {result2_step2}"
-    assert result2_step2["reason"] == "unchanged (generation)", (
-        f"Expected generation skip, got: {result2_step2['reason']}"
-    )
-    hash_spy.assert_not_called()
-
-
-# =============================================================================
-# Test: External dep falls through to hash-based check
-# =============================================================================
+        state_db.apply_deferred_writes(stage_name, deferred)
 
 
 def test_external_dep_falls_through_to_hash_check(
@@ -228,12 +135,7 @@ def test_external_dep_falls_through_to_hash_check(
     tmp_path: pathlib.Path,
     mocker: MockerFixture,
 ) -> None:
-    """Stage with external dep (no generation counter) falls through to hash-based check.
-
-    External files aren't produced by any Pivot stage, so they lack generation
-    counters in StateDB. The generation check returns False and execution falls
-    through to Tier 2 (lock file comparison with full hashing).
-    """
+    """An unchanged external input is compared by its hash and keeps the stage cached."""
     (tmp_path / "external_data.txt").write_text("external content")
 
     def stage_func(_0: str) -> str:
@@ -255,18 +157,11 @@ def test_external_dep_falls_through_to_hash_check(
     assert result1["status"] == "ran"
     _apply_deferred_writes("test_stage", stage_info, result1)
 
-    # Second run: should skip via hash check (not generation)
-    hash_spy = mocker.patch(
-        "pivot.executor.worker.hash_dependencies",
-        autospec=True,
-        wraps=worker.hash_dependencies,
-    )
-    result2 = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
+    hash_spy = mocker.spy(explain.WorkspaceObserver, "dependency_hashes")
+    result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
 
     assert result2["status"] == "cached"
-    assert result2["reason"] == "unchanged", (
-        f"Expected hash-based skip (not generation), got: {result2['reason']}"
-    )
+    assert result2["reason"] == "unchanged", result2
     hash_spy.assert_called_once()
 
 
@@ -280,11 +175,7 @@ def test_cleared_statedb_degrades_to_lock_comparison(
     output_queue: mp.Queue[OutputMessage],
     tmp_path: pathlib.Path,
 ) -> None:
-    """After clearing StateDB, skip detection degrades to lock comparison.
-
-    The generation check fails (no generations in cleared DB), but the lock
-    file still has valid fingerprint + dep_hashes, so Tier 2 can still skip.
-    """
+    """Clearing StateDB still allows an unchanged stage to skip through its lock."""
     (tmp_path / "input.txt").write_text("data")
 
     def stage_func(_0: str) -> str:
@@ -311,14 +202,10 @@ def test_cleared_statedb_degrades_to_lock_comparison(
         shutil.rmtree(lmdb_dir)
 
     # Second run: lock file still exists, so hash comparison should detect unchanged
-    result2 = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
     assert result2["status"] == "cached", f"Expected skip via lock comparison, got: {result2}"
     assert "unchanged" in result2["reason"], (
         f"Expected 'unchanged' reason, got: {result2['reason']}"
-    )
-    # Should NOT be generation-based (StateDB was cleared)
-    assert "generation" not in result2["reason"], (
-        "Should not use generation skip after StateDB clear"
     )
 
 
@@ -362,7 +249,7 @@ def test_missing_lock_file_triggers_full_run(
     assert stage_lock.read() is None, "Lock file should not exist before first run"
 
     # First run: must execute (no lock file)
-    result1 = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
+    result1, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
     assert result1["status"] == "ran"
     assert result1["reason"] == "No previous run"
     assert counter_file.read_text() == "1", "Stage should have executed once"
@@ -374,29 +261,22 @@ def test_missing_lock_file_triggers_full_run(
     _apply_deferred_writes("test_stage", stage_info, result1)
 
     # Second run: should skip
-    result2 = executor.execute_stage("test_stage", stage_info, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
     assert result2["status"] == "cached"
     assert counter_file.read_text() == "1", "Stage should not have re-executed"
 
 
 # =============================================================================
-# Test: Generation invalidation propagates through pipeline
+# Test: Upstream invalidation propagates through pipeline
 # =============================================================================
 
 
-def test_generation_invalidation_propagates(
+def test_upstream_invalidation_propagates(
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
     tmp_path: pathlib.Path,
 ) -> None:
-    """When upstream re-runs, downstream detects generation change and re-runs.
-
-    step1: input.txt → intermediate.txt
-    step2: intermediate.txt → final.txt
-
-    After modifying input.txt, step1 re-runs and gets new output generation.
-    step2 detects the generation mismatch and re-runs too.
-    """
+    """A changed upstream output invalidates the downstream stage's dependency hash."""
     (tmp_path / "input.txt").write_text("original")
 
     def step1_func(_0: str) -> str:
@@ -440,13 +320,13 @@ def test_generation_invalidation_propagates(
     # Modify input → step1 must re-run
     (tmp_path / "input.txt").write_text("modified")
 
-    r2_s1 = executor.execute_stage("step1", step1_info, worker_env, output_queue)
+    r2_s1, _ = helpers.settle_and_execute("step1", step1_info, worker_env, output_queue)
     assert r2_s1["status"] == "ran"
     _apply_deferred_writes("step1", step1_info, r2_s1)
 
-    # step2: intermediate.txt generation changed → must re-run
-    r2_s2 = executor.execute_stage("step2", step2_info, worker_env, output_queue)
-    assert r2_s2["status"] == "ran", f"Expected re-run due to generation change, got: {r2_s2}"
+    # The producer's output changed, so its consumer must run again.
+    r2_s2, _ = helpers.settle_and_execute("step2", step2_info, worker_env, output_queue)
+    assert r2_s2["status"] == "ran", r2_s2
     _apply_deferred_writes("step2", step2_info, r2_s2)
 
     assert (tmp_path / "final.txt").read_text() == "Final: MODIFIED"
@@ -501,12 +381,12 @@ def test_deferred_file_hash_writeback(
         )
 
 
-def test_generation_skip_rejects_modified_producer_output(
+def test_skip_rejects_modified_producer_output(
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
     tmp_path: pathlib.Path,
 ) -> None:
-    """A consumer run alone must not generation-skip a modified stage output."""
+    """A consumer run alone must not skip a modified producer output."""
     (tmp_path / "input.txt").write_text("original")
 
     def producer_func(_0: str) -> str:
@@ -549,7 +429,7 @@ def test_generation_skip_rejects_modified_producer_output(
     producer_path.unlink()
     producer_path.write_text("TAMPERED")
 
-    rerun = executor.execute_stage("consumer", consumer_info, worker_env, output_queue)
+    rerun, _ = helpers.settle_and_execute("consumer", consumer_info, worker_env, output_queue)
 
     assert rerun["status"] == "ran", rerun
     assert rerun["reason"] == "Input dependencies changed"
@@ -589,7 +469,7 @@ def test_hash_skip_restores_modified_output(
     output_path.unlink()
     output_path.write_text("TAMPERED")
 
-    restored = executor.execute_stage("producer", stage_info, worker_env, output_queue)
+    restored, _ = helpers.settle_and_execute("producer", stage_info, worker_env, output_queue)
 
     assert restored["status"] == "cached", restored
     assert output_path.read_text() == "ORIGINAL"
@@ -618,14 +498,9 @@ def _helper_register_chain(pipeline: PipelineLike) -> None:
 
 
 def _helper_state_keys(root: pathlib.Path) -> list[bytes]:
-    """Every key of the state database of the project at ``root``, read without its lock file,
-    as a reader outside pivot reads it."""
-    env = lmdb.open(str(root / ".pivot" / "state.lmdb"), readonly=True, lock=False)
-    try:
-        with env.begin() as txn:
-            return [key for key, _ in txn.cursor()]
-    finally:
-        env.close()
+    """Read every key through a readonly lease of the process's shared environment."""
+    with state.StateDB(root / ".pivot", readonly=True) as db:
+        return [key for key, _ in db.iter_prefix(b"")]
 
 
 def test_a_repro_writes_no_generation_and_reads_an_older_lock_that_holds_one(

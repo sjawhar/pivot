@@ -298,7 +298,7 @@ def test_dry_run_keep_going_refuses_a_mapped_stage_over_a_missing_tracked_file(
     assert "data/p/cut@a.txt: it is output 'data/p/cut@a.txt' of stage 'p/cut@a'" in reason
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
             "p/cut": {"would_run": False, "reason": reason},
             "p/build": _BLOCKED,
             "p/final": _BLOCKED,
@@ -355,7 +355,7 @@ def test_mapped_refusal_keeps_authored_layout_and_escapes_only_the_outside_filen
     )
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
             "p/cut": {"would_run": False, "reason": reason},
             "p/build": _BLOCKED,
             "p/final": _BLOCKED,
@@ -395,14 +395,14 @@ def test_dry_run_keep_going_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     completed = helpers.completed_stages(ran.stdout)
     reason = "cannot expand over the files of 'p/plan': files 'a.csv' and 'a.txt' have one key 'a'"
     assert {stage: (event["status"], event["reason"]) for stage, event in completed.items()} == {
-        "p/plan": ("cached", "unchanged (generation)"),
+        "p/plan": ("cached", "unchanged"),
         "p/cut": ("failed", reason),
         "p/build": ("blocked", "upstream 'p/cut' failed"),
         "p/final": ("blocked", "upstream 'p/cut' failed"),
     }, ran.stdout
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
             "p/cut": {"would_run": False, "reason": reason},
             "p/build": _BLOCKED,
             "p/final": _BLOCKED,
@@ -411,7 +411,7 @@ def test_dry_run_keep_going_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     helpers.ok(outside)
     assert json.loads(outside.stdout) == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
             "p/cut": {"would_run": True, "reason": f"Not yet expanded: {reason}"},
             "p/build": {
                 "would_run": True,
@@ -491,10 +491,15 @@ def test_dry_run_keep_going_leaves_a_mapped_stage_not_expanded_over_a_producer_o
 
     stages = document["stages"]
     assert stages.keys() == {"p/plan", "p/cut", *chained}, document
-    assert stages["p/plan"] == {"would_run": True, "reason": "Outputs missing from cache"}
+    assert stages["p/plan"] == {
+        "would_run": True,
+        "reason": "Outputs missing from cache",
+        "outcome": "run",
+        "run_key": helpers.lock_run_key(root, "p/plan"),
+    }
     cut = stages["p/cut"]["reason"]
-    assert cut.startswith("Not yet expanded: the listing of 'p/plan' is missing"), cut
-    assert cut.endswith("and `pivot repro --force p/plan` writes it again"), cut
+    assert cut == "Not yet expanded: waits for 'p/plan': Outputs missing from cache", cut
+    assert (stages["p/cut"]["outcome"], stages["p/cut"]["run_key"]) == ("waits", None)
     assert {name: stages[name] for name in chained} == chained, stderr
     assert all(row["would_run"] for row in stages.values()), document
     assert ran.returncode == 0, ran.stdout + ran.stderr
@@ -568,7 +573,12 @@ def test_dry_run_keep_going_fails_a_mapped_stage_over_a_producer_only_pullable(
     assert named in reason, reason
     assert document == {
         "stages": {
-            "p/plan": {"would_run": True, "reason": "Outputs missing from cache"},
+            "p/plan": {
+                "would_run": True,
+                "reason": "Outputs missing from cache",
+                "outcome": "run",
+                "run_key": helpers.lock_run_key(root, "p/plan"),
+            },
             "p/cut": {"would_run": False, "reason": reason},
             "p/build": _BLOCKED,
             "p/final": _BLOCKED,
@@ -604,9 +614,9 @@ def test_dry_run_keep_going_lists_the_instances_a_failing_mapped_target_is_mappe
     assert _BUILD_OUTPUT_NAMED in reason, reason
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
-            "p/cut@a": helpers.UNCHANGED_ROW,
-            "p/cut@b": helpers.UNCHANGED_ROW,
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            "p/cut@a": helpers.unchanged_row(helpers.lock_run_key(root, "p/cut@a")),
+            "p/cut@b": helpers.unchanged_row(helpers.lock_run_key(root, "p/cut@b")),
             "p/build": {"would_run": False, "reason": reason},
         }
     }, stderr
@@ -640,8 +650,16 @@ def test_dry_run_keep_going_lists_the_instances_of_a_chain_another_pipeline_reac
     assert statuses == {"prep/plan": "cached", **dict.fromkeys(instances, "ran")}, ran.stdout
     assert document == {
         "stages": {
-            "prep/plan": helpers.UNCHANGED_ROW,
-            **dict.fromkeys(instances, {"would_run": True, "reason": "No previous run"}),
+            "prep/plan": helpers.unchanged_row(helpers.lock_run_key(root, "prep/plan")),
+            **{
+                name: {
+                    "would_run": True,
+                    "reason": "No previous run",
+                    "outcome": "run",
+                    "run_key": helpers.lock_run_key(root, name),
+                }
+                for name in instances
+            },
         }
     }, stderr
     assert statuses.keys() == document["stages"].keys()
@@ -673,8 +691,16 @@ def test_dry_run_keep_going_lists_the_instances_a_re_entered_pipeline_lists_out_
     assert statuses == {"alpha/plan": "cached", **dict.fromkeys(instances, "ran")}, ran.stdout
     assert document == {
         "stages": {
-            "alpha/plan": helpers.UNCHANGED_ROW,
-            **dict.fromkeys(instances, {"would_run": True, "reason": "No previous run"}),
+            "alpha/plan": helpers.unchanged_row(helpers.lock_run_key(root, "alpha/plan")),
+            **{
+                name: {
+                    "would_run": True,
+                    "reason": "No previous run",
+                    "outcome": "run",
+                    "run_key": helpers.lock_run_key(root, name),
+                }
+                for name in instances
+            },
         }
     }, stderr
     assert statuses.keys() == document["stages"].keys()
@@ -714,8 +740,18 @@ def test_dry_run_keep_going_lists_the_instance_a_blocked_instance_target_is_mapp
     assert _BUILD_OUTPUT_NAMED in reason, reason
     assert document == {
         "stages": {
-            "p/plan": {"would_run": True, "reason": "Outputs missing from cache"},
-            "p/cut@a": {"would_run": True, "reason": "Upstream stale (p/plan)"},
+            "p/plan": {
+                "would_run": True,
+                "reason": "Outputs missing from cache",
+                "outcome": "run",
+                "run_key": helpers.lock_run_key(root, "p/plan"),
+            },
+            "p/cut@a": {
+                "would_run": True,
+                "reason": "Upstream stale (p/plan)",
+                "outcome": "waits",
+                "run_key": None,
+            },
             "p/build": {"would_run": False, "reason": reason},
             "p/final": {"would_run": False, "reason": "upstream 'p/build' would fail"},
         }
@@ -751,11 +787,18 @@ def test_dry_run_keep_going_lists_the_stages_upstream_of_a_mapped_target_not_exp
 
     assert document == {
         "stages": {
-            "p/plan": {"would_run": True, "reason": "Code changed"},
-            "p/shared": helpers.UNCHANGED_ROW,
+            "p/plan": {
+                "would_run": True,
+                "reason": "Code changed",
+                "outcome": "run",
+                "run_key": helpers.lock_run_key(root, "p/plan"),
+            },
+            "p/shared": helpers.unchanged_row(helpers.lock_run_key(root, "p/shared")),
             "p/cut": {
                 "would_run": True,
                 "reason": "Not yet expanded: waits for 'p/plan': Code changed",
+                "outcome": "waits",
+                "run_key": None,
             },
         }
     }, stderr
@@ -784,10 +827,17 @@ def test_dry_run_keep_going_limit_a_mapped_stage_its_producer_must_run_for(
 
     assert document == {
         "stages": {
-            "p/plan": {"would_run": True, "reason": "Code changed"},
+            "p/plan": {
+                "would_run": True,
+                "reason": "Code changed",
+                "outcome": "run",
+                "run_key": helpers.lock_run_key(root, "p/plan"),
+            },
             "p/cut": {
                 "would_run": True,
                 "reason": "Not yet expanded: waits for 'p/plan': Code changed",
+                "outcome": "waits",
+                "run_key": None,
             },
             **_CHAINED_ROWS,
         }
@@ -830,8 +880,11 @@ def test_dry_run_keep_going_reads_the_keys_a_no_commit_run_reads(
 
     assert document == {
         "stages": {
-            "p/plan": helpers.UNCHANGED_ROW,
-            **dict.fromkeys(_CHAIN_INSTANCES, helpers.UNCHANGED_ROW),
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            **{
+                name: helpers.unchanged_row(helpers.lock_run_key(root, name))
+                for name in _CHAIN_INSTANCES
+            },
         }
     }, stderr
     assert ran.returncode == 0, ran.stdout + ran.stderr

@@ -605,7 +605,7 @@ def test_repro_all_tracked_keep_going_and_its_dry_run_leave_out_a_producer_readi
         )
         assert dry_run.exit_code == 1, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}
+            "stages": {"alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a")}
         }, dry_run.output
         assert ran.exit_code == 1, ran.output
         assert helpers.stage_statuses(ran.stdout) == {"alpha/stage_a": "ran"}, ran.output
@@ -664,7 +664,7 @@ def _helper_assert_only_alpha_runs(dry_run: Result, ran: Result, skipped: list[s
     runs alpha/stage_a alone, and each gives exactly the `Skipping:` lines ``skipped``."""
     assert dry_run.exit_code == 0, dry_run.output
     assert json.loads(dry_run.stdout) == {
-        "stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}
+        "stages": {"alpha/stage_a": helpers.run_row(pathlib.Path.cwd(), "alpha/stage_a")}
     }, dry_run.output
     assert helpers.skipping_lines(dry_run.stderr) == skipped, dry_run.output
     assert ran.exit_code == 0, ran.output
@@ -1056,7 +1056,9 @@ def test_tracked_keep_going_and_dry_run_keep_going_read_a_symlink_tree_as_the_re
         assert helpers.restore_warnings(linked_dry_run.stderr + linked_run.stderr) == []
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": {"would_run": False, "reason": "unchanged"}}
+            "stages": {
+                "alpha/stage_a": helpers.unchanged_row(helpers.lock_run_key(cwd, "alpha/stage_a"))
+            }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == _IMAGES_SKIPPED, dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -1348,8 +1350,8 @@ def test_tracked_keep_going_and_dry_run_keep_going_restore_an_empty_listing_from
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": True, "reason": "No previous run"},
-                "dirs/scan": {"would_run": True, "reason": "No previous run"},
+                "alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a"),
+                "dirs/scan": helpers.run_row(cwd, "dirs/scan"),
             }
         }, dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -1766,8 +1768,8 @@ def test_repro_all_dry_run_keep_going_checkout_missing_counts_a_cached_file_as_p
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": False, "reason": "unchanged"},
-                "kept/read_0": {"would_run": True, "reason": "Input dependencies changed"},
+                "alpha/stage_a": helpers.unchanged_row(helpers.lock_run_key(cwd, "alpha/stage_a")),
+                "kept/read_0": helpers.run_row(cwd, "kept/read_0", "Input dependencies changed"),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [_READER_SKIPPED], dry_run.output
@@ -1808,8 +1810,8 @@ def test_repro_all_dry_run_keep_going_checkout_missing_counts_a_file_reached_thr
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": True, "reason": "No previous run"},
-                "kept/read_0": {"would_run": True, "reason": "No previous run"},
+                "alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a"),
+                "kept/read_0": helpers.run_row(cwd, "kept/read_0"),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [], dry_run.output
@@ -1853,8 +1855,8 @@ def test_repro_all_dry_run_keep_going_checkout_missing_follows_the_restored_dire
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
             "stages": {
-                "alpha/stage_a": {"would_run": True, "reason": "No previous run"},
-                "dirs/scan": {"would_run": True, "reason": "No previous run"},
+                "alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a"),
+                "dirs/scan": helpers.run_row(cwd, "dirs/scan"),
             }
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == skipped, dry_run.output
@@ -1925,7 +1927,7 @@ def test_repro_all_dry_run_keep_going_target_naming_no_stage_lists_what_the_run_
 
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}
+            "stages": {"alpha/stage_a": helpers.run_row(cwd, "alpha/stage_a")}
         }, dry_run.output
         assert helpers.skipping_lines(dry_run.stderr) == [_READER_SKIPPED], dry_run.output
         assert ran.exit_code == 0, ran.output
@@ -2022,10 +2024,10 @@ def test_repro_all_dry_run_keep_going_explain_leaves_out_the_reader(
         pytest.param(
             False,
             ["broken/after", "alpha/stage_a"],
-            {"stages": {"alpha/stage_a": {"would_run": True, "reason": "No previous run"}}},
+            ["alpha/stage_a"],
             id="other-target",
         ),
-        pytest.param(False, ["broken/after"], {"stages": {}}, id="every-target"),
+        pytest.param(False, ["broken/after"], [], id="every-target"),
         pytest.param(True, ["broken/after", "alpha/stage_a"], None, id="quiet"),
     ],
 )
@@ -2034,7 +2036,7 @@ def test_repro_all_dry_run_keep_going_left_out_target_fails_after_the_output(
     tmp_path: pathlib.Path,
     quiet: bool,
     targets: list[str],
-    document: dict[str, object] | None,
+    document: list[str] | None,
 ) -> None:
     """R4 in the dry run: the document for the targets left is printed on stdout (an empty one
     when none is left), then the command exits 1 naming the left-out target and the missing
@@ -2052,7 +2054,17 @@ def test_repro_all_dry_run_keep_going_left_out_target_fails_after_the_output(
         if document is None:
             assert result.stdout == "", result.output
         else:
-            assert json.loads(result.stdout) == document, result.output
+            assert json.loads(result.stdout) == {
+                "stages": {
+                    name: {
+                        "would_run": True,
+                        "reason": "No previous run",
+                        "outcome": "run",
+                        "run_key": helpers.workspace_run_key(cwd, name),
+                    }
+                    for name in document
+                }
+            }, result.output
 
 
 def test_repro_all_dry_run_keep_going_stops_on_a_missing_file_tracked_inside_an_output(

@@ -365,7 +365,7 @@ def _helper_rewrite_as_schema_2(lock_path: pathlib.Path) -> None:
             if name.startswith(f"{stage_name}:")
         ]
         db.apply_deferred_writes(
-            stage_name, [], types.DeferredWrites(run_cache_delete_input_hashes=filed)
+            stage_name, types.DeferredWrites(run_cache_delete_input_hashes=filed)
         )
 
 

@@ -785,7 +785,6 @@ def _rewrite_run_cache_row(project: _Project, record: types.DirHash) -> None:
         entry["output_hashes"] = [run_history.output_hash_to_entry(output["path"], record)]
         db.apply_deferred_writes(
             stage_name,
-            [],
             types.DeferredWrites(run_cache_input_hash=input_hash, run_cache_entry=entry),
         )
 
@@ -796,7 +795,7 @@ def _remove_run_cache_row(project: _Project) -> None:
     with state.StateDB(project.root / ".pivot") as db:
         stage_name, _, input_hash = _run_cache_row_key(db).rpartition(":")
         db.apply_deferred_writes(
-            stage_name, [], types.DeferredWrites(run_cache_delete_input_hashes=[input_hash])
+            stage_name, types.DeferredWrites(run_cache_delete_input_hashes=[input_hash])
         )
 
 

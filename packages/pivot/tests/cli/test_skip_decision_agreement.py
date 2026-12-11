@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import http.server
 import json
 import os
@@ -15,11 +14,12 @@ from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast, override
 
 import anyio
 import boto3
+import pydantic
 import pytest
 import yaml
 
 import pivot
-from pivot import api, compose, discovery, run_history, skip, stage_def, types
+from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
 from pivot.engine import agent_rpc, engine
 from pivot.remote import keys
 from pivot.storage import cache, lock, state
@@ -142,7 +142,9 @@ def _project(tmp_path: pathlib.Path, pipeline: str = "value") -> pathlib.Path:
             [_helper_read],
             path=root,
             names={"_helper_read": "read"},
-            args={"read": {"raw": "pipeline.input('input.txt')"}},
+            args={
+                "read": {"raw": "pipeline.input('data/raw/input.txt', path='data/raw/input.txt')"}
+            },
         )
         (root / "data/raw").mkdir(parents=True, exist_ok=True)
         (root / "data/raw/input.txt").write_text("a")
@@ -266,7 +268,7 @@ def _text_rows(text: str) -> dict[str, Seen]:
         "NOT YET EXPANDED": "waits",
     }
     rows = dict[str, Seen]()
-    for block in text.split("\nStage: ")[1:]:
+    for block in re.split(r"(?:^|\n)Stage: ", text)[1:]:
         name, _, body = block.partition("\n")
         status = re.search(r"^  Status: (.+)$", body, re.MULTILINE)
         assert status is not None, block
@@ -288,9 +290,18 @@ def _prediction(
     predicted = _Predicted(root)
     allow_missing = "--allow-missing" in extra
     force = "--force" in extra
+    rpc = dict[str, dict[str, Any]]()
     if not allow_missing:
-        predicted.api_rows = _api_rows(root, targets, run_mode=run_mode, force=force)
-        predicted["api"] = {row["stage"]: _seen(row, row["waits_on"]) for row in predicted.api_rows}
+        with _loaded(root) as pipeline:
+            decide = cast("Callable[..., list[dict[str, Any]]]", api.stage_decisions)
+            predicted.api_rows = decide(
+                pipeline, list(targets) or None, single_stage=run_mode, force=force
+            )
+            predicted["api"] = {
+                row["stage"]: _seen(row, row["waits_on"]) for row in predicted.api_rows
+            }
+            if not run_mode and not force:
+                rpc = anyio.run(_rpc_rows, pipeline, list(predicted["api"]))
     if not run_mode and not force and not allow_missing:
         for surface, options in (("status", ()), ("status_explain", ("--explain",))):
             proc = _cli(root, "status", *targets, *options, "--json")
@@ -306,8 +317,6 @@ def _prediction(
                 name: _seen(row, row["upstream_stale"] if row["status"] != "not_expanded" else None)
                 for name, row in rows.items()
             }
-        with _loaded(root) as pipeline:
-            rpc = anyio.run(_rpc_rows, pipeline, list(predicted["api"]))
         predicted.rows["rpc"] = rpc
         predicted["rpc"] = {name: _seen(row, row["waits_on"]) for name, row in rpc.items()}
     command = "run" if run_mode else "repro"
@@ -323,12 +332,12 @@ def _prediction(
             assert {row.outcome for row in predicted["api"].values()} == {"cannot_run"}
             continue
         if surface == "explain_text":
-            predicted[surface] = _text_rows(proc.stdout)
+            predicted[surface] = _text_rows(proc.stderr)
         else:
             rows = json.loads(proc.stdout)["stages"]
             predicted.rows[surface] = rows
             predicted[surface] = {name: _seen(row) for name, row in rows.items()}
-    if not run_mode:
+    if not run_mode and not allow_missing:
         proc = _cli(root, "repro", "--all", "--keep-going", "--dry-run", "--json", *extra)
         predicted.commands["leave_out"] = proc
         helpers.ok(proc)
@@ -355,7 +364,7 @@ def _prediction(
         }
         shown = dict(
             re.findall(
-                r"^  ([^:]+): (would skip|would restore|would run|would fail|would wait|not yet expanded) \(",
+                r"^  ([^:]+): (would skip|would restore|would run|would fail|would wait|would expand) \(",
                 text.stdout,
                 re.MULTILINE,
             )
@@ -366,7 +375,7 @@ def _prediction(
                 and name in predicted.rows["status"]
                 and predicted.rows["status"][name]["status"] == "not_expanded"
             )
-            assert shown[name] == ("not yet expanded" if mapped else words[seen.outcome])
+            assert shown[name] == ("would expand" if mapped else words[seen.outcome])
     if any(seen.outcome == "waits" for seen in reference.values()):
         scratch = pathlib.Path(tempfile.mkdtemp(dir=root.parent))
         predicted.before_run = scratch / "project"
@@ -496,7 +505,7 @@ def test_an_output_edited_by_hand_is_restore(tmp_path: pathlib.Path) -> None:
     assert output.read_text() == "a"
     assert isinstance(predicted, _Predicted)
     assert re.findall(
-        r"^  Status: (.+)$", predicted.commands["explain_text"].stdout, re.MULTILINE
+        r"^  Status: (.+)$", predicted.commands["explain_text"].stderr, re.MULTILINE
     ) == ["RESTORE"]
 
 
@@ -562,8 +571,28 @@ def test_params_a_b_a_is_run_cache_from_the_local_row(tmp_path: pathlib.Path) ->
     assert_agree(predicted, _run(root))
 
 
-def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(tmp_path: pathlib.Path) -> None:
-    root, _ = _local_row_project(tmp_path)
+@pytest.mark.parametrize(
+    "remote_enabled", [False, True], ids=["local-only", "remote-also-holds-row"]
+)
+def test_params_a_b_a_with_an_output_the_cache_lacks_is_run(
+    tmp_path: pathlib.Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    remote_enabled: bool,
+) -> None:
+    root = _project(tmp_path)
+    if remote_enabled:
+        remote = shared._remote_for(request, "s3")
+        for name, value in remote.env.items():
+            monkeypatch.setenv(name, value)
+        helpers.ok(_cli(root, "config", "set", "remotes.origin", remote.url))
+        helpers.ok(_cli(root, "config", "set", "remote.run_cache", "true"))
+    _seed(root)
+    if remote_enabled:
+        helpers.ok(_cli(root, "push", "--remote-run-cache"))
+    _params(root, {"test/value": {"value": "b"}})
+    _seed(root)
+    _params(root, {"test/value": {"value": "a"}})
     with state.StateDB(root / ".pivot", readonly=True) as db:
         rows = [json.loads(body) for _, body in db.list_run_cache_rows()]
     hashes = {output["hash"] for row in rows for output in row["output_hashes"]}
@@ -876,16 +905,25 @@ def test_an_incremental_metric_or_unsafe_stage_with_no_matching_lock_reads_no_ro
     assert_agree(predicted, _run(root, extra=("--allow-uncached-incremental",)))
 
 
-def _assert_refused(root: pathlib.Path, stage: str, reason: str) -> None:
+def _assert_refused(
+    root: pathlib.Path, stage: str, reason: str, *, missing_input: str | None = None
+) -> None:
     for options in (("--json",), ("--dry-run", "--json"), ("--explain",)):
         proc = _cli(root, "repro", *options)
         assert proc.returncode == 1
         events = helpers.jsonl_events(proc.stdout) if options == ("--json",) else []
         assert [event for event in events if event["type"] == "stage_start"] == []
         lines = (proc.stdout + proc.stderr).splitlines()
-        assert [line.strip() for line in lines if line.strip().startswith(f"- {stage}:")] == [
-            f"- {stage}: {reason}"
-        ]
+        if missing_input is not None:
+            expected = (
+                f"Stage '{stage}' depends on input '{missing_input}' "
+                f"(path {missing_input}), which does not exist"
+            )
+            assert expected in proc.stderr, proc.stderr
+        else:
+            assert [line.strip() for line in lines if line.strip().startswith(f"- {stage}:")] == [
+                f"- {stage}: {reason}"
+            ]
 
 
 def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
@@ -897,7 +935,9 @@ def test_a_missing_dependency_is_cannot_run_and_refused_before_any_stage(
     for surface in ("status", "status_explain", "rpc", "api"):
         assert predicted[surface] == {"test/read": Seen("cannot_run", None, [])}
     _reason(predicted, "test/read", "Missing deps: data/raw/input.txt")
-    _assert_refused(root, "test/read", "Missing deps: data/raw/input.txt")
+    _assert_refused(
+        root, "test/read", "Missing deps: data/raw/input.txt", missing_input="data/raw/input.txt"
+    )
 
 
 @pytest.mark.parametrize("record", ["pvt", "lock"])
@@ -922,18 +962,13 @@ def test_an_unreadable_dependency_is_cannot_run(tmp_path: pathlib.Path) -> None:
     root = _project(tmp_path, "input")
     raw = root / "data/raw/input.txt"
     raw.unlink()
-    raw.mkdir()
-    (raw / "loop").symlink_to("loop")
+    os.mkfifo(raw)
     predicted = _prediction(root)
     _outcome(predicted, {"test/read": "cannot_run"})
     for rows in predicted.values():
         assert rows["test/read"].run_key is None
     assert isinstance(predicted, _Predicted)
-    reason = (
-        f"Unreadable deps: data/raw/input.txt (Cannot read symlink '{raw / 'loop'}': "
-        f"{os.strerror(errno.ELOOP)}. Make the link and what it points to readable, "
-        "or remove the link.)"
-    )
+    reason = "Unreadable deps: data/raw/input.txt (a FIFO, not a file)"
     _reason(predicted, "test/read", reason)
     ran = _cli(root, "repro", "--json")
     assert ran.returncode == 1
@@ -944,18 +979,22 @@ def test_an_unreadable_dependency_is_cannot_run(tmp_path: pathlib.Path) -> None:
 
 def test_params_that_do_not_validate_are_cannot_run(tmp_path: pathlib.Path) -> None:
     root = _project(tmp_path)
-    _params(root, {"test/value": {"unknown": True}})
+    _params(root, {"test/value": {"value": {}}})
     predicted = _prediction(root)
     _outcome(predicted, {"test/value": "cannot_run"})
+    for rows in predicted.values():
+        assert rows["test/value"].run_key is None
     ran = _run(root)
     assert_agree(predicted, ran)
     assert isinstance(ran, _Ran)
     assert [event for event in ran.events if event["type"] == "stage_start"] == []
     assert isinstance(predicted, _Predicted)
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        _Params.model_validate({"value": {}})
     _reason(
         predicted,
         "test/value",
-        "Invalid params.yaml:\nfield 'unknown' is not a field of _Params",
+        "Invalid params.yaml:\n" + parameters.describe_validation_error(_Params, invalid.value),
     )
 
 

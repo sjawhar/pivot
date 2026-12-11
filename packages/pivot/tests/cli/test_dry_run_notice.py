@@ -233,16 +233,39 @@ with Pipeline("p") as pipeline:
     cut(pipeline.map(plan(prep(pipeline.input("a", t=pathlib.Path)), folder)))
 """
 
-_UNCHANGED = {"would_run": False, "reason": "unchanged"}
-_INPUTS_CHANGED = {"would_run": True, "reason": "Input dependencies changed"}
+_UNCHANGED = {"would_run": False, "reason": "unchanged", "outcome": "skip"}
+_INPUTS_CHANGED = {"would_run": True, "reason": "Input dependencies changed", "outcome": "run"}
 
 
-def _helper_waiting(reason: str) -> dict[str, dict[str, object]]:
-    """The rows of p/plan, which runs for ``reason``, and of p/cut, which waits for it."""
+def _helper_waiting(reason: str, *, outcome: str = "run") -> dict[str, dict[str, object]]:
+    """The rows of p/plan and the mapped stage that waits for it."""
     return {
-        "p/plan": {"would_run": True, "reason": reason},
-        "p/cut": {"would_run": True, "reason": f"Not yet expanded: waits for 'p/plan': {reason}"},
+        "p/plan": {"would_run": True, "reason": reason, "outcome": outcome},
+        "p/cut": {
+            "would_run": True,
+            "reason": f"Not yet expanded: waits for 'p/plan': {reason}",
+            "outcome": "waits",
+            "run_key": None,
+        },
     }
+
+
+def _helper_keyed_rows(root: pathlib.Path, rows: dict[str, object]) -> dict[str, object]:
+    """Add independently computed lock keys to the expected decision rows after the run."""
+    keyed = dict[str, object]()
+    for name, row in rows.items():
+        assert isinstance(row, dict)
+        keyed[name] = (
+            {
+                **row,
+                "run_key": None
+                if row["outcome"] in ("waits", "cannot_run")
+                else helpers.lock_run_key(root, name),
+            }
+            if "outcome" in row
+            else row
+        )
+    return keyed
 
 
 def _helper_track(runner: CliRunner, cwd: pathlib.Path, name: str, text: str) -> pathlib.Path:
@@ -348,7 +371,9 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notes_no_refused_mapped_s
         assert dry_run.exit_code == 0, dry_run.output
         stages = json.loads(dry_run.stdout)["stages"]
         assert stages.keys() == {"alpha/stage_a", "p/plan", "p/cut"}, dry_run.output
-        assert stages["p/plan"] == _UNCHANGED, dry_run.output
+        assert stages["p/plan"] == helpers.unchanged_row(helpers.lock_run_key(cwd, "p/plan")), (
+            dry_run.output
+        )
         assert stages["p/cut"]["reason"].startswith(
             "cannot expand over the files of 'p/plan': The following tracked files are missing:\n"
         ), dry_run.output
@@ -520,7 +545,7 @@ class _Row(NamedTuple):
     """The path the notice says ``reader`` reads, and the tracked path whose restore changes it."""
 
 
-_NEVER_RAN = {"would_run": True, "reason": "No previous run"}
+_NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
 
 
 @pytest.mark.parametrize(
@@ -546,7 +571,7 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run"}
                 {
                     "alpha/stage_a": _UNCHANGED,
                     "p/prep": _INPUTS_CHANGED,
-                    **_helper_waiting("Upstream stale (p/prep)"),
+                    **_helper_waiting("Upstream stale (p/prep)", outcome="waits"),
                 },
                 reader="p/prep",
                 plan="cached",
@@ -702,7 +727,10 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run"}
         pytest.param(
             _Row(
                 _helper_subdirectory_removed,
-                {"alpha/stage_a": _UNCHANGED, **_helper_waiting("Missing deps: images/sub")},
+                {
+                    "alpha/stage_a": _UNCHANGED,
+                    **_helper_waiting("Missing deps: images/sub", outcome="cannot_run"),
+                },
                 reader="p/plan",
                 plan="cached",
                 expanded=True,
@@ -744,7 +772,9 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notice_agrees_with_the_ru
         )
 
         assert dry_run.exit_code == 0, dry_run.output
-        assert json.loads(dry_run.stdout) == {"stages": row.stages}, dry_run.output
+        assert json.loads(dry_run.stdout) == {"stages": _helper_keyed_rows(cwd, row.stages)}, (
+            dry_run.output
+        )
         notices = _helper_notices(dry_run.stderr)
         assert notices == (
             [] if row.reader is None else [_helper_restore_limit_notice(row.reader, *row.read)]
@@ -848,7 +878,9 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notice_limit_restore_diff
 
         assert dry_run.exit_code == 0, dry_run.output
         assert json.loads(dry_run.stdout) == {
-            "stages": {"alpha/stage_a": _UNCHANGED, **_helper_waiting("Input dependencies changed")}
+            "stages": _helper_keyed_rows(
+                cwd, {"alpha/stage_a": _UNCHANGED, **_helper_waiting("Input dependencies changed")}
+            )
         }, dry_run.output
         assert _helper_notices(dry_run.stderr) == [_helper_restore_limit_notice("p/plan")], (
             dry_run.output

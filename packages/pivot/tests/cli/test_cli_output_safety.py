@@ -37,12 +37,12 @@ from pivot import (
     config,
     display,
     exceptions,
-    explain,
     hooks,
     import_artifact,
     loaders,
     project,
     run_history,
+    skip,
 )
 from pivot import status as status_mod
 from pivot.cli import _run_common, console
@@ -1091,6 +1091,9 @@ def _helper_explanation(stage: str, reason: str) -> StageExplanation:
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=None,
+        waits_on=[],
     )
 
 
@@ -1416,9 +1419,7 @@ def _want_show_text(shown: str, text: str) -> _Wanted:
 
 def _fail_explanations(mocker: MockerFixture, text: str) -> None:
     """Make explaining any stage raise ``RuntimeError(text)``."""
-    mocker.patch.object(
-        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
-    )
+    mocker.patch.object(skip, "decide", autospec=True, side_effect=RuntimeError(text))
 
 
 def _drive_explained(argv: list[str], exit_code: int, text: str, env: _Env) -> click.testing.Result:

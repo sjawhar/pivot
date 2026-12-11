@@ -343,14 +343,8 @@ def test_explain_in_run_mode_predicts_a_hand_edited_input() -> None:
     )
 
 
-def test_no_op_run_cache_restore_keeps_consumer_on_generation_fast_path() -> None:
-    """A run-cache restore that writes no bytes must not cost the consumer its O(1) skip.
-
-    The sequence makes offset record scale's current generation through a run-cache restore
-    (n back to 1), then flips a param scale ignores to a value whose run-cache entry holds the
-    bytes already in the workspace. That restore writes nothing, so offset must still skip on
-    the generation tier, not fall through to rehashing its dependencies.
-    """
+def test_no_op_run_cache_restore_keeps_consumer_cached() -> None:
+    """A row restore of a producer's unchanged bytes leaves its consumer cached."""
     machine = SkipContractMachine()
     try:
         machine.repro()
@@ -365,6 +359,6 @@ def test_no_op_run_cache_restore_keeps_consumer_on_generation_fast_path() -> Non
     finally:
         machine.teardown()
 
-    assert results["test/scale"]["reason"] == "unchanged (run cache)"
+    assert results["test/scale"]["reason"] == "local run cache"
     assert results["test/offset"]["status"] == "cached"
-    assert results["test/offset"]["reason"] == "unchanged (generation)", dict(results)
+    assert results["test/offset"]["reason"] == "unchanged", dict(results)

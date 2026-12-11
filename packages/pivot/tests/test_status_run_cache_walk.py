@@ -237,30 +237,39 @@ def _walk_rows(runner: click.testing.CliRunner) -> list[dict[str, Any]]:
     return _status_rows(runner, "--remote-run-cache")
 
 
-def _hit(stage: str) -> dict[str, Any]:
+def _hit(stage: str, root: pathlib.Path) -> dict[str, Any]:
     """The status row of a stage the remote's row resolves (design item 10)."""
     return {
         "name": stage,
         "status": "cached",
         "reason": _REMOTE_REASON,
         "upstream_stale": [],
+        "outcome": "run_cache",
+        "run_key": helpers.lock_run_key(root, stage),
         "source": "remote",
     }
 
 
-def _stale(stage: str, reason: str, upstream: list[str] | None = None) -> dict[str, Any]:
-    """The status row of a stale stage: no ``source``."""
-    return {"name": stage, "status": "stale", "reason": reason, "upstream_stale": upstream or []}
+def _stale(
+    stage: str, reason: str, run_key: str | None, upstream: list[str] | None = None
+) -> dict[str, Any]:
+    """The status row of a run or a stage waiting for its producer, with no source."""
+    return {
+        "name": stage,
+        "status": "stale",
+        "reason": reason,
+        "upstream_stale": upstream or [],
+        "outcome": "waits" if upstream else "run",
+        "run_key": run_key,
+    }
 
 
-def _chain_stale_below(first_reason: str) -> list[dict[str, Any]]:
-    """The chain's rows in a clone with no lock when p/first is stale for ``first_reason``: each
-    stage below it as `pivot status` gives it without the option, its own reason and its stale
-    upstream stage (``_compute_explanations_with_upstream``)."""
+def _chain_stale_below(first_reason: str, run_key: str) -> list[dict[str, Any]]:
+    """The first stage runs; each downstream stage waits for its direct producer."""
     return [
-        _stale("p/first", first_reason),
-        _stale("p/second", "No previous run", ["p/first"]),
-        _stale("p/third", "No previous run", ["p/second"]),
+        _stale("p/first", first_reason, run_key),
+        _stale("p/second", "Upstream stale (p/first)", None, ["p/first"]),
+        _stale("p/third", "Upstream stale (p/second)", None, ["p/second"]),
     ]
 
 
@@ -342,7 +351,7 @@ def test_walk_a_matching_lock_is_cached_locally(
 
     assert walked == [{**row, "source": "local"} for row in plain]
     assert [(row["name"], row["status"], row["reason"]) for row in walked] == [
-        (stage, "cached", "") for stage in _CHAIN
+        (stage, "cached", "unchanged") for stage in _CHAIN
     ]
     assert calls == []
 
@@ -376,6 +385,7 @@ def test_walk_a_local_row_is_cached_locally(
     url = bucket.remote.url
     with _clone(runner, tmp_path, url) as root:
         _invoke(runner, "repro", "--push")
+        expected_keys = {stage: helpers.lock_run_key(root, stage) for stage in _CHAIN}
         arrange(runner, root)
         calls = _record(mocker, url)
         local_reads = _record_local_rows(mocker)
@@ -387,6 +397,8 @@ def test_walk_a_local_row_is_cached_locally(
             "status": "cached",
             "reason": "local run cache",
             "upstream_stale": [],
+            "outcome": "run_cache",
+            "run_key": expected_keys[stage],
             "source": "local",
         }
         for stage in _CHAIN
@@ -407,12 +419,13 @@ def test_walk_a_local_row_whose_objects_are_gone_is_stale(
     url = bucket.remote.url
     with _clone(runner, tmp_path, url) as root:
         _invoke(runner, "repro", "--push")
+        run_key = helpers.lock_run_key(root, "p/first")
         _no_locks(runner, root)
         shared._lose_outputs_and_cache(root)
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
 
-    assert walked == _chain_stale_below("No previous run")
+    assert walked == _chain_stale_below("No previous run", run_key)
     assert calls == []
 
 
@@ -439,6 +452,8 @@ def test_walk_a_matching_lock_whose_outputs_are_gone_reads_no_remote_row(
         "status": "stale",
         "reason": "Outputs missing from cache",
         "upstream_stale": [],
+        "outcome": "run",
+        "run_key": helpers.lock_run_key(root, "p/first"),
         "recovery": types.Recovery.PULL_OUTPUTS.value,
     }
     assert calls == []
@@ -469,6 +484,8 @@ def test_walk_a_matching_lock_with_no_local_row_whose_outputs_are_gone_reads_no_
         "status": "stale",
         "reason": "Outputs missing from cache",
         "upstream_stale": [],
+        "outcome": "run",
+        "run_key": helpers.lock_run_key(root, "p/first"),
         "recovery": types.Recovery.PULL_OUTPUTS.value,
     }
     assert calls == []
@@ -515,6 +532,9 @@ def test_walk_a_remote_row_is_a_remote_hit(
             param_changes=[],
             dep_changes=[],
             upstream_stale=[],
+            outcome="run_cache",
+            run_key=helpers.lock_run_key(clone_a, stage),
+            waits_on=[],
             source="remote",
         )
         for stage in _CHAIN
@@ -544,7 +564,9 @@ def test_walk_no_row_is_stale(
         calls = _record(mocker, url)
         result = _invoke(runner, "status", "--remote-run-cache", "--json")
 
-    assert json.loads(result.stdout)["stages"] == _chain_stale_below("No previous run")
+    assert json.loads(result.stdout)["stages"] == _chain_stale_below(
+        "No previous run", helpers.lock_run_key(clone_a, "p/first")
+    )
     assert restores._rows_read(calls) == [("p/first", helpers.lock_run_key(clone_a, "p/first"))]
     assert "remote run cache" not in result.stderr
 
@@ -608,7 +630,7 @@ def test_walk_a_bad_remote_row_is_stale_and_named(
     detail = reason.removeprefix(head)
     for pattern in named:
         assert re.search(pattern, detail), (pattern, detail)
-    assert walked == _chain_stale_below(reason)
+    assert walked == _chain_stale_below(reason, run_key)
     assert _miss_lines(result.stderr) == [_miss_line(url, "p/first", run_key, detail)]
 
 
@@ -647,7 +669,7 @@ def test_walk_an_unreachable_remote_is_named_once(
     url = "s3://unreachable-bucket/cache"
     for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
         monkeypatch.setenv(name, value)
-    with _clone(runner, tmp_path, url, _PAIR_PIPELINE):
+    with _clone(runner, tmp_path, url, _PAIR_PIPELINE) as root:
         calls = _record(mocker, url)
         result = _invoke(runner, "status", "--remote-run-cache", "--json")
 
@@ -659,8 +681,8 @@ def test_walk_an_unreachable_remote_is_named_once(
     reason = walked[reached]["reason"]
     assert reason.startswith(head), reason
     detail = reason.removeprefix(head)
-    assert walked[reached] == _stale(reached, reason)
-    assert walked[other] == _stale(other, "No previous run")
+    assert walked[reached] == _stale(reached, reason, helpers.workspace_run_key(root, reached))
+    assert walked[other] == _stale(other, "No previous run", helpers.workspace_run_key(root, other))
     warnings = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
     assert warnings == [
         f"Remote '{_REMOTE}' ({url}) cannot be reached: {detail}{_UNREACHABLE_TAIL}"
@@ -713,7 +735,7 @@ def test_walk_after_an_unreachable_producer_reads_the_remote_no_more(
     for name, value in {"AWS_ENDPOINT_URL": restores._REFUSED, **restores._AWS_KEYS}.items():
         monkeypatch.setenv(name, value)
     files = {**_TREE_FILES, **_IN_FILES}
-    with _clone(runner, tmp_path, url, _TREE_BESIDE_PIPELINE, files):
+    with _clone(runner, tmp_path, url, _TREE_BESIDE_PIPELINE, files) as root:
         calls = _record(mocker, url)
         result = _invoke(runner, "status", "--remote-run-cache", "--json")
 
@@ -721,7 +743,9 @@ def test_walk_after_an_unreachable_producer_reads_the_remote_no_more(
     warnings = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
     assert len(warnings) == 1, result.stderr
     walked = {row["name"]: row for row in json.loads(result.stdout)["stages"]}
-    assert walked["p/shout"] == _stale("p/shout", "No previous run")
+    assert walked["p/shout"] == _stale(
+        "p/shout", "No previous run", helpers.workspace_run_key(root, "p/shout")
+    )
 
 
 def test_walk_a_refused_remote_is_named(
@@ -736,7 +760,7 @@ def test_walk_a_refused_remote_is_named(
     for name, value in restores._AWS_KEYS.items():
         monkeypatch.setenv(name, value)
     restores._s3_reads_raise(mocker, monkeypatch, rows._s3_error("AccessDenied", 403, "GetObject"))
-    with _clone(runner, tmp_path, url):
+    with _clone(runner, tmp_path, url) as root:
         calls = _record(mocker, url)
         result = _invoke(runner, "status", "--remote-run-cache", "--json")
 
@@ -748,7 +772,7 @@ def test_walk_a_refused_remote_is_named(
     detail = reason.removeprefix(head)
     assert re.search(r"(?i)access ?denied", detail), detail
     assert stage == "p/first"
-    assert walked == _chain_stale_below(reason)
+    assert walked == _chain_stale_below(reason, helpers.workspace_run_key(root, "p/first"))
     assert _miss_lines(result.stderr) == [_miss_line(url, "p/first", run_key, detail)]
 
 
@@ -770,7 +794,9 @@ def test_walk_below_a_stale_stage_is_stale_and_reads_nothing(
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
 
-    assert walked == _chain_stale_below("No previous run")
+    assert walked == _chain_stale_below(
+        "No previous run", helpers.workspace_run_key(root, "p/first")
+    )
     ((stage, run_key),) = restores._rows_read(calls)
     assert stage == "p/first"
     assert run_key != helpers.lock_run_key(clone_a, "p/first")
@@ -790,7 +816,7 @@ def test_walk_a_chain_of_remote_rows_is_three_remote_hits(
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
 
-    assert walked == [_hit(stage) for stage in _CHAIN]
+    assert walked == [_hit(stage, clone_a) for stage in _CHAIN]
     assert restores._rows_read(calls) == [
         (stage, helpers.lock_run_key(clone_a, stage)) for stage in _CHAIN
     ]
@@ -810,14 +836,20 @@ def test_walk_a_changed_middle_stage_stales_it_and_below(
         'return first + "!"', 'return first + "?"'
     )
     assert changed != shared._pipeline(tmp_path / "stage-runs.log")
-    with _clone(runner, tmp_path, url, changed):
+    with _clone(runner, tmp_path, url, changed) as root:
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
 
     assert walked == [
-        _hit("p/first"),
-        _stale("p/second", "No previous run"),
-        _stale("p/third", "No previous run", ["p/second"]),
+        _hit("p/first", clone_a),
+        _stale(
+            "p/second",
+            "No previous run",
+            helpers.workspace_run_key(
+                root, "p/second", dep_hashes=shared._lock_data(clone_a, "p/second")["dep_hashes"]
+            ),
+        ),
+        _stale("p/third", "Upstream stale (p/second)", None, ["p/second"]),
     ]
     read = restores._rows_read(calls)
     assert [stage for stage, _ in read] == ["p/first", "p/second"]
@@ -1279,7 +1311,7 @@ def test_walk_forced_reads_no_row(
     is read."""
     url = bucket.remote.url
     _pushed_clone(runner, tmp_path, url)
-    with _clone(runner, tmp_path, url):
+    with _clone(runner, tmp_path, url) as root:
         plain_dry = _invoke(runner, "repro", "--dry-run", "--force", "--json").stdout
         plain_explain = _invoke(runner, "repro", "--explain", "--force").stdout
         calls = _record(mocker, url)
@@ -1288,7 +1320,26 @@ def test_walk_forced_reads_no_row(
 
     assert (dry.stdout, explain.stdout) == (plain_dry, plain_explain)
     assert json.loads(dry.stdout) == {
-        "stages": {stage: {"would_run": True, "reason": "forced"} for stage in _CHAIN}
+        "stages": {
+            "p/first": {
+                "would_run": True,
+                "reason": "forced",
+                "outcome": "run",
+                "run_key": helpers.workspace_run_key(root, "p/first"),
+            },
+            "p/second": {
+                "would_run": True,
+                "reason": "Upstream stale (p/first)",
+                "outcome": "waits",
+                "run_key": None,
+            },
+            "p/third": {
+                "would_run": True,
+                "reason": "Upstream stale (p/second)",
+                "outcome": "waits",
+                "run_key": None,
+            },
+        }
     }
     assert calls == []
 
@@ -1321,7 +1372,7 @@ def test_walk_expands_a_template_whose_producer_is_a_remote_hit(
         calls = _record(mocker, url)
         walked = _walk_rows(runner)
 
-    assert walked == [_hit(name) for name in names]
+    assert walked == [_hit(name, clone_a) for name in names]
     assert sorted(restores._rows_read(calls)) == sorted(pushed.items())
     assert restores._downloaded(calls) == [record["hash"]]
     assert shared._cache_objects(root) == set()
@@ -1352,7 +1403,7 @@ def test_walk_takes_the_remote_listing_over_an_older_committed_one(
             (root / relpath).write_text(text)
         walked = _walk_rows(runner)
 
-    assert walked == [_hit(name) for name in names]
+    assert walked == [_hit(name, clone_a) for name in names]
 
 
 def test_repro_runs_after_a_remote_row_with_an_inline_directory(
@@ -1413,7 +1464,7 @@ def test_walk_does_not_use_another_producers_listing_for_the_same_hash(
         walked = {row["name"]: row for row in _walk_rows(runner)}
         assert record_b["hash"] not in shared._cache_objects(root)
 
-    assert walked["p/plan_a"] == _hit("p/plan_a")
+    assert walked["p/plan_a"] == _hit("p/plan_a", pushed)
     assert walked["p/plan_b"]["status"] == "cached"
     assert walked["p/plan_b"]["source"] == "local"
     assert {name for name in walked if name.startswith("p/cut_a@")} == {
@@ -1475,12 +1526,14 @@ def test_walk_a_remote_producer_whose_listing_cannot_be_read_leaves_the_template
     reason = walked["p/plan"]["reason"]
     assert reason.startswith("No previous run; remote run cache: "), reason
     assert record["hash"] in reason
-    assert walked["p/plan"] == _stale("p/plan", reason)
+    assert walked["p/plan"] == _stale("p/plan", reason, helpers.lock_run_key(clone_a, "p/plan"))
     assert walked["p/cut"] == {
         "name": "p/cut",
         "status": "not_expanded",
         "reason": f"{status.NOT_EXPANDED_REASON_PREFIX}: waits for 'p/plan': {reason}",
         "upstream_stale": [],
+        "outcome": "waits",
+        "run_key": None,
     }
 
 
@@ -1498,11 +1551,11 @@ def test_leave_out_dry_run_takes_the_walk(
     the walk's results, as `repro --dry-run --remote-run-cache` does: in clone B, whose p/second
     changed, p/first would skip from the remote's row, and the others would run."""
     url = bucket.remote.url
-    _pushed_clone(runner, tmp_path, url)
+    clone_a = _pushed_clone(runner, tmp_path, url)
     changed = shared._pipeline(tmp_path / "stage-runs.log").replace(
         'return first + "!"', 'return first + "?"'
     )
-    with _clone(runner, tmp_path, url, changed):
+    with _clone(runner, tmp_path, url, changed) as root:
         plain = _invoke(runner, "repro", "--dry-run", "--json", "--remote-run-cache")
         left_out = _invoke(
             runner, "repro", "--all", "--keep-going", "--dry-run", "--json", "--remote-run-cache"
@@ -1513,9 +1566,29 @@ def test_leave_out_dry_run_takes_the_walk(
         == json.loads(plain.stdout)
         == {
             "stages": {
-                "p/first": {"would_run": False, "reason": _REMOTE_REASON, "source": "remote"},
-                "p/second": {"would_run": True, "reason": "No previous run"},
-                "p/third": {"would_run": True, "reason": "No previous run"},
+                "p/first": {
+                    "would_run": False,
+                    "reason": _REMOTE_REASON,
+                    "outcome": "run_cache",
+                    "run_key": helpers.lock_run_key(clone_a, "p/first"),
+                    "source": "remote",
+                },
+                "p/second": {
+                    "would_run": True,
+                    "reason": "No previous run",
+                    "outcome": "run",
+                    "run_key": helpers.workspace_run_key(
+                        root,
+                        "p/second",
+                        dep_hashes=shared._lock_data(clone_a, "p/second")["dep_hashes"],
+                    ),
+                },
+                "p/third": {
+                    "would_run": True,
+                    "reason": "Upstream stale (p/second)",
+                    "outcome": "waits",
+                    "run_key": None,
+                },
             }
         }
     )
@@ -1621,38 +1694,45 @@ def test_walk_hits_count_as_current_for_quiet_and_suggestions(
 
 
 def _block(lines: list[str], stage: str) -> list[str]:
-    """The two lines after ``Stage: <stage>`` of an explanation's text."""
+    """The status, run key and reason lines after a stage's heading."""
     start = lines.index(f"Stage: {stage}")
-    return lines[start + 1 : start + 3]
+    return lines[start + 1 : start + 4]
 
 
-def _explain_text(result: click.testing.Result) -> None:
+def _explain_text(result: click.testing.Result, root: pathlib.Path) -> None:
     """The explanations' text, which the console writes to stderr (``console.Console``)."""
     lines = result.stderr.splitlines()
     for stage in _CHAIN:
         assert _block(lines, stage) == [
-            f"  Status: SKIP ({_REMOTE_REASON})",
+            f"  Status: RESTORE ({_REMOTE_REASON})",
+            f"  Run key: {helpers.lock_run_key(root, stage)}",
             f"  Reason: {_REMOTE_REASON}",
         ], result.stderr
 
 
-def _dry_run_text(result: click.testing.Result) -> None:
+def _dry_run_text(result: click.testing.Result, _root: pathlib.Path) -> None:
     assert result.stdout.splitlines() == [
         "Would run:",
-        *(f"  {stage}: would skip ({_REMOTE_REASON})" for stage in _CHAIN),
+        *(f"  {stage}: would restore ({_REMOTE_REASON})" for stage in _CHAIN),
     ]
 
 
-def _dry_run_json(result: click.testing.Result) -> None:
+def _dry_run_json(result: click.testing.Result, root: pathlib.Path) -> None:
     assert json.loads(result.stdout) == {
         "stages": {
-            stage: {"would_run": False, "reason": _REMOTE_REASON, "source": "remote"}
+            stage: {
+                "would_run": False,
+                "reason": _REMOTE_REASON,
+                "outcome": "run_cache",
+                "run_key": helpers.lock_run_key(root, stage),
+                "source": "remote",
+            }
             for stage in _CHAIN
         }
     }
 
 
-def _status_text(result: click.testing.Result) -> None:
+def _status_text(result: click.testing.Result, _root: pathlib.Path) -> None:
     assert result.stdout.splitlines()[:3] == [
         "Pipeline Status",
         "  3 stages: 3 cached, 0 stale",
@@ -1660,13 +1740,13 @@ def _status_text(result: click.testing.Result) -> None:
     ]
 
 
-def _status_json(result: click.testing.Result) -> None:
+def _status_json(result: click.testing.Result, root: pathlib.Path) -> None:
     stages = json.loads(result.stdout)["stages"]
-    assert stages == [_hit(stage) for stage in _CHAIN]
+    assert stages == [_hit(stage, root) for stage in _CHAIN]
     assert [list(row)[-1] for row in stages] == ["source"] * len(_CHAIN)
 
 
-def _explain_json(result: click.testing.Result) -> None:
+def _explain_json(result: click.testing.Result, root: pathlib.Path) -> None:
     stages = json.loads(result.stdout)["stages"]
     assert stages == [
         {
@@ -1679,6 +1759,8 @@ def _explain_json(result: click.testing.Result) -> None:
             "param_changes": [],
             "dep_changes": [],
             "upstream_stale": [],
+            "outcome": "run_cache",
+            "run_key": helpers.lock_run_key(root, stage),
             "source": "remote",
         }
         for stage in _CHAIN
@@ -1711,14 +1793,14 @@ def test_every_explanation_surface_names_a_remote_hit(
     tmp_path: pathlib.Path,
     bucket: shared._Bucket,
     argv: tuple[str, ...],
-    check: Callable[[click.testing.Result], None],
+    check: Callable[[click.testing.Result, pathlib.Path], None],
 ) -> None:
     """The renderings inventory: in clone B, where the remote's rows resolve the whole chain
     (C4), each surface of a walk result names each stage as a remote hit, in the words of the
     plan's "Renderings of a walk result" list."""
     url = bucket.remote.url
-    _pushed_clone(runner, tmp_path, url)
+    clone_a = _pushed_clone(runner, tmp_path, url)
     with _clone(runner, tmp_path, url):
         result = _invoke(runner, *argv, "--remote-run-cache")
 
-    check(result)
+    check(result, clone_a)

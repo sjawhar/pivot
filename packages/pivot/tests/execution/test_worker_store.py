@@ -79,7 +79,6 @@ def _make_worker_stage_info(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
 

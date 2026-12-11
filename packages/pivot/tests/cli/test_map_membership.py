@@ -258,7 +258,7 @@ def test_a_planned_instance_whose_lock_lacks_instance_of_gets_it_and_still_skips
 ) -> None:
     """The first run after the upgrade, with no edit, skips every stage and adds
     `instance_of: <mapped stage>` to each instance's lock, and nothing else: no other byte of a
-    lock, no generation (`p/tally@a` still skips on it) and no run-cache row. A key that leaves
+    lock and no run-cache row (`p/tally@a` still skips). A key that leaves
     the plan afterwards goes, as for any lock with the field."""
     root, home, stripped = _upgraded(tmp_path)
     rows = _run_cache_rows(root)
@@ -270,7 +270,7 @@ def test_a_planned_instance_whose_lock_lacks_instance_of_gets_it_and_still_skips
     assert {stage: status for stage, (status, _) in completed.items()} == dict.fromkeys(
         ["p/plan", "p/pack@a", "p/pack@c", "p/tally@a", "p/tally@c"], "cached"
     ), completed
-    assert completed["p/tally@a"] == ("cached", "unchanged (generation)"), completed
+    assert completed["p/tally@a"] == ("cached", "unchanged"), completed
     for path, before in stripped.items():
         name = path.relative_to(root / ".pivot" / "stages").as_posix().removesuffix(".lock")
         template, at, _ = name.rpartition("@")
@@ -321,7 +321,7 @@ def test_commit_and_a_run_cache_restore_write_instance_of(tmp_path: pathlib.Path
 
     assert record is not None and "instance_of" in record, record
     assert record["instance_of"] == "p/pack", record
-    assert restored["p/pack@c"] == ("cached", "unchanged (run cache)"), restored
+    assert restored["p/pack@c"] == ("cached", "local run cache"), restored
     for instance in ("p/pack@a", "p/pack@c"):
         assert "instance_of: p/pack\n" in locks[instance].read_text(), instance
 
@@ -456,7 +456,6 @@ def test_committing_a_replacement_variant_clears_its_predecessors_membership(
 @pytest.mark.parametrize(
     ("plan", "skip"),
     [
-        pytest.param({"a": 1, "b": 2, "c": 3}, "unchanged (generation)", id="generation"),
         pytest.param({"a": 5, "b": 2, "c": 3}, "unchanged", id="lock-comparison"),
     ],
 )
@@ -507,7 +506,7 @@ def test_a_deleted_variant_beside_the_unmapped_stage_that_skipped_on_an_instance
     variant = map_removal_project.completed(
         map_removal_project.events(helpers.run_pivot(root, home, "repro", "--json"))
     )
-    assert variant["p/pack@b"] == ("cached", "unchanged (generation)"), variant
+    assert variant["p/pack@b"] == ("cached", "unchanged"), variant
     kept = [root / ".pivot" / "stages" / "p" / "pack@b.lock", root / "data" / "p" / "pack@b.yaml"]
     before = {path: path.read_bytes() for path in kept}
     (root / "pipeline.py").write_text(
@@ -669,7 +668,7 @@ def test_a_deleted_variant_that_skipped_beside_an_instances_record_keeps_its_fil
     variants = map_removal_project.completed(
         map_removal_project.events(helpers.run_pivot(root, home, "repro", "--json"))
     )
-    assert variants["p/pack@b"] == ("cached", "unchanged (generation)"), variants
+    assert variants["p/pack@b"] == ("cached", "unchanged"), variants
     assert "instance_of" not in lock_path.read_text()
     assert map_removal_project.record_instance_of(root, "p/pack@b") is None
     kept = [lock_path, root / "data" / "p" / "pack@b.yaml"]

@@ -569,7 +569,7 @@ def test_run_explain_names_each_stage_outcome(
     result = runner.invoke(cli.cli, ["run", "--explain", *_DECIDED_TARGETS])
 
     assert result.exit_code == 0, result.output
-    shown = _explained(result.stdout)
+    shown = _explained(result.stderr)
     assert {name: word for name, (word, _) in shown.items()} == {
         "test/stage_a": "SKIP",
         "test/restored": "RESTORE",

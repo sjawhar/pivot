@@ -622,7 +622,7 @@ def test_an_output_read_then_restored_in_one_batch_leaves_one_index_entry(
     )
 
     with state.StateDB(state_dir) as state_db:
-        state_db.apply_deferred_writes("syn/make", [], DeferredWrites(file_hash_entries=batch))
+        state_db.apply_deferred_writes("syn/make", DeferredWrites(file_hash_entries=batch))
 
     with state.StateDB(state_dir, readonly=True) as state_db:
         index = dict(state_db.iter_prefix(b"inode:"))
@@ -649,7 +649,7 @@ def test_a_batch_that_moves_one_link_to_a_new_inode_keeps_the_other_links_hint(
         [(q, linked, content_hash), (p, linked, content_hash), (p, p.stat(), content_hash)]
     )
     with state.StateDB(state_dir) as state_db:
-        state_db.apply_deferred_writes("syn/make", [], DeferredWrites(file_hash_entries=batch))
+        state_db.apply_deferred_writes("syn/make", DeferredWrites(file_hash_entries=batch))
     another = tmp_path / "another" / "f.txt"
     another.parent.mkdir()
     os.link(q, another)

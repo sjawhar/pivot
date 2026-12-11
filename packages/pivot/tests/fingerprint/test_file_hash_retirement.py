@@ -1,4 +1,3 @@
-import contextlib
 import functools
 import gc
 import importlib.machinery
@@ -15,10 +14,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast, final
 
 import pytest
 import xxhash
-from tests import helpers
 from tests.fingerprint import source_races
 
-from pivot import api, compose, exceptions, loaded_source, project
+from pivot import api, compose, exceptions, explain, loaded_source, project, skip
 from pivot import registry as pivot_registry
 from pivot.executor import core, worker
 from pivot.storage import cache, state
@@ -636,7 +634,7 @@ class _RunCacheReads:
         if event == "call" and frame.f_code is state.StateDB.lookup_run_cache.__code__:
             self.local += 1
 
-    def read_remote(self, key: str, _objects: pathlib.Path) -> None:
+    def read_remote(self, _stage: skip.DecisionStage, key: str) -> None:
         self.remote.append(key)
 
 
@@ -645,9 +643,6 @@ def _helper_lifetime_worker_tiers(
 ) -> None:
     source_races.assert_reuse(manifest, reusable=reusable)
     with state.StateDB(root / ".pivot") as db:
-        generation = helpers.GenerationCase(root, db)
-        generation.lock_data["code_manifest"] = dict(manifest)
-        assert generation.can_skip(fingerprint=manifest) is reusable
         reads = _RunCacheReads()
         store = store_mod.WorkspaceStore(
             project_root=root,
@@ -655,35 +650,34 @@ def _helper_lifetime_worker_tiers(
             input_bindings={},
             cache_dir=root / ".pivot" / "cache" / "files",
         )
-        request = worker.RunCacheStage(
+        request = skip.DecisionStage(
             name="row23/stage",
             deps={},
             outs=[],
             incremental=False,
             unsafe_fingerprint=False,
-            force=False,
-            code_manifest=dict(manifest),
-            params={},
-            dep_hashes={},
-            lock_data=None,
+            fingerprint=dict(manifest),
+            params_instance=None,
+            overrides=None,
             instance_of=None,
         )
         taken = source_races._profiled(
             reads,
             functools.partial(
-                worker.take_run_cache_row,
+                skip.decide,
                 request,
-                store,
-                db,
-                state_dir=root / ".pivot",
-                project_root=root,
-                read_remote=reads.read_remote,
-                restore=False,
-                unit=contextlib.nullcontext,
-                commit=lambda restored: restored,
+                None,
+                explain.WorkspaceObserver(
+                    store,
+                    db,
+                    state_dir=root / ".pivot",
+                    project_root=root,
+                    read_remote=reads.read_remote,
+                ),
+                force=False,
             ),
         )
-        assert taken is None
+        assert taken.outcome == "run"
         assert bool(reads.local) is reusable, "native refusal must precede local run-cache reads"
         assert bool(reads.remote) is reusable, "native refusal must precede remote run-cache reads"
 
