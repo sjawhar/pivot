@@ -54,6 +54,7 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
     from pivot.storage import member_skip, track
 
     root = project.get_project_root()
+    errors = 0
 
     if targets:
         pairs = list[tuple[pathlib.Path, track.PvtData]]()
@@ -63,12 +64,19 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
                 pvt_path = project.normalize_path(t_path, base=root)
             else:
                 pvt_path = track.get_pvt_path(project.normalize_path(t_path, base=root))
-            pvt_data = track.read_pvt_file(pvt_path)
+            try:
+                pvt_data = track.read_pvt_file(pvt_path)
+            except OSError:
+                pvt_data = None
             if pvt_data is None:
-                click.echo(f"Skipping invalid .pvt: {display.escape_control(str(pvt_path))}")
+                errors += 1
+                message = display.compose("Cannot read .pvt: {path}", path=pvt_path)
+                click.echo(display.terminal_message(message), err=True)
                 continue
             if not track.is_import(pvt_data):
-                click.echo(f"Skipping non-import: {display.escape_control(str(pvt_path))}")
+                errors += 1
+                message = display.compose("Not an import: {path}", path=pvt_path)
+                click.echo(display.terminal_message(message), err=True)
                 continue
             pairs.append((pvt_path, pvt_data))
     else:
@@ -91,10 +99,11 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
             pairs.append((pvt_path, pvt_data))
 
     if not pairs:
+        if errors:
+            raise SystemExit(1)
         click.echo("No imports found to update.")
         return
 
-    errors = 0
     if dry_run:
         checks = asyncio.run(_batch_check(pairs))
         for (pvt_path, _), check_or_exc in zip(pairs, checks, strict=True):

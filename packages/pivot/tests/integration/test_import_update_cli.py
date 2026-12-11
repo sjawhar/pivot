@@ -28,7 +28,7 @@ from pivot.storage import listing, lock, state, track
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import click.testing
 
@@ -747,6 +747,164 @@ def test_metadata_only_import_under_a_state_named_dir_is_checked_by_update_dry_r
 # =============================================================================
 
 
+def _helper_missing_update_target(root: pathlib.Path) -> pathlib.Path:
+    return root / "missing.csv.pvt"
+
+
+def _helper_malformed_update_target(root: pathlib.Path) -> pathlib.Path:
+    path = root / "malformed.csv.pvt"
+    path.write_text("path: [unclosed\n")
+    return path
+
+
+def _helper_permission_unreadable_update_target(root: pathlib.Path) -> pathlib.Path:
+    path = _helper_non_import_update_target(root)
+    path.chmod(0)
+    with pytest.raises(PermissionError):
+        path.read_bytes()
+    return path
+
+
+def _helper_non_import_update_target(root: pathlib.Path) -> pathlib.Path:
+    data_path = root / "local.csv"
+    data_path.write_bytes(b"local content")
+    path = track.get_pvt_path(data_path)
+    track.write_pvt_file(
+        path,
+        track.PvtData(
+            path=data_path.name, hash=xxhash.xxh64(b"local content").hexdigest(), size=13
+        ),
+    )
+    return path
+
+
+def _helper_directory_update_target(root: pathlib.Path) -> pathlib.Path:
+    path = root / "directory.csv.pvt"
+    path.mkdir()
+    return path
+
+
+def _helper_component_file_update_target(root: pathlib.Path) -> pathlib.Path:
+    parent = root / "not-a-directory"
+    parent.write_bytes(b"keep this file")
+    return parent / "data.csv.pvt"
+
+
+def _helper_symlink_loop_update_target(root: pathlib.Path) -> pathlib.Path:
+    path = root / "loop.csv.pvt"
+    path.symlink_to(path.name)
+    return path
+
+
+_INVALID_UPDATE_TARGET = pytest.mark.parametrize(
+    ("prepare", "reason"),
+    [
+        pytest.param(_helper_missing_update_target, "Cannot read .pvt", id="missing"),
+        pytest.param(_helper_malformed_update_target, "Cannot read .pvt", id="malformed"),
+        pytest.param(
+            _helper_permission_unreadable_update_target, "Cannot read .pvt", id="permission"
+        ),
+        pytest.param(_helper_non_import_update_target, "Not an import", id="non-import"),
+        pytest.param(_helper_directory_update_target, "Cannot read .pvt", id="EISDIR"),
+        pytest.param(_helper_component_file_update_target, "Cannot read .pvt", id="ENOTDIR"),
+        pytest.param(_helper_symlink_loop_update_target, "Cannot read .pvt", id="ELOOP"),
+    ],
+)
+
+
+@_INVALID_UPDATE_TARGET
+@pytest.mark.parametrize(
+    "target_suffix", [pytest.param("", id="data-name"), pytest.param(".pvt", id="sidecar")]
+)
+def test_update_rejects_invalid_explicit_target(
+    runner: click.testing.CliRunner,
+    consumer: pathlib.Path,
+    prepare: Callable[[pathlib.Path], pathlib.Path],
+    reason: str,
+    target_suffix: str,
+) -> None:
+    pvt_path = prepare(consumer)
+    target = str(pvt_path.relative_to(consumer).with_suffix(target_suffix))
+
+    result = runner.invoke(cli.cli, ["update", target])
+
+    assert result.exit_code == 1, result.output
+    assert str(pvt_path) in result.stderr
+    assert reason in result.stderr
+    assert result.stdout == "", "invalid explicit targets are not a successful empty discovery"
+
+
+@_INVALID_UPDATE_TARGET
+def test_update_invalid_target_does_not_stop_valid_import(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    prepare: Callable[[pathlib.Path], pathlib.Path],
+    reason: str,
+) -> None:
+    _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    new_head = _helper_publish(source, bucket, "smoke/total", b"version two", "v2")
+    pvt_path = prepare(consumer)
+
+    result = runner.invoke(cli.cli, ["update", str(pvt_path), "total.txt"])
+
+    assert data_path.read_bytes() == b"version two", result.output
+    assert _helper_rev_lock(data_path) == new_head
+    assert result.exit_code == 1, result.output
+    assert str(pvt_path) in result.stderr
+    assert reason in result.stderr
+    assert f"Updated: {data_path}" in result.stdout
+    assert "No imports found to update." not in result.stdout
+
+
+@_INVALID_UPDATE_TARGET
+def test_update_dry_run_invalid_target_still_checks_valid_import(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    prepare: Callable[[pathlib.Path], pathlib.Path],
+    reason: str,
+) -> None:
+    old_head = _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    import_pvt = track.get_pvt_path(data_path)
+    before = import_pvt.read_bytes()
+    new_head = _helper_publish(source, bucket, "smoke/total", b"version two", "v2")
+    pvt_path = prepare(consumer)
+
+    result = runner.invoke(cli.cli, ["update", "--dry-run", str(pvt_path), "total.txt"])
+
+    assert f"Update available: {import_pvt}" in result.stdout, result.output
+    assert f"({old_head[:8]} → {new_head[:8]})" in result.stdout
+    assert result.exit_code == 1, result.output
+    assert str(pvt_path) in result.stderr
+    assert reason in result.stderr
+    assert data_path.read_bytes() == b"v1"
+    assert import_pvt.read_bytes() == before
+
+
+def test_update_implicit_discovery_updates_imports_only(
+    runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
+) -> None:
+    _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "total.txt")
+    local = _helper_non_import_update_target(consumer)
+    before = local.read_bytes()
+    new_head = _helper_publish(source, bucket, "smoke/total", b"version two", "v2")
+
+    result = runner.invoke(cli.cli, ["update"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Updated: {data_path}" in result.stdout
+    assert data_path.read_bytes() == b"version two"
+    assert _helper_rev_lock(data_path) == new_head
+    assert (consumer / "local.csv").read_bytes() == b"local content"
+    assert local.read_bytes() == before
+
+
 def test_update_leaves_current_import_untouched(
     runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
 ) -> None:
@@ -884,20 +1042,27 @@ def test_update_failure_of_one_import_does_not_stop_the_others(
     assert b_path.read_bytes() == b"b2"
 
 
-def test_update_skips_unreadable_and_non_import_targets(
+def test_update_reports_every_invalid_explicit_target(
     runner: click.testing.CliRunner, consumer: pathlib.Path
 ) -> None:
-    (consumer / "junk.csv.pvt").write_text("path: [unclosed\n")
-    track.write_pvt_file(
-        consumer / "local.csv.pvt", track.PvtData(path="local.csv", hash="cafebabe", size=1)
+    malformed = _helper_malformed_update_target(consumer)
+    local = _helper_non_import_update_target(consumer)
+    missing = _helper_missing_update_target(consumer)
+    before = local.read_bytes()
+
+    result = runner.invoke(
+        cli.cli, ["update", "malformed.csv", str(local), "missing.csv", str(missing)]
     )
 
-    result = runner.invoke(cli.cli, ["update", "junk.csv", "local.csv.pvt"])
-
-    assert result.exit_code == 0, result.output
-    assert f"Skipping invalid .pvt: {consumer / 'junk.csv.pvt'}" in result.output
-    assert f"Skipping non-import: {consumer / 'local.csv.pvt'}" in result.output
-    assert "No imports found to update." in result.output
+    assert result.exit_code == 1, result.output
+    assert str(malformed) in result.stderr
+    assert str(local) in result.stderr
+    assert result.stderr.count(str(missing)) == 2, "every named target is validated"
+    assert result.stdout == ""
+    assert (consumer / "local.csv").read_bytes() == b"local content"
+    assert local.read_bytes() == before
+    assert malformed.read_text() == "path: [unclosed\n"
+    assert not missing.exists()
 
 
 def test_update_with_corrupt_remote_keeps_last_good_file(

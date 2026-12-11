@@ -1133,7 +1133,14 @@ Update imported artifacts from their source repositories.
 pivot update [TARGETS...] [OPTIONS]
 ```
 
-If no TARGETS specified, updates all imports found in the project.
+With no targets, updates all imports found in the project. Ordinary tracked files are ignored.
+If no imports are found, prints `No imports found to update.` and exits 0.
+
+An explicit target may name a data file or its `.pvt` sidecar. Each missing, unreadable,
+malformed, or non-import sidecar is reported on stderr with its actual `.pvt` path. Other valid
+imports still update, but the command exits 1 if any named target is invalid, including when none
+are valid. With `--dry-run`, valid imports are checked without modifying files; invalid named
+targets still make the command exit 1.
 
 **Arguments:**
 
