@@ -1268,6 +1268,12 @@ type: a mapping shows one row for each nested key. Only the project's own
 `.pivot/config.yaml` sets the state directory. `--json` prints the values as JSON, with no source
 labels for any key.
 
+For a visible global state-directory row, the plain `--global` listing emits its ignored-value
+warning after flattening, before formatting values. This warning can precede a refusal while
+formatting a later value. If the by-kind `core = a mapping` row hides the state-directory rows,
+the recovered warning waits until every output row formats successfully, before any row is
+printed. `--json` does not emit this warning.
+
 Raw listings show an unsafe remote name as `***:<n>`, where `<n>` is its 1-based position among
 all entries in that file's `remotes` mapping, not just masked entries. Text and JSON use the
 same positions. A literal `***` name stays as written; a literal `***:2` contains `:` and is

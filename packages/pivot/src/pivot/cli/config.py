@@ -415,7 +415,7 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
         # `<state dir>/cache`, which the merged config does not hold.
         data["cache"]["dir"], _ = config.get_path_value(("cache", "dir"), files)
 
-    # Abbreviation can hide a state-directory row without changing its warning.
+    # Remember original state-directory rows that abbreviation can hide.
     has_global_state_dir_row = use_global and not output_json and _listing_has_state_dir_row(data)
 
     # The line where each top-level entry's value starts, in entry order: the loop below can
@@ -475,10 +475,13 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
     # labels each row with the file in effect for the row's key path and marks a value the state
     # directory cannot use.
     scope_source = config.ConfigSource.GLOBAL if use_global else config.ConfigSource.LOCAL
-    # Inside a project, every `--global` row that comes from the file's `core.state_dir` entry,
-    # whatever that value's type, is ignored: a mapping there flattens to several rows.
+    # Visible state-directory rows keep their warning before a later value-format refusal.
+    has_visible_global_state_dir_row = use_global and any(
+        _starts_at_state_dir(path) for _, path, _ in flat
+    )
+    # Inside a project, every visible global state-directory row keeps its ignored-source label.
     global_state_dir_ignored = (
-        use_global and has_global_state_dir_row and state_dir_mod.report_ignored_global_state_dir()
+        has_visible_global_state_dir_row and state_dir_mod.report_ignored_global_state_dir()
     )
     # Rows sort by the key text they show, so their order tells nothing of a hidden part, and
     # rows that show one text keep their file order (the sort is stable). Each is written before
@@ -531,6 +534,9 @@ def config_list(use_global: bool, use_local: bool, output_json: bool) -> None:
             ):
                 row += " invalid: core.state_dir must be a path"
             rows.append(row)
+    # Only a warning recovered from hidden rows waits for every output row to format.
+    if has_global_state_dir_row and not has_visible_global_state_dir_row:
+        state_dir_mod.report_ignored_global_state_dir()
     for row in rows:
         click.echo(row)
 
