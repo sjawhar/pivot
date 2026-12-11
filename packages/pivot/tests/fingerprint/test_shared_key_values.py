@@ -1716,6 +1716,13 @@ _NO_VALUES_CASES = {
         before='import functools\nfrom pivot import Pipeline, stage\n\n\ndef multiply(self, x, k=1):\n    return x * k\n\n\nclass Scaler:\n    apply = functools.partialmethod(multiply, k=2)\n\n    def twice(self, x):\n        return self.apply(x) * 2\n\n\n@stage\ndef result() -> str:\n    return str(Scaler().twice(1))\n\n\nwith Pipeline("probe") as pipeline:\n    result()\n',
         initial_output="4",
     ),
+    # The module that holds `Config` writes nothing for it; that global must not hold the class's
+    # `schema:` key as an absence beside the schema hash:
+    # dispatch://BET-2642/comment/cf407f6b-25ec-4c52-8a49-43be3960ff35
+    "pydantic-model-through-its-own-global": _Case(
+        before='import pydantic\nfrom pivot import Pipeline, stage\n\n\nclass Config(pydantic.BaseModel):\n    factor: int = 2\n\n\n@stage\ndef result() -> str:\n    return str(Config().factor)\n\n\nwith Pipeline("probe") as pipeline:\n    result()\n',
+        initial_output="2",
+    ),
 }
 
 
