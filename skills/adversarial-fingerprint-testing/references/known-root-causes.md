@@ -52,3 +52,40 @@ Regression: `test_fingerprint.py::test_resolve_annotations_individually_mixed`.
 A global or closure value of a library type (a numpy array, a `datetime`) is refused unless unsafe fingerprinting is on (`_process_captured_value`, `_check_non_scalar_capture`). Inside a partial, a default or a loader config, `_form` records it by its state or refuses it.
 
 Regression: `test_safe_fingerprinting.py::test_non_scalar_closure_capture_raises`, `test_fingerprint.py::test_unknown_library_value_inside_a_partial_is_refused`.
+
+### RC-8: shared manifest keys and displaced-object AST rows
+
+Distinct reached functions, classes or modules can share a value key. A last write on one node
+or a first-reached entry across nodes used to hide another object's default, constant, external
+callable, partial arguments or schema. A same-named object could also reuse another object's
+persistent AST row, losing a code `owner:` contribution on a warm walk.
+
+`_binding_scope` retains considered bindings even when `_put_value` writes nothing. `_project`
+groups holders by object identity across producer sites. Each holder observes its set of written
+values, or explicit absence if it wrote none. A `values:<key>`
+digest is added only with at least two holders and at least two distinct members in their
+observation union. Stable reach-path tags distinguish the holders without hashing addresses;
+ordinary entries stay unchanged. Missing global, class, receiver, module and loader-member
+reads retain absence, as do declared parameters without defaults and own dataclass fields
+without defaults or factories. Dataclass fields remain a separate producer; skipped reads,
+unreadable paths and refusals gain no extra missing-name members.
+
+`_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
+rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
+existing eligibility of stage/cache inner functions. Schema 48 prevents replay of old AST and
+manifest rows.
+
+Limit: one holder that writes two values under one key still gets no `values:` entry, so an
+earlier write can remain hidden. This is not a new code-multiplicity fix: repeated code bodies
+and swaps among three same-named functions remain outside it; code `owner:` contributions are
+separate.
+
+Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage`,
+`::test_a_shared_key_value_in_a_loader_reruns_the_stage`,
+`::test_missing_name_invalidates_manifest_cache`,
+`::test_live_loader_missing_name_changes_manifest`,
+`::test_a_second_process_on_a_warm_state_gives_the_cold_manifest`,
+`::test_only_an_object_its_name_holds_uses_the_persistent_row`,
+`::test_a_manifest_cached_under_schema_47_is_not_replayed`,
+`::test_equal_or_absent_observations_add_no_values_entry[wrapper-parameter-named-wrapped]`,
+and `test_shared_key_corpus.py::test_corpus_manifests_agree_cold_warm_and_replayed`.

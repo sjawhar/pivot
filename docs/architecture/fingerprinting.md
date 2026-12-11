@@ -83,6 +83,75 @@ sets `__code__`) once for the object. A reloaded module's functions have new cod
 are parsed again. A source file's resolved path is still worked out on each use, so a symlink
 retargeted during the pass is followed.
 
+## Shared value keys
+
+Distinct reached objects can share an ordinary manifest key, for example when a module defines
+the same function or class name twice. `fingerprint._project` adds `values:<key>` only when that
+value key has at least two distinct holders and the union of their observations has at least two
+distinct members. The ordinary entries keep their existing values and keys.
+
+A holder is the runtime object that holds a binding: a function, class, module namespace or
+loader instance. `_binding_scope` records each considered binding. `_project` groups those
+records by binding reference across producer sites, not by kind. The group's key family is every
+value key its members write, including nested names such as `<binding>.func` and
+`<binding>.__self__`. Each object considered for that binding holds those keys. A module and a
+function reading its globals share the same holder when they use the same raw namespace.
+A bound method's underlying function holds its defaults and cells. Holders are compared by
+identity during the walk; their addresses are never hashed.
+
+`_put_value` retains every value write, including repeated writes under one key. For each key,
+a holder observes the set of distinct values all its members wrote under that key. A holder
+that wrote none observes an explicit absence, encoded as JSON `null`. An empty string is a
+value, not absence. An empty member at one site does not erase a value the same holder wrote at
+another. Two holders that each observe `{1, h}` still get a `values:` entry: their union has two
+members, even though their sets are equal. A change to `h` changes that entry. One holder,
+holders that all observe one equal value, or holders that all observe absence add no entry.
+
+The digest combines one record per holder: its stable reach-path tag and its sorted observation
+set. The tag is the lexicographically smallest full path to that holder's members whose binding
+family includes the key, using walk steps such as `g:_FIRST`, `m:method` and `ca:SCALE`. A
+loader-member tag also includes `mro:<i>`, the defining class's index on the queried loader
+class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
+before hashing makes the digest independent of object addresses and process identity.
+
+Missing-name observations follow the producer's existing read paths:
+
+| Producer | Binding considered when no value is written |
+|----------|--------------------------------------------|
+| Parameters (`_process_default_values`) | Every declared positional and keyword-only parameter, even without a default or after its default is removed, plus extra names in `__kwdefaults__` |
+| Dataclass fields (`_process_dataclass_defaults`) | Every own declared field, with a default, a factory or neither; a field with neither observes absence |
+| Globals (`_process_closure_values`) | A non-dunder name loaded through a function's globals that neither that namespace nor its builtins holds |
+| Direct class and receiver reads (`_process_class_reads`, `_process_instance_class_attributes`) | A statically read name missing from every raw namespace on the queried user class's MRO; the queried class holds the absence |
+| Module attributes (`_process_module_dependency`) | A statically read attribute missing from the queried module; its raw namespace holds the absence |
+| Loader members (`_owned_loader_members`, `_expand_loader_class`) | A statically read name with no defining class on the searched MRO; each user class on that MRO holds its candidate binding and absence. A `super()` lookup searches only after its defining class |
+
+Dataclass fields are a separate producer, not a blanket exclusion from observations. Receiver
+and loader-member reads routed to those fields add no extra missing-name member; a direct
+`Cfg.f` read can still record a class-attribute observation. Skipped dunder reads, names that
+builtins or a library class supply, unreadable-value paths and reads that refuse the stage gain
+no extra missing-name members.
+
+The other producers have no separate missing-name branch. `_process_user_methods` and
+`_process_sourceless_namespace` enumerate held entries. `_process_model_config` follows a
+present attribute. `_process_model_schema` and `_expand_loader` record a schema or configuration
+without reading a possibly missing name. A schema's binding is `<class key>:schema`, separate
+from the global binding `<class key>`, so a module holding the model's name is not an absence
+holder of `schema:<class key>`. `_expand_function` records cache settings or an existing wrapper
+target; unreadable settings keep their existing path. Removing a Python wrapper's target changes
+the wrapper's key. An empty closure cell is refused by `_closure_vars`. A missing body-import target
+is refused or recorded by name by `_process_body_imports`, not recorded as a value absence.
+
+This records values under `default:`, `const:`, `ext:`, `partial:`, `schema:` and loader-config
+keys. Code hashes and `owner:` contributions remain separate. It adds no fix for code
+multiplicity, such as repeated bodies or swaps among three same-named functions. There is also
+a one-holder limit: two sites can write different values under one key for one object, and no
+`values:` entry is added. An earlier write can still be hidden by the last write, for example
+when one wrapper has both a parameter named `__wrapped__` and a wrapped user instance.
+
+`api.stage_fingerprint` returns these `values:` entries, and locks retain them. Consumers that
+enumerate accepted key prefixes must accept `values:`. `api.manifest_value` cannot compute one
+from a single object and raises `ValueError`.
+
 ## Normalization
 
 AST normalization ensures stable hashing:
@@ -404,6 +473,7 @@ a thread native code starts outside `_thread`. Each has a remedy:
 | A module created without a source file (CPython's `pyexpat.errors`, Cython's `_cython_3_3_0`) | It has no source to fingerprint; a change to it is a change to the library or interpreter that created it |
 | `pivot repro --no-commit`, then `pivot commit` of outputs edited by hand since that run | `pivot commit` records them against the static fingerprint, the "trust me" path, with the marks of the lock and of that run's record that were set for the same static code. When neither the lock nor the record is of the static code and the inputs on disk now, it refuses the stage over an `uncovered-import:` or `unreadable-source:` mark either holds for other code, which the commit has no source for, unless it carries such a mark anyway; an `edited-source:` mark alone refuses nothing, since it says only that the run's modules changed after Pivot loaded them, and a run of the code on disk now in a new pivot process records the same fingerprint without it. Outputs the run wrote, unchanged since, are recorded with the manifest the run kept in StateDB (`nocommit:<stage>`), its mark included, so the stage still reruns; when an input or a param of that run changed since, `pivot commit` refuses the stage, unless the record is stale and the lock already records those outputs with the current inputs: then it records the lock's manifest plus the run's marks when the static code is the same (`skip.carry_rerun_marks`) |
 | A result cached by an earlier Pivot version | If its static fingerprint is unchanged, it may be reused from its lock, which Pivot reads as it is, when that lock records only directories. An earlier Pivot recorded no executable bit for a single file, so a lock that records one holds a file entry with no `isexec`: `skip.check_stage` calls its stage changed, with the reason `Lock written before Pivot recorded executable bits` when no other reason applies (`--force`, code, params, a dependency's bytes, output paths, a rerun mark, unavailable reads), and `worker.can_skip_via_generation` declines to skip it, so the stage runs once and the check sees that run. No run-cache entry or shared row an earlier Pivot wrote is read: every run key holds each file dependency's executable bit and a marker of this key format (`run_history.compute_run_key`), so it matches no key an earlier version computed. `_CACHE_SCHEMA_VERSION` keys only the fingerprint caches in state.lmdb, not the lock or run cache. A stage whose static walk reaches a user class method or a user module gains entries in its manifest, so it reruns once as Code changed after the upgrade. That accepted one-time rerun writes the current manifest; later runs reuse it until code or inputs change. Run `pivot repro --force <stage>` once to re-check a stage you know imports dynamically. Upgrading from 0.10.4, a stage that reaches a library installed from git, a local path or a local archive gains that library's `dist:` key, so it reruns once as Code changed; so does a stage that reads the project's module through a library package (`company.local.f()` after `import company.local`, where `company` is a namespace package shared with an installed library), which gains that module's `module:` and `func:` entries (0.10.4 ran such a stage without them where its worker imported the module by name, from a `PYTHONPATH` entry or a `src` layout, and failed it in the worker where discovery sent the module by value); a stage that reaches neither keeps its code manifest. The same upgrade moves `_CACHE_SCHEMA_VERSION` from 43 to 47, so each stage's manifest and each function's AST hash are computed once more instead of read from their caches; that alone reruns nothing, because the `byname:` and `submodule:` entries the new version records never reach a lock, and the names of each function's defaults, which a manifest-cache entry now records, are in no manifest. Upgrading from 0.5.6 or earlier, every stage with outputs reruns once as Code changed, because each output's tag (`out:<key>:tag`) joined the manifest; that run is checked, so it marks a stage that imports dynamically |
+| Fingerprint caches written before schema 48 | Schema 48 keys persistent AST rows (`fp:`) and stage manifests (`sm:`) anew, so each is recomputed once rather than read from an older row. A stage reruns once where shared-key observations differ, including value beside absence, or where an old warm walk of a shared code key lost an `owner:` contribution. Objects whose qualified names do not resolve to them are hashed in each process instead of sharing an AST row: displaced redefined functions and classes, property accessors, unresolved `singledispatchmethod` functions, and a function replaced by a decorator without `functools.wraps`. Lambdas retain their line-and-column cache-name exemption. Stage and cache-wrapper chains retain the underlying function's old cache eligibility where resolution through builtin wrapper links reaches it; existing closure, wrapped-function and sourceless-class exclusions still apply |
 
 ### Code Edited After Discovery
 
@@ -495,8 +565,8 @@ file name gives a function the same code as the file's:
 - The bounds and constraints of such a function's type parameters are read from the file's text,
   not from the function.
 - Such a function and the file's own function of the same qualified name take the same manifest
-  key. When one stage reaches both, the manifest keeps the entries of the one it reaches first,
-  so a later change to a default of the other changes no manifest.
+  key. Ordinary entries keep their first-reached value, but each holder's value observations,
+  including absence, also count through `values:` under the [shared-value rule](#shared-value-keys).
 
 An ordinary edit of an annotation or a bound changes the file's bytes, so the stages that use the
 file rerun. Even for such a function, other annotations, bounds or constraints change behavior
@@ -1382,6 +1452,14 @@ Fingerprinting uses several `WeakKeyDictionary` caches to avoid repeated expensi
 
 These caches use weak references, so entries are automatically cleaned up when functions are garbage collected. They have no lock. Stages are fingerprinted in the `pivot` process, never in a worker (each worker process has its own memory), on the thread that asks: `pivot status` and `pivot commit` on their main thread, the engine's skip check and watched startup snapshot in anyio worker threads (`anyio.to_thread.run_sync`), a stage that the skip check did not fingerprint (under `--force`, or with no lock yet) on the engine's event loop when it is sent to a worker (`executor.core.prepare_worker_info`), a watch reload in a daemon thread; each of these asks for one stage at a time. An engine that serves RPC (`pivot repro --tui`, `pivot repro --watch --serve`, `pivot run --tui`) is the exception: it fingerprints for an `explain` request on its event loop (`engine.stage_queries.explain`) and for a `commit` request in a worker thread, waiting only for the startup snapshot and a reload (`Engine.wait_for_fingerprints`), so either can fingerprint while a run's skip check, or the other request, fingerprints on another thread, and the two share these caches.
 
+Shared-value collection retains binding records even when they write no value. Missing globals,
+class and module attributes, instance-only receiver names such as `self._x`, and missing loader
+members add empty records and recorded reads. A missing loader name adds at most one member and
+read per user class on the searched MRO. Collection retains those records plus their written
+value pairs; rendering sorts the observations for each shared key. A manifest-cache hit replays
+the extra reads to check that a missing name is still missing. This adds in-memory collection
+and replay work even when no `values:` entry is rendered; it is not only a rendering cost.
+
 The `dist:` keys are not in the manifest cache (`sm:`): `registry._compute_fingerprint` adds them after `fingerprint.get_stage_fingerprint_cached` returns, on a hit and a miss alike, because a reinstall to the same path changes no source file, read or by-name origin that a hit re-checks. What they need is read once per process by `installed_distributions`, under a lock, for one worker `sys.path` and one set of pivot's package directories: the metadata directories on the path and each `direct_url.json`; when a stage's keys are first asked for, and only when one of those distributions is installed from git, a local path or a local archive, or cannot be classified, every distribution's requirements (its `Requires-Dist` headers, and an `.egg-info` directory's `requires.txt` when its metadata has none) and RECORD for the distributions that can give a key or a refusal (those, each one whose requirements cannot be read, and each one that requires one of them, directly or through others); every RECORD of a directory, and the files under a reached package's or namespace package's directory, only for the refusal check of [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path), when that section says; the RECORD of each editable distribution of a directory, its paths not resolved, and no other RECORD, once, when `fingerprint.is_library_file` first asks about a file linked there ([Files Linked into site-packages](#files-linked-into-site-packages)); and a keyed distribution's files only when a stage first reaches it. Each RECORD is read once, whichever of these needs it first. A process that asks only about linked files, as a worker does while it imports, reads no requirement and builds no index of those distributions. Each path a RECORD lists for a key or a refusal, and each file under such a directory, is resolved to the path `os.path.realpath` gives, a name at a time from the nearest directory above it already resolved (an entry of the path, or one resolved for an earlier path): each new name, of a directory or of the file, costs one `os.path.islink`, and only a name that is a symbolic link, or is empty, `.` or `..`, is given to `realpath`, with the path up to it. The exception is a RECORD path of PATH_MAX bytes or more in its directory: it is given to `realpath` whole, which keeps nothing from one path to the next; the index still keeps every directory above each listed file, so one RECORD row costs memory of the order of its names times its length, bounded only by installed metadata, which Pivot trusts. Such a path can still name a file, a long name in a shorter directory (as a venv moved into a deep directory leaves it), which the walk lists and which can be a module's origin: it owns that file, and that file is not refused as one that no RECORD lists; its digest, where it is hashed, is `null` when `os.open` refuses the path as that long, so a change to its bytes changes no key. A RECORD path that can name no file (one with a NUL character or a name the filesystem encoding cannot encode) is not resolved: it owns no file, and its digest, where it is hashed, is `null`, as a missing file's is. A manifest with no `byname:` entry reads nothing, and on a path with no distribution installed from git, a local path or a local archive, and none Pivot cannot classify, `fingerprint.add_distribution_keys` looks up no module's origin.
 
 ## Manifest Key Prefixes
@@ -1403,6 +1481,7 @@ The fingerprint manifest uses prefixed keys to distinguish different types of tr
 | `dist:` | `dist:<name>`: the installed files of a distribution installed from git, a local path or a local archive, not editable, that owns the module of a `byname:` entry, or that such a distribution requires, directly or through others. `<name>` is the PEP 503 name (lower case, each run of `-`, `_` and `.` made one `-`) read from its `.dist-info` directory's name. The value is the xxh64 hex of the compact JSON array, sorted, of the content digest of each install of that name that gives the stage this key; a content digest is the xxh64 hex of the compact JSON array, in path order, of `[path, digest]` for each hashed file, `digest` being the xxh64 hex of the file's bytes read from disk, or `null` for a file that is missing or cannot be read, and the distribution's own `entry_points.txt` being named `.dist-info/entry_points.txt` (`installed_distributions.content_digest`, `key_value`). Added after the manifest cache and recorded in the lock: see [Libraries Installed from Git or a Local Path](#libraries-installed-from-git-or-a-local-path) | `dist:fix-lib` |
 | `loader:` | Loader class methods and config | `loader:pivot.loaders.CSV:load` |
 | `owner:` | `owner:[<module or null>,<ordinary key>]`: lossless code-hash coverage when a reached callable's source module differs from its ordinary key label or multiple distinct code hashes collide on one ordinary key. `null` records a source-free callable's code hash without claiming module ownership. `api.manifest_value` raises `ValueError` for `owner:` keys. | `owner:["helpers","dep:data:func:loaders.read.<wrapper>"]` |
+| `values:` | Digest of each holder's reach-path tag and observation set under a shared value key, including explicit absence. Added only for at least two holders whose observation union has at least two members; ordinary entries and code `owner:` contributions stay separate. `api.manifest_value` raises `ValueError`. See [Shared value keys](#shared-value-keys). | `values:default:myproject.helpers.scale.factor` |
 | `schema:` | Pydantic model JSON schema | `schema:myproject.params.TrainParams` |
 | `builtin:` | Built-in types (for deterministic hashing) | `builtin:list` |
 
