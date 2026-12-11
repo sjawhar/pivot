@@ -234,6 +234,27 @@ if "loky.backend.popen_loky_posix" in sys.orig_argv:
             time.sleep(0.01)
 """
 
+_LARGE_BOOTSTRAP_GATE = """\
+import os
+import pathlib
+import sys
+import time
+
+gate = pathlib.Path({gate!r})
+if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
+    paths = gate / "paths"
+    paths.mkdir()
+    for index in range(1024):
+        path = paths / (str(index).zfill(4) + "-" + "x" * 155)
+        path.mkdir()
+        sys.path.append(str(path))
+    (gate / "setup").write_text("ready")
+elif "loky.backend.popen_loky_posix" in sys.orig_argv:
+    (gate / ("held-" + str(os.getpid()))).write_text("held")
+    while not (gate / "release").exists():
+        time.sleep(0.01)
+"""
+
 
 @pytest.fixture
 def private_tmp() -> Generator[pathlib.Path]:
@@ -347,6 +368,11 @@ def _helper_runs_beside_a_held_worker(
     directory, and the startup gate in ``gate`` holds a starting worker."""
     started = any(_helper_ready(tmp_path / f"{name}-started", private_tmp) for name in _TWO_STAGES)
     return started and any(gate.glob("held-*"))
+
+
+def _helper_holds_bootstrap_worker(gate: pathlib.Path, private_tmp: pathlib.Path) -> bool:
+    """Whether the large bootstrap is set up, the manager started and a worker is held."""
+    return _helper_ready(gate / "setup", private_tmp) and any(gate.glob("held-*"))
 
 
 def _helper_send_stops(proc: subprocess.Popen[bytes], stops: list[tuple[bool, int, float]]) -> None:
@@ -814,6 +840,46 @@ def test_plain_watch_group_stop_preserves_cleanup_while_a_worker_starts(
             assert not locks, (
                 f"the interrupted stage test/{name}'s lock {locks} was committed after {stops}"
             )
+    finally:
+        release.touch()
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_group_sigterm_stops_a_worker_with_large_bootstrap(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """Group SIGTERM stops watch while a held worker cannot read its large bootstrap transfer."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    (project / ".pivot" / "config.yaml").write_text("core:\n  max_workers: 1\n")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    release = gate / "release"
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_LARGE_BOOTSTRAP_GATE.format(gate=str(gate)))
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    stops = "SIGTERM to the process group while a worker's large bootstrap transfer was blocked"
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    try:
+        _helper_wait_until(
+            proc,
+            tmp_path,
+            "bootstrap setup completed, a pymp-* directory appeared and a worker was held",
+            functools.partial(_helper_holds_bootstrap_worker, gate, private_tmp),
+        )
+        os.killpg(proc.pid, signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert not (project / "data" / "test" / "copy.txt").exists(), (
+            f"the interrupted stage's output was committed after {stops}"
+        )
+        locks = sorted(str(path) for path in (project / ".pivot").rglob("copy.lock"))
+        assert not locks, f"the interrupted stage's lock {locks} was committed after {stops}"
     finally:
         release.touch()
         _helper_kill_session(proc)
