@@ -59,14 +59,19 @@ class SourceRequest(NamedTuple):
 
 
 class ExactPositive(NamedTuple):
-    """A prepared exact-namespace code witness, reusable only within its authority revision."""
+    """A code witness whose answer depends only on the authority at `revision` and the request's
+    code and globals, so a later observation at that revision may reuse it. Only a prepared run
+    (its final code recorded), not an initial one, found in the exact `co_filename` bucket (no
+    `realpath` lookup, which reads the file system) and recorded with the request's own globals
+    (not any globals) qualifies; every other witness is decided again each time."""
 
     revision: source_types.Identity
     witness: SourceWitness
 
 
 class SourceCheck(NamedTuple):
-    """Weak runtime admission evidence; never owns a globals dictionary."""
+    """Runtime admission evidence: weak references to the subject and its code, never its globals
+    dictionary, and a strong reference to an exact positive's witness."""
 
     subject: weakref.ReferenceType[Any]
     code: weakref.ReferenceType[types.CodeType] | None
@@ -152,7 +157,8 @@ def _accepted(
 def code_witness(
     state: source_types.Payload, request: SourceRequest
 ) -> tuple[SourceWitness | None, ExactPositive | None]:
-    """Select the earliest matching run and its optional exact positive."""
+    """The earliest run that recorded the request's code object with its actual globals, or None
+    when no run did, and the run's `ExactPositive` when it qualifies for reuse."""
     filename = request.code.co_filename
     # `state.code_ids` is a superset of the code identities in `state.runs`: a miss matches no run.
     if id(request.code) in state.code_ids:

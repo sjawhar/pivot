@@ -2296,7 +2296,9 @@ def observe_source(
     previous: source_provenance.SourceCheck | None = None,
     revision: source_types.Identity | None = None,
 ) -> source_provenance.SourceObservation:
-    """Read source evidence, reusing only an exact function's same-revision exact positive."""
+    """Read one source decision and its weak check without repeating source-free admission; an
+    exact function's `previous` check is reused while its exact positive's revision is both
+    `revision`, the caller's attempt, and the current one."""
     if (
         type(obj) is types.FunctionType
         and previous is not None

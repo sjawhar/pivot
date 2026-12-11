@@ -65,15 +65,15 @@ def _helper_same_observation(
 def _helper_function(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> types.FunctionType:
-    path = root / "receipt_source.py"
+    path = root / "exact_source.py"
     filename = str(path)
     data = b'def value():\n    return "old"\n\nclass Worker:\n    pass\n'
     path.write_bytes(data)
     if case == "realpath":
-        alias = root / "receipt_alias.py"
+        alias = root / "exact_alias.py"
         alias.symlink_to(path)
         filename = str(alias)
-    module = types.ModuleType("receipt_source")
+    module = types.ModuleType("exact_source")
     module.__file__ = filename
     code = compile(data, filename, "exec")
     exec(code, vars(module))
@@ -125,7 +125,7 @@ def _helper_function(
         ("poisoned", False),
     ],
 )
-def test_only_the_selected_exact_prepared_run_gets_a_receipt(
+def test_only_the_selected_exact_prepared_run_gets_an_exact_positive(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str, eligible: bool
 ) -> None:
     function = _helper_function(tmp_path, monkeypatch, case)
@@ -150,7 +150,7 @@ def test_only_the_selected_exact_prepared_run_gets_a_receipt(
 
 
 @pytest.mark.parametrize("target", ["code", "method", "module", "class", "wrapper"])
-def test_nonfunction_subjects_never_receive_an_exact_receipt(
+def test_nonfunction_subjects_never_receive_an_exact_positive(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
     function = _helper_function(tmp_path, monkeypatch, "prepared")
@@ -169,7 +169,7 @@ def test_nonfunction_subjects_never_receive_an_exact_receipt(
 def test_repeated_attempt_observations_keep_recording_checks_and_selected_sources(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(source_races.OLD)
     function = route.load(monkeypatch).value
     with fingerprint.source_evidence(merge=False) as evidence:
@@ -189,7 +189,7 @@ def test_repeated_attempt_observations_keep_recording_checks_and_selected_source
 def test_observation_reuse_requires_both_attempt_and_live_authority_revision(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(source_races.OLD)
     module = route.load(monkeypatch)
     function = module.value
@@ -212,7 +212,7 @@ def test_observation_reuse_requires_both_attempt_and_live_authority_revision(
 def test_code_aba_matches_full_validation_and_permanently_invalidates_the_attempt(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(b'def value():\n    return "old"\n\ndef other():\n    return "new"\n')
     module = route.load(monkeypatch)
     function = cast("types.FunctionType", module.value)
@@ -234,7 +234,7 @@ def test_code_aba_matches_full_validation_and_permanently_invalidates_the_attemp
         assert not evidence.current(), "restoring code cannot erase the observed conflict"
 
 
-def test_raw_origin_aba_matches_full_validation_without_a_receipt(
+def test_raw_origin_aba_matches_full_validation_without_an_exact_positive(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module, unsafe = source_races.source_free(same_stat_project, monkeypatch, "A1")
@@ -253,7 +253,7 @@ def test_raw_origin_aba_matches_full_validation_without_a_receipt(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_same_code_different_actual_globals_cannot_share_a_receipt(
+def test_same_code_different_actual_globals_cannot_share_an_exact_positive(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, reverse: bool
 ) -> None:
     function = _helper_function(same_stat_project, monkeypatch, "prepared")
@@ -280,10 +280,10 @@ def test_same_code_different_actual_globals_cannot_share_a_receipt(
 
 @pytest.mark.parametrize("full", [False, True], ids=["cached", "full-witness"])
 @pytest.mark.parametrize("moment", ["before", "after"])
-def test_final_evidence_revision_guards_surround_receipt_validation(
+def test_final_evidence_revision_guards_surround_exact_positive_validation(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, full: bool, moment: str
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(source_races.OLD)
     module = route.load(monkeypatch)
     function = module.value
@@ -313,10 +313,10 @@ def test_final_evidence_revision_guards_surround_receipt_validation(
 
 
 @pytest.mark.parametrize("boundary", ["code_witness", "source_check"])
-def test_mutation_during_receipt_construction_never_certifies_another_code(
+def test_mutation_during_exact_positive_construction_never_certifies_another_code(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(b'def value():\n    return "old"\n\ndef other():\n    return "new"\n')
     module = route.load(monkeypatch)
     function = cast("types.FunctionType", module.value)
@@ -336,10 +336,10 @@ def test_mutation_during_receipt_construction_never_certifies_another_code(
     )
 
 
-def test_receipt_revision_is_the_payload_that_selected_the_witness(
+def test_exact_positive_revision_is_the_payload_that_selected_the_witness(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(source_races.OLD)
     module = route.load(monkeypatch)
     function = module.value
@@ -394,7 +394,7 @@ def test_ast_final_revision_guards_prevent_cache_publication(
     moment: str,
     expected_validations: int,
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(source_races.OLD)
     module = route.load(monkeypatch)
     function = module.value
@@ -425,10 +425,10 @@ def test_ast_final_revision_guards_prevent_cache_publication(
     assert not any(fingerprint._pending_ast_writes.values()), "stale AST work must not be persisted"
 
 
-def test_wrapper_target_selection_stays_outside_exact_receipt_reuse(
+def test_wrapper_target_selection_stays_outside_exact_positive_reuse(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    route = source_races.Route(same_stat_project, "receipt_source", "project")
+    route = source_races.Route(same_stat_project, "exact_source", "project")
     route.write(b"def value():\n    return own.value\n\ndef other():\n    return target.value\n")
     module = route.load(monkeypatch)
     module.value.__wrapped__ = module.other
