@@ -7994,14 +7994,14 @@ def _pydantic_model_parts(cls: type, builder: _FormBuilder) -> list[Any]:
         for name, attr in private.items()
     ]
     rest = [
-        [name, _sourceless_form(namespace[name], builder)]
+        [name, _sourceless_form(value, builder)]
         for name in sorted(namespace)
         if name not in _CLASS_NAMESPACE_NOISE
         and name not in _PYDANTIC_GENERATED
         and not name.startswith("__pydantic_")
         and name not in decorator_names
         and name not in private
-        and not _is_lazy_class_cache(cls, name, namespace[name])
+        and not _is_lazy_class_cache(cls, name, value := namespace[name])
     ]
     return [
         ["fields", field_forms],

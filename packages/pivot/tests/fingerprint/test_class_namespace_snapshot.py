@@ -703,7 +703,6 @@ _NO_CANONICAL_SLOTNAMES = [
 ]
 
 
-# S1, S2
 @pytest.mark.parametrize(
     ("shape", "function", "loop_variable", "owner_variable"),
     [
@@ -734,7 +733,6 @@ def test_a_pickle_in_another_thread_during_a_class_namespace_loop_keeps_the_mani
     assert case.manifest() == clean
 
 
-# S3; sixth loop (_exception_fields)
 @pytest.mark.parametrize(
     ("shape", "function", "loop_variable", "owner_variable", "write"),
     [
@@ -762,7 +760,6 @@ def test_a_pickle_in_another_thread_during_a_class_namespace_loop_keeps_the_mani
             _read_annotations_in_thread,
             id="is-user-class-other-thread",
         ),
-        # Sixth loop (_exception_fields)
         pytest.param(
             _builtins_exception,
             "_exception_fields",
@@ -796,7 +793,6 @@ def test_a_lazy_annotations_entry_written_during_a_class_namespace_loop_keeps_th
     assert case.manifest() == clean
 
 
-# S4
 @pytest.mark.parametrize(
     ("shape", "function", "loop_variable", "owner_variable", "write"),
     [
@@ -857,7 +853,6 @@ def test_a_namespace_change_during_a_scan_of_its_names_gives_the_manifest_before
     assert walked in (clean, after), "The walk should give the manifest of one namespace state"
 
 
-# S6 (locals-class), S7 annotations half (sourceless-class)
 @pytest.mark.parametrize("shape", _CLASSES_IN_A_VALUE)
 def test_reading_annotations_of_an_unannotated_class_in_a_value_keeps_the_manifest(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, shape: _Shape
@@ -872,7 +867,6 @@ def test_reading_annotations_of_an_unannotated_class_in_a_value_keeps_the_manife
     assert case.manifest() == before
 
 
-# S8
 @pytest.mark.parametrize("shape", _CLASSES_IN_A_VALUE)
 def test_assigned_annotations_and_an_edit_to_them_change_the_manifest(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, shape: _Shape
@@ -889,7 +883,6 @@ def test_assigned_annotations_and_an_edit_to_them_change_the_manifest(
     assert edited != assigned
 
 
-# S9
 @pytest.mark.parametrize("shape", _CLASSES_IN_A_VALUE)
 @pytest.mark.parametrize(
     ("attribute", "member"),
@@ -913,7 +906,6 @@ def test_a_member_added_to_a_class_in_a_value_changes_the_manifest(
     assert case.manifest() != before
 
 
-# S10
 def test_a_sourceless_class_holding_a_lock_stays_refused_after_lazy_entries_are_written(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -928,7 +920,6 @@ def test_a_sourceless_class_holding_a_lock_stays_refused_after_lazy_entries_are_
         case.manifest()
 
 
-# S11
 @pytest.mark.parametrize("shape", _CLASSES_IN_A_VALUE)
 @pytest.mark.parametrize(
     "content", [pytest.param({}, id="empty"), pytest.param({"x": int}, id="non-empty")]
@@ -947,7 +938,6 @@ def test_annotations_held_in_a_dict_subclass_change_the_manifest(
     assert case.manifest() != before
 
 
-# S5 (no-slots to frozenset-slots), S7 copy half (sourceless-class, sourceless-empty-slots)
 @pytest.mark.parametrize(
     ("shape", "canonical"),
     [
@@ -986,7 +976,6 @@ def test_a_copy_that_caches_the_canonical_slotnames_keeps_the_manifest(
     assert case.manifest() == before
 
 
-# S13, a list copyreg does not compute
 @pytest.mark.parametrize(
     ("shape", "written", "canonical"),
     [
@@ -1016,7 +1005,6 @@ def test_a_slotnames_entry_other_than_the_canonical_list_changes_the_manifest(
     assert with_written != fresh.manifest()
 
 
-# S13, a class with no canonical list
 @pytest.mark.parametrize(("shape", "write"), _NO_CANONICAL_SLOTNAMES)
 def test_a_slotnames_entry_of_a_class_with_no_canonical_list_changes_the_manifest(
     tmp_path: pathlib.Path,
@@ -1032,7 +1020,6 @@ def test_a_slotnames_entry_of_a_class_with_no_canonical_list_changes_the_manifes
     assert case.manifest() != before
 
 
-# S13, the hooks of a class with no canonical list
 @pytest.mark.parametrize(("shape", "write"), _HOOKED_SLOTNAMES)
 def test_fingerprinting_runs_no_hook_that_copyreg_runs_for_slotnames(
     tmp_path: pathlib.Path,
@@ -1049,7 +1036,6 @@ def test_fingerprinting_runs_no_hook_that_copyreg_runs_for_slotnames(
     assert case.module.CALLS == [], "Fingerprinting ran code that copyreg's reads would run"
 
 
-# S13, the check of a class whose namespace holds a `str` subclass key
 def test_the_slotnames_check_runs_no_eq_of_a_str_subclass_key(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1064,7 +1050,6 @@ def test_the_slotnames_check_runs_no_eq_of_a_str_subclass_key(
     assert case.module.CALLS == [], "The check ran the key's `__eq__`"
 
 
-# S14
 def test_a_sourceless_class_holding_a_lock_under_slotnames_is_refused(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
