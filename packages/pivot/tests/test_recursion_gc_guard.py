@@ -6,6 +6,7 @@ import functools
 import gc
 import io
 import sys
+import threading
 import types
 import typing
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from pivot import (
     cli,
     config_files,
     display,
+    exceptions,
     fingerprint,
     installed_distributions,
     loaded_source,
@@ -39,9 +41,13 @@ from tests.integration import serve_test_support
 if TYPE_CHECKING:
     import pathlib
 
+    from pytest_mock import MockerFixture
+
 
 type _Call = Callable[[], object]
 type _Outcome = tuple[type[BaseException] | None, object, str]
+type _ErrorCase = tuple[_Call, Callable[[_Outcome], None]]
+type _PrepareError = Callable[[pathlib.Path, MockerFixture], _ErrorCase]
 
 
 class _Observation(TypedDict):
@@ -573,3 +579,522 @@ def test_row7_always_failing_finalizer_is_not_silenced(
     )
     assert observation["hook_unchanged"], "Walk replaced the recording unraisable hook"
     assert observation["stderr_unchanged"], "Walk replaced sys.stderr"
+
+
+def _helper_run_state(call: _Call, *, enabled: bool) -> _Observation:
+    """Check the walk's GC state before collecting or restoring any harness state."""
+    before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
+    records = list[str]()
+    stream = io.StringIO()
+    try:
+        gc.collect()
+        gc.disable()
+        gc.set_threshold(711, 11, 11)
+        for number in range(5):
+            _Cycle(number, records)
+        if enabled:
+            gc.enable()
+        with contextlib.redirect_stderr(stream):
+            hook, stderr = sys.unraisablehook, sys.stderr
+            outcome = _helper_outcome(call)
+            hook_unchanged = sys.unraisablehook is hook
+            stderr_unchanged = sys.stderr is stderr
+            assert gc.isenabled() is enabled, "Walk changed the caller's GC enabled state"
+            assert gc.get_threshold() == (711, 11, 11), "Walk changed the caller's GC thresholds"
+            gc.collect()
+        return _Observation(
+            outcome=outcome,
+            stderr=stream.getvalue(),
+            records=records,
+            armed_codes=[],
+            hook_unchanged=hook_unchanged,
+            stderr_unchanged=stderr_unchanged,
+        )
+    finally:
+        gc.set_threshold(*before_thresholds)
+        if before_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+@pytest.mark.parametrize("place", _PLACES)
+def test_row3_caller_disabled_gc_stays_disabled_with_same_thresholds(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, place: _Place
+) -> None:
+    call = place["prepare"](tmp_path / "config.yaml")
+    clean = _helper_run(call, armed=False)
+    disabled = _helper_run_state(call, enabled=False)
+    for check in place["checks"]:
+        check(clean["outcome"])
+        check(disabled["outcome"])
+    assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"
+    _helper_assert_row2(clean, disabled)
+
+
+def _helper_check_exact(expected: _Outcome, outcome: _Outcome) -> None:
+    assert outcome == expected, "Non-recursion error changed its existing refusal or fallback"
+
+
+def _helper_error(call: _Call, expected: _Outcome) -> _ErrorCase:
+    return call, functools.partial(_helper_check_exact, expected)
+
+
+def _helper_check_error_p01(outcome: _Outcome) -> None:
+    assert outcome[0] is pydantic.ValidationError, "Invalid checkout mode must raise an enum error"
+    assert outcome[1] is None
+    assert outcome[2].splitlines()[:3] == [
+        "1 validation error for CacheConfig",
+        "checkout_mode.0",
+        "  Input should be 'hardlink', 'symlink' or 'copy' "
+        + "[type=enum, input_value='bogus', input_type=str]",
+    ], "The enum refusal must not become the too-deep refusal"
+
+
+def _helper_error_p01(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    modes = cast("list[Any]", ["bogus"])
+    return functools.partial(models.CacheConfig, checkout_mode=modes), _helper_check_error_p01
+
+
+def _helper_error_p02(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(config_files.parse_yaml, "*missing", path, as_dict=True),
+        (
+            exceptions.ConfigError,
+            None,
+            f"Invalid YAML in {path}: found undefined alias 'missing'\n"
+            + '  in "<file>", line 1, column 1',
+        ),
+    )
+
+
+def _helper_refusing_error(path: pathlib.Path) -> None:
+    with config_files.refusing_too_deep(path, 1001):
+        raise ValueError("boom")
+
+
+def _helper_error_p03(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(_helper_refusing_error, path), (ValueError, None, "boom")
+    )
+
+
+def _helper_error_p04(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(fingerprint._literal_value, ast.Name(id="x")),
+        (None, fingerprint._NOT_A_LITERAL, ""),
+    )
+
+
+def _helper_error_p05(_path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
+    mocker.patch.object(
+        fingerprint, "equals_literal", autospec=True, side_effect=RuntimeError("boom")
+    )
+    return _helper_error(
+        functools.partial(fingerprint._equals_literal_set, {1}, {1}),
+        (RuntimeError, None, "boom"),
+    )
+
+
+def _helper_error_p06a(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(loaded_source._default_matches, (1,), ast.Name(id="x")),
+        (None, True, ""),
+    )
+
+
+def _helper_error_p06b(_path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
+    mocker.patch.object(
+        loaded_source, "_matches_literal", autospec=True, side_effect=RuntimeError("boom")
+    )
+    return _helper_error(
+        functools.partial(loaded_source._default_matches, 1, ast.Constant(value=1)),
+        (RuntimeError, None, "boom"),
+    )
+
+
+def _helper_error_p07(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(config_io._written_text, path, {"a": object()}, ""),
+        (
+            exceptions.ConfigError,
+            None,
+            f"Cannot write {path} without changing what it means; the file is unchanged",
+        ),
+    )
+
+
+def _helper_error_p08(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    # An int constructor requires a scalar, so this raises ConstructorError inside the walk.
+    mark = cast("Any", ruamel.yaml.error).StringMark("invalid.yaml", 0, 0, 0, "", 0)
+    node = ruamel.yaml.nodes.SequenceNode(
+        "tag:yaml.org,2002:int", [], start_mark=mark, end_mark=mark
+    )
+    return _helper_error(
+        functools.partial(_helper_construct, node),
+        (config_files._BuildError, None, "cannot build the value at line 1"),
+    )
+
+
+def _helper_error_p09(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(
+            config_io.merged_config,
+            config_io.ConfigFile(path.with_name("global.yaml"), {}),
+            config_io.ConfigFile(path, {"core": {"max_workers": 0}}),
+        ),
+        (
+            exceptions.ConfigValidationError,
+            None,
+            f"Invalid config core.max_workers in {path}: 0; max_workers cannot be 0",
+        ),
+    )
+
+
+def _helper_error_p10(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    expected = config_io._Refusal(
+        ("remotes", "bad"),
+        "not-a-url",
+        "Remote 'bad': Invalid remote URL: ***. "
+        + "Expected format: s3://bucket/prefix or gs://bucket/prefix",
+    )
+    return _helper_error(
+        functools.partial(config_io._invalid_entries, "remotes", {"bad": "not-a-url"}),
+        (None, [expected], ""),
+    )
+
+
+def _helper_error_p11(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(models.validate_config_value, "core.max_workers", 0),
+        (exceptions.ConfigValidationError, None, "'core.max_workers': max_workers cannot be 0"),
+    )
+
+
+def _helper_error_p12(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(_helper_resolved_hints, "UndefinedName"), (None, {"return": int}, "")
+    )
+
+
+def _helper_error_p13(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    function = types.FunctionType(_helper_annotation_target.__code__, globals())
+    function.__annotations__ = {"x": "1 / 0", "return": int}
+    return _helper_error(
+        functools.partial(fingerprint._resolve_annotations_individually, function),
+        (None, {"return": int}, ""),
+    )
+
+
+def _helper_error_p14(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(
+            parameters.apply_overrides, _DeepParams(), "s", {"s": {"data": {"x": threading.Lock()}}}
+        ),
+        (TypeError, None, "cannot pickle '_thread.lock' object"),
+    )
+
+
+def _helper_error_c01(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    call = functools.partial(_helper_rpc, path.with_suffix(".sock"), b"{not json")
+    return functools.partial(anyio.run, call), _helper_check_c01
+
+
+def _helper_error_c02(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    expected = installed_distributions.Classification(
+        installed_distributions.InstallForm.UNCLASSIFIED,
+        "its direct_url.json is not JSON "
+        + "(Expecting property name enclosed in double quotes: line 1 column 2 (char 1))",
+    )
+    return _helper_error(
+        functools.partial(installed_distributions.classify, b"{bad"), (None, expected, "")
+    )
+
+
+def _helper_error_c03(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    expected = run_cache.RowMiss(
+        "unreadable",
+        "the row cannot be read: "
+        + "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+    )
+    return _helper_error(functools.partial(run_cache.parse_row, b"{bad"), (None, expected, ""))
+
+
+def _helper_error_c04(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    path = path.with_suffix(".json")
+    path.write_text("{bad")
+    return _helper_error(
+        functools.partial(data.load_dataframe, path, DataFileFormat.JSON),
+        (ValueError, None, "Expected object or value"),
+    )
+
+
+_ERROR_PLACES = [
+    pytest.param(_helper_error_p01, id="P01-checkout-mode-item"),
+    pytest.param(_helper_error_p02, id="P02-compose-document"),
+    pytest.param(_helper_error_p03, id="P03-refusing-too-deep"),
+    pytest.param(_helper_error_p04, id="P04-literal-value"),
+    pytest.param(_helper_error_p05, id="P05-equals-literal-set"),
+    pytest.param(_helper_error_p06a, id="P06a-default-matches-eval"),
+    pytest.param(_helper_error_p06b, id="P06b-default-matches-literal"),
+    pytest.param(_helper_error_p07, id="P07-written-text"),
+    pytest.param(_helper_error_p08, id="P08-construct-document"),
+    pytest.param(_helper_error_p09, id="P09-merged-config"),
+    pytest.param(_helper_error_p10, id="P10-invalid-entries"),
+    pytest.param(_helper_error_p11, id="P11-validate-config-value"),
+    pytest.param(_helper_error_p12, id="P12-resolved-type-hints"),
+    pytest.param(_helper_error_p13, id="P13-resolve-annotations-individually"),
+    pytest.param(_helper_error_p14, id="P14-merge-overrides"),
+    pytest.param(_helper_error_c01, id="C01-agent-rpc-decode"),
+    pytest.param(_helper_error_c02, id="C02-installed-distributions-classify"),
+    pytest.param(_helper_error_c03, id="C03-remote-run-cache-parse-row"),
+    pytest.param(_helper_error_c04, id="C04-show-data-read-json"),
+]
+
+
+@pytest.mark.parametrize("prepare_error", _ERROR_PLACES)
+@pytest.mark.parametrize(
+    "enabled", [pytest.param(True, id="enabled-before"), pytest.param(False, id="disabled-before")]
+)
+def test_row5_non_recursion_error_preserves_outcome_and_restores_gc(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    mocker: MockerFixture,
+    prepare_error: _PrepareError,
+    enabled: bool,
+) -> None:
+    call, check = prepare_error(tmp_path / "config.yaml", mocker)
+    clean = _helper_run(call, armed=False)
+    check(clean["outcome"])
+    observation = _helper_run_state(call, enabled=enabled)
+    check(observation["outcome"])
+    assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"
+    _helper_assert_row2(clean, observation)
+
+
+class _ThreadRun(TypedDict):
+    call: _Call
+    ready: threading.Lock
+    start: threading.Lock
+    outcomes: list[_Outcome]
+    records: list[str]
+    codes: list[str]
+    errors: list[BaseException]
+
+
+def _helper_locked() -> threading.Lock:
+    lock = threading.Lock()
+    lock.acquire()
+    return lock
+
+
+@final
+class _OverlapArm:
+    def __init__(self, workers: tuple[_ThreadRun, _ThreadRun], gate: types.CodeType | None) -> None:
+        self.monitor = _Arm(gate)
+        self.workers = workers
+        self.indices = dict[int, int]()
+        self.fired = [False, False]
+        self.finished = [False, False]
+        self.calls = [0, 0]
+        self.a_deep = _helper_locked()
+        self.b_deep = _helper_locked()
+        self.a_exited = _helper_locked()
+
+    def _helper_on_start(self, code: types.CodeType, _offset: int) -> None:
+        index = self.indices.get(threading.get_ident())
+        if index is None or self.fired[index]:
+            return
+        if self.monitor.gate is not None and code is not self.monitor.gate:
+            return
+        self.calls[index] += 1
+        if self.calls[index] & 3:
+            return
+        try:
+            sys._getframe(self.monitor.target)
+        except ValueError:
+            return
+        self.fired[index] = True
+        self.workers[index]["codes"].append(code.co_qualname)
+        # Lock methods stay in C: Event.wait/Barrier.wait would exhaust the remaining frames.
+        if index == 0:
+            self.a_deep.release()
+            assert self.b_deep.acquire(timeout=10), "B never reached its deep callback"
+        else:
+            self.b_deep.release()
+            assert self.a_exited.acquire(timeout=10), "A never exited its walk"
+            # A may already have collected its own cycles under a broken per-thread guard.
+            # B's fresh gen0 cycles distinguish premature enable from a shared active count.
+            gc.set_threshold(10**9, 10**9, 10**9)
+            for number in range(5):
+                _Cycle(number, self.workers[index]["records"])
+        gc.set_threshold(1, 1, 1)
+        self.finished[index] = True
+
+    def start(self) -> None:
+        sys.monitoring.register_callback(
+            self.monitor.tool, sys.monitoring.events.PY_START, self._helper_on_start
+        )
+        sys.monitoring.set_events(self.monitor.tool, sys.monitoring.events.PY_START)
+
+    def close(self) -> None:
+        self.monitor.close()
+
+
+def _helper_thread_walk(index: int, worker: _ThreadRun, overlap: _OverlapArm | None) -> None:
+    ready = False
+    try:
+        if overlap is not None:
+            overlap.indices[threading.get_ident()] = index
+        # Both calls have exactly the same worker stack, including line-sensitive YAML refusals.
+        worker["outcomes"].append(_helper_outcome(worker["call"]))
+        worker["ready"].release()
+        ready = True
+        assert worker["start"].acquire(timeout=10), "The controller never released this worker"
+        worker["outcomes"].append(_helper_outcome(worker["call"]))
+    except BaseException as error:
+        worker["errors"].append(error)
+    finally:
+        if not ready:
+            worker["ready"].release()
+        if index == 0 and overlap is not None:
+            _helper_release(overlap.a_exited)
+
+
+def _helper_release(lock: threading.Lock) -> None:
+    # After a failure, teardown and a worker can both release the same pre-acquired lock.
+    with contextlib.suppress(RuntimeError):
+        lock.release()
+
+
+def _helper_thread_run(call: _Call) -> _ThreadRun:
+    return _ThreadRun(
+        call=call,
+        ready=_helper_locked(),
+        start=_helper_locked(),
+        outcomes=[],
+        records=[],
+        codes=[],
+        errors=[],
+    )
+
+
+def _helper_run_threads(
+    calls: tuple[_Call, _Call], *, prearm: bool, gate: types.CodeType | None
+) -> tuple[list[_Observation], list[_Observation]]:
+    """Keep thresholds process-wide and join every worker before restoring harness state."""
+    before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
+    workers = (_helper_thread_run(calls[0]), _helper_thread_run(calls[1]))
+    overlap: _OverlapArm | None = None
+    threads = list[threading.Thread]()
+    clean_stream, armed_stream = io.StringIO(), io.StringIO()
+    try:
+        gc.collect()
+        gc.set_threshold(10**9, 10**9, 10**9)
+        gc.enable()
+        if not prearm:
+            overlap = _OverlapArm(workers, gate)
+        with contextlib.redirect_stderr(clean_stream):
+            hook, stderr = sys.unraisablehook, sys.stderr
+            for index, worker in enumerate(workers):
+                thread = threading.Thread(
+                    target=_helper_thread_walk,
+                    args=(index, worker, overlap),
+                    name=f"GC-walk-{index}",
+                )
+                thread.start()
+                threads.append(thread)
+            for worker in workers:
+                assert worker["ready"].acquire(timeout=10), "Worker never completed row 1"
+            errors = [error for worker in workers for error in worker["errors"]]
+            if errors:
+                raise BaseExceptionGroup("Row-1 worker failed", errors)
+            clean_hook_unchanged = sys.unraisablehook is hook
+            clean_stderr_unchanged = sys.stderr is stderr
+            with contextlib.redirect_stderr(armed_stream):
+                stderr = sys.stderr
+                for number in range(5):
+                    _Cycle(number, workers[0]["records"])
+                if overlap is None:
+                    for number in range(5):
+                        _Cycle(number, workers[1]["records"])
+                    # C parsers have no Python pause scope; release both real calls together.
+                    gc.set_threshold(1, 1, 1)
+                    workers[0]["start"].release()
+                    workers[1]["start"].release()
+                else:
+                    overlap.start()
+                    workers[0]["start"].release()
+                    assert overlap.a_deep.acquire(timeout=10), "A never reached its deep callback"
+                    workers[1]["start"].release()
+                for thread in threads:
+                    thread.join()
+                if overlap is not None:
+                    assert all(overlap.finished), "A deep monitoring callback failed or never ran"
+                    overlap.close()
+                    overlap = None
+                errors = [error for worker in workers for error in worker["errors"]]
+                if errors:
+                    raise BaseExceptionGroup("Overlapping worker failed", errors)
+                hook_unchanged = sys.unraisablehook is hook
+                stderr_unchanged = sys.stderr is stderr
+                # Checked after both joins, before any harness restore or explicit collection.
+                assert gc.isenabled(), "Overlapping walks left automatic GC disabled"
+                assert gc.get_threshold() == (1, 1, 1), "Walks changed the armed GC thresholds"
+                gc.collect()
+        clean, armed = list[_Observation](), list[_Observation]()
+        for worker in workers:
+            assert len(worker["outcomes"]) == 2, "Worker did not complete both calls"
+            clean.append(
+                _Observation(
+                    outcome=worker["outcomes"][0],
+                    stderr=clean_stream.getvalue(),
+                    records=[],
+                    armed_codes=[],
+                    hook_unchanged=clean_hook_unchanged,
+                    stderr_unchanged=clean_stderr_unchanged,
+                )
+            )
+            armed.append(
+                _Observation(
+                    outcome=worker["outcomes"][1],
+                    stderr=armed_stream.getvalue(),
+                    records=worker["records"],
+                    armed_codes=worker["codes"],
+                    hook_unchanged=hook_unchanged,
+                    stderr_unchanged=stderr_unchanged,
+                )
+            )
+        return clean, armed
+    finally:
+        for worker in workers:
+            _helper_release(worker["start"])
+        if overlap is not None:
+            _helper_release(overlap.b_deep)
+            _helper_release(overlap.a_exited)
+        for thread in threads:
+            thread.join()
+        if overlap is not None:
+            overlap.close()
+        gc.set_threshold(*before_thresholds)
+        if before_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+@pytest.mark.parametrize("place", _PLACES)
+def test_row6_concurrent_threads_preserve_outcome_and_gc_state(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, place: _Place
+) -> None:
+    calls = (
+        place["prepare"](tmp_path / "thread-a.yaml"),
+        place["prepare"](tmp_path / "thread-b.yaml"),
+    )
+    clean, armed = _helper_run_threads(calls, prearm=place["prearm"], gate=place["gate"])
+    for baseline, observation in zip(clean, armed, strict=True):
+        for check in place["checks"]:
+            check(baseline["outcome"])
+            check(observation["outcome"])
+        _helper_assert_row2(baseline, observation)
+    assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"
