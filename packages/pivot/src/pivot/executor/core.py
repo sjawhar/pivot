@@ -271,31 +271,139 @@ def _module_holding(obj: object, path: str) -> str | None:
 def _reduce_bound_method(
     method: _stdlib_types.MethodType,
 ) -> tuple[typing.Callable[..., object], tuple[object, object]]:
-    """Pickle a bound method as loky does, by its name on the object it is bound to, only when the
-    worker can find it by that name before anything sent by value is rebuilt; otherwise as
-    cloudpickle does, as the function and the object.
+    """Pickle by name only when the worker can reconstruct this binding before receiver state.
 
-    loky's pickler replaces cloudpickle's reducer for bound methods with ``getattr(obj, name)``.
-    The worker rebuilds each class cloudpickle sends by value (``_sent_by_value``) empty and sets
-    its attributes only after its whole dictionary unpickles, and a base sent by value whose
-    dictionary reaches its subclass (an ``__init_subclass__`` registry is one way) gets the
-    attributes that reach the subclass only after the worker rebuilds it (``Pickler``). So a
-    method bound to such a class keeps loky's form only when the first class of its MRO that
-    defines the name is sent by reference, which the worker imports whole, and that class gives
-    this method by the name: a validator a pydantic model's own dictionary binds under a name
-    ``BaseModel`` also defines (``validate``) is not ``BaseModel.validate``. Every other bound
-    method keeps loky's form: pickle finds a Cython function, such as the one behind
-    ``pd.Timestamp.now``, only through its class.
+    loky replaces cloudpickle's bound-method reducer with ``getattr(owner, name)``. For a
+    referenced receiver class, ``_referenced_method_binding`` proves that native lookup binds the
+    same function to the same receiver, without running a candidate getter or class-namespace key
+    equality. An instance must also have readable native dictionary storage with exact-string keys
+    and no shadow, or no dictionary storage.
+
+    A class sent by value loads empty, and gets its attributes only after its whole dictionary
+    unpickles. A base sent by value whose dictionary reaches a subclass gets the attributes that
+    reach the subclass only after the worker rebuilds it (``Pickler``). Keep the existing
+    first-MRO-definer and ``super`` checks for those classes: a pydantic validator held in its
+    own schema is not available yet, even if ``BaseModel`` defines the same name.
+
+    An unproved binding goes as cloudpickle's function and receiver. Proven Cython classmethods
+    such as ``pd.Timestamp.now`` keep loky's form, since pickle finds their functions only
+    through the class. An unprovable Cython binding can instead fail serialization in the sender;
+    reading an opaque descriptor or custom getter could silently reconstruct another value.
     """
     owner = method.__self__
     owner_class: type = owner if _of_type(owner, type) else type(owner)
     name = method.__name__
-    if _sent_by_value(owner_class):
+    by_value = _sent_by_value(owner_class)
+    class_mro_checked = False
+    if owner is not owner_class and _CLASS_DICTOFFSET(owner_class) != 0:
+        # Check class-MRO keys before instance_descriptors queries "__dict__" and "__slots__".
+        for cls in _CLASS_MRO(owner_class):
+            if any(type(key) is not str for key in _CLASS_DICT(cls)):
+                return _stdlib_types.MethodType, (method.__func__, owner)
+        class_mro_checked = True
+        descriptor = fingerprint.instance_descriptors(owner_class).dict_descriptor
+        if descriptor is None:
+            return _stdlib_types.MethodType, (method.__func__, owner)
+        try:
+            state: object = descriptor.__get__(owner, owner_class)
+        except AttributeError:
+            return _stdlib_types.MethodType, (method.__func__, owner)
+        # Even native membership can run a colliding key's equality. Exclude such keys first,
+        # and bypass any dictionary subclass's own iteration and membership methods.
+        if (
+            not issubclass(type(state), dict)
+            or any(type(key) is not str for key in _DICT_KEYS(state))
+            or _DICT_CONTAINS(state, name)
+        ):
+            return _stdlib_types.MethodType, (method.__func__, owner)
+    if by_value:
         definer = next((cls for cls in owner_class.__mro__ if name in vars(cls)), None)
         bases = cast("object", super(owner_class, owner))
         if definer is None or _sent_by_value(definer) or getattr(bases, name, None) != method:
             return _stdlib_types.MethodType, (method.__func__, owner)
+    elif not _referenced_method_binding(
+        method, owner_class, name, class_mro_checked=class_mro_checked
+    ):
+        return _stdlib_types.MethodType, (method.__func__, owner)
     return getattr, (owner, name)
+
+
+def _referenced_method_binding(
+    method: _stdlib_types.MethodType,
+    owner_class: type,
+    name: str,
+    *,
+    class_mro_checked: bool = False,
+) -> bool:
+    """Whether native lookup proves this binding from a plain function or exact classmethod."""
+    owner = _METHOD_SELF(method)
+    owner_type = type(owner)
+    is_class = owner is owner_class
+    function = _METHOD_FUNC(method)
+    native_getter = type.__getattribute__ if is_class else object.__getattribute__
+    getter_verified = False
+    type_entry_found = False
+    type_entry: object = None
+    for cls in _CLASS_MRO(owner_type):
+        namespace = _CLASS_DICT(cls)
+        if not class_mro_checked and any(type(key) is not str for key in namespace):
+            return False
+        if not getter_verified and "__getattribute__" in namespace:
+            if namespace["__getattribute__"] is not native_getter:
+                return False
+            getter_verified = True
+        if not type_entry_found and name in namespace:
+            type_entry = namespace[name]
+            type_entry_found = True
+        if getter_verified and type_entry_found:
+            break
+    if not getter_verified:
+        return False
+    if not is_class:
+        return (
+            type_entry_found
+            and type(type_entry) is _stdlib_types.FunctionType
+            and type_entry is function
+        )
+
+    if type_entry_found:
+        # A metaclass entry wins over the class only with both descriptor slots. Inspect its
+        # type's real MRO: asking the descriptor for those attributes could run its code.
+        has_get = False
+        has_data = False
+        for descriptor_class in _CLASS_MRO(type(type_entry)):
+            descriptor_namespace = _CLASS_DICT(descriptor_class)
+            if any(type(key) is not str for key in descriptor_namespace):
+                return False
+            has_get = has_get or "__get__" in descriptor_namespace
+            has_data = (
+                has_data
+                or "__set__" in descriptor_namespace
+                or "__delete__" in descriptor_namespace
+            )
+            if has_get and has_data:
+                return False
+
+    for cls in _CLASS_MRO(owner_class):
+        namespace = _CLASS_DICT(cls)
+        if any(type(key) is not str for key in namespace):
+            return False
+        if name not in namespace:
+            continue
+        raw = namespace[name]
+        return type(raw) is classmethod and _CLASSMETHOD_FUNC(cast("object", raw)) is function
+
+    # Only a class receiver can bind a metaclass-only function. A metaclass classmethod instead
+    # binds the metaclass, which is the original receiver only if the class is its own metaclass.
+    if not type_entry_found:
+        return False
+    if type(type_entry) is _stdlib_types.FunctionType:
+        return type_entry is function
+    return (
+        type(type_entry) is classmethod
+        and owner_type is owner_class
+        and _CLASSMETHOD_FUNC(cast("object", type_entry)) is function
+    )
 
 
 _JOB_REDUCERS: Final[Mapping[type, typing.Callable[[_stdlib_types.MethodType], object]]] = {
@@ -2027,6 +2135,10 @@ _CLASS_BASES: Final = cast(
     "typing.Callable[[type], tuple[type, ...]]", vars(type)["__bases__"].__get__
 )
 _CLASS_MRO: Final = cast("typing.Callable[[type], tuple[type, ...]]", vars(type)["__mro__"].__get__)
+# A missing native instance-dictionary descriptor proves absence only at a zero storage offset.
+_CLASS_DICTOFFSET: Final = cast(
+    "typing.Callable[[type], int]", vars(type)["__dictoffset__"].__get__
+)
 # A class's names, module and flags, read through ``type``'s own descriptors, which no metaclass's
 # ``__getattribute__`` answers (``_type_name``, ``_refusal_message``).
 _CLASS_NAME: Final = cast("typing.Callable[[type], str]", vars(type)["__name__"].__get__)
@@ -2059,6 +2171,7 @@ _DICT_VALUES: Final = cast("typing.Callable[[object], Iterable[object]]", dict.v
 _DICT_ITEMS: Final = cast("typing.Callable[[object], Iterable[tuple[object, object]]]", dict.items)
 _DICT_KEYS: Final = cast("typing.Callable[[object], Iterable[object]]", dict.__iter__)
 _DICT_GET: Final = cast("typing.Callable[[dict[str, object], str], object]", dict.get)
+_DICT_CONTAINS: Final = cast("typing.Callable[[object, object], bool]", dict.__contains__)
 _CLOSURE_CELLS: Final = cast(
     "typing.Callable[[tuple[_stdlib_types.CellType, ...]], Iterable[_stdlib_types.CellType]]",
     tuple.__iter__,

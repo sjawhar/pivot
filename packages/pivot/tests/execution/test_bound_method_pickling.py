@@ -330,6 +330,88 @@ class _CollidingKeyReceiver:
         raise RuntimeError("dictionary membership evaluated the key's equality property")
 
 
+class _CollidingNamespaceKey(str):
+    __slots__: tuple[str, ...] = ()
+    _target: ClassVar[str] = "_helper_entry"
+
+    @override
+    def __hash__(self) -> int:
+        return hash(self._target)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        reads = _LOOKUP_READS.get()
+        if reads is not None:
+            reads.append(f"__eq__:{self._target}")
+            raise RuntimeError("namespace lookup evaluated key equality")
+        return str.__eq__(self, other)
+
+
+class _CollidingDictNamespaceKey(_CollidingNamespaceKey):
+    __slots__: tuple[str, ...] = ()
+    _target: ClassVar[str] = "__dict__"
+
+
+def _helper_empty_getstate(self: object) -> dict[str, object]:
+    return {}
+
+
+def _helper_empty_setstate(self: object, state: dict[str, object]) -> None:
+    pass
+
+
+_ClassNamespaceKeyReceiver: type[Any] = type(
+    "_ClassNamespaceKeyReceiver",
+    (),
+    {
+        "__module__": __name__,
+        "__slots__": (),
+        _CollidingNamespaceKey("other"): 1,
+        "_helper_entry": _helper_entry,
+    },
+)
+
+_ClassReceiverNamespaceKeyReceiver: type[Any] = type(
+    "_ClassReceiverNamespaceKeyReceiver",
+    (),
+    {
+        "__module__": __name__,
+        _CollidingNamespaceKey("other"): 1,
+        "_helper_entry": classmethod(_helper_entry),
+    },
+)
+
+_DictNamespaceKeyReceiver: type[Any] = type(
+    "_DictNamespaceKeyReceiver",
+    (),
+    {
+        "__module__": __name__,
+        _CollidingDictNamespaceKey("other"): 1,
+        "_helper_entry": _helper_entry,
+        "__getstate__": _helper_empty_getstate,
+        "__setstate__": _helper_empty_setstate,
+    },
+)
+
+_MetaclassNamespaceKeyMeta: type[type] = type(
+    "_MetaclassNamespaceKeyMeta",
+    (type,),
+    {
+        "__module__": __name__,
+        _CollidingNamespaceKey("other"): 1,
+    },
+)
+
+_MetaclassNamespaceKeyReceiver: type[Any] = _MetaclassNamespaceKeyMeta(
+    "_MetaclassNamespaceKeyReceiver",
+    (),
+    {
+        "__module__": __name__,
+        "_helper_entry": classmethod(_helper_entry),
+    },
+)
+
+
 class _RecordingTimestampMeta(type):
     @override
     def __getattribute__(cls, name: str) -> Any:
@@ -882,6 +964,22 @@ _LOOKUP_CASES = [
     pytest.param(_helper_hidden_dictionary_method, id="B11-hidden-native-dictionary"),
     pytest.param(_helper_opaque_dictionary_method, id="B12-inaccessible-dictionary-storage"),
     pytest.param(_helper_colliding_key_method, id="B23-colliding-key-equality-property"),
+    pytest.param(
+        functools.partial(_helper_on_instance, _ClassNamespaceKeyReceiver),
+        id="B26-class-namespace-colliding-key",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _ClassReceiverNamespaceKeyReceiver),
+        id="B26-class-receiver-namespace-colliding-key",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _DictNamespaceKeyReceiver),
+        id="B26-dict-descriptor-namespace-colliding-key",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_class, _MetaclassNamespaceKeyReceiver),
+        id="B26-metaclass-namespace-colliding-key",
+    ),
 ]
 
 

@@ -134,6 +134,56 @@ does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends
 and LF can then make the copy's next `readline()` split differently from the sender's.
 Unbounded `readline()` sequences still match.
 
+### Bound methods
+
+Pivot's bound-method reducer (`core._reduce_bound_method`) uses `getattr(owner, name)` only
+when the worker can reconstruct that binding before the receiver's state loads. Otherwise it
+sends `types.MethodType(func, owner)`, preserving the original function, receiver and aliases
+within the pickle. The same reducer handles coordinator tasks, results and bound methods inside
+code that `core._JobPickler` sends by value to a stage's standard-library pool. It does not
+change `ForkingPickler`'s top-level bound-method dispatch.
+
+Every instance receiver must have no dictionary entry under the method's name. Pivot reads the
+real dictionary through a native descriptor, even when a property hides it. A present entry,
+including a false value or the bound method itself, requires `MethodType`: loading by name could
+return that value, or ask for state that the worker has not rebuilt yet. A missing native
+descriptor proves absence only when the native `type.__dictoffset__` is zero. Inaccessible
+storage also requires `MethodType`. Native iteration checks that every key in each class
+namespace and in the instance dictionary is an exact `str`, before keyed lookups can invoke a
+colliding key's equality.
+
+For a referenced receiver class, Pivot proves the binding without calling candidate getters.
+The first `__getattribute__` entry in the receiver type's native MRO must be
+`object.__getattribute__` for an instance or `type.__getattribute__` for a class; an explicit
+native-getter alias is valid. Pivot then reads class namespaces in MRO order, verifying
+exact-string keys in each class, metaclass and descriptor namespace before keyed membership.
+For a class receiver, a metaclass data descriptor takes precedence; otherwise the class's first
+entry wins, then the metaclass's first entry if the class has none. Descriptor flags come from
+the descriptor type's native MRO, without reading the descriptor's attributes.
+
+Only an exact plain function or exact `classmethod` can prove the binding, with function
+identity and the receiver that native lookup would bind. Thus a plain function in a class's own
+namespace does not prove a method manually bound to that class, and a classmethod does not
+prove a method bound to an instance. A metaclass-only function binds its class receiver, while
+a metaclass classmethod normally binds a different receiver. Properties, custom descriptors,
+descriptor subclasses, raw bound methods, static methods, missing entries and mismatches use
+`MethodType`. The proof neither invokes a descriptor nor compares methods for equality.
+
+For a receiver class sent by value, the existing reconstruction checks remain: the first MRO
+class defining the name must be sent by reference, and `getattr(super(owner_class, owner), name)`
+must give the same method. A class sent by value loads empty and receives its attributes last;
+its own pydantic validator can be needed before that, as can a method of a base whose dictionary
+reaches a subclass. The native instance-dictionary condition also applies to this branch.
+
+Ordinary `pandas.Timestamp.now` and `fromordinal`, and unchanged inherited versions on a
+by-value subclass, keep `getattr`: their exact classmethod descriptors wrap the same functions.
+Pickle finds those Cython functions only through the class. If a custom getter or another opaque
+binding prevents the proof, Pivot instead uses `MethodType`; serialization can then raise
+`exceptions.UnsendableValueError` in the coordinator before any worker runs. This is an accepted
+limit, rather than risking a wrong attribute at load. The metadata reads that
+`core._sent_by_value` already makes are unchanged and can run metaclass code; the new proof adds
+no receiver-hook reads.
+
 ### Joblib backends inside a stage
 
 Joblib is optional. Pivot runs a stage under joblib's threading backend by default; a stage can

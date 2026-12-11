@@ -12,17 +12,32 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pickled: stage functions, output TypedDicts and loader instances are module-level, and queues
   are manager queues, not `multiprocessing.Queue()` (`docs/contributing/gotchas.md`,
   Multiprocessing).
-- loky's pickler replaces cloudpickle's reducer for bound methods with `getattr(obj, name)`, which
-  fails for a class sent by value: the worker rebuilds it empty and sets its attributes last, so a
-  pydantic model's classmethod validator, held in its own schema, is not there yet. The
-  executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
-  pickle a bound method as cloudpickle does when cloudpickle sends its class by value
-  (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
-  qualified name), unless the first class of its MRO that defines the name is sent by reference
-  and gives this method by that name: while the worker rebuilds a subclass that the dictionary
-  of a base sent by value reaches, the base still lacks the attributes that reach it (next item).
-  Every other bound method keeps loky's form, since a Cython classmethod such as
-  `pd.Timestamp.now` pickles no other way.
+- loky's bound-method reducer uses `getattr(owner, name)`. The executor's `job_reducers`
+  (`core._reduce_bound_method`), which loky also uses for results, and `core._JobPickler` keep
+  that form only when the binding is safe to reconstruct before the receiver's state loads.
+  - For every instance receiver, a native dictionary read must find no entry under the method's
+    name. Any present value, even false or the method itself, requires `MethodType(func, owner)`.
+    A missing native descriptor proves absence only if the native `type.__dictoffset__` is zero.
+    Native key iteration rejects non-exact-string keys in class and instance dictionaries before
+    keyed lookup can run key equality.
+  - For a referenced receiver class, `core._referenced_method_binding` requires the native
+    `object.__getattribute__` or `type.__getattribute__`, including an explicit alias. It reads
+    native class, metaclass and descriptor MROs and namespaces after verifying exact-string keys,
+    respecting metaclass data-descriptor precedence. Only an exact plain function or `classmethod`
+    with the identical function and correct receiver proves the binding. No candidate getter or
+    method equality runs.
+  - For a class sent by value (`core._sent_by_value`), the existing conditions still apply:
+    the first MRO class defining the name must be sent by reference, and lookup through
+    `super(owner_class, owner)` must give this method. A class sent by value loads empty and
+    gets its attributes last; a pydantic validator held in its own schema is not there yet.
+    A base whose dictionary reaches a subclass can also lack that method (next item).
+  Every unproved binding uses `types.MethodType(func, owner)`, preserving ad-hoc functions and
+  receiver aliases. Proven Cython classmethods such as `pd.Timestamp.now` and `fromordinal`
+  keep `getattr`, since pickle finds their functions only through the class. An opaque Cython
+  binding, including one behind a custom getter, can instead raise `UnsendableValueError` in
+  the coordinator before any worker runs. This refusal is safer than loading a wrong attribute.
+  Existing metadata reads in `core._sent_by_value` are unchanged and can run metaclass code;
+  the new binding proof adds no receiver-hook reads.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
   cloudpickle's, except for a function, a module and a class sent by value, and for an object
