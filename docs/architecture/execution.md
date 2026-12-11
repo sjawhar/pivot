@@ -275,8 +275,10 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   reaches the object (where it finds none, it says that a value the stage reads holds the
   object), the object's own qualified type, the module and qualified name it advertises, if any,
   and the fix, as in the example below. The type's names come from `type`'s own descriptors, not
-  metaclass lookups; string subclasses are read through `str`'s own implementation. Pivot never
-  sends, in place of a wrapper it refuses, the function that the wrapper wraps. A submodule that
+  metaclass lookups. String subclasses use `str`'s own implementation. Only a string module
+  other than `builtins` prefixes the type's qualified name. Non-string module values are never
+  compared or formatted. Pivot never sends, in place of a wrapper it refuses, the function that
+  the wrapper wraps. A submodule that
   the coordinator sends with the stage because the stage reads it through its package goes only
   where its trial pickle succeeds or refuses an object that advertises such a name: the trial
   keeps pickle's own error for a lock that one of the

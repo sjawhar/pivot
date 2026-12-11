@@ -1267,8 +1267,8 @@ def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str]
     module = _CLASS_MODULE(kind)
     if _of_type(module, str):
         module = str.__str__(module)
-    if module != "builtins":
-        name = f"{module}.{name}"
+        if module != "builtins":
+            name = f"{module}.{name}"
     if metadata is not None:
         name = f"{name} standing for {metadata[0]}.{metadata[1]}"
     why = (

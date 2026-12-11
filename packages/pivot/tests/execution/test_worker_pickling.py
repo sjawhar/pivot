@@ -6564,20 +6564,33 @@ def call():
 
 @pytest.mark.parametrize("expression", ["VALUE", "BOX, helper()"], ids=["immediate", "deferred"])
 @pytest.mark.parametrize(
-    ("blocked", "extra"),
+    ("blocked", "extra", "expected_kind"),
     [
-        pytest.param("__qualname__", "", id="metaclass-qualname"),
-        pytest.param("__module__", "", id="metaclass-module"),
+        pytest.param("__qualname__", "", "wp_diagnostic.Outer.Value", id="metaclass-qualname"),
+        pytest.param("__module__", "", "wp_diagnostic.Outer.Value", id="metaclass-module"),
         pytest.param(
             None,
             'Outer.Value.__module__ = Text("wp_diagnostic")\n'
             + 'Outer.Value.__qualname__ = Text("Outer.Value")\n',
+            "wp_diagnostic.Outer.Value",
             id="str-subclass-names",
+        ),
+        pytest.param(None, "Outer.Value.__module__ = None\n", "Outer.Value", id="none-module"),
+        pytest.param(None, "Outer.Value.__module__ = 42\n", "Outer.Value", id="integer-module"),
+        pytest.param(
+            None,
+            "Outer.Value.__module__ = NonStringModule()\n",
+            "Outer.Value",
+            id="nonstring-module-overrides",
         ),
     ],
 )
 def test_a_refusal_names_the_own_type_without_running_its_metadata_overrides(
-    monkeypatch: pytest.MonkeyPatch, expression: str, blocked: str | None, extra: str
+    monkeypatch: pytest.MonkeyPatch,
+    expression: str,
+    blocked: str | None,
+    extra: str,
+    expected_kind: str,
 ) -> None:
     source = f"""\
 READS = []
@@ -6604,6 +6617,32 @@ class Text(str):
 
     def __ne__(self, other):
         raise RuntimeError("string override ran")
+
+
+class NonStringModule:
+    def __getattribute__(self, name):
+        READS.append(name)
+        raise RuntimeError("module attribute lookup ran")
+
+    def __ne__(self, other):
+        READS.append("__ne__")
+        raise RuntimeError("module override ran")
+
+    def __eq__(self, other):
+        READS.append("__eq__")
+        raise RuntimeError("module override ran")
+
+    def __str__(self):
+        READS.append("__str__")
+        raise RuntimeError("module override ran")
+
+    def __repr__(self):
+        READS.append("__repr__")
+        raise RuntimeError("module override ran")
+
+    def __format__(self, spec):
+        READS.append("__format__")
+        raise RuntimeError("module override ran")
 
 
 class Outer:
@@ -6634,13 +6673,13 @@ def call():
     with pytest.raises(exceptions.UnsendableValueError) as raised:
         executor_core.Pickler(io.BytesIO()).dump(item)
 
-    expected = _REFUSAL.format(binding="'VALUE'", kind="wp_diagnostic.Outer.Value")
+    expected = _REFUSAL.format(binding="'VALUE'", kind=expected_kind)
     assert (str(raised.value), call.refusal) == (expected, expected), (
         "the refusal and StageCall must retain the binding, qualified own type and repair"
     )
     assert raised.value.__cause__ is copies["ERROR"], "the own-reduction error must cause it"
     assert (copies["READS"], copies["VALUE"].reductions) == ([], 1), (
-        "diagnostics must run neither metaclass metadata lookups nor a second reduction"
+        "diagnostics must run neither metadata lookups or overrides nor a second reduction"
     )
 
 
