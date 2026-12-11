@@ -7,6 +7,7 @@ import functools
 import logging
 import os
 import pathlib
+import shlex
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import click
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping
 
 
-RestoreResult = Literal["restored", "skipped", "missing"]
+RestoreResult = Literal["restored", "skipped", "missing", "failed"]
 MAX_CONCURRENT_RESTORES = 32
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,9 @@ class RestoreOutcome(NamedTuple):
 
     A directory counts each file of its listing; a partial in-place restore counts the files
     it wrote as restored, the ones already on disk as skipped and the ones it could not get
-    from the cache as missing.
+    from the cache as missing. A ``failed`` target restored nothing and carries the ``error``
+    the command reports for it after the summary. A missing import carries its sidecar's
+    project-relative path (``import_sidecar``), which the summary names for ``pivot update``.
     """
 
     result: RestoreResult
@@ -63,15 +66,19 @@ class RestoreOutcome(NamedTuple):
     restored_files: int = 0
     skipped_files: int = 0
     missing_files: int = 0
+    error: str | None = None
+    import_sidecar: str | None = None
 
 
 class Expected(NamedTuple):
     """What a tracked path or stage output should hold: its recorded hash and, for a directory,
     how to read its listing (the committed listing file, else the cache's object). The reader
-    reads once per command: the ownership checks and the restore share its listing."""
+    reads once per command: the ownership checks and the restore share its listing. An import
+    carries the project-relative path of the ``.pvt`` it was parsed from (``import_sidecar``)."""
 
     output_hash: HashInfo
     read_members: Callable[[], listing.DirListing] | None = None
+    import_sidecar: str | None = None
 
 
 def _file_count(output_hash: HashInfo) -> int:
@@ -140,17 +147,44 @@ def _get_stage_output_info(
     return result, state_dirs
 
 
-def _tracked_expected(data_path: str, pvt_data: track.PvtData, cache_dir: pathlib.Path) -> Expected:
+def _tracked_expected(
+    data_path: str,
+    pvt_data: track.PvtData,
+    cache_dir: pathlib.Path,
+    sidecar: pathlib.Path | None = None,
+) -> Expected:
+    """What the tracked path ``data_path`` should hold, from its parsed ``.pvt`` (at ``sidecar``,
+    else beside the path)."""
     output_hash = track.pvt_to_hash_info(pvt_data)
     read_members = None
     if is_dir_hash(output_hash):
         read_members = functools.cache(
             functools.partial(track.tracked_members, pathlib.Path(data_path), pvt_data, cache_dir)
         )
-    return Expected(output_hash, read_members)
+    import_sidecar = None
+    if "source" in pvt_data:
+        import_sidecar = os.path.relpath(
+            sidecar if sidecar is not None else track.get_pvt_path(pathlib.Path(data_path)),
+            project.get_project_root(),
+        )
+    return Expected(output_hash, read_members, import_sidecar)
 
 
 _DIFFERENT_CONTENT = "with different content"
+
+
+def _listing_failure(path: pathlib.Path, error: OSError) -> RestoreOutcome:
+    """The failure of the target at ``path`` whose directory listing lookup raised ``error``."""
+    name = os.path.relpath(path, project.get_project_root())
+    return RestoreOutcome(
+        "failed",
+        name,
+        error=display.compose(
+            "Cannot restore '{target}': {why}",
+            target=name,
+            why=exceptions.describe_error(error),
+        ),
+    )
 
 
 def _on_disk_difference(
@@ -363,6 +397,8 @@ def _restore_path_locked(
         except exceptions.CorruptListingError as e:
             logger.warning("Cannot restore %s: %s", path, e.with_remedy())
             return RestoreOutcome("missing", path.name, missing_files=total)
+        except OSError as error:
+            return _listing_failure(path, error)
         # The ownership checks read the restored directory's files from the listing just read
         target = target.copy()
         target["restored_members"] = members
@@ -464,19 +500,22 @@ async def _checkout_files_async(
     *,
     targets: Mapping[str, ownership.ForcedRestore],
     batch: state.FileHashBatch | None = None,
+    collect_failures: bool = False,
 ) -> list[RestoreOutcome]:
     """Restore files in parallel and return what each restore did.
 
     ``targets`` says what each file's restore replaces (``_restore_targets``).
     ``hash_state_dirs`` maps a stage output's path to its stage's state directory, which
-    holds its file hashes; every other path's are in ``state_dir``.
+    holds its file hashes; every other path's are in ``state_dir``. With ``collect_failures``,
+    each immediate failure is returned as a ``failed`` outcome instead of raised.
 
     Raises:
-        click.ClickException: For immediate failures (aggregated if multiple).
+        click.ClickException: For immediate failures (aggregated if multiple), without
+            ``collect_failures``.
     """
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_RESTORES)
     outcomes = list[RestoreOutcome]()
-    immediate_errors = list[click.ClickException]()
+    immediate_errors = list[RestoreOutcome]()
 
     async def restore_one(abs_path_str: str, expected: Expected) -> None:
         path = pathlib.Path(abs_path_str)
@@ -494,14 +533,16 @@ async def _checkout_files_async(
                     target=targets[abs_path_str],
                     batch=batch,
                 )
+            if outcome.result == "missing" and expected.import_sidecar is not None:
+                outcome = outcome._replace(import_sidecar=expected.import_sidecar)
             outcomes.append(outcome)
             if callback:
                 callback(len(outcomes), len(files), outcome.name)
         except click.ClickException as e:
-            immediate_errors.append(e)
+            immediate_errors.append(RestoreOutcome("failed", path.name, error=e.message))
         except exceptions.OutputOwnershipError as e:
             # A swap's refusal (_refuse_swap), reported with the other immediate failures
-            immediate_errors.append(click.ClickException(display.text_of(e)))
+            immediate_errors.append(RestoreOutcome("failed", path.name, error=display.text_of(e)))
 
     # Anything else a restore raises leaves as an exception group, which the command's error
     # handler words (cli/decorators.py).
@@ -510,9 +551,11 @@ async def _checkout_files_async(
             _ = tg.create_task(restore_one(abs_path_str, expected))
 
     # Re-raise immediate failures (all of them, aggregated)
-    if immediate_errors:
-        msgs = [e.message for e in immediate_errors]
-        raise click.ClickException(display.join("\n", msgs))
+    if immediate_errors and not collect_failures:
+        raise click.ClickException(
+            display.join("\n", [outcome.error for outcome in immediate_errors if outcome.error])
+        )
+    outcomes.extend(immediate_errors)
 
     return outcomes
 
@@ -553,6 +596,7 @@ def _validate_and_build_files(
     tracked_files: dict[str, track.PvtData],
     stage_outputs: dict[str, Expected],
     cache_dir: pathlib.Path,
+    import_sidecars: Mapping[str, pathlib.Path] | None = None,
 ) -> tuple[dict[str, Expected], dict[str, str | None]]:
     """Validate targets and build the files dict for checkout, with the stage output restores
     among them (path -> the stage, when the target named it).
@@ -601,7 +645,10 @@ def _validate_and_build_files(
         # Check if it's a tracked file
         if abs_path_str in tracked_files:
             files[abs_path_str] = _tracked_expected(
-                abs_path_str, tracked_files[abs_path_str], cache_dir
+                abs_path_str,
+                tracked_files[abs_path_str],
+                cache_dir,
+                (import_sidecars or {}).get(abs_path_str),
             )
             continue
 
@@ -632,6 +679,8 @@ async def _checkout_main_async(
     output_state_dirs: dict[str, pathlib.Path] | None = None,
     batch: state.FileHashBatch | None = None,
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
+    listing_errors: dict[pathlib.Path, OSError] | None = None,
+    import_sidecars: Mapping[str, pathlib.Path] | None = None,
 ) -> list[RestoreOutcome]:
     """Main async checkout logic: what restoring each tracked file and stage output did.
 
@@ -640,40 +689,49 @@ async def _checkout_main_async(
     naming every refused target and the files that block it. Each target is checked again before
     its replacement is built, and at its swap (``_restore_path_locked``).
 
+    Every other expected failure fails its target alone, and the restores of both groups finish:
+    a target that differs from its record, and a target whose directory listing lookup raised an
+    ``OSError``. ``listing_errors`` holds the lookups that failed before this call, by path
+    (discovery's and the expansion's), and receives the ones that fail here; each is returned as
+    a ``failed`` outcome and none of them reaches a preflight or a restore. ``import_sidecars``
+    maps an import's restored path to the ``.pvt`` it was parsed from.
+
     ``output_state_dirs`` maps each stage output's path to its stage's state directory.
     """
+    errors = listing_errors if listing_errors is not None else {}
     claims = _stage_claims_readers(stage_outputs, cache_dir)
+    sidecars = import_sidecars if import_sidecars is not None else dict[str, pathlib.Path]()
     if targets:
-        unique_targets = _dedupe_targets(targets)
         files, stage_output_paths = _validate_and_build_files(
-            unique_targets, tracked_files, stage_outputs, cache_dir
+            _dedupe_targets(targets), tracked_files, stage_outputs, cache_dir, sidecars
         )
-        restore_targets = _restore_targets(files, stage_output_paths, claims, behavior)
-        if behavior is CheckoutBehavior.FORCE:
-            _refuse(restore_targets.values())
-        return await _checkout_files_async(
-            files,
-            cache_dir,
-            checkout_modes,
-            behavior,
-            callback,
-            state_dir=state_dir,
-            hash_state_dirs=output_state_dirs,
-            targets=restore_targets,
-            batch=batch,
-        )
-
-    # Checkout all tracked files and stage outputs.
-    tracked_expected = {
-        path: _tracked_expected(path, pvt, cache_dir) for path, pvt in tracked_files.items()
-    }
-    tracked_targets = _restore_targets(tracked_expected, {}, claims, behavior)
-    output_targets = _restore_targets(stage_outputs, dict.fromkeys(stage_outputs), claims, behavior)
+        groups = [
+            _restore_group(files, stage_output_paths, claims, behavior, errors, output_state_dirs)
+        ]
+    else:
+        tracked_expected = {
+            path: _tracked_expected(path, pvt, cache_dir, sidecars.get(path))
+            for path, pvt in tracked_files.items()
+        }
+        groups = [
+            _restore_group(tracked_expected, {}, claims, behavior, errors, None),
+            _restore_group(
+                stage_outputs,
+                dict.fromkeys(stage_outputs),
+                claims,
+                behavior,
+                errors,
+                output_state_dirs,
+            ),
+        ]
     if behavior is CheckoutBehavior.FORCE:
-        _refuse([*tracked_targets.values(), *output_targets.values()])
-    if unreadable:
-        track.refuse_unreadable_pvt_files(unreadable, tracked_files, cache_dir)
-    combined_total = len(tracked_expected) + len(stage_outputs)
+        _refuse(target for group in groups for target in group.targets.values())
+    if not targets and unreadable:
+        track.refuse_unreadable_pvt_files(
+            unreadable, tracked_files, cache_dir, listing_errors=errors
+        )
+        groups = [_without_failed(group, errors) for group in groups]
+    combined_total = sum(len(group.files) for group in groups)
     shared_completed = 0
 
     def shared_callback(_completed: int, _total: int, filename: str) -> None:
@@ -682,47 +740,101 @@ async def _checkout_main_async(
         if callback:
             callback(shared_completed, combined_total, filename)
 
-    progress_cb = shared_callback if callback else None
-    # Run both in parallel with the same per-state-directory batch.
-    tracked_task = asyncio.create_task(
-        _checkout_files_async(
-            tracked_expected,
-            cache_dir,
-            checkout_modes,
-            behavior,
-            progress_cb,
-            state_dir=state_dir,
-            targets=tracked_targets,
-            batch=batch,
+    # Both groups report every expected per-target failure in their outcomes, so neither can
+    # cancel the other before the summary. An unexpected exception still propagates.
+    results = await asyncio.gather(
+        *(
+            _checkout_files_async(
+                group.files,
+                cache_dir,
+                checkout_modes,
+                behavior,
+                shared_callback if callback else None,
+                state_dir=state_dir,
+                hash_state_dirs=group.hash_state_dirs,
+                targets=group.targets,
+                batch=batch,
+                collect_failures=True,
+            )
+            for group in groups
         )
     )
-    outputs_task = asyncio.create_task(
-        _checkout_files_async(
-            stage_outputs,
-            cache_dir,
-            checkout_modes,
-            behavior,
-            progress_cb,
-            state_dir=state_dir,
-            hash_state_dirs=output_state_dirs,
-            targets=output_targets,
-            batch=batch,
-        )
+    failed = [_listing_failure(path, error) for path, error in errors.items()]
+    return failed + [outcome for outcomes in results for outcome in outcomes]
+
+
+class _RestoreGroup(NamedTuple):
+    """Targets restored together, with what each replaces (``_restore_targets``)."""
+
+    files: dict[str, Expected]
+    targets: dict[str, ownership.ForcedRestore]
+    hash_state_dirs: Mapping[str, pathlib.Path] | None
+
+
+def _listing_lookup_error(expected: Expected) -> OSError | None:
+    """The ``OSError`` of looking up ``expected``'s directory listing, or None. A missing or
+    corrupt listing is left to the restore, which reports it as before."""
+    if expected.read_members is None:
+        return None
+    try:
+        expected.read_members()
+    except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+        return None
+    except OSError as error:
+        return error
+    return None
+
+
+def _restore_group(
+    files: Mapping[str, Expected],
+    stage_output_paths: Mapping[str, str | None],
+    claims: Mapping[str, Callable[[], ownership.StageClaims]],
+    behavior: CheckoutBehavior,
+    errors: dict[pathlib.Path, OSError],
+    hash_state_dirs: Mapping[str, pathlib.Path] | None,
+) -> _RestoreGroup:
+    """The targets of ``files`` whose listing lookup has not failed, and what each replaces.
+
+    ``--force`` and ``--only-missing`` read a directory's listing before any restore, for the
+    ownership preflight and the in-place selection. A lookup ``OSError`` there is recorded in
+    ``errors`` and fails that target alone, so it reaches no later preflight or restore. A
+    plain checkout reads the listing in the restore itself (``_restore_path_locked``)."""
+    selected = dict[str, Expected]()
+    for value, expected in files.items():
+        path = pathlib.Path(value)
+        if path not in errors and behavior is not CheckoutBehavior.ERROR:
+            error = _listing_lookup_error(expected)
+            if error is not None:
+                errors[path] = error
+        if path not in errors:
+            selected[value] = expected
+    return _RestoreGroup(
+        selected, _restore_targets(selected, stage_output_paths, claims, behavior), hash_state_dirs
     )
-    tracked, outputs = await asyncio.gather(tracked_task, outputs_task)
-    return tracked + outputs
+
+
+def _without_failed(group: _RestoreGroup, errors: Mapping[pathlib.Path, OSError]) -> _RestoreGroup:
+    """``group`` without the targets whose listing lookup failed (``errors``)."""
+    return _RestoreGroup(
+        {value: e for value, e in group.files.items() if pathlib.Path(value) not in errors},
+        {value: t for value, t in group.targets.items() if pathlib.Path(value) not in errors},
+        group.hash_state_dirs,
+    )
 
 
 def _print_summary(outcomes: list[RestoreOutcome], quiet: bool) -> bool:
     """Print checkout summary, counting every unit in files.
 
     Returns:
-        True if all files were restored successfully, False if any were missing.
+        True if no file was missing, False if any were.
     """
     restored = sum(outcome.restored_files for outcome in outcomes)
     skipped = sum(outcome.skipped_files for outcome in outcomes)
-    missing = sum(outcome.missing_files for outcome in outcomes)
-    failures = [outcome.name for outcome in outcomes if outcome.result == "missing"]
+    missing_outcomes = [outcome for outcome in outcomes if outcome.result == "missing"]
+    plain = [outcome for outcome in missing_outcomes if outcome.import_sidecar is None]
+    imports = [outcome for outcome in missing_outcomes if outcome.import_sidecar is not None]
+    missing = sum(outcome.missing_files for outcome in plain)
+    failures = [outcome.name for outcome in plain]
     if not quiet and (restored or skipped):
         if restored:
             click.echo(f"Restored {restored} file(s)")
@@ -739,9 +851,35 @@ def _print_summary(outcomes: list[RestoreOutcome], quiet: bool) -> bool:
             click.echo(f"  ... and {len(failures) - 15} more")
         click.echo("")
         click.echo("Run 'pivot pull' to fetch from remote storage.")
-        return False
-
-    return True
+    if imports:
+        if restored or skipped or failures:
+            click.echo("")
+        names = display.join(
+            "\n", [display.compose("  {name}", name=outcome.name) for outcome in imports]
+        )
+        commands = display.join(
+            "\n",
+            [
+                display.compose(
+                    "  pivot update -- {sidecar}", sidecar=shlex.quote(str(outcome.import_sidecar))
+                )
+                for outcome in imports
+            ],
+        )
+        click.echo(
+            display.terminal_message(
+                display.compose(
+                    "Missing {count} imported file(s) from:\n{names}\n\n"
+                    + "Run 'pivot update' on each import's .pvt file. It downloads the version "
+                    + "the import's recorded ref names now, which may differ from the recorded "
+                    + "bytes:\n{commands}",
+                    count=sum(outcome.missing_files for outcome in imports),
+                    names=names,
+                    commands=commands,
+                )
+            )
+        )
+    return not missing_outcomes
 
 
 @cli_decorators.pivot_command(allow_all=True)
@@ -797,9 +935,27 @@ def checkout(
     # instance's own members are those its lock or, after a --no-commit run, its nocommit:
     # record lists (``member_skip.own_member_skip``).
     unreadable = list[tuple[pathlib.Path, str]]()
+    listing_errors = dict[pathlib.Path, OSError]()
+    import_sidecars = dict[str, pathlib.Path]()
+    member_skip = cli_helpers.own_member_skip(cache_dir, attribute_listing_errors=True)
+
+    def skip(path: pathlib.Path, data: track.PvtData | None) -> bool:
+        try:
+            own = member_skip(path, data)
+        except ownership.ListingLookupError as error:
+            # Undecided membership: the .pvt is neither the user's data nor the stage's member
+            listing_errors[error.output_path] = error.error
+            listing_errors[path] = error.error
+            return True
+        if not own and data is not None and "source" in data:
+            target, _ = track.restore_target(path, data["path"], project_root)
+            if target is not None:
+                import_sidecars[str(project.normalize_path(target))] = path
+        return own
+
     tracked_files = track.discover_pvt_files(
         project_root,
-        skip=cli_helpers.own_member_skip(cache_dir),
+        skip=skip,
         unreadable=unreadable,
         warned=cli_helpers.warned_in_context(),
     )
@@ -811,13 +967,34 @@ def checkout(
     pipeline = cli_decorators.get_pipeline_from_context()
     stage_outputs = dict[str, Expected]()
     output_state_dirs = dict[str, pathlib.Path]()
+    unexpanded = list[RestoreOutcome]()
     if pipeline is not None:
         restorable = (
-            cli_helpers.restorable_tracked_files(cache_dir, tracked_files)
+            cli_helpers.restorable_tracked_files(
+                cache_dir, tracked_files, listing_errors=listing_errors
+            )
             if not targets and pipeline.list_templates()
             else None
         )
-        result, _ = cli_helpers.expand_mapped_stages(restorable=restorable)
+        source_errors = dict[types.ArtifactIdentity, OSError]()
+        result, _ = cli_helpers.expand_mapped_stages(
+            restorable=restorable, listing_errors=source_errors
+        )
+        if source_errors:
+            store = cli_helpers.require_workspace_store()
+            for identity, error in source_errors.items():
+                producer = cli_helpers.get_stage(identity.producer)
+                ref = next(out for out in producer["outs"] if out.identity == identity)
+                listing_errors[store.resolve_display_path(ref)] = error
+            unexpanded = [
+                RestoreOutcome(
+                    "failed",
+                    name,
+                    error=display.compose("Stage '{name}' not restored: {why}", name=name, why=why),
+                )
+                for name, why in result["not_expanded"].items()
+                if pipeline.get_template(name)["source"] in source_errors
+            ]
         targets = cli_helpers.require_expanded_targets(targets, result)
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
 
@@ -844,11 +1021,17 @@ def checkout(
                     output_state_dirs=output_state_dirs,
                     batch=batch,
                     unreadable=unreadable,
+                    listing_errors=listing_errors,
+                    import_sidecars=import_sidecars,
                 )
             )
     finally:
         batch.save()
 
+    outcomes.extend(unexpanded)
     success = _print_summary(outcomes, quiet)
+    errors = [outcome.error for outcome in outcomes if outcome.error is not None]
+    if errors:
+        raise click.ClickException(display.join("\n", errors))
     if not success:
         ctx.exit(1)

@@ -20,14 +20,19 @@ import pytest
 import xxhash
 import yaml
 
+from conftest import isolated_pivot_dir
+from pivot import cli as pivot_cli
 from pivot.storage import listing as listing_mod
 from tests import helpers
 from tests.cli import map_removal_project
+from tests.cli import test_checkout_partial_failures as checkout_cases
 
 if TYPE_CHECKING:
     import pathlib
     import subprocess
     from collections.abc import Mapping
+
+    import click.testing
 
 _PIPELINE = """\
 from typing import Annotated
@@ -1677,3 +1682,22 @@ def test_push_takes_a_matching_listing_beside_the_older_lock_when_the_current_on
         "stale_listing": map_removal_project.STALE_LISTING in out,
         "rows": _pushed_rows(proc, root, home, env),
     } == {"exit": 0, "listing_on_remote": True, "stale_listing": False, "rows": rows}, out
+
+
+@pytest.mark.parametrize("scenario", ["stage-member", "damaged-member", "mapped", "mapped-later"])
+def test_checkout_listing_failure_preserves_repro_dry_run(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Checkout's listing-failure continuation is never enabled for repro's dry run."""
+    with isolated_pivot_dir(runner, tmp_path):
+        record = checkout_cases._helper_reader_project(runner, scenario)
+        checkout_cases._helper_listing_fault(monkeypatch, record)
+
+        result = runner.invoke(pivot_cli.cli, ["repro", "--dry-run"])
+
+        expected_code, expected_output = checkout_cases._helper_reader_baseline(scenario, "repro")
+        assert result.exit_code == expected_code, result.output
+        assert result.output == expected_output
