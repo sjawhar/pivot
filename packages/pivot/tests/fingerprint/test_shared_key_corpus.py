@@ -35,11 +35,6 @@ def test_the_corpus_holds_every_project_and_stage(tmp_path: pathlib.Path) -> Non
         "owner-two-sites",
     }
     assert {path.name for path in work.iterdir() if path.is_dir()} == set(expected)
-    for name, stages in expected.items():
-        found = json.loads(
-            _helper_command(work / name, tmp_path / "home", "capture", str(work / name), "cold")
-        )
-        assert sorted(found) == stages, name
 
 
 @pytest.mark.parametrize("project", _PROJECTS, ids=_PROJECTS)

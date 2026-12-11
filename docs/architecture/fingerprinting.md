@@ -134,12 +134,19 @@ no extra missing-name members.
 The other producers have no separate missing-name branch. `_process_user_methods` and
 `_process_sourceless_namespace` enumerate held entries. `_process_model_config` follows a
 present attribute. `_process_model_schema` and `_expand_loader` record a schema or configuration
-without reading a possibly missing name. A schema's binding is `<class key>:schema`, separate
-from the global binding `<class key>`, so a module holding the model's name is not an absence
-holder of `schema:<class key>`. `_expand_function` records cache settings or an existing wrapper
-target; unreadable settings keep their existing path. Removing a Python wrapper's target changes
-the wrapper's key. An empty closure cell is refused by `_closure_vars`. A missing body-import target
-is refused or recorded by name by `_process_body_imports`, not recorded as a value absence.
+without reading a possibly missing name. `_expand_function` records cache settings or an existing
+wrapper target; unreadable settings keep their existing path. Removing a Python wrapper's target
+changes the wrapper's key. An empty closure cell is refused by `_closure_vars`. A missing
+body-import target is refused or recorded by name by `_process_body_imports`, not recorded as a
+value absence.
+
+**Whole-owner namespace rule.** A scope on an owner as a whole uses `<owner reference>:<kind>`,
+not the bare reference. Member scopes keep their `.<name>` part. The whole-owner bindings are
+`<class key>:schema` and `<loader class key>:config`; their ordinary entries remain
+`schema:<class key>` and `loader:<key>:config`. A bare owner reference can also be the global,
+module-attribute or import binding `<module>.<NAME>`. Keeping these bindings separate prevents
+the module that holds the name from becoming an absence holder of the owner's schema or
+configuration.
 
 This records values under `default:`, `const:`, `ext:`, `partial:`, `schema:` and loader-config
 keys. Code hashes and `owner:` contributions remain separate. It adds no fix for code

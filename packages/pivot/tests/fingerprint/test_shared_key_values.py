@@ -6,18 +6,15 @@ import json
 import pathlib
 import sys
 import types
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 import pytest
 import yaml
 from tests import conftest, helpers
 from tests.fingerprint import shared_key_corpus, source_races
 
-from pivot import api, fingerprint, loaded_source, skip
+from pivot import api, fingerprint, loaded_source, skip, source_compilation
 from pivot.storage import state
-
-if TYPE_CHECKING:
-    import collections.abc
 
 _PIVOT_SOURCE_ISOLATION = True
 pytestmark = pytest.mark.usefixtures("isolated_record")
@@ -1035,13 +1032,6 @@ def test_a_shared_key_value_in_a_loader_reruns_the_stage(
     _helper_retains_inner_keys(manifest)
 
 
-def _helper_code_objects(code: types.CodeType) -> collections.abc.Iterator[types.CodeType]:
-    yield code
-    for constant in code.co_consts:
-        if isinstance(constant, types.CodeType):
-            yield from _helper_code_objects(constant)
-
-
 def _helper_is_value_key(key: str) -> bool:
     return key.startswith(_VALUE_PREFIXES) or (
         key.startswith("loader:") and key.endswith(":config")
@@ -1103,7 +1093,7 @@ def test_every_value_producer_has_a_shared_key_case() -> None:
     }
     producers = set(_KINDS.values())
     for name, function in functions.items():
-        codes = list(_helper_code_objects(function.__code__))
+        codes = list(source_compilation.nested_codes(function.__code__))
         names = {used for code in codes for used in code.co_names}
         if names & (_SCOPE_HELPERS | {"_put_value"}):
             assert name in producers | _SCOPE_HELPERS, f"Uninventoried value caller: {name}"
@@ -1158,6 +1148,14 @@ def parts(member):
     return member
 
 
+def owner_reference(owner):
+    if isinstance(owner, dict):
+        return owner.get("__name__", "<unknown>")
+    if isinstance(owner, type) or hasattr(owner, "__qualname__"):
+        return fingerprint._definition_ref(owner)
+    return fingerprint._definition_ref(type(owner))
+
+
 def value_key(key):
     return key.startswith(("default:", "const:", "ext:", "partial:", "schema:")) or (
         key.startswith("loader:") and key.endswith(":config")
@@ -1178,6 +1176,9 @@ def inspect_projection(node, manifest, *, recording=False):
         for kind, binding, owner, path, written in current_members:
             assert kind in kinds, (kind, binding)
             assert owner is not None, (kind, binding)
+            assert binding != owner_reference(owner), (
+                "Whole-owner bindings need a namespace suffix", kind, binding
+            )
             assert isinstance(path, tuple), (kind, binding, path)
             assert isinstance(written, list), (kind, binding, written)
             observed.add(kind)
@@ -1722,6 +1723,10 @@ _NO_VALUES_CASES = {
     "pydantic-model-through-its-own-global": _Case(
         before='import pydantic\nfrom pivot import Pipeline, stage\n\n\nclass Config(pydantic.BaseModel):\n    factor: int = 2\n\n\n@stage\ndef result() -> str:\n    return str(Config().factor)\n\n\nwith Pipeline("probe") as pipeline:\n    result()\n',
         initial_output="2",
+    ),
+    "configured-loader-through-its-own-global": _Case(
+        before='import dataclasses\nfrom typing import Annotated\nfrom pivot import Pipeline, loaders, stage\n\n@dataclasses.dataclass(frozen=True)\nclass Writes(loaders.Text):\n    prefix: str = "x"\n\n    def save(self, value, path):\n        return super().save(Writes.__name__ + self.prefix + value, path)\n\n@stage\ndef result() -> Annotated[str, Writes()]:\n    return "v"\n\nwith Pipeline("probe") as pipeline:\n    result()\n',
+        initial_output="Writesxv",
     ),
 }
 

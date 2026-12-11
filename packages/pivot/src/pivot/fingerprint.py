@@ -3746,7 +3746,7 @@ def _expand_loader(loader: Any, key: str) -> None:
         return
     with _walking("cls"):
         _add_loader_class(_type_of(loader), key)
-    with _binding_scope("loader-config", key, None, loader):
+    with _binding_scope("loader-config", f"{key}:config", None, loader):
         texts = list[str]()
         for name, form in _loader_config_forms(loader):
             texts.append(f"{name}={form.text}")
