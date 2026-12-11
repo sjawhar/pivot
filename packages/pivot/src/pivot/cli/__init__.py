@@ -518,7 +518,7 @@ def _plain_logs() -> Generator[None]:
 
 def completion_variable(prog_name: str) -> str:
     """Return Click's default environment-variable name for shell completion."""
-    # Keep this out of completion.py: ordinary invocations must not import pydantic-backed config.
+    # Every invocation reads this before parsing argv; completion.py imports pydantic config.
     complete_name = prog_name.replace("-", "_").replace(".", "_")
     return f"_{complete_name}_COMPLETE".upper()
 

@@ -32,7 +32,7 @@ def _click_floor() -> str:
     return specifier.version
 
 
-# Both ends of the Click range users get: pivot's floor and the locked release CI installs.
+# Pivot's Click floor and the locked release CI installs; the requirement has no upper bound.
 _SUPPORTED_CLICK = tuple(dict.fromkeys((_click_floor(), importlib.metadata.version("click"))))
 
 # NUL cannot occur in an environment-variable name, so it marks the substitution unambiguously.
