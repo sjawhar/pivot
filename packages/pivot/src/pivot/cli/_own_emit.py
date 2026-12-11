@@ -110,7 +110,8 @@ def _context_collector(handler: object) -> _StreamCollector | None:
 @contextlib.contextmanager
 def _joining(handler: logging.Handler, record: logging.LogRecord) -> Generator[None]:
     """Join another thread's open call and retain its stand-in. Restore this thread's depth
-    inline before calling leave, so interruption at that call cannot leak the join."""
+    inline before calling leave, so interruption at that call cannot leak the join; leave is
+    given the error that the joined call raised."""
     collector = _open_collector(handler)
     ident = threading.get_ident()
     if collector is None or collector.thread == ident:
@@ -119,6 +120,7 @@ def _joining(handler: logging.Handler, record: logging.LogRecord) -> Generator[N
     joins = collector.joins
     depth = joins.get(ident, 0)
     joined = False
+    call_error: BaseException | None = None
     with contextlib.ExitStack() as stand_in:
         try:
             try:
@@ -128,12 +130,15 @@ def _joining(handler: logging.Handler, record: logging.LogRecord) -> Generator[N
                     if swap := _stream_swap(collector.bound_handler, collector):
                         stand_in.enter_context(swap)
                 yield
+            except BaseException as error:
+                call_error = error
+                raise
             finally:
                 if depth:
                     joins[ident] = depth
                 else:
                     joins.pop(ident, None)
-                collector.leave(record)
+                collector.leave(record, call_error)
         finally:  # After leave queued its late parts, so takeover also waits for their drain.
             if joined:
                 collector.writes.keep_stand_in(stand_in, sys.exception())
@@ -312,15 +317,22 @@ def _collected_text(parts: list[str]) -> str:
 def _report_failed_write(error: BaseException, *, pending: BaseException | None) -> None:
     """Report as Python 3.13's Handler.handleError does, escaping outside traceback text.
 
-    Give up on OSError from stderr, or any Exception while an interrupt is pending, so a
-    diagnostic cannot replace that interrupt. Without one, keep logging's reporting policy.
+    As logging's report does, it checks that stderr is there and gives up only on an OSError from
+    its writes. While an interrupt is pending, it gives up on any Exception from the whole
+    report, that check included, so a diagnostic cannot replace that interrupt.
     """
-    if logging.raiseExceptions and sys.stderr:
-        with contextlib.suppress(
-            Exception if pending is not None and not isinstance(pending, Exception) else OSError
-        ):
-            sys.stderr.write("--- Logging error ---\n")
-            sys.stderr.write(_terminal_values.shown_traceback(error, error.__traceback__) + "\n")
+    # By the actual type, as an except clause tells an interrupt, not a forwarded __class__.
+    interrupted = pending is not None and not issubclass(type(pending), Exception)
+    try:
+        if logging.raiseExceptions and sys.stderr:
+            with contextlib.suppress(OSError):
+                sys.stderr.write("--- Logging error ---\n")
+                sys.stderr.write(
+                    _terminal_values.shown_traceback(error, error.__traceback__) + "\n"
+                )
+    except Exception:
+        if not interrupted:
+            raise
 
 
 _HANDED_OVER = 0  # An owner of writes that no thread is yet: thread idents are nonzero.
@@ -466,8 +478,18 @@ class _Writes:
         if failure is not None:
             raise failure
 
-    def take_turn(self, handler: logging.Handler, record: logging.LogRecord | None) -> None:
-        """Leave a presence slot and drain if handed over; restore errors always propagate."""
+    def take_turn(
+        self,
+        handler: logging.Handler,
+        record: logging.LogRecord | None,
+        call_error: BaseException | None,
+    ) -> None:
+        """Leave a presence slot and drain if handed over; restore errors always propagate.
+
+        A failed write goes to handleError with ``record``. ``call_error``, the error of the call
+        that takes this turn, takes precedence over that report's error, as in _emit_collected.
+        With no record, the failure is reported (_report_failed_write) while ``call_error`` is
+        raised in its place, and otherwise propagates."""
         ident = threading.get_ident()
         with self.lock:
             depth = self.present[ident] - 1
@@ -483,10 +505,14 @@ class _Writes:
                 self.stream.flush()
         except RecursionError:
             raise
-        except Exception:
-            if record is None:
+        except Exception as error:
+            if record is None and call_error is None:
                 raise
-            handler.handleError(record)
+            with contextlib.suppress(*(() if call_error is None else (Exception,))):
+                if record is None:
+                    _report_failed_write(error, pending=call_error)
+                else:
+                    handler.handleError(record)
         finally:
             self.restore()
 
@@ -580,6 +606,7 @@ class _StreamCollector:
             return self._stream.write(cast("str", text))
         writes = call.writes
         present = writes.arrive(direct=True)
+        call_error: BaseException | None = None
         try:
             if not isinstance(text, str):
                 raise TypeError(f"write() argument must be str, not {type(text).__name__}")
@@ -605,9 +632,12 @@ class _StreamCollector:
             elif present:
                 time.sleep(0)  # Let the owner hand over, without waiting while holding a lock.
             return size
+        except BaseException as error:
+            call_error = error
+            raise
         finally:
             if present:
-                writes.take_turn(self._handler, None)
+                writes.take_turn(self._handler, None, call_error)
 
     def writelines(self, lines: Iterable[object]) -> None:
         for text in lines:
@@ -646,16 +676,18 @@ class _StreamCollector:
             self.joins[ident] = self.joins.get(ident, 0) + 1
             return True
 
-    def leave(self, record: logging.LogRecord) -> None:
+    def leave(self, record: logging.LogRecord, call_error: BaseException | None) -> None:
         """Once a handle_record call has put this thread's joins back (_joining): if it left the
         ended call last of its joined writers, write what they collected after the end, with
-        handleError given ``record`` if a write fails (_write_collection)."""
+        handleError given ``record`` if a write fails (_write_collection). ``call_error``, the
+        joined call's error, takes precedence over that report's error, as in _emit_collected."""
         try:
             self._write_collection(None, ending=False)
         except RecursionError:
             raise
         except Exception:
-            self._handler.handleError(record)
+            with contextlib.suppress(*(() if call_error is None else (Exception,))):
+                self._handler.handleError(record)
         finally:
             self.writes.restore()
 
@@ -989,7 +1021,8 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
     A listener's filter notes its key in the call slot; _mark_written marks it only after the
     text is written successfully (a silent emit counts as written). Record changes do not
     change that key. Copied-context handling joins an open collection, or registers presence
-    on an ended call's queue and takes its turn before releasing the handler lock.
+    on an ended call's queue and takes its turn before releasing the handler lock; the turn is
+    given the error that the call raised.
     """
     listeners = _write_listeners.get(id(self), ())
     call: _WriteCall | None = None
@@ -1016,14 +1049,18 @@ def handle_record(self: logging.Handler, record: logging.LogRecord) -> bool | lo
                 writes = None if ended is None or ended.in_call else ended.writes
                 if writes is not None and not writes.arrive():
                     writes = None
+                call_error: BaseException | None = None
                 try:
                     with _joining(self, record):
                         _collect_call(self, record, self.emit, whole_handle=False)
                         if call is not None:
                             _mark_written(call, listeners)
+                except BaseException as error:
+                    call_error = error
+                    raise
                 finally:
                     if writes is not None:
-                        writes.take_turn(self, record)
+                        writes.take_turn(self, record, call_error)
         return accepted
     finally:
         if token is not None:

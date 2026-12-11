@@ -377,7 +377,21 @@ If draining meets an interrupt such as `KeyboardInterrupt` or `SystemExit`, it f
 over the queued writes before propagating that same interrupt object. Ordinary write failures
 displaced by the interrupt are reported on stderr, including failures during a resumed drain.
 An ordinary error in that report, such as writing to a closed stderr, cannot replace the pending
-interrupt. Without a pending interrupt, logging's error-reporting policy is unchanged.
+interrupt. This includes an error from the report's check that stderr is there. Pivot tells an
+interrupt by its actual type, as an `except` clause does, not by a `__class__` that reads
+otherwise. Without a pending interrupt, the report follows logging's own: an error from its
+check that stderr is there propagates, and only an `OSError` from its writes is ignored.
+
+A call's error also takes precedence over `handleError` when the call's write is left queued
+behind another call's writes and written later. This happens when a copied-context call takes its
+turn on the queue, or when the last joined writer leaves an ended call. If that write fails, the
+handler's `handleError` gets the call's record. The error that the call itself raised still
+propagates, and any `Exception` from `handleError` is suppressed. A direct write to the stream
+from a copied context has no record. If that write raises and its turn's queued write then fails,
+the queued failure is reported on stderr as a failed write, and the write's own error
+propagates. A failure of that report cannot replace the write's own error. Without an error of
+its own, the queued write's error propagates. Pivot reads only the error that the call or write
+raised, never an exception that its caller was already handling.
 
 A stream instance attribute is swapped for a collector while the handler's collecting calls run
 and until their queued writes are idle. Overlapping calls share that stand-in, and once the last

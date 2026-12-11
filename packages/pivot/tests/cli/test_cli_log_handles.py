@@ -6013,7 +6013,9 @@ def test_failed_write_before_an_interrupt_in_drain_is_reported_and_the_interrupt
 # open and sys.stderr is changed to a genuinely closed reporting stream. A third queued record
 # proves drain completion after the failures; the resumed case also fails its final flush. In
 # the between-write case W1's retained failure is reported as the interrupt escapes drain's loop,
-# and the resumed drain then writes W2 and W3.
+# and the resumed drain then writes W2 and W3. KIND names the interrupt and the reporting stream:
+# a closed one, or one whose truth check raises (check-fails); a disguised interrupt is a real
+# KeyboardInterrupt or SystemExit subclass whose __class__ reads as Exception.
 _FAILED_REPORT_DURING_INTERRUPT = (
     _WATCHDOG
     + r"""
@@ -6021,7 +6023,6 @@ import contextvars, dis, io, logging
 from pivot.cli import _own_emit, _run_common
 
 TERMINAL = sys.stderr.isatty()
-INTERRUPT = KeyboardInterrupt('pending interrupt') if KIND == 'keyboard-interrupt' else SystemExit('pending interrupt')
 a_in = threading.Event()
 queued = threading.Event()
 release_p = threading.Event()
@@ -6030,6 +6031,7 @@ injected = []
 p_errors = []
 handled = []
 report_attempts = []
+truth_checks = []  # each truth check of a reporting stream whose check raises
 flushes = [0]
 
 
@@ -6039,7 +6041,32 @@ class ClosedReporter(io.StringIO):
         return super().write(text)
 
 
-closed_reporter = ClosedReporter()
+class CheckFails(ClosedReporter):
+    def __bool__(self):
+        truth_checks.append(True)
+        raise ValueError('reporter truth check failed')
+
+
+class DisguisedKeyboardInterrupt(KeyboardInterrupt):
+    def __getattribute__(self, name):
+        return Exception if name == '__class__' else super().__getattribute__(name)
+
+
+class DisguisedSystemExit(SystemExit):
+    def __getattribute__(self, name):
+        return Exception if name == '__class__' else super().__getattribute__(name)
+
+
+INTERRUPT_CLASS, REPORTER_CLASS = {
+    'keyboard-interrupt': (KeyboardInterrupt, ClosedReporter),
+    'system-exit': (SystemExit, ClosedReporter),
+    'keyboard-interrupt-check-fails': (KeyboardInterrupt, CheckFails),
+    'system-exit-check-fails': (SystemExit, CheckFails),
+    'disguised-keyboard-interrupt': (DisguisedKeyboardInterrupt, ClosedReporter),
+    'disguised-system-exit': (DisguisedSystemExit, ClosedReporter),
+}[KIND]
+INTERRUPT = INTERRUPT_CLASS('pending interrupt')
+closed_reporter = REPORTER_CLASS()
 closed_reporter.close()
 drain_code = _own_emit._Writes.drain.__code__
 loop_top = next(
@@ -6162,6 +6189,8 @@ def _scenario():
     sys.stderr.write('p_errors: ' + repr(p_errors) + '\n')
     sys.stderr.write('handleError: ' + repr(handled) + '\n')
     sys.stderr.write('report attempts: ' + str(len(report_attempts)) + '\n')
+    if truth_checks:
+        sys.stderr.write('reporter checks: ' + str(len(truth_checks)) + '\n')
     assert all(text == '--- Logging error ---\n' for text in report_attempts), report_attempts
     logger.warning('next')
 
@@ -6232,6 +6261,448 @@ def test_interrupt_in_drain_survives_a_failed_error_report(
     )
     assert pty_result.stderr == expected_pty.encode(), pty_result
     assert pipe_result.stderr == _FAILED_REPORT_PIPE.encode(), pipe_result
+
+
+# The failed-report scenario's failure-before-interrupt order, with the two other reporting
+# boundaries: the report's check that stderr is there raises while an interrupt is pending, and
+# an interrupt whose __class__ reads as Exception. W1's failure is reported once either way.
+@pytest.mark.parametrize(
+    ("kind", "exception_name", "reported"),
+    (
+        pytest.param(
+            "keyboard-interrupt-check-fails",
+            "KeyboardInterrupt",
+            "report attempts: 0\nreporter checks: 1\n",
+            id="keyboard-interrupt-check-fails",
+        ),
+        pytest.param(
+            "system-exit-check-fails",
+            "SystemExit",
+            "report attempts: 0\nreporter checks: 1\n",
+            id="system-exit-check-fails",
+        ),
+        pytest.param(
+            "disguised-keyboard-interrupt",
+            "DisguisedKeyboardInterrupt",
+            "report attempts: 1\n",
+            id="disguised-keyboard-interrupt",
+        ),
+        pytest.param(
+            "disguised-system-exit",
+            "DisguisedSystemExit",
+            "report attempts: 1\n",
+            id="disguised-system-exit",
+        ),
+    ),
+)
+def test_interrupt_in_drain_survives_a_failing_reporter_check_or_a_disguised_interrupt(
+    terminal_probe_driver: terminal_probe.Probe, kind: str, exception_name: str, reported: str
+) -> None:
+    """As ``test_interrupt_in_drain_survives_a_failed_error_report``'s failure-before-interrupt
+    order, while an interrupt is pending: a reporting stream whose truth check raises
+    ``ValueError`` cannot replace that ``KeyboardInterrupt`` or ``SystemExit``, and neither can a
+    closed stderr when the interrupt's ``__class__`` reads as ``Exception``, since its actual type
+    decides, as an except clause does. The same interrupt reaches the producer, W3 still prints,
+    the stream is restored, takeover returns and next prints. A pipe collects nothing and raises
+    nothing. Owner: ``_report_failed_write``."""
+    probe = terminal_probe_driver
+    source = (
+        f"ORDER = 'failure-before-interrupt'\nKIND = {kind!r}\n" + _FAILED_REPORT_DURING_INTERRUPT
+    )
+    root = probe_helpers.pipeline_project(probe, "own-handle-failed-report-boundary", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    expected_pty = (
+        f"A\nE:W3\np_errors: [({exception_name!r}, True)]\nhandleError: []\n"
+        + reported
+        + f"next:{_VISIBLE}\nreturned\n"
+    )
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == _FAILED_REPORT_PIPE.encode(), pipe_result
+
+
+# Pieces of the deferred-write error cases below. A worker started in a copy of the main call's
+# context makes a call whose error is ERROR, or makes it while handling an unrelated LookupError
+# when ERROR is None. Root's only handler, beneath the TUI's console deferral with hold_now=False,
+# writes to OpenDestination, which stays open: on a terminal it refuses REFUSED, a write queued
+# behind the main call's final write of A, after it puts in sys.stderr a closed file that keeps
+# each report tried on it. A_GATE, when set, is what that final write of A waits for. A thread
+# named in gates pauses at its first call of _Writes.take_turn, found by code object, until its
+# release event is set. The case writes the refused text, each list in NOTED and the number of
+# reports tried, then logs next, which the handler's own handle writes.
+_DEFERRED_ERROR_STEPS = (
+    _WATCHDOG
+    + r"""
+import contextvars, io, logging
+from pivot.cli import _own_emit, _run_common
+
+TERMINAL = sys.stderr.isatty()
+ERROR = {
+    'keyboard-interrupt': KeyboardInterrupt('call interrupted'),
+    'system-exit': SystemExit('call exited'),
+    'runtime-error': RuntimeError('call failed'),
+    'none-in-outer-except': None,
+}[ERROR_KIND]
+take_turn_code = _own_emit._Writes.take_turn.__code__
+gates = {}  # thread name: (set as it reaches take_turn, lets that take_turn run)
+a_in = threading.Event()  # the main call's final write of A has started
+m_returned = threading.Event()  # the main logging call has returned
+refused = []
+report_attempts = []
+
+
+class ClosedReporter(io.StringIO):
+    def write(self, text):
+        report_attempts.append(text)
+        return super().write(text)
+
+
+closed_reporter = ClosedReporter()
+closed_reporter.close()
+
+
+def _pause_at_turn(frame, event, arg):
+    if frame.f_code is take_turn_code and event == 'call':
+        sys.settrace(None)
+        reached, release = gates[threading.current_thread().name]
+        reached.set()
+        assert release.wait(60), 'a paused turn was never released'
+    return None
+
+
+def _in_call(call, *args):
+    if ERROR is not None:
+        return call(*args)
+    try:
+        raise LookupError('unrelated handled error')
+    except LookupError:
+        return call(*args)
+
+
+def _started(name, target):
+    worker = threading.Thread(
+        target=contextvars.copy_context().run, args=(target,), name=name, daemon=True
+    )
+    worker.start()
+    return worker
+
+
+class OpenDestination:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text == 'A\n':
+            if TERMINAL and A_GATE is not None:
+                a_in.set()
+                assert A_GATE.wait(60), 'a paused worker never reached its turn'
+                return self.target.write(text)
+            written = self.target.write(text)
+            a_in.set()
+            return written
+        if TERMINAL and text == REFUSED and not refused:
+            refused.append(text)
+            sys.stderr = closed_reporter
+            raise OSError('queued write refused')
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+
+def _scenario():
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            try:
+                root.warning('outer')
+            finally:
+                m_returned.set()
+            for worker in handler.workers:
+                worker.join(20)
+                assert not worker.is_alive(), 'a worker did not end'
+            assert handler.stream is destination, 'stream not restored after the failed write'
+            console.start_holding()
+    finally:
+        root.handlers[:] = saved
+    sys.stderr.write('refused: ' + repr(refused) + '\n')
+    for name, noted in NOTED:
+        sys.stderr.write(name + ': ' + repr(noted) + '\n')
+    sys.stderr.write('report attempts: ' + str(len(report_attempts)) + '\n')
+    assert all(text.startswith('--- Logging error ---\n') for text in report_attempts), report_attempts
+    logger.warning('next')
+"""
+)
+# The end of each deferred-write error case: Handler, on the case's destination, is root's only
+# handler for the scenario and the only handler of the case's own logger.
+_DEFERRED_ERROR_RUN = r"""
+previous = sys.stderr
+destination = sys.stderr = OpenDestination(previous)
+try:
+    handler = Handler(destination)
+    logger = logging.getLogger('own-handle-deferred-write-error')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_scenario)
+finally:
+    sys.stderr = previous
+"""
+# Handler has an own handle and an own emit. The main call's own handle starts the worker and
+# writes A, holding no handler lock. take-turn: once the main call has ended and its final write
+# of A has started, the worker logs W through logging's Handler.handle, so its own emit is
+# collected in a call of its own whose final write, E:W, queues behind A; the worker pauses at its
+# turn until the main logging call, which hands the queue over to it, has returned. leave: the
+# main own handle waits until the worker has joined its open call, and the worker's own emit
+# waits until the main logging call has returned, then writes L:W late into the ended call. The
+# own emit then raises ERROR, and the worker's turn, or its leaving the call, writes the queued
+# text, which is refused, so the handler's handleError is given W, and its report fails.
+_DEFERRED_RECORD_WRITE = (
+    _DEFERRED_ERROR_STEPS
+    + r"""
+REFUSED = {'take-turn': 'E:W\n', 'leave': 'L:W\n'}[ROUTE]
+at_turn = threading.Event()
+joined = threading.Event()
+A_GATE = at_turn if ROUTE == 'take-turn' else None
+gates['worker'] = (at_turn, m_returned)
+p_errors = []
+handled = []
+NOTED = (('p_errors', p_errors), ('handleError', handled))
+
+
+class Handler(logging.StreamHandler):
+    workers = ()
+
+    def handle(self, record):
+        if record.getMessage() == 'next':
+            self.stream.write('next:' + RAW + '\n')
+            return True
+        self.workers = (_started('worker', self.produce),)
+        self.stream.write('A\n')
+        if ROUTE == 'leave':
+            assert joined.wait(60), 'the worker never joined the open call'
+        return True
+
+    def emit(self, record):
+        if ROUTE == 'leave':
+            joined.set()
+            assert m_returned.wait(60), 'the main logging call never returned'
+        self.stream.write(REFUSED)
+        if ERROR is not None:
+            raise ERROR
+
+    def handleError(self, record):
+        handled.append(record.getMessage())
+        super().handleError(record)
+
+    def produce(self):
+        try:
+            if ROUTE == 'take-turn':
+                assert a_in.wait(60), 'A never started'
+                if TERMINAL:
+                    sys.settrace(_pause_at_turn)
+            record = logger.makeRecord(logger.name, logging.WARNING, 'pipeline.py', 1, 'W', (), None)
+            _in_call(logging.Handler.handle, self, record)
+        except BaseException as error:
+            p_errors.append((type(error).__name__, error is ERROR))
+        finally:
+            sys.settrace(None)
+            sys.stderr = destination
+"""
+    + _DEFERRED_ERROR_RUN
+)
+
+
+# On a pipe nothing is collected or queued: A and the own emit's line print as written, and the
+# own emit's own error, or none, reaches the worker's logging call as logging gives it.
+@pytest.mark.parametrize(
+    ("kind", "pty_errors", "pipe_errors"),
+    (
+        pytest.param(
+            "keyboard-interrupt",
+            "[('KeyboardInterrupt', True)]",
+            "[('KeyboardInterrupt', True)]",
+            id="keyboard-interrupt",
+        ),
+        pytest.param(
+            "system-exit", "[('SystemExit', True)]", "[('SystemExit', True)]", id="system-exit"
+        ),
+        pytest.param(
+            "runtime-error",
+            "[('RuntimeError', True)]",
+            "[('RuntimeError', True)]",
+            id="runtime-error",
+        ),
+        pytest.param(
+            "none-in-outer-except", "[('ValueError', False)]", "[]", id="none-in-outer-except"
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    ("route", "refused"),
+    (
+        pytest.param("take-turn", "E:W\n", id="take-turn"),
+        pytest.param("leave", "L:W\n", id="leave"),
+    ),
+)
+def test_own_emit_error_survives_a_failed_deferred_write_report(
+    terminal_probe_driver: terminal_probe.Probe,
+    route: str,
+    refused: str,
+    kind: str,
+    pty_errors: str,
+    pipe_errors: str,
+) -> None:
+    """A worker's own ``emit`` collects text whose write is deferred, then raises
+    ``KeyboardInterrupt``, ``SystemExit`` or ``RuntimeError``. The worker's turn on the queue
+    (``take-turn``), or its leaving the main call it joined (``leave``), then writes that text,
+    which the open destination refuses, and ``handleError``'s report fails on a closed stderr.
+    The same error object still reaches the worker's logging call, as when the call writes its
+    own text. With no error of its own, made while the worker handles an unrelated exception,
+    the report's ``ValueError`` propagates. The stream is restored, takeover returns and next
+    prints. Owners: ``_Writes.take_turn``, ``_StreamCollector.leave``, ``handle_record`` and
+    ``_joining``."""
+    probe = terminal_probe_driver
+    source = f"ROUTE = {route!r}\nERROR_KIND = {kind!r}\n" + _DEFERRED_RECORD_WRITE
+    root = probe_helpers.pipeline_project(probe, "own-emit-deferred-write-error", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    expected_pty = (
+        f"A\nrefused: [{refused!r}]\np_errors: {pty_errors}\nhandleError: ['W']\n"
+        f"report attempts: 1\nnext:{_VISIBLE}\nreturned\n"
+    )
+    expected_pipe = (
+        f"A\n{refused}refused: []\np_errors: {pipe_errors}\nhandleError: []\n"
+        f"report attempts: 0\nnext:{_RAW}\nreturned\n"
+    )
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == expected_pipe.encode(), pipe_result
+
+
+# Handler has an own handle, which starts two writers and writes A, holding no handler lock. Once
+# the main call has ended and its final write of A has started, queued-producer writes P to the
+# handler's stream, which queues P behind A, and pauses at its turn. Then direct-writer writes to
+# that stream: with ERROR, text whose length, read before anything is queued, raises ERROR;
+# without, W, which queues behind P. It pauses at its turn until the main logging call, which
+# hands the queue to the present queued producer, has returned. Then direct-writer's turn takes the
+# queue and writes P, which is refused; queued-producer's turn runs once direct-writer has ended.
+_DEFERRED_DIRECT_WRITE = (
+    _DEFERRED_ERROR_STEPS
+    + r"""
+REFUSED = 'P\n'
+p_at_turn = threading.Event()
+p_wrote = threading.Event()
+w_at_turn = threading.Event()
+w_done = threading.Event()
+A_GATE = w_at_turn
+gates['queued-producer'] = (p_at_turn, w_done)
+gates['direct-writer'] = (w_at_turn, m_returned)
+p_errors = []
+w_errors = []
+NOTED = (('p_errors', p_errors), ('w_errors', w_errors))
+
+
+class LengthRaises(str):
+    def __len__(self):
+        raise ERROR
+
+
+class Handler(logging.StreamHandler):
+    workers = ()
+
+    def handle(self, record):
+        if record.getMessage() == 'next':
+            self.stream.write('next:' + RAW + '\n')
+            return True
+        self.workers = (
+            _started('queued-producer', self.queue_p),
+            _started('direct-writer', self.write_w),
+        )
+        self.stream.write('A\n')
+        return True
+
+    def queue_p(self):
+        try:
+            assert a_in.wait(60), 'A never started'
+            if TERMINAL:
+                sys.settrace(_pause_at_turn)
+            self.stream.write('P\n')
+        except BaseException as error:
+            p_errors.append((type(error).__name__, error is ERROR))
+        finally:
+            sys.settrace(None)
+            p_wrote.set()
+
+    def write_w(self):
+        try:
+            assert (p_at_turn if TERMINAL else p_wrote).wait(60), 'P was never written'
+            if TERMINAL:
+                sys.settrace(_pause_at_turn)
+            _in_call(self.stream.write, 'W\n' if ERROR is None else LengthRaises('W\n'))
+        except BaseException as error:
+            w_errors.append((type(error).__name__, error is ERROR))
+        finally:
+            sys.settrace(None)
+            sys.stderr = destination
+            w_done.set()
+"""
+    + _DEFERRED_ERROR_RUN
+)
+# On a pipe nothing is collected or queued, and the stream takes the text with no call of
+# __len__: A, P and W print as written, and no writer raises.
+_DEFERRED_DIRECT_PIPE = (
+    f"A\nP\nW\nrefused: []\np_errors: []\nw_errors: []\nreport attempts: 0\nnext:{_RAW}\nreturned\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "written", "w_errors", "reports"),
+    (
+        pytest.param(
+            "keyboard-interrupt", "", "[('KeyboardInterrupt', True)]", 1, id="keyboard-interrupt"
+        ),
+        pytest.param("system-exit", "", "[('SystemExit', True)]", 1, id="system-exit"),
+        pytest.param("runtime-error", "", "[('RuntimeError', True)]", 1, id="runtime-error"),
+        pytest.param(
+            "none-in-outer-except", "W\n", "[('OSError', False)]", 0, id="none-in-outer-except"
+        ),
+    ),
+)
+def test_direct_write_error_survives_a_failed_queued_write(
+    terminal_probe_driver: terminal_probe.Probe,
+    kind: str,
+    written: str,
+    w_errors: str,
+    reports: int,
+) -> None:
+    """A direct write to an ended call's collector, made by a worker in a copy of its context,
+    raises ``KeyboardInterrupt``, ``SystemExit`` or ``RuntimeError`` while it sizes its text, then
+    its turn on the queue, which the main call handed to another present producer, writes that
+    producer's queued text, which the open destination refuses. The same error object reaches the
+    worker's write; the refused write, which has no record, is reported once as a failed write,
+    and that report's failure on a closed stderr does not replace the error. With no error of its
+    own, made while the worker handles an unrelated exception, the write queues W, and the
+    refused write's ``OSError`` propagates unreported. The stream is restored, takeover returns,
+    the other producer's write returns, and next prints. Owners: ``_StreamCollector.write`` and
+    ``_Writes.take_turn``."""
+    probe = terminal_probe_driver
+    source = f"ERROR_KIND = {kind!r}\n" + _DEFERRED_DIRECT_WRITE
+    root = probe_helpers.pipeline_project(probe, "direct-write-deferred-error", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    expected_pty = (
+        f"A\n{written}refused: ['P\\n']\np_errors: []\nw_errors: {w_errors}\n"
+        f"report attempts: {reports}\nnext:{_VISIBLE}\nreturned\n"
+    )
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == _DEFERRED_DIRECT_PIPE.encode(), pipe_result
 
 
 # Two copied-context direct writers queue W1 and W2 behind the outer call's held A. The trace
