@@ -473,7 +473,7 @@ pipe Pivot collects nothing, so the case cannot arise there. A run that bounded 
 0.5 s saw it run out and all three lines then print in order, where plain logging's `flush()`
 saw the third thread's write; the wait for ever is read from the code, not run.
 Pivot makes no claim to cover `rich.logging.RichHandler`: it is not a `StreamHandler` and writes
-through its own Rich console, and a claim needs the `c-richhandler` check of its actual output.
+through its own Rich console. Test its actual output before claiming support.
 
 The console entry point keeps the log and warning hooks installed through process exit,
 including late non-daemon threads and completion requests. An embedded invocation restores
