@@ -845,3 +845,92 @@ def test_unselected_member_listing_failure_does_not_fail_selected_restore(
         assert member.read_bytes() == member_bytes
         assert not (directory / "payload.txt").exists()
         assert "Restored 1 file(s)" in result.output
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",), ("--only-missing",)])
+def test_only_failed_mapped_target_does_not_restore_unselected_targets(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    """C21b: an empty healthy selection must not become an untargeted restore."""
+    with isolated_pivot_dir(runner, tmp_path):
+        files = _helper_mapped_project(runner)
+        other = _helper_plain_missing(runner)
+        directory = pathlib.Path("data/p/bad")
+        record = cache.hash_directory(directory)["record"]
+        cut = pathlib.Path("data/p/cut@a.txt")
+        later = pathlib.Path("data/p/later@b.txt")
+        plain = pathlib.Path("data/p/plain.txt")
+        for path in (cut, later, plain):
+            path.unlink()
+        _helper_listing_fault(monkeypatch, record)
+
+        result = runner.invoke(cli.cli, ["checkout", *flags, "p/cut"])
+
+        _helper_assert_lookup_failure(result, "data/p/bad")
+        assert "Stage 'p/cut' not restored:" in result.output, result.output
+        for path in (cut, later, plain, other):
+            assert not path.exists(), (path, result.output)
+        for path in (directory / "a.txt", pathlib.Path("data/p/healthy/b.txt")):
+            assert path.read_bytes() == files[path], result.output
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",), ("--only-missing",)])
+def test_unselected_mapped_listing_failure_does_not_fail_selected_restores(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    """C22: an unselected mapped source failure must not fail healthy selected restores."""
+    with isolated_pivot_dir(runner, tmp_path):
+        files = _helper_mapped_project(runner)
+        other = _helper_plain_missing(runner)
+        directory = pathlib.Path("data/p/bad")
+        record = cache.hash_directory(directory)["record"]
+        cut = pathlib.Path("data/p/cut@a.txt")
+        later = pathlib.Path("data/p/later@b.txt")
+        plain = pathlib.Path("data/p/plain.txt")
+        for path in (cut, later, plain):
+            path.unlink()
+        _helper_listing_fault(monkeypatch, record)
+
+        result = runner.invoke(cli.cli, ["checkout", *flags, "p/later", "p/plain", str(other)])
+
+        _helper_assert_other_restored(other, result)
+        assert later.read_bytes() == files[later], result.output
+        assert plain.read_bytes() == files[plain], result.output
+        assert result.exit_code == 0, result.output
+        assert "Cannot restore" not in result.output, result.output
+        assert "not restored" not in result.output, result.output
+        assert not cut.exists(), result.output
+        assert (directory / "a.txt").read_bytes() == files[directory / "a.txt"]
+        assert "Restored 3 file(s)" in result.output, result.output
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",), ("--only-missing",)])
+def test_selected_undecided_sidecar_listing_failure_finishes_healthy_target(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    """C23: a selected undecided sidecar fails without refusing a healthy selected file."""
+    with isolated_pivot_dir(runner, tmp_path):
+        directory = _helper_member_project(runner)
+        member = directory / "member.pvt"
+        member_bytes = member.read_bytes()
+        other = _helper_plain_missing(runner)
+        record = cache.hash_directory(directory)["record"]
+        _helper_listing_fault(monkeypatch, record)
+
+        result = runner.invoke(cli.cli, ["checkout", *flags, str(member), str(other)])
+
+        _helper_assert_other_restored(other, result)
+        _helper_assert_lookup_failure(result, str(member))
+        assert "is not a tracked file or stage output" not in result.output, result.output
+        assert "Restored 1 file(s)" in result.output, result.output
+        assert member.read_bytes() == member_bytes
+        assert not (directory / "payload.txt").exists()
