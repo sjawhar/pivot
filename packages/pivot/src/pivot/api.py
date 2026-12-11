@@ -14,6 +14,7 @@ What it gives:
 - ``project_scope`` and ``cache_files_dir`` read another project, and where it keeps its cache
   objects.
 - ``stage_fingerprint`` is a stage's code manifest as a run computes it and a lock records it.
+- ``stage_decisions`` predicts reuse, restores and runs, with run keys and waiting producers.
 - ``manifest_value`` is the value one key of that manifest records for the object it names,
   for a lock whose stage no walk reaches (a stage renamed or gone, or another checkout's).
   Pivot is to narrow module constants and defaults to scalars; then what it returns for a
@@ -33,7 +34,7 @@ import functools
 import sys
 from typing import TYPE_CHECKING, Any
 
-from pivot import fingerprint, installed_distributions, registry
+from pivot import fingerprint, installed_distributions, registry, types
 from pivot import hooks as hooks_mod
 from pivot.config import io as config_io
 
@@ -51,6 +52,7 @@ __all__ = [
     "RegistryStageInfo",
     "RunPlan",
     "RunRequest",
+    "StageDecision",
     "cache_files_dir",
     "distribution_key_values",
     "find_module_spec",
@@ -59,6 +61,7 @@ __all__ = [
     "main",
     "manifest_value",
     "project_scope",
+    "stage_decisions",
     "stage_fingerprint",
 ]
 
@@ -68,6 +71,7 @@ RunPlan = hooks_mod.RunPlan
 ComputedFingerprint = registry.ComputedFingerprint
 RegistryStageInfo = registry.RegistryStageInfo
 PipelineLike = registry.PipelineLike
+StageDecision = types.StageDecision
 
 
 def main(hooks: Hooks | None = None) -> None:
@@ -135,6 +139,119 @@ def stage_fingerprint(
         )
     )
     return computed
+
+
+def stage_decisions(
+    pipeline: PipelineLike,
+    targets: list[str] | None = None,
+    *,
+    single_stage: bool = False,
+    force: bool = False,
+    remote_run_cache: bool | None = None,
+) -> list[StageDecision]:
+    """Predict each stage in execution order without running or restoring it.
+
+    ``skip`` means its lock and workspace outputs match; ``restore`` restores outputs from the
+    cache under a matching lock; ``run_cache`` restores a matching local or remote row. ``run``
+    executes code, ``cannot_run`` names a refusal, and ``waits`` needs its direct producers first.
+    The list includes instances and mapped stages not yet expanded, but no orphaned instance.
+    Each row has ``stage``, ``outcome``, ``source``, ``reason``, ``run_key`` and ``waits_on``.
+    A run key is the 64-hex key when inputs are known, otherwise None. ``waits_on`` names only
+    direct producers whose decision is run, waits or cannot_run; other outcomes have no waits.
+
+    ``single_stage`` predicts ``pivot run <targets>`` from workspace input bytes, waiting only
+    on an earlier selected target. With ``targets=None`` it decides every stage alone, as commit
+    does. It reads no remote row. Otherwise ``remote_run_cache=None`` reads ``remote.run_cache``.
+
+    Raises ``PipelineConfigError`` if a fingerprinted source file changed, disappeared or cannot
+    be read on disk, or the state directory moved since load; ``StageNotFoundError`` for unknown
+    targets; ``RemoteError`` for an unusable requested remote; and ``ValueError`` for
+    ``single_stage=True, remote_run_cache=True``. Mapped targets refuse single-stage mode.
+    A value reassigned in the caller's own process, with no source file changed, is not followed.
+    A caller that changes code must load the pipeline again; this function never reloads it.
+    """
+    from pivot import compose, discovery, exceptions, expansion, loaded_source, names, status
+    from pivot import state_dir as state_dir_mod
+    from pivot.remote import run_cache
+
+    if single_stage and remote_run_cache:
+        raise ValueError(
+            "pivot run reads no remote run-cache row: remote_run_cache=True cannot be given "
+            + "with single_stage=True"
+        )
+    with (
+        config_io.project_bound(pipeline.root),
+        state_dir_mod.entry_invocation(pipeline.resolved_state_dirs),
+    ):
+        discovery.require_current_state_dirs(pipeline)
+        current_sources = loaded_source.user_sources()
+        if isinstance(pipeline, compose.Pipeline):
+            if pipeline.user_sources is None:
+                pipeline.remember_user_sources(current_sources)
+            remembered = pipeline.user_sources
+            assert remembered is not None
+            files = set(pipeline.source_files)
+        else:
+            remembered = current_sources
+            files = set[tuple[str, str]]()
+        stages = pipeline.list_stages()
+        templates = pipeline.list_templates()
+        available = dict.fromkeys([*stages, *templates])
+        resolved = None if targets is None else list[str]()
+        if resolved is not None:
+            for target in targets or ():
+                name = names.resolve_stage_name(target, available)
+                template = registry.template_of(name, templates)
+                if name not in available and template is None:
+                    matches = [
+                        t
+                        for t in templates
+                        if registry.template_of(target, [t.rsplit("/", 1)[-1]]) is not None
+                    ]
+                    if len(matches) == 1:
+                        template = matches[0]
+                        name = template + target[len(template.rsplit("/", 1)[-1]) :]
+                    else:
+                        raise exceptions.StageNotFoundError(
+                            [target], available_stages=list(available)
+                        )
+                if single_stage and (name in templates or template is not None):
+                    raise expansion.single_stage_refusal(
+                        name, pipeline.get_template(name if name in templates else template or "")
+                    )
+                resolved.append(name)
+        remote = None if single_stage else run_cache.configured_remote(remote_run_cache)
+        decisions = status.stage_decisions(
+            pipeline, resolved, single_stage=single_stage, force=force, remote=remote
+        )
+        current_sources = loaded_source.user_sources()
+        known = set(remembered) | set(current_sources)
+        for decision in decisions:
+            name = decision["stage"]
+            info = (
+                pipeline.get_template(name)["info"]
+                if name in templates
+                else pipeline.get_stage(name)
+            )
+            manifest = (
+                stage_fingerprint(name, info).manifest
+                if name in templates
+                else pipeline.ensure_fingerprint(name)
+            )
+            for module in loaded_source.manifest_modules(
+                manifest, [types.identity_key(out.identity) for out in info["outs"]], known
+            ):
+                source = remembered.get(module, current_sources.get(module))
+                if source is not None:
+                    files.add(source)
+            if "source_evidence" in info:
+                files.update(
+                    (filename, digest)
+                    for filename, digest in info["source_evidence"].files.items()
+                    if digest
+                )
+        discovery.require_source_files_on_disk(pipeline, files)
+        return decisions
 
 
 def manifest_value(key: str, obj: Any) -> str | None:

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import anyio
 import click
 
-from pivot import config, display, exceptions, expansion, project, registry
+from pivot import config, display, exceptions, expansion, incremental_checks, project, registry
 from pivot import state_dir as state_dir_mod
 from pivot.cli import _run_common, completion, is_standalone_invocation, leave_out_dry_run
 from pivot.cli import decorators as cli_decorators
@@ -199,6 +199,12 @@ def _get_explanations(  # noqa: PLR0913 - the run's options, each shown as the r
             if len(dep_errors) == 1:
                 raise dep_errors[0]
             raise exceptions.MultipleDependencyError(dep_errors)
+    static_order = [name for name in order if name in all_stages]
+    refusal = incremental_checks.incremental_refusal(
+        static_order, all_stages, allow_uncached_incremental=True, force=force
+    )
+    if refusal is not None:
+        raise refusal
 
     explanations = status_mod.get_pipeline_explanations(
         stages_list,
@@ -296,16 +302,6 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
         TargetsLeftOutError: In leave-out mode, after the output, naming each target the run
             would leave out, as the run does; under ``--quiet`` too, which prints nothing.
     """
-    from pivot.cli import status as status_cli
-
-    # Quiet mode suppresses output (except JSON which is always emitted)
-    if quiet and not as_json:
-        if leave_out:
-            # The run's decisions still fail the command, so the exit code is the run's
-            plan = leave_out_dry_run.plan_run(stages_list, checkout_missing=checkout_missing)
-            if plan.left_out_targets:
-                raise exceptions.TargetsLeftOutError(plan.left_out_targets)
-        return
 
     explained = _get_explanations(
         stages_list,
@@ -323,51 +319,10 @@ def _dry_run(  # noqa: PLR0913 - the run's options, each shown as the run takes 
         for instance, stage in explained.orphans.items()
     }
 
-    if not (explained.explanations or explained.rows or removals):
-        if as_json:
-            click.echo(display.to_json(_run_common.DryRunJsonOutput(stages={})))
-        else:
-            click.echo("No stages to run")
-    elif as_json:
-        stages = dict[str, _run_common.DryRunJsonStageOutput]()
-        for exp in explained.explanations:
-            stage = _run_common.DryRunJsonStageOutput(
-                would_run=exp["will_run"],
-                reason=display.redact_url_credentials(exp["reason"] or "unchanged"),
-            )
-            if "source" in exp:
-                stage["source"] = exp["source"]
-            stages[exp["stage_name"]] = stage
-        stages.update(
-            (
-                row.name,
-                _run_common.DryRunJsonStageOutput(
-                    would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run,
-                    reason=display.redact_url_credentials(row.reason),
-                ),
-            )
-            for row in explained.rows
+    if not quiet or as_json:
+        _run_common.output_dry_run(
+            explained.explanations, explained.rows, removals, as_json=as_json
         )
-        output = _run_common.DryRunJsonOutput(stages=stages)
-        if removals:
-            output["would_remove"] = removals
-        click.echo(display.to_json(output, indent=2))
-    else:
-        click.echo("Would run:")
-        for exp in explained.explanations:
-            status = "would run" if exp["will_run"] else "would skip"
-            reason = display.terminal_message(exp["reason"] or "unchanged")
-            name = display.escape_control(exp["stage_name"])
-            click.echo(f"  {name}: {status} ({reason})")
-        for row in explained.rows:
-            reason = display.terminal_message(row.reason)
-            name = display.escape_control(row.name)
-            click.echo(f"  {name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
-        if removals:
-            click.echo("Would remove:")
-            for name, reason in removals.items():
-                shown = display.terminal_message(reason)
-                click.echo(f"  {display.escape_control(name)}: {shown}")
     if explained.left_out_targets:
         raise exceptions.TargetsLeftOutError(explained.left_out_targets)
 

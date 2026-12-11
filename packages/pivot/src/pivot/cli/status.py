@@ -292,7 +292,7 @@ def status(  # noqa: PLR0913 - one value per option
     # Pull restores missing outputs, and fetches missing objects stages read by hash, without
     # recomputing; skip the count when there is no remote to pull from. A stage's recovery is set
     # only when it brings the stage up to date with everything upstream of it
-    # (`status._compute_explanations_with_upstream`), so the count reads nothing else.
+    # (`status.walk_run_cache`), so the count reads nothing else.
     missing_outputs_count = 0
     missing_reads_count = 0
     if remote_config.list_remotes():
@@ -448,14 +448,18 @@ def _output_explain_json(
                 dep_changes=[dep_change_to_json(change) for change in exp["dep_changes"]],
                 upstream_stale=exp["upstream_stale"],
             )
+            if "outcome" in exp:
+                stage_data["outcome"] = exp["outcome"]
+            if "run_key" in exp:
+                stage_data["run_key"] = exp["run_key"]
             if "recovery" in exp:
                 stage_data["recovery"] = exp["recovery"]
             if "source" in exp:
                 stage_data["source"] = exp["source"]
             stages.append(stage_data)
         # A mapped stage not yet expanded: a run would expand it and run its instances
-        stages.extend(
-            ExplainStageJson(
+        for row in not_expanded:
+            stage_data = ExplainStageJson(
                 name=row["name"],
                 status="not_expanded",
                 reason=display.redact_url_credentials(row["reason"]),
@@ -466,8 +470,11 @@ def _output_explain_json(
                 dep_changes=[],
                 upstream_stale=row["upstream_stale"],
             )
-            for row in not_expanded
-        )
+            if "outcome" in row:
+                stage_data["outcome"] = row["outcome"]
+            if "run_key" in row:
+                stage_data["run_key"] = row["run_key"]
+            stages.append(stage_data)
         # An instance whose key left its producer's listing: the run removes it, runs nothing
         stages.extend(
             ExplainStageJson(

@@ -15,6 +15,7 @@ from pivot import (
     config,
     display,
     exceptions,
+    explain,
     parameters,
     project,
     reads,
@@ -202,16 +203,21 @@ def _commit_stages(
                 stage_lock=production_lock,
             )
 
-            # 4. If not force and committing stale stages only, check lock — skip if unchanged
+            # A record-bearing stage is committed even when its previous lock still matches.
             if not force and stale_only and previous_lock is not None and run_manifest is None:
-                decision = skip.check_stage(
-                    lock_data=previous_lock,
-                    fingerprint=fingerprint,
-                    params=current_params,
-                    dep_hashes=dep_hashes_by_identity,
-                    out_paths=[out.identity for out in stage_outs],
+                decision = skip.decide(
+                    skip.DecisionStage.of(stage_info, fingerprint=fingerprint, overrides=overrides),
+                    previous_lock,
+                    explain.WorkspaceObserver(
+                        store,
+                        stage_db,
+                        state_dir=stage_state_dir,
+                        project_root=project_root,
+                        known=dep_hashes_by_identity,
+                    ),
+                    force=False,
                 )
-                if not decision["changed"]:
+                if decision.outcome in ("skip", "restore"):
                     continue
 
             # 5. Hash and publish every output before the naming unit, so a large output's

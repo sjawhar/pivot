@@ -995,6 +995,31 @@ def snapshot_files(module_names: Iterable[str]) -> frozenset[tuple[str, str]]:
     )
 
 
+def user_sources() -> dict[str, tuple[str, str]]:
+    """Each recorded user module's filename and digest of the bytes loaded for it."""
+    return {
+        name: (record.filename, record.digest)
+        for name, record in snapshot().by_module.items()
+        if record.digest is not None
+    }
+
+
+def changed_on_disk(files: Iterable[tuple[str, str]]) -> list[str]:
+    """Compare every retained baseline, reading each distinct source file only once."""
+    observed = dict[str, str | None]()
+    changed = set[str]()
+    for filename, baseline in files:
+        if filename not in observed:
+            try:
+                with open(filename, "rb") as source:
+                    observed[filename] = source_compilation.digest_of(source.read())
+            except OSError:
+                observed[filename] = None
+        if observed[filename] != baseline:
+            changed.add(filename)
+    return sorted(changed)
+
+
 def changed_files(snapshot: frozenset[tuple[str, str]]) -> list[str]:
     """Find files whose current fingerprint source differs from a loaded pipeline's."""
     changed = set[str]()
@@ -1279,7 +1304,7 @@ def check_stage(
             records_stale = True
     if expected is not None:
         known.update(expected)
-    used = _manifest_modules(manifest, outputs, known)
+    used = manifest_modules(manifest, outputs, known)
     used.update(name for name in imported if name in known)
     native = skip.unreadable_source_modules(manifest)
     used.update(native)
@@ -1568,7 +1593,7 @@ def _warn_unreadable(name: str, reason: str | None) -> None:
     )
 
 
-def _manifest_modules(
+def manifest_modules(
     manifest: Mapping[str, str], outputs: Collection[str], known: set[str]
 ) -> set[str]:
     """The names in `known` whose code or values a manifest entry of one of `_CODE_KINDS` hashes.

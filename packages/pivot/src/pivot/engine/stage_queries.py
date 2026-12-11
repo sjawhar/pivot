@@ -9,29 +9,25 @@ failure of the run that could not expand it, the run's targets that left it out,
 a run must find current. The engine keeps what its running or latest run read and failed
 (``Engine.expansion_keys``, ``Engine.expansion_failure``).
 
-``explain`` reads lock files in a worker thread, but takes the registry's stages and the
-params.yaml overrides on the event loop first: a run start removes every instance there
-(``reset_expansions``), so a thread reading the registry could find an instance gone.
+``explain`` walks the same predictions as status in a worker thread. Expanded templates summarize
+their instances; refusal and expansion summaries carry no invented stage decision.
 """
 
 from __future__ import annotations
 
 import contextlib
+import functools
 from typing import TYPE_CHECKING
 
 import anyio.to_thread
 
-from pivot import exceptions, parameters, project, types
-from pivot import explain as explain_mod
+from pivot import exceptions
 from pivot import registry as registry_mod
-from pivot.config import io as config_io
-from pivot.storage import state as state_mod
-from pivot.storage import store as store_mod
+from pivot import status as status_mod
+from pivot.remote import run_cache
 from pivot.types import StageExplanation
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from pivot.engine.engine import Engine
     from pivot.registry import PipelineLike, RegistryStageInfo
 
@@ -83,43 +79,50 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
     if not stages and stage in pipeline.list_templates():
         stages = pipeline.instances_of(stage)
     if not stages:
-        return _not_expanded_explanation(stage, _not_expanded_reason(engine, pipeline, stage))
-    fingerprints = {name: pipeline.ensure_fingerprint(name) for name in stages}
-    # Read on the event loop, where a run start removes the instances (module docstring)
-    all_stages = {name: pipeline.get_stage(name) for name in pipeline.list_stages()}
-    try:
-        overrides = parameters.load_params_yaml(pipeline)
-    except Exception as e:
-        raise ValueError(f"Failed to load params.yaml: {e}") from e
-    pipeline_name = pipeline.name
-    input_bindings = pipeline.input_bindings
-
-    def _explain_in_thread() -> StageExplanation:
-        default_state_dir = config_io.locate_state_dir()
-        cache_dir = config_io.locate_cache_dir() / "files"
-        store = store_mod.WorkspaceStore(
-            project_root=project.get_project_root(),
-            pipeline_name=pipeline_name,
-            input_bindings=input_bindings,
-            cache_dir=cache_dir,
+        why = _not_expanded_reason(engine, pipeline, stage)
+        explanation = _not_expanded_explanation(stage, why)
+        templates = pipeline.list_templates()
+        template = stage if stage in templates else registry_mod.template_of(stage, templates)
+        assert template is not None, "the not-expanded reason resolved the template"
+        if _failed_template(engine, pipeline, template) is not None or (
+            template != stage and pipeline.instances_of(template)
+        ):
+            return explanation
+        producer = pipeline.get_template(template)["source"].producer
+        if producer not in pipeline.list_stages():
+            return explanation
+        predictions = await anyio.to_thread.run_sync(
+            functools.partial(_walk_explanations, pipeline, [producer])
         )
-        explanations = [
-            _explain_stage(
-                name,
-                fingerprints[name],
-                overrides,
-                all_stages,
-                store,
-                default_state_dir=default_state_dir,
-                cache_dir=cache_dir,
+        upstream = next(exp for exp in predictions if exp["stage_name"] == producer)
+        assert "outcome" in upstream, "the prediction walk decided the producer"
+        if upstream["outcome"] in ("run", "waits", "cannot_run"):
+            explanation["reason"] = (
+                f"{status_mod.NOT_EXPANDED_REASON_PREFIX}: waits for '{producer}': "
+                + upstream["reason"]
             )
-            for name in stages
-        ]
-        if stages == [stage]:
-            return explanations[0]
-        return _template_explanation(stage, explanations)
+            explanation["outcome"] = "waits"
+            explanation["run_key"] = None
+            explanation["waits_on"] = [producer]
+        return explanation
+    predictions = await anyio.to_thread.run_sync(
+        functools.partial(_walk_explanations, pipeline, stages)
+    )
+    wanted = set(stages)
+    explanations = [exp for exp in predictions if exp["stage_name"] in wanted]
+    if stages == [stage]:
+        return explanations[0]
+    return _template_explanation(stage, explanations)
 
-    return await anyio.to_thread.run_sync(_explain_in_thread)
+
+def _walk_explanations(pipeline: PipelineLike, stages: list[str]) -> list[StageExplanation]:
+    return status_mod.get_pipeline_explanations(
+        stages,
+        single_stage=False,
+        all_stages={name: pipeline.get_stage(name) for name in pipeline.list_stages()},
+        pipeline=pipeline,
+        remote=run_cache.configured_remote(None),
+    )
 
 
 def _not_expanded_reason(engine: Engine, pipeline: PipelineLike, stage: str) -> str:
@@ -211,54 +214,3 @@ def _template_explanation(template: str, explanations: list[StageExplanation]) -
         dep_changes=[],
         upstream_stale=[],
     )
-
-
-def _explain_stage(
-    stage: str,
-    fingerprint: dict[str, str],
-    overrides: parameters.ParamsOverrides,
-    all_stages: dict[str, RegistryStageInfo],
-    store: store_mod.WorkspaceStore,
-    *,
-    default_state_dir: Path,
-    cache_dir: Path,
-) -> StageExplanation:
-    """Explain why ``stage`` would run, reading its lock and its producers' as ``pivot status``
-    does, and save the hash of each file it had to read."""
-    reg_info = all_stages[stage]
-    producers = {
-        ref.identity.producer
-        for ref in reg_info["deps"].values()
-        if ref.identity.producer in all_stages
-    }
-    locks = explain_mod.read_locks([stage, *producers], all_stages, default_state_dir, cache_dir)
-    unreadable = dict[types.ArtifactIdentity, str]()
-    producer_hashes = explain_mod.producer_output_hashes(
-        {producer: locks[producer] for producer in producers},
-        reg_info["deps"].values(),
-        {
-            producer: explain_mod.stages_dir(all_stages[producer], default_state_dir)
-            for producer in producers
-        },
-        store.cache_dir,
-        unreadable,
-    )
-    state_dir = registry_mod.get_stage_state_dir(reg_info, default_state_dir)
-    file_hash_entries = list[types.FileHashEntry]()
-    explanation = explain_mod.get_stage_explanation(
-        stage_name=stage,
-        fingerprint=fingerprint,
-        deps=reg_info["deps"],
-        outs=list(reg_info["outs"]),
-        params_instance=reg_info["params"],
-        overrides=overrides,
-        state_dir=state_dir,
-        store=store,
-        lock_data=locks[stage],
-        allow_missing=True,
-        producer_hashes=producer_hashes,
-        file_hash_entries=file_hash_entries,
-        unreadable_listings=unreadable,
-    )
-    state_mod.save_file_hashes(state_dir, file_hash_entries, create=False)
-    return explanation

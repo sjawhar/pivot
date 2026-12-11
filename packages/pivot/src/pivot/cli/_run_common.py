@@ -38,11 +38,13 @@ from pivot.engine import engine, sinks
 from pivot.executor import admission
 from pivot.executor import core as executor_core
 from pivot.types import (
+    DecisionOutcome,
     InstancesRemovedEvent,
     OnError,
     RunCacheSource,
     RunEventType,
     StageCompleteEvent,
+    StageExplanation,
     StagesExpandedEvent,
     StageStatus,
 )
@@ -50,10 +52,11 @@ from pivot.types import (
 if TYPE_CHECKING:
     import concurrent.futures
     import pathlib
-    from collections.abc import Generator
+    from collections.abc import Generator, Sequence
 
     import networkx as nx
 
+    from pivot.cli.console import ExplainRow
     from pivot.engine.types import OutputEvent, StageCompleted
     from pivot.executor import ExecutionSummary
     from pivot.registry import PipelineLike
@@ -544,6 +547,8 @@ class DryRunJsonStageOutput(TypedDict):
 
     would_run: bool
     reason: str
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     source: NotRequired[RunCacheSource]
 
 
@@ -554,6 +559,82 @@ class DryRunJsonOutput(TypedDict):
 
     stages: dict[str, DryRunJsonStageOutput]
     would_remove: NotRequired[dict[str, str]]
+
+
+def output_dry_run(
+    explanations: list[StageExplanation],
+    rows: Sequence[ExplainRow],
+    removals: Mapping[str, str],
+    *,
+    as_json: bool,
+) -> None:
+    """Render run and repro predictions as one JSON document or plain text."""
+    from pivot.cli import status as status_cli
+
+    if not (explanations or rows or removals):
+        if as_json:
+            click.echo(display.to_json(DryRunJsonOutput(stages={})))
+        else:
+            click.echo("No stages to run")
+        return
+    if as_json:
+        stages = dict[str, DryRunJsonStageOutput]()
+        for explanation in explanations:
+            stage = DryRunJsonStageOutput(
+                would_run=explanation["will_run"],
+                reason=display.redact_url_credentials(explanation["reason"]),
+            )
+            if "outcome" in explanation:
+                stage["outcome"] = explanation["outcome"]
+            if "run_key" in explanation:
+                stage["run_key"] = explanation["run_key"]
+            if "source" in explanation:
+                stage["source"] = explanation["source"]
+            stages[explanation["stage_name"]] = stage
+        for row in rows:
+            stage = DryRunJsonStageOutput(
+                would_run=status_cli.DRY_RUN_SHOWN[row.kind].would_run,
+                reason=display.redact_url_credentials(row.reason),
+            )
+            if row.kind == status_cli.NOT_EXPANDED_ROW and row.reason.startswith(
+                "Not yet expanded: waits for '"
+            ):
+                stage["outcome"] = "waits"
+                stage["run_key"] = None
+            stages[row.name] = stage
+        output = DryRunJsonOutput(stages=stages)
+        if removals:
+            output["would_remove"] = dict(removals)
+        click.echo(display.to_json(output, indent=2))
+        return
+    click.echo("Would run:")
+    words: dict[DecisionOutcome, str] = {
+        "skip": "would skip",
+        "restore": "would restore",
+        "run_cache": "would restore",
+        "run": "would run",
+        "cannot_run": "would fail",
+        "waits": "would wait",
+    }
+    for explanation in explanations:
+        shown = (
+            words[explanation["outcome"]]
+            if "outcome" in explanation
+            else "would run"
+            if explanation["will_run"]
+            else "would skip"
+        )
+        name = display.escape_control(explanation["stage_name"])
+        reason = display.terminal_message(explanation["reason"])
+        click.echo(f"  {name}: {shown} ({reason})")
+    for row in rows:
+        reason = display.terminal_message(row.reason)
+        name = display.escape_control(row.name)
+        click.echo(f"  {name}: {status_cli.DRY_RUN_SHOWN[row.kind].words} ({reason})")
+    if removals:
+        click.echo("Would remove:")
+        for name, reason in removals.items():
+            click.echo(f"  {display.escape_control(name)}: {display.terminal_message(reason)}")
 
 
 # ---------------------------------------------------------------------------
@@ -591,18 +672,20 @@ class JsonlSink:
                     }
                 )
             case "stage_completed":
-                # Convert to documented JSONL schema type
-                self._callback(
-                    {
-                        "type": "stage_complete",  # Matches RunEventType.STAGE_COMPLETE
-                        "stage": event["stage"],
-                        "status": event["status"].value,
-                        "reason": display.redact_url_credentials(event["reason"]),
-                        "duration_ms": event["duration_ms"],
-                        "index": event["index"],
-                        "total": event["total"],
-                    }
+                record: dict[str, object] = {
+                    "type": "stage_complete",
+                    "stage": event["stage"],
+                    "status": event["status"].value,
+                    "reason": display.redact_url_credentials(event["reason"]),
+                }
+                if "outcome" in event:
+                    record["outcome"] = event["outcome"]
+                if "run_key" in event:
+                    record["run_key"] = event["run_key"]
+                record.update(
+                    duration_ms=event["duration_ms"], index=event["index"], total=event["total"]
                 )
+                self._callback(record)
             case "pipeline_reloaded":
                 # All fields are JSON-serializable (strings and lists of strings). A new record:
                 # the event other sinks get keeps its error as it is
@@ -688,14 +771,17 @@ def convert_results(
     """
     from pivot.executor import core as executor_core
 
-    return {
-        name: executor_core.ExecutionSummary(
-            status=event["status"],
-            reason=event["reason"],
-            input_hash=event["input_hash"],
+    results = dict[str, executor_core.ExecutionSummary]()
+    for name, event in stage_results.items():
+        summary = executor_core.ExecutionSummary(
+            status=event["status"], reason=event["reason"], input_hash=event["input_hash"]
         )
-        for name, event in stage_results.items()
-    }
+        if "outcome" in event:
+            summary["outcome"] = event["outcome"]
+        if "run_key" in event:
+            summary["run_key"] = event["run_key"]
+        results[name] = summary
+    return results
 
 
 # ---------------------------------------------------------------------------
