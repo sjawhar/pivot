@@ -420,6 +420,9 @@ class Pickler(cloudpickle.Pickler):
         buffer_callback: typing.Callable[[pickle.PickleBuffer], object] | None = None,
     ) -> None:
         super().__init__(file, protocol, buffer_callback)
+        # cloudpickle retains negative aliases in ``proto`` after its C base selects the highest.
+        if self.proto < 0:
+            self.proto: int = pickle.HIGHEST_PROTOCOL
         # The module made at load for each sender dictionary this pickler has reached, by the
         # dictionary's id, beside the dictionary, which keeps that id from going to another
         # dictionary while the pickler lasts, as cloudpickle keys the namespace it makes for a
@@ -933,9 +936,6 @@ def _prepared_reduction(protocol: int, obj: object, reduced: object) -> tuple[ob
     state and state setter unchanged, so pickle saves them as it saves them from ``reduced``, in
     the same order. A failure raises the C pickler's error; the caller decides whether it refuses
     ``obj`` (``_reduce_other_object``)."""
-    # cloudpickle keeps an explicit negative protocol in ``proto``; its C base selects the highest.
-    if protocol < 0:
-        protocol = pickle.HIGHEST_PROTOCOL
     checked = _check_reduction(reduced)
     if _of_type(checked, str):
         return _prepared_global(protocol, obj, checked)

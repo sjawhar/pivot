@@ -95,7 +95,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   (`core._function_metadata`), and a value read directly (`core._Bindings`), go with their own
   reduction: `core._own_reduction` calls the dispatch table entry for the type, else
   `__reduce_ex__`, else `__reduce__` only where the former's lookup raises `AttributeError`.
-  A present `None` is called; other lookup errors propagate. `core._prepared_reduction` then
+  A present `None` is called; other lookup errors propagate. After C constructor validation,
+  `core.Pickler.__init__` replaces a negative `proto` with `pickle.HIGHEST_PROTOCOL` before either
+  reduction step. `None` keeps cloudpickle's default, and accepted nonnegative protocols stay
+  unchanged. `core._prepared_reduction` then
   makes, in Python and once, every check the C pickler makes of that reduce value, without
   pickling its parts or consuming its iterators: its shape (`core._check_reduction`: the value's
   type, the tuple's length, a callable constructor, a tuple of arguments, each items iterator's

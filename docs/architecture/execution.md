@@ -298,6 +298,11 @@ the state) belongs to that part, never to the object whose reduction holds it, a
 error. Pivot never starts a second serialization for diagnosis: neither successful nor failed
 reducers are replayed.
 
+After the C constructor validates the protocol, `core.Pickler.__init__` normalizes a negative
+protocol to `pickle.HIGHEST_PROTOCOL`. The object's `__reduce_ex__` and the reduction's header
+checks use that same protocol. `None` keeps cloudpickle's default, and accepted nonnegative
+protocols stay unchanged.
+
 Once a reduction and its checks succeed, Pivot gives the C pickler a form of it that needs none
 of those reads again: a private loader of `core` with the reduction's own parts, items
 iterators, state and state setter, which pickle saves as it saves them from the reduction, in
