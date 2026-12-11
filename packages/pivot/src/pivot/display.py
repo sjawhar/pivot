@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import collections.abc
 import contextvars
+import enum
 import json
 import math
 import re
@@ -314,6 +315,12 @@ def holds_a_tagged_value(value: object) -> bool:
     )
 
 
+class _Edges(enum.Enum):
+    ALL = enum.auto()
+    SHOWN = enum.auto()
+    JUDGE_AS_KEY = enum.auto()
+
+
 def _held_items(
     value: object, *, as_shown: bool = False
 ) -> collections.abc.Generator[tuple[object, bool]]:
@@ -333,16 +340,13 @@ def _held_items(
     mapping, the second judged meets it again.
     """
     seen = set[int]()
-    # Each item to read, with the edges to follow from it: every edge (True); under `as_shown`,
-    # those `holds_a_container_twice` describes (False); for a mapping key, set member or pair
-    # key met under `as_shown`, every edge if it shows in full, else none (None).
-    pending: list[tuple[object, bool | None]] = [(value, not as_shown)]
+    pending: list[tuple[object, _Edges]] = [(value, _Edges.SHOWN if as_shown else _Edges.ALL)]
     while pending:
-        item, every_edge = pending.pop()
-        if every_edge is None:
+        item, edges = pending.pop()
+        if edges is _Edges.JUDGE_AS_KEY:
             if config_key_kind(item) is not None:
                 continue
-            every_edge = True
+            edges = _Edges.ALL
         if isinstance(item, (collections.abc.Mapping, list, collections.abc.Set)):
             identity = id(cast("object", item))
             if identity in seen:
@@ -350,22 +354,20 @@ def _held_items(
                 continue
             seen.add(identity)
         yield item, False
-        key_edges = True if every_edge else None
+        key_edges = _Edges.ALL if edges is _Edges.ALL else _Edges.JUDGE_AS_KEY
         if isinstance(item, collections.abc.Mapping):
             mapping = cast("collections.abc.Mapping[object, object]", item)
             pending += ((key, key_edges) for key in mapping)
-            pending += ((held, every_edge) for held in mapping.values())
+            pending += ((held, edges) for held in mapping.values())
         elif (
-            not every_edge
+            edges is _Edges.SHOWN
             and isinstance(item, tuple)
             and len(cast("tuple[object, ...]", item)) == 2
         ):
             key, held = cast("tuple[object, object]", item)
-            pending += ((key, None), (held, False))
+            pending += ((key, _Edges.JUDGE_AS_KEY), (held, _Edges.SHOWN))
         elif isinstance(item, (list, tuple)):
-            pending += (
-                (held, every_edge) for held in cast("collections.abc.Iterable[object]", item)
-            )
+            pending += ((held, edges) for held in cast("collections.abc.Iterable[object]", item))
         elif isinstance(item, collections.abc.Set):
             members = cast("collections.abc.Set[object]", item)
             pending += ((member, key_edges) for member in members)
