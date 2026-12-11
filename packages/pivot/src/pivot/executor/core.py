@@ -449,6 +449,8 @@ class Pickler(cloudpickle.Pickler):
         placeholders. A failure while pickle saves what a reduction holds keeps its own error. If
         traversal cannot finish, retain the first error, with cloudpickle's ``PicklingError``
         wrapper for a ``RecursionError``. Never start another serialization.
+
+        The supported loky range depends on ``_CallItem.fn`` retaining the submitted callable.
         """
         receiver: StageCall | None = None
         if type(obj) is loky.process_executor._CallItem and type(obj.fn) is StageCall:  # pyright: ignore[reportPrivateUsage] - loky's feeder keeps the submitted callable here

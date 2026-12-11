@@ -37,17 +37,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   is one way to reach a subclass; a classmethod whose code names the subclass, or a class
   variable that holds it, are others.
   - A class whose dictionary reaches such a subclass gets its state in two steps
-    (`core._class_state_in_two_steps`), including one reconstructed by a registered metaclass
-    reducer: every attribute that reaches no such subclass, then those that do, with its
-    `__init_subclass__` and `__pydantic_init_subclass__`. In one step the worker built those
-    subclasses while the class was empty, and pydantic's metaclass, reading the empty base, failed
-    a middle class's validator for a field the base declares, or a subclass of a subclass that
-    inherits the base's validator. A probe pickler with the same dispatch table, queue policy and
-    shared bindings finds those attributes: on every submit it pickles the dictionary of each
-    class that has subclasses, and runs the reducers of what it reaches, once per such class.
-    It detects direct subclasses selected by a metaclass entry before running that reducer, and
-    follows other reducers' arguments. An object that many such classes hold is pickled once for
-    each, so the cost grows with the square of their
+    (`core._class_state_in_two_steps`): every attribute that reaches no such subclass, then those
+    that do, with its `__init_subclass__` and `__pydantic_init_subclass__`. In one step the worker
+    built those subclasses while the class was empty, and pydantic's metaclass, reading the empty
+    base, failed a middle class's validator for a field the base declares, or a subclass of a
+    subclass that inherits the base's validator. A probe pickler with the same dispatch table
+    finds those attributes: on every submit it pickles the dictionary of each class that has
+    subclasses, and runs the reducers of what it reaches, once per such class. An object that
+    many such classes hold is pickled once for each, so the cost grows with the square of their
     number: where each of 400 middle classes (each with one subclass) holds the base's registry of
     all 800 classes, one submit took 8.98 s, against 54 ms with cloudpickle's pickler.
   - The worker builds every class sent by value only where it does not hold it yet
@@ -87,86 +84,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
-- `core.Pickler.reducer_override` and `core._SubclassProbe.reducer_override` share one
-  actual-type policy and one resolver. Each takes only what is its own (`core.Pickler` an exact
-  module; the probe the subclasses it looks for and the classes its sender's stream holds), then
-  reduces a class through `core._cloudpickle_class_reduce` and ends every other object in one
-  call of `core._reduce_other_object`: a function by its own type goes as cloudpickle sends it,
-  a module of a subclass of `ModuleType` as cloudpickle sends it, and any other object by
-  reference where the module it advertises holds it as the same object
-  (`core._sent_by_reference`, `core._load_reference`); any other object with function metadata
-  (`core._function_metadata`), and a value read directly (`core._Bindings`), go with their own
-  reduction: `core._own_reduction` calls the dispatch table entry for the type, else
-  `__reduce_ex__`, else `__reduce__` only where the former's lookup raises `AttributeError`.
-  A present `None` is called; other lookup errors propagate. `core.Pickler.__init__` interprets
-  an explicit protocol once with `operator.index`, before cloudpickle can call its `__int__`;
-  the C constructor validates it and selects the protocol. Pivot normalizes negative aliases
-  to `pickle.HIGHEST_PROTOCOL` for its reducers and header checks. `None` keeps cloudpickle's
-  default, and accepted nonnegative protocols use their C integer value.
-  `core._prepared_reduction` then makes, in Python and once, every check the C pickler makes of
-  that reduce value, without pickling its parts or consuming its iterators: its shape
-  (`core._check_reduction`: the value's
-  type, the tuple's length, a callable constructor, a tuple of arguments, each items iterator's
-  type through its MRO dictionaries for `__next__`, read through `type`'s own descriptors, and a
-  callable state setter), and the checks that read metadata, as `_pickle.c`'s `save_global` and
-  `save_reduce` make them: a string's module (its `__module__`, else the module that holds it),
-  import, global, identity, extension code and protocol encoding (`core._prepared_global`); a
-  tuple's constructor `__name__`; for `copyreg.__newobj__`, the object's `__class__` and the
-  argument checks (`core._prepared_new`); for `copyreg.__newobj_ex__`, the class, argument tuple
-  and keyword dictionary (`core._prepared_new_ex`).
-  It returns a form the C pickler writes without any of those reads: a private loader of `core`
-  (`core._load_called`, `_load_new`, `_load_new_ex`, `_load_global`, `_load_extension`) with
-  the reduction's own parts, items, state and state setter, in their order. Each loader runs
-  pickle's own C unpickler over one fixed program of `core` (`core._TrustedLoad`; never build a
-  program from pickled data) with the parts already loaded, so REDUCE, NEWOBJ, NEWOBJ_EX and
-  STACK_GLOBAL build the object exactly as from pickle's own stream: a `tuple` subclass is never
-  iterated, and a class's `__new__` is never read through its metaclass. Never rebuild one in
-  Python (`cls.__new__(cls, *args)`, `func(*args)`): both differ. Never hand the C pickler the
-  original reduce value either: it would read that metadata a second time. The form is private to
-  Pivot's pickles, which only Pivot loads; the worker's entry, `core.StageCall` and the engine's
-  events do not change with it. An object with function metadata or already read directly gets
-  `exceptions.UnsendableValueError` if its reduction or any check fails; the continuation rule
-  below handles other failures. A failure while pickle saves what the form holds belongs to that
-  part and keeps its own error.
-  A change to one hook is a change to both,
-  and to `core._JobPickler` and `core._ModuleTrialPickler` (a sent submodule's trial,
-  `core._pickles_alone`), which inherit it with `_refuses_unsendable_reads` off, keeping pickle's
-  error for direct reads without continuing past it. A trial counts only the refusal of an object with
-  function metadata as sent. How it reads to a user: `docs/architecture/execution.md`, "Library
-  wrappers and values Pivot cannot send". Rules an agent would miss:
-  - Never send a refused wrapper as the function it wraps: a `wrapt` wrapper reports that
-    function's class as its `__class__`, which cloudpickle's `isinstance` takes for a function.
-  - `core._Bindings` holds a function's direct reads before pickle reaches them: in
-    `core._cloudpickle_function_reduce`; for a module sent whole, in `_Bindings.add_module`, for
-    each function and method it carries (`core._functions_carried`), before any attribute; and
-    for a class sent by value, in `_Bindings.add_class` (`core._cloudpickle_class_reduce`), for
-    each of its functions, static and class methods and property accessors that goes by value
-    itself (`core._functions_sent_with_class`, `core._sent_by_value`), before any entry of its
-    dictionary, each with the globals cloudpickle sends with it (`core._CODE_GLOBALS`).
-    Otherwise the module's definition order, or the names of the class's entries, which
-    cloudpickle sends sorted, decide whether a value is refused. A function the class holds that
-    goes by reference, as a library's does, sends nothing it captures, so its captures stay unread.
-  - `core._reduce_other_object` runs each object's own reduction when reads are kept. If it or a
-    check fails before a direct read is known, it retains that exact object and error in the
-    shared bindings. Only then, when the dump is certain to fail, it substitutes a placeholder
-    and continues the same serialization to find later function bindings, including through the
-    subclass probe. Later failures cannot replace the first, and the failed object's reducer is
-    never called again, including through the probe. At dump exit, if traversal finished and a
-    function sent by value reads that object directly, `core.Pickler.dump` raises the named
-    refusal from the retained error. Otherwise it keeps cloudpickle's outward error: a
-    `RecursionError` becomes its `PicklingError` for excessively deep recursion, chained to the
-    original; every other error stays unchanged. It never starts a second serialization for
-    diagnosis, so neither successful nor failed reducers are replayed. Refusal type names use
-    `type`'s own module and qualified-name descriptors and `str`'s own implementation, never a
-    metaclass lookup or a string subclass's overrides. Only a string module other than `builtins`
-    prefixes the type's qualified name. Absent or non-string module values omit the prefix and
-    are never compared or formatted.
-  - The refusal reaches the engine through `core.StageCall`, one per submission:
-    `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), whether
-    raised immediately or after collecting later direct reads, since loky's feeder replaces the
-    error with its generic `PicklingError`, and the engine reads `StageCall.refusal_for` on failure.
-    `StageCall.__reduce__` sends only a reference that loads as `core.execute_stage_as_job`,
-    never the slot.
+- `core.Pickler.reducer_override`, `core._SubclassProbe.reducer_override`, `core._JobPickler`
+  and `core._ModuleTrialPickler` share one serialization policy: a change to one affects all.
+  Read their docstrings and `docs/architecture/execution.md`, "Library wrappers and values Pivot
+  cannot send", before changing it.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler` for
   standard-library stage pools. `worker._execute_with_joblib_protection` separately binds the
@@ -188,10 +109,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     keep versioned namespaces (`core._module_version`); without a version they take
     `core.Pickler`'s path. Its default `ModuleType: core._reduce_module` table entry lets
     `core._SubclassProbe` follow the same versioned contents.
-    Joblib's non-function queue reducers take priority for one send, including before the
-    importable-identity reference of an object with function metadata; see `core` docstrings and
-    `tests/execution/test_joblib_reducers.py`. Without a queue entry, the shared own-type reference
-    and refusal policy still applies. Coordinator and stdlib precedence stay unchanged.
+    Joblib's non-function queue reducers take priority for one send; see `core` docstrings and
+    `tests/execution/test_joblib_reducers.py`. Coordinator and stdlib precedence stay unchanged.
   - Without an explicit joblib queue registration, each type of
     `core._TYPES_ONLY_CLOUDPICKLE_PICKLES` arrives in a pool's child as an object of its own type,
     but a `memoryview` as `bytes`, an `abc.abstractproperty` as a `property` and a text file open
@@ -232,8 +151,7 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   so a worker never runs an edited module's old code.
 - `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
   `_max_workers`, `_flags`, `queue_size`, and `_pending_work_items` with each record's `fn`,
-  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count),
-  and `_CallItem.fn`, by which `Pickler.dump` finds a `StageCall`'s parent-only refusal slot.
+  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count).
   Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
   `packages/pivot/pyproject.toml`.
   Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
