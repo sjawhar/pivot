@@ -445,7 +445,9 @@ def test_a_producer_current_only_through_pull_excuses_only_a_listing_that_cannot
     assert result["expanded"] == {}
     assert list(result["not_expanded"]) == ["p/_stage_cut", "p/_stage_build"]
     assert result["refused"] == refused
-    assert result["listings"] == dict.fromkeys(listed, record)
+    assert result["listings"] == dict.fromkeys(
+        listed, expansion.MissingListing(record, "its lock or .pvt records")
+    )
 
 
 def test_a_listing_neither_committed_nor_cached_is_named_for_pull_to_fetch(
@@ -460,7 +462,9 @@ def test_a_listing_neither_committed_nor_cached_is_named_for_pull_to_fetch(
     result, _ = status.expand_current(pipeline)
 
     assert "the listing of 'p/_stage_plan' is missing" in result["not_expanded"]["p/_stage_cut"]
-    assert result["listings"] == {"p/_stage_cut": record}
+    assert result["listings"] == {
+        "p/_stage_cut": expansion.MissingListing(record, "its lock or .pvt records")
+    }
     assert result["not_expanded"]["p/_stage_build"] == (
         "mapped over the instances of 'p/_stage_cut', which is not expanded"
     )
@@ -494,7 +498,8 @@ def test_every_template_over_a_missing_listing_names_it_for_pull_to_fetch(
 
     result, _ = status.expand_current(pipeline)
 
-    assert result["listings"] == {"p/_stage_cut": record, "p/_stage_twin": record}
+    missing = expansion.MissingListing(record, "its lock or .pvt records")
+    assert result["listings"] == {"p/_stage_cut": missing, "p/_stage_twin": missing}
 
 
 def test_a_missing_listing_names_the_run_that_writes_it_again(

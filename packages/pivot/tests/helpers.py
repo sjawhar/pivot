@@ -10,8 +10,10 @@ limit, a directory made writable for a block, a tree member or every member of a
 private copy, a tree marked for another listing, the commands that delete a project or a tree a
 commit refused, values that fail the test when they are turned into text, a YAML alias chain that
 doubles at each level, the characters that reorder or break a line, a module imported before Pivot's
-import recorder is installed, venvs that CI-only tests install with uv, and an edit a file watcher
-sees as one change."""
+import recorder is installed, venvs that CI-only tests install with uv, a stage's registry entry
+with one JSON dependency, what the coordinator sends a worker to run a stage on raw.txt and that
+run with its deferred writes applied, a stage that ran once for the worker's generation tier, and
+an edit a file watcher sees as one change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -21,6 +23,7 @@ import contextlib
 import errno
 import functools
 import gc
+import importlib.abc
 import importlib.machinery
 import importlib.util
 import inspect
@@ -44,13 +47,15 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 import anyio
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, project, stage_def, types
+from pivot import cli, compose, discovery, exceptions, loaders, project, registry, stage_def, types
 from pivot import names as stage_names
+from pivot.executor import worker
 from pivot.storage import cache, listing, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
 if TYPE_CHECKING:
+    import multiprocessing as mp
     import types as stdlib_types
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
@@ -59,6 +64,7 @@ if TYPE_CHECKING:
 
     from pivot.registry import PipelineLike
     from pivot.storage import ownership
+    from pivot.storage.store import WorkspaceStore
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -1310,6 +1316,37 @@ def discover_project(
     return loaded
 
 
+class _ProjectSourceFinder(importlib.abc.MetaPathFinder):
+    root: pathlib.Path
+
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root.resolve()
+
+    @override
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: stdlib_types.ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        for entry in (str(self.root),) if path is None else path:
+            directory = pathlib.Path(entry).resolve()
+            if directory.is_relative_to(self.root):
+                spec = discovery._project_finder_for(str(directory)).find_spec(fullname, target)
+                if spec is not None:
+                    return spec
+        return None
+
+
+@contextlib.contextmanager
+def project_imports(root: pathlib.Path) -> Iterator[None]:
+    """Load only this temporary project's modules through Pivot, before pytest's rewrite hook."""
+    discovery.install_user_code_loader(str(root))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "meta_path", [_ProjectSourceFinder(root), *sys.meta_path])
+        yield
+
+
 def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdlib_types.ModuleType:
     """Write ``text`` as ``root/<name>.py``, import it, and return the module.
 
@@ -1320,10 +1357,14 @@ def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdli
     """
     path = root / f"{name}.py"
     path.write_text(text)
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=discovery._ProjectSourceLoader(name, str(path))
+    )
     assert spec is not None and spec.loader is not None, f"no spec for {path}"
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
     return module
 
 
@@ -1372,3 +1413,209 @@ def hold_write_lock(state_dir: str, held: Event, release: Event) -> None:
     with db, db._write_transaction(timeout=10.0):
         held.set()
         release.wait(120)
+
+
+# The stage the worker builders below run, in pipeline `skip`
+WORKER_STAGE = "skip/consume"
+# The code manifest WORKER_STAGE runs with
+WORKER_FINGERPRINT = {"self:consume": "0123456789abcdef"}
+# The output hash the lock of a `GenerationCase` records
+WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface", isexec=False)
+
+
+def registry_stage_info(func: object) -> registry.RegistryStageInfo:
+    """The registry entry of stage ``api/use``, which runs ``func`` on one JSON dependency,
+    ``data``."""
+    data = types.ArtifactRef(
+        identity=types.ArtifactIdentity(producer="upstream", key="data"),
+        format=loaders.JSON[dict[str, int]](),
+        python_type=dict,
+        tag=types.ArtifactTag.DATA,
+    )
+    assert callable(func)
+    return registry.RegistryStageInfo(
+        func=func,
+        name="api/use",
+        deps={"data": data},
+        outs=[],
+        incremental_inputs={},
+        params=None,
+        resources={},
+        variant=None,
+        signature=inspect.signature(func),
+        fingerprint=None,
+        params_arg_name=None,
+        state_dir=None,
+        collection_params={},
+        no_fingerprint=False,
+        code_deps=[],
+        input_paths={},
+        unsafe_fingerprint=False,
+    )
+
+
+def artifact_ref(
+    producer: str,
+    key: str | None = None,
+    *,
+    tag: types.ArtifactTag = types.ArtifactTag.DATA,
+    loader: loaders.Reader[object]
+    | loaders.Writer[object]
+    | loaders.Loader[object, object]
+    | None = None,
+) -> types.ArtifactRef:
+    """The ``str`` artifact ``key`` of ``producer``, read and written by ``loader`` (None: by
+    ``loaders.Text()``)."""
+    return types.ArtifactRef(
+        identity=types.ArtifactIdentity(producer=producer, key=key),
+        format=loaders.Text() if loader is None else loader,
+        python_type=str,
+        tag=tag,
+    )
+
+
+def worker_stage_info(
+    func: Callable[..., object],
+    root: pathlib.Path,
+    worker_env: pathlib.Path,
+    *,
+    deps: dict[str, types.ArtifactRef] | None = None,
+    outs: list[types.ArtifactRef] | None = None,
+    bindings: dict[str, str] | None = None,
+    no_commit: bool = True,
+    force: bool = False,
+    unsafe_fingerprint: bool = False,
+) -> worker.WorkerStageInfo:
+    """What the coordinator sends a worker to run ``func`` as WORKER_STAGE in the project at
+    ``root`` with the cache of ``worker_env``. By default the stage reads raw.txt as its
+    dependency ``data`` and writes one text output."""
+    return worker.WorkerStageInfo(
+        func=func,
+        fingerprint=dict(WORKER_FINGERPRINT),
+        deps={"data": artifact_ref("raw", tag=types.ArtifactTag.INPUT)} if deps is None else deps,
+        outs=[artifact_ref(WORKER_STAGE)] if outs is None else outs,
+        store_spec=typing.cast(
+            "store.StoreSpec",
+            typing.cast(
+                "object",
+                {
+                    "cache_dir": str(worker_env / "files"),
+                    "project_root": str(root),
+                    "pipeline_name": "skip",
+                    "input_bindings": {"raw": "raw.txt"} if bindings is None else bindings,
+                    "checkout_modes": cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
+                },
+            ),
+        ),
+        signature=None,
+        params=None,
+        variant=None,
+        overrides={},
+        run_id="test_run",
+        force=force,
+        no_commit=no_commit,
+        params_arg_name=None,
+        project_root=root,
+        state_dir=root / ".pivot",
+        state_dir_resolution=root / ".pivot",
+        collection_params={},
+        incremental_inputs={},
+        unsafe_fingerprint=unsafe_fingerprint,
+        no_fingerprint=False,
+        declared_code_files=(),
+        loaded_sources_token="",
+        remote_run_cache=None,
+    )
+
+
+def worker_output_path(root: pathlib.Path) -> pathlib.Path:
+    """The path of WORKER_STAGE's one text output in the project at ``root``."""
+    return root / "data" / f"{WORKER_STAGE}.txt"
+
+
+def upper(data: str) -> str:
+    """A stage function: its text dependency in upper case."""
+    return data.upper()
+
+
+def run_and_apply(
+    info: worker.WorkerStageInfo,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+    stage: str = WORKER_STAGE,
+) -> types.StageResult:
+    """Run the stage and apply its deferred writes, as the coordinator does."""
+    result = worker.execute_stage(stage, info, worker_env, output_queue)
+    if "deferred_writes" in result:
+        with state.StateDB(info["state_dir"]) as db:
+            db.apply_deferred_writes(
+                stage,
+                [types.identity_key(out.identity) for out in info["outs"]],
+                result["deferred_writes"],
+            )
+    return result
+
+
+def record_dep_generation(root: pathlib.Path, stage: str = WORKER_STAGE) -> None:
+    """Record a generation for the dependency, as the coordinator does for a produced artifact."""
+    with state.StateDB(root / ".pivot") as db:
+        db.record_dep_generations(stage, {"raw": db.increment_generation("raw")})
+
+
+def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.WorkspaceStore:
+    """The workspace of pipeline ``skip`` in the project at ``root``, with input ``bindings`` and
+    its cache under ``.pivot/cache/files``."""
+    return store.WorkspaceStore(
+        project_root=root,
+        pipeline_name="skip",
+        input_bindings=bindings,
+        cache_dir=root / ".pivot" / "cache" / "files",
+    )
+
+
+class GenerationCase:
+    """A stage that ran once on ``raw.txt``: lock written, generations recorded, stat cached."""
+
+    # In the class body the name `store` is this attribute, not the module
+    store: WorkspaceStore
+    state_db: state.StateDB
+    raw: pathlib.Path
+    dep: types.ArtifactRef
+    out: types.ArtifactRef
+    lock_data: types.LockData
+
+    def __init__(self, root: pathlib.Path, state_db: state.StateDB) -> None:
+        self.store = workspace_store(root, {"raw": "raw.txt"})
+        self.state_db = state_db
+        self.raw = root / "raw.txt"
+        self.raw.write_text("input-v1")
+        self.dep = artifact_ref("raw", tag=types.ArtifactTag.INPUT)
+        self.out = artifact_ref(WORKER_STAGE)
+        dep_hash = cache.hash_file_record(self.raw, state_db)
+        generation = state_db.increment_generation("raw")
+        state_db.record_dep_generations(WORKER_STAGE, {"raw": generation})
+        self.lock_data = types.LockData(
+            code_manifest=dict(WORKER_FINGERPRINT),
+            params={},
+            dep_hashes={self.dep.identity: dep_hash},
+            output_hashes={self.out.identity: WORKER_OUTPUT_HASH},
+        )
+
+    def can_skip(
+        self,
+        *,
+        fingerprint: dict[str, str] = WORKER_FINGERPRINT,
+        params: dict[str, object] | None = None,
+        outs: list[str] | None = None,
+        deps: dict[str, types.ArtifactRef] | None = None,
+    ) -> bool:
+        return worker.can_skip_via_generation(
+            WORKER_STAGE,
+            fingerprint,
+            {"data": self.dep} if deps is None else deps,
+            [WORKER_STAGE] if outs is None else outs,
+            {} if params is None else params,
+            self.lock_data,
+            self.state_db,
+            self.store,
+        )

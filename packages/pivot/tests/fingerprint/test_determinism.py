@@ -172,6 +172,21 @@ print(fingerprint.hash_function_ast(list))
     assert results[0] == results[1], f"Hashes differ across processes: {results}"
 
 
+_RECORDED_MAIN = """\
+import importlib.util
+import sys
+from pivot import discovery
+
+path = sys.argv[1]
+loader = discovery._ProjectSourceLoader("__main__", path)
+spec = importlib.util.spec_from_file_location("__main__", path, loader=loader)
+module = importlib.util.module_from_spec(spec)
+sys.modules["__main__"] = module
+sys.argv = sys.argv[1:]
+loader.exec_module(module)
+"""
+
+
 _SET_PARAMS_SCRIPT = """\
 import json
 
@@ -208,7 +223,7 @@ def test_set_valued_params_are_deterministic_across_hash_seeds(tmp_path: pathlib
     results = [
         json.loads(
             subprocess.run(
-                [sys.executable, str(script)],
+                [sys.executable, "-c", _RECORDED_MAIN, str(script)],
                 cwd=tmp_path,
                 env={**os.environ, "PYTHONHASHSEED": str(seed)},
                 capture_output=True,
@@ -248,7 +263,7 @@ def test_frozenset_capture_is_deterministic_across_hash_seeds(tmp_path: pathlib.
     results = [
         json.loads(
             subprocess.run(
-                [sys.executable, str(script)],
+                [sys.executable, "-c", _RECORDED_MAIN, str(script)],
                 cwd=tmp_path,
                 env={**os.environ, "PYTHONHASHSEED": str(seed)},
                 capture_output=True,

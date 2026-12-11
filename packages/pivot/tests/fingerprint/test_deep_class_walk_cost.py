@@ -1,6 +1,8 @@
 import ast
+import functools
 import importlib
 import inspect
+import json
 import pathlib
 import sys
 import textwrap
@@ -10,7 +12,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from pivot import fingerprint, loaded_source
+from pivot import discovery, fingerprint, loaded_source
 
 
 def test_a_standalone_stage_walk_reuses_each_base_identity(
@@ -94,9 +96,9 @@ def test_two_stages_of_one_pass_that_reach_one_helper_read_its_source_once(
     reads = list[object]()
     original = loaded_source.getsource
 
-    def counting(obj: Callable[..., Any] | types.CodeType) -> str:
+    def counting(obj: Callable[..., Any] | types.CodeType, *, follow_wrapped: bool = True) -> str:
         reads.append(obj)
-        return original(obj)
+        return original(obj, follow_wrapped=follow_wrapped)
 
     monkeypatch.setattr(loaded_source, "getsource", counting)
     with fingerprint.fingerprint_pass():
@@ -148,6 +150,7 @@ def test_a_symlink_retargeted_within_a_pass_gives_the_new_file_s_path(
     link = set_project_root / "retargeted_module.py"
     link.symlink_to(set_project_root / "first.py")
     monkeypatch.syspath_prepend(str(set_project_root))
+    discovery.install_user_code_loader(str(set_project_root))
     try:
         module = importlib.import_module("retargeted_module")
         with fingerprint.fingerprint_pass():
@@ -161,3 +164,110 @@ def test_a_symlink_retargeted_within_a_pass_gives_the_new_file_s_path(
 
     assert first is not None and first[0] == "first.py", first
     assert second is not None and second[0] == "second.py", second
+
+
+# --- `_is_user_class` skips class-dict members of builtin types that hold no code ---
+
+
+class _PlainMember:
+    """A plain heap base for a member whose type's bases change during a test."""
+
+
+class _ListCachedProperty(  # pyright: ignore[reportUnsafeMultipleInheritance] - Both inits run.
+    list[int], functools.cached_property[int]
+):
+    """A builtin-container subclass that holds executable code as a cached property."""
+
+    def __init__(self, function: Callable[[Any], int]) -> None:
+        list.__init__(self)
+        functools.cached_property.__init__(self, function)
+
+
+def _helper_user_function(owner: object) -> int:
+    return hash(owner)
+
+
+def _helper_unwrapped(function: Callable[[Any], int]) -> object:
+    return function
+
+
+def _helper_list_cached_property(function: Callable[[Any], int]) -> _ListCachedProperty:
+    return _ListCachedProperty(function)
+
+
+def _helper_library_class(members: dict[str, object]) -> type:
+    """A class that holds `members` and whose module label is the standard library's `json`, so
+    only its members can show user code."""
+    return type("LibraryLike", (), {**members, "__module__": json.__name__})
+
+
+def _helper_ignored_members() -> dict[str, object]:
+    """One member of each builtin type whose members `_is_user_class` skips, by name."""
+    return {
+        "none_member": None,
+        "bool_member": True,
+        "int_member": 1,
+        "float_member": 1.5,
+        "str_member": "text",
+        "bytes_member": b"data",
+        "complex_member": 1j,
+        "list_member": [1],
+        "tuple_member": (1,),
+        "dict_member": {"key": 1},
+        "set_member": {1},
+        "frozenset_member": frozenset({1}),
+        "getset_descriptor_member": BaseException.__dict__["args"],
+        "member_descriptor_member": slice.__dict__["start"],
+        "method_descriptor_member": str.upper,
+        "wrapper_descriptor_member": object.__init__,
+        "classmethod_descriptor_member": dict.__dict__["fromkeys"],
+        "method_wrapper_member": (1).__add__,
+        "builtin_function_member": len,
+    }
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        pytest.param(_helper_unwrapped, id="function"),
+        pytest.param(staticmethod, id="staticmethod"),
+        pytest.param(classmethod, id="classmethod"),
+        pytest.param(property, id="property"),
+        pytest.param(functools.partial, id="partial"),
+        pytest.param(functools.cache, id="cache"),
+        pytest.param(functools.cached_property, id="cached-property"),
+        pytest.param(_helper_list_cached_property, id="list-subclass-cached-property"),
+        pytest.param(functools.partialmethod, id="partialmethod"),
+        pytest.param(functools.singledispatch, id="library-wrapper"),
+    ],
+)
+def test_class_origin_keeps_every_executable_member_form(
+    wrap: Callable[[Callable[[Any], int]], object],
+) -> None:
+    """A library-labelled class is user code when a member can run a test-module function."""
+    cls = _helper_library_class({"member": wrap(_helper_user_function)})
+
+    assert fingerprint._is_user_class(cls), "A member that runs user code makes the class user's"
+
+
+def test_class_origin_ignores_builtin_only_members() -> None:
+    cls = _helper_library_class(_helper_ignored_members())
+
+    assert not fingerprint._is_user_class(cls), "Builtin-only members show no user code"
+
+
+def test_class_origin_rechecks_a_member_after_its_type_changes_bases() -> None:
+    """The same member type can gain a descriptor base between classifications."""
+    member_type = type("Member", (_PlainMember,), {})
+    member = member_type()
+    vars(member)["func"] = _helper_user_function
+    cls = _helper_library_class({"member": member})
+    original_bases = member_type.__bases__
+
+    assert not fingerprint._is_user_class(cls), "A plain instance holds no user code"
+    try:
+        member_type.__bases__ = (functools.cached_property,)
+        assert type(member) is member_type, "Changing bases must preserve the member's real type"
+        assert fingerprint._is_user_class(cls), "A cached_property reaches its user function"
+    finally:
+        member_type.__bases__ = original_bases

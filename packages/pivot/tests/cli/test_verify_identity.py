@@ -90,8 +90,12 @@ def test_get_stage_lock_hashes_uses_identity_paths(
         "train",
         state_dir,
         output_hashes={
-            types.ArtifactIdentity("train", "model"): types.FileHash(hash="abc1230000000000"),
-            types.ArtifactIdentity("train", "metrics"): types.FileHash(hash="def4560000000000"),
+            types.ArtifactIdentity("train", "model"): types.FileHash(
+                hash="abc1230000000000", isexec=False
+            ),
+            types.ArtifactIdentity("train", "metrics"): types.FileHash(
+                hash="def4560000000000", isexec=False
+            ),
         },
     )
 
@@ -122,7 +126,9 @@ def test_get_stage_lock_hashes_merged_pipeline_paths(
         stage_name,
         state_dir,
         output_hashes={
-            types.ArtifactIdentity(stage_name, "model"): types.FileHash(hash="abc1230000000000"),
+            types.ArtifactIdentity(stage_name, "model"): types.FileHash(
+                hash="abc1230000000000", isexec=False
+            ),
         },
     )
 
@@ -162,7 +168,9 @@ def test_get_stage_lock_hashes_without_workspace_store(
         "train",
         state_dir,
         output_hashes={
-            types.ArtifactIdentity("train", "model"): types.FileHash(hash="abc1230000000000"),
+            types.ArtifactIdentity("train", "model"): types.FileHash(
+                hash="abc1230000000000", isexec=False
+            ),
         },
     )
 
@@ -199,8 +207,12 @@ def test_get_stage_lock_hashes_filters_metric_outputs(
         "train",
         state_dir,
         output_hashes={
-            types.ArtifactIdentity("train", "model"): types.FileHash(hash="da7a123000000000"),
-            types.ArtifactIdentity("train", "loss"): types.FileHash(hash="3e7c456000000000"),
+            types.ArtifactIdentity("train", "model"): types.FileHash(
+                hash="da7a123000000000", isexec=False
+            ),
+            types.ArtifactIdentity("train", "loss"): types.FileHash(
+                hash="3e7c456000000000", isexec=False
+            ),
         },
     )
 

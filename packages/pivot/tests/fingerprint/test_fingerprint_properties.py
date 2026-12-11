@@ -35,7 +35,7 @@ import pydantic
 import pytest
 from hypothesis import strategies as st
 
-from pivot import fingerprint, loaded_source, loaders, parameters, run_history, stage_def
+from pivot import discovery, fingerprint, loaded_source, loaders, parameters, run_history, stage_def
 from pivot.types import DepEntry
 
 if TYPE_CHECKING:
@@ -149,7 +149,9 @@ def _load_stage(directory: pathlib.Path, source: str) -> tuple[str, Callable[...
     module_name = f"_fp_prop_{uuid.uuid4().hex}"
     path = directory / f"{module_name}.py"
     path.write_text(source)
-    spec = importlib.util.spec_from_file_location(module_name, path)
+    spec = importlib.util.spec_from_file_location(
+        module_name, path, loader=discovery._ProjectSourceLoader(module_name, str(path))
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
@@ -197,10 +199,12 @@ def test_changing_one_token_of_the_body_changes_the_manifest(
 
 _FRESH_PROCESS_SCRIPT = """\
 import importlib.util, json, pathlib, sys
-from pivot import fingerprint
+from pivot import discovery, fingerprint
 manifests = {}
 for path in sorted(pathlib.Path(sys.argv[1]).glob("_fp_prop_*.py")):
-    spec = importlib.util.spec_from_file_location(path.stem, path)
+    spec = importlib.util.spec_from_file_location(
+        path.stem, path, loader=discovery._ProjectSourceLoader(path.stem, str(path))
+    )
     module = importlib.util.module_from_spec(spec)
     sys.modules[path.stem] = module
     spec.loader.exec_module(module)

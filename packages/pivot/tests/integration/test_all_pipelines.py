@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import pathlib
@@ -820,10 +821,10 @@ def test_tracked_keep_going_and_dry_run_keep_going_leave_out_the_reader_of_an_un
         _helper_assert_only_alpha_runs(dry_run, ran, _IMAGES_SKIPPED)
         images = cwd / "data" / "raw" / "images"
         denied = f"[Errno 13] Permission denied: '{listing_object}'"
-        # Reading the object fails as 0.10.4 failed, with a CorruptListingError naming it; the
-        # lookup through an unsearchable prefix directory fails with its raw PermissionError
         reason = (
-            f"{listing_object}: cannot be read ({denied})" if unreadable == "object" else denied
+            f"{listing_object}: cannot be read ({os.strerror(errno.EACCES)})"
+            if unreadable == "object"
+            else denied
         )
         warning = f"Cannot restore {images}: {reason}"
         assert helpers.restore_warnings(dry_run.stderr) == [warning], dry_run.output

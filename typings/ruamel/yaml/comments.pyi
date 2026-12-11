@@ -1,7 +1,8 @@
 import collections
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableSet
 from typing import Any, override
 
+comment_attrib: str
 merge_attrib: str
 
 class LineCol:
@@ -27,6 +28,18 @@ class CommentedKeyMap(CommentedBase, Mapping[Any, Any]):
     def __len__(self) -> int: ...
     @override
     def __hash__(self) -> int: ...
+
+class CommentedSet(MutableSet[Any], CommentedBase):
+    @override
+    def __contains__(self, value: object) -> bool: ...
+    @override
+    def __iter__(self) -> Iterator[Any]: ...
+    @override
+    def __len__(self) -> int: ...
+    @override
+    def add(self, value: Any) -> None: ...
+    @override
+    def discard(self, value: Any) -> None: ...
 
 class TaggedScalar(CommentedBase):
     value: Any

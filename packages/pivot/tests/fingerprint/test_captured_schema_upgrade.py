@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from pivot import exceptions, fingerprint, project
+from pivot import discovery, exceptions, fingerprint, project
 from pivot.storage import state
 
 
@@ -22,7 +22,11 @@ def test_schema_41_cannot_hide_a_previously_dropped_descriptor(
         + "HELD = functools.partial(str, Config())\n"
         + "def use():\n    return HELD()\n"
     )
-    spec = importlib.util.spec_from_file_location("schema_stage", source)
+    spec = importlib.util.spec_from_file_location(
+        "schema_stage",
+        source,
+        loader=discovery._ProjectSourceLoader("schema_stage", str(source)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "schema_stage", module)
@@ -59,7 +63,11 @@ def test_schema_42_cannot_hide_a_previously_dropped_classmethod(
         + "class Holder:\n    fn = Other.cm\n"
         + "def use():\n    return Holder().fn()\n"
     )
-    spec = importlib.util.spec_from_file_location("schema_bound", source)
+    spec = importlib.util.spec_from_file_location(
+        "schema_bound",
+        source,
+        loader=discovery._ProjectSourceLoader("schema_bound", str(source)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "schema_bound", module)

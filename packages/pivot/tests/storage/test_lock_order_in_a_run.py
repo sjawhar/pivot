@@ -9,11 +9,13 @@ record's entries are cleared (`lock.clear_locks_written`).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 from typing import TYPE_CHECKING
 
 import pytest
+import yaml
 
 from pivot import project
 from pivot import state_dir as state_dir_mod
@@ -23,7 +25,7 @@ from tests import state_dir_project
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
 
 @pytest.fixture(scope="module")
@@ -240,3 +242,48 @@ def test_current_stages_dir_is_the_directory_a_read_of_the_lock_takes_and_says_n
         listing.output_listing_path(root / expected, identity),
         [],
     )
+
+
+@contextlib.contextmanager
+def _in_a_record() -> Generator[None]:
+    """A state-directory record, which prefetches each stage's newest run-cache row."""
+    token = state_dir_mod.begin_invocation(report=False)
+    try:
+        yield
+    finally:
+        state_dir_mod.end_invocation(token)
+
+
+@pytest.mark.parametrize(
+    "ordering",
+    [
+        pytest.param(_in_a_record, id="in-a-record"),
+        pytest.param(contextlib.nullcontext, id="outside-a-record"),
+    ],
+)
+def test_lock_ordering_tells_apart_outputs_that_differ_only_in_their_bit(
+    upgraded_project: pathlib.Path,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: Callable[[], contextlib.AbstractContextManager[None]],
+) -> None:
+    """`test/a`'s two locks record its output with the same bytes, the `.pivot` one without its
+    executable bit and the `s1` one with it. The newest run of `test/a` (in `s1`) filed a row
+    whose output is not executable, so the `.pivot` lock is the one whose output identities,
+    hash and bit, match the row: it is current, though the run records name `s1`, in a record
+    and outside one."""
+    shutil.copytree(upgraded_project, tmp_path / "project", symlinks=True)
+    root = (tmp_path / "project").resolve()
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(project, "_project_root_cache", root)
+    configured_lock = root / "s1" / "stages" / "test" / "a.lock"
+    pivot_lock = root / ".pivot" / "stages" / "test" / "a.lock"
+    document = yaml.safe_load(configured_lock.read_text())
+    (output,) = document["outs"]
+    pivot_lock.write_text(yaml.safe_dump({**document, "outs": [{**output, "isexec": False}]}))
+    configured_lock.write_text(yaml.safe_dump({**document, "outs": [{**output, "isexec": True}]}))
+
+    with ordering():
+        resolved = lock.resolve_stage_lock_path(root / "s1" / "stages", "test/a")
+
+    assert resolved == pivot_lock

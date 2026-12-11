@@ -23,6 +23,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    override,
 )
 
 from typing_extensions import is_typeddict
@@ -629,6 +630,24 @@ class Pipeline:
             self._root = root.resolve()
         else:
             self._root = project.get_project_root()
+
+    @override
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(vars(self))
+        state["_included_stages"] = {
+            name: registry.pickle_stage_info(info) for name, info in self._included_stages.items()
+        }
+        state["_included_templates"] = {
+            name: registry.pickle_template(template)
+            for name, template in self._included_templates.items()
+        }
+        return state
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Pipeline:
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        vars(copied).update(copy.deepcopy(vars(self), memo))
+        return copied
 
     def remember_source_files(self, sources: frozenset[tuple[str, str]]) -> None:
         """Retain source identities for code this pipeline owns or includes."""

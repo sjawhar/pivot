@@ -32,7 +32,6 @@ from pivot import (
     registry,
 )
 from pivot import exceptions as pivot_exceptions
-from pivot import types as pivot_types
 from tests import helpers, installed_dists
 
 _MODULE = "api_keys"
@@ -148,7 +147,9 @@ def _keys_module(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> types.M
     (root / ".pivot").mkdir()
     path = root / f"{_MODULE}.py"
     path.write_text(_KEYS_SOURCE)
-    spec = importlib.util.spec_from_file_location(_MODULE, path)
+    spec = importlib.util.spec_from_file_location(
+        _MODULE, path, loader=discovery._ProjectSourceLoader(_MODULE, str(path))
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, _MODULE, module)
@@ -167,35 +168,6 @@ def _referent(module: types.ModuleType, ref: str) -> object:
         if part != "<wrapper>":
             found = getattr(found, part)
     return found
-
-
-def _stage_info(func: object) -> registry.RegistryStageInfo:
-    data = pivot_types.ArtifactRef(
-        identity=pivot_types.ArtifactIdentity(producer="upstream", key="data"),
-        format=loaders.JSON[dict[str, int]](),
-        python_type=dict,
-        tag=pivot_types.ArtifactTag.DATA,
-    )
-    assert callable(func)
-    return registry.RegistryStageInfo(
-        func=func,
-        name="api/use",
-        deps={"data": data},
-        outs=[],
-        incremental_inputs={},
-        params=None,
-        resources={},
-        variant=None,
-        signature=inspect.signature(func),
-        fingerprint=None,
-        params_arg_name=None,
-        state_dir=None,
-        collection_params={},
-        no_fingerprint=False,
-        code_deps=[],
-        input_paths={},
-        unsafe_fingerprint=False,
-    )
 
 
 def test_manifest_value_gives_each_object_key_as_the_walk_records_it(
@@ -333,7 +305,7 @@ def test_stage_fingerprint_is_the_manifest_a_run_records(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _keys_module(tmp_path, monkeypatch)
-    info = _stage_info(module.use)
+    info = helpers.registry_stage_info(module.use)
 
     found = api.stage_fingerprint("api/use", info)
 
@@ -355,7 +327,7 @@ def test_stage_fingerprint_without_the_manifest_cache_walks_the_stage(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _keys_module(tmp_path, monkeypatch)
-    info = _stage_info(module.use)
+    info = helpers.registry_stage_info(module.use)
     walked = api.stage_fingerprint("api/use", info).manifest
 
     def cached(stage_name: str, func: object) -> dict[str, str]:
@@ -1094,7 +1066,10 @@ def test_manifest_value_reads_loader_methods_under_kind_named_dependencies_and_o
 
     monkeypatch.chdir(root)
     monkeypatch.setattr(project, "_project_root_cache", root)
-    spec = importlib.util.spec_from_file_location("pipeline", root / "pipeline.py")
+    path = root / "pipeline.py"
+    spec = importlib.util.spec_from_file_location(
+        "pipeline", path, loader=discovery._ProjectSourceLoader("pipeline", str(path))
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "pipeline", module)

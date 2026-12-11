@@ -36,7 +36,7 @@ def _helper_lock_data(stage_name: str, outs: dict[str | None, str]) -> types.Loc
         params={},
         dep_hashes={},
         output_hashes={
-            types.ArtifactIdentity(stage_name, key): types.FileHash(hash=hash_)
+            types.ArtifactIdentity(stage_name, key): types.FileHash(hash=hash_, isexec=False)
             for key, hash_ in outs.items()
         },
     )

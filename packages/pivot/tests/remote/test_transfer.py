@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -26,6 +27,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from pytest_mock import MockerFixture
@@ -213,7 +215,9 @@ def test_get_target_hashes_file_output(lock_project: Path) -> None:
     """A target stage's file output names its cache object."""
     state_dir = lock_project / ".pivot"
 
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash="abc123def4567800")})
+    _helper_write_lock(
+        state_dir, "my_stage", outs={None: FileHash(hash="abc123def4567800", isexec=False)}
+    )
 
     result = transfer.get_target_hashes(
         ["my_stage"],
@@ -258,7 +262,9 @@ def test_get_target_hashes_multiple_stage_outputs(lock_project: Path) -> None:
     state_dir = lock_project / ".pivot"
 
     for i, stage in enumerate(["stage_a", "stage_b"]):
-        _helper_write_lock(state_dir, stage, outs={None: FileHash(hash=f"a{i}{'0' * 14}")})
+        _helper_write_lock(
+            state_dir, stage, outs={None: FileHash(hash=f"a{i}{'0' * 14}", isexec=False)}
+        )
 
     result = transfer.get_target_hashes(
         ["stage_a", "stage_b"],
@@ -298,10 +304,12 @@ def test_get_target_hashes_names_no_dependency_of_a_stage(lock_project: Path) ->
     _helper_write_lock(
         state_dir,
         "my_stage",
-        outs={None: FileHash(hash="0abc000000000000")},
-        deps={"upstream": FileHash(hash="de01a5b123456700")},
+        outs={None: FileHash(hash="0abc000000000000", isexec=False)},
+        deps={"upstream": FileHash(hash="de01a5b123456700", isexec=False)},
     )
-    _helper_write_lock(state_dir, "upstream", outs={None: FileHash(hash="de01a5b123456700")})
+    _helper_write_lock(
+        state_dir, "upstream", outs={None: FileHash(hash="de01a5b123456700", isexec=False)}
+    )
 
     result = transfer.get_target_hashes(
         ["my_stage"],
@@ -315,7 +323,9 @@ def test_get_target_hashes_names_no_dependency_of_a_stage(lock_project: Path) ->
 def test_get_target_hashes_refuses_every_unknown_target(lock_project: Path) -> None:
     """Targets that name no stage, output or tracked path are all refused, by name."""
     state_dir = lock_project / ".pivot"
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash="0abc000000000000")})
+    _helper_write_lock(
+        state_dir, "my_stage", outs={None: FileHash(hash="0abc000000000000", isexec=False)}
+    )
 
     with pytest.raises(exceptions.UnknownTargetError) as raised:
         transfer.get_target_hashes(
@@ -485,7 +495,7 @@ async def test_push_async_with_stages(lock_project: Path, mocker: MockerFixture)
     (files_dir / "ab").mkdir(parents=True)
     (files_dir / "ab" / ("c" * 14)).write_text("content1")
 
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -542,7 +552,7 @@ async def test_pull_async_all_already_local(lock_project: Path, mocker: MockerFi
     (files_dir / "ab").mkdir(parents=True)
     (files_dir / "ab" / ("c" * 14)).write_text("content1")
 
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -569,7 +579,7 @@ async def test_pull_async_downloads_missing(lock_project: Path, mocker: MockerFi
     state_dir = lock_project / ".pivot"
 
     hash1 = "ab" + "c" * 14
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -603,7 +613,7 @@ async def test_pull_async_without_targets_requests_only_referenced_objects(
     state_dir = lock_project / ".pivot"
     out_hash = "ab" + "c" * 14
     tracked_hash = "de" + "f" * 14
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=out_hash)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=out_hash, isexec=False)})
     track.write_pvt_file(
         lock_project / "data.txt.pvt", track.PvtData(path="data.txt", hash=tracked_hash, size=4)
     )
@@ -685,7 +695,7 @@ async def test_pull_async_handles_failures(lock_project: Path, mocker: MockerFix
     state_dir = lock_project / ".pivot"
 
     hash1 = "ab" + "c" * 14
-    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1)})
+    _helper_write_lock(state_dir, "my_stage", outs={None: FileHash(hash=hash1, isexec=False)})
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
     mock_state = mocker.Mock(spec=state_mod.StateDB)
@@ -721,8 +731,8 @@ async def test_pull_async_requests_only_the_targets_objects(
     _helper_write_lock(
         state_dir,
         "my_stage",
-        outs={None: FileHash(hash=out_hash)},
-        deps={"upstream": FileHash(hash=dep_hash)},
+        outs={None: FileHash(hash=out_hash, isexec=False)},
+        deps={"upstream": FileHash(hash=dep_hash, isexec=False)},
     )
 
     mock_remote = mocker.Mock(spec=remote_mod.S3Remote)
@@ -925,61 +935,116 @@ async def test_pull_async_integration(
     state_db.close()
 
 
+_EXEC_CONTENT = b"#!/bin/sh\necho hi\n"
+_EXEC_HASH = xxhash.xxh64(_EXEC_CONTENT).hexdigest()
+# A directory holding only the executable run.sh: its listing, and the record its hash names
+_EXEC_MEMBERS = listing.DirListing(
+    files=[
+        DirManifestEntry(relpath="run.sh", hash=_EXEC_HASH, size=len(_EXEC_CONTENT), isexec=True)
+    ],
+    empty_dirs=[],
+)
+_EXEC_LISTING = listing.encode(_EXEC_MEMBERS)
+_EXEC_DIRECTORY = listing.record_of(_EXEC_MEMBERS, _EXEC_LISTING)
+
+
+def _helper_track_exec_directory(project_root: Path, state_dir: Path) -> HashInfo:
+    """Track the directory ``tools`` holding the executable run.sh, its listing not committed,
+    so the pull fetches the listing, then the file it names. Return the record its .pvt reads
+    back."""
+    pvt_path = project_root / "tools.pvt"
+    track.write_pvt_file(
+        pvt_path,
+        track.PvtData(
+            path="tools", hash=_EXEC_DIRECTORY["hash"], size=len(_EXEC_CONTENT), nfiles=1
+        ),
+    )
+    pvt_data = track.read_pvt_file(pvt_path)
+    assert pvt_data is not None
+    return track.pvt_to_hash_info(pvt_data)
+
+
+def _helper_lock_exec_file_output(project_root: Path, state_dir: Path) -> HashInfo:
+    """Record the executable run.sh as stage ``tools``'s single-file output, in the lock a run
+    writes. Return the record that lock reads back."""
+    stage_lock = _helper_write_lock(
+        state_dir, "tools", outs={None: FileHash(hash=_EXEC_HASH, isexec=True)}
+    )
+    lock_data = stage_lock.read()
+    assert lock_data is not None
+    return lock_data["output_hashes"][ArtifactIdentity("tools", None)]
+
+
+@pytest.mark.parametrize(
+    ("record_output", "remote_objects", "restored_file"),
+    [
+        pytest.param(
+            _helper_track_exec_directory,
+            {_EXEC_HASH: _EXEC_CONTENT, _EXEC_DIRECTORY["hash"]: _EXEC_LISTING},
+            "run.sh",
+            id="directory-member",
+        ),
+        pytest.param(
+            _helper_lock_exec_file_output,
+            {_EXEC_HASH: _EXEC_CONTENT},
+            "",
+            id="single-file-output",
+        ),
+    ],
+)
 async def test_pull_then_checkout_preserves_executable_bit_integration(
     tmp_path: Path,
     s3_remote: remote_mod.S3Remote,
     aioboto3_s3_client: S3Client,
     monkeypatch: pytest.MonkeyPatch,
+    record_output: Callable[[Path, Path], HashInfo],
+    remote_objects: dict[str, bytes],
+    restored_file: str,
 ) -> None:
-    """A directory output's executable file keeps its executable bit after `pivot pull`.
+    """An executable file keeps its executable bit after `pivot pull` into an empty cache and a
+    checkout to a path that does not exist: a file of a directory output, and a single-file
+    output.
 
     A pull writes each downloaded cache object by content hash alone, with no
-    executable bit (always 0o444). The pulled listing records the bit. Checking it out as
-    HARDLINK or SYMLINK must still produce a correctly-executable workspace file, by falling
-    back to COPY rather than serving the pulled object's own (wrong) permissions.
+    executable bit (always 0o444). The pulled listing, or the lock, records the bit. Checking it
+    out in the default mode order, HARDLINK first, must still produce an executable workspace
+    file, by falling back to COPY rather than serving the pulled object's own (wrong)
+    permissions, and must leave the pulled object 0o444.
     """
     monkeypatch.setattr(project, "_project_root_cache", tmp_path)
-    content = b"#!/bin/sh\necho hi\n"
-    file_hash = xxhash.xxh64(content).hexdigest()
-    members = listing.DirListing(
-        files=[DirManifestEntry(relpath="run.sh", hash=file_hash, size=len(content), isexec=True)],
-        empty_dirs=[],
-    )
-    listing_data = listing.encode(members)
-    output_hash = listing.record_of(members, listing_data)
-
-    await _helper_put_remote_object(s3_remote, aioboto3_s3_client, file_hash, content)
-    await _helper_put_remote_object(
-        s3_remote, aioboto3_s3_client, output_hash["hash"], listing_data
-    )
-    # A tracked directory whose listing was not committed: the pull fetches the listing, then
-    # the file it names
-    track.write_pvt_file(
-        tmp_path / "tools.pvt",
-        track.PvtData(path="tools", hash=output_hash["hash"], size=len(content), nfiles=1),
-    )
-
+    for object_hash, content in remote_objects.items():
+        await _helper_put_remote_object(s3_remote, aioboto3_s3_client, object_hash, content)
     state_dir = tmp_path / ".pivot"
     cache_dir = state_dir / "cache"
     cache_dir.mkdir(parents=True)
+    output_hash = record_output(tmp_path, state_dir)
     state_db = state_mod.StateDB(state_dir)
 
     await transfer._pull_async(cache_dir, state_dir, s3_remote, state_db, "origin")
     state_db.close()
 
-    pulled_cache_path = cache_mod.get_cache_path(cache_dir / "files", file_hash)
-    assert not os.access(pulled_cache_path, os.X_OK), "pull has no isexec to write; sanity check"
-    assert cache_mod.cached_listing(cache_dir / "files", output_hash) == members
+    files_dir = cache_dir / "files"
+    assert {
+        object_hash: cache_mod.get_cache_path(files_dir, object_hash).read_bytes()
+        for object_hash in remote_objects
+    } == remote_objects
+    pulled_cache_path = cache_mod.get_cache_path(files_dir, _EXEC_HASH)
+    assert stat.S_IMODE(pulled_cache_path.stat().st_mode) == 0o444, (
+        "pull has no isexec to write; sanity check"
+    )
 
-    output_dir = tmp_path / "restored"
+    output = tmp_path / "restored"
     assert cache_mod.restore_from_cache(
-        output_dir,
+        output,
         output_hash,
-        cache_dir / "files",
+        files_dir,
         checkout_modes=cache_mod.DEFAULT_CHECKOUT_MODE_ORDER,
     )
 
-    assert os.access(output_dir / "run.sh", os.X_OK), "checkout must restore the executable bit"
+    restored = output / restored_file
+    assert os.access(restored, os.X_OK), "checkout must restore the executable bit"
+    assert restored.stat().st_ino != pulled_cache_path.stat().st_ino, "the checkout is a copy"
+    assert stat.S_IMODE(pulled_cache_path.stat().st_mode) == 0o444
 
 
 async def test_push_pull_roundtrip_integration(
@@ -1083,8 +1148,8 @@ async def test_pull_async_target_leaves_dependencies_on_the_remote_integration(
     _helper_write_lock(
         state_dir,
         "my_stage",
-        outs={None: FileHash(hash=out_hash)},
-        deps={"upstream": FileHash(hash=dep_hash)},
+        outs={None: FileHash(hash=out_hash, isexec=False)},
+        deps={"upstream": FileHash(hash=dep_hash, isexec=False)},
     )
 
     state_db = state_mod.StateDB(state_dir)
