@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import contextvars
+import functools
 import inspect
 import itertools
 import logging
@@ -308,13 +309,16 @@ def _collected_text(parts: list[str]) -> str:
     return display.escape_control(body) + text[len(body) :]
 
 
-def _report_failed_write(error: BaseException) -> None:
-    """Report a failed write that has no record to name, as Python 3.13's Handler.handleError
-    reports an error: only while raiseExceptions is set and sys.stderr is there, and giving up on
-    an OSError of its own (/usr/lib/python3.13/logging/__init__.py). Like the report of Pivot's
-    handleError hook, it escapes each outside text in the traceback (shown_traceback)."""
+def _report_failed_write(error: BaseException, *, pending: BaseException | None = None) -> None:
+    """Report as Python 3.13's Handler.handleError does, escaping outside traceback text.
+
+    Give up on OSError from stderr, or any Exception while an interrupt is pending, so a
+    diagnostic cannot replace that interrupt. Without one, keep logging's reporting policy.
+    """
     if logging.raiseExceptions and sys.stderr:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(
+            Exception if pending is not None and not isinstance(pending, Exception) else OSError
+        ):
             sys.stderr.write("--- Logging error ---\n")
             sys.stderr.write(_terminal_values.shown_traceback(error, error.__traceback__) + "\n")
 
@@ -382,8 +386,8 @@ class _Writes:
         raises goes to ``report`` inside its except block instead, and only an interrupt is
         raised. An interrupt between writes propagates in place of the Exception kept to be
         raised, which is reported first. Before it propagates, hand over to a present producer or
-        resume draining; the resumed drain reports each failed write or flush
-        (_report_failed_write)."""
+        resume draining; the resumed drain reports each failed write or flush. Reporting errors
+        cannot replace a pending interrupt (_report_failed_write)."""
         failure: Exception | None = None  # The first Exception a write raised, if no interrupt.
         interrupt: BaseException | None = None  # The first write error that is no Exception.
         wrote = handing = False
@@ -406,18 +410,18 @@ class _Writes:
                     if report is not None:
                         report(error)
                     elif interrupt is not None:
-                        _report_failed_write(error)  # The interrupt is raised in its place.
+                        _report_failed_write(error, pending=interrupt)
                     elif failure is None:
                         failure = error
                 except BaseException as error:
                     if interrupt is None:
                         interrupt = error
                         if failure is not None:
-                            _report_failed_write(failure)  # The interrupt is raised in its place.
+                            _report_failed_write(failure, pending=interrupt)
                             failure = None
         except BaseException:
             if failure is not None:  # What escapes this loop is raised in its place.
-                _report_failed_write(failure)
+                _report_failed_write(failure, pending=sys.exception())
             raise
         finally:
             with self.lock:
@@ -426,11 +430,12 @@ class _Writes:
                     self.owner = _HANDED_OVER if self.queued else None
                     left = False
             if left:
+                pending = sys.exception()
                 try:
-                    if self.drain(report=_report_failed_write):
+                    if self.drain(report=functools.partial(_report_failed_write, pending=pending)):
                         self.stream.flush()
                 except Exception as error:
-                    _report_failed_write(error)
+                    _report_failed_write(error, pending=pending)
         if interrupt is not None:
             raise interrupt
         if failure is not None:

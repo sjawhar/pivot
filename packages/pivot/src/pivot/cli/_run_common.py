@@ -288,15 +288,22 @@ class _ConsoleDeferral:
         _own_emit.wait_for_calls_before(handlers, cutoff)
 
     def release(self) -> None:
-        """Flush held records, then restore the console handlers exactly as they were."""
+        """Stop held replay at its first error; restore every handler, then propagate that error."""
         conditions = self._conditions()
+        failure: BaseException | None = None
         for handler, hold, original_handle, wrapper in self._handlers:
-            # The held records print with the hold released, so none is marked printed.
-            hold.release(handler, original_handle, conditions)
+            if failure is None:
+                try:
+                    # The held records print with the hold released, so none is marked printed.
+                    hold.release(handler, original_handle, conditions)
+                except BaseException as error:
+                    failure = error
             handler.removeFilter(hold)
             _own_emit.stop_listening_for_writes(handler, hold.mark_printed)
             handler.handle = original_handle  # pyright: ignore[reportAttributeAccessIssue] - restore original
             _own_emit.unregister_deferral_wrapper(handler, wrapper)
+        if failure is not None:
+            raise failure
 
 
 @contextlib.contextmanager

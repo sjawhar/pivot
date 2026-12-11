@@ -373,6 +373,12 @@ waiting, and an active copied-context producer takes over draining so the ending
 stalled by a continuous producer. The TUI's console deferral, below, takes the handler's lock
 only around logging's own `handle`.
 
+If draining meets an interrupt such as `KeyboardInterrupt` or `SystemExit`, it finishes or hands
+over the queued writes before propagating that same interrupt object. Ordinary write failures
+displaced by the interrupt are reported on stderr, including failures during a resumed drain.
+An ordinary error in that report, such as writing to a closed stderr, cannot replace the pending
+interrupt. Without a pending interrupt, logging's error-reporting policy is unchanged.
+
 A stream instance attribute is swapped for a collector while the handler's collecting calls run
 and until their queued writes are idle. Overlapping calls share that stand-in, and once the last
 call has ended and its queue is idle the handler's own stream is restored unless the subclass set
@@ -414,6 +420,9 @@ handler's lock. A warning that an own `handle` writes without `Handler.handle`, 
 through a direct `emit`, is not marked printed. At TUI exit, the release of an own `handle` marks
 the deferral released and takes the held records under the deferral's lock alone, then prints
 each, collected as a route's call of its `handle` would be, with no lock held; each prints once.
+The first replay error stops all remaining held-record replay and propagates unchanged. Even
+then, every attached handler loses the temporary filter, write listener and wrapper registration
+and gets its saved `handle` back, so new records pass normally after release.
 
 Before Textual takes the terminal, `start_holding()` takes all attached handler locks, then all
 deferral locks, so a passing native write and its flush finish first. A whole-handle collecting

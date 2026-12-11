@@ -886,6 +886,124 @@ def test_console_deferral_release_collects_an_own_handles_held_record_without_a_
     assert pipe_result.stderr == expected_pipe.encode(), pipe_result
 
 
+# Replay raises before the later plain handler's turn. Its held record must not print, but
+# cleanup must remove both handlers' filters, listeners and wrapper registrations. Weakrefs to
+# the unreplayed record and its filter catch retention by a stale write listener, which need not
+# keep the handler itself alive.
+_REPLAY_FAILS = r"""
+import gc, logging, sys, weakref
+from pivot.cli import _run_common
+
+raised = []
+record_refs = []
+
+
+class ObservesReplay(logging.Filter):
+    def __init__(self, fail=False):
+        super().__init__()
+        self.calls = 0
+        self.fail = fail
+
+    def filter(self, record):
+        if record.getMessage().startswith('held:'):
+            self.calls += 1
+            record_refs.append(weakref.ref(record))
+            if self.fail and self.calls == 2:
+                error = RuntimeError('native replay failed')
+                raised.append(error)
+                raise error
+        return True
+
+
+class FailsOnReplay(logging.StreamHandler):
+    calls = 0
+
+    def handle(self, record):
+        self.calls += 1
+        if self.calls == 2:
+            error = RuntimeError('own replay failed')
+            raised.append(error)
+            raise error
+        return super().handle(record)
+
+
+def _scenario():
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    first = FailsOnReplay(sys.stderr) if MODE == 'own-handle' else logging.StreamHandler(sys.stderr)
+    later = logging.StreamHandler(sys.stderr)
+    first.setFormatter(logging.Formatter('first:%(message)s'))
+    later.setFormatter(logging.Formatter('later:%(message)s'))
+    first_filter = ObservesReplay(fail=MODE == 'native-handle')
+    later_filter = ObservesReplay()
+    first.addFilter(first_filter)
+    later.addFilter(later_filter)
+    handles = (first.handle, later.handle)
+    handler_refs = (weakref.ref(first), weakref.ref(later))
+    root.handlers[:] = [first, later]
+    try:
+        try:
+            with _run_common.defer_console_logging() as console:
+                # The filters are public; retaining just their weakrefs also detects a listener
+                # that survives after the filter and wrapper have been removed.
+                hold_refs = tuple(
+                    weakref.ref(item)
+                    for handler in (first, later)
+                    for item in handler.filters
+                    if item not in (first_filter, later_filter)
+                )
+                root.warning('held:' + RAW)
+        except RuntimeError as error:
+            assert len(raised) == 1 and error is raised[0], 'replay exception was replaced'
+        else:
+            raise AssertionError('replay did not raise')
+        # Never keep an exception or its traceback through the weakref checks below.
+        raised.clear()
+        assert first.handle == handles[0] and later.handle == handles[1], 'handle not restored'
+        assert first.filters == [first_filter], 'first filter not restored'
+        assert later.filters == [later_filter], 'later filter not restored'
+        # Both restored handlers get NEW records, even the one whose replay was never reached.
+        # Equal new warnings must both print: a stale filter must not deduplicate either one.
+        root.warning('after:' + RAW)
+        root.warning('after:' + RAW)
+    finally:
+        root.handlers[:] = saved
+    del console, handles, first, later
+    gc.collect()
+    assert all(ref() is None for ref in handler_refs), 'a wrapper registration retained a handler'
+    assert all(ref() is None for ref in hold_refs), 'a write listener retained a deferral filter'
+    assert record_refs and all(ref() is None for ref in record_refs), 'an unreplayed record survived'
+    sys.stderr.write('restored and collected\n')
+
+
+_scenario()
+"""
+_REPLAY_FAILS_LINES = (
+    f"first:after:{_VISIBLE}\nlater:after:{_VISIBLE}\n"
+    f"first:after:{_VISIBLE}\nlater:after:{_VISIBLE}\nrestored and collected\n"
+)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    (
+        pytest.param("own-handle", id="own-handle"),
+        pytest.param("native-handle", id="native-handle"),
+    ),
+)
+def test_console_deferral_restores_handlers_after_replay_fails(
+    terminal_probe_driver: terminal_probe.Probe, mode: str
+) -> None:
+    """A failing own-handle or native-filter replay stops held replay, preserves its exception,
+    and still restores every handler. New records print through both, and neither wrappers nor
+    write listeners retain the handlers, filters or held records. Owner: ``_ConsoleDeferral.release``."""
+    probe = terminal_probe_driver
+    source = f"MODE = {mode!r}\n" + _REPLAY_FAILS
+    root = probe_helpers.pipeline_project(probe, "deferral-failed-replay", source)
+
+    probe_helpers._helper_assert_matching_pair(probe, root, _REPLAY_FAILS_LINES.encode())
+
+
 # Root's only handler, a plain StreamHandler whose class's acquire and release note each call.
 # Python 3.13's Handler.handle takes the handler's lock with a with statement and calls neither;
 # only logging.shutdown does. A warning is logged before the TUI's console deferral, one beneath it
@@ -5889,6 +6007,220 @@ def test_failed_write_before_an_interrupt_in_drain_is_reported_and_the_interrupt
 
     assert pty_result.stderr == (expected_pty + _W1_REPORTED_THEN_NEXT).encode(), pty_result
     assert pipe_result.stderr == _INTERRUPT_AFTER_A_FAILED_WRITE_PIPE.encode(), pipe_result
+
+
+# Three orders of ordinary failure and interrupt, while the handler's real destination remains
+# open and sys.stderr is changed to a genuinely closed reporting stream. A third queued record
+# proves drain completion after the failures; the resumed case also fails its final flush.
+_FAILED_REPORT_DURING_INTERRUPT = (
+    _WATCHDOG
+    + r"""
+import contextvars, dis, io, logging
+from pivot.cli import _own_emit, _run_common
+
+TERMINAL = sys.stderr.isatty()
+INTERRUPT = KeyboardInterrupt('pending interrupt') if KIND == 'keyboard-interrupt' else SystemExit('pending interrupt')
+a_in = threading.Event()
+queued = threading.Event()
+release_p = threading.Event()
+w1_finished = threading.Event()
+injected = []
+p_errors = []
+handled = []
+report_attempts = []
+flushes = [0]
+
+
+class ClosedReporter(io.StringIO):
+    def write(self, text):
+        report_attempts.append(text)
+        return super().write(text)
+
+
+closed_reporter = ClosedReporter()
+closed_reporter.close()
+drain_code = _own_emit._Writes.drain.__code__
+loop_top = next(
+    ins.positions.lineno for ins in dis.get_instructions(drain_code) if ins.argval == 'lock'
+)
+
+
+def _trace_between_writes(frame, event, arg):
+    if frame.f_code is drain_code and event == 'line' and frame.f_lineno == loop_top:
+        if w1_finished.is_set() and not injected:
+            injected.append(True)
+            sys.settrace(None)
+            sys.stderr = closed_reporter
+            raise INTERRUPT
+    return _trace_between_writes
+
+
+class OpenDestination:
+    failed_flush = False
+
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text == 'A\n':
+            if TERMINAL:
+                a_in.set()
+                assert queued.wait(60), 'producer never queued its records'
+                return self.target.write(text)
+            written = self.target.write(text)
+            a_in.set()
+            return written
+        if TERMINAL and text == 'E:W1\n':
+            w1_finished.set()
+            if ORDER == 'failure-before-interrupt':
+                sys.stderr = closed_reporter
+                raise OSError('first write failed')
+            if ORDER == 'failure-after-interrupt':
+                sys.stderr = closed_reporter
+                injected.append(True)
+                raise INTERRUPT
+        if TERMINAL and text == 'E:W2\n':
+            if ORDER == 'failure-before-interrupt':
+                injected.append(True)
+                raise INTERRUPT
+            raise OSError('second write failed')
+        return self.target.write(text)
+
+    def flush(self):
+        if TERMINAL and threading.current_thread().name == 'failed-report-producer':
+            flushes[0] += 1
+            if flushes[0] == 3 and not queued.is_set():
+                queued.set()
+                assert release_p.wait(60), 'producer never released'
+                if ORDER == 'failure-in-resumed-drain':
+                    sys.settrace(_trace_between_writes)
+            elif ORDER == 'failure-in-resumed-drain' and injected and not self.failed_flush:
+                self.failed_flush = True
+                raise OSError('resumed flush failed')
+        self.target.flush()
+
+
+class ThreeQueuedForProducer(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        if record.getMessage() == 'next':
+            self.stream.write('next:' + RAW + '\n')
+            return True
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(self.produce,),
+            name='failed-report-producer',
+            daemon=True,
+        )
+        self.worker.start()
+        self.stream.write('A\n')
+        return True
+
+    def handleError(self, record):
+        handled.append(record.getMessage())
+        super().handleError(record)
+
+    def produce(self):
+        assert a_in.wait(60), 'A never started'
+        try:
+            for name in ('W1', 'W2', 'W3'):
+                record = logger.makeRecord(
+                    logger.name, logging.WARNING, 'pipeline.py', 1, name, (), None
+                )
+                logging.Handler.handle(self, record)
+        except BaseException as error:
+            p_errors.append((type(error).__name__, error is INTERRUPT))
+        finally:
+            sys.settrace(None)
+            sys.stderr = destination
+
+
+def _scenario():
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            try:
+                root.warning('outer')
+            finally:
+                release_p.set()
+            handler.worker.join(20)
+            assert not handler.worker.is_alive(), 'producer did not end'
+            assert bool(injected) is TERMINAL, (injected, TERMINAL)
+            assert handler.stream is destination, 'stream not restored after failed report'
+            console.start_holding()
+    finally:
+        root.handlers[:] = saved
+    sys.stderr.write('p_errors: ' + repr(p_errors) + '\n')
+    sys.stderr.write('handleError: ' + repr(handled) + '\n')
+    sys.stderr.write('report attempts: ' + str(len(report_attempts)) + '\n')
+    assert all(text == '--- Logging error ---\n' for text in report_attempts), report_attempts
+    logger.warning('next')
+
+
+previous = sys.stderr
+destination = sys.stderr = OpenDestination(previous)
+try:
+    handler = ThreeQueuedForProducer(destination)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    logger = logging.getLogger('own-handle-failed-report-during-interrupt')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_scenario)
+finally:
+    sys.stderr = previous
+"""
+)
+_FAILED_REPORT_PIPE = f"A\nE:W1\nE:W2\nE:W3\np_errors: []\nhandleError: []\nreport attempts: 0\nnext:{_RAW}\nreturned\n"
+
+
+@pytest.mark.parametrize(
+    ("order", "prefix", "reports"),
+    (
+        pytest.param("failure-before-interrupt", "A\nE:W3\n", 1, id="failure-before-interrupt"),
+        pytest.param("failure-after-interrupt", "A\nE:W3\n", 1, id="failure-after-interrupt"),
+        pytest.param(
+            "failure-in-resumed-drain", "A\nE:W1\nE:W3\n", 2, id="failure-in-resumed-drain"
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    ("kind", "exception_name"),
+    (
+        pytest.param("keyboard-interrupt", "KeyboardInterrupt", id="keyboard-interrupt"),
+        pytest.param("system-exit", "SystemExit", id="system-exit"),
+    ),
+)
+def test_interrupt_in_drain_survives_a_failed_error_report(
+    terminal_probe_driver: terminal_probe.Probe,
+    order: str,
+    prefix: str,
+    reports: int,
+    kind: str,
+    exception_name: str,
+) -> None:
+    """A closed stderr cannot replace the same pending interrupt in any of the three error
+    orders. Actual queued writes and the resumed flush fail against an otherwise open handler
+    destination; later writes, stream restoration and console takeover still finish. A pipe
+    collects nothing and raises nothing. Owner: ``_Writes.drain`` and ``_report_failed_write``."""
+    probe = terminal_probe_driver
+    source = f"ORDER = {order!r}\nKIND = {kind!r}\n" + _FAILED_REPORT_DURING_INTERRUPT
+    root = probe_helpers.pipeline_project(probe, "own-handle-failed-report", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    expected_pty = (
+        prefix
+        + f"p_errors: [({exception_name!r}, True)]\nhandleError: []\n"
+        + f"report attempts: {reports}\nnext:{_VISIBLE}\nreturned\n"
+    )
+    assert pty_result.stderr == expected_pty.encode(), pty_result
+    assert pipe_result.stderr == _FAILED_REPORT_PIPE.encode(), pipe_result
 
 
 # Two copied-context direct writers queue W1 and W2 behind the outer call's held A. The trace
