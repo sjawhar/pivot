@@ -813,7 +813,8 @@ ignored. The workers keep taking stages; Pivot's own stop and its death still st
 A stop sent to the whole process group (systemd, GNU `timeout`, `Ctrl+C` at a terminal) while a
 worker is still starting waits until that worker can handle it, so it cannot break the pool: each
 worker starts with `SIGTERM` and `SIGINT` blocked and unblocks them once its handlers are
-installed, then takes the stop as an idle worker does.
+installed, then takes the stop as an idle worker does. The worker's bootstrap goes through a
+file, so a stalled starting worker never blocks Pivot's stop.
 
 Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
 

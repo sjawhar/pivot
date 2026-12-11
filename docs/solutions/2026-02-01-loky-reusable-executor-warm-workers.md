@@ -176,7 +176,8 @@ discovery's checked loader):
   the context `_get_executor` passes to loky) and `worker.unwind_when_stopped` unblocks them once
   both handlers are installed. Loky lists a worker before that, so a stop sent to the whole
   process group while a worker is still starting waits until that worker can handle it, and
-  cannot break the pool.
+  cannot break the pool. The worker's bootstrap goes through a temporary file
+  (`core._WorkerPopen`), so a stalled starting worker never blocks the coordinator's stop.
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
 - `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its

@@ -9,13 +9,16 @@ import functools
 import io
 import logging
 import multiprocessing as mp
+import multiprocessing.context
 import multiprocessing.reduction
 import multiprocessing.resource_tracker
+import multiprocessing.util
 import os
 import pathlib
 import pickle
 import signal
 import sys
+import tempfile
 import threading
 import types as _stdlib_types
 import typing
@@ -26,8 +29,12 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypedDict, ca
 import cloudpickle
 import loky
 import loky.backend.context
+import loky.backend.fork_exec
+import loky.backend.popen_loky_posix
 import loky.backend.process
+import loky.backend.reduction
 import loky.backend.resource_tracker
+import loky.backend.spawn
 import loky.reusable_executor
 from cloudpickle import cloudpickle as cloudpickle_module
 
@@ -1685,6 +1692,84 @@ def _load_by_value(data: bytes) -> object:
 
 
 @final
+class _WorkerPopen(loky.backend.popen_loky_posix.Popen):
+    """loky's POSIX ``Popen`` for ``_WorkerProcess``, with a ``_launch`` that hands the worker its
+    bootstrap through a file and blocks the stop signals only across the fork and exec.
+
+    loky's ``_launch`` pickles the bootstrap (the preparation data, with ``sys.path``, and the
+    process object, with ``_init_worker``'s arguments, which carry the user-code digests), starts
+    the worker, then writes the bootstrap into a pipe that the worker reads only once its
+    interpreter has started. A bootstrap larger than the pipe holds blocks that write, in
+    whichever thread starts the worker (the engine submits on its event loop), for as long as the
+    worker's start takes: a slow or stuck ``sitecustomize`` or ``.pth`` hook, an import from
+    remote storage. Pivot cannot handle a stop meanwhile. This launch writes the bootstrap to an
+    anonymous temporary file before it starts the worker and passes that file as the ``--pipe`` of
+    loky's unchanged entry point, so nothing waits for the worker to read it. A failure to write
+    the file fails the start; it never falls back to the pipe. The worker reads the file from
+    offset 0 through the file description both processes share, and this process neither reads
+    nor writes it after the fork.
+
+    SIGTERM and SIGINT (``worker.STOP_SIGNALS``) are blocked across ``fork_exec`` alone, so the
+    worker starts with both blocked (``_WorkerProcess``) and the starting thread's mask is its
+    own before and after. The rest is loky's: the sentinel pipe, the fds the worker keeps (both
+    resource trackers' and those that reducers add through ``duplicate_for_child`` while the
+    bootstrap is pickled) and the sentinel's finalizer.
+    """
+
+    @override
+    def _launch(self, process_obj: loky.backend.process.LokyProcess) -> None:
+        tracker_fd = loky.backend.resource_tracker._resource_tracker.getfd()  # pyright: ignore[reportPrivateUsage] - loky's launch passes this tracker's fd
+        mk_inheritable = loky.backend.reduction._mk_inheritable  # pyright: ignore[reportPrivateUsage] - loky's launch marks the worker's fds with it
+        with tempfile.TemporaryFile() as bootstrap:
+            multiprocessing.context.set_spawning_popen(self)
+            try:
+                prep_data = loky.backend.spawn.get_preparation_data(
+                    process_obj.name, getattr(process_obj, "init_main_module", True)
+                )
+                loky.backend.reduction.dump(prep_data, bootstrap)
+                loky.backend.reduction.dump(process_obj, bootstrap)
+            finally:
+                multiprocessing.context.set_spawning_popen(None)
+            bootstrap.flush()
+            bootstrap.seek(0)
+            parent_r, child_w = os.pipe()
+            try:
+                cmd_python = [
+                    sys.executable,
+                    "-m",
+                    # loky names its own ``self.__module__``, which is this module for a subclass.
+                    loky.backend.popen_loky_posix.__name__,
+                    "--process-name",
+                    str(process_obj.name),
+                    "--pipe",
+                    str(mk_inheritable(bootstrap.fileno())),
+                ]
+                mk_inheritable(child_w)
+                mk_inheritable(tracker_fd)
+                self._fds += [bootstrap.fileno(), child_w, tracker_fd]
+                self.duplicate_for_child(prep_data["mp_tracker_fd"])
+                # getfd() and get_preparation_data have started both resource trackers: on loky
+                # 3.5.6 a tracker launch unblocks both signals in the launching thread, so none
+                # may launch under this mask.
+                previous = signal.pthread_sigmask(signal.SIG_BLOCK, worker.STOP_SIGNALS)
+                try:
+                    pid = loky.backend.fork_exec.fork_exec(
+                        cmd_python, self._fds, env=process_obj.env
+                    )
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            except BaseException:
+                os.close(parent_r)
+                raise
+            finally:
+                os.close(child_w)
+        multiprocessing.util.debug(f"launched python with pid {pid} and cmd:\n{cmd_python}")
+        self.sentinel = parent_r
+        self.pid = pid
+        multiprocessing.util.Finalize(self, os.close, (parent_r,))
+
+
+@final
 class _WorkerProcess(loky.backend.process.LokyProcess):
     """A worker of Pivot's executor: loky's process, started with SIGTERM and SIGINT
     (``worker.STOP_SIGNALS``) blocked, which the worker unblocks once its stop handlers are
@@ -1698,22 +1783,18 @@ class _WorkerProcess(loky.backend.process.LokyProcess):
     and the mask survives the fork and exec that start the worker, so the stop waits for those
     handlers.
 
-    Whichever thread starts the worker (the submitting thread, loky's ``_resize``, or loky's
-    manager thread when it replaces a worker that timed out) blocks both only while it starts it.
-    Module-level, as the worker unpickles this process object by its class's qualified name.
+    Its ``_Popen`` starts the worker through ``_WorkerPopen``, so whichever thread starts it (the
+    submitting thread, loky's ``_resize``, or loky's manager thread when it replaces a worker that
+    timed out) blocks both only across the fork and exec, and never waits for the worker to read
+    its bootstrap. Module-level, as the worker unpickles this process object by its class's
+    qualified name.
     """
 
     @staticmethod
     @override
-    def _Popen(process_obj: BaseProcess) -> object:
-        # Launching a resource tracker unblocks both signals in the launching thread on loky 3.5.6,
-        # so launch any that is not running before blocking them.
-        start_resource_trackers()
-        previous = signal.pthread_sigmask(signal.SIG_BLOCK, worker.STOP_SIGNALS)
-        try:
-            return loky.backend.process.LokyProcess._Popen(process_obj)
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    def _Popen(process_obj: BaseProcess) -> _WorkerPopen:
+        # ``BaseProcess.start`` passes the process itself.
+        return _WorkerPopen(cast("_WorkerProcess", process_obj))
 
 
 @final
@@ -1795,7 +1876,9 @@ def _get_executor(
     pickler is process-wide, and each call carries its name to the worker. Every worker is a
     ``_WorkerProcess`` of ``_WORKER_CONTEXT``: it starts with SIGTERM and SIGINT blocked and
     unblocks them once its stop handlers are installed, so a stop sent to the whole process group
-    while it starts cannot break the pool.
+    while it starts cannot break the pool. It reads its bootstrap from a temporary file
+    (``_WorkerPopen``), so a starting worker that has not read it yet never blocks the thread
+    that started it, nor Pivot's stop.
     """
     root = discovery.import_session_root()
     _ensure_deterministic_environment()
