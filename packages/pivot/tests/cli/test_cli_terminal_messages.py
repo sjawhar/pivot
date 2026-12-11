@@ -655,7 +655,7 @@ def test_terminal_command_message_layout(
             + f"field = {field!r}\n"
             + "paths = [pathlib.Path(field).absolute(), pathlib.Path('other').absolute()]\n"
             + "for path in paths:\n    path.write_bytes(b'changed')\n"
-            + "files = {str(path): checkout.Expected(types.FileHash(hash='0123456789abcdef')) for path in paths}\n"
+            + "files = {str(path): checkout.Expected(types.FileHash(hash='0123456789abcdef', isexec=False)) for path in paths}\n"
             + "targets = checkout._restore_targets(files, {}, {}, checkout.CheckoutBehavior.ERROR)\n"
             + "async def restored():\n"
             + "    return await checkout._checkout_files_async(files, pathlib.Path('.pivot/cache/files'), [cache.CheckoutMode.COPY], checkout.CheckoutBehavior.ERROR, targets=targets)\n"
