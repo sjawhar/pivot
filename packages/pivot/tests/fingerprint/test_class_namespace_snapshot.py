@@ -863,8 +863,6 @@ def test_a_namespace_change_during_a_scan_of_its_names_gives_the_manifest_before
 
     assert hook.fired, f"No line of {function}'s scan of the class's names was traced"
     after = case.manifest()
-    # Each name is read with its value from one snapshot taken before the write, unless the walk
-    # sees the change and starts again on the namespace the write left (`until_current`).
     assert walked in (clean, after), "The walk should give the manifest of one namespace state"
 
 
