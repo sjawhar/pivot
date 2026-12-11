@@ -609,8 +609,8 @@ def take_compile_ticket(loader: object) -> bool:
 
 def holds_compilation(handle: source_types.Identity, loader: object) -> bool:
     """Whether reservation `handle` is `loader`'s live, reserved execution in this process and on
-    this thread whose reservation holds its compilation (`execution`'s `preclaim`). Reads the
-    current payload: it publishes nothing and takes no ticket."""
+    this thread whose compilation is claimed (by `execution`'s `preclaim` or a taken ticket).
+    Reads the current payload: it publishes nothing and takes no ticket."""
     active = snapshot().active.get(handle)
     return (
         active is not None
@@ -2296,23 +2296,20 @@ def observe_source(
     previous: source_provenance.SourceCheck | None = None,
     revision: source_types.Identity | None = None,
 ) -> source_provenance.SourceObservation:
-    """Read source evidence, reusing only an exact function's same-revision positive check."""
+    """Read source evidence, reusing only an exact function's same-revision exact positive."""
     if (
         type(obj) is types.FunctionType
         and previous is not None
         and previous.subject() is obj
         and previous.code is not None
         and previous.code() is obj.__code__
-        and previous.namespace_id == id(obj.__globals__)
         and previous.exact is not None
         and previous.exact.revision is revision
         and source_revision() is revision
     ):
         return source_provenance.SourceObservation(previous.exact.witness, previous, previous.token)
     request = (
-        source_provenance.SourceRequest(obj.__code__, obj.__globals__)
-        if type(obj) is types.FunctionType
-        else None
+        _source_request(obj, follow_wrapped=False) if type(obj) is types.FunctionType else None
     )
     witness, admission, exact = _source_witness(obj, request=request)
     check = source_check(obj, witness, admission=admission)
@@ -2322,10 +2319,8 @@ def observe_source(
         and check is not None
         and check.code is not None
         and check.code() is request.code
-        and check.namespace_id == id(request.namespace)
         and type(obj) is types.FunctionType
         and obj.__code__ is request.code
-        and obj.__globals__ is request.namespace
     ):
         check = check._replace(exact=exact)
     token = (

@@ -140,7 +140,9 @@ def test_only_the_selected_exact_prepared_run_gets_a_receipt(
             function, previous=check, revision=loaded_source.source_revision()
         ),
     )
-    assert counter.calls == (0 if eligible else 1), "only an eligible receipt avoids reconstruction"
+    assert counter.calls == (0 if eligible else 1), (
+        "only an eligible exact positive avoids reconstruction"
+    )
     _helper_same_observation(repeated, loaded_source.observe_source(function))
     counter.calls = 0
     assert source_races._profiled(counter, lambda: loaded_source.checks_current({0: check}))
@@ -160,6 +162,7 @@ def test_nonfunction_subjects_never_receive_an_exact_receipt(
         "wrapper": functools.lru_cache()(function),
     }
     observation = loaded_source.observe_source(targets[target])
+    assert (observation.check is None) is (target in ("module", "wrapper"))
     assert observation.check is None or observation.check.exact is None
 
 
@@ -219,7 +222,7 @@ def test_code_aba_matches_full_validation_and_permanently_invalidates_the_attemp
         assert first.check is not None and first.check.exact is not None
         monkeypatch.setattr(function, "__code__", module.other.__code__)
         assert not loaded_source.checks_current(evidence.checks), (
-            "live code must reject the receipt"
+            "live code must reject the exact positive"
         )
         second = fingerprint._note_source(function)
         _helper_same_observation(second, loaded_source.observe_source(function))
@@ -300,7 +303,9 @@ def test_final_evidence_revision_guards_surround_receipt_validation(
         monkeypatch.setattr(loaded_source, "checks_current", observer)
         assert not evidence.current(), "the revision guard after validation must reject publication"
         assert observer.published
-    assert loaded_source.checks_current(evidence.checks), "an old receipt must use full validation"
+    assert loaded_source.checks_current(evidence.checks), (
+        "an old exact positive must use full validation"
+    )
     assert loaded_source.getsource(function) == source_races.OLD.decode()
     assert source_provenance.source_descriptions(loaded_source.snapshot(), evidence.records) == {
         route.name: source_races.text(route.path, source_races.OLD)
@@ -315,7 +320,6 @@ def test_mutation_during_receipt_construction_never_certifies_another_code(
     route.write(b'def value():\n    return "old"\n\ndef other():\n    return "new"\n')
     module = route.load(monkeypatch)
     function = cast("types.FunctionType", module.value)
-    code = function.__code__
     target = getattr(source_provenance if boundary == "code_witness" else loaded_source, boundary)
     mutated = False
 
@@ -323,12 +327,13 @@ def test_mutation_during_receipt_construction_never_certifies_another_code(
         nonlocal mutated
         if not mutated and event == "return" and frame.f_code is target.__code__:
             mutated = True
-            function.__code__ = module.other.__code__
+            monkeypatch.setattr(function, "__code__", module.other.__code__)
 
     observed = source_races._profiled(mutate, lambda: loaded_source.observe_source(function))
     assert mutated and observed.check is not None
-    assert observed.check.exact is None, "a receipt cannot combine selected and later live code"
-    monkeypatch.setattr(function, "__code__", code)
+    assert observed.check.exact is None, (
+        "an exact positive cannot combine selected and later live code"
+    )
 
 
 def test_receipt_revision_is_the_payload_that_selected_the_witness(
@@ -359,26 +364,22 @@ def test_receipt_revision_is_the_payload_that_selected_the_witness(
     assert check.exact.revision is not loaded_source.source_revision()
     counter = _WitnessCalls()
     assert source_races._profiled(counter, lambda: loaded_source.checks_current({0: check}))
-    assert counter.calls == 1, "a stale receipt must fall back, not refuse or shortcut"
+    assert counter.calls == 1, "a stale exact positive must fall back, not refuse or shortcut"
 
 
-@pytest.mark.parametrize("full", [False, True], ids=["cached", "full-witness"])
 def test_code_aba_registry_retry_matches_fresh_manifest_and_selected_sources(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, full: bool
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if full:
-        monkeypatch.setattr(loaded_source, "observe_source", _FullObservations())
+    monkeypatch.setattr(loaded_source, "observe_source", _FullObservations())
     attempt_tests.test_within_scope_function_code_aba_retries_and_never_poisons_manifest_cache(
         same_stat_project, monkeypatch
     )
 
 
-@pytest.mark.parametrize("full", [False, True], ids=["cached", "full-witness"])
 def test_origin_aba_registry_retry_matches_fresh_manifest_and_selected_sources(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, full: bool
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if full:
-        monkeypatch.setattr(loaded_source, "observe_source", _FullObservations())
+    monkeypatch.setattr(loaded_source, "observe_source", _FullObservations())
     attempt_tests.test_within_scope_raw_origin_metadata_aba_retries_and_stays_reusable(
         same_stat_project, monkeypatch
     )
@@ -459,7 +460,9 @@ def test_persistent_hybrid_cached_and_full_witness_paths_match(
         )
         results.append(_helper_hybrid_processes(root, route, case, program))
     cached, full_result = results
-    assert cached == full_result, "receipts must preserve persistent hit/miss and selected sources"
+    assert cached == full_result, (
+        "exact positives must preserve persistent hit/miss and selected sources"
+    )
 
 
 def _helper_hybrid_processes(

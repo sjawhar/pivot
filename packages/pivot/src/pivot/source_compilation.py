@@ -64,7 +64,6 @@ def _fresh_int(value: int) -> int:
 
 def _class_constant_dis(code: types.CodeType) -> _ClassConstant | None:
     """The class marker decision, from the original class body's fully decoded instructions."""
-    constants = code.co_consts
     if code.co_name == "<module>" or "__firstlineno__" not in code.co_names:
         return None
     instructions = tuple(dis.get_instructions(code))
@@ -87,7 +86,7 @@ def _class_constant_dis(code: types.CodeType) -> _ClassConstant | None:
         load = instructions[index - 1]
         if load.opname != "LOAD_CONST" or load.arg is None:
             break
-        value = constants[load.arg]
+        value = code.co_consts[load.arg]
         if type(value) is not int or value <= 0:
             break
         # A shared compiler slot is also a user scalar. Never replace its identity.

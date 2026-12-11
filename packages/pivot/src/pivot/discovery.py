@@ -125,7 +125,7 @@ class _ProjectSourceLoader(importlib.machinery.SourceFileLoader):
         """Run `module` as one execution scope, delegated from a wrapper's scope when given."""
         # Only this class's own `get_code`, bound to this loader outside a wrapper's scope, compiles
         # under the reservation that preclaims its compilation. A subclass's or a wrapper's
-        # `get_code` is called as before, and takes the ticket of the compiler scope.
+        # `get_code` is called through `self.get_code` and takes the compiler scope's ticket.
         preclaim = (
             type(self) is _ProjectSourceLoader
             and delegation is None

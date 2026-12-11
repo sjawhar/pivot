@@ -152,7 +152,7 @@ def _accepted(
 def code_witness(
     state: source_types.Payload, request: SourceRequest
 ) -> tuple[SourceWitness | None, ExactPositive | None]:
-    """Select the earliest matching run and its optional exact-positive authority receipt."""
+    """Select the earliest matching run and its optional exact positive."""
     filename = request.code.co_filename
     # `state.code_ids` is a superset of the code identities in `state.runs`: a miss matches no run.
     if id(request.code) in state.code_ids:
@@ -176,6 +176,7 @@ def code_witness(
         if earliest is not None:
             run = earliest[1]
             witness = _accepted(state, run.loaded, run.owner, initial=run.initial)
+            # `_accepted` removes the bytes of a witness that `state` does not certify.
             exact = (
                 ExactPositive(state.revision, witness)
                 if path == filename
@@ -185,7 +186,6 @@ def code_witness(
                 and request.namespace is not None
                 and run.namespace_id == id(request.namespace)
                 and witness.loaded.data is not None
-                and witness_valid(state, witness)
                 else None
             )
             return witness, exact

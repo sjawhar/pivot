@@ -63,6 +63,8 @@ def _helper_sources() -> Iterator[tuple[str, str | bytes]]:
     for path in sorted((_ROOT / "packages/pivot/src/pivot").rglob("*.py")):
         yield str(path.relative_to(_ROOT)), path.read_bytes()
     tests = pathlib.Path(__file__).parent
+    # Each distinct constant once: a repeat, in either pass or another file, adds no input.
+    seen = set[str | bytes]()
     for name in ("test_reload_class_markers.py", "test_reload_execution.py", "source_races.py"):
         data = (tests / name).read_bytes()
         yield name, data
@@ -72,7 +74,12 @@ def _helper_sources() -> Iterator[tuple[str, str | bytes]]:
             tree = compile(data, name, "exec", flags=flags, dont_inherit=True)
             assert isinstance(tree, ast.Module), "Reload test sources must parse as modules"
             for index, node in enumerate(ast.walk(tree)):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str | bytes):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str | bytes)
+                    and node.value not in seen
+                ):
+                    seen.add(node.value)
                     yield f"{name}-{'folded' if optimized else 'literal'}-{index}", node.value
 
 
@@ -158,6 +165,12 @@ def _helper_compiled() -> Iterator[tuple[str, types.CodeType]]:
 
 _COMPILED = tuple(_helper_compiled())
 _CORPUS = (*_COMPILED, *_helper_synthetic_modules())
+_BY_NAME = dict(_CORPUS)
+
+
+def _helper_worker(code: types.CodeType) -> types.CodeType:
+    """The nested `Worker` class body of `code`."""
+    return next(body for body in source_compilation.nested_codes(code) if body.co_name == "Worker")
 
 
 def _helper_compare_tree(
@@ -221,7 +234,7 @@ def test_ordinary_class_bodies_use_fast_decision(name: str) -> None:
 
 def test_extended_arguments_decline_fast_decision() -> None:
     code = compile(_EXTENDED, "extended-args", "exec", dont_inherit=True)
-    body = next(body for body in source_compilation.nested_codes(code) if body.co_name == "Worker")
+    body = _helper_worker(code)
     decision = source_compilation._class_constant_dis(body)
     assert decision is not None, "The large class must still have a dis-recognized prologue"
     instructions = tuple(dis.get_instructions(body))
@@ -268,10 +281,7 @@ def test_preparation_preserves_tree_constants_and_final_identities(
     "opcode", [pytest.param(opcode, id=dis.opname[opcode]) for opcode in dis.hasconst]
 )
 def test_every_constant_using_opcode_can_share_the_line_slot(opcode: int) -> None:
-    module = dict(_CORPUS)[f"shared-by-{dis.opname[opcode]}"]
-    body = next(
-        body for body in source_compilation.nested_codes(module) if body.co_name == "Worker"
-    )
+    body = _helper_worker(_BY_NAME[f"shared-by-{dis.opname[opcode]}"])
     decision = source_compilation._class_constant_dis(body)
     assert decision is not None and not decision.unique, "Every dis.hasconst opcode shares its slot"
     assert source_compilation._class_constant_fast(body) == decision, (
@@ -304,9 +314,7 @@ def test_wordcode_assumptions_hold_for_every_corpus_body() -> None:
 
 def test_an_operand_byte_equal_to_extended_arg_keeps_the_fast_decision() -> None:
     module = compile(_ORDINARY["operand-equals-extended"], "operand", "exec", dont_inherit=True)
-    body = next(
-        body for body in source_compilation.nested_codes(module) if body.co_name == "Worker"
-    )
+    body = _helper_worker(module)
     assert dis.EXTENDED_ARG in body.co_code[1::2], "An operand must look like EXTENDED_ARG"
     assert dis.EXTENDED_ARG not in body.co_code[::2], "But no opcode may be EXTENDED_ARG"
     assert source_compilation._class_constant_fast(body) is not NotImplemented, (
@@ -315,10 +323,7 @@ def test_an_operand_byte_equal_to_extended_arg_keeps_the_fast_decision() -> None
 
 
 def test_unaligned_constant_bytes_are_not_counted_as_uses() -> None:
-    module = dict(_CORPUS)["unaligned-constant-pair"]
-    body = next(
-        body for body in source_compilation.nested_codes(module) if body.co_name == "Worker"
-    )
+    body = _helper_worker(_BY_NAME["unaligned-constant-pair"])
     decision = source_compilation._class_constant_dis(body)
     assert decision is not None and decision.unique, "dis counts aligned instructions only"
     pair = bytes((dis.opmap["LOAD_CONST"], decision.slot))
@@ -351,10 +356,7 @@ def test_unaligned_constant_bytes_are_not_counted_as_uses() -> None:
     ],
 )
 def test_unrecognized_shapes_decline_fast_decision(name: str) -> None:
-    module = dict(_CORPUS)[name]
-    body = next(
-        body for body in source_compilation.nested_codes(module) if body.co_name == "Worker"
-    )
+    body = _helper_worker(_BY_NAME[name])
     assert source_compilation._class_constant_fast(body) is NotImplemented, (
         f"Unrecognized shape {name} must go through dis"
     )
@@ -371,7 +373,7 @@ def test_closure_class_corpus_exercises_instructions_before_resume(
     name: str, prefixes: set[str]
 ) -> None:
     code = compile(_ORDINARY[name], name, "exec", dont_inherit=True)
-    body = next(body for body in source_compilation.nested_codes(code) if body.co_name == "Worker")
+    body = _helper_worker(code)
     instructions = tuple(dis.get_instructions(body))
     resume = next(index for index, item in enumerate(instructions) if item.opname == "RESUME")
     assert prefixes <= {item.opname for item in instructions[:resume]}, (

@@ -25,11 +25,9 @@ if TYPE_CHECKING:
 _PIVOT_SOURCE_ISOLATION = True
 pytestmark = pytest.mark.usefixtures("isolated_record")
 
-# The class's own `get_code`, as a wrapper that replaces the class attribute keeps it.
-_ORIGINAL_GET_CODE = discovery._ProjectSourceLoader.get_code
 # The update attempts of an exact project import, each published: its reservation, which holds
 # the compilation, the recorder's claim, and the end of the execution.
-_FOLDED = [("execution", 1), ("_claim", 1), ("_finish_execution", 1)]
+_PRECLAIMED = [("execution", 1), ("_claim", 1), ("_finish_execution", 1)]
 # The published phases of an import whose compiler takes the ticket of its execution's scope.
 _TICKET = ["execution", "take_compile_ticket", "_claim", "_finish_execution"]
 # The same, when `discovery._RecordingLoader` runs Pivot's loader inside its own execution, which
@@ -54,7 +52,7 @@ type _Hold = Callable[
 
 def _helper_path(root: pathlib.Path, data: bytes) -> tuple[str, pathlib.Path]:
     """A new module name and its file in `root`, holding `data`."""
-    name = f"reservation_fold_{uuid.uuid4().hex}"
+    name = f"reservation_preclaim_{uuid.uuid4().hex}"
     path = root / f"{name}.py"
     path.write_bytes(data)
     return name, path
@@ -79,7 +77,7 @@ def test_an_exact_project_import_publishes_three_times_at_every_size(
     import makes three update attempts, each published, beside 0, 128 or 1024 unrelated records."""
     samples = cost_tests._helper_samples(tmp_path, monkeypatch, cost_tests._helper_execute)
     attempts = [[(item.phase, item.publications) for item in sample] for sample in samples]
-    assert attempts == [_FOLDED] * len(cost_tests._SIZES), samples
+    assert attempts == [_PRECLAIMED] * len(cost_tests._SIZES), samples
 
 
 @final
@@ -173,8 +171,8 @@ def test_a_nested_public_get_code_during_preparation_gains_no_recorder_authority
 
 @final
 class _ImportFirst:
-    """An instance-level `get_code` with the old signature, which imports `inner` and then
-    compiles through the class's own `get_code`."""
+    """An instance-level `get_code` with a `get_code(fullname)` signature, without `_reservation`,
+    which imports `inner` and then compiles through the class's own `get_code`."""
 
     def __init__(
         self,
@@ -245,10 +243,11 @@ def test_a_nested_exact_import_hides_the_enclosing_compilations_ticket(
 
 
 class _OverridingLoader(discovery._ProjectSourceLoader):
-    """A subclass whose `get_code` has the old signature and calls its base's."""
+    """A subclass whose `get_code` has a `get_code(fullname)` signature, without `_reservation`,
+    and calls its base's."""
 
     @override
-    def get_code(self, fullname: str) -> types.CodeType | None:  # pyright: ignore[reportIncompatibleMethodOverride] - an override written before the private keyword
+    def get_code(self, fullname: str) -> types.CodeType | None:  # pyright: ignore[reportIncompatibleMethodOverride] - an override without the private `_reservation` keyword
         return super().get_code(fullname)
 
 
@@ -257,8 +256,9 @@ class _PlainSubclass(discovery._ProjectSourceLoader):
 
 
 @final
-class _OldSignatureGetCode:
-    """An instance-level `get_code` with the old signature, around the class's own."""
+class _InstanceGetCode:
+    """An instance-level `get_code` with a `get_code(fullname)` signature, without `_reservation`,
+    around the class's own."""
 
     def __init__(self, loader: discovery._ProjectSourceLoader) -> None:
         self.loader = loader
@@ -270,8 +270,9 @@ class _OldSignatureGetCode:
 def _helper_class_get_code(
     self: discovery._ProjectSourceLoader, fullname: str
 ) -> types.CodeType | None:
-    """A replacement of the class's `get_code` with the old signature, around the original."""
-    return _ORIGINAL_GET_CODE(self, fullname)
+    """A replacement of the class's `get_code` with a `get_code(fullname)` signature, without
+    `_reservation`, around the class's own."""
+    return discovery._ProjectSourceLoader._exact_get_code(self, fullname)
 
 
 def _helper_overriding_subclass(
@@ -292,7 +293,7 @@ def _helper_instance_wrapper(
     name: str, path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[importlib.abc.Loader, Callable[[types.ModuleType], None]]:
     loader = discovery._ProjectSourceLoader(name, str(path))
-    monkeypatch.setattr(loader, "get_code", _OldSignatureGetCode(loader))
+    monkeypatch.setattr(loader, "get_code", _InstanceGetCode(loader))
     return loader, loader.exec_module
 
 
@@ -347,10 +348,10 @@ def test_every_other_compiler_takes_its_executions_ticket(
     shape: _Shape,
     published: list[str],
 ) -> None:
-    """A subclass, a wrapper with the old signature, an explicit delegation and an execution that
-    borrows the recorder's, explicitly or through a proxy, compile through `get_code(fullname)` and
-    take the ticket as before; the module records the bytes it ran, also once its file holds
-    other code."""
+    """A subclass, a wrapper with a `get_code(fullname)` signature, without `_reservation`, an
+    explicit delegation and an execution that borrows the recorder's, explicitly or through a proxy,
+    compile through `get_code(fullname)` and take the ticket of their execution's compiler scope;
+    the module records the bytes it ran, also once its file holds other code."""
     name, path = _helper_path(tmp_path, source_races.SOURCE)
     loader, run = shape(name, path, monkeypatch)
     module = _helper_module(name, path, loader, monkeypatch)
@@ -363,7 +364,7 @@ def test_every_other_compiler_takes_its_executions_ticket(
     source_races.assert_owned(module, source_races.SOURCE)
 
 
-def test_a_get_code_bound_to_another_loader_runs_as_before(
+def test_a_get_code_bound_to_another_loader_records_nothing_for_the_import(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A loader whose `get_code` is another loader's bound method runs the code that loader

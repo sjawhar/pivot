@@ -669,16 +669,15 @@ def _merge_source(sources: dict[str, str], path: str, digest: str) -> None:
 
 def _note_source(obj: object) -> "source_provenance.SourceObservation":
     evidence = _active_evidence.get()
+    if evidence is None:
+        return loaded_source.observe_source(obj)
     observation = loaded_source.observe_source(
-        obj,
-        previous=None if evidence is None else evidence.checks.get(id(obj)),
-        revision=None if evidence is None else evidence.revision,
+        obj, previous=evidence.checks.get(id(obj)), revision=evidence.revision
     )
-    if evidence is not None:
-        if observation.check is not None:
-            _record_check(evidence, observation.check)
-        if observation.witness is not None:
-            source_provenance.merge_witness(evidence.records, observation.witness)
+    if observation.check is not None:
+        _record_check(evidence, observation.check)
+    if observation.witness is not None:
+        source_provenance.merge_witness(evidence.records, observation.witness)
     return observation
 
 
