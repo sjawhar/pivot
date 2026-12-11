@@ -273,11 +273,13 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   above). Where either fails, the stage fails before anything of it runs, with one
   error, `exceptions.UnsendableValueError`, that names the binding through which the stage
   reaches the object (where it finds none, it says that a value the stage reads holds the
-  object), the object's own type, the module and qualified name it advertises, if any, and the
-  fix, as in the example below. Pivot never sends, in place of a wrapper it refuses, the function
-  that the wrapper wraps. A submodule that the coordinator sends with the stage because the stage
-  reads it through its package goes only where its trial pickle succeeds or refuses an object
-  that advertises such a name: the trial keeps pickle's own error for a lock that one of the
+  object), the object's own qualified type, the module and qualified name it advertises, if any,
+  and the fix, as in the example below. The type's names come from `type`'s own descriptors, not
+  metaclass lookups; string subclasses are read through `str`'s own implementation. Pivot never
+  sends, in place of a wrapper it refuses, the function that the wrapper wraps. A submodule that
+  the coordinator sends with the stage because the stage reads it through its package goes only
+  where its trial pickle succeeds or refuses an object that advertises such a name: the trial
+  keeps pickle's own error for a lock that one of the
   submodule's functions reads, which leaves the submodule out (see
   [Imports a Stage Makes While It Runs](fingerprinting.md#imports-a-stage-makes-while-it-runs)).
 - **Pickle's error.** An object that no function sent by value reads directly, reached only inside
@@ -293,15 +295,19 @@ subclass probe shares those bindings. Later failures cannot replace the first on
 object's reducer is never called again, including through the probe. If traversal finishes and
 a function sent by value reads that object directly, Pivot raises the named refusal, caused by
 the retained error. If traversal cannot finish, or finds no such read, Pivot raises that first
-error unchanged. A failure while pickle saves what a reduction holds (a part, an items iterator,
-the state) belongs to that part, never to the object whose reduction holds it, and keeps its own
-error. Pivot never starts a second serialization for diagnosis: neither successful nor failed
-reducers are replayed.
+error with cloudpickle's outward contract: a `RecursionError` becomes
+`PicklingError("Could not pickle object as excessively deep recursion required.")`, chained to
+the original error; every other error stays unchanged. A failure while pickle saves what a
+reduction holds (a part, an items iterator, the state) belongs to that part, never to the object
+whose reduction holds it, and keeps its own error. Pivot never starts a second serialization for
+diagnosis: neither successful nor failed reducers are replayed.
 
-After the C constructor validates the protocol, `core.Pickler.__init__` normalizes a negative
-protocol to `pickle.HIGHEST_PROTOCOL`. The object's `__reduce_ex__` and the reduction's header
-checks use that same protocol. `None` keeps cloudpickle's default, and accepted nonnegative
-protocols stay unchanged.
+`core.Pickler.__init__` interprets an explicit protocol once with `operator.index`, as the C
+constructor does, before passing it to cloudpickle. The C constructor still validates it and
+selects the protocol; Pivot normalizes negative aliases to `pickle.HIGHEST_PROTOCOL` for its
+own reductions. The object's `__reduce_ex__` and the reduction's header checks use that same
+protocol, including for an `int` subclass whose `__int__` returns a different number. `None`
+keeps cloudpickle's default.
 
 Once a reduction and its checks succeed, Pivot gives the C pickler a form of it that needs none
 of those reads again: a private loader of `core` with the reduction's own parts, items

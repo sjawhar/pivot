@@ -7,34 +7,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tests import helpers, installed_dists, shared_namespace
+from tests import helpers, installed_dists, shared_namespace, shared_wrappers
 
 if TYPE_CHECKING:
     import pathlib
     import subprocess
     from collections.abc import Callable, Mapping
 
-# The library: `lsquare`, a function behind the decorator `add_thousand`; `lmethod_holder`, whose
-# method `square` is behind it; `psquare`, behind a `functools.wraps` decorator; `runtime()`, which
-# makes a new wrapper of `plain_square` on each call, one that no module holds under the name it
-# forwards (`plain_square`), and `RUNTIME_W`, one such wrapper the library module holds under
-# another name; `Holder.static_square`, a static method over the decorator, the same wrapper on
-# each access through the class, and `ReboundHolder.static_square`, the decorator over a static
-# method, a new bound wrapper on each access.
-_WLIB = """\
-import functools
-
-import wrapt
-
-
-@wrapt.decorator
-def add_thousand(wrapped, instance, args, kwargs):
-    return wrapped(*args, **kwargs) + 1000
-
-
-@add_thousand
-def lsquare(x):
-    return x * x
+# The installed-only routes extend the source shared with the in-process identity tests.
+_LIBRARY_ADDITIONS = """
 
 
 class lmethod_holder:
@@ -43,42 +24,7 @@ class lmethod_holder:
         return x * x
 
 
-def _plus_thousand(func):
-    @functools.wraps(func)
-    def inner(*args, **kwargs):
-        return func(*args, **kwargs) + 1000
-
-    return inner
-
-
-@_plus_thousand
-def psquare(x):
-    return x * x
-
-
-def plain_square(x):
-    return x * x
-
-
-def runtime():
-    return add_thousand(plain_square)
-
-
 RUNTIME_W = runtime()
-
-
-class Holder:
-    @staticmethod
-    @add_thousand
-    def static_square(x):
-        return x * x
-
-
-class ReboundHolder:
-    @add_thousand
-    @staticmethod
-    def static_square(x):
-        return x * x
 """
 
 _SENTINEL = "body-entered"
@@ -202,7 +148,12 @@ def wlib_venv(tmp_path_factory: pytest.TempPathFactory) -> installed_dists.Venv:
     venv = installed_dists.make_venv(root / "venv")
     shared_namespace.install_client_and_fixlib(venv, root / "src", shared_namespace.CLIENT_FILES)
     installed_dists.install(
-        venv, str(installed_dists.write_library(root / "src", "wlib", "wlib", _WLIB))
+        venv,
+        str(
+            installed_dists.write_library(
+                root / "src", "wlib", "wlib", shared_wrappers.LIBRARY_SOURCE + _LIBRARY_ADDITIONS
+            )
+        ),
     )
     return venv
 

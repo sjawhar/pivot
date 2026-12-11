@@ -401,8 +401,8 @@ class Pickler(cloudpickle.Pickler):
     reduction or its checks fail, naming its binding (``_Bindings``). A failure not yet read
     directly is retained while that same, already-failed serialization continues with
     placeholders to find later direct reads. At dump exit that exact object's error is raised,
-    contextual only if traversal completed and found a direct read. Neither a successful nor a
-    failed pickle is replayed for diagnosis."""
+    contextual only if traversal completed and found a direct read; otherwise a ``RecursionError``
+    keeps cloudpickle's ``PicklingError`` wrapper. No pickle is replayed for diagnosis."""
 
     # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
     # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
@@ -419,6 +419,9 @@ class Pickler(cloudpickle.Pickler):
         protocol: int | None = None,
         buffer_callback: typing.Callable[[pickle.PickleBuffer], object] | None = None,
     ) -> None:
+        # Interpret once as C does, before cloudpickle's ``int`` can use an override instead.
+        if protocol is not None:
+            protocol = operator.index(protocol)
         super().__init__(file, protocol, buffer_callback)
         # cloudpickle retains negative aliases in ``proto`` after its C base selects the highest.
         if self.proto < 0:
@@ -436,8 +439,8 @@ class Pickler(cloudpickle.Pickler):
 
         Only a failure of an object's own reduction or of its checks can start continuation with
         placeholders. A failure while pickle saves what a reduction holds keeps its own error. If
-        traversal cannot finish, retain the first error unchanged. Never start another
-        serialization.
+        traversal cannot finish, retain the first error, with cloudpickle's ``PicklingError``
+        wrapper for a ``RecursionError``. Never start another serialization.
         """
         receiver: StageCall | None = None
         if type(obj) is loky.process_executor._CallItem and type(obj.fn) is StageCall:  # pyright: ignore[reportPrivateUsage] - loky's feeder keeps the submitted callable here
@@ -456,6 +459,10 @@ class Pickler(cloudpickle.Pickler):
                 if completed and self._bindings.read_directly(value):
                     raise exceptions.UnsendableValueError(
                         _refusal_message(self._bindings.binding(value), value, None)
+                    ) from error
+                if _of_type(error, RecursionError):
+                    raise pickle.PicklingError(
+                        "Could not pickle object as excessively deep recursion required."
                     ) from error
                 raise error
         except exceptions.UnsendableValueError as error:
@@ -1133,9 +1140,10 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     to reach later direct reads. Once a failure is retained, later failures cannot replace it,
     and that object's reducer never runs again, including through the subclass probe's shared
     bindings. ``Pickler.dump`` raises the retained error at exit, contextual only if traversal
-    completed and found it read directly. A failure while pickle saves what the form holds is
-    that part's own. A stage pool's and a module trial's bindings keep no reads, so every object
-    without metadata keeps pickle's own reduction and error."""
+    completed and found it read directly, otherwise wrapping a ``RecursionError`` as cloudpickle
+    does. A failure while pickle saves what the form holds is that part's own. A stage pool's and
+    a module trial's bindings keep no reads, so every object without metadata keeps pickle's own
+    reduction and error."""
     if type(obj) is _stdlib_types.FunctionType:
         return pickler._function_reduce(obj)
     if _of_type(obj, _stdlib_types.ModuleType):
@@ -1255,9 +1263,12 @@ def _load_extension(protocol: int, code: int) -> object:
 
 def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str] | None) -> str:
     kind = type(obj)
-    name = kind.__qualname__
-    if kind.__module__ != "builtins":
-        name = f"{kind.__module__}.{name}"
+    name = str.__str__(_CLASS_QUALNAME(kind))
+    module = _CLASS_MODULE(kind)
+    if _of_type(module, str):
+        module = str.__str__(module)
+    if module != "builtins":
+        name = f"{module}.{name}"
     if metadata is not None:
         name = f"{name} standing for {metadata[0]}.{metadata[1]}"
     why = (
@@ -1895,9 +1906,10 @@ _CLASS_BASES: Final = cast(
     "typing.Callable[[type], tuple[type, ...]]", vars(type)["__bases__"].__get__
 )
 _CLASS_MRO: Final = cast("typing.Callable[[type], tuple[type, ...]]", vars(type)["__mro__"].__get__)
-# A class's name, module and flags, read through ``type``'s own descriptors, which no metaclass's
-# ``__getattribute__`` answers (``_type_name``).
+# A class's names, module and flags, read through ``type``'s own descriptors, which no metaclass's
+# ``__getattribute__`` answers (``_type_name``, ``_refusal_message``).
 _CLASS_NAME: Final = cast("typing.Callable[[type], str]", vars(type)["__name__"].__get__)
+_CLASS_QUALNAME: Final = cast("typing.Callable[[type], str]", vars(type)["__qualname__"].__get__)
 _CLASS_MODULE: Final = cast("typing.Callable[[type], object]", vars(type)["__module__"].__get__)
 _CLASS_FLAGS: Final = cast("typing.Callable[[type], int]", vars(type)["__flags__"].__get__)
 # ``Py_TPFLAGS_IMMUTABLETYPE`` and ``Py_TPFLAGS_HEAPTYPE``: of a class a class statement makes,

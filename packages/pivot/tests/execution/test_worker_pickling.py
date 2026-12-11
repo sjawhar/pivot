@@ -99,7 +99,7 @@ from pivot import types as pivot_types
 from pivot.executor import core as executor_core
 from pivot.executor import worker
 from pivot.storage import store as store_mod
-from tests import helpers
+from tests import helpers, shared_wrappers
 
 if TYPE_CHECKING:
     import pathlib
@@ -3916,56 +3916,8 @@ class Base:
     assert buffer.getvalue(), "the base should pickle"
 
 
-# An installed library, as module `wp_wlib` in this process (`_helper_wrapt_library`): `lsquare`, a
-# function behind the `wrapt` decorator `add_thousand`, which adds 1000 to what the function it
-# wraps returns, so a wrapper of `x * x` gives 1009 for 3 where the function it wraps gives 9;
-# `psquare`, behind a `functools.wraps` decorator that adds 1000 too; `runtime()`, which makes a new
-# wrapper of `plain_square` on each call, one that no module holds under the name it forwards;
-# `Holder.static_square` and `Namespace.Inner.static_square`, static methods over the decorator,
-# the same wrapper on each access through their class; and `ReboundHolder.static_square`, the
-# decorator over a static method, a new bound wrapper on each access.
-_WRAPT_LIBRARY = """\
-import functools
-
-import wrapt
-
-
-@wrapt.decorator
-def add_thousand(wrapped, instance, args, kwargs):
-    return wrapped(*args, **kwargs) + 1000
-
-
-@add_thousand
-def lsquare(x):
-    return x * x
-
-
-def _plus_thousand(func):
-    @functools.wraps(func)
-    def inner(*args, **kwargs):
-        return func(*args, **kwargs) + 1000
-
-    return inner
-
-
-@_plus_thousand
-def psquare(x):
-    return x * x
-
-
-def plain_square(x):
-    return x * x
-
-
-def runtime():
-    return add_thousand(plain_square)
-
-
-class Holder:
-    @staticmethod
-    @add_thousand
-    def static_square(x):
-        return x * x
+# The nested identity route extends the source shared with the installed CLI tests.
+_NESTED_WRAPPER_NAMESPACE = """
 
 
 class Namespace:
@@ -3974,13 +3926,6 @@ class Namespace:
         @add_thousand
         def static_square(x):
             return x * x
-
-
-class ReboundHolder:
-    @add_thousand
-    @staticmethod
-    def static_square(x):
-        return x * x
 """
 
 # The refusal (`exceptions.UnsendableValueError`) of an object that the worker cannot import as the
@@ -4001,9 +3946,10 @@ _RUNTIME_WRAPPER = "FunctionWrapper standing for wp_wlib.plain_square"
 
 
 def _helper_wrapt_library(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
-    """``_WRAPT_LIBRARY`` as module ``wp_wlib``, which ``sys.modules`` holds until the test ends, as
-    it holds an installed library that the stage's module imported."""
-    return _helper_imported_module(monkeypatch, _WRAPT_LIBRARY, "wp_wlib")
+    """The shared wrapper library as module ``wp_wlib``, held until the test ends."""
+    return _helper_imported_module(
+        monkeypatch, shared_wrappers.LIBRARY_SOURCE + _NESTED_WRAPPER_NAMESPACE, "wp_wlib"
+    )
 
 
 def _square(value: int) -> int:
@@ -4629,9 +4575,9 @@ def test_reference_lookup_and_own_type_fallback(
     assert outcome == expected, "the pickler should send the proxy as its row decides"
 
 
-# The two orders of `staticmethod` and the `wrapt` decorator of `_WRAPT_LIBRARY`: the function each
-# class gives, whether two accesses give one object, and how the coordinator's pickler sends it
-# (`_helper_sent_outcome`).
+# The two orders of `staticmethod` and the `wrapt` decorator in `shared_wrappers.LIBRARY_SOURCE`:
+# the function each class gives, whether two accesses give one object, and how the coordinator's
+# pickler sends it (`_helper_sent_outcome`).
 _DOTTED: list[tuple[str, Callable[[Any], Callable[[int], int]], bool, tuple[object, ...]]] = [
     (
         "stable",
@@ -6365,6 +6311,336 @@ def test_a_global_reduction_inside_a_capture_keeps_pickles_rule_for_each_protoco
     assert found == standard, "both picklers should give the same outcome"
     assert (found is None) == (protocol < 0 or protocol >= 3), (
         f"only protocol 3 and later, including the highest selected by -1, name it: {found}"
+    )
+
+
+@final
+class _HelperMisleadingProtocol(int):
+    @override
+    def __int__(self) -> int:
+        return 2
+
+
+@final
+class _HelperIndexedProtocol:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __index__(self) -> int:
+        self.calls += 1
+        assert self.calls == 1, "the protocol conversion must not be replayed"
+        return 5
+
+
+@pytest.mark.parametrize(
+    ("pickler", "protocol", "selected"),
+    [
+        pytest.param(pickler, protocol, selected, id=f"{name}-{case}")
+        for pickler, name, default in [
+            (pickle.Pickler, "stdlib", pickle.DEFAULT_PROTOCOL),
+            (cloudpickle.Pickler, "cloudpickle", cloudpickle.DEFAULT_PROTOCOL),
+            (executor_core.Pickler, "pivot", cloudpickle.DEFAULT_PROTOCOL),
+        ]
+        for protocol, selected, case in [
+            (None, default, "default"),
+            *[(value, value, f"native-{value}") for value in range(6)],
+            (-1, 5, "negative-one"),
+            (-2, 5, "negative-two"),
+            (_HelperMisleadingProtocol(5), 5, "int-subclass-five"),
+            (_HelperMisleadingProtocol(-2), 5, "int-subclass-negative"),
+        ]
+    ],
+)
+def test_an_accepted_protocol_reaches_the_reducer_and_stream_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: int | None,
+    selected: int,
+    pickler: type[pickle.Pickler],
+) -> None:
+    source = """\
+class Value:
+    def __init__(self):
+        self.protocols = []
+
+    def __reduce_ex__(self, protocol):
+        self.protocols.append(protocol)
+        return int, (1009,)
+"""
+    value = _helper_held_copies(monkeypatch, source, "wp_protocol")["Value"]()
+    buffer = io.BytesIO()
+
+    pickler(buffer, protocol=protocol).dump(value)
+
+    assert value.protocols == [selected], "the reducer must receive the C-selected protocol once"
+    assert pickle.loads(buffer.getvalue()) == 1009, "the selected reduction must load whole"
+    if selected >= 2:
+        assert buffer.getvalue()[:2] == bytes((0x80, selected)), (
+            "the stream and reducer must use the same protocol"
+        )
+
+
+def test_an_int_subclass_protocol_uses_the_c_selected_reduction_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = """\
+import copyreg
+
+
+NEW_READS = []
+
+
+class Meta(type):
+    def __getattribute__(cls, name):
+        if name == "__new__":
+            NEW_READS.append(name)
+        return super().__getattribute__(name)
+
+
+class Value(metaclass=Meta):
+    def __new__(cls, *, value):
+        obj = object.__new__(cls)
+        obj.value = value
+        return obj
+
+    def __reduce_ex__(self, protocol):
+        return copyreg.__newobj_ex__, (Value, (), {"value": 1009})
+
+
+VALUE = Value(value=1009)
+
+
+def call():
+    return VALUE.value
+"""
+    copies = _helper_held_copies(monkeypatch, source, "wp_protocol_header")
+    buffer = io.BytesIO()
+    copies["NEW_READS"].clear()
+
+    executor_core.Pickler(buffer, protocol=_HelperMisleadingProtocol(5)).dump(copies["call"])
+    loaded = pickle.loads(buffer.getvalue())
+
+    assert loaded() == 1009, "the NEWOBJ_EX reduction must load its keyword arguments"
+    assert copies["NEW_READS"] == [], "protocol 5 headers must not read __new__ via the metaclass"
+
+
+def test_an_index_protocol_is_interpreted_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = (
+        "class Value:\n    def __reduce_ex__(self, protocol):\n        return int, (protocol,)\n"
+    )
+    value = _helper_held_copies(monkeypatch, source, "wp_protocol")["Value"]()
+    protocol = _HelperIndexedProtocol()
+    buffer = io.BytesIO()
+
+    executor_core.Pickler(buffer, protocol=cast("int", cast("object", protocol))).dump(value)
+
+    assert (protocol.calls, pickle.loads(buffer.getvalue())) == (1, 5), (
+        "C integer interpretation must run once and reach the reducer"
+    )
+
+
+@pytest.mark.parametrize(
+    ("protocol", "with_callback"),
+    [
+        pytest.param(pickle.HIGHEST_PROTOCOL + 1, False, id="unsupported"),
+        pytest.param("5", False, id="noninteger"),
+        pytest.param(1 << 100, False, id="overflow"),
+        pytest.param(4, True, id="incompatible-buffer-callback"),
+    ],
+)
+def test_a_refused_protocol_keeps_the_c_constructor_error(
+    protocol: object, with_callback: bool
+) -> None:
+    standard_buffer = io.BytesIO()
+    buffer = io.BytesIO()
+    buffers = list[pickle.PickleBuffer]()
+    callback = buffers.append if with_callback else None
+    with pytest.raises((ValueError, TypeError, OverflowError)) as standard:
+        pickle.Pickler(standard_buffer, protocol=cast("int", protocol), buffer_callback=callback)
+
+    with pytest.raises(type(standard.value)) as raised:
+        executor_core.Pickler(buffer, protocol=cast("int", protocol), buffer_callback=callback)
+
+    assert str(raised.value) == str(standard.value), "C constructor refusals must stay unchanged"
+    assert (buffer.getvalue(), buffers) == (b"", []), "a refused constructor must send nothing"
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        pytest.param(
+            "BOX",
+            "Could not pickle object as excessively deep recursion required.",
+            id="nested-only",
+        ),
+        pytest.param(
+            "VALUE",
+            _REFUSAL.format(binding="'VALUE'", kind="wp_recursion.Value"),
+            id="direct",
+        ),
+        pytest.param(
+            "BOX, helper()",
+            _REFUSAL.format(binding="'VALUE'", kind="wp_recursion.Value"),
+            id="late-direct",
+        ),
+    ],
+)
+def test_a_reducers_recursion_error_keeps_its_outward_contract_without_replay(
+    monkeypatch: pytest.MonkeyPatch, expression: str, expected: str
+) -> None:
+    source = """\
+ERROR = RecursionError("own reducer exhausted recursion")
+
+
+class Value:
+    def __init__(self):
+        self.reductions = 0
+
+    def __reduce_ex__(self, protocol):
+        self.reductions += 1
+        raise ERROR
+
+
+VALUE = Value()
+BOX = [VALUE]
+
+
+def helper():
+    return VALUE
+
+
+"""
+    copies = _helper_held_copies(
+        monkeypatch, source + f"def call():\n    return {expression}\n", "wp_recursion"
+    )
+    with pytest.raises(pickle.PicklingError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(copies["call"])
+
+    assert str(raised.value) == expected, "only directly read failures should be contextualized"
+    assert raised.value.__cause__ is copies["ERROR"], "the original recursion error must cause it"
+    assert copies["VALUE"].reductions == 1, "diagnosis must not replay the failed reducer"
+
+
+def test_a_nested_reducers_type_error_ignores_its_reported_recursion_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = """\
+CLASS_READS = []
+
+
+class ReportedRecursionError(TypeError):
+    @property
+    def __class__(self):
+        CLASS_READS.append("__class__")
+        return RecursionError
+
+
+ERROR = ReportedRecursionError("own reducer cannot send the value")
+
+
+class Value:
+    def __init__(self):
+        self.reductions = 0
+
+    def __reduce_ex__(self, protocol):
+        self.reductions += 1
+        raise ERROR
+
+
+VALUE = Value()
+BOX = [VALUE]
+
+
+def call():
+    return BOX
+"""
+    copies = _helper_held_copies(monkeypatch, source, "wp_reported_recursion")
+    with pytest.raises(TypeError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(copies["call"])
+
+    assert raised.value is copies["ERROR"], "a nested-only failure must keep the original error"
+    assert copies["CLASS_READS"] == [], "classification must not read the error's reported class"
+    assert copies["VALUE"].reductions == 1, "diagnosis must not replay the failed reducer"
+
+
+@pytest.mark.parametrize("expression", ["VALUE", "BOX, helper()"], ids=["immediate", "deferred"])
+@pytest.mark.parametrize(
+    ("blocked", "extra"),
+    [
+        pytest.param("__qualname__", "", id="metaclass-qualname"),
+        pytest.param("__module__", "", id="metaclass-module"),
+        pytest.param(
+            None,
+            'Outer.Value.__module__ = Text("wp_diagnostic")\n'
+            + 'Outer.Value.__qualname__ = Text("Outer.Value")\n',
+            id="str-subclass-names",
+        ),
+    ],
+)
+def test_a_refusal_names_the_own_type_without_running_its_metadata_overrides(
+    monkeypatch: pytest.MonkeyPatch, expression: str, blocked: str | None, extra: str
+) -> None:
+    source = f"""\
+READS = []
+ERROR = TypeError("value cannot be sent")
+
+
+class Meta(type):
+    def __getattribute__(cls, name):
+        if name == {blocked!r}:
+            READS.append(name)
+            raise RuntimeError("metaclass metadata lookup ran")
+        return super().__getattribute__(name)
+
+
+class Text(str):
+    def __str__(self):
+        raise RuntimeError("string override ran")
+
+    def __format__(self, spec):
+        raise RuntimeError("string override ran")
+
+    def __eq__(self, other):
+        raise RuntimeError("string override ran")
+
+    def __ne__(self, other):
+        raise RuntimeError("string override ran")
+
+
+class Outer:
+    class Value(metaclass=Meta):
+        def __init__(self):
+            self.reductions = 0
+
+        def __reduce_ex__(self, protocol):
+            self.reductions += 1
+            raise ERROR
+
+
+{extra}
+VALUE = Outer.Value()
+BOX = [VALUE]
+
+
+def helper():
+    return VALUE
+
+
+def call():
+    return {expression}
+"""
+    copies = _helper_held_copies(monkeypatch, source, "wp_diagnostic")
+    call = executor_core.StageCall()
+    item = loky.process_executor._CallItem(1, call, (copies["call"],), {})
+    with pytest.raises(exceptions.UnsendableValueError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(item)
+
+    expected = _REFUSAL.format(binding="'VALUE'", kind="wp_diagnostic.Outer.Value")
+    assert (str(raised.value), call.refusal) == (expected, expected), (
+        "the refusal and StageCall must retain the binding, qualified own type and repair"
+    )
+    assert raised.value.__cause__ is copies["ERROR"], "the own-reduction error must cause it"
+    assert (copies["READS"], copies["VALUE"].reductions) == ([], 1), (
+        "diagnostics must run neither metaclass metadata lookups nor a second reduction"
     )
 
 

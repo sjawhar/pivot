@@ -95,12 +95,14 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   (`core._function_metadata`), and a value read directly (`core._Bindings`), go with their own
   reduction: `core._own_reduction` calls the dispatch table entry for the type, else
   `__reduce_ex__`, else `__reduce__` only where the former's lookup raises `AttributeError`.
-  A present `None` is called; other lookup errors propagate. After C constructor validation,
-  `core.Pickler.__init__` replaces a negative `proto` with `pickle.HIGHEST_PROTOCOL` before either
-  reduction step. `None` keeps cloudpickle's default, and accepted nonnegative protocols stay
-  unchanged. `core._prepared_reduction` then
-  makes, in Python and once, every check the C pickler makes of that reduce value, without
-  pickling its parts or consuming its iterators: its shape (`core._check_reduction`: the value's
+  A present `None` is called; other lookup errors propagate. `core.Pickler.__init__` interprets
+  an explicit protocol once with `operator.index`, before cloudpickle can call its `__int__`;
+  the C constructor validates it and selects the protocol. Pivot normalizes negative aliases
+  to `pickle.HIGHEST_PROTOCOL` for its reducers and header checks. `None` keeps cloudpickle's
+  default, and accepted nonnegative protocols use their C integer value.
+  `core._prepared_reduction` then makes, in Python and once, every check the C pickler makes of
+  that reduce value, without pickling its parts or consuming its iterators: its shape
+  (`core._check_reduction`: the value's
   type, the tuple's length, a callable constructor, a tuple of arguments, each items iterator's
   type through its MRO dictionaries for `__next__`, read through `type`'s own descriptors, and a
   callable state setter), and the checks that read metadata, as `_pickle.c`'s `save_global` and
@@ -148,9 +150,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     subclass probe. Later failures cannot replace the first, and the failed object's reducer is
     never called again, including through the probe. At dump exit, if traversal finished and a
     function sent by value reads that object directly, `core.Pickler.dump` raises the named
-    refusal from the retained error. Otherwise it raises that original error unchanged. It never
-    starts a second serialization for diagnosis, so neither successful nor failed reducers are
-    replayed.
+    refusal from the retained error. Otherwise it keeps cloudpickle's outward error: a
+    `RecursionError` becomes its `PicklingError` for excessively deep recursion, chained to the
+    original; every other error stays unchanged. It never starts a second serialization for
+    diagnosis, so neither successful nor failed reducers are replayed. Refusal type names use
+    `type`'s own module and qualified-name descriptors and `str`'s own implementation, never a
+    metaclass lookup or a string subclass's overrides.
   - The refusal reaches the engine through `core.StageCall`, one per submission:
     `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), whether
     raised immediately or after collecting later direct reads, since loky's feeder replaces the
