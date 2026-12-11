@@ -217,6 +217,177 @@ def use(text):
     return HELD(text)
 """
 
+# A `<locals>` class with `__slots__` held in a value, as `_LOCAL_SOURCE` holds one: `make` runs
+# after the module-level code `{prelude}`, defines the class `{name}` with `{header}` (its bases or
+# its metaclass) and `{slots}`, runs `{epilogue}`, and returns the class.
+_SLOTTED_SOURCE = """\
+import functools
+
+{prelude}
+
+def make():
+    class {name}{header}:
+        __slots__ = {slots}
+        SCALE = 2
+
+        def read(self) -> int:
+            return self.SCALE
+
+{epilogue}
+    return {name}
+
+
+Local = make()
+
+
+def _use(cls, text):
+    return text + str(cls().read())
+
+
+HELD = functools.partial(_use, Local)
+
+
+def use(text):
+    return HELD(text)
+"""
+
+# A slotted base whose private slot CPython mangles with the base's name (`_Base__secret`).
+_PRIVATE_SLOT_BASE = """\
+class Base:
+    __slots__ = ("__secret",)
+"""
+
+# A metaclass whose `__name__` property answers the `c.__name__` that `copyreg._slotnames` reads to
+# mangle a private slot: it would cache `_Other__x` where the class's own name gives `_Local__x`.
+_NAME_PROPERTY_META = """\
+CALLS = []
+
+
+class Meta(type):
+    @property
+    def __name__(cls):
+        CALLS.append("__name__")
+        return "Other"
+"""
+
+# A metaclass whose `__setattr__` stores a copy of the list `copyreg._slotnames` caches, then
+# changes the list it was given, which is the list copyreg returns: the class keeps the list a
+# static read of `__slots__` gives, while the copy that wrote it used another.
+_SETATTR_META = """\
+CALLS = []
+
+
+class Meta(type):
+    def __setattr__(cls, name, value):
+        CALLS.append(name)
+        if name == "__slotnames__":
+            type.__setattr__(cls, name, list(value))
+            value.append("y")
+        else:
+            type.__setattr__(cls, name, value)
+"""
+
+# The same through a `__slotnames__` property of the metaclass, whose setter takes the property off
+# the metaclass for its one store into the class's own namespace.
+_SETTER_META = """\
+CALLS = []
+
+
+def _get(cls):
+    CALLS.append("get")
+    return []
+
+
+def _set(cls, value):
+    CALLS.append("set")
+    slotnames = Meta.__dict__["__slotnames__"]
+    del Meta.__slotnames__
+    try:
+        cls.__slotnames__ = list(value)
+    finally:
+        Meta.__slotnames__ = slotnames
+    value.append("y")
+
+
+class Meta(type):
+    __slotnames__ = property(_get, _set)
+"""
+
+# A `str` subclass for a class's `__name__`, whose `lstrip` (which `copyreg._slotnames` calls to
+# mangle a private slot) raises.
+_RAISING_LSTRIP = """\
+CALLS = []
+
+
+class Name(str):
+    def lstrip(self, chars=None):
+        CALLS.append(chars)
+        raise RuntimeError("lstrip ran")
+"""
+
+# A `tuple` subclass for a class's `__slots__`, which CPython and `copyreg._slotnames` iterate.
+_TUPLE_SUBCLASS = """\
+class Slots(tuple):
+    pass
+"""
+
+_EMPTY_SLOTS_SOURCE = """\
+import functools
+
+
+def _read(self) -> int:
+    return self.SCALE
+
+
+Made = type("Made", (), {"__slots__": (), "SCALE": 2, "read": _read})
+
+
+def _use(cls, text):
+    return text + str(cls().read())
+
+
+HELD = functools.partial(_use, Made)
+
+
+def use(text):
+    return HELD(text)
+"""
+
+# A class with no source whose namespace holds a `str` subclass key equal to "__slots__", whose
+# `__eq__` records each call and is false: CPython's lookups pass over it, so the class declares
+# no slots and `copyreg._slotnames` caches `[]`.
+_KEYED_SOURCE = """\
+import functools
+
+CALLS = []
+
+
+class Key(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        CALLS.append(other)
+        return False
+
+
+def _read(self) -> int:
+    return self.SCALE
+
+
+Made = type("Made", (), {"SCALE": 2, "read": _read, Key("__slots__"): ("x",)})
+
+
+def _use(cls, text):
+    return text + str(cls().read())
+
+
+HELD = functools.partial(_use, Made)
+
+
+def use(text):
+    return HELD(text)
+"""
+
 
 class _Case(NamedTuple):
     """A loaded shape: its module, the manifest under test, the class whose namespace a write
@@ -389,6 +560,48 @@ def _builtins_exception(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> 
     )
 
 
+def _slotted_class(
+    slots: str,
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str = "Local",
+    header: str = "",
+    prelude: str = "",
+    epilogue: str = "",
+) -> _Case:
+    source = _SLOTTED_SOURCE.format(
+        prelude=prelude, name=name, header=header, slots=slots, epilogue=epilogue
+    )
+    module = _load(root, monkeypatch, "ns_slotted", source)
+    return _Case(
+        module,
+        functools.partial(fingerprint.get_stage_fingerprint, module.use),
+        module.Local,
+        module.Local(),
+    )
+
+
+def _sourceless_empty_slots_class(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> _Case:
+    module = _load(root, monkeypatch, "ns_empty_slots", _EMPTY_SLOTS_SOURCE)
+    return _Case(
+        module,
+        functools.partial(fingerprint.get_stage_fingerprint, module.use),
+        module.Made,
+        module.Made(),
+    )
+
+
+def _keyed_sourceless_class(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> _Case:
+    module = _load(root, monkeypatch, "ns_keyed", _KEYED_SOURCE)
+    return _Case(
+        module,
+        functools.partial(fingerprint.get_stage_fingerprint, module.use),
+        module.Made,
+        module.Made(),
+    )
+
+
 def _in_thread(action: collections.abc.Callable[[], object]) -> None:
     """Run `action` in another thread and wait for it, so it runs while the caller is suspended."""
     thread = threading.Thread(target=action)
@@ -428,6 +641,10 @@ def _module_function(case: _Case) -> object:
     return case.module._extra
 
 
+def _set_slotnames(names: list[str], case: _Case) -> None:
+    case.cls.__slotnames__ = list(names)
+
+
 # A class held in a value, not reached by name: a class reached by name keeps its hash across
 # passes, so a before/after comparison of the same class object there proves nothing.
 _CLASSES_IN_A_VALUE = [
@@ -435,23 +652,75 @@ _CLASSES_IN_A_VALUE = [
     pytest.param(_sourceless_class, id="sourceless-class"),
 ]
 
+# Classes for which `copyreg._slotnames` can cache another list than a static read of the
+# `__slots__` on their MRO gives, each with a write that leaves the list that read gives (by hand
+# where copyreg would cache another), and a module whose `CALLS` records each run of the code
+# copyreg would run: the metaclass's hook, the `str` subclass's `lstrip`.
+_HOOKED_SLOTNAMES = [
+    pytest.param(
+        functools.partial(
+            _slotted_class, '("__x",)', header="(metaclass=Meta)", prelude=_NAME_PROPERTY_META
+        ),
+        functools.partial(_set_slotnames, ["_Local__x"]),
+        id="metaclass-name-property",
+    ),
+    pytest.param(
+        functools.partial(
+            _slotted_class, '("x",)', header="(metaclass=Meta)", prelude=_SETATTR_META
+        ),
+        _copy_value,
+        id="metaclass-setattr",
+    ),
+    pytest.param(
+        functools.partial(
+            _slotted_class, '("x",)', header="(metaclass=Meta)", prelude=_SETTER_META
+        ),
+        _copy_value,
+        id="metaclass-slotnames-setter",
+    ),
+    pytest.param(
+        functools.partial(
+            _slotted_class,
+            '("__x",)',
+            prelude=_RAISING_LSTRIP,
+            epilogue='    Local.__name__ = Name("Local")\n',
+        ),
+        functools.partial(_set_slotnames, ["_Local__x"]),
+        id="str-subclass-name",
+    ),
+]
+
+# Those, a `__slots__` of a type other than an exact `str`, `tuple`, `list`, `set`, `frozenset` or
+# `dict`, and a namespace with a key that is not an exact `str`.
+_NO_CANONICAL_SLOTNAMES = [
+    *_HOOKED_SLOTNAMES,
+    pytest.param(
+        functools.partial(_slotted_class, 'Slots(("x",))', prelude=_TUPLE_SUBCLASS),
+        _copy_value,
+        id="tuple-subclass-slots",
+    ),
+    pytest.param(_keyed_sourceless_class, _copy_value, id="str-subclass-key"),
+]
+
 
 # S1, S2
 @pytest.mark.parametrize(
-    ("function", "loop_variable", "owner_variable"),
+    ("shape", "function", "loop_variable", "owner_variable"),
     [
-        pytest.param("collect", "raw", "cls", id="user-methods"),
-        pytest.param("_read_layout", "raw", "klass", id="read-layout"),
+        pytest.param(_slots_callback, "collect", "raw", "cls", id="user-methods"),
+        pytest.param(_slots_callback, "_read_layout", "raw", "klass", id="read-layout"),
+        pytest.param(_rebound_callback, "_is_user_class", "label", "klass", id="is-user-class"),
     ],
 )
 def test_a_pickle_in_another_thread_during_a_class_namespace_loop_keeps_the_manifest(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    shape: _Shape,
     function: str,
     loop_variable: str,
     owner_variable: str,
 ) -> None:
-    case = _slots_callback(tmp_path, monkeypatch)
+    case = shape(tmp_path, monkeypatch)
     clean = case.manifest()
     assert "__slotnames__" not in fingerprint.class_namespace(case.cls)
 
@@ -676,3 +945,131 @@ def test_annotations_held_in_a_dict_subclass_change_the_manifest(
     case.cls.__annotations__ = _Annotations(content)
 
     assert case.manifest() != before
+
+
+# S5 (no-slots to frozenset-slots), S7 copy half (sourceless-class, sourceless-empty-slots)
+@pytest.mark.parametrize(
+    ("shape", "canonical"),
+    [
+        pytest.param(_local_class, [], id="no-slots"),
+        pytest.param(
+            functools.partial(
+                _slotted_class, '("x",)', name="Child", header="(Base)", prelude=_PRIVATE_SLOT_BASE
+            ),
+            ["x", "_Base__secret"],
+            id="private-slot-on-a-base",
+        ),
+        pytest.param(
+            functools.partial(_slotted_class, '("__x",)', name="___"),
+            ["__x"],
+            id="all-underscore-name",
+        ),
+        pytest.param(functools.partial(_slotted_class, '"x"'), ["x"], id="str-slots"),
+        pytest.param(functools.partial(_slotted_class, '{"x": "doc"}'), ["x"], id="dict-slots"),
+        pytest.param(
+            functools.partial(_slotted_class, 'frozenset({"x"})'), ["x"], id="frozenset-slots"
+        ),
+        pytest.param(_sourceless_class, [], id="sourceless-class"),
+        pytest.param(_sourceless_empty_slots_class, [], id="sourceless-empty-slots"),
+    ],
+)
+def test_a_copy_that_caches_the_canonical_slotnames_keeps_the_manifest(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, shape: _Shape, canonical: list[str]
+) -> None:
+    case = shape(tmp_path, monkeypatch)
+    before = case.manifest()
+
+    _copy_value(case)
+
+    entry = fingerprint.class_namespace(case.cls).get("__slotnames__")
+    assert entry == canonical, "copyreg should cache the slot names of the class's MRO"
+    assert case.manifest() == before
+
+
+# S13, a list copyreg does not compute
+@pytest.mark.parametrize(
+    ("shape", "written", "canonical"),
+    [
+        pytest.param(
+            functools.partial(_slotted_class, '("x", "y")'),
+            ["x", "x"],
+            ["x", "y"],
+            id="locals-class",
+        ),
+        pytest.param(_sourceless_class, ["x"], [], id="sourceless-class"),
+    ],
+)
+def test_a_slotnames_entry_other_than_the_canonical_list_changes_the_manifest(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: _Shape,
+    written: list[str],
+    canonical: list[str],
+) -> None:
+    case = shape(tmp_path, monkeypatch)
+    _set_slotnames(written, case)
+    with_written = case.manifest()
+
+    fresh = shape(tmp_path, monkeypatch)
+    _set_slotnames(canonical, fresh)
+
+    assert with_written != fresh.manifest()
+
+
+# S13, a class with no canonical list
+@pytest.mark.parametrize(("shape", "write"), _NO_CANONICAL_SLOTNAMES)
+def test_a_slotnames_entry_of_a_class_with_no_canonical_list_changes_the_manifest(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: _Shape,
+    write: collections.abc.Callable[[_Case], object],
+) -> None:
+    case = shape(tmp_path, monkeypatch)
+    before = case.manifest()
+
+    write(case)
+
+    assert case.manifest() != before
+
+
+# S13, the hooks of a class with no canonical list
+@pytest.mark.parametrize(("shape", "write"), _HOOKED_SLOTNAMES)
+def test_fingerprinting_runs_no_hook_that_copyreg_runs_for_slotnames(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: _Shape,
+    write: collections.abc.Callable[[_Case], object],
+) -> None:
+    case = shape(tmp_path, monkeypatch)
+    write(case)
+    case.module.CALLS.clear()
+
+    case.manifest()
+
+    assert case.module.CALLS == [], "Fingerprinting ran code that copyreg's reads would run"
+
+
+# S13, the check of a class whose namespace holds a `str` subclass key
+def test_the_slotnames_check_runs_no_eq_of_a_str_subclass_key(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _keyed_sourceless_class(tmp_path, monkeypatch)
+    _copy_value(case)
+    slotnames = fingerprint.class_namespace(case.cls)["__slotnames__"]
+    case.module.CALLS.clear()
+
+    lazy = fingerprint._is_lazy_class_cache(case.cls, "__slotnames__", slotnames)
+
+    assert lazy is False
+    assert case.module.CALLS == [], "The check ran the key's `__eq__`"
+
+
+# S14
+def test_a_sourceless_class_holding_a_lock_under_slotnames_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _sourceless_class(tmp_path, monkeypatch)
+    case.cls.__slotnames__ = threading.Lock()
+
+    with pytest.raises(exceptions.StageDefinitionError, match="'__slotnames__'"):
+        case.manifest()
