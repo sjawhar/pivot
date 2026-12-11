@@ -622,20 +622,19 @@ def _helper_emitted(eng: engine.Engine) -> list[tuple[object, object, object]]:
 async def test_emptied_request_ends_after_the_run_in_progress(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A run A is in progress, as one is that started while a deferred reload imported the
-    edited code, when the reload drops a request that waits under B, a named id, because it
-    removed every stage of it. B's end, ``active`` then ``idle`` with B's id, comes right after
-    A's own ``idle``, with no event between B's two: a client that waits on A sees A's end, and
-    one that waits on B sees B's."""
+    """A run A is in progress when a watched engine takes a library request that carries its
+    own run id, B, and names only a stage the pipeline no longer has. The engine starts no run
+    for it, and B's end, ``active`` then ``idle`` with B's id, comes right after A's own
+    ``idle``, with no event between B's two: a client that waits on A sees A's end, and one
+    that waits on B sees B's."""
     async with _helper_queue_engine(monkeypatch) as queue:
         eng = queue.eng
         await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a"], None))
         await anyio.wait_all_tasks_blocked()
+        _helper_watched(eng, monkeypatch)
         emptied = serve_test_support.waiting_request(eng, ["p/gone"])
-        monkeypatch.setattr(eng, "_restart_pending", [emptied])
         queue.pipeline.stages.remove("p/gone")
-        # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
-        await eng._drop_removed_stages_from_queue()
+        await eng._handle_run_requested(emptied.request)
         queue.release.set()
         await anyio.wait_all_tasks_blocked()
         emitted = _helper_emitted(eng)
@@ -649,59 +648,26 @@ async def test_emptied_request_ends_after_the_run_in_progress(
     ], f"A is {run_a}, B is {run_b}; the engine emitted {emitted}"
 
 
-async def _helper_restart_emptied_by_a_reload(queue: _QueueEngine) -> None:
-    """Run R of ``p/a`` and ``p/gone`` is in progress, as one is that started while a deferred
-    reload imported the edited code. A restart S of ``p/gone`` cancels R, so R's request waits
-    apart to replay. Then the reload, once its import ends, removes ``p/gone``: that empties S,
-    and the reload starts no re-run (``Engine._drop_removed_stages_from_queue``). R still runs,
-    and nothing waits in the queue."""
-    eng = queue.eng
-    await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a", "p/gone"], None))
-    await anyio.wait_all_tasks_blocked()
-    await eng._handle_run_requested(_helper_rpc_request(eng, ["p/gone"], None))
-    queue.pipeline.stages.remove("p/gone")
-    # The drop the reload makes once its import ends (`Engine._reload_and_rerun`)
-    await eng._drop_removed_stages_from_queue()
-
-
-@pytest.mark.anyio
-async def test_cancelled_run_replays_at_its_end_when_a_reload_empties_its_restart(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """R's request waits apart to replay after a restart S cancelled R, and a reload removed
-    every stage of S, so nothing waits in the queue when R ends. R's request still replays at
-    R's end, with no further input: its stage that the pipeline still has runs at once under a
-    new id, whose ``active`` ends R."""
-    async with _helper_queue_engine(monkeypatch) as queue:
-        await _helper_restart_emptied_by_a_reload(queue)
-        queue.release.set()
-        await anyio.wait_all_tasks_blocked()
-        emitted = _helper_emitted(queue.eng)
-
-    assert [run.stages for run in queue.runs] == [["p/a", "p/gone"], ["p/a"]], (
-        f"R's request did not replay at R's end: the runs were {queue.runs}"
-    )
-    run_r, replay = (run.run_id for run in queue.runs)
-    assert replay not in (run_r, None), f"R ran under {run_r}, its replay under {replay}"
-    assert emitted == [
-        ("engine_state_changed", engine_types.EngineState.ACTIVE, run_r),
-        ("engine_state_changed", engine_types.EngineState.ACTIVE, replay),
-        ("engine_state_changed", engine_types.EngineState.IDLE, replay),
-    ], f"R is {run_r}, its replay {replay}; the engine emitted {emitted}"
-
-
 @pytest.mark.anyio
 async def test_explicit_cancel_drops_the_cancelled_run_when_a_reload_empties_its_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The same queue as in the test above, then an explicit ``cancel``: it drops R's request,
-    so nothing replays at R's end, and R's ``idle``, with R's id, ends R."""
+    """Run R of ``p/a`` and ``p/gone`` is in progress; a restart S of ``p/gone`` cancels it, so
+    R's request waits apart to replay, and a reload waits for R's end. An explicit ``cancel``
+    drops R's request. At R's end the deferred reload removes ``p/gone``, which empties S, and
+    starts no re-run: nothing replays, and R's ``idle``, with R's id, ends R."""
     async with _helper_queue_engine(monkeypatch) as queue:
-        await _helper_restart_emptied_by_a_reload(queue)
-        await queue.eng._handle_input_event(engine_types.CancelRequested(type="cancel_requested"))
+        eng = queue.eng
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/a", "p/gone"], None))
+        await anyio.wait_all_tasks_blocked()
+        await eng._handle_run_requested(_helper_rpc_request(eng, ["p/gone"], None))
+        reload = _ReloadThatEmptiesTheRestart(queue)
+        monkeypatch.setattr(eng, "_handle_code_or_config_changed", reload)
+        monkeypatch.setattr(eng, "_reload_pending", {"pipeline.py"})
+        await eng._handle_input_event(engine_types.CancelRequested(type="cancel_requested"))
         queue.release.set()
         await anyio.wait_all_tasks_blocked()
-        emitted = _helper_emitted(queue.eng)
+        emitted = _helper_emitted(eng)
 
     assert [run.stages for run in queue.runs] == [["p/a", "p/gone"]], (
         f"R's own stages replayed after an explicit cancel: the runs were {queue.runs}"
@@ -920,6 +886,22 @@ def _helper_hold_the_idle_condition(
     reached, release = anyio.Event(), anyio.Event()
     monkeypatch.setattr(eng, "_idle_condition", _HeldCondition(reached, release))
     return reached, release
+
+
+class _ReloadThatEmptiesTheRestart:
+    """A stand-in for ``Engine._handle_code_or_config_changed``: a deferred reload that removes
+    ``p/gone`` from the stand-in pipeline, drops it from the queued requests as the real reload
+    does once its import ends (``Engine._drop_removed_stages_from_queue``), and starts no
+    re-run."""
+
+    queue: _QueueEngine
+
+    def __init__(self, queue: _QueueEngine) -> None:
+        self.queue = queue
+
+    async def __call__(self, _event: engine_types.CodeOrConfigChanged) -> None:
+        self.queue.pipeline.stages.remove("p/gone")
+        await self.queue.eng._drop_removed_stages_from_queue()
 
 
 class _ReloadThatStartsNoRun:
