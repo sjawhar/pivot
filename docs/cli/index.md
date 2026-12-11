@@ -722,12 +722,19 @@ counts separately.
 Checkout finishes independent targets even when a target differs from its recorded content or
 its directory listing cannot be looked up. It prints the complete restore summary, names each
 failed target and its error, and exits 1. A listing lookup failure is not a cache miss: checkout
-does not suggest pulling remote data for it. If a failed listing leaves a `.pvt` file's
-membership undecided, both the directory and that sidecar are reported as failed; neither is
-restored. A mapped stage whose producer is current but whose producer's listing cannot be
-looked up stays unexpanded and is reported as not restored; other mapped stages can still expand
-and restore. When that producer's output is absent instead, the producer is not current, its
-mapped stages wait for it as usual, and its output is reported as failed.
+does not suggest pulling remote data for it. If a failed listing leaves a selected `.pvt`
+file's membership undecided, that sidecar is reported as failed, not as an unknown target,
+and remains unchanged. Without explicit targets, both the directory and its undecided
+sidecars are reported as failed; neither is restored. A mapped stage whose producer is current
+but whose producer's listing cannot be looked up stays unexpanded and is reported as not
+restored; other mapped stages can still expand and restore. When that producer's output is
+absent instead, the producer is not current, its mapped stages wait for it as usual, and its
+output is reported as failed.
+
+With explicit targets, listing failures affect only selected paths and stage outputs, sources
+of selected mapped stages, and undecided sidecars inside selected targets. Healthy selected
+targets still restore. Unselected listing failures produce no failure report and do not change
+the exit status. Selecting only a failed mapped stage does not restore unrelated targets.
 
 Missing ordinary tracked files and stage outputs keep the `pivot pull` hint. Missing imports
 instead show `pivot update -- <sidecar>`, using the project-relative, shell-quoted `.pvt` path,

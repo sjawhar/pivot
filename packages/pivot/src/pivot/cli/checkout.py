@@ -270,8 +270,8 @@ def _restore_targets(
     any other path as a tracked path's own restore. In-place directory restores validate their
     listing before the metadata walk, so an escaping member keeps its path-traversal error.
 
-    ``failed`` names the files whose listing lookup failed. The control-path refusal refuses the
-    whole command, so it covers them too; they get no target, so no later preflight or restore.
+    ``failed`` also includes selected undecided sidecars with no expected content. The control-path
+    refusal covers them too; they get no target, so no later preflight or restore.
     """
     if behavior is CheckoutBehavior.SKIP_EXISTING:
         for value, expected in files.items():
@@ -303,9 +303,11 @@ def _restore_targets(
         if expected.read_members is not None:
             target["read_restored_members"] = expected.read_members
         targets[path] = target
-    refusal = ownership.control_path_refusal(
-        project.get_project_root(), (target["replacement"] for target in targets.values())
+    replacements = [target["replacement"] for target in targets.values()]
+    replacements.extend(
+        ownership.tracked_restore(pathlib.Path(path)) for path in failed if path not in targets
     )
+    refusal = ownership.control_path_refusal(project.get_project_root(), replacements)
     if refusal is not None:
         raise click.ClickException(display.text_of(refusal))
     return {path: target for path, target in targets.items() if path not in failed}
@@ -575,11 +577,11 @@ def _all_stages_in_context() -> dict[str, registry.RegistryStageInfo]:
     return {} if pipeline is None else cli_helpers.get_all_stages()
 
 
-def _dedupe_targets(targets: tuple[str, ...]) -> list[str]:
+def _dedupe_targets(targets: tuple[str, ...], failed: Collection[pathlib.Path] = ()) -> list[str]:
     """Deduplicate targets: stage outputs by resolved identity, files by normalized path.
 
-    Handles both data paths (data.txt) and .pvt paths (data.txt.pvt) resolving
-    to the same file.
+    Handles both data paths (data.txt) and .pvt paths (data.txt.pvt) resolving to the same file,
+    except an undecided sidecar in ``failed``, which remains its own failed target.
     """
     all_stages = _all_stages_in_context()
     seen = set[str]()
@@ -587,7 +589,7 @@ def _dedupe_targets(targets: tuple[str, ...]) -> list[str]:
     for target in targets:
         # Convert .pvt to data path
         target_path = pathlib.Path(target)
-        if target_path.suffix == ".pvt":
+        if target_path.suffix == ".pvt" and project.normalize_path(target_path) not in failed:
             target = str(track.get_data_path(target_path))
 
         resolved = cli_targets.resolve_cli_target(target, all_stages)
@@ -607,7 +609,8 @@ def _validate_and_build_files(
     stage_outputs: dict[str, Expected],
     cache_dir: pathlib.Path,
     import_sidecars: Mapping[str, pathlib.Path] | None = None,
-) -> tuple[dict[str, Expected], dict[str, str | None]]:
+    listing_errors: Mapping[pathlib.Path, OSError] | None = None,
+) -> tuple[dict[str, Expected], dict[str, str | None], set[str]]:
     """Validate targets and build the files dict for checkout, with the stage output restores
     among them (path -> the stage, when the target named it).
 
@@ -615,13 +618,16 @@ def _validate_and_build_files(
     is. A path target restores the tracked path's own content when the path is tracked, and the
     stage output otherwise.
 
-    Targets should already have .pvt suffixes converted by _dedupe_targets().
+    Targets should already have .pvt suffixes converted by _dedupe_targets(), except sidecars
+    whose listing lookup failed. Those remain known failed targets, returned separately for
+    control-path validation, never preflight or restore.
 
     Raises:
         click.ClickException: For path traversal or unknown targets.
     """
     files = dict[str, Expected]()
     stage_output_paths = dict[str, str | None]()
+    failed = set[str]()
     all_stages = _all_stages_in_context()
 
     for target in targets:
@@ -668,13 +674,17 @@ def _validate_and_build_files(
             stage_output_paths.setdefault(abs_path_str, None)
             continue
 
+        if listing_errors is not None and pathlib.Path(abs_path_str) in listing_errors:
+            failed.add(abs_path_str)
+            continue
+
         # Unknown target
         raise click.ClickException(
             f"'{target}' is not a tracked file or stage output. "
             + "Use 'pivot list' to see stages or 'pivot track' to track files."
         )
 
-    return files, stage_output_paths
+    return files, stage_output_paths, failed
 
 
 async def _checkout_main_async(
@@ -691,6 +701,8 @@ async def _checkout_main_async(
     unreadable: list[tuple[pathlib.Path, str]] | None = None,
     listing_errors: dict[pathlib.Path, OSError] | None = None,
     import_sidecars: Mapping[str, pathlib.Path] | None = None,
+    *,
+    explicit_targets: bool = False,
 ) -> list[RestoreOutcome]:
     """Main async checkout logic: what restoring each tracked file and stage output did.
 
@@ -702,23 +714,44 @@ async def _checkout_main_async(
     Every other expected failure fails its target alone, and the restores of both groups finish:
     a target that differs from its record, and a target whose directory listing lookup raised an
     ``OSError``. ``listing_errors`` holds the lookups that failed before this call, by path
-    (discovery's and the expansion's), and receives the ones that fail here; each is returned as
-    a ``failed`` outcome and none of them reaches an ownership preflight or a restore. The
-    control-path refusal, which refuses the whole command, still covers them. ``import_sidecars``
-    maps an import's restored path to the ``.pvt`` it was parsed from.
+    (discovery's and the expansion's). Only selected failures become outcomes; undecided sidecars
+    inside a selected target are selected too. Failed targets reach no ownership preflight or
+    restore, but the whole-command control-path refusal still covers them. ``explicit_targets``
+    keeps an empty selection after mapped expansion distinct from an untargeted checkout.
+    ``import_sidecars`` maps an import's restored path to the ``.pvt`` it was parsed from.
 
     ``output_state_dirs`` maps each stage output's path to its stage's state directory.
     """
     errors = listing_errors if listing_errors is not None else {}
     claims = _stage_claims_readers(stage_outputs, cache_dir)
     sidecars = import_sidecars if import_sidecars is not None else dict[str, pathlib.Path]()
-    if targets:
-        files, stage_output_paths = _validate_and_build_files(
-            _dedupe_targets(targets), tracked_files, stage_outputs, cache_dir, sidecars
+    select_all = not targets and not explicit_targets
+    if not select_all:
+        files, stage_output_paths, selected_failed = _validate_and_build_files(
+            _dedupe_targets(targets, errors),
+            tracked_files,
+            stage_outputs,
+            cache_dir,
+            sidecars,
+            errors,
         )
+        selected_paths = {pathlib.Path(value) for value in files.keys() | selected_failed}
+        errors = {
+            path: error
+            for path, error in errors.items()
+            if any(path.is_relative_to(selected) for selected in selected_paths)
+        }
         await _record_listing_lookup_errors(files, behavior, errors)
         groups = [
-            _restore_group(files, stage_output_paths, claims, behavior, errors, output_state_dirs)
+            _restore_group(
+                files,
+                stage_output_paths,
+                claims,
+                behavior,
+                errors,
+                output_state_dirs,
+                failed=selected_failed,
+            )
         ]
     else:
         tracked_expected = {
@@ -741,7 +774,7 @@ async def _checkout_main_async(
         ]
     if behavior is CheckoutBehavior.FORCE:
         _refuse(target for group in groups for target in group.targets.values())
-    if not targets and unreadable:
+    if select_all and unreadable:
         track.refuse_unreadable_pvt_files(
             unreadable, tracked_files, cache_dir, listing_errors=errors
         )
@@ -841,11 +874,13 @@ def _restore_group(
     behavior: CheckoutBehavior,
     errors: Mapping[pathlib.Path, OSError],
     hash_state_dirs: Mapping[str, pathlib.Path] | None,
+    *,
+    failed: Collection[str] = (),
 ) -> _RestoreGroup:
     """The targets of ``files`` whose listing lookup has not failed (``errors``), and what each
     replaces. A failed target fails alone and reaches no ownership preflight or restore; the
     control-path refusal still covers it (``_restore_targets``)."""
-    failed = {value for value in files if pathlib.Path(value) in errors}
+    failed = set(failed) | {value for value in files if pathlib.Path(value) in errors}
     return _RestoreGroup(
         {value: expected for value, expected in files.items() if value not in failed},
         _restore_targets(files, stage_output_paths, claims, behavior, failed=failed),
@@ -962,6 +997,7 @@ def checkout(
     quiet = cli_ctx["quiet"]
 
     project_root = project.get_project_root()
+    explicit_targets = bool(targets)
     cache_dir = config.get_cache_dir() / "files"
 
     # Determine checkout modes - CLI flag overrides config (single mode, no fallback, except
@@ -1020,12 +1056,20 @@ def checkout(
         result, _ = cli_helpers.expand_mapped_stages(
             restorable=restorable, listing_errors=source_errors
         )
+        named = cli_helpers.mapped_target_names(list(targets), result)
+        source_paths = dict[types.ArtifactIdentity, pathlib.Path]()
+        failed_mapped = {
+            name
+            for name in result["not_expanded"]
+            if pipeline.get_template(name)["source"] in source_errors
+        }
         if source_errors:
             store = cli_helpers.require_workspace_store()
             for identity, error in source_errors.items():
                 producer = cli_helpers.get_stage(identity.producer)
                 ref = next(out for out in producer["outs"] if out.identity == identity)
-                listing_errors[store.resolve_display_path(ref)] = error
+                source_paths[identity] = store.resolve_display_path(ref)
+                listing_errors[source_paths[identity]] = error
             unexpanded = [
                 RestoreOutcome(
                     "failed",
@@ -1033,9 +1077,18 @@ def checkout(
                     error=display.compose("Stage '{name}' not restored: {why}", name=name, why=why),
                 )
                 for name, why in result["not_expanded"].items()
-                if pipeline.get_template(name)["source"] in source_errors
+                if name in failed_mapped and (not explicit_targets or name in named)
             ]
-        targets = cli_helpers.require_expanded_targets(targets, result)
+        targets = cli_helpers.require_expanded_targets(
+            tuple(name for name in named if name not in failed_mapped), result
+        )
+        if explicit_targets:
+            # Keep each failed selected source in the normal selection and control-path checks.
+            targets += tuple(
+                str(source_paths[pipeline.get_template(name)["source"]])
+                for name in dict.fromkeys(named)
+                if name in failed_mapped
+            )
         stage_outputs, output_state_dirs = _get_stage_output_info(cache_dir)
 
     state_dir = config.locate_state_dir()
@@ -1063,6 +1116,7 @@ def checkout(
                     unreadable=unreadable,
                     listing_errors=listing_errors,
                     import_sidecars=import_sidecars,
+                    explicit_targets=explicit_targets,
                 )
             )
     finally:
