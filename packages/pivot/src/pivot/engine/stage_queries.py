@@ -9,8 +9,9 @@ failure of the run that could not expand it, the run's targets that left it out,
 a run must find current. The engine keeps what its running or latest run read and failed
 (``Engine.expansion_keys``, ``Engine.expansion_failure``).
 
-``explain`` walks the same predictions as status in a worker thread. Expanded templates summarize
-their instances; refusal and expansion summaries carry no invented stage decision.
+``explain`` walks the same predictions as status in a worker thread, while run starts and
+expansions wait (``Engine.reading_registry``). Expanded templates summarize their instances;
+refusal and expansion summaries carry no invented stage decision.
 """
 
 from __future__ import annotations
@@ -91,9 +92,10 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
         producer = pipeline.get_template(template)["source"].producer
         if producer not in pipeline.list_stages():
             return explanation
-        predictions = await anyio.to_thread.run_sync(
-            functools.partial(_walk_explanations, pipeline, [producer])
-        )
+        async with engine.reading_registry():
+            predictions = await anyio.to_thread.run_sync(
+                functools.partial(_walk_explanations, pipeline, [producer])
+            )
         upstream = next(exp for exp in predictions if exp["stage_name"] == producer)
         assert "outcome" in upstream, "the prediction walk decided the producer"
         if upstream["outcome"] in ("run", "waits", "cannot_run"):
@@ -105,9 +107,10 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
             explanation["run_key"] = None
             explanation["waits_on"] = [producer]
         return explanation
-    predictions = await anyio.to_thread.run_sync(
-        functools.partial(_walk_explanations, pipeline, stages)
-    )
+    async with engine.reading_registry():
+        predictions = await anyio.to_thread.run_sync(
+            functools.partial(_walk_explanations, pipeline, stages)
+        )
     wanted = set(stages)
     explanations = [exp for exp in predictions if exp["stage_name"] in wanted]
     if stages == [stage]:
