@@ -250,9 +250,16 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   keyword-only default, or a closure variable, goes with its own reduction: the pickler's dispatch
   table entry for the type, else the object's `__reduce_ex__`, else its `__reduce__` where the
   `__reduce_ex__` lookup raises `AttributeError`. A present value of `None` is called, not treated
-  as absent; any other lookup error propagates. Pivot checks the reduction itself as the C pickler
-  does, without pickling its parts or consuming its listitems or dictitems iterators. For a module
-  sent whole, Pivot takes the reads of each of its
+  as absent; any other lookup error propagates. Pivot then makes every check the C pickler makes
+  of that reduction (`core._prepared_reduction`), without pickling its parts or consuming its
+  listitems or dictitems iterators: its shape (a string, or a tuple of 2 to 6 items whose first
+  is callable, whose second is a tuple, whose fourth and fifth are iterators or None and whose
+  sixth is callable or None), and the checks that read metadata, each read once: for a string,
+  the module the object's `__module__` names and the global there, which must be the object
+  itself, with the extension code and the name encoding of the pickle's protocol; for a tuple,
+  the constructor's `__name__`, and the object's `__class__` for `copyreg.__newobj__`. So an
+  object whose own code answers those reads goes as pickle sends it. For a module sent whole,
+  Pivot takes the reads of each of its
   functions, and of each plain, static and class method and property accessor of its classes,
   before any of its attributes, so the order of the module's definitions does not change the
   outcome. For a class sent by value, also one sent without its module, Pivot takes the reads of
@@ -260,10 +267,10 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   itself before any entry of its dictionary, which cloudpickle sends in the order of the entries'
   names, so a lock that sorts before the static method whose default it is, as `LOCK` does
   before `use`, is refused too; a library's function that the class holds goes by reference, and
-  what it captures is not read. Where that reduction and its checks succeed, the object goes
-  unchanged as the reduction says, with no second call to its reducer: a `functools.cache` wrapper
-  of a project module's function goes by its name (the second limit above). Where either fails, the
-  stage fails before anything of it runs, with one
+  what it captures is not read. Where that reduction and its checks succeed, the object loads as
+  the reduction says (the form it goes in is below), with no second call to its reducer: a
+  `functools.cache` wrapper of a project module's function goes by its name (the second limit
+  above). Where either fails, the stage fails before anything of it runs, with one
   error, `exceptions.UnsendableValueError`, that names the binding through which the stage
   reaches the object (where it finds none, it says that a value the stage reads holds the
   object), the object's own type, the module and qualified name it advertises, if any, and the
@@ -279,14 +286,31 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   loky gives as `Could not pickle the task to send it to the workers.`
 
 The pickle can reach an unsendable value before a helper whose code reads it directly. If the
-value's own reduction or its checks fail before a direct read is known, Pivot retains that exact
-object and error. Only then, when the dump is certain to fail, it substitutes a placeholder and
-continues the same serialization to collect later function bindings. The subclass probe shares
-those bindings. Later failures cannot replace the first one, and that object's reducer is never
-called again, including through the probe. If traversal finishes and a function sent by value
-reads that object directly, Pivot raises the named refusal, caused by the retained error. If
-traversal cannot finish, or finds no such read, Pivot raises that first error unchanged. It never
-starts a second serialization for diagnosis: neither successful nor failed reducers are replayed.
+value's own reduction or one of its checks fails before a direct read is known, Pivot retains
+that exact object and error. Only then, when the dump is certain to fail, it substitutes a
+placeholder and continues the same serialization to collect later function bindings. The
+subclass probe shares those bindings. Later failures cannot replace the first one, and that
+object's reducer is never called again, including through the probe. If traversal finishes and
+a function sent by value reads that object directly, Pivot raises the named refusal, caused by
+the retained error. If traversal cannot finish, or finds no such read, Pivot raises that first
+error unchanged. A failure while pickle saves what a reduction holds (a part, an items iterator,
+the state) belongs to that part, never to the object whose reduction holds it, and keeps its own
+error. Pivot never starts a second serialization for diagnosis: neither successful nor failed
+reducers are replayed.
+
+Once a reduction and its checks succeed, Pivot gives the C pickler a form of it that needs none
+of those reads again: a private loader of `core` with the reduction's own parts, items
+iterators, state and state setter, which pickle saves as it saves them from the reduction, in
+the same order. In the worker, each loader builds the object with pickle's own C unpickler,
+which runs one fixed program of `core` over the parts the load has made already
+(`core._TrustedLoad`): REDUCE for a call, NEWOBJ for `copyreg.__newobj__`, NEWOBJ_EX for
+`copyreg.__newobj_ex__` from protocol 4, STACK_GLOBAL for a global under the pickle's protocol,
+and `copyreg`'s registry for an extension code. So the object loads as from pickle's own
+pickle: a `tuple` subclass of arguments is passed as it is, never iterated, and a class is
+built through its own allocator, with no read of `__new__` through its metaclass. Only Pivot
+loads these pickles, in a worker or in a stage's pool's child; the stage's arguments, the
+worker's entry (`core.execute_stage_as_job`), `core.StageCall` and the engine's events are
+unchanged.
 
 For `W = wlib.runtime()`, a wrapper of `wlib.plain_square` that a library `wlib` makes at run
 time, which a stage reads as a global, the stage fails with:

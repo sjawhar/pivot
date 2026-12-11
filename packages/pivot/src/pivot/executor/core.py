@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import _compat_pickle
 import abc
 import atexit
 import builtins
 import collections
 import contextlib
+import copyreg
 import functools
 import importlib
 import io
@@ -12,6 +14,7 @@ import logging
 import multiprocessing as mp
 import multiprocessing.reduction
 import multiprocessing.resource_tracker
+import operator
 import os
 import pathlib
 import pickle
@@ -390,13 +393,16 @@ class Pickler(cloudpickle.Pickler):
     ``ModuleType`` as cloudpickle does, and any other object by reference where its module holds
     it under the qualified name it advertises as the same object, else with its own reduction:
     the dispatch table's entry, else ``__reduce_ex__``, else ``__reduce__`` where the former is
-    absent. It checks the reduce value without pickling its parts or consuming its iterators.
-    ``exceptions.UnsendableValueError`` refuses an object that advertises such a name, or that
-    code sent by value reads directly (``_refuses_unsendable_reads``), whose reduction fails,
-    naming its binding (``_Bindings``). A failure not yet read directly is retained while that
-    same, already-failed serialization continues with placeholders to find later direct reads.
-    At dump exit that exact object's error is raised, contextual only if traversal completed and
-    found a direct read. Neither a successful nor a failed pickle is replayed for diagnosis."""
+    absent. It runs every check the C pickler makes of that reduction, and every read of the
+    object's or the constructor's metadata those checks make, once (``_prepared_reduction``),
+    then hands the C pickler a form that loads as pickle loads the reduction and needs no such
+    read again. ``exceptions.UnsendableValueError`` refuses an object that advertises such a
+    name, or that code sent by value reads directly (``_refuses_unsendable_reads``), whose
+    reduction or its checks fail, naming its binding (``_Bindings``). A failure not yet read
+    directly is retained while that same, already-failed serialization continues with
+    placeholders to find later direct reads. At dump exit that exact object's error is raised,
+    contextual only if traversal completed and found a direct read. Neither a successful nor a
+    failed pickle is replayed for diagnosis."""
 
     # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
     # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
@@ -425,8 +431,10 @@ class Pickler(cloudpickle.Pickler):
     def dump(self, obj: object) -> None:
         """Record one refusal, finishing an already-failed dump to discover later direct reads.
 
-        Only an own-reduction failure can start continuation with placeholders. If traversal
-        cannot finish, retain the first error unchanged. Never start another serialization.
+        Only a failure of an object's own reduction or of its checks can start continuation with
+        placeholders. A failure while pickle saves what a reduction holds keeps its own error. If
+        traversal cannot finish, retain the first error unchanged. Never start another
+        serialization.
         """
         receiver: StageCall | None = None
         if type(obj) is loky.process_executor._CallItem and type(obj.fn) is StageCall:  # pyright: ignore[reportPrivateUsage] - loky's feeder keeps the submitted callable here
@@ -598,11 +606,11 @@ class _Bindings:
     the class's qualified name (``add_namespace``, ``add_module``, ``add_class``). An object's
     first binding stays its own. Where ``reads`` is set, the values that a function's code reads
     directly are kept apart too (``read_directly``): the refusal reaches them whatever their type.
-    ``_reduce_other_object`` retains the first own-reduction failure not yet read directly
-    (``failure``) and continues that same, already-failed dump with placeholders, so later
-    functions and their direct reads are reached, including through the shared subclass probe.
-    Each object is kept by its id beside the object, so no lookup runs its ``__eq__`` or
-    ``__hash__``."""
+    ``_reduce_other_object`` retains the first failure of an object's own reduction or of its
+    checks that is not yet read directly (``failure``) and continues that same, already-failed
+    dump with placeholders, so later functions and their direct reads are reached, including
+    through the shared subclass probe. Each object is kept by its id beside the object, so no
+    lookup runs its ``__eq__`` or ``__hash__``."""
 
     def __init__(self, reads: bool) -> None:
         self._names = dict[int, _Binding]()
@@ -851,64 +859,256 @@ def _load_reference(module_name: str, qualname: str) -> object:
     return found
 
 
-_NO_REDUCER: Final = object()
+# An attribute or an entry that is absent, told apart from a present None.
+_ABSENT: Final = object()
 
 
 def _own_reduction(pickler: cloudpickle.Pickler, obj: object) -> object:
     """Run pickle's own lookup once: dispatch table, __reduce_ex__, then absent-only __reduce__."""
-    reducer = pickler.dispatch_table.get(type(obj), _NO_REDUCER)
-    if reducer is not _NO_REDUCER:
+    reducer = pickler.dispatch_table.get(type(obj), _ABSENT)
+    if reducer is not _ABSENT:
         return cast("typing.Callable[[object], object]", reducer)(obj)
-    method: object = getattr(obj, "__reduce_ex__", _NO_REDUCER)
-    if method is not _NO_REDUCER:
+    method: object = getattr(obj, "__reduce_ex__", _ABSENT)
+    if method is not _ABSENT:
         return cast("typing.Callable[[int], object]", method)(pickler.proto)
-    method = getattr(obj, "__reduce__", _NO_REDUCER)
-    if method is not _NO_REDUCER:
+    method = getattr(obj, "__reduce__", _ABSENT)
+    if method is not _ABSENT:
         return cast("typing.Callable[[], object]", method)()
-    raise pickle.PicklingError(f"cannot pickle {type(obj).__qualname__!r} object")
+    raise pickle.PicklingError(f"can't pickle '{_type_name(type(obj))}' object: {obj!r}")
 
 
-@final
-class _ReductionCheck(pickle.Pickler):
-    """Run the C pickler's checks of one reduce value, persisting every part instead of saving it."""
-
-    def __init__(self, protocol: int, obj: object, reduced: object) -> None:
-        super().__init__(_Discarded(), protocol=protocol)
-        self._obj = obj
-        self._reduced = reduced
-
-    @override
-    def persistent_id(self, obj: object) -> int | None:
-        return None if obj is self._obj else 0
-
-    @override
-    def reducer_override(  # pyright: ignore[reportIncompatibleMethodOverride] - bound hook
-        self, obj: object
-    ) -> object:
-        return self._reduced if obj is self._obj else NotImplemented
-
-
-def _check_reduction(protocol: int, obj: object, reduced: object) -> None:
-    """Check the reduction itself, never its parts, without consuming either items iterator."""
+def _check_reduction(reduced: object) -> str | tuple[object, ...]:
+    """Refuse ``reduced``, an object's own reduce value, with the C pickler's message where the C
+    pickler refuses its shape: neither a ``str`` nor a ``tuple``, a tuple of fewer than 2 or more
+    than 6 items, a first item not callable, a second not a ``tuple``, a fourth or fifth neither
+    None nor an iterator, or a sixth neither None nor callable. It runs no code of the object, of
+    a ``tuple`` subclass (``_TUPLE_ITEMS``) or of an item's type, and advances neither items
+    iterator. Return the string or native tuple for ``_prepared_reduction``'s metadata checks."""
     if _of_type(reduced, str):
-        _ReductionCheck(protocol, obj, reduced).dump(obj)
-        return
+        return reduced
     if not _of_type(reduced, tuple):
         # NotImplemented returned from reducer_override would run the object's reduce again.
         raise pickle.PicklingError("__reduce__ must return a string or tuple")
-    checked = list(_TUPLE_ITEMS(cast("tuple[object, ...]", reduced)))
+    items = tuple(_TUPLE_ITEMS(cast("tuple[object, ...]", reduced)))
+    if not 2 <= len(items) <= 6:
+        raise pickle.PicklingError("tuple returned by __reduce__ must contain 2 through 6 elements")
+    if not callable(items[0]):
+        raise pickle.PicklingError(
+            "first item of the tuple returned by __reduce__ must be callable"
+        )
+    if not _of_type(items[1], tuple):
+        raise pickle.PicklingError(
+            "second item of the tuple returned by __reduce__ must be a tuple"
+        )
     for index, position in ((3, "fourth"), (4, "fifth")):
-        if len(checked) <= index or checked[index] is None:
+        if len(items) <= index or items[index] is None:
             continue
-        items = checked[index]
+        kind = type(items[index])
         # PyIter_Check reads tp_iternext, not __iter__, and accepts an inherited __next__ too.
-        if not any("__next__" in _CLASS_DICT(base) for base in _CLASS_MRO(type(items))):
+        if not any("__next__" in _CLASS_DICT(base) for base in _CLASS_MRO(kind)):
             raise pickle.PicklingError(
                 f"{position} element of the tuple returned by __reduce__ must be an iterator, "
-                + f"not {type(items).__name__}"
+                + f"not {_type_name(kind)}"
             )
-        checked[index] = None
-    _ReductionCheck(protocol, obj, tuple(checked)).dump(obj)
+    if len(items) == 6 and items[5] is not None and not callable(items[5]):
+        raise pickle.PicklingError(
+            "sixth element of the tuple returned by __reduce__ must be a function, "
+            + f"not {_type_name(type(items[5]))}"
+        )
+    return items
+
+
+def _prepared_reduction(protocol: int, obj: object, reduced: object) -> tuple[object, ...]:
+    """``reduced``, ``obj``'s own reduce value at ``protocol``, checked as the C pickler checks it
+    (``_check_reduction``), its header resolved as the C pickler resolves it, and given back in a
+    form the C pickler then writes without reading any metadata of ``obj`` or of what ``reduced``
+    names, so each read that code of either can answer runs once, here.
+
+    The header is what the C pickler reads before it saves what ``reduced`` holds: the global a
+    string names (``_prepared_global``), and for a tuple, at protocol 2 and later, its callable's
+    ``__name__``, which makes ``copyreg.__newobj__`` (``_prepared_new``) and
+    ``copyreg.__newobj_ex__`` (``_prepared_new_ex``) reductions pickle's own NEWOBJ and NEWOBJ_EX.
+    Any other tuple goes as a call of its callable with its arguments (``_load_called``). Each form
+    names only a loader of this module and passes the reduction's own parts, items iterators,
+    state and state setter unchanged, so pickle saves them as it saves them from ``reduced``, in
+    the same order. A failure raises the C pickler's error; the caller decides whether it refuses
+    ``obj`` (``_reduce_other_object``)."""
+    # cloudpickle keeps an explicit negative protocol in ``proto``; its C base selects the highest.
+    if protocol < 0:
+        protocol = pickle.HIGHEST_PROTOCOL
+    checked = _check_reduction(reduced)
+    if _of_type(checked, str):
+        return _prepared_global(protocol, obj, checked)
+    items = checked
+    func, arguments, rest = items[0], cast("tuple[object, ...]", items[1]), items[2:]
+    kind = None
+    if protocol >= 2:
+        name: object = getattr(func, "__name__", None)
+        kind = str.__str__(name) if _of_type(name, str) else None
+    if kind == "__newobj_ex__":
+        return (*_prepared_new_ex(protocol, arguments), *rest)
+    if kind == "__newobj__":
+        return (*_prepared_new(obj, arguments), *rest)
+    return (_load_called, (func, arguments), *rest)
+
+
+def _prepared_new(obj: object, arguments: tuple[object, ...]) -> tuple[object, ...]:
+    """The C pickler's checks of a ``copyreg.__newobj__`` reduction of ``obj`` with
+    ``arguments``, the class and then its own arguments: a class first, which is ``obj``'s
+    ``__class__``, read once (its type where the read finds none); then the form that loads as
+    pickle's NEWOBJ builds the object (``_load_new``)."""
+    parts = tuple(_TUPLE_ITEMS(arguments))
+    if not parts:
+        raise pickle.PicklingError("__newobj__ arglist is empty")
+    cls = parts[0]
+    if not _of_type(cls, type):
+        raise pickle.PicklingError("args[0] from __newobj__ args is not a type")
+    reported: object = getattr(obj, "__class__", _ABSENT)
+    if (type(obj) if reported is _ABSENT else reported) is not cls:
+        raise pickle.PicklingError("args[0] from __newobj__ args has the wrong class")
+    return _load_new, (cls, parts[1:])
+
+
+def _prepared_new_ex(protocol: int, arguments: tuple[object, ...]) -> tuple[object, ...]:
+    """The C pickler's checks of a ``copyreg.__newobj_ex__`` reduction with ``arguments``: a class,
+    a ``tuple`` and a ``dict``; then, from protocol 4, the form that loads as pickle's NEWOBJ_EX
+    builds the object (``_load_new_ex``), and before it, as the C pickler sends it there, a call of
+    a ``functools.partial`` of the class's ``__new__``, read once, here."""
+    parts = tuple(_TUPLE_ITEMS(arguments))
+    if len(parts) != 3:
+        raise pickle.PicklingError(
+            f"length of the NEWOBJ_EX argument tuple must be exactly 3, not {len(parts)}"
+        )
+    cls, args, kwargs = parts
+    if not _of_type(cls, type):
+        raise pickle.PicklingError(
+            "first item from NEWOBJ_EX argument tuple must be a class, "
+            + f"not {_type_name(type(cls))}"
+        )
+    if not _of_type(args, tuple):
+        raise pickle.PicklingError(
+            "second item from NEWOBJ_EX argument tuple must be a tuple, "
+            + f"not {_type_name(type(args))}"
+        )
+    if not _of_type(kwargs, dict):
+        raise pickle.PicklingError(
+            "third item from NEWOBJ_EX argument tuple must be a dict, "
+            + f"not {_type_name(type(kwargs))}"
+        )
+    native_args = cast("tuple[object, ...]", args)
+    keywords = cast("dict[str, object]", kwargs)
+    if protocol >= 4:
+        return _load_new_ex, (cls, native_args, keywords)
+    made = functools.partial(cls.__new__, cls, *_TUPLE_ITEMS(native_args), **keywords)
+    return _load_called, (made, ())
+
+
+def _prepared_global(protocol: int, obj: object, name: str) -> tuple[object, ...]:
+    """The C pickler's resolution of ``name``, the global ``obj`` reduces to, at ``protocol``, and
+    the form that loads it as pickle loads the global the C pickler writes for it.
+
+    The C pickler's ``save_global``: the dotted ``name`` with no ``<locals>`` part, the module
+    ``obj``'s ``__module__`` names, read once, or else the first in ``sys.modules`` that holds
+    ``obj`` there (``_module_named``), imported with ``__import__``, which holds ``obj`` itself at
+    ``name``. From protocol 2, ``copyreg``'s extension code for the global, where it registers one
+    (``_load_extension``). Else the module and the name, the last part only where the module
+    itself holds ``obj`` (``_load_global``); before protocol 4, the first part and then the
+    attributes, with protocol 2's names of Python 2 and the encoding each protocol takes, which
+    fails for a name it cannot encode."""
+    path = str.split(name, ".")
+    if "<locals>" in path:
+        raise AttributeError(f"Can't get local object {name!r}")
+    module_name = _module_named(obj, path)
+    # What ``__module__`` gives, whatever it is: an import of anything but a ``str`` fails.
+    imported = cast("str", module_name)
+    try:
+        __import__(imported, globals(), globals(), ["__doc__"], 0)
+        module: object = sys.modules[imported]
+    except Exception:  # noqa: BLE001 - the C pickler reports any failed import alike
+        module = _ABSENT
+    if module is _ABSENT:
+        raise pickle.PicklingError(f"Can't pickle {obj!r}: import of module {module_name!r} failed")
+    try:
+        found, parent = _attribute_at(module, path)
+    except Exception:  # noqa: BLE001 - the C pickler reports any failed lookup alike
+        found, parent = _ABSENT, None
+    if found is _ABSENT:
+        raise pickle.PicklingError(
+            f"Can't pickle {obj!r}: attribute lookup {name!s} on {module_name!s} failed"
+        )
+    if found is not obj:
+        raise pickle.PicklingError(
+            f"Can't pickle {obj!r}: it's not the same object as {module_name!s}.{name!s}"
+        )
+    if protocol >= 2:
+        code: object = _EXTENSION_REGISTRY.get((module_name, name), _ABSENT)
+        if code is not _ABSENT:
+            number = operator.index(cast("typing.SupportsIndex", code))
+            if not 0 < number <= 0x7FFFFFFF:
+                raise RuntimeError(f"extension code {number} is out of range")
+            return _load_extension, (protocol, number)
+    attributes: tuple[str, ...] = ()
+    if parent is module:
+        name = path[-1]
+    elif protocol < 4:
+        name, attributes = path[0], tuple(path[1:])
+    if protocol >= 4:
+        return _load_global, (protocol, module_name, name, attributes)
+    return _load_global, (protocol, *_global_names(protocol, module_name, name), attributes)
+
+
+def _module_named(obj: object, path: list[str]) -> object:
+    """The module the C pickler takes ``obj``, a global at the dotted ``path``, from: its
+    ``__module__``, read once, where that is not None; else the name of the first module in
+    ``sys.modules`` but ``__main__`` that holds ``obj`` itself at ``path`` (``_attribute_at``);
+    else ``__main__``. A read that raises other than ``AttributeError`` propagates."""
+    named: object = getattr(obj, "__module__", None)
+    if named is not None:
+        return named
+    for module_name, module in tuple(_DICT_ITEMS(sys.modules)):
+        if module is None or (
+            _of_type(module_name, str) and str.__str__(module_name) == "__main__"
+        ):
+            continue
+        if _attribute_at(module, path)[0] is obj:
+            return module_name
+    return "__main__"
+
+
+def _attribute_at(obj: object, path: Sequence[str]) -> tuple[object, object]:
+    """What ``obj`` holds at the dotted ``path``, each part read with ``getattr``, and what holds
+    it, as the C pickler reads a global: ``_ABSENT`` where a read raises ``AttributeError``; any
+    other error propagates."""
+    parent: object = None
+    for part in path:
+        parent = obj
+        obj = getattr(parent, part, _ABSENT)
+        if obj is _ABSENT:
+            break
+    return obj, parent
+
+
+def _global_names(protocol: int, module_name: object, name: str) -> tuple[str, str]:
+    """The module and the global name the C pickler writes before protocol 4: the names Python 2
+    gave them where protocol 2 or earlier maps them (``_compat_pickle``), each in the encoding the
+    protocol takes, UTF-8 at protocol 3 and ASCII before it, as an exact ``str``; a name it cannot
+    encode fails as the C pickler fails it."""
+    module_text = str.__str__(cast("str", module_name))
+    if protocol < 3:
+        mapped = _compat_pickle.REVERSE_NAME_MAPPING.get((module_text, name))
+        if mapped is not None:
+            module_text, name = mapped
+        else:
+            module_text = _compat_pickle.REVERSE_IMPORT_MAPPING.get(module_text, module_text)
+    encoding = "utf-8" if protocol == 3 else "ascii"
+    for text, what in ((module_text, "module"), (name, "global")):
+        try:
+            _ = str.encode(text, encoding)
+        except UnicodeEncodeError:
+            raise pickle.PicklingError(
+                f"can't pickle {what} identifier '{text}' using pickle protocol {protocol}"
+            ) from None
+    return module_text, name
 
 
 def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj: object) -> object:
@@ -925,16 +1125,17 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     other object, when reads are kept or it advertises function metadata, uses the C pickler's
     own reduction: ``_own_reduction`` calls its dispatch table's entry, else ``__reduce_ex__``,
     else ``__reduce__`` only where the former's lookup raises AttributeError.
-    ``_check_reduction`` checks the value itself without pickling its parts or consuming its
-    iterators. Success returns the reduction unchanged, never calling the reducer twice.
-    A failure of either refuses an object with metadata or already read directly. Otherwise it
-    retains that first object and error in ``bindings.failure``, and continues the same,
-    already-failed dump with placeholders to reach later direct reads. Once a failure is
-    retained, later failures cannot replace it, and that object's reducer never runs again,
-    including through the subclass probe's shared bindings. ``Pickler.dump`` raises the retained
-    error at exit, contextual only if traversal completed and found it read directly. A stage
-    pool's and a module trial's bindings keep no reads, so every object without metadata keeps
-    pickle's own reduction and error."""
+    ``_prepared_reduction`` makes every check the C pickler makes of it, and every read of
+    metadata those checks make, once, without pickling its parts or consuming its iterators, and
+    gives the form the C pickler then writes without those reads. A failure of either refuses an
+    object with metadata or already read directly. Otherwise it retains that first object and
+    error in ``bindings.failure``, and continues the same, already-failed dump with placeholders
+    to reach later direct reads. Once a failure is retained, later failures cannot replace it,
+    and that object's reducer never runs again, including through the subclass probe's shared
+    bindings. ``Pickler.dump`` raises the retained error at exit, contextual only if traversal
+    completed and found it read directly. A failure while pickle saves what the form holds is
+    that part's own. A stage pool's and a module trial's bindings keep no reads, so every object
+    without metadata keeps pickle's own reduction and error."""
     if type(obj) is _stdlib_types.FunctionType:
         return pickler._function_reduce(obj)
     if _of_type(obj, _stdlib_types.ModuleType):
@@ -948,9 +1149,7 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     elif not bindings.reads:
         return NotImplemented
     try:
-        reduced = _own_reduction(pickler, obj)
-        _check_reduction(pickler.proto, obj, reduced)
-        return reduced
+        return _prepared_reduction(pickler.proto, obj, _own_reduction(pickler, obj))
     except Exception as error:  # noqa: BLE001 - retain or refuse any own-reduction failure
         if bindings.failure is not None:
             return tuple, ()
@@ -960,6 +1159,98 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
         raise exceptions.UnsendableValueError(
             _refusal_message(bindings.binding(obj), obj, metadata)
         ) from error
+
+
+@final
+class _TrustedLoad(pickle.Unpickler):
+    """The C unpickler running ``program``, one of this module's fixed programs (``_PART``), over
+    ``parts``, objects the enclosing load has made already, which ``persistent_load`` gives by
+    index: so what a loader of ``_prepared_reduction``'s forms makes, pickle's own opcode makes,
+    from those very objects, with no part pickled or read again."""
+
+    def __init__(self, program: bytes, parts: tuple[object, ...]) -> None:
+        super().__init__(io.BytesIO(program))
+        self._parts = parts
+
+    @override
+    def persistent_load(self, pid: object) -> object:
+        return self._parts[cast("int", pid)]
+
+
+# The steps of the fixed programs ``_TrustedLoad`` runs, never built from what a pickle holds:
+# push part 0, 1 or 2 (``_TrustedLoad.persistent_load``).
+_PART: Final = tuple(pickle.BININT1 + bytes((index,)) + pickle.BINPERSID for index in range(3))
+# A protocol's opening, which sets the protocol the C unpickler finds a global by, as the
+# enclosing pickle's opening set it: none before protocol 2, as the C pickler writes none.
+_OPENING: Final = tuple(
+    pickle.PROTO + bytes((protocol,)) if protocol >= 2 else b""
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+)
+_CALL_PROGRAM: Final = _PART[0] + _PART[1] + pickle.REDUCE + pickle.STOP
+_NEW_PROGRAM: Final = _PART[0] + _PART[1] + pickle.NEWOBJ + pickle.STOP
+_NEW_EX_PROGRAM: Final = _PART[0] + _PART[1] + _PART[2] + pickle.NEWOBJ_EX + pickle.STOP
+_GLOBAL_PROGRAMS: Final = tuple(
+    opening + _PART[0] + _PART[1] + pickle.STACK_GLOBAL + pickle.STOP for opening in _OPENING
+)
+_PROTOCOL_PROGRAMS: Final = tuple(opening + pickle.NONE + pickle.STOP for opening in _OPENING)
+# ``copyreg``'s extension registry, its inverse and the cache of what each code loaded as, the
+# dictionaries the C pickler and unpickler read (``_prepared_global``, ``_load_extension``).
+_EXTENSION_REGISTRY: Final = cast(
+    "dict[tuple[object, object], object]", vars(copyreg)["_extension_registry"]
+)
+_INVERTED_REGISTRY: Final = cast("dict[int, object]", vars(copyreg)["_inverted_registry"])
+_EXTENSION_CACHE: Final = cast("dict[int, object]", vars(copyreg)["_extension_cache"])
+
+
+def _load_called(func: object, arguments: object) -> object:
+    """What ``_prepared_reduction`` sends as a call loads as: pickle's own REDUCE of ``func`` with
+    ``arguments``, which passes a ``tuple`` subclass as it is, without iterating it."""
+    return _TrustedLoad(_CALL_PROGRAM, (func, arguments)).load()
+
+
+def _load_new(cls: object, arguments: object) -> object:
+    """What ``_prepared_new`` sends loads as: pickle's own NEWOBJ of ``cls`` with ``arguments``,
+    which calls the class's ``tp_new`` without reading its ``__new__`` through its metaclass."""
+    return _TrustedLoad(_NEW_PROGRAM, (cls, arguments)).load()
+
+
+def _load_new_ex(cls: object, arguments: object, keywords: object) -> object:
+    """What ``_prepared_new_ex`` sends from protocol 4 loads as: pickle's own NEWOBJ_EX of
+    ``cls`` with ``arguments`` and ``keywords``."""
+    return _TrustedLoad(_NEW_EX_PROGRAM, (cls, arguments, keywords)).load()
+
+
+def _load_global(
+    protocol: int, module_name: object, name: object, attributes: tuple[str, ...]
+) -> object:
+    """What ``_prepared_global`` sends without an extension code loads as: the global pickle's own
+    STACK_GLOBAL finds as ``name`` in ``module_name`` under ``protocol``'s rules, then each of
+    ``attributes`` read from it in turn, as the C pickler sends a dotted name before protocol 4."""
+    found: object = _TrustedLoad(_GLOBAL_PROGRAMS[protocol], (module_name, name)).load()
+    for attribute in attributes:
+        found = getattr(found, attribute)
+    return found
+
+
+def _load_extension(protocol: int, code: int) -> object:
+    """What ``_prepared_global`` sends by an extension code loads as, as pickle loads the code:
+    ``copyreg``'s cache of it, else the global its registry gives it, found as the C unpickler
+    finds a global under ``protocol``'s rules and then cached; an unknown code fails as pickle's
+    load fails it."""
+    found = _EXTENSION_CACHE.get(code, _ABSENT)
+    if found is not _ABSENT:
+        return found
+    pair = _INVERTED_REGISTRY.get(code, _ABSENT)
+    if pair is _ABSENT:
+        raise ValueError(f"unregistered extension code {code}")
+    names = tuple(_TUPLE_ITEMS(cast("tuple[object, ...]", pair))) if _of_type(pair, tuple) else ()
+    if len(names) != 2 or not all(_of_type(part, str) for part in names):
+        raise ValueError(f"_inverted_registry[{code}] isn't a 2-tuple of strings")
+    finder = _TrustedLoad(_PROTOCOL_PROGRAMS[protocol], ())
+    _ = finder.load()
+    found = finder.find_class(cast("str", names[0]), cast("str", names[1]))
+    _EXTENSION_CACHE[code] = found
+    return found
 
 
 def _refusal_message(binding: str | None, obj: object, metadata: tuple[str, str] | None) -> str:
@@ -1609,6 +1900,15 @@ _CLASS_BASES: Final = cast(
     "typing.Callable[[type], tuple[type, ...]]", vars(type)["__bases__"].__get__
 )
 _CLASS_MRO: Final = cast("typing.Callable[[type], tuple[type, ...]]", vars(type)["__mro__"].__get__)
+# A class's name, module and flags, read through ``type``'s own descriptors, which no metaclass's
+# ``__getattribute__`` answers (``_type_name``).
+_CLASS_NAME: Final = cast("typing.Callable[[type], str]", vars(type)["__name__"].__get__)
+_CLASS_MODULE: Final = cast("typing.Callable[[type], object]", vars(type)["__module__"].__get__)
+_CLASS_FLAGS: Final = cast("typing.Callable[[type], int]", vars(type)["__flags__"].__get__)
+# ``Py_TPFLAGS_IMMUTABLETYPE`` and ``Py_TPFLAGS_HEAPTYPE``: of a class a class statement makes,
+# only the latter, and its C ``tp_name`` is its ``__name__``.
+_IMMUTABLE_TYPE: Final = 1 << 8
+_HEAP_TYPE: Final = 1 << 9
 _METHOD_FUNC: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__func__"].__get__)
 _METHOD_SELF: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__self__"].__get__)
 _STATICMETHOD_FUNC: Final = cast("_MemberRead", vars(staticmethod)["__func__"].__get__)
@@ -1638,6 +1938,18 @@ _CLOSURE_CELLS: Final = cast(
 _TUPLE_ITEMS: Final = cast(
     "typing.Callable[[tuple[object, ...]], Iterable[object]]", tuple.__iter__
 )
+
+
+def _type_name(kind: type) -> str:
+    """``kind``'s C ``tp_name``, by which the C pickler's messages name a type: the ``__name__`` of
+    a class a class statement made, else its module and name unless the module is ``builtins``,
+    each read through ``type``'s own descriptors."""
+    name = _CLASS_NAME(kind)
+    flags = _CLASS_FLAGS(kind)
+    if flags & _HEAP_TYPE and not flags & _IMMUTABLE_TYPE:
+        return name
+    module = _CLASS_MODULE(kind)
+    return name if module == "builtins" else f"{module}.{name}"
 
 
 def _namespace_name(namespace: dict[str, object]) -> str | None:

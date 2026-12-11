@@ -6,6 +6,7 @@ from typing import ClassVar, override
 from _typeshed import SupportsWrite
 
 __version__: str
+DEFAULT_PROTOCOL: int
 
 class Pickler(pickle.Pickler):
     def __init__(

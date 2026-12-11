@@ -50,6 +50,7 @@ import collections
 import concurrent.futures
 import concurrent.futures.process
 import contextlib
+import copyreg
 import dataclasses
 import fractions
 import functools
@@ -86,6 +87,7 @@ import joblib
 import joblib.externals.loky as joblib_loky  # pyright: ignore[reportMissingImports] - joblib-stubs omits its vendored loky
 import loky
 import loky.backend.process as loky_process
+import loky.backend.reduction as loky_reduction
 import loky.process_executor
 import pandas as pd
 import pydantic
@@ -4874,6 +4876,18 @@ def _helper_dump_error(obj: object) -> tuple[type[Exception], str] | None:
     return None
 
 
+def _helper_pickle_error(
+    pickler: type[pickle.Pickler], obj: object, protocol: int
+) -> tuple[type[Exception], str] | None:
+    """The type and the message of the error that ``pickler`` raises for ``obj`` at ``protocol``,
+    or None where it pickles it."""
+    try:
+        pickler(io.BytesIO(), protocol).dump(obj)
+    except Exception as error:  # noqa: BLE001 - the error's type and message are the outcome compared
+        return type(error), str(error)
+    return None
+
+
 def _helper_wrapper_refused(binding: str) -> tuple[type[Exception], str]:
     """What ``_helper_dump_error`` gives where the pickler refuses a wrapper ``wp_wlib.runtime()``
     made, held through ``binding``."""
@@ -5606,22 +5620,45 @@ def test_a_direct_capture_refuses_an_invalid_reduce_value(
     assert copies["VALUE"].reductions == 1, "an invalid reduce value must not replay the reducer"
 
 
+# Items iterators that define only `__next__`, which pickle advances without asking for an
+# iterator first.
+_NEXT_ONLY = """\
+class NextOnly:
+    def __init__(self, items):
+        self.items = list(items)
+
+    def __next__(self):
+        if not self.items:
+            raise StopIteration
+        return self.items.pop(0)
+"""
+
+
 @pytest.mark.parametrize(
-    ("reduction", "expression", "expected"),
+    ("reduction", "extra", "expression", "expected"),
     [
-        pytest.param("(int, (1009,))", "VALUE", "1009", id="two-tuple"),
+        pytest.param("(int, (1009,))", "", "VALUE", "1009", id="two-tuple"),
         pytest.param(
             '(Value, (), {"offset": 2000}, None, None, set_state)',
+            "",
             "VALUE(3)",
             "2009",
             id="six-tuple-state-setter",
         ),
-        pytest.param("'VALUE'", "VALUE(3)", "1009", id="global-string"),
+        pytest.param("'VALUE'", "", "VALUE(3)", "1009", id="global-string"),
         pytest.param(
             "(Value, (), None, iter((1, 2, 3)), iter((('a', 4), ('b', 5))))",
+            "",
             "(VALUE.items, VALUE.mapping)",
             "([1, 2, 3], {'a': 4, 'b': 5})",
             id="listitems-and-dictitems-iterators",
+        ),
+        pytest.param(
+            "(Value, (), None, NextOnly((1, 2, 3)), NextOnly((('a', 4), ('b', 5))))",
+            _NEXT_ONLY,
+            "(VALUE.items, VALUE.mapping)",
+            "([1, 2, 3], {'a': 4, 'b': 5})",
+            id="next-only-items-iterators",
         ),
     ],
 )
@@ -5629,15 +5666,171 @@ def test_a_valid_direct_reduction_loads_without_replaying_or_consuming_items(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
     reduction: str,
+    extra: str,
     expression: str,
     expected: str,
 ) -> None:
-    source = _REDUCED_CAPTURE.format(reduction=reduction, extra="", expression=expression)
+    source = _REDUCED_CAPTURE.format(reduction=reduction, extra=extra, expression=expression)
     with _helper_project_module(monkeypatch, source, "wp_reduced_capture") as module:
         found = _helper_loaded_capture(tmp_path, module.call, module_source=source)
 
     assert found == (0, expected, ""), "the full reduce value should load in a fresh interpreter"
     assert module.VALUE.reductions == 1, "successful pickling should call the reducer once"
+
+
+# A value that a function sent by value reads as its positional default, whose own reduction is
+# valid but makes the C pickler read metadata through the value's own code: its `__class__` (a
+# `copyreg.__newobj__` reduction), its `__module__` (a global's name) or the `__name__` of the
+# callable its reduction names (`MAKE`). Each read of `READ` after the first raises: ordinary
+# pickling reads each once.
+_METADATA_READ_ONCE = """\
+import copyreg
+
+
+class Reads:
+    READ = ""
+
+    def __init__(self):
+        self.reads = 0
+        self.reductions = 0
+
+    def __getattribute__(self, name):
+        if name == type(self).READ:
+            reads = object.__getattribute__(self, "reads") + 1
+            object.__setattr__(self, "reads", reads)
+            if reads != 1:
+                raise RuntimeError(f"a second read of {{name}}")
+        return object.__getattribute__(self, name)
+
+
+class Make(Reads):
+    READ = "__name__"
+
+    def __call__(self):
+        return Value()
+
+
+class Value(Reads):
+    READ = {read!r}
+
+    def __reduce_ex__(self, protocol):
+        self.reductions += 1
+        return {reduction}
+
+    def __call__(self, x):
+        return x * x + 1000
+
+
+MAKE = Make()
+VALUE = Value()
+
+
+def call(value=VALUE):
+    return value(3)
+"""
+
+
+@pytest.mark.parametrize(
+    ("read", "reduction", "reader"),
+    [
+        pytest.param("__class__", "copyreg.__newobj__, (type(self),)", "VALUE", id="newobj-class"),
+        pytest.param("__module__", "'VALUE'", "VALUE", id="global-module"),
+        pytest.param("", "MAKE, ()", "MAKE", id="constructor-name"),
+    ],
+)
+def test_a_valid_direct_reduction_reads_its_metadata_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    read: str,
+    reduction: str,
+    reader: str,
+) -> None:
+    """The C pickler's checks of a valid own reduction read the metadata they need once, as in
+    ordinary pickling, though the value's own code answers the read: the value goes and loads."""
+    source = _METADATA_READ_ONCE.format(read=read, reduction=reduction)
+    with _helper_project_module(monkeypatch, source, "wp_reduced_capture") as module:
+        found = _helper_loaded_capture(tmp_path, module.call, module_source=source)
+
+    assert found == (0, "1009", ""), "the value should load and run in a fresh interpreter"
+    assert getattr(module, reader).reads == 1, "the pickle should read the metadata once"
+    assert module.VALUE.reductions == 1, "successful pickling should call the reducer once"
+
+
+# A value that `call` reads directly, whose own reduction is valid, after which its pickle fails:
+# in its listitems iterator, once the pickler has memoized the value, at a part the override
+# refuses, or at a part the pickler saves itself before it memoizes the value (a strided buffer,
+# which pickle cannot write). `call` reads `Value` first, so the pickler memoizes the class and
+# reaches nothing through its override between the value's reduction and either builtin failure.
+_CHECKED_REDUCTION = """\
+import pickle
+
+
+class Broken:
+    def __next__(self):
+        raise RuntimeError("items failed")
+
+
+class Part:
+    def __init__(self):
+        self.__qualname__ = "part"
+        self.__module__ = "wp_checked_reduction"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("a part that cannot be sent")
+
+
+class Value(list):
+    def __init__(self):
+        self.part = Part()
+
+    def __reduce_ex__(self, protocol):
+        return {reduction}
+
+
+VALUE = Value()
+
+
+def call():
+    return Value, VALUE
+"""
+
+
+@pytest.mark.parametrize(
+    ("reduction", "expected"),
+    [
+        pytest.param(
+            "Value, (), None, Broken()", (RuntimeError, "items failed"), id="memoized-value"
+        ),
+        pytest.param(
+            "Value, (self.part,)",
+            (
+                exceptions.UnsendableValueError,
+                _UNBOUND_REFUSAL.format(
+                    kind="wp_checked_reduction.Part standing for wp_checked_reduction.part"
+                ),
+            ),
+            id="part-the-override-refuses",
+        ),
+        pytest.param(
+            "Value, (pickle.PickleBuffer(memoryview(bytearray(b'abcdef'))[::2]),)",
+            (
+                pickle.PicklingError,
+                "PickleBuffer can not be pickled when pointing to a non-contiguous buffer",
+            ),
+            id="builtin-part-before-memo",
+        ),
+    ],
+)
+def test_a_failure_after_a_direct_reductions_checks_keeps_its_own_error(
+    monkeypatch: pytest.MonkeyPatch, reduction: str, expected: tuple[type[Exception], str]
+) -> None:
+    """Only a failure of a directly read value's own reduction or of its checks refuses that
+    value: a failure in what pickle then saves of it, by the override or by the pickler itself,
+    before or after it memoizes the value, keeps its own error."""
+    source = _CHECKED_REDUCTION.format(reduction=reduction)
+    call = _helper_held_copies(monkeypatch, source, "wp_checked_reduction")["call"]
+
+    assert _helper_dump_error(call) == expected, "the later failure should keep its own error"
 
 
 _ORDERED_CAPTURES = (
@@ -5849,6 +6042,416 @@ def test_only_a_top_level_stage_call_records_a_late_direct_read_refusal(
         _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"),
     ), "the completed bindings should replace the lock's generic sending error"
     assert call.refusal == expected, "only the first refusal of a top-level call should be recorded"
+
+
+# A value whose own reduction has a valid shape and a header pickle cannot resolve: a global its
+# module does not hold, a `copyreg.__newobj__` class its own `__class__` does not report, or a
+# constructor whose `__name__` read raises (`NAMELESS`). `BOX` holds it, and `helper`, which reads
+# it directly, follows `BOX`, is held only by `FUNCS`, or comes first.
+_INVALID_HEADER = """\
+class Nameless:
+    def __getattribute__(self, name):
+        if name == "__name__":
+            raise RuntimeError("the constructor's name cannot be read")
+        return object.__getattribute__(self, name)
+
+    def __call__(self):
+        return Value()
+
+
+class Value:
+    def __reduce_ex__(self, protocol):
+        return {reduction}
+
+    def __call__(self, x):
+        return x * x + 1000
+{extra}
+
+NAMELESS = Nameless()
+VALUE = Value()
+BOX = [VALUE]
+
+
+def helper():
+    return VALUE(3)
+
+
+FUNCS = [helper]
+
+
+def call():
+    return {expression}
+"""
+
+# Each invalid header of `_INVALID_HEADER`: the reduction, what the value's class adds, and the type
+# of the error pickle raises for it.
+_INVALID_HEADERS = [
+    pytest.param("'MISSING'", "", pickle.PicklingError, id="missing-global"),
+    pytest.param(
+        "object.__reduce_ex__(self, protocol)",
+        "\n    @property\n    def __class__(self):\n        return int\n",
+        pickle.PicklingError,
+        id="newobj-wrong-own-class",
+    ),
+    pytest.param("NAMELESS, ()", "", RuntimeError, id="constructor-name-raises"),
+]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param("BOX, helper()", id="container-before-helper"),
+        pytest.param("BOX, FUNCS[0]()", id="helper-only-inside-list"),
+        pytest.param("helper(), BOX", id="helper-before-container-control"),
+    ],
+)
+@pytest.mark.parametrize(("reduction", "extra", "cause"), _INVALID_HEADERS)
+def test_a_direct_read_refuses_an_invalid_reduction_header_independently_of_capture_order(
+    monkeypatch: pytest.MonkeyPatch,
+    reduction: str,
+    extra: str,
+    cause: type[Exception],
+    expression: str,
+) -> None:
+    """A value whose own reduction pickle cannot resolve is refused by name, caused by pickle's own
+    error, where a helper sent by value reads it directly, whether the pickle reaches the helper
+    before or after a list that holds the value, or only through a list."""
+    source = _INVALID_HEADER.format(reduction=reduction, extra=extra, expression=expression)
+    call = _helper_held_copies(monkeypatch, source, "wp_invalid_header")["call"]
+
+    with pytest.raises(Exception) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(call)
+
+    assert (type(raised.value), str(raised.value)) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'VALUE'", kind="wp_invalid_header.Value"),
+    ), "the helper's direct read should refuse the value by name in every order"
+    assert type(raised.value.__cause__) is cause, "pickle's own error should cause the refusal"
+
+
+@pytest.mark.parametrize(("reduction", "extra", "cause"), _INVALID_HEADERS)
+def test_an_invalid_reduction_header_only_inside_a_capture_keeps_pickles_error(
+    monkeypatch: pytest.MonkeyPatch, reduction: str, extra: str, cause: type[Exception]
+) -> None:
+    """A value whose own reduction pickle cannot resolve, which no function sent by value reads
+    directly, keeps the error that cloudpickle's own pickler raises for it."""
+    source = _INVALID_HEADER.format(reduction=reduction, extra=extra, expression="BOX")
+    call = _helper_held_copies(monkeypatch, source, "wp_invalid_header")["call"]
+
+    found = _helper_dump_error(call)
+
+    assert found is not None and found[0] is cause, f"pickle's own error should stand: {found}"
+    assert found == _helper_pickle_error(cloudpickle.Pickler, call, cloudpickle.DEFAULT_PROTOCOL), (
+        "the error should be the one cloudpickle's pickler raises"
+    )
+
+
+@pytest.mark.parametrize(
+    "subclasses",
+    [
+        pytest.param("", id="nested-class"),
+        pytest.param("class Child(Outer):\n    pass\n\n\n", id="subclass-probe"),
+    ],
+)
+def test_a_failed_dump_reaches_a_later_direct_read_past_a_class_value_with_an_invalid_header(
+    monkeypatch: pytest.MonkeyPatch, subclasses: str
+) -> None:
+    """A class sent by value, with or without a subclass its probe looks for, holds a value whose
+    own reduction names a global its module does not hold: the same pickle, and the probe, go on
+    to the later helper that reads the value directly, which refuses it by the class's binding."""
+    source = (
+        "class Value:\n    def __reduce_ex__(self, protocol):\n        return 'MISSING'\n\n\n"
+        + "VALUE = Value()\n\n\nclass Outer:\n    A = VALUE\n\n\n"
+        + subclasses
+        + "def helper():\n    return VALUE\n\n\ndef call():\n    return Outer, helper()\n"
+    )
+    call = _helper_held_copies(monkeypatch, source, "wp_class_header")["call"]
+
+    assert _helper_dump_error(call) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'Outer.A'", kind="wp_class_header.Value"),
+    ), "the pickle and its subclass probe should go on to the later direct read"
+
+
+# Values that `call`, a function of a project module, reads directly, whose own reductions take
+# each form pickle loads in its own way: `copyreg.__newobj__` (`PLAIN`), `copyreg.__newobj_ex__`
+# (`KEYWORD`) and a dotted global (`NAMED`, held as `Holder.NAMED`). Each class's metaclass records
+# each read of `__new__` through it, which pickle's own loads of the first two never make.
+_REDUCTION_FORMS = """\
+class Counting(type):
+    def __getattribute__(cls, name):
+        if name == "__new__":
+            NEW_READS.append(name)
+        return type.__getattribute__(cls, name)
+
+
+NEW_READS = []
+
+
+class Plain(metaclass=Counting):
+    def __init__(self):
+        self.offset = 1000
+
+
+class Keyword(metaclass=Counting):
+    def __init__(self, *, offset):
+        self.offset = offset
+
+    def __getnewargs_ex__(self):
+        return (), {"offset": self.offset}
+
+
+class Named(metaclass=Counting):
+    offset = 3000
+
+    def __reduce_ex__(self, protocol):
+        return "Holder.NAMED"
+
+
+class Holder:
+    NAMED = Named()
+
+
+PLAIN = Plain()
+KEYWORD = Keyword(offset=2000)
+NAMED = Holder.NAMED
+
+
+def call():
+    return PLAIN.offset + KEYWORD.offset + NAMED.offset
+"""
+
+
+@pytest.mark.parametrize("protocol", [-1, *range(pickle.HIGHEST_PROTOCOL + 1)])
+def test_each_direct_reduction_form_loads_as_pickle_loads_it_at_each_protocol(
+    monkeypatch: pytest.MonkeyPatch, protocol: int
+) -> None:
+    """Values whose own reductions take each form pickle loads in its own way load as pickle loads
+    them, at each protocol: a class whose metaclass answers ``__new__`` is built with no read of it
+    through the metaclass, and a dotted global loads as the object its module holds."""
+    with _helper_project_module(monkeypatch, _REDUCTION_FORMS, "wp_reduction_forms") as module:
+        buffer = io.BytesIO()
+        executor_core.Pickler(buffer, protocol).dump(module.call)
+        module.NEW_READS.clear()
+        loaded = pickle.loads(buffer.getvalue())
+
+        assert loaded() == 6000, "each value should load with its state"
+        assert module.NEW_READS == [], "no load should read __new__ through the metaclass"
+        assert loaded.__globals__["NAMED"] is module.NAMED, "the global should load as itself"
+
+
+# A value whose own reduction passes its arguments as a tuple subclass whose iteration and length
+# raise, to its class or to `copyreg.__newobj__`: pickle saves and loads that tuple itself.
+_TUPLE_SUBCLASS_ARGUMENTS = """\
+import copyreg
+
+
+class Arguments(tuple):
+    def __iter__(self):
+        raise RuntimeError("the arguments were iterated")
+
+    def __len__(self):
+        raise RuntimeError("the arguments were measured")
+
+
+class Keywords(dict):
+    def keys(self):
+        raise RuntimeError("the keywords were enumerated")
+
+    def __getitem__(self, key):
+        raise RuntimeError("a keyword was read through its class")
+
+    def __reduce_ex__(self, protocol):
+        return Keywords, (), None, None, iter(dict.items(self))
+
+
+class Value:
+    def __new__(cls, offset=0):
+        value = object.__new__(cls)
+        value.offset = offset
+        return value
+
+    def __init__(self, offset):
+        self.offset = offset
+
+    def __reduce_ex__(self, protocol):
+        return {reduction}
+
+
+VALUE = Value(1000)
+
+
+def call():
+    return VALUE.offset + 9
+"""
+
+
+@pytest.mark.parametrize(
+    "reduction",
+    [
+        pytest.param("Value, Arguments((self.offset,))", id="call"),
+        pytest.param(
+            "copyreg.__newobj__, Arguments((Value,)), {'offset': self.offset}", id="newobj"
+        ),
+        pytest.param(
+            "copyreg.__newobj_ex__, (Value, Arguments(()), Keywords(offset=self.offset))",
+            id="newobj-ex-native-arguments-and-keywords",
+        ),
+    ],
+)
+def test_a_direct_reduction_with_tuple_subclass_arguments_loads_without_iterating_them(
+    monkeypatch: pytest.MonkeyPatch, reduction: str
+) -> None:
+    """A value whose own reduction passes a tuple subclass as its arguments goes and loads as
+    pickle sends and loads it: neither side iterates or measures the tuple through its class."""
+    source = _TUPLE_SUBCLASS_ARGUMENTS.format(reduction=reduction)
+    with _helper_project_module(monkeypatch, source, "wp_tuple_arguments") as module:
+        loaded = _helper_sent_by_the_coordinator(module.call)
+
+    assert loaded() == 1009, "the value should load from the tuple's own items"
+
+
+# An extension code that no other test registers with `copyreg`.
+_EXTENSION_CODE = 2_147_000_001
+
+
+def test_a_direct_global_reduction_goes_by_its_copyreg_extension_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A value whose own reduction names a global that ``copyreg`` registers an extension code for
+    goes by that code, as pickle sends it: it loads while the code is registered, and once the
+    code is removed, its load fails as the load of pickle's own pickle of it does."""
+    with _helper_project_module(monkeypatch, _REDUCTION_FORMS, "wp_reduction_forms") as module:
+        copyreg.add_extension("wp_reduction_forms", "Holder.NAMED", _EXTENSION_CODE)
+        try:
+            buffer = io.BytesIO()
+            executor_core.Pickler(buffer).dump(module.call)
+            standard = pickle.dumps(module.NAMED)
+            loaded = pickle.loads(buffer.getvalue())
+        finally:
+            copyreg.remove_extension("wp_reduction_forms", "Holder.NAMED", _EXTENSION_CODE)
+        removed = list[str]()
+        for data in (buffer.getvalue(), standard):
+            with pytest.raises(ValueError) as raised:
+                pickle.loads(data)
+            removed.append(str(raised.value))
+
+    assert loaded() == 6000, "the value should load while the code is registered"
+    assert removed == [f"unregistered extension code {_EXTENSION_CODE}"] * 2, (
+        "both loads should look the removed code up"
+    )
+
+
+# A value that only a list holds, whose own reduction names a global that is not ASCII, which
+# pickle names only from protocol 3.
+_NON_ASCII_GLOBAL = """\
+class Value:
+    def __reduce_ex__(self, protocol):
+        return "VALUÉ"
+
+
+VALUÉ = Value()
+BOX = [VALUÉ]
+
+
+def call():
+    return BOX
+"""
+
+
+@pytest.mark.parametrize("protocol", [-1, *range(pickle.HIGHEST_PROTOCOL + 1)])
+def test_a_global_reduction_inside_a_capture_keeps_pickles_rule_for_each_protocol(
+    monkeypatch: pytest.MonkeyPatch, protocol: int
+) -> None:
+    """A value only inside a capture whose own reduction names a global that is not ASCII pickles,
+    or fails with the same error, at each protocol as with cloudpickle's pickler."""
+    with _helper_project_module(monkeypatch, _NON_ASCII_GLOBAL, "wp_non_ascii") as module:
+        found = _helper_pickle_error(executor_core.Pickler, module.call, protocol)
+        standard = _helper_pickle_error(cloudpickle.Pickler, module.call, protocol)
+
+    assert found == standard, "both picklers should give the same outcome"
+    assert (found is None) == (protocol < 0 or protocol >= 3), (
+        f"only protocol 3 and later, including the highest selected by -1, name it: {found}"
+    )
+
+
+# A value whose own reduction carries its data as a protocol 5 buffer.
+_BUFFERED = """\
+import pickle
+
+
+class Blob:
+    def __init__(self, data):
+        self.data = data
+
+    def __reduce_ex__(self, protocol):
+        return Blob, (pickle.PickleBuffer(self.data),)
+
+
+BLOB = Blob(bytearray(b"x" * 100_000))
+
+
+def call():
+    return bytes(BLOB.data)
+"""
+
+
+@pytest.mark.parametrize("out_of_band", [False, True], ids=["in-band", "out-of-band"])
+def test_a_direct_reductions_protocol_5_buffer_loads_in_and_out_of_band(
+    monkeypatch: pytest.MonkeyPatch, out_of_band: bool
+) -> None:
+    """A value whose own reduction carries a protocol 5 buffer loads with its data, whether the
+    pickle writes the buffer itself or hands it to the buffer callback."""
+    buffers = list[pickle.PickleBuffer]()
+    buffer = io.BytesIO()
+    with _helper_project_module(monkeypatch, _BUFFERED, "wp_buffered") as module:
+        executor_core.Pickler(
+            buffer, protocol=5, buffer_callback=buffers.append if out_of_band else None
+        ).dump(module.call)
+        loaded = pickle.loads(buffer.getvalue(), buffers=buffers)
+
+    assert loaded() == b"x" * 100_000, "the value should load with its data"
+    assert (len(buffers), len(buffer.getvalue()) > 100_000) == (
+        (1, False) if out_of_band else (0, True)
+    ), "the data should go in the pickle or to the callback, not both"
+
+
+def test_lokys_configurable_pickler_sends_a_stage_call_with_pivots_pickler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """loky's own configurable pickler over ``core.Pickler``, as ``_get_executor`` names it, with
+    a reducer given at the call: the reducer it adds after its pickler is made takes a value the
+    call reads directly, the call item loads with its ``StageCall`` as the worker's entry, and a
+    later direct read of a lock is refused and recorded in that ``StageCall``."""
+    monkeypatch.setattr(loky_reduction, "_LokyPickler", loky_reduction.get_loky_pickler())
+    monkeypatch.setattr(
+        loky_reduction, "_loky_pickler_name", loky_reduction.get_loky_pickler_name()
+    )
+    loky_reduction.set_loky_pickler(executor_core.__name__)
+    value = _HelperRefusingProxy(_square, _PROXIED)
+    table_calls = list[object]()
+    reducers = {type(value): functools.partial(_helper_reduce_capture_from_table, table_calls)}
+    sent = executor_core.StageCall()
+    item = loky.process_executor._CallItem(
+        1, sent, (_helper_reader_over({"VALUE": value}, "read_value"),), {}
+    )
+    source = _ORDERED_CAPTURES + "def call():\n    return BOX, helper()\n"
+    refused = executor_core.StageCall()
+    function = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
+
+    loaded = pickle.loads(loky_reduction.dumps(item, reducers=reducers))
+    with pytest.raises(exceptions.UnsendableValueError) as raised:
+        loky_reduction.dumps(loky.process_executor._CallItem(2, refused, (function,), {}))
+
+    assert loaded.fn is executor_core.execute_stage_as_job, "the call should load as the entry"
+    assert loaded.args[0]() == 1009, "the call's reducer should send the value it reads"
+    assert (table_calls, value.reductions) == ([value], 0), "the reducer should run, not reduce"
+    assert (sent.refusal, refused.refusal) == (None, str(raised.value)), (
+        "only the refused call should record its refusal"
+    )
+    assert str(raised.value) == _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"), (
+        "the later direct read should refuse the lock by name"
+    )
 
 
 def _helper_registry_with_a_grandchild() -> type:

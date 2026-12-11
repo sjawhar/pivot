@@ -95,12 +95,31 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   (`core._function_metadata`), and a value read directly (`core._Bindings`), go with their own
   reduction: `core._own_reduction` calls the dispatch table entry for the type, else
   `__reduce_ex__`, else `__reduce__` only where the former's lookup raises `AttributeError`.
-  A present `None` is called; other lookup errors propagate. `core._check_reduction` checks the
-  reduce value with the C pickler, persisting its parts, and replaces its items iterators with
-  `None` for that check so none is consumed. It checks each iterator's type through its MRO
-  dictionaries for `__next__`, through `type`'s own descriptors. An object with function metadata
-  or already read directly gets `exceptions.UnsendableValueError` if either helper fails; the
-  continuation rule below handles other failures. Success returns the reduce value unchanged.
+  A present `None` is called; other lookup errors propagate. `core._prepared_reduction` then
+  makes, in Python and once, every check the C pickler makes of that reduce value, without
+  pickling its parts or consuming its iterators: its shape (`core._check_reduction`: the value's
+  type, the tuple's length, a callable constructor, a tuple of arguments, each items iterator's
+  type through its MRO dictionaries for `__next__`, read through `type`'s own descriptors, and a
+  callable state setter), and the checks that read metadata, as `_pickle.c`'s `save_global` and
+  `save_reduce` make them: a string's module (its `__module__`, else the module that holds it),
+  import, global, identity, extension code and protocol encoding (`core._prepared_global`); a
+  tuple's constructor `__name__`; for `copyreg.__newobj__`, the object's `__class__` and the
+  argument checks (`core._prepared_new`); for `copyreg.__newobj_ex__`, the class, argument tuple
+  and keyword dictionary (`core._prepared_new_ex`).
+  It returns a form the C pickler writes without any of those reads: a private loader of `core`
+  (`core._load_called`, `_load_new`, `_load_new_ex`, `_load_global`, `_load_extension`) with
+  the reduction's own parts, items, state and state setter, in their order. Each loader runs
+  pickle's own C unpickler over one fixed program of `core` (`core._TrustedLoad`; never build a
+  program from pickled data) with the parts already loaded, so REDUCE, NEWOBJ, NEWOBJ_EX and
+  STACK_GLOBAL build the object exactly as from pickle's own stream: a `tuple` subclass is never
+  iterated, and a class's `__new__` is never read through its metaclass. Never rebuild one in
+  Python (`cls.__new__(cls, *args)`, `func(*args)`): both differ. Never hand the C pickler the
+  original reduce value either: it would read that metadata a second time. The form is private to
+  Pivot's pickles, which only Pivot loads; the worker's entry, `core.StageCall` and the engine's
+  events do not change with it. An object with function metadata or already read directly gets
+  `exceptions.UnsendableValueError` if its reduction or any check fails; the continuation rule
+  below handles other failures. A failure while pickle saves what the form holds belongs to that
+  part and keeps its own error.
   A change to one hook is a change to both,
   and to `core._JobPickler` and `core._ModuleTrialPickler` (a sent submodule's trial,
   `core._pickles_alone`), which inherit it with `_refuses_unsendable_reads` off, keeping pickle's
@@ -119,15 +138,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     Otherwise the module's definition order, or the names of the class's entries, which
     cloudpickle sends sorted, decide whether a value is refused. A function the class holds that
     goes by reference, as a library's does, sends nothing it captures, so its captures stay unread.
-  - `core._reduce_other_object` runs each object's own reduction when reads are kept. If it fails
-    before a direct read is known, it retains that exact object and error in the shared bindings.
-    Only then, when the dump is certain to fail, it substitutes a placeholder and continues the
-    same serialization to find later function bindings, including through the subclass probe.
-    Later failures cannot replace the first, and the failed object's reducer is never called
-    again, including through the probe. At dump exit, if traversal finished and a function sent by
-    value reads that object directly, `core.Pickler.dump` raises the named refusal from the
-    retained error. Otherwise it raises that original error unchanged. It never starts a second
-    serialization for diagnosis, so neither successful nor failed reducers are replayed.
+  - `core._reduce_other_object` runs each object's own reduction when reads are kept. If it or a
+    check fails before a direct read is known, it retains that exact object and error in the
+    shared bindings. Only then, when the dump is certain to fail, it substitutes a placeholder
+    and continues the same serialization to find later function bindings, including through the
+    subclass probe. Later failures cannot replace the first, and the failed object's reducer is
+    never called again, including through the probe. At dump exit, if traversal finished and a
+    function sent by value reads that object directly, `core.Pickler.dump` raises the named
+    refusal from the retained error. Otherwise it raises that original error unchanged. It never
+    starts a second serialization for diagnosis, so neither successful nor failed reducers are
+    replayed.
   - The refusal reaches the engine through `core.StageCall`, one per submission:
     `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), whether
     raised immediately or after collecting later direct reads, since loky's feeder replaces the
