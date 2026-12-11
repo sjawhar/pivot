@@ -802,6 +802,9 @@ These events stop running stages mid-stage:
 - A confirmed quit of the TUI in run mode (`pivot run --tui`, `pivot repro --tui`). The command stops its engine, and `Engine.__aexit__` stops the workers with `WorkerPool.hard_cancel`, as on `Ctrl+C`.
 - The death of the Pivot process: `SIGKILL`, or a `SIGTERM` to any other command or mode, which Pivot leaves at its default.
 
+During startup discovery, before the watch loop or engine starts and before workers exist,
+SIGTERM keeps its default action and ends Pivot immediately.
+
 Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
 
 - The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.

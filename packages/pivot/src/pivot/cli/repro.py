@@ -801,8 +801,9 @@ def _run_until_stopped(main: Callable[[], Awaitable[None]]) -> None:
     Under the `pivot` command, on the main thread, the session takes each of SIGTERM and SIGINT
     still at its default and reads it from a wakeup fd of its own: the first stop cancels
     ``main``, so the engine unwinds, the taken signals stay ignored through shutdown, and the call
-    returns. With no signal to take, it runs ``main`` with KeyboardInterrupt suppressed and
-    changes no signal disposition, wakeup fd or mask.
+    returns. With no signal to take, it runs ``main`` with KeyboardInterrupt suppressed.
+    Pivot adds no stop-signal handling in that case. On the main thread, asyncio's runner
+    temporarily handles default SIGINT and restores it afterward.
     """
     stop_signals = list[signal.Signals]()
     if is_standalone_invocation() and threading.current_thread() is threading.main_thread():
@@ -820,8 +821,9 @@ def _run_until_stopped(main: Callable[[], Awaitable[None]]) -> None:
     if not stop_signals:
         # Only the `pivot` command owns its process, and only on the main thread may Python
         # install handlers. Called in-process (`pivot.cli.main()` or the Click group), off the
-        # main thread, or with both stop signals owned by its launcher, watch and serve change no
-        # signal disposition, wakeup fd or mask, and their caller owns shutdown.
+        # main thread, or with both stop signals owned by its launcher, Pivot adds no stop-signal
+        # handling and the caller owns shutdown. On the main thread, asyncio's runner temporarily
+        # handles default SIGINT and restores it afterward.
         with contextlib.suppress(KeyboardInterrupt):
             anyio.run(main)
         return

@@ -781,8 +781,9 @@ def _flush_fingerprint_caches() -> None:
 
 
 def main() -> None:
-    """Public CLI entry point for embedders. Plain watch and serve mode change no signal state
-    here: the caller's handlers decide what SIGTERM and Ctrl-C do, and the caller owns shutdown."""
+    """Public CLI entry point for embedders. Pivot adds no stop-signal handling for plain watch
+    or serve here. The caller owns shutdown and decides what SIGTERM does. On the main thread,
+    asyncio's runner temporarily handles default SIGINT and restores it afterward."""
     cli()
 
 
