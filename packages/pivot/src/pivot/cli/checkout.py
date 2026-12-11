@@ -512,18 +512,13 @@ async def _checkout_files_async(
     *,
     targets: Mapping[str, ownership.ForcedRestore],
     batch: state.FileHashBatch | None = None,
-    collect_failures: bool = False,
 ) -> list[RestoreOutcome]:
     """Restore files in parallel and return what each restore did.
 
     ``targets`` says what each file's restore replaces (``_restore_targets``).
     ``hash_state_dirs`` maps a stage output's path to its stage's state directory, which
-    holds its file hashes; every other path's are in ``state_dir``. With ``collect_failures``,
-    each immediate failure is returned as a ``failed`` outcome instead of raised.
-
-    Raises:
-        click.ClickException: For immediate failures (aggregated if multiple), without
-            ``collect_failures``.
+    holds its file hashes; every other path's are in ``state_dir``. Each immediate failure is
+    returned as a ``failed`` outcome.
     """
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_RESTORES)
     outcomes = list[RestoreOutcome]()
@@ -562,11 +557,6 @@ async def _checkout_files_async(
         for abs_path_str, expected in files.items():
             _ = tg.create_task(restore_one(abs_path_str, expected))
 
-    # Re-raise immediate failures (all of them, aggregated)
-    if immediate_errors and not collect_failures:
-        raise click.ClickException(
-            display.join("\n", [outcome.error for outcome in immediate_errors if outcome.error])
-        )
     outcomes.extend(immediate_errors)
 
     return outcomes
@@ -802,7 +792,6 @@ async def _checkout_main_async(
                 hash_state_dirs=group.hash_state_dirs,
                 targets=group.targets,
                 batch=batch,
-                collect_failures=True,
             )
             for group in groups
         )
@@ -895,6 +884,13 @@ def _without_failed(group: _RestoreGroup, errors: Mapping[pathlib.Path, OSError]
         {value: t for value, t in group.targets.items() if pathlib.Path(value) not in errors},
         group.hash_state_dirs,
     )
+
+
+def _raise_failures(outcomes: list[RestoreOutcome]) -> None:
+    """Raise any restore errors together, in outcome order."""
+    errors = [outcome.error for outcome in outcomes if outcome.error is not None]
+    if errors:
+        raise click.ClickException(display.join("\n", errors))
 
 
 def _print_summary(outcomes: list[RestoreOutcome], quiet: bool) -> bool:
@@ -1124,8 +1120,6 @@ def checkout(
 
     outcomes.extend(unexpanded)
     success = _print_summary(outcomes, quiet)
-    errors = [outcome.error for outcome in outcomes if outcome.error is not None]
-    if errors:
-        raise click.ClickException(display.join("\n", errors))
+    _raise_failures(outcomes)
     if not success:
         ctx.exit(1)
