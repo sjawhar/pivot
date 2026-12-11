@@ -8,13 +8,13 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import click
-from click.shell_completion import CompletionItem
+from click import shell_completion
 
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, MutableMapping
 
     from pivot.registry import PipelineLike
 
@@ -61,13 +61,13 @@ def complete_config_keys(
     _ctx: click.Context,
     _param: click.Parameter,
     incomplete: str,
-) -> list[CompletionItem]:
+) -> list[shell_completion.CompletionItem]:
     """Provide config key completions with descriptions."""
     try:
         keys = _get_config_keys()
         shell = _shell.get()
         return [
-            CompletionItem(k, help=desc)
+            shell_completion.CompletionItem(k, help=desc)
             for k, desc in keys.items()
             if k.startswith(incomplete) and allow_completion_value(k, shell)
         ]
@@ -343,6 +343,42 @@ def _find_project_root_fast() -> pathlib.Path | None:
     return None
 
 
+def answer_instruction(
+    cli: click.Command,
+    ctx_args: MutableMapping[str, Any],
+    prog_name: str,
+    complete_var: str,
+    shell: str,
+    instruction: str,
+) -> int:
+    """Answer ``shell``'s completion ``instruction`` as Click does; return the exit status.
+
+    A candidate is argument data the shell inserts, not a line of display: one the shell's
+    script cannot read as one candidate is left out (``allow_completion_value``), custom and
+    built-in completions alike, and every other is written as its exact UTF-8 bytes, since
+    Click 8.3's text writer strips ANSI sequences from text sent to a pipe. The script the
+    ``source`` instruction writes goes out as bytes too, keeping the program name's exact bytes.
+    """
+    comp_cls = shell_completion.get_completion_class(shell)
+    if comp_cls is None:
+        return 1
+    comp = comp_cls(cli, ctx_args, prog_name, complete_var)
+    if instruction == "source":
+        click.echo(comp.source().encode(), nl=False)
+        return 0
+    if instruction != "complete":
+        return 1
+    with completing_for(shell):
+        args, incomplete = comp.get_completion_args()
+        out = [
+            comp.format_completion(item)
+            for item in comp.get_completions(args, incomplete)
+            if allow_completion_value(str(item.value), shell)
+        ]
+    click.echo("\n".join(out).encode())
+    return 0
+
+
 @click.command("completion")
 @click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]))
 @click.pass_context
@@ -363,19 +399,13 @@ def completion_cmd(ctx: click.Context, shell: Literal["bash", "zsh", "fish"]) ->
     Fish (~/.config/fish/config.fish):
         pivot completion fish | source
     """
-    from click import shell_completion
-
     from pivot import cli
 
     root = ctx.find_root()
     # Click's main names the root context after the program it runs as (its prog_name, detected
     # from argv[0] when not given), the name it hands _main_shell_completion for a request.
     prog_name = cast("str", root.info_name)
-    # The Choice above admits only shells Click has a completion class for.
-    comp_cls = cast(
-        "type[shell_completion.ShellComplete]", shell_completion.get_completion_class(shell)
+    # Status 0 for every Choice shell; not returned, so main(standalone_mode=False) returns None.
+    answer_instruction(
+        root.command, {}, prog_name, cli.completion_variable(prog_name), shell, "source"
     )
-    comp = comp_cls(root.command, {}, prog_name, cli.completion_variable(prog_name))
-    # Bytes, as _main_shell_completion writes them: Click's text writer strips ANSI sequences
-    # from text sent to a pipe, and the script must keep the program name's exact bytes.
-    click.echo(comp.source().encode(), nl=False)
