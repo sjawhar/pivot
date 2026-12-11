@@ -940,6 +940,10 @@ class _OverlapArm:
             for number in range(5):
                 _Cycle(number, self.workers[index]["records"])
         gc.set_threshold(1, 1, 1)
+        if index == 1:
+            # Schedule automatic GC and reach a Python safe point before B's deep callback exits.
+            _pending = {None}
+            _helper_twenty(0)
         self.finished[index] = True
 
     def start(self) -> None:
