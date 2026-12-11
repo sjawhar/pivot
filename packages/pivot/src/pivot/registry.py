@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import inspect
 import itertools
 import json
@@ -15,6 +16,7 @@ from typing import (
     NotRequired,
     Protocol,
     TypedDict,
+    override,
     runtime_checkable,
 )
 
@@ -23,7 +25,7 @@ import pygtrie
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-from pivot import exceptions, fingerprint, loaded_source, project, stage_def, types
+from pivot import exceptions, fingerprint, loaded_source, project, skip, stage_def, types
 from pivot.storage import cache, lock
 from pivot.storage import store as store_mod
 
@@ -65,6 +67,9 @@ class RegistryStageInfo(TypedDict):
             the module where it pickles it by value and it pickles alone, for its worker to bind
             on the package (`executor.core.prepare_worker_info`). Absent while the fingerprint is
             not computed.
+        source_evidence: Source checks and default expectations used before `ensure_fingerprint`
+            returns the fingerprint again (`fingerprint.SourceEvidence.reusable`). Identity
+            expectations retain the actual default objects. Absent before computing or in a pickle.
         instance_of: For an instance of a mapped stage (``instantiate``), that stage's name,
             which every lock and ``--no-commit`` record of the instance records; absent for
             every other stage.
@@ -88,6 +93,7 @@ class RegistryStageInfo(TypedDict):
     input_paths: dict[str, str]
     unsafe_fingerprint: bool
     read_submodules: NotRequired[tuple[str, ...]]
+    source_evidence: NotRequired[fingerprint.SourceEvidence]
     instance_of: NotRequired[str]
 
 
@@ -111,6 +117,23 @@ class MapTemplate(TypedDict):
     mapped_deps: dict[str, str | None]
 
 
+def pickle_stage_info(info: RegistryStageInfo) -> RegistryStageInfo:
+    """Copy a stage definition without process-local fingerprint validation or its cache."""
+    result = info.copy()
+    result.pop("source_evidence", None)
+    result.pop("read_submodules", None)
+    result["fingerprint"] = None
+    result["unsafe_fingerprint"] = False
+    return result
+
+
+def pickle_template(template: MapTemplate) -> MapTemplate:
+    """Keep a template's wiring and definition, omitting its runtime fingerprint cache."""
+    result = template.copy()
+    result["info"] = pickle_stage_info(template["info"])
+    return result
+
+
 class StageRegistry:
     """Registry for pipeline stages and DAG construction."""
 
@@ -126,6 +149,22 @@ class StageRegistry:
         self._instances = dict[str, list[str]]()
         self._output_paths = pygtrie.Trie()
         self._cached_dag: DiGraph[str] | None = None
+
+    @override
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(vars(self))
+        state["_stages"] = {name: pickle_stage_info(info) for name, info in self._stages.items()}
+        state["_templates"] = {
+            name: pickle_template(template) for name, template in self._templates.items()
+        }
+        state["_cached_dag"] = None
+        return state
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> StageRegistry:
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        vars(copied).update(copy.deepcopy(vars(self), memo))
+        return copied
 
     def add_existing(self, stage_info: RegistryStageInfo) -> None:
         """Add a pre-validated stage info (for pipeline composition).
@@ -297,13 +336,21 @@ class StageRegistry:
         self._cached_dag = None
 
     def ensure_fingerprint(self, stage_name: str) -> dict[str, str]:
-        """Ensure a stage fingerprint is computed and cached."""
+        """Ensure a stage fingerprint is computed and cached. Reuse requires current source, each
+        function whose defaults the computation listed still having defaults of exactly the same
+        names, none included, and each default argument still matching its recorded value, source
+        literal or identity (`fingerprint.SourceEvidence.reusable`)."""
         info = self._stages[stage_name]
-        if info["fingerprint"] is None:
-            computed = _compute_fingerprint(stage_name, info)
+        if info["fingerprint"] is None or (
+            "source_evidence" in info and not info["source_evidence"].reusable()
+        ):
+            computed, evidence = fingerprint.until_current(
+                functools.partial(_compute_fingerprint, stage_name, info)
+            )
             info["fingerprint"] = computed.manifest
             info["unsafe_fingerprint"] = computed.unsafe
             info["read_submodules"] = computed.read_submodules
+            info["source_evidence"] = evidence
         return info["fingerprint"]
 
     def build_dag(self) -> DiGraph[str]:
@@ -622,10 +669,13 @@ def _compute_fingerprint(
                 # how it is written, and a type alias can change it without touching the source.
                 result[f"out:{out_key}:tag"] = out.tag.value
                 fingerprint.merge_loader_fingerprint(result, f"out:{out_key}:", out.format)
+            evidence = scope["source_evidence"]
+            fingerprint.render_code_owners(result, evidence.contributions, outputs)
             loaded_source.check_worker_imports(result, outputs)
             # After every loader's `byname:` entries joined the stage's, on a manifest-cache hit or
             # miss alike: a reinstall to the same path changes no file a hit re-checks.
             fingerprint.add_distribution_keys(result)
+            fingerprint.mark_source_trust(result, evidence.records)
         return ComputedFingerprint(
             manifest=fingerprint.as_locked(result),
             unsafe=scope["unsafe"],
@@ -787,16 +837,34 @@ def _compute_file_fingerprint(
 
     A file this process loaded a module from is hashed as it was loaded (``loaded_source``), the
     code a worker receives, not as it is on disk now. It is looked up by the name it was loaded
-    under first: a link on the way may lead elsewhere by now, and its real path with it.
+    under first: a link on the way may lead elsewhere by now, and its real path with it. Its entry
+    is empty, with the native unreadable-source mark, when its record holds no readable bytes or
+    Pivot cannot show that each module object recorded from it ran exactly once, including a
+    persistent repeat fact after retirement (``loaded_source.modules_without_one_run``).
+    No value the stage captures is read.
     """
     result = dict[str, str]()
     for code_file in code_files(func, code_deps, project.get_project_root(), stage_name):
-        resolved = code_file.spelled.resolve()
-        digest = loaded_source.digest(str(code_file.spelled)) or loaded_source.digest(str(resolved))
+        spelled = str(code_file.spelled)
+        paths = {spelled}
+        if unproven := loaded_source.modules_without_one_run(paths):
+            skip.mark_unreadable_source(result, unproven)
+            result[f"file:{code_file.key}"] = ""
+            continue
+        digest = fingerprint.source_file_record(spelled)
         if digest is None:
-            if not resolved.exists():
-                raise FileNotFoundError(f"code file not found: {code_file.declared}")
-            digest = cache.hash_file(resolved)[0]
+            absolute = str(code_file.spelled.absolute())
+            if absolute != spelled:
+                digest = fingerprint.source_file_record(absolute)
+        if digest is None:
+            resolved = code_file.spelled.resolve()
+            digest = fingerprint.source_file_record(str(resolved))
+            if digest is None:
+                if not resolved.exists():
+                    raise FileNotFoundError(f"code file not found: {code_file.declared}")
+                digest = cache.hash_file(resolved)[0]
+        if not digest:
+            skip.mark_unreadable_source(result, loaded_source.modules_from_files(paths))
         result[f"file:{code_file.key}"] = digest
     return result
 

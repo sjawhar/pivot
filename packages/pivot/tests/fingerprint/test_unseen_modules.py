@@ -25,20 +25,6 @@ _PIVOT = pathlib.Path(sys.executable).parent / "pivot"
 # --- Finding 1: a change time stamped in whole seconds -------------------------------------
 
 
-@pytest.fixture
-def isolated_record(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An empty record, as a new process has (as `test_loaded_source._isolated_record`)."""
-    monkeypatch.setattr(loaded_source, "_by_file", {})
-    monkeypatch.setattr(loaded_source, "_by_module", {})
-    monkeypatch.setattr(loaded_source, "_recorded_objects", {})
-    monkeypatch.setattr(loaded_source, "_line_entries", {})
-    monkeypatch.setattr(loaded_source, "_token", None)
-    monkeypatch.setattr(loaded_source, "_coordinator", None)
-    monkeypatch.setattr(loaded_source, "_sent_token", None)
-    monkeypatch.setattr(loaded_source, "_unseen", set[str]())
-    monkeypatch.setattr(loaded_source, "_warned", set[str]())
-
-
 def _whole_second_ctime(result: os.stat_result) -> os.stat_result:
     """`result` as a file system that keeps change times in whole seconds reports it (ext4 with
     128-byte inodes, FAT, HFS+, an SFTP mount): the sub-second part is gone."""

@@ -61,81 +61,12 @@ from pivot.types import (
     StageResult,
     StageStatus,
 )
+from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
     from collections.abc import Callable, Mapping
     from types import ModuleType
-
-_STAGE = "skip/consume"
-
-
-def _ref(
-    producer: str,
-    key: str | None = None,
-    *,
-    tag: types.ArtifactTag = types.ArtifactTag.DATA,
-    loader: loaders.Reader[object]
-    | loaders.Writer[object]
-    | loaders.Loader[object, object]
-    | None = None,
-) -> types.ArtifactRef:
-    return types.ArtifactRef(
-        identity=types.ArtifactIdentity(producer=producer, key=key),
-        format=loaders.Text() if loader is None else loader,
-        python_type=str,
-        tag=tag,
-    )
-
-
-def _stage_info(
-    func: Callable[..., object],
-    project: pathlib.Path,
-    worker_env: pathlib.Path,
-    *,
-    deps: dict[str, types.ArtifactRef] | None = None,
-    outs: list[types.ArtifactRef] | None = None,
-    bindings: dict[str, str] | None = None,
-    no_commit: bool = True,
-    force: bool = False,
-    unsafe_fingerprint: bool = False,
-) -> worker.WorkerStageInfo:
-    return worker.WorkerStageInfo(
-        func=func,
-        fingerprint={"self:consume": "0123456789abcdef"},
-        deps={"data": _ref("raw", tag=types.ArtifactTag.INPUT)} if deps is None else deps,
-        outs=[_ref(_STAGE)] if outs is None else outs,
-        store_spec=cast(
-            "store_mod.StoreSpec",
-            cast(
-                "object",
-                {
-                    "cache_dir": str(worker_env / "files"),
-                    "project_root": str(project),
-                    "pipeline_name": "skip",
-                    "input_bindings": {"raw": "raw.txt"} if bindings is None else bindings,
-                    "checkout_modes": cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
-                },
-            ),
-        ),
-        signature=None,
-        params=None,
-        variant=None,
-        overrides={},
-        run_id="test_run",
-        force=force,
-        no_commit=no_commit,
-        params_arg_name=None,
-        project_root=project,
-        state_dir=project / ".pivot",
-        state_dir_resolution=project / ".pivot",
-        collection_params={},
-        incremental_inputs={},
-        unsafe_fingerprint=unsafe_fingerprint,
-        no_fingerprint=False,
-        loaded_sources_token="",
-        remote_run_cache=None,
-    )
 
 
 def _drain(output_queue: mp.Queue[OutputMessage]) -> list[OutputMessage]:
@@ -155,18 +86,10 @@ def _log_lines(messages: list[OutputMessage]) -> list[tuple[str, str, bool]]:
     ]
 
 
-def _output_path(project: pathlib.Path) -> pathlib.Path:
-    return project / "data" / f"{_STAGE}.txt"
-
-
 @pytest.fixture
 def project(worker_env: pathlib.Path, tmp_path: pathlib.Path) -> pathlib.Path:
     (tmp_path / "raw.txt").write_text("hello")
     return tmp_path
-
-
-def _upper(data: str) -> str:
-    return data.upper()
 
 
 # =============================================================================
@@ -183,7 +106,7 @@ def test_logging_goes_to_queue_and_non_console_handlers_stay(
     root.addHandler(console)
     root.addHandler(to_file)
     try:
-        with worker._queue_logging(_STAGE, output_queue):
+        with worker._queue_logging(helpers.WORKER_STAGE, output_queue):
             assert console not in root.handlers, "console output would corrupt the TUI"
             assert to_file in root.handlers
             logging.getLogger("pivot.test").warning("disk %s", "full")
@@ -194,7 +117,10 @@ def test_logging_goes_to_queue_and_non_console_handlers_stay(
 
     assert _drain(output_queue) == [
         LogMessage(
-            kind=OutputMessageKind.LOG, stage=_STAGE, line="WARNING: disk full", is_stderr=True
+            kind=OutputMessageKind.LOG,
+            stage=helpers.WORKER_STAGE,
+            line="WARNING: disk full",
+            is_stderr=True,
         )
     ]
 
@@ -209,14 +135,17 @@ def test_stage_stdout_and_stderr_are_captured_apart(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
     result = worker.execute_stage(
-        _STAGE, _stage_info(_prints, project, worker_env), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(_prints, project, worker_env),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.RAN, result["reason"]
     assert result["output_lines"] == [("out hello", False), ("err", True)]
     assert _log_lines(_drain(output_queue)) == [
-        (_STAGE, "out hello", False),
-        (_STAGE, "err", True),
+        (helpers.WORKER_STAGE, "out hello", False),
+        (helpers.WORKER_STAGE, "err", True),
     ]
 
 
@@ -239,26 +168,31 @@ def test_stage_without_outputs_warns_only_when_it_discards_a_value(
     func: Callable[[str], object],
     warned: bool,
 ) -> None:
-    info = _stage_info(func, project, worker_env, outs=[])
+    info = helpers.worker_stage_info(func, project, worker_env, outs=[])
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.RAN, result["reason"]
-    warning = f"WARNING: Stage '{_STAGE}' returned value but has no Out annotation - discarding"
-    assert ((_STAGE, warning, True) in _log_lines(_drain(output_queue))) is warned
+    warning = (
+        f"WARNING: Stage '{helpers.WORKER_STAGE}' returned value but has no Out annotation"
+        + " - discarding"
+    )
+    assert ((helpers.WORKER_STAGE, warning, True) in _log_lines(_drain(output_queue))) is warned
 
 
 def test_worker_waits_for_artifact_lock_the_coordinator_holds(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
     """The coordinator locks outputs under .pivot/locks (engine.py:1627); the worker must too."""
-    info = _stage_info(_upper, project, worker_env)
+    info = helpers.worker_stage_info(helpers.upper, project, worker_env)
     held = artifact_lock.LocalFlockLockService(project / ".pivot" / "locks").acquire_many(
-        [artifact_lock.LockRequest(key=_STAGE, mode=artifact_lock.LockMode.WRITE)]
+        [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.WRITE)]
     )
     results = list[StageResult]()
     runner = threading.Thread(
-        target=lambda: results.append(worker.execute_stage(_STAGE, info, worker_env, output_queue))
+        target=lambda: results.append(
+            worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
+        )
     )
     runner.start()
     states = list[str]()
@@ -272,7 +206,9 @@ def test_worker_waits_for_artifact_lock_the_coordinator_holds(
             if message is not None and message["kind"] == OutputMessageKind.STATE:
                 states.append(message["state"])
         assert "waiting_on_lock" in states, "the worker must block on the held output lock"
-        assert not _output_path(project).exists(), "nothing is written while the lock is held"
+        assert not helpers.worker_output_path(project).exists(), (
+            "nothing is written while the lock is held"
+        )
     finally:
         held.release()
         runner.join(timeout=30)
@@ -506,26 +442,26 @@ def _describe_factor(data: str, params: _FactorParams) -> str:
 def test_params_yaml_override_reaches_the_stage(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    info = _stage_info(_describe_factor, project, worker_env)
+    info = helpers.worker_stage_info(_describe_factor, project, worker_env)
     info["params"] = _FactorParams()
     info["params_arg_name"] = "params"
-    info["overrides"] = {_STAGE: {"factor": 5}}
+    info["overrides"] = {helpers.WORKER_STAGE: {"factor": 5}}
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.RAN, result["reason"]
-    assert _output_path(project).read_text() == "hello:5"
+    assert helpers.worker_output_path(project).read_text() == "hello:5"
 
 
 def test_invalid_params_yaml_override_fails_the_stage(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    info = _stage_info(_describe_factor, project, worker_env)
+    info = helpers.worker_stage_info(_describe_factor, project, worker_env)
     info["params"] = _FactorParams()
     info["params_arg_name"] = "params"
-    info["overrides"] = {_STAGE: {"factor": "many"}}
+    info["overrides"] = {helpers.WORKER_STAGE: {"factor": "many"}}
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.FAILED
     assert "params.yaml" in result["reason"], "the reason must point at the file to fix"
@@ -549,11 +485,14 @@ def test_stage_sees_its_own_project_root_inside_another_project(
     monkeypatch.setattr(pivot_project, "_project_root_cache", tmp_path)
 
     result = worker.execute_stage(
-        _STAGE, _stage_info(_reports_project_root, inner, worker_env), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(_reports_project_root, inner, worker_env),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.RAN, result["reason"]
-    assert _output_path(inner).read_text() == str(inner)
+    assert helpers.worker_output_path(inner).read_text() == str(inner)
 
 
 # =============================================================================
@@ -561,47 +500,25 @@ def test_stage_sees_its_own_project_root_inside_another_project(
 # =============================================================================
 
 
-def _run_and_apply(
-    info: worker.WorkerStageInfo,
-    worker_env: pathlib.Path,
-    output_queue: mp.Queue[OutputMessage],
-    stage: str = _STAGE,
-) -> StageResult:
-    """Run the stage and apply its deferred writes, as the coordinator does."""
-    result = worker.execute_stage(stage, info, worker_env, output_queue)
-    if "deferred_writes" in result:
-        with state.StateDB(info["state_dir"]) as db:
-            db.apply_deferred_writes(
-                stage,
-                [types.identity_key(out.identity) for out in info["outs"]],
-                result["deferred_writes"],
-            )
-    return result
-
-
-def _record_dep_generation(project: pathlib.Path, stage: str = _STAGE) -> None:
-    """Record a generation for the dependency, as the coordinator does for a produced artifact."""
-    with state.StateDB(project / ".pivot") as db:
-        db.record_dep_generations(stage, {"raw": db.increment_generation("raw")})
-
-
 def _evict_output(project: pathlib.Path, worker_env: pathlib.Path) -> None:
     """Delete the output from the workspace and from the cache."""
-    lock_data = lock.StageLock(_STAGE, lock.get_stages_dir(project / ".pivot")).read()
+    lock_data = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot")).read()
     assert lock_data is not None
-    output_hash = lock_data["output_hashes"][types.ArtifactIdentity(producer=_STAGE, key=None)]
-    _output_path(project).unlink()
+    output_hash = lock_data["output_hashes"][
+        types.ArtifactIdentity(producer=helpers.WORKER_STAGE, key=None)
+    ]
+    helpers.worker_output_path(project).unlink()
     cache.get_cache_path(worker_env / "files", output_hash["hash"]).unlink()
 
 
 def test_generation_skip_reports_the_run_cache_key(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    info = _stage_info(_upper, project, worker_env, no_commit=False)
-    first = _run_and_apply(info, worker_env, output_queue)
-    _record_dep_generation(project)
+    info = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
+    first = helpers.run_and_apply(info, worker_env, output_queue)
+    helpers.record_dep_generation(project)
 
-    second = _run_and_apply(info, worker_env, output_queue)
+    second = helpers.run_and_apply(info, worker_env, output_queue)
 
     assert first["status"] == StageStatus.RAN, first["reason"]
     assert (second["status"], second["reason"]) == (StageStatus.CACHED, "unchanged (generation)")
@@ -612,24 +529,29 @@ def test_generation_skip_reports_the_run_cache_key(
 def test_forced_run_of_unchanged_stage_reports_forced(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    _run_and_apply(
-        _stage_info(_upper, project, worker_env, no_commit=False), worker_env, output_queue
+    helpers.run_and_apply(
+        helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False),
+        worker_env,
+        output_queue,
     )
 
     forced = worker.execute_stage(
-        _STAGE, _stage_info(_upper, project, worker_env, force=True), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(helpers.upper, project, worker_env, force=True),
+        worker_env,
+        output_queue,
     )
 
     assert (forced["status"], forced["reason"]) == (StageStatus.RAN, "forced")
 
 
-_INSTANCE = f"{_STAGE}@a"
+_INSTANCE = f"{helpers.WORKER_STAGE}@a"
 """An instance of the mapped stage `skip/template`: only a name holding `@` can be one, so only
 such a name carries membership in its lock or its `nocommit:` record."""
 
 
 def _strip_lock_instance_of(
-    project: pathlib.Path, stage: str = _STAGE
+    project: pathlib.Path, stage: str = helpers.WORKER_STAGE
 ) -> tuple[pathlib.Path, bytes]:
     """Remove `instance_of` from the stage's lock, as a run before locks recorded it left it."""
     path = lock.StageLock(stage, lock.get_stages_dir(project / ".pivot")).path
@@ -656,11 +578,13 @@ def test_a_skipped_instance_whose_lock_lacks_instance_of_gets_it(
     """The worker's run writes an instance's `instance_of`. Either skip tier adds it to a lock
     that lacks it, in the lock file alone (the result defers nothing but file hashes); a
     `--no-commit` run writes no lock, so it adds none."""
-    info = _stage_info(_upper, project, worker_env, no_commit=False, outs=[_ref(_INSTANCE)])
+    info = helpers.worker_stage_info(
+        helpers.upper, project, worker_env, no_commit=False, outs=[helpers.artifact_ref(_INSTANCE)]
+    )
     info["instance_of"] = "skip/template"
-    _run_and_apply(info, worker_env, output_queue, _INSTANCE)
+    helpers.run_and_apply(info, worker_env, output_queue, _INSTANCE)
     if generation:
-        _record_dep_generation(project, _INSTANCE)
+        helpers.record_dep_generation(project, _INSTANCE)
     path, stripped = _strip_lock_instance_of(project, _INSTANCE)
     info["no_commit"] = no_commit
 
@@ -694,11 +618,13 @@ def test_a_skipped_stage_that_is_no_instance_clears_instance_of_from_lock_and_re
     record an earlier run left names it too. Now it is no instance (a variant of the same
     name): either skip tier clears `instance_of` from the lock and from the record, and changes
     no other key of the record; a `--no-commit` run changes neither."""
-    info = _stage_info(_upper, project, worker_env, no_commit=False, outs=[_ref(_INSTANCE)])
+    info = helpers.worker_stage_info(
+        helpers.upper, project, worker_env, no_commit=False, outs=[helpers.artifact_ref(_INSTANCE)]
+    )
     info["instance_of"] = "skip/template"
-    _run_and_apply(info, worker_env, output_queue, _INSTANCE)
+    helpers.run_and_apply(info, worker_env, output_queue, _INSTANCE)
     if generation:
-        _record_dep_generation(project, _INSTANCE)
+        helpers.record_dep_generation(project, _INSTANCE)
     path = lock.StageLock(_INSTANCE, lock.get_stages_dir(project / ".pivot")).path
     locked = path.read_bytes()
     stored = {"code_manifest": {"self:upper": "0123456789abcdef"}, "other": [1]}
@@ -728,28 +654,31 @@ def test_run_cache_restores_an_earlier_input_version(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
     raw = project / "raw.txt"
-    commit = _stage_info(_upper, project, worker_env, no_commit=False)
+    commit = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     for content in ("v1", "v2"):
         raw.write_text(content)
-        assert _run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
+        assert helpers.run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
 
     raw.write_text("v1")
-    committed = _run_and_apply(commit, worker_env, output_queue)
+    committed = helpers.run_and_apply(commit, worker_env, output_queue)
     assert (committed["status"], committed["reason"]) == (
         StageStatus.CACHED,
         "unchanged (run cache)",
     )
-    assert _output_path(project).read_text() == "V1"
+    assert helpers.worker_output_path(project).read_text() == "V1"
 
     raw.write_text("v2")
     uncommitted = worker.execute_stage(
-        _STAGE, _stage_info(_upper, project, worker_env), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(helpers.upper, project, worker_env),
+        worker_env,
+        output_queue,
     )
     assert (uncommitted["status"], uncommitted["reason"]) == (
         StageStatus.CACHED,
         "unchanged (run cache)",
     )
-    assert _output_path(project).read_text() == "V2"
+    assert helpers.worker_output_path(project).read_text() == "V2"
 
 
 def test_a_skipped_stage_restoring_its_output_registers_in_the_cache_it_restores_from(
@@ -763,13 +692,13 @@ def test_a_skipped_stage_restoring_its_output_registers_in_the_cache_it_restores
     of the store's cache outside a publishing unit, so the project must be in that cache's
     register before it, or a peer's `pivot gc` never reads the lock that names the object. A
     hook at the restore checks the order, not only the register afterwards."""
-    commit = _stage_info(_upper, project, worker_env, no_commit=False)
-    assert _run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
+    commit = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
+    assert helpers.run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
     register = worker_env / naming.REGISTER_DIR
     for entry in register.glob("*.json"):
         entry.unlink()
     naming._VERIFIED_REGISTRATIONS.clear()  # as a fresh process starts
-    _output_path(project).unlink()
+    helpers.worker_output_path(project).unlink()
 
     def roots() -> list[object]:
         return [json.loads(entry.read_text())["root"] for entry in register.glob("*.json")]
@@ -783,10 +712,10 @@ def test_a_skipped_stage_restoring_its_output_registers_in_the_cache_it_restores
 
     monkeypatch.setattr(store_mod.WorkspaceStore, "restore_from_cache", watched)
 
-    result = worker.execute_stage(_STAGE, commit, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, commit, worker_env, output_queue)
 
     assert result["status"] == StageStatus.CACHED, result["reason"]
-    assert _output_path(project).read_text() == "HELLO"
+    assert helpers.worker_output_path(project).read_text() == "HELLO"
     assert at_restore == [True], "the restore linked an object before the project registered"
     assert str(project) in roots(), (
         "the restore linked an object of a cache it is not registered in"
@@ -802,14 +731,14 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     the output it restored, to save: a hash entry is a cache its stat check validates, not part of
     the commit."""
     raw = project / "raw.txt"
-    commit = _stage_info(_upper, project, worker_env, no_commit=False)
+    commit = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     for content in ("v1", "v2"):
         raw.write_text(content)
-        assert _run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
+        assert helpers.run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
 
     raw.write_text("v1")
-    info = _stage_info(_upper, project, worker_env)
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    info = helpers.worker_stage_info(helpers.upper, project, worker_env)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert (result["status"], result["reason"]) == (StageStatus.CACHED, "unchanged (run cache)")
     assert "deferred_writes" in result
@@ -818,7 +747,7 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
         "A --no-commit restore commits nothing"
     )
     assert "file_hash_entries" in deferred
-    output = _output_path(project)
+    output = helpers.worker_output_path(project)
     hashed = {pathlib.Path(entry[0]).name: entry[5] for entry in deferred["file_hash_entries"]}
     assert hashed == {raw.name: cache.hash_file(raw)[0], output.name: cache.hash_file(output)[0]}
     assert "no_commit_record" in deferred
@@ -827,9 +756,9 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
         dep_hashes={"raw": cache.hash_file(raw)[0]},
         dep_isexec={"raw": False},
         params={},
-        output_hashes={_STAGE: cache.hash_file(output)[0]},
-        output_isexec={_STAGE: False},
-        output_paths={_STAGE: f"data/{_STAGE}.txt"},
+        output_hashes={helpers.WORKER_STAGE: cache.hash_file(output)[0]},
+        output_isexec={helpers.WORKER_STAGE: False},
+        output_paths={helpers.WORKER_STAGE: f"data/{helpers.WORKER_STAGE}.txt"},
     )
 
 
@@ -838,14 +767,18 @@ def test_unsafe_stage_never_restores_an_existing_run_cache_entry(
 ) -> None:
     """An unsafe fingerprint must run even when a safe run filed this input's cache entry."""
     raw = project / "raw.txt"
-    committed = _stage_info(_upper, project, worker_env, no_commit=False)
+    committed = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     for content in ("v1", "v2"):
         raw.write_text(content)
-        assert _run_and_apply(committed, worker_env, output_queue)["status"] == StageStatus.RAN
+        assert (
+            helpers.run_and_apply(committed, worker_env, output_queue)["status"] == StageStatus.RAN
+        )
 
     raw.write_text("v1")
-    unsafe = _stage_info(_upper, project, worker_env, no_commit=False, unsafe_fingerprint=True)
-    result = _run_and_apply(unsafe, worker_env, output_queue)
+    unsafe = helpers.worker_stage_info(
+        helpers.upper, project, worker_env, no_commit=False, unsafe_fingerprint=True
+    )
+    result = helpers.run_and_apply(unsafe, worker_env, output_queue)
 
     assert (result["status"], result["reason"]) == (
         StageStatus.RAN,
@@ -1286,31 +1219,31 @@ def test_unchanged_stage_with_unrestorable_output_reruns(
     output_queue: mp.Queue[OutputMessage],
     generations: bool,
 ) -> None:
-    info = _stage_info(_upper, project, worker_env, no_commit=False)
-    _run_and_apply(info, worker_env, output_queue)
+    info = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
+    helpers.run_and_apply(info, worker_env, output_queue)
     if generations:
-        _record_dep_generation(project)
+        helpers.record_dep_generation(project)
     _evict_output(project, worker_env)
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert (result["status"], result["reason"]) == (StageStatus.RAN, "outputs missing from cache")
-    assert _output_path(project).read_text() == "HELLO"
+    assert helpers.worker_output_path(project).read_text() == "HELLO"
 
 
 def test_missing_and_unreadable_dependencies_are_named(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
     deps = {
-        "a": _ref("raw", tag=types.ArtifactTag.INPUT),
-        "b": _ref("other", tag=types.ArtifactTag.INPUT),
+        "a": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT),
+        "b": helpers.artifact_ref("other", tag=types.ArtifactTag.INPUT),
     }
     bindings = {"raw": "raw.txt", "other": "other.txt"}
     (project / "raw.txt").unlink()
 
     missing = worker.execute_stage(
-        _STAGE,
-        _stage_info(_upper, project, worker_env, deps=deps, bindings=bindings),
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(helpers.upper, project, worker_env, deps=deps, bindings=bindings),
         worker_env,
         output_queue,
     )
@@ -1321,8 +1254,10 @@ def test_missing_and_unreadable_dependencies_are_named(
         (project / name).chmod(0)
     try:
         unreadable = worker.execute_stage(
-            _STAGE,
-            _stage_info(_upper, project, worker_env, deps=deps, bindings=bindings),
+            helpers.WORKER_STAGE,
+            helpers.worker_stage_info(
+                helpers.upper, project, worker_env, deps=deps, bindings=bindings
+            ),
             worker_env,
             output_queue,
         )
@@ -1363,7 +1298,10 @@ def test_stage_exit_is_a_failure_with_a_reason(
     reason: str,
 ) -> None:
     result = worker.execute_stage(
-        _STAGE, _stage_info(func, project, worker_env), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(func, project, worker_env),
+        worker_env,
+        output_queue,
     )
 
     assert (result["status"], result["reason"]) == (StageStatus.FAILED, reason)
@@ -1378,7 +1316,7 @@ def _returns_int_key(data: str) -> dict[int, str]:
     return {1: data}
 
 
-_DIRECTORY_OUT = _ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)
+_DIRECTORY_OUT = helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)
 
 
 def _returns_keys_equal_after_normalization(data: str) -> dict[str, str]:
@@ -1432,10 +1370,18 @@ def _returns_colon_key(data: str) -> dict[str, str]:
 @pytest.mark.parametrize(
     ("func", "outs", "cause"),
     [
-        pytest.param(_returns_none, [_ref(_STAGE)], "returned None", id="none-for-an-output"),
+        pytest.param(
+            _returns_none,
+            [helpers.artifact_ref(helpers.WORKER_STAGE)],
+            "returned None",
+            id="none-for-an-output",
+        ),
         pytest.param(
             _returns_value,
-            [_ref(_STAGE, "a"), _ref(_STAGE, "b")],
+            [
+                helpers.artifact_ref(helpers.WORKER_STAGE, "a"),
+                helpers.artifact_ref(helpers.WORKER_STAGE, "b"),
+            ],
             "mapping",
             id="str-for-several-outputs",
         ),
@@ -1518,12 +1464,15 @@ def test_return_value_that_does_not_fit_the_outputs_fails_with_the_cause(
     cause: str,
 ) -> None:
     result = worker.execute_stage(
-        _STAGE, _stage_info(func, project, worker_env, outs=outs), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(func, project, worker_env, outs=outs),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.FAILED
     error = result["reason"].splitlines()[-1]
-    assert _STAGE in error, "the error must name the stage"
+    assert helpers.WORKER_STAGE in error, "the error must name the stage"
     assert cause in error, "the error must say what was wrong with the return value"
     assert not (project / "data").exists(), "a refused return value writes no output"
 
@@ -1544,8 +1493,8 @@ def test_directory_key_refusal_is_one_line_naming_the_stage_output_and_key(
     key: str,
 ) -> None:
     result = worker.execute_stage(
-        _STAGE,
-        _stage_info(func, project, worker_env, outs=[_DIRECTORY_OUT]),
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(func, project, worker_env, outs=[_DIRECTORY_OUT]),
         worker_env,
         output_queue,
     )
@@ -1553,7 +1502,7 @@ def test_directory_key_refusal_is_one_line_naming_the_stage_output_and_key(
     reason = result["reason"]
     assert result["status"] == StageStatus.FAILED
     assert len(reason.strip().splitlines()) == 1, reason
-    assert f"Stage '{_STAGE}': the return value has key {key!r}" in reason, reason
+    assert f"Stage '{helpers.WORKER_STAGE}': the return value has key {key!r}" in reason, reason
 
 
 def _returns_good_directory_then_bad_directory(data: str) -> dict[str, dict[str, str]]:
@@ -1570,14 +1519,17 @@ def _returns_text_then_bad_directory(data: str) -> dict[str, object]:
         pytest.param(
             _returns_good_directory_then_bad_directory,
             [
-                _ref(_STAGE, "good", tag=types.ArtifactTag.DIRECTORY),
-                _ref(_STAGE, "bad", tag=types.ArtifactTag.DIRECTORY),
+                helpers.artifact_ref(helpers.WORKER_STAGE, "good", tag=types.ArtifactTag.DIRECTORY),
+                helpers.artifact_ref(helpers.WORKER_STAGE, "bad", tag=types.ArtifactTag.DIRECTORY),
             ],
             id="good-directory-first",
         ),
         pytest.param(
             _returns_text_then_bad_directory,
-            [_ref(_STAGE, "rows"), _ref(_STAGE, "bad", tag=types.ArtifactTag.DIRECTORY)],
+            [
+                helpers.artifact_ref(helpers.WORKER_STAGE, "rows"),
+                helpers.artifact_ref(helpers.WORKER_STAGE, "bad", tag=types.ArtifactTag.DIRECTORY),
+            ],
             id="text-output-first",
         ),
     ],
@@ -1591,7 +1543,10 @@ def test_refused_directory_key_writes_no_output_of_the_stage(
 ) -> None:
     """Every output's keys are checked before any output is prepared or written."""
     result = worker.execute_stage(
-        _STAGE, _stage_info(func, project, worker_env, outs=outs), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(func, project, worker_env, outs=outs),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.FAILED
@@ -1617,17 +1572,17 @@ def test_output_the_writer_never_created_fails_the_stage(
     output_queue: mp.Queue[OutputMessage],
     no_commit: bool,
 ) -> None:
-    info = _stage_info(
-        _upper,
+    info = helpers.worker_stage_info(
+        helpers.upper,
         project,
         worker_env,
-        outs=[_ref(_STAGE, loader=_WritesNothing())],
+        outs=[helpers.artifact_ref(helpers.WORKER_STAGE, loader=_WritesNothing())],
         no_commit=no_commit,
     )
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
-    expected = project.resolve() / "data" / f"{_STAGE}.dat"
+    expected = project.resolve() / "data" / f"{helpers.WORKER_STAGE}.dat"
     assert (result["status"], result["reason"]) == (
         StageStatus.FAILED,
         f"Stage did not produce output: {expected}",
@@ -1642,14 +1597,17 @@ def test_unreadable_state_database_fails_the_stage_without_a_run_cache_key(
     (project / ".pivot" / "state.lmdb").write_text("not a database")
 
     result = worker.execute_stage(
-        _STAGE, _stage_info(_upper, project, worker_env), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(helpers.upper, project, worker_env),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.FAILED
     assert result["reason"].splitlines()[-1].startswith("lmdb.Error: ")
     assert _display_line(result).startswith("Unexpected Error: "), result
     assert result["input_hash"] is None
-    assert not _output_path(project).exists()
+    assert not helpers.worker_output_path(project).exists()
 
 
 def test_worker_defers_file_hash_cache_writes_to_the_coordinator(
@@ -1662,7 +1620,10 @@ def test_worker_defers_file_hash_cache_writes_to_the_coordinator(
     raw = project.resolve() / "raw.txt"
 
     result = worker.execute_stage(
-        _STAGE, _stage_info(_upper, project, worker_env, no_commit=False), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.RAN, result["reason"]
@@ -1732,9 +1693,12 @@ def test_a_read_only_output_directory_is_one_line_where_pivot_creates_the_file(
     directory.chmod(0o555)
     try:
         result = worker.execute_stage(
-            _STAGE,
-            _stage_info(
-                _stage_returning(value), project, worker_env, outs=[_ref(_STAGE, loader=loader)]
+            helpers.WORKER_STAGE,
+            helpers.worker_stage_info(
+                _stage_returning(value),
+                project,
+                worker_env,
+                outs=[helpers.artifact_ref(helpers.WORKER_STAGE, loader=loader)],
             ),
             worker_env,
             output_queue,
@@ -1761,7 +1725,7 @@ def _read_only_data_directory(project: pathlib.Path) -> pathlib.Path:
 
 def _unreadable_lock_file(project: pathlib.Path) -> pathlib.Path:
     """The stage's lock file cannot be read."""
-    path = lock.StageLock(_STAGE, lock.get_stages_dir(project / ".pivot")).path
+    path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot")).path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("x")
     path.chmod(0)
@@ -1798,8 +1762,8 @@ def test_pivots_own_io_on_the_stages_state_is_one_line(
     broken = break_state(project)
     try:
         result = worker.execute_stage(
-            _STAGE,
-            _stage_info(_upper, project, worker_env, no_commit=no_commit),
+            helpers.WORKER_STAGE,
+            helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=no_commit),
             worker_env,
             output_queue,
         )
@@ -1818,11 +1782,11 @@ def test_a_directory_pivot_must_create_is_one_line_even_for_a_csv_output(
     """A CSV output's own file is pandas' to open, so its failures keep the traceback; the
     directory pivot creates for it is pivot's own I/O, so that failure is one line."""
     broken = _read_only_data_directory(project)
-    outs = [_ref(_STAGE, loader=loaders.CSV[pandas.DataFrame]())]
+    outs = [helpers.artifact_ref(helpers.WORKER_STAGE, loader=loaders.CSV[pandas.DataFrame]())]
     try:
         result = worker.execute_stage(
-            _STAGE,
-            _stage_info(
+            helpers.WORKER_STAGE,
+            helpers.worker_stage_info(
                 _stage_returning(pandas.DataFrame({"a": [1]})), project, worker_env, outs=outs
             ),
             worker_env,
@@ -1847,7 +1811,10 @@ def test_a_pivot_writer_the_stage_calls_for_a_path_of_its_own_keeps_its_tracebac
         return data
 
     result = worker.execute_stage(
-        _STAGE, _stage_info(writes_beside, project, worker_env), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(writes_beside, project, worker_env),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.FAILED
@@ -1882,14 +1849,21 @@ def test_a_load_failure_keeps_its_traceback_whoever_wrote_the_loader(
         group.mkdir(parents=True)
         (group / "a.txt").write_bytes(b"\xff")
         func: Callable[..., str] = _join_group
-        deps = {"group": _ref("upstream", tag=types.ArtifactTag.DIRECTORY, loader=loader)}
+        deps = {
+            "group": helpers.artifact_ref(
+                "upstream", tag=types.ArtifactTag.DIRECTORY, loader=loader
+            )
+        }
     else:
         (project / "raw.txt").write_bytes(b"\xff")
-        func = _upper
-        deps = {"data": _ref("raw", tag=types.ArtifactTag.INPUT, loader=loader)}
+        func = helpers.upper
+        deps = {"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT, loader=loader)}
 
     result = worker.execute_stage(
-        _STAGE, _stage_info(func, project, worker_env, deps=deps), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(func, project, worker_env, deps=deps),
+        worker_env,
+        output_queue,
     )
 
     assert result["status"] == StageStatus.FAILED
@@ -1971,12 +1945,14 @@ def test_a_failed_stage_leaves_neither_its_failure_nor_its_inputs_in_the_worker(
         return create(*args, **kwargs)
 
     held = list[weakref.ref[_Big]]()
-    deps = {"data": _ref("raw", tag=types.ArtifactTag.INPUT, loader=_LoadsBig(held))}
+    deps = {
+        "data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT, loader=_LoadsBig(held))
+    }
     with monkeypatch.context() as patch:
         patch.setattr(tempfile, "mkstemp", fails_to_create)
         failed = worker.execute_stage(
-            _STAGE,
-            _stage_info(_keeps_nothing, project, worker_env, deps=deps),
+            helpers.WORKER_STAGE,
+            helpers.worker_stage_info(_keeps_nothing, project, worker_env, deps=deps),
             worker_env,
             output_queue,
         )
@@ -1988,9 +1964,16 @@ def test_a_failed_stage_leaves_neither_its_failure_nor_its_inputs_in_the_worker(
     assert held[0]() is None, "the failed stage's 4 MB dependency value is still reachable"
 
     seen = list[BaseException | None]()
-    deps = {"data": _ref("raw", tag=types.ArtifactTag.INPUT, loader=_SeesRecordedFailure(seen))}
+    deps = {
+        "data": helpers.artifact_ref(
+            "raw", tag=types.ArtifactTag.INPUT, loader=_SeesRecordedFailure(seen)
+        )
+    }
     after = worker.execute_stage(
-        _STAGE, _stage_info(_upper, project, worker_env, deps=deps), worker_env, output_queue
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(helpers.upper, project, worker_env, deps=deps),
+        worker_env,
+        output_queue,
     )
 
     assert after["status"] == StageStatus.RAN, after["reason"]
@@ -2073,17 +2056,17 @@ def test_directory_dependency_loads_nested_files_by_relative_path(
     (group / "sub").mkdir(parents=True)
     (group / "a.txt").write_text("alpha")
     (group / "sub" / "b.txt").write_text("beta")
-    info = _stage_info(
+    info = helpers.worker_stage_info(
         _join_group,
         project,
         worker_env,
-        deps={"group": _ref("upstream", tag=types.ArtifactTag.DIRECTORY)},
+        deps={"group": helpers.artifact_ref("upstream", tag=types.ArtifactTag.DIRECTORY)},
     )
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.RAN, result["reason"]
-    assert _output_path(project).read_text() == "a.txt=alpha,sub/b.txt=beta"
+    assert helpers.worker_output_path(project).read_text() == "a.txt=alpha,sub/b.txt=beta"
 
 
 def _deep_directory(data: str) -> dict[str, str]:
@@ -2093,34 +2076,43 @@ def _deep_directory(data: str) -> dict[str, str]:
 def test_directory_output_creates_nested_member_directories(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    info = _stage_info(
+    info = helpers.worker_stage_info(
         _deep_directory,
         project,
         worker_env,
-        outs=[_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)],
+        outs=[helpers.artifact_ref(helpers.WORKER_STAGE, tag=types.ArtifactTag.DIRECTORY)],
     )
 
-    result = worker.execute_stage(_STAGE, info, worker_env, output_queue)
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.RAN, result["reason"]
-    assert (project / "data" / _STAGE / "x" / "y" / "z.txt").read_text() == "hello"
+    assert (project / "data" / helpers.WORKER_STAGE / "x" / "y" / "z.txt").read_text() == "hello"
 
 
 def test_every_missing_output_key_is_reported() -> None:
-    outs = [_ref(_STAGE, "a"), _ref(_STAGE, "b"), _ref(_STAGE, "c")]
+    outs = [
+        helpers.artifact_ref(helpers.WORKER_STAGE, "a"),
+        helpers.artifact_ref(helpers.WORKER_STAGE, "b"),
+        helpers.artifact_ref(helpers.WORKER_STAGE, "c"),
+    ]
 
     with pytest.raises(KeyError) as exc_info:
-        worker._resolve_output_values({"b": 1}, outs, _STAGE)
+        worker._resolve_output_values({"b": 1}, outs, helpers.WORKER_STAGE)
 
     message = str(exc_info.value)
     assert "'a'" in message and "'c'" in message, "every missing key must be named"
 
 
 def test_undeclared_return_keys_are_warned_and_dropped(caplog: pytest.LogCaptureFixture) -> None:
-    outs = [_ref(_STAGE, "a"), _ref(_STAGE, "b")]
+    outs = [
+        helpers.artifact_ref(helpers.WORKER_STAGE, "a"),
+        helpers.artifact_ref(helpers.WORKER_STAGE, "b"),
+    ]
 
     with caplog.at_level(logging.WARNING, logger="pivot.executor.worker"):
-        values = worker._resolve_output_values({"a": 1, "b": 2, "extra": 3}, outs, _STAGE)
+        values = worker._resolve_output_values(
+            {"a": 1, "b": 2, "extra": 3}, outs, helpers.WORKER_STAGE
+        )
 
     assert {ref.identity.key: value for ref, value in values.items()} == {"a": 1, "b": 2}
     assert len(caplog.records) == 1
@@ -2130,7 +2122,7 @@ def test_undeclared_return_keys_are_warned_and_dropped(caplog: pytest.LogCapture
 
 def _path_ref() -> types.ArtifactRef:
     return types.ArtifactRef(
-        identity=types.ArtifactIdentity(producer=_STAGE, key=None),
+        identity=types.ArtifactIdentity(producer=helpers.WORKER_STAGE, key=None),
         format=loaders.PathOnly(),
         python_type=pathlib.Path,
         tag=types.ArtifactTag.DATA,
@@ -2141,7 +2133,8 @@ def test_path_output_must_be_a_path(tmp_path: pathlib.Path) -> None:
     with pytest.raises(
         TypeError,
         match=re.escape(
-            f"Stage '{_STAGE}' returned str; a PathOnly output must return pathlib.Path"
+            f"Stage '{helpers.WORKER_STAGE}' returned str; "
+            + "a PathOnly output must return pathlib.Path"
         ),
     ):
         worker._reject_path_inside_project(_path_ref(), "not a path", tmp_path)
@@ -2163,7 +2156,7 @@ def test_path_output_checks_dependencies_through_symlinks(tmp_path: pathlib.Path
     with pytest.raises(exceptions.StageDefinitionError) as exc_info:
         worker._reject_path_inside_project(_path_ref(), produced, project_root, [link])
     message = str(exc_info.value)
-    assert _STAGE in message
+    assert helpers.WORKER_STAGE in message
     assert str(produced) in message and str(link) in message, "both paths must be named"
     assert produced.read_bytes() == b"result"
 
@@ -2178,7 +2171,7 @@ def test_path_output_inside_the_project_tells_the_author_where_to_write(
         worker._reject_path_inside_project(_path_ref(), produced, tmp_path)
 
     message = str(exc_info.value)
-    assert _STAGE in message and str(produced) in message
+    assert helpers.WORKER_STAGE in message and str(produced) in message
     assert "tempfile.mkdtemp()" in message, "the error must say where to write instead"
     assert produced.read_bytes() == b"result"
 
@@ -2210,7 +2203,9 @@ def test_list_and_tuple_dependencies_are_rebuilt_in_index_order() -> None:
 
 
 def _incremental(key: str, loader: loaders.Loader[object, object]) -> types.ArtifactRef:
-    return _ref(_STAGE, key, tag=types.ArtifactTag.INCREMENTAL, loader=loader)
+    return helpers.artifact_ref(
+        helpers.WORKER_STAGE, key, tag=types.ArtifactTag.INCREMENTAL, loader=loader
+    )
 
 
 def test_first_run_gives_every_incremental_input_its_empty_value(tmp_path: pathlib.Path) -> None:
@@ -2221,7 +2216,7 @@ def test_first_run_gives_every_incremental_input_its_empty_value(tmp_path: pathl
     second = _incremental("b", cast("loaders.Loader[object, object]", loaders.Text()))
 
     values = worker._prepare_incremental_inputs(
-        _STAGE,
+        helpers.WORKER_STAGE,
         [first, second],
         {"prev_a": first.identity, "prev_b": second.identity},
         None,
@@ -2243,7 +2238,7 @@ def test_incremental_input_that_cannot_be_restored_names_the_fix(
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
     ref = _incremental("a", cast("loaders.Loader[object, object]", loaders.Text()))
     state_dir = tmp_path / ".pivot"
-    lock_path = lock.StageLock(_STAGE, lock.get_stages_dir(state_dir)).path
+    lock_path = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(state_dir)).path
     output_hashes = dict[types.ArtifactIdentity, types.HashInfo]()
     if recorded:
         output_hashes[ref.identity] = FileHash(hash="0123456789abcdef", isexec=False)
@@ -2251,7 +2246,7 @@ def test_incremental_input_that_cannot_be_restored_names_the_fix(
 
     with pytest.raises(exceptions.CacheRestoreError) as exc_info:
         worker._prepare_incremental_inputs(
-            _STAGE,
+            helpers.WORKER_STAGE,
             [ref],
             {"prev": ref.identity},
             lock_data["output_hashes"],
@@ -2261,8 +2256,8 @@ def test_incremental_input_that_cannot_be_restored_names_the_fix(
         )
 
     assert str(exc_info.value) == (
-        f"Cache missing for incremental output '{_STAGE}:a'. Run 'pivot pull' to restore it, "
-        + f"or remove '{lock_path}' and rerun to reset this incremental output."
+        f"Cache missing for incremental output '{helpers.WORKER_STAGE}:a'. Run 'pivot pull' "
+        + f"to restore it, or remove '{lock_path}' and rerun to reset this incremental output."
     )
 
 
@@ -2295,7 +2290,7 @@ def test_incremental_restore_keeps_a_tracked_file_at_the_output_path(
 
     with pytest.raises(exceptions.PivotError, match=r"skip/consume/a\.txt\.pvt"):
         worker._prepare_incremental_inputs(
-            _STAGE,
+            helpers.WORKER_STAGE,
             [ref],
             {"prev": ref.identity},
             lock_data["output_hashes"],
@@ -2311,9 +2306,9 @@ def test_incremental_restore_keeps_a_tracked_file_at_the_output_path(
 def test_output_write_refuses_every_output_before_removing_any(tmp_path: pathlib.Path) -> None:
     """One output holding a tracked file fails the stage before any of its outputs is removed."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    first = _ref(_STAGE, "first")
-    tree = _ref(
-        _STAGE,
+    first = helpers.artifact_ref(helpers.WORKER_STAGE, "first")
+    tree = helpers.artifact_ref(
+        helpers.WORKER_STAGE,
         "tree",
         tag=types.ArtifactTag.DIRECTORY,
         loader=cast("loaders.Loader[object, object]", loaders.Text()),
@@ -2343,8 +2338,8 @@ def test_single_output_write_refuses_before_removing_it(tmp_path: pathlib.Path) 
     is cleared.
     """
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    tree = _ref(
-        _STAGE,
+    tree = helpers.artifact_ref(
+        helpers.WORKER_STAGE,
         "tree",
         tag=types.ArtifactTag.DIRECTORY,
         loader=cast("loaders.Loader[object, object]", loaders.Text()),
@@ -2368,7 +2363,7 @@ def test_single_output_refused_before_its_directory_is_created(tmp_path: pathlib
     """A tracked file where a single output's directory belongs fails the stage, naming its
     sidecar, before staging creates any directory on the way to the output."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    ref = _ref(_STAGE)
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE)
     output_path = store.resolve_display_path(ref)
     tracked = output_path.parent
     pvt_path = _helper_track_in_place(tracked, "user input")
@@ -2400,9 +2395,11 @@ def test_writer_failure_leaves_every_output_as_the_last_run_left_it(
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
     json_loader = loaders.JSON[object]()
     refs = {
-        "first": _ref(_STAGE, "first", loader=json_loader),
-        "tree": _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=json_loader),
-        "last": _ref(_STAGE, "last", loader=json_loader),
+        "first": helpers.artifact_ref(helpers.WORKER_STAGE, "first", loader=json_loader),
+        "tree": helpers.artifact_ref(
+            helpers.WORKER_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=json_loader
+        ),
+        "last": helpers.artifact_ref(helpers.WORKER_STAGE, "last", loader=json_loader),
     }
     tree = store.resolve_display_path(refs["tree"])
     tree.mkdir(parents=True)
@@ -2430,7 +2427,7 @@ def test_writer_that_writes_nothing_leaves_the_previous_output(tmp_path: pathlib
     """An output its writer never created fails the stage, naming the output, before the
     previous output is removed."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    ref = _ref(_STAGE, loader=_WritesNothing())
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, loader=_WritesNothing())
     output_path = store.resolve_display_path(ref)
     output_path.parent.mkdir(parents=True)
     output_path.write_text("previous run")
@@ -2449,7 +2446,9 @@ def test_directory_member_its_writer_never_created_leaves_the_previous_output(
     """A directory output's member its writer never created fails the stage, naming the member
     at its path in the output, before the previous output is removed."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    tree = _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=_WritesNothing())
+    tree = helpers.artifact_ref(
+        helpers.WORKER_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=_WritesNothing()
+    )
     output_path = store.resolve_display_path(tree)
     output_path.mkdir(parents=True)
     (output_path / "a.txt").write_text("previous run")
@@ -2466,8 +2465,8 @@ def test_later_writer_that_writes_nothing_leaves_every_output(tmp_path: pathlib.
     """The check that each writer created its output runs before any output is replaced: a later
     sibling that writes nothing leaves the earlier output as the last run left it too."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    first = _ref(_STAGE, "first")
-    second = _ref(_STAGE, "second", loader=_WritesNothing())
+    first = helpers.artifact_ref(helpers.WORKER_STAGE, "first")
+    second = helpers.artifact_ref(helpers.WORKER_STAGE, "second", loader=_WritesNothing())
     first_path = store.resolve_display_path(first)
     first_path.parent.mkdir(parents=True)
     first_path.write_text("previous first")
@@ -2490,8 +2489,8 @@ def test_staged_output_keeps_the_extension_its_writer_reads_the_format_from(
     import matplotlib.pyplot as plt
 
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    ref = _ref(
-        _STAGE,
+    ref = helpers.artifact_ref(
+        helpers.WORKER_STAGE,
         "chart",
         tag=types.ArtifactTag.PLOT,
         loader=cast("loaders.Writer[object]", loaders.MatplotlibFigure()),
@@ -2513,7 +2512,7 @@ def test_tracked_file_that_lands_after_the_old_output_is_removed_is_refused(
     before the staged output is renamed there, fail the stage, naming the sidecar, and stay; the
     rename never replaces them."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    ref = _ref(_STAGE, "out")
+    ref = helpers.artifact_ref(helpers.WORKER_STAGE, "out")
     output_path = store.resolve_display_path(ref)
     output_path.parent.mkdir(parents=True)
     output_path.write_text("previous run")
@@ -2565,9 +2564,9 @@ def test_staged_output_pivot_cannot_remove_never_hides_the_writer_error(
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
-    model = _ref(_STAGE, "model", loader=_WritesUnremovable())
-    metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
-    last = _ref(_STAGE, "last")
+    model = helpers.artifact_ref(helpers.WORKER_STAGE, "model", loader=_WritesUnremovable())
+    metrics = helpers.artifact_ref(helpers.WORKER_STAGE, "metrics", loader=loaders.JSON[object]())
+    last = helpers.artifact_ref(helpers.WORKER_STAGE, "last")
 
     with (
         caplog.at_level(logging.WARNING, logger=worker.logger.name),
@@ -2597,7 +2596,7 @@ def test_writer_failure_gives_a_returned_path_back_where_the_stage_left_it(
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
-    metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
+    metrics = helpers.artifact_ref(helpers.WORKER_STAGE, "metrics", loader=loaders.JSON[object]())
     returned = tmp_path / "scratch" / "model"
     returned.parent.mkdir()
     if kind == "directory":
@@ -2606,10 +2605,15 @@ def test_writer_failure_gives_a_returned_path_back_where_the_stage_left_it(
     else:
         returned.write_text("weights")
     if kind == "directory-output-member":
-        model = _ref(_STAGE, "model", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly())
+        model = helpers.artifact_ref(
+            helpers.WORKER_STAGE,
+            "model",
+            tag=types.ArtifactTag.DIRECTORY,
+            loader=loaders.PathOnly(),
+        )
         value: object = {"weights.bin": returned}
     else:
-        model = _ref(_STAGE, "model", loader=loaders.PathOnly())
+        model = helpers.artifact_ref(helpers.WORKER_STAGE, "model", loader=loaders.PathOnly())
         value = returned
     before = _helper_files_under(returned.parent)
 
@@ -2635,8 +2639,8 @@ def test_writer_failure_keeps_a_returned_path_whose_move_stopped_part_way(
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
-    model = _ref(_STAGE, "model", loader=loaders.PathOnly())
-    metrics = _ref(_STAGE, "metrics", loader=loaders.JSON[object]())
+    model = helpers.artifact_ref(helpers.WORKER_STAGE, "model", loader=loaders.PathOnly())
+    metrics = helpers.artifact_ref(helpers.WORKER_STAGE, "metrics", loader=loaders.JSON[object]())
     returned = tmp_path / "scratch" / "model"
     (returned / "locked").mkdir(parents=True)
     (returned / "locked" / "weights.bin").write_text("weights")
@@ -2681,7 +2685,9 @@ def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
-    tree = _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly())
+    tree = helpers.artifact_ref(
+        helpers.WORKER_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly()
+    )
     output_path = store.resolve_display_path(tree)
     bundle = tmp_path / "scratch" / "bundle.pvt"
     (bundle / "inner").mkdir(parents=True)
@@ -2704,8 +2710,8 @@ def test_pvt_files_inside_a_returned_directory_named_like_a_pvt_are_recorded(
 
 
 def _pvt_member_tree() -> types.ArtifactRef:
-    return _ref(
-        _STAGE,
+    return helpers.artifact_ref(
+        helpers.WORKER_STAGE,
         "tree",
         tag=types.ArtifactTag.DIRECTORY,
         loader=cast("loaders.Loader[object, object]", loaders.Text()),
@@ -2752,7 +2758,9 @@ def test_output_write_stages_a_pvt_member_beside_the_output_never_in_it(
     project_root = tmp_path / "project"
     project_root.mkdir()
     store = store_mod.WorkspaceStore(project_root, "skip", {}, cache_dir=tmp_path / "cache")
-    tree = _ref(_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly())
+    tree = helpers.artifact_ref(
+        helpers.WORKER_STAGE, "tree", tag=types.ArtifactTag.DIRECTORY, loader=loaders.PathOnly()
+    )
     output_path = store.resolve_display_path(tree)
     if previous:
         output_path.mkdir(parents=True)
@@ -2833,12 +2841,12 @@ def test_output_write_that_cannot_record_a_pvt_member_leaves_no_member(
                 no_commit={},
                 cache_dir=None,
                 recorder=functools.partial(
-                    ownership.record_members, tmp_path, tmp_path / ".pivot", _STAGE
+                    ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),
             ),
         )
 
-    assert f"Stage '{_STAGE}'" in str(exc_info.value)
+    assert f"Stage '{helpers.WORKER_STAGE}'" in str(exc_info.value)
     assert reason in str(exc_info.value)
     assert sorted(path.name for path in output_path.parent.iterdir()) == [output_path.name]
     assert sorted(path.name for path in output_path.iterdir()) == ["previous.txt"]
@@ -2850,7 +2858,7 @@ def test_member_record_failure_on_a_later_output_leaves_an_earlier_one(
     """The `*.pvt` members of every output are recorded before any output is replaced: a record
     failure for a later directory output leaves an earlier sibling as the last run left it."""
     store = store_mod.WorkspaceStore(tmp_path, "skip", {}, cache_dir=tmp_path / "cache")
-    first = _ref(_STAGE, "first")
+    first = helpers.artifact_ref(helpers.WORKER_STAGE, "first")
     tree = _pvt_member_tree()
     first_path = store.resolve_display_path(first)
     first_path.parent.mkdir(parents=True)
@@ -2868,7 +2876,7 @@ def test_member_record_failure_on_a_later_output_leaves_an_earlier_one(
                 no_commit={},
                 cache_dir=None,
                 recorder=functools.partial(
-                    ownership.record_members, tmp_path, tmp_path / ".pivot", _STAGE
+                    ownership.record_members, tmp_path, tmp_path / ".pivot", helpers.WORKER_STAGE
                 ),
             ),
         )
@@ -2893,16 +2901,16 @@ def test_stage_fails_when_its_pvt_member_cannot_be_recorded(
 ) -> None:
     """A stage whose `*.pvt` member cannot be recorded as its own fails, naming the stage and the
     reason, and writes nothing at its output's path and leaves no staged copy beside it."""
-    tree = _ref(
-        _STAGE,
+    tree = helpers.artifact_ref(
+        helpers.WORKER_STAGE,
         tag=types.ArtifactTag.DIRECTORY,
         loader=cast("loaders.Loader[object, object]", loaders.Text()),
     )
     _refuse_record(monkeypatch, failure)
 
     result = worker.execute_stage(
-        _STAGE,
-        _stage_info(
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(
             _returns_pvt_member, project, worker_env, deps={}, outs=[tree], no_commit=no_commit
         ),
         worker_env,
@@ -2910,7 +2918,7 @@ def test_stage_fails_when_its_pvt_member_cannot_be_recorded(
     )
 
     assert result["status"] == StageStatus.FAILED, result["reason"]
-    assert f"Stage '{_STAGE}'" in result["reason"]
+    assert f"Stage '{helpers.WORKER_STAGE}'" in result["reason"]
     assert reason in result["reason"]
     output_path = store_mod.WorkspaceStore(project, "skip", {}).resolve_display_path(tree)
     assert not output_path.exists()
@@ -2934,7 +2942,9 @@ def test_queue_writer_joins_partial_writes_and_restarts_after_flush(
     output_queue: mp.Queue[OutputMessage],
 ) -> None:
     ring = worker._OutputRingBuffer()
-    with worker._QueueWriter(_STAGE, output_queue, is_stderr=False, ring_buffer=ring) as writer:
+    with worker._QueueWriter(
+        helpers.WORKER_STAGE, output_queue, is_stderr=False, ring_buffer=ring
+    ) as writer:
         writer.write("ab")
         writer.write("c\n")
         writer.write("partial")
@@ -2943,9 +2953,9 @@ def test_queue_writer_joins_partial_writes_and_restarts_after_flush(
 
     assert ring.snapshot() == [("abc", False), ("partial", False), ("next", False)]
     assert _log_lines(_drain(output_queue)) == [
-        (_STAGE, "abc", False),
-        (_STAGE, "partial", False),
-        (_STAGE, "next", False),
+        (helpers.WORKER_STAGE, "abc", False),
+        (helpers.WORKER_STAGE, "partial", False),
+        (helpers.WORKER_STAGE, "next", False),
     ]
 
 
@@ -2954,7 +2964,9 @@ def test_queue_writer_reads_subprocess_bytes_until_end_of_file(
 ) -> None:
     """Invalid UTF-8 is replaced, and closing the writer does not wait on its reader thread."""
     ring = worker._OutputRingBuffer()
-    writer = worker._QueueWriter(_STAGE, output_queue, is_stderr=False, ring_buffer=ring)
+    writer = worker._QueueWriter(
+        helpers.WORKER_STAGE, output_queue, is_stderr=False, ring_buffer=ring
+    )
     writer.__enter__()
     try:
         subprocess.run(
@@ -2975,7 +2987,9 @@ def test_queue_writer_keeps_a_character_split_across_pipe_reads(
     """A subprocess's non-ASCII output must reach the log intact, wherever the pipe splits it."""
     euro = "€".encode()
     ring = worker._OutputRingBuffer()
-    writer = worker._QueueWriter(_STAGE, output_queue, is_stderr=False, ring_buffer=ring)
+    writer = worker._QueueWriter(
+        helpers.WORKER_STAGE, output_queue, is_stderr=False, ring_buffer=ring
+    )
     writer.__enter__()
     try:
         write_fd = writer.fileno()
@@ -2992,7 +3006,7 @@ def test_queue_writer_keeps_a_character_split_across_pipe_reads(
     finally:
         writer.__exit__(None, None, None)
 
-    assert _log_lines(_drain(output_queue)) == [(_STAGE, "abc€", False)]
+    assert _log_lines(_drain(output_queue)) == [(helpers.WORKER_STAGE, "abc€", False)]
     assert ring.snapshot() == [("abc€", False)]
 
 
@@ -3001,14 +3015,16 @@ def test_queue_writer_reports_a_truncated_character_at_eof(
 ) -> None:
     """Output that ends mid-character is still logged (as U+FFFD), not silently dropped."""
     ring = worker._OutputRingBuffer()
-    writer = worker._QueueWriter(_STAGE, output_queue, is_stderr=False, ring_buffer=ring)
+    writer = worker._QueueWriter(
+        helpers.WORKER_STAGE, output_queue, is_stderr=False, ring_buffer=ring
+    )
     writer.__enter__()
     try:
         _ = os.write(writer.fileno(), b"abc" + "€".encode()[:1])
     finally:
         writer.__exit__(None, None, None)
 
-    assert _log_lines(_drain(output_queue)) == [(_STAGE, "abc\ufffd", False)]
+    assert _log_lines(_drain(output_queue)) == [(helpers.WORKER_STAGE, "abc\ufffd", False)]
 
 
 _LEAKED_CHILD_SCRIPT = textwrap.dedent(

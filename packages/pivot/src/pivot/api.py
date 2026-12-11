@@ -29,6 +29,7 @@ What it gives:
 
 from __future__ import annotations
 
+import functools
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -125,9 +126,15 @@ def stage_fingerprint(
     included; ``use_manifest_cache=False`` walks the stage's code even where that cache holds it.
     Raises ``pivot.exceptions.PivotError`` naming the stage when Pivot refuses to fingerprint it.
     """
-    return registry._compute_fingerprint(  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
-        stage_name, info, use_manifest_cache=use_manifest_cache
+    computed, _evidence = fingerprint.until_current(
+        functools.partial(
+            registry._compute_fingerprint,  # pyright: ignore[reportPrivateUsage] - the API is the registry's public entry
+            stage_name,
+            info,
+            use_manifest_cache=use_manifest_cache,
+        )
     )
+    return computed
 
 
 def manifest_value(key: str, obj: Any) -> str | None:
@@ -156,10 +163,12 @@ def manifest_value(key: str, obj: Any) -> str | None:
     None where Pivot records no such text for ``obj``: a list as a constant, a dataclass field
     with no default, with a default factory (whose code is walked instead) or that a base class
     declares (its key is that base's), and a parameter default the source spells as a literal
-    (the code hash covers it); the walk records no ``default:`` key for any of them. Raises
+    while its live value equals that literal with the same types at every level (the code hash
+    covers it; one whose value differs is its text as above, or else the digest of its form); the
+    walk records no ``default:`` key for any of them. Raises
     ``LookupError`` for a ``default:`` key whose function has no default of that name or whose
     dataclass has no field of that name, and ``ValueError`` for a key this function does not
-    compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``,
+    compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``, ``owner:``,
     ``file:``, a loader's keys other than its methods' (its ``config`` among them), an output's
     ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a wrapper's
     ``__wrapped__`` and a pydantic model's ``model_config``.
