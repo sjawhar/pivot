@@ -140,8 +140,9 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # written before a function gained or lost a default misses, also inside one
 # `fingerprint_pass()`. The version keys each cached AST hash too, so each is computed once more.
 # Version 48 leaves the empty `__annotations__` dict CPython writes on a class's first read of
-# `cls.__annotations__` out of the class's identity and of the hash of a class with no source, so
-# such a class's hash changes once.
+# `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle writes where it is the
+# canonical list `copyreg._slotnames` computes, out of the class's identity and of the hash of a
+# class with no source, so such a class's hash changes once.
 _CACHE_SCHEMA_VERSION = 48
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
@@ -7035,12 +7036,107 @@ module_namespace = _module_namespace
 _CLASS_NAMESPACE_NOISE = frozenset(("__dict__", "__weakref__", "__doc__", "_abc_impl"))
 
 
-def _is_empty_annotations(name: str, value: object) -> bool:
-    """Whether a namespace entry is the empty dict CPython 3.13 stores under `__annotations__` the
-    first time `cls.__annotations__` is read on a class that has none, which says nothing of what
-    defines the class. Only an exact `dict` is taken, so no code of a subclass runs, and a dict
-    subclass or a non-empty dict stays an entry."""
-    return name == "__annotations__" and type(value) is dict and not value
+def _is_lazy_class_cache(cls: type[Any], name: str, value: object) -> bool:
+    """Whether a namespace entry of `cls` is a cache CPython writes there on its own, which says
+    nothing of what defines the class: the empty dict CPython 3.13 stores under `__annotations__`
+    the first time `cls.__annotations__` is read on a class that has none, or the list of slot
+    names `copyreg._slotnames` stores under `__slotnames__` the first time an instance is copied or
+    pickled, where it equals the list `_canonical_slot_names` computes from the `__slots__` the
+    class's MRO declares. A non-`str` name, a dict subclass, a non-empty dict and any other
+    `__slotnames__` value stay entries: `copyreg._slotnames` returns a `__slotnames__` value
+    without a check, so one set by hand changes which slots a copy or a pickle keeps. Only exact
+    types are compared, so no `__eq__` of a subclass runs."""
+    if type(name) is not str:
+        return False
+    if name == "__annotations__":
+        return type(value) is dict and not value
+    if name != "__slotnames__" or type(value) is not list:
+        return False
+    # A snapshot, so the items checked are the items compared.
+    names = tuple(cast("list[object]", value))
+    if any(type(item) is not str for item in names):
+        return False
+    canonical = _canonical_slot_names(cls)
+    return canonical is not None and names == canonical
+
+
+# The names whose entry in a metaclass changes what `copyreg._slotnames` reads of a class (its
+# MRO, a namespace, a name, whether it has `__slots__`) or what its store `cls.__slotnames__ =
+# names` keeps.
+_SLOTNAMES_HOOKS = frozenset(
+    (
+        "__name__",
+        "__mro__",
+        "__dict__",
+        "__slots__",
+        "__slotnames__",
+        "__getattribute__",
+        "__getattr__",
+        "__setattr__",
+    )
+)
+# The exact types of a `__slots__` value whose iteration runs no user code; a `str` is one name.
+_SLOTS_CONTAINERS = (tuple, list, set, frozenset, dict)
+
+
+def _canonical_slot_names(cls: type[Any]) -> tuple[str, ...] | None:
+    """The slot names `copyreg._slotnames` computes for `cls`: the names in the `__slots__` of each
+    class on its MRO, in MRO order, without `__dict__` and `__weakref__`, a private name mangled
+    with the declaring class's name stripped of leading underscores (unchanged where that leaves
+    nothing); none where no class declares `__slots__`. The MRO, namespaces and names are read
+    through `type`'s own descriptors, so no code of a class or a metaclass runs.
+
+    None where copyreg could compute another list than these static reads give, as it reads
+    through attribute lookups, keyed lookups and a store a class or a metaclass can answer: a
+    metaclass of a class on the MRO (but `type` and `object`) holds a name of `_SLOTNAMES_HOOKS`; a
+    class that declares `__slots__` has a name that is not an exact `str` (copyreg calls its
+    `lstrip`); a `__slots__` is not an exact `str` or one of `_SLOTS_CONTAINERS` of exact `str`
+    items; or a namespace read holds a key that is not an exact `str`, whose `__eq__` a keyed
+    lookup would run. Each namespace is read from one snapshot and looked up by no key."""
+    names = list[str]()
+    for klass in _class_mro(cls):
+        for meta in _class_mro(type(klass)):
+            if meta is type or meta is object:
+                continue
+            entries = _exact_str_entries(meta)
+            if entries is None or any(key in _SLOTNAMES_HOOKS for key, _ in entries):
+                return None
+        entries = _exact_str_entries(klass)
+        if entries is None:
+            return None
+        declared = [slots for key, slots in entries if key == "__slots__"]
+        if not declared:
+            continue
+        slots: object = declared[0]
+        class_name = _class_name(klass)
+        if type(class_name) is not str:
+            return None
+        if type(slots) is str:
+            items: tuple[object, ...] = (slots,)
+        elif any(type(slots) is container for container in _SLOTS_CONTAINERS):
+            items = tuple(cast("Iterable[object]", slots))
+        else:
+            return None
+        stripped = class_name.lstrip("_")
+        for item in items:
+            if type(item) is not str:
+                return None
+            if item in ("__dict__", "__weakref__"):
+                continue
+            if item.startswith("__") and not item.endswith("__") and stripped:
+                names.append(f"_{stripped}{item}")
+            else:
+                names.append(item)
+    return tuple(names)
+
+
+def _exact_str_entries(klass: type[Any]) -> tuple[tuple[str, Any], ...] | None:
+    """The entries of `klass`'s own namespace, from one snapshot, or None when a key is not an
+    exact `str`."""
+    entries = tuple(_class_namespace(klass).items())
+    if any(type(key) is not str for key, _ in entries):
+        return None
+    return entries
 
 
 def _class_key(cls: type[Any], *, in_value: bool = False) -> str:
@@ -7154,7 +7250,7 @@ def _computed_class_identity(cls: type[Any]) -> str:
             [name, _form(value).text]
             for name, value in items
             if name not in _IDENTITY_NOISE
-            and not _is_empty_annotations(name, value)
+            and not _is_lazy_class_cache(cls, name, value)
             and not (pydantic and name.startswith("__pydantic_") and name != "__pydantic_fields__")
         ]
         parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
@@ -7821,7 +7917,7 @@ def _sourceless_parts(cls: type) -> list[Any]:
     else:
         for name in sorted(namespace):
             value = namespace[name]
-            if name not in _CLASS_NAMESPACE_NOISE and not _is_empty_annotations(name, value):
+            if name not in _CLASS_NAMESPACE_NOISE and not _is_lazy_class_cache(cls, name, value):
                 parts.append([name, _sourceless_form(value, builder)])
     return parts
 
@@ -7841,7 +7937,7 @@ def _process_sourceless_namespace(cls: type) -> None:
         value = namespace[name]
         if (
             name in _IDENTITY_NOISE
-            or _is_empty_annotations(name, value)
+            or _is_lazy_class_cache(cls, name, value)
             or (pydantic and (name in _PYDANTIC_GENERATED or name.startswith("__pydantic_")))
             or inspect.isfunction(value)
             or any(type(value) is wrapper for wrapper in _FUNCTION_WRAPPERS)
@@ -7905,6 +8001,7 @@ def _pydantic_model_parts(cls: type, builder: _FormBuilder) -> list[Any]:
         and not name.startswith("__pydantic_")
         and name not in decorator_names
         and name not in private
+        and not _is_lazy_class_cache(cls, name, namespace[name])
     ]
     return [
         ["fields", field_forms],
