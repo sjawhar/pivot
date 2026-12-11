@@ -375,12 +375,17 @@ class _Writes:
 
     def drain(self, report: Callable[[BaseException], None] | None = None) -> bool:
         """Drain in order, handing over to present producers. Continue after errors, then raise
-        the first; failed entries leave their marks unrun. With ``report``, each Exception that a
-        write raises goes to ``report`` inside its except block instead, and only an error that
-        is no Exception is raised. On interruption, hand over to a present producer or resume
-        draining before propagating; the resumed drain reports each failed write or flush
+        the first error that is no Exception, an interrupt such as KeyboardInterrupt, or else the
+        first Exception; failed entries leave their marks unrun. An Exception that an interrupt
+        keeps from being raised, whether it came before or after that interrupt, is reported
+        (_report_failed_write) instead of dropped. With ``report``, each Exception that a write
+        raises goes to ``report`` inside its except block instead, and only an interrupt is
+        raised. An interrupt between writes propagates in place of the Exception kept to be
+        raised, which is reported first. Before it propagates, hand over to a present producer or
+        resume draining; the resumed drain reports each failed write or flush
         (_report_failed_write)."""
-        failure: BaseException | None = None
+        failure: Exception | None = None  # The first Exception a write raised, if no interrupt.
+        interrupt: BaseException | None = None  # The first write error that is no Exception.
         wrote = handing = False
         try:
             while True:
@@ -397,11 +402,23 @@ class _Writes:
                 handing = True
                 try:
                     wrote = self._write_then_mark(entry) or wrote
-                except BaseException as error:
-                    if report is not None and isinstance(error, Exception):
+                except Exception as error:
+                    if report is not None:
                         report(error)
-                    else:
-                        failure = error if failure is None else failure
+                    elif interrupt is not None:
+                        _report_failed_write(error)  # The interrupt is raised in its place.
+                    elif failure is None:
+                        failure = error
+                except BaseException as error:
+                    if interrupt is None:
+                        interrupt = error
+                        if failure is not None:
+                            _report_failed_write(failure)  # The interrupt is raised in its place.
+                            failure = None
+        except BaseException:
+            if failure is not None:  # What escapes this loop is raised in its place.
+                _report_failed_write(failure)
+            raise
         finally:
             with self.lock:
                 left = self.owner == threading.get_ident()  # Interrupted between two writes.
@@ -414,6 +431,8 @@ class _Writes:
                         self.stream.flush()
                 except Exception as error:
                     _report_failed_write(error)
+        if interrupt is not None:
+            raise interrupt
         if failure is not None:
             raise failure
         return wrote

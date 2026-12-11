@@ -5668,6 +5668,229 @@ def test_failed_write_in_a_drain_resumed_after_an_interrupt_is_reported(
     assert pipe_result.stderr == _FAILED_WRITE_IN_RESUMED_DRAIN_PIPE.encode(), pipe_result
 
 
+# As _FAILED_WRITE_IN_RESUMED_DRAIN, but on a terminal W1's write raises OSError, its message
+# holding the fragment, and then an interrupt reaches the producer's drain: the object that MODE
+# names, raised once. In between-writes a line trace raises KeyboardInterrupt at the top of
+# drain's loop, the line found in the function's code object, once W1's write has failed and
+# before W2's starts; in w2-keyboard-interrupt and w2-system-exit W2's write raises it. The case
+# keeps the error that the producer's logging call raised, with whether it is that object, and the
+# message of each record whose failure reached the handler's handleError. From W1's failure on, it
+# keeps what the producer's thread writes other than a record's line, and writes the number of
+# logging error reports in it and a summary of it: its first two lines and its last, or nothing.
+# Once takeover has returned and the deferral has ended, it logs next, which the handler's own
+# handle writes as it is.
+_INTERRUPT_AFTER_A_FAILED_WRITE = (
+    _WATCHDOG
+    + r"""
+import contextvars, dis, logging
+from pivot.cli import _own_emit, _run_common
+
+TERMINAL = sys.stderr.isatty()
+INTERRUPT = {
+    'between-writes': KeyboardInterrupt('ctrl-c between W1 and W2'),
+    'w2-keyboard-interrupt': KeyboardInterrupt('ctrl-c in W2'),
+    'w2-system-exit': SystemExit('exit in W2'),
+}[MODE]
+a_in = threading.Event()
+w2_paused = threading.Event()
+release_p = threading.Event()
+w1_failed = threading.Event()
+injected = []
+p_errors = []
+handled = []  # the message of each record whose failure reached handleError
+flushes = [0]
+reported = []  # what the producer's thread writes, other than a record's line, once W1 failed
+
+drain_code = _own_emit._Writes.drain.__code__
+# The line that takes the writes' lock at the top of drain's loop: the first read of a lock
+# attribute in the order of the function's code object.
+loop_top = next(
+    ins.positions.lineno for ins in dis.get_instructions(drain_code) if ins.argval == 'lock'
+)
+
+
+def _trace_between_writes(frame, event, arg):
+    if frame.f_code is drain_code and event == 'line' and frame.f_lineno == loop_top:
+        if w1_failed.is_set() and not injected:
+            injected.append(True)
+            sys.settrace(None)
+            raise INTERRUPT
+    return _trace_between_writes
+
+
+class FailsW1ThenInterrupts:
+    def __init__(self, target):
+        self.target = target
+
+    def isatty(self):
+        return self.target.isatty()
+
+    def write(self, text):
+        if text == 'A\n':
+            if TERMINAL:
+                a_in.set()
+                assert w2_paused.wait(60), 'producer never paused in W2 flush'
+                return self.target.write(text)
+            written = self.target.write(text)
+            a_in.set()
+            return written
+        if TERMINAL and text == 'E:W1\n':
+            w1_failed.set()
+            raise OSError('w1 failed:' + RAW)
+        if TERMINAL and text == 'E:W2\n' and MODE != 'between-writes':
+            injected.append(True)
+            raise INTERRUPT
+        on_producer = threading.current_thread().name == 'p-f3'
+        if w1_failed.is_set() and on_producer and not text.startswith('E:'):
+            reported.append(text)
+            return len(text)
+        return self.target.write(text)
+
+    def flush(self):
+        if TERMINAL and threading.current_thread().name == 'p-f3':
+            flushes[0] += 1
+            if flushes[0] == 2 and not w2_paused.is_set():
+                w2_paused.set()
+                assert release_p.wait(60), 'producer never released'
+                if MODE == 'between-writes':
+                    sys.settrace(_trace_between_writes)
+        self.target.flush()
+
+
+class TwoQueuedForProducer(logging.StreamHandler):
+    worker = None
+
+    def handle(self, record):
+        if record.getMessage() == 'next':
+            self.stream.write('next\n')
+            return True
+        self.worker = threading.Thread(
+            target=contextvars.copy_context().run, args=(self.produce,), name='p-f3', daemon=True
+        )
+        self.worker.start()
+        self.stream.write('A\n')
+        return True
+
+    def handleError(self, record):
+        handled.append(record.getMessage())
+        super().handleError(record)
+
+    def produce(self):
+        assert a_in.wait(60), 'A never started'
+        try:
+            for name in ('W1', 'W2'):
+                record = logger.makeRecord(
+                    logger.name, logging.WARNING, 'pipeline.py', 1, name, (), None
+                )
+                logging.Handler.handle(self, record)
+        except BaseException as error:
+            p_errors.append((type(error).__name__, str(error), error is INTERRUPT))
+        finally:
+            sys.settrace(None)
+
+
+def _scenario():
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    root.handlers[:] = [handler]
+    try:
+        with _run_common.defer_console_logging(hold_now=False) as console:
+            try:
+                root.warning('x')
+            finally:
+                release_p.set()
+            handler.worker.join(20)
+            assert not handler.worker.is_alive(), 'producer did not end'
+            assert bool(injected) is TERMINAL, (injected, TERMINAL)
+            assert handler.stream is sys.stderr, 'stream not restored after the interrupt'
+            console.start_holding()
+    finally:
+        root.handlers[:] = saved
+    lines = ''.join(reported).splitlines()
+    summary = ' | '.join(lines[:2] + lines[-1:]) if lines else 'nothing'
+    sys.stderr.write('p_errors: ' + repr(p_errors) + '\n')
+    sys.stderr.write('handleError: ' + repr(handled) + '\n')
+    sys.stderr.write('reports: ' + str(lines.count('--- Logging error ---')) + '\n')
+    sys.stderr.write('reported: ' + summary + '\n')
+    logger.warning('next')
+
+
+previous = sys.stderr
+sys.stderr = FailsW1ThenInterrupts(previous)
+try:
+    handler = TwoQueuedForProducer(sys.stderr)
+    handler.setFormatter(logging.Formatter('E:%(message)s'))
+    logger = logging.getLogger('own-handle-interrupt-after-a-failed-write')
+    logger.propagate = False
+    logger.handlers[:] = [handler]
+    _returned_or_exit(_scenario)
+finally:
+    sys.stderr = previous
+"""
+)
+# On a terminal, after each case's own lines: no failure reached handleError, and W1's failure was
+# reported once, as Pivot's handleError hook reports one, its message escaped. Then next printed.
+_W1_REPORTED_THEN_NEXT = (
+    "handleError: []\nreports: 1\n"
+    "reported: --- Logging error --- | Traceback (most recent call last): | "
+    f"OSError: w1 failed:{_VISIBLE}\nnext\nreturned\n"
+)
+# On a pipe there is no collection, failure or interrupt: every line prints directly and nothing
+# is reported.
+_INTERRUPT_AFTER_A_FAILED_WRITE_PIPE = (
+    "A\nE:W1\nE:W2\np_errors: []\nhandleError: []\nreports: 0\nreported: nothing\nnext\nreturned\n"
+)
+
+
+# Each case's own lines on a terminal: A, then E:W2 only where the interrupt came between the
+# writes, and the very interrupt raised, which reached the producer's logging call.
+@pytest.mark.parametrize(
+    ("mode", "expected_pty"),
+    (
+        pytest.param(
+            "between-writes",
+            "A\nE:W2\np_errors: [('KeyboardInterrupt', 'ctrl-c between W1 and W2', True)]\n",
+            id="interrupt-between-writes",
+        ),
+        pytest.param(
+            "w2-keyboard-interrupt",
+            "A\np_errors: [('KeyboardInterrupt', 'ctrl-c in W2', True)]\n",
+            id="w2-write-raises-keyboard-interrupt",
+        ),
+        pytest.param(
+            "w2-system-exit",
+            "A\np_errors: [('SystemExit', 'exit in W2', True)]\n",
+            id="w2-write-raises-system-exit",
+        ),
+    ),
+)
+def test_failed_write_before_an_interrupt_in_drain_is_reported_and_the_interrupt_propagates(
+    terminal_probe_driver: terminal_probe.Probe, mode: str, expected_pty: str
+) -> None:
+    """A copied-context producer queues W1 and W2 behind Call 1's held A and takes over the
+    drain, as in ``test_failed_write_in_a_drain_resumed_after_an_interrupt_is_reported``. W1's
+    write raises ``OSError``, its message holding control characters. Then an interrupt arrives:
+    a line trace raises ``KeyboardInterrupt`` at the top of ``_Writes.drain``'s loop, found in
+    its code object, before W2's write starts, or W2's write raises ``KeyboardInterrupt`` or
+    ``SystemExit``. The earlier ``OSError`` neither goes unreported nor stands in for the
+    interrupt: it is reported once on stderr as Pivot's ``Handler.handleError`` hook reports an
+    error, each outside text escaped, and never reaches ``handleError``, while the interrupt
+    raised, the same object, reaches the producer's logging call. Between the writes W2 still
+    prints. The stream is restored, TUI takeover returns under a watchdog that only guards
+    against a hang, and a next record logged through the handler prints. On a pipe no
+    collection, failure or interrupt occurs, and every line prints directly. Owners:
+    ``_own_emit._Writes.drain``, reporting through ``_own_emit._report_failed_write``, and
+    ``_own_emit._Writes.take_turn``."""
+    probe = terminal_probe_driver
+    source = f"MODE = {mode!r}\n" + _INTERRUPT_AFTER_A_FAILED_WRITE
+    root = probe_helpers.pipeline_project(probe, "own-handle-interrupt-after-failed-write", source)
+
+    pty_result, pipe_result = probe_helpers.run_pty_and_pipe(probe, root)
+
+    assert pty_result.stderr == (expected_pty + _W1_REPORTED_THEN_NEXT).encode(), pty_result
+    assert pipe_result.stderr == _INTERRUPT_AFTER_A_FAILED_WRITE_PIPE.encode(), pipe_result
+
+
 # Two copied-context direct writers queue W1 and W2 behind the outer call's held A. The trace
 # interrupts W1 at _write_then_mark's call event, before its pop, or parks main at the line that
 # takes its dequeue lock, found in the function's code object, while a helper holds that lock and
