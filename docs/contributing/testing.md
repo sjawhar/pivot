@@ -45,7 +45,15 @@ def test_it():
 
 ### Global State (autouse)
 
-`conftest.py` has autouse fixtures that reset state between tests: `reset_pivot_state` (points the project root cache at a shared default project and clears the config cache) and `restore_import_machinery` (undoes import-hook changes).
+`conftest.py` has autouse fixtures that reset state between tests:
+
+- `reset_pivot_state` points the project root cache at a shared default project and clears the
+  config cache.
+- `restore_import_machinery` undoes import-hook changes.
+- `restore_stage_pool_picklers` restores the `reducer_override` class attributes on
+  standard-library `ForkingPickler` and joblib's `CustomizablePickler` when loaded, removing hooks
+  absent before the test. This includes joblib first loaded during the test. The fixture does not
+  import joblib itself.
 
 **Never** manually reset these in individual tests or create duplicate fixtures. For a project of your own, use `set_project_root`, `pipeline_dir`, `mock_discovery`, or `isolated_pivot_dir(runner, tmp_path)` in place of `runner.isolated_filesystem()`.
 
