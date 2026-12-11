@@ -93,10 +93,18 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   reference where the module it advertises holds it as the same object
   (`core._sent_by_reference`, `core._load_reference`); any other object with function metadata
   (`core._function_metadata`), and a value read directly (`core._Bindings`), go with their own
-  type's reduce, whose failure raises `exceptions.UnsendableValueError`; the rest go as pickle
-  sends them. A change to one hook is a change to both, and to `core._JobPickler` and
-  `core._ModuleTrialPickler` (a sent submodule's trial, `core._pickles_alone`), which inherit it
-  with `_refuses_unsendable_reads` off, so a trial counts only the refusal of an object with
+  reduction: `core._own_reduction` calls the dispatch table entry for the type, else
+  `__reduce_ex__`, else `__reduce__` only where the former's lookup raises `AttributeError`.
+  A present `None` is called; other lookup errors propagate. `core._check_reduction` checks the
+  reduce value with the C pickler, persisting its parts, and replaces its items iterators with
+  `None` for that check so none is consumed. It checks each iterator's type through its MRO
+  dictionaries for `__next__`, through `type`'s own descriptors. An object with function metadata
+  or already read directly gets `exceptions.UnsendableValueError` if either helper fails; the
+  continuation rule below handles other failures. Success returns the reduce value unchanged.
+  A change to one hook is a change to both,
+  and to `core._JobPickler` and `core._ModuleTrialPickler` (a sent submodule's trial,
+  `core._pickles_alone`), which inherit it with `_refuses_unsendable_reads` off, keeping pickle's
+  error for direct reads without continuing past it. A trial counts only the refusal of an object with
   function metadata as sent. How it reads to a user: `docs/architecture/execution.md`, "Library
   wrappers and values Pivot cannot send". Rules an agent would miss:
   - Never send a refused wrapper as the function it wraps: a `wrapt` wrapper reports that
@@ -111,11 +119,21 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     Otherwise the module's definition order, or the names of the class's entries, which
     cloudpickle sends sorted, decide whether a value is refused. A function the class holds that
     goes by reference, as a library's does, sends nothing it captures, so its captures stay unread.
+  - `core._reduce_other_object` runs each object's own reduction when reads are kept. If it fails
+    before a direct read is known, it retains that exact object and error in the shared bindings.
+    Only then, when the dump is certain to fail, it substitutes a placeholder and continues the
+    same serialization to find later function bindings, including through the subclass probe.
+    Later failures cannot replace the first, and the failed object's reducer is never called
+    again, including through the probe. At dump exit, if traversal finished and a function sent by
+    value reads that object directly, `core.Pickler.dump` raises the named refusal from the
+    retained error. Otherwise it raises that original error unchanged. It never starts a second
+    serialization for diagnosis, so neither successful nor failed reducers are replayed.
   - The refusal reaches the engine through `core.StageCall`, one per submission:
-    `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), since
-    loky's feeder replaces the error with its generic `PicklingError`, and the engine reads
-    `StageCall.refusal_for` once the future fails. `StageCall.__reduce__` sends only a reference
-    that loads as `core.execute_stage_as_job`, never the slot.
+    `core.Pickler.dump` records the first refusal's message in it (loky's `_CallItem.fn`), whether
+    raised immediately or after collecting later direct reads, since loky's feeder replaces the
+    error with its generic `PicklingError`, and the engine reads `StageCall.refusal_for` on failure.
+    `StageCall.__reduce__` sends only a reference that loads as `core.execute_stage_as_job`,
+    never the slot.
 - `core._init_worker` sets each worker's default start method to `spawn` and installs
   `core._forking_reducer_override` on `multiprocessing.reduction.ForkingPickler`, with which a
   stage's pools pickle. How they work and their limits: their docstrings and

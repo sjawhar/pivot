@@ -345,9 +345,9 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # (``_extract_code_globals``), whose values it sends with a function by value, which
 # ``_Bindings.add_module`` takes for each function of a module sent whole before any attribute
 # of the module pickles, and ``_Bindings.add_class`` for each function a class sent by value
-# carries before any entry of the class's dictionary pickles, so neither the order of the module's
-# definitions nor the names of the class's entries decide whether
-# ``exceptions.UnsendableValueError`` refuses a value one of those functions reads.
+# carries before any entry of the class's dictionary pickles. ``Pickler.dump`` defers the first
+# own-reduction failure that is not yet a direct read and continues the same, already-failed dump
+# to find later reads. It never replays a pickle or a failed reducer to diagnose that failure.
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
     _MAKE_FUNCTION: Final = cloudpickle_module._make_function  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
@@ -388,10 +388,15 @@ class Pickler(cloudpickle.Pickler):
     the reads of the functions a class sent by value carries before its dictionary pickles, and
     sends every other object by ``_reduce_other_object``: a function and a module of a subclass of
     ``ModuleType`` as cloudpickle does, and any other object by reference where its module holds
-    it under the qualified name it advertises as the same object, else with its own type's reduce,
-    refusing with ``exceptions.UnsendableValueError`` one that advertises such a name, or that the
-    code it sends by value reads directly (``_refuses_unsendable_reads``), whose own reduce fails,
-    naming the binding its pickle reached it through (``_Bindings``)."""
+    it under the qualified name it advertises as the same object, else with its own reduction:
+    the dispatch table's entry, else ``__reduce_ex__``, else ``__reduce__`` where the former is
+    absent. It checks the reduce value without pickling its parts or consuming its iterators.
+    ``exceptions.UnsendableValueError`` refuses an object that advertises such a name, or that
+    code sent by value reads directly (``_refuses_unsendable_reads``), whose reduction fails,
+    naming its binding (``_Bindings``). A failure not yet read directly is retained while that
+    same, already-failed serialization continues with placeholders to find later direct reads.
+    At dump exit that exact object's error is raised, contextual only if traversal completed and
+    found a direct read. Neither a successful nor a failed pickle is replayed for diagnosis."""
 
     # Whether the refusal, ``exceptions.UnsendableValueError``, reaches a value that a function this
     # pickler sends by value reads directly, whatever its type (``_Bindings``): the stage's code,
@@ -418,11 +423,30 @@ class Pickler(cloudpickle.Pickler):
 
     @override
     def dump(self, obj: object) -> None:
+        """Record one refusal, finishing an already-failed dump to discover later direct reads.
+
+        Only an own-reduction failure can start continuation with placeholders. If traversal
+        cannot finish, retain the first error unchanged. Never start another serialization.
+        """
         receiver: StageCall | None = None
         if type(obj) is loky.process_executor._CallItem and type(obj.fn) is StageCall:  # pyright: ignore[reportPrivateUsage] - loky's feeder keeps the submitted callable here
             receiver = cast("StageCall", obj.fn)
         try:
-            super().dump(obj)
+            completed = False
+            try:
+                super().dump(obj)
+                completed = True
+            except Exception:  # noqa: BLE001 - a retained earlier failure keeps precedence
+                if self._bindings.failure is None:
+                    raise
+            failure = self._bindings.failure
+            if failure is not None:
+                value, error = failure
+                if completed and self._bindings.read_directly(value):
+                    raise exceptions.UnsendableValueError(
+                        _refusal_message(self._bindings.binding(value), value, None)
+                    ) from error
+                raise error
         except exceptions.UnsendableValueError as error:
             if receiver is not None and receiver.refusal is None:
                 receiver.refusal = str(error)
@@ -574,12 +598,17 @@ class _Bindings:
     the class's qualified name (``add_namespace``, ``add_module``, ``add_class``). An object's
     first binding stays its own. Where ``reads`` is set, the values that a function's code reads
     directly are kept apart too (``read_directly``): the refusal reaches them whatever their type.
-    Each object is kept by its id beside the object, which keeps that id from going to another
-    object while the pickler lasts, so no lookup runs an object's ``__eq__`` or ``__hash__``."""
+    ``_reduce_other_object`` retains the first own-reduction failure not yet read directly
+    (``failure``) and continues that same, already-failed dump with placeholders, so later
+    functions and their direct reads are reached, including through the shared subclass probe.
+    Each object is kept by its id beside the object, so no lookup runs its ``__eq__`` or
+    ``__hash__``."""
 
     def __init__(self, reads: bool) -> None:
         self._names = dict[int, _Binding]()
         self._reads = dict[int, object]() if reads else None
+        self.reads = reads
+        self.failure: tuple[object, Exception] | None = None
 
     def add_function(
         self, func: _stdlib_types.FunctionType, globals_read: dict[str, object]
@@ -822,6 +851,66 @@ def _load_reference(module_name: str, qualname: str) -> object:
     return found
 
 
+_NO_REDUCER: Final = object()
+
+
+def _own_reduction(pickler: cloudpickle.Pickler, obj: object) -> object:
+    """Run pickle's own lookup once: dispatch table, __reduce_ex__, then absent-only __reduce__."""
+    reducer = pickler.dispatch_table.get(type(obj), _NO_REDUCER)
+    if reducer is not _NO_REDUCER:
+        return cast("typing.Callable[[object], object]", reducer)(obj)
+    method: object = getattr(obj, "__reduce_ex__", _NO_REDUCER)
+    if method is not _NO_REDUCER:
+        return cast("typing.Callable[[int], object]", method)(pickler.proto)
+    method = getattr(obj, "__reduce__", _NO_REDUCER)
+    if method is not _NO_REDUCER:
+        return cast("typing.Callable[[], object]", method)()
+    raise pickle.PicklingError(f"cannot pickle {type(obj).__qualname__!r} object")
+
+
+@final
+class _ReductionCheck(pickle.Pickler):
+    """Run the C pickler's checks of one reduce value, persisting every part instead of saving it."""
+
+    def __init__(self, protocol: int, obj: object, reduced: object) -> None:
+        super().__init__(_Discarded(), protocol=protocol)
+        self._obj = obj
+        self._reduced = reduced
+
+    @override
+    def persistent_id(self, obj: object) -> int | None:
+        return None if obj is self._obj else 0
+
+    @override
+    def reducer_override(  # pyright: ignore[reportIncompatibleMethodOverride] - bound hook
+        self, obj: object
+    ) -> object:
+        return self._reduced if obj is self._obj else NotImplemented
+
+
+def _check_reduction(protocol: int, obj: object, reduced: object) -> None:
+    """Check the reduction itself, never its parts, without consuming either items iterator."""
+    if _of_type(reduced, str):
+        _ReductionCheck(protocol, obj, reduced).dump(obj)
+        return
+    if not _of_type(reduced, tuple):
+        # NotImplemented returned from reducer_override would run the object's reduce again.
+        raise pickle.PicklingError("__reduce__ must return a string or tuple")
+    checked = list(_TUPLE_ITEMS(cast("tuple[object, ...]", reduced)))
+    for index, position in ((3, "fourth"), (4, "fifth")):
+        if len(checked) <= index or checked[index] is None:
+            continue
+        items = checked[index]
+        # PyIter_Check reads tp_iternext, not __iter__, and accepts an inherited __next__ too.
+        if not any("__next__" in _CLASS_DICT(base) for base in _CLASS_MRO(type(items))):
+            raise pickle.PicklingError(
+                f"{position} element of the tuple returned by __reduce__ must be an iterator, "
+                + f"not {type(items).__name__}"
+            )
+        checked[index] = None
+    _ReductionCheck(protocol, obj, tuple(checked)).dump(obj)
+
+
 def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj: object) -> object:
     """The reduce of ``obj``, no class by its own type, in ``Pickler``, which takes an exact module
     before it, and in ``_SubclassProbe``, which keeps the sending pickler's ``bindings``: the
@@ -833,28 +922,41 @@ def _reduce_other_object(pickler: cloudpickle.Pickler, bindings: _Bindings, obj:
     one that advertises a module and a qualified name (``_function_metadata``) under which its
     module holds it as the same object goes by reference (``_sent_by_reference``), whatever its
     type, and its own reduce never runs, though it would raise, as a ``wrapt`` wrapper's does. Any
-    other that advertises them, and one that a function sent by value reads directly
-    (``_Bindings.read_directly``), goes with the reduce of its own type that the C pickler would
-    use, its dispatch table's entry for the type, else the object's ``__reduce_ex__``, handed to
-    pickle, which does not run it again; where that raises, the refusal,
-    ``exceptions.UnsendableValueError``, names what holds the object (``_refusal_message``),
-    caused by that error, so a wrapper never goes as the function it wraps. Every other object
-    goes as pickle sends it, with pickle's error: one that advertises neither and that only
-    another value holds, such as a lock in a list."""
+    other object, when reads are kept or it advertises function metadata, uses the C pickler's
+    own reduction: ``_own_reduction`` calls its dispatch table's entry, else ``__reduce_ex__``,
+    else ``__reduce__`` only where the former's lookup raises AttributeError.
+    ``_check_reduction`` checks the value itself without pickling its parts or consuming its
+    iterators. Success returns the reduction unchanged, never calling the reducer twice.
+    A failure of either refuses an object with metadata or already read directly. Otherwise it
+    retains that first object and error in ``bindings.failure``, and continues the same,
+    already-failed dump with placeholders to reach later direct reads. Once a failure is
+    retained, later failures cannot replace it, and that object's reducer never runs again,
+    including through the subclass probe's shared bindings. ``Pickler.dump`` raises the retained
+    error at exit, contextual only if traversal completed and found it read directly. A stage
+    pool's and a module trial's bindings keep no reads, so every object without metadata keeps
+    pickle's own reduction and error."""
     if type(obj) is _stdlib_types.FunctionType:
         return pickler._function_reduce(obj)
     if _of_type(obj, _stdlib_types.ModuleType):
         return NotImplemented
+    if bindings.failure is not None and bindings.failure[0] is obj:
+        return tuple, ()
     metadata = _function_metadata(obj)
     if metadata is not None:
         if _sent_by_reference(obj, *metadata):
             return _load_reference, metadata
-    elif not bindings.read_directly(obj):
+    elif not bindings.reads:
         return NotImplemented
     try:
-        reducer = pickler.dispatch_table.get(type(obj))
-        return obj.__reduce_ex__(pickler.proto) if reducer is None else reducer(obj)
-    except Exception as error:  # noqa: BLE001 - any failure of its own reduce refuses it
+        reduced = _own_reduction(pickler, obj)
+        _check_reduction(pickler.proto, obj, reduced)
+        return reduced
+    except Exception as error:  # noqa: BLE001 - retain or refuse any own-reduction failure
+        if bindings.failure is not None:
+            return tuple, ()
+        if metadata is None and not bindings.read_directly(obj):
+            bindings.failure = (obj, error)
+            return tuple, ()
         raise exceptions.UnsendableValueError(
             _refusal_message(bindings.binding(obj), obj, metadata)
         ) from error
@@ -1044,9 +1146,9 @@ class _SubclassProbe(cloudpickle.Pickler):
     type: it reduces a class as ``pickler`` does (``_cloudpickle_class_reduce``) and sends or
     refuses every other object as ``pickler`` does (``_reduce_other_object``), with ``pickler``'s
     ``bindings``, which it adds the reads of each function and the dictionary of each class it
-    sends by value to, with what each function of such a class that goes by value reads, so the
-    refusal, ``exceptions.UnsendableValueError``, leaves the probe, and the dump that asked,
-    naming what it refused."""
+    sends by value to, with what each function of such a class that goes by value reads. A known
+    refusal leaves the probe and the dump that asked; an unsent object not yet read directly is
+    retained in those bindings while the same, already-failed dump reaches later reads."""
 
     def __init__(
         self, cls: type, subclasses: set[int], pickler: pickle.Pickler, bindings: _Bindings
@@ -1506,6 +1608,7 @@ _CLASS_DICT: Final = cast(
 _CLASS_BASES: Final = cast(
     "typing.Callable[[type], tuple[type, ...]]", vars(type)["__bases__"].__get__
 )
+_CLASS_MRO: Final = cast("typing.Callable[[type], tuple[type, ...]]", vars(type)["__mro__"].__get__)
 _METHOD_FUNC: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__func__"].__get__)
 _METHOD_SELF: Final = cast("_MemberRead", vars(_stdlib_types.MethodType)["__self__"].__get__)
 _STATICMETHOD_FUNC: Final = cast("_MemberRead", vars(staticmethod)["__func__"].__get__)

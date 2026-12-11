@@ -5405,6 +5405,452 @@ def test_a_stage_pool_keeps_pickles_error_for_a_lock_a_class_function_captures(
     assert type(raised.value.__cause__) is TypeError, "pickle's own error should cause it"
 
 
+def _helper_reduce_capture_from_table(
+    calls: list[object], value: object
+) -> tuple[type[int], tuple[int]]:
+    calls.append(value)
+    return int, (1009,)
+
+
+def test_an_exact_type_dispatch_reducer_precedes_the_objects_own_reducer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = _HelperRefusingProxy(_square, _PROXIED)
+    table_calls = list[object]()
+    reducer = functools.partial(_helper_reduce_capture_from_table, table_calls)
+    monkeypatch.setitem(executor_core.Pickler.dispatch_table, type(value), reducer)
+    call = _helper_reader_over({"VALUE": value}, "read_value")
+
+    loaded = _helper_sent_by_the_coordinator(call)
+
+    assert loaded() == 1009, "the table's reduction should reconstruct the captured value"
+    assert len(table_calls) == 1 and table_calls[0] is value, (
+        "the exact-type dispatch reducer should run once, on the captured object itself"
+    )
+    assert value.reductions == 0, "the object's refusing reducer must never run"
+
+
+_REDUCED_CAPTURE = """\
+class Value:
+    def __init__(self):
+        self.reductions = 0
+        self.offset = 1000
+        self.items = []
+        self.mapping = {{}}
+
+    def __reduce_ex__(self, protocol):
+        self.reductions += 1
+        return {reduction}
+
+    def __call__(self, x):
+        return x * x + self.offset
+
+    def append(self, value):
+        self.items.append(value)
+
+    def __setitem__(self, key, value):
+        self.mapping[key] = value
+
+{extra}
+
+def set_state(value, state):
+    value.offset = state["offset"]
+
+
+VALUE = Value()
+
+
+def call():
+    return {expression}
+"""
+
+
+def _helper_loaded_capture(
+    tmp_path: pathlib.Path, call: object, *, module_source: str
+) -> tuple[int, str, str]:
+    """Run a sent function in a fresh interpreter, with its original module available by name."""
+    (tmp_path / "wp_reduced_capture.py").write_text(module_source)
+    buffer = io.BytesIO()
+    executor_core.Pickler(buffer).dump(call)
+    payload = tmp_path / "capture.pickle"
+    payload.write_bytes(buffer.getvalue())
+    ran = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, pickle, sys; "
+            + "call = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes()); print(repr(call()))",
+            str(payload),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return ran.returncode, ran.stdout.strip(), ran.stderr
+
+
+def test_a_direct_capture_uses_pickles_reduce_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """An absent __reduce_ex__ retains __reduce__, called once, and loads as a working callable."""
+    source = """\
+class Value:
+    def __init__(self):
+        self.reductions = 0
+
+    def __getattribute__(self, name):
+        if name == "__reduce_ex__":
+            raise AttributeError(name)
+        return object.__getattribute__(self, name)
+
+    def __reduce__(self):
+        self.reductions += 1
+        return type(self), ()
+
+    def __call__(self, x):
+        return x * x + 1000
+
+
+VALUE = Value()
+
+
+def call():
+    return VALUE(3)
+"""
+    with _helper_project_module(monkeypatch, source, "wp_reduced_capture") as module:
+        found = _helper_loaded_capture(tmp_path, module.call, module_source=source)
+
+    assert found == (0, "1009", ""), "the fallback should load and run in a fresh interpreter"
+    assert module.VALUE.reductions == 1, "the successful pickle should run the fallback once"
+
+
+@pytest.mark.parametrize(
+    ("lookup", "cause"),
+    [
+        pytest.param(
+            'if name in ("__reduce_ex__", "__reduce__"):\n            raise AttributeError(name)',
+            pickle.PicklingError,
+            id="neither-reduce-present",
+        ),
+        pytest.param(
+            'if name == "__reduce_ex__":\n            raise RuntimeError("reduce lookup failed")',
+            RuntimeError,
+            id="reduce-ex-lookup-raises",
+        ),
+        pytest.param(
+            'if name == "__reduce_ex__":\n            return None',
+            TypeError,
+            id="reduce-ex-is-none",
+        ),
+        pytest.param(
+            'if name == "__reduce_ex__":\n            raise AttributeError(name)\n'
+            + '        if name == "__reduce__":\n            return None',
+            TypeError,
+            id="reduce-is-none",
+        ),
+    ],
+)
+def test_a_direct_capture_refuses_a_failed_reduce_lookup(
+    monkeypatch: pytest.MonkeyPatch, lookup: str, cause: type[Exception]
+) -> None:
+    source = (
+        "class Value:\n    def __getattribute__(self, name):\n        "
+        + lookup
+        + "\n        return object.__getattribute__(self, name)\n\n\n"
+        + "VALUE = Value()\n\n\ndef call():\n    return VALUE\n"
+    )
+    copies = _helper_held_copies(monkeypatch, source, "wp_reduced_capture")
+
+    with pytest.raises(Exception) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(copies["call"])
+
+    assert (type(raised.value), str(raised.value)) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'VALUE'", kind="wp_reduced_capture.Value"),
+    ), "a failed own lookup should name the binding, own type and repair"
+    assert type(raised.value.__cause__) is cause, "the actual lookup failure should cause it"
+
+
+@pytest.mark.parametrize(
+    ("reduction", "extra"),
+    [
+        pytest.param("(int,)", "", id="short-tuple"),
+        pytest.param("(int, (), None, None, None, None, None)", "", id="seven-tuple"),
+        pytest.param("(int, [])", "", id="non-tuple-arguments"),
+        pytest.param("(3, ())", "", id="uncallable-first-item"),
+        pytest.param("NotImplemented", "", id="not-implemented"),
+        pytest.param("None", "", id="none"),
+        pytest.param("(list, (), None, [])", "", id="list-items-not-iterator"),
+        pytest.param("(dict, (), None, None, {})", "", id="dict-items-not-iterator"),
+        pytest.param("(Value, (), {}, None, None, 3)", "", id="uncallable-state-setter"),
+        pytest.param("'MISSING'", "", id="missing-global"),
+        pytest.param(
+            "object.__reduce_ex__(self, protocol)",
+            "    @property\n    def __class__(self):\n        return int\n",
+            id="newobj-wrong-own-class",
+        ),
+    ],
+)
+def test_a_direct_capture_refuses_an_invalid_reduce_value(
+    monkeypatch: pytest.MonkeyPatch, reduction: str, extra: str
+) -> None:
+    source = _REDUCED_CAPTURE.format(reduction=reduction, extra=extra, expression="VALUE")
+    copies = _helper_held_copies(monkeypatch, source, "wp_reduced_capture")
+
+    assert _helper_dump_error(copies["call"]) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'VALUE'", kind="wp_reduced_capture.Value"),
+    ), "an invalid reduction should name the directly read value, its own type and repair"
+    assert copies["VALUE"].reductions == 1, "an invalid reduce value must not replay the reducer"
+
+
+@pytest.mark.parametrize(
+    ("reduction", "expression", "expected"),
+    [
+        pytest.param("(int, (1009,))", "VALUE", "1009", id="two-tuple"),
+        pytest.param(
+            '(Value, (), {"offset": 2000}, None, None, set_state)',
+            "VALUE(3)",
+            "2009",
+            id="six-tuple-state-setter",
+        ),
+        pytest.param("'VALUE'", "VALUE(3)", "1009", id="global-string"),
+        pytest.param(
+            "(Value, (), None, iter((1, 2, 3)), iter((('a', 4), ('b', 5))))",
+            "(VALUE.items, VALUE.mapping)",
+            "([1, 2, 3], {'a': 4, 'b': 5})",
+            id="listitems-and-dictitems-iterators",
+        ),
+    ],
+)
+def test_a_valid_direct_reduction_loads_without_replaying_or_consuming_items(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    reduction: str,
+    expression: str,
+    expected: str,
+) -> None:
+    source = _REDUCED_CAPTURE.format(reduction=reduction, extra="", expression=expression)
+    with _helper_project_module(monkeypatch, source, "wp_reduced_capture") as module:
+        found = _helper_loaded_capture(tmp_path, module.call, module_source=source)
+
+    assert found == (0, expected, ""), "the full reduce value should load in a fresh interpreter"
+    assert module.VALUE.reductions == 1, "successful pickling should call the reducer once"
+
+
+_ORDERED_CAPTURES = (
+    _LOCK_ABOVE
+    + "BOX = [LOCK]\n\n\ndef helper():\n    return LOCK.locked()\n\n\n"
+    + "FUNCS = [helper]\n\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param("(BOX[0].locked(), helper())", id="container-before-helper"),
+        pytest.param("(BOX[0].locked(), FUNCS[0]())", id="helper-only-inside-list"),
+        pytest.param("(helper(), BOX[0].locked())", id="helper-before-container-control"),
+    ],
+)
+def test_a_direct_read_refuses_a_lock_independently_of_capture_order(
+    monkeypatch: pytest.MonkeyPatch, expression: str
+) -> None:
+    source = _ORDERED_CAPTURES + f"def call():\n    return {expression}\n"
+    call = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
+
+    assert _helper_dump_error(call) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"),
+    ), "a later helper's direct read should refuse the same lock by name"
+
+
+@pytest.mark.parametrize(
+    ("subclasses", "binding"),
+    [
+        pytest.param("", "'Outer.A'", id="nested-class"),
+        pytest.param("class Child(Outer):\n    pass\n\n\n", "'Outer.A'", id="subclass-probe"),
+    ],
+)
+def test_a_failed_dump_reaches_a_nested_classes_direct_read(
+    monkeypatch: pytest.MonkeyPatch, subclasses: str, binding: str
+) -> None:
+    source = (
+        _LOCK_ABOVE
+        + "class Outer:\n    A = LOCK\n\n    class Inner:\n"
+        + "        @staticmethod\n        def use(lock=LOCK):\n            return lock.locked()\n\n\n"
+        + subclasses
+        + "def call():\n    return Outer.Inner.use()\n"
+    )
+    call = _helper_held_copies(monkeypatch, source, "wp_nested_reads")["call"]
+
+    assert _helper_dump_error(call) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding=binding, kind="_thread.lock"),
+    ), "the failed dump and its subclass probe should reach the nested method's default"
+
+
+def test_a_failed_dump_does_not_replace_the_first_failure_with_a_later_direct_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = (
+        _LOCK_ABOVE
+        + "BOX = [threading.Lock()]\n\n\ndef helper():\n    return LOCK.locked()\n\n\n"
+        + "def call():\n    return BOX, helper()\n"
+    )
+    call = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
+
+    assert _helper_dump_error(call) == _LOCK_REFUSED, (
+        "a later directly read lock must not replace the first lock, which is only contained"
+    )
+
+
+def test_a_lock_only_inside_a_capture_keeps_pickles_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _ORDERED_CAPTURES + "def call():\n    return BOX[0].locked()\n"
+    call = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
+
+    assert _helper_dump_error(call) == _LOCK_REFUSED, (
+        "a helper never sent by value must not make the contained lock read directly"
+    )
+
+
+def test_a_failed_pickle_never_replays_a_stateful_reducer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = """\
+class Counted:
+    def __init__(self):
+        self.reductions = 0
+
+    def __reduce_ex__(self, protocol):
+        self.reductions += 1
+        return int, (1009,)
+
+
+class Value(Counted):
+    def __reduce_ex__(self, protocol):
+        self.reductions += 1
+        if self.reductions != 1:
+            return int, (1009,)
+        raise TypeError("first reduction cannot send the value")
+
+
+COUNTED = Counted()
+VALUE = Value()
+BOX = [VALUE]
+
+
+def helper():
+    return VALUE
+
+
+def call():
+    return COUNTED, BOX, helper()
+"""
+    copies = _helper_held_copies(monkeypatch, source, "wp_stateful_reduce")
+
+    found = _helper_dump_error(copies["call"])
+
+    assert (copies["COUNTED"].reductions, copies["VALUE"].reductions) == (1, 1), (
+        "neither a successful nor a failed reducer may be replayed to diagnose the failure"
+    )
+    assert found == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'VALUE'", kind="wp_stateful_reduce.Value"),
+    ), "the single attempt should discover the later helper's direct read"
+
+
+def test_a_failed_dump_that_cannot_finish_keeps_the_original_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = """\
+FIRST_ERROR = TypeError("first reduce failed")
+
+
+class Value:
+    def __reduce_ex__(self, protocol):
+        raise FIRST_ERROR
+
+
+class BrokenItems:
+    def __next__(self):
+        raise RuntimeError("later iterator failed")
+
+
+class Later:
+    def __reduce_ex__(self, protocol):
+        return list, (), None, BrokenItems()
+
+
+VALUE = Value()
+BOX = [VALUE]
+LATER = Later()
+
+
+def helper():
+    return VALUE
+
+
+def call():
+    return BOX, helper(), LATER
+"""
+    copies = _helper_held_copies(monkeypatch, source, "wp_incomplete_dump")
+
+    with pytest.raises(TypeError) as raised:
+        executor_core.Pickler(io.BytesIO()).dump(copies["call"])
+
+    assert raised.value is copies["FIRST_ERROR"], "an incomplete dump must keep the first exception"
+    assert str(raised.value) == "first reduce failed", "the first error must stay unchanged"
+
+
+def test_a_stage_pool_does_not_continue_after_an_own_reduce_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _ORDERED_CAPTURES + "def call():\n    return BOX, helper()\n"
+    call = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
+
+    with pytest.raises(TypeError) as raised:
+        executor_core._JobPickler(io.BytesIO(), {}).dump(call)
+
+    assert (type(raised.value), str(raised.value)) == _LOCK_REFUSED, (
+        "the stage pool should keep pickle's error without continuing past the failure"
+    )
+
+
+@pytest.mark.parametrize(
+    ("enclosed", "previous", "expected"),
+    [
+        pytest.param(
+            False,
+            None,
+            _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"),
+            id="top-level",
+        ),
+        pytest.param(False, "first refusal", "first refusal", id="first-refusal-wins"),
+        pytest.param(True, None, None, id="enclosed-call-has-no-receiver"),
+    ],
+)
+def test_only_a_top_level_stage_call_records_a_late_direct_read_refusal(
+    monkeypatch: pytest.MonkeyPatch, enclosed: bool, previous: str | None, expected: str | None
+) -> None:
+    source = _ORDERED_CAPTURES + "def call():\n    return BOX, helper()\n"
+    function = _helper_held_copies(monkeypatch, source, "wp_ordered_reads")["call"]
+    call = executor_core.StageCall()
+    call.refusal = previous
+    item = loky.process_executor._CallItem(1, call, (function,), {})
+    sent = [item] if enclosed else item
+
+    assert _helper_dump_error(sent) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"),
+    ), "the completed bindings should replace the lock's generic sending error"
+    assert call.refusal == expected, "only the first refusal of a top-level call should be recorded"
+
+
 def _helper_registry_with_a_grandchild() -> type:
     """A base built at run time, so cloudpickle sends it by value, whose registry holds a subclass
     of a subclass that inherits the base's validator; the subclass of the subclass. The validator

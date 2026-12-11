@@ -247,9 +247,12 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   (`Holder.static_square`), where each read of it on the class gives the same object.
 - **By its own type, or refused.** Any other object that advertises such a name, and any value
   that a function the coordinator sends by value reads directly, as a global, a positional or
-  keyword-only default, or a closure variable, once the pickle has reached that function, goes
-  with the reduce of its own type: the pickler's dispatch table entry for the type, else the
-  object's `__reduce_ex__`. For a module sent whole, Pivot takes the reads of each of its
+  keyword-only default, or a closure variable, goes with its own reduction: the pickler's dispatch
+  table entry for the type, else the object's `__reduce_ex__`, else its `__reduce__` where the
+  `__reduce_ex__` lookup raises `AttributeError`. A present value of `None` is called, not treated
+  as absent; any other lookup error propagates. Pivot checks the reduction itself as the C pickler
+  does, without pickling its parts or consuming its listitems or dictitems iterators. For a module
+  sent whole, Pivot takes the reads of each of its
   functions, and of each plain, static and class method and property accessor of its classes,
   before any of its attributes, so the order of the module's definitions does not change the
   outcome. For a class sent by value, also one sent without its module, Pivot takes the reads of
@@ -257,9 +260,10 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   itself before any entry of its dictionary, which cloudpickle sends in the order of the entries'
   names, so a lock that sorts before the static method whose default it is, as `LOCK` does
   before `use`, is refused too; a library's function that the class holds goes by reference, and
-  what it captures is not read. Where that reduce succeeds, the object goes as it says: a
-  `functools.cache` wrapper of a project module's function goes by its name (the second limit
-  above). Where it raises, the stage fails before anything of it runs, with one
+  what it captures is not read. Where that reduction and its checks succeed, the object goes
+  unchanged as the reduction says, with no second call to its reducer: a `functools.cache` wrapper
+  of a project module's function goes by its name (the second limit above). Where either fails, the
+  stage fails before anything of it runs, with one
   error, `exceptions.UnsendableValueError`, that names the binding through which the stage
   reaches the object (where it finds none, it says that a value the stage reads holds the
   object), the object's own type, the module and qualified name it advertises, if any, and the
@@ -269,10 +273,20 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   that advertises such a name: the trial keeps pickle's own error for a lock that one of the
   submodule's functions reads, which leaves the submodule out (see
   [Imports a Stage Makes While It Runs](fingerprinting.md#imports-a-stage-makes-while-it-runs)).
-- **Pickle's error.** Any other object that pickle cannot send, reached only inside another value
-  (a lock in a list global, in a module sent whole that nothing in it reads, or in a class sent
-  by value that no function it sends by value captures), keeps pickle's own error, which loky
-  gives as `Could not pickle the task to send it to the workers.`
+- **Pickle's error.** An object that no function sent by value reads directly, reached only inside
+  another value (a lock in a list global, in a module sent whole that nothing in it reads, or in a
+  class sent by value that no function it sends by value captures), keeps pickle's own error, which
+  loky gives as `Could not pickle the task to send it to the workers.`
+
+The pickle can reach an unsendable value before a helper whose code reads it directly. If the
+value's own reduction or its checks fail before a direct read is known, Pivot retains that exact
+object and error. Only then, when the dump is certain to fail, it substitutes a placeholder and
+continues the same serialization to collect later function bindings. The subclass probe shares
+those bindings. Later failures cannot replace the first one, and that object's reducer is never
+called again, including through the probe. If traversal finishes and a function sent by value
+reads that object directly, Pivot raises the named refusal, caused by the retained error. If
+traversal cannot finish, or finds no such read, Pivot raises that first error unchanged. It never
+starts a second serialization for diagnosis: neither successful nor failed reducers are replayed.
 
 For `W = wlib.runtime()`, a wrapper of `wlib.plain_square` that a library `wlib` makes at run
 time, which a stage reads as a global, the stage fails with:
@@ -291,7 +305,8 @@ inside the stage's code, which runs in the worker, sends nothing of it: a stage 
 
 A stage's process pools pickle what goes by value with `core._JobPickler`, a subclass of
 `core.Pickler`: an object that advertises a module and a qualified name goes as above, but a
-value read directly keeps pickle's own error.
+value read directly keeps pickle's own error, without continuing past it. The submodule trial's
+`core._ModuleTrialPickler` also keeps that error and never continues a failed dump.
 
 loky pickles each call in its feeder thread, and where that pickle raises, it fails the call's
 future with its own `PicklingError`, `Could not pickle the task to send it to the workers.`, whose
