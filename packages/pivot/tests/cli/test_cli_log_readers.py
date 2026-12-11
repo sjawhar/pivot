@@ -11,9 +11,10 @@ from tests.cli import terminal_cases as cases
 _VISIBLE = cases.VISIBLE_FRAGMENT
 _RAW = cases.FRAGMENT
 
-# Common setup for c-log-readers: logger `native`, propagation off, two filters (fixed created/msecs
-# so asctime matches across terminal and pipe runs, and pre-handler record snapshot), a StreamHandler
-# on sys.stderr, a recorder checking record identity and attributes, and a raw FileHandler.
+# Common setup for the native formatter cases: logger `native`, propagation off, two filters
+# (fixed created/msecs so asctime matches across terminal and pipe runs, and pre-handler record
+# snapshot), a StreamHandler on sys.stderr, a recorder checking record identity and attributes,
+# and a raw FileHandler.
 _READER_PRELUDE = r"""
 import json, logging, pathlib, sys
 from pivot import display
@@ -59,14 +60,14 @@ def _helper_native_project(probe: terminal_probe.Probe, name: str, body: str) ->
 
 
 # =============================================================================
-# c-log-readers: spec Decision 6, native formatter (rows a to l)
+# Native formatters: each outside field escaped where it enters the format's line
 # =============================================================================
 
 
 def test_log_readers_row_a_preserves_format_controls_and_escapes_fields(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row a: format's own ESC codes and TAB print raw; message and p escape."""
+    """Format's own ESC codes and TAB print raw; message and p escape."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -92,7 +93,7 @@ def test_log_readers_row_a_preserves_format_controls_and_escapes_fields(
 def test_log_readers_row_b_width_precision_and_numeric_across_styles(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row b: precision cuts raw text before escape; width pads escaped text."""
+    """Precision cuts raw text before escape; width pads escaped text."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -137,7 +138,7 @@ def test_log_readers_row_b_width_precision_and_numeric_across_styles(
 def test_log_readers_row_c_unplaced_extra_is_never_converted(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row c: extra field not placed by format never runs __str__/__repr__/__format__."""
+    """Extra field not placed by format never runs __str__/__repr__/__format__."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -168,7 +169,7 @@ def test_log_readers_row_c_unplaced_extra_is_never_converted(
 def test_log_readers_row_d_custom_dunder_format_called_once_with_spec(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row d: custom __format__ is called once with '>20' and result escaped."""
+    """Custom __format__ is called once with '>20' and result escaped."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -200,7 +201,7 @@ def test_log_readers_row_d_custom_dunder_format_called_once_with_spec(
 def test_log_readers_row_e_preserves_original_record_identity_and_factory_getter(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row e: no message/asctime/exc_text mutation; factory getMessage gets original."""
+    """No message/asctime/exc_text mutation; factory getMessage gets original."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -264,7 +265,7 @@ def test_log_readers_row_e_preserves_original_record_identity_and_factory_getter
 def test_log_readers_row_f_safe_formatter_composed_messages_and_tracebacks(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row f: _SafeFormatter composed layout, %s args, no-args %%, instance getter, tb."""
+    """_SafeFormatter composed layout, %s args, no-args %%, instance getter, tb."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -359,7 +360,7 @@ def test_log_readers_row_f_safe_formatter_composed_messages_and_tracebacks(
 def test_log_readers_row_g_message_getter_called_once_and_spec_cuts_raw(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row g: getMessage runs once even when unplaced; %.6s cuts raw then escapes."""
+    """getMessage runs once even when unplaced; %.6s cuts raw then escapes."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -418,7 +419,7 @@ def test_log_readers_row_g_message_getter_called_once_and_spec_cuts_raw(
 def test_log_readers_row_h_defaults_nested_spec_attr_and_index(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row h: defaults fallback, record precedence, nested spec ESC fill, q.name, m[k]."""
+    """Defaults fallback, record precedence, nested spec ESC fill, q.name, m[k]."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -461,7 +462,7 @@ def test_log_readers_row_h_defaults_nested_spec_attr_and_index(
 def test_log_readers_row_i_asctime_tab_stays_raw(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row i: datefmt TAB prints raw while message shows escaped."""
+    """Datefmt TAB prints raw while message shows escaped."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -490,7 +491,7 @@ def test_log_readers_row_i_asctime_tab_stays_raw(
 def test_log_readers_row_j_exc_text_stack_info_and_trailing_newline(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row j: cases (1)-(5) for live exc_info, exc_text, stack_info and trailing LF."""
+    """Cases (1)-(5) below for live exc_info, exc_text, stack_info and trailing LF."""
     probe = terminal_probe_driver
     root = _helper_native_project(
         probe,
@@ -568,7 +569,7 @@ def test_log_readers_row_j_exc_text_stack_info_and_trailing_newline(
 def test_log_readers_row_k_last_resort_default_native_and_custom(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row k: lastResort with None, native Formatter, and custom Formatter."""
+    """lastResort with None, native Formatter, and custom Formatter."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -606,7 +607,7 @@ def test_log_readers_row_k_last_resort_default_native_and_custom(
 def test_log_readers_row_l_formatter_classification_six_custom_cases(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-readers row l: cases (1)-(6) classify as custom; exact logging.Formatter is native."""
+    """Cases (1)-(6) below classify as custom; exact logging.Formatter is native."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,

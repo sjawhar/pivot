@@ -246,7 +246,7 @@ def _loggers() -> list[logging.Logger]:
 def _handler_text(
     handler: logging.Handler, record: logging.LogRecord, text: str | None = None
 ) -> str:
-    """The text ``handler`` writes for ``record``, decided at this call in spec Decision 6's order:
+    """The text ``handler`` writes for ``record``, decided at this call in this order:
     a stream other than the process's stdout or stderr keeps logging's own behaviour; a native
     formatter's line is the native path's; a custom formatter's text is escaped whole on a
     terminal and kept as written elsewhere. ``text`` is a subclass's own ``format`` result,
@@ -304,7 +304,7 @@ def _emit_record(self: logging.StreamHandler[TextIO], record: logging.LogRecord)
         stream.write(text + self.terminator)
         written = True
         self.flush()
-    except RecursionError:  # StreamHandler.emit lets it propagate (issue 36272)
+    except RecursionError:  # StreamHandler.emit lets it propagate
         raise
     except Exception:  # what StreamHandler.emit reports
         if not written:

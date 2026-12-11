@@ -21,15 +21,15 @@ _RAW = cases.FRAGMENT
 
 
 # =============================================================================
-# c-log-custom: spec Decision 6, custom formatter and handler subclasses (rows b to i)
-# (row a lives in test_cli_diagnostic_lifetime.py)
+# Custom formatters and StreamHandler subclasses, on a terminal and on a pipe (more custom
+# formatter cases live in test_cli_diagnostic_lifetime.py)
 # =============================================================================
 
 
 def test_log_custom_row_b_escapes_whole_text_and_keeps_terminator(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row b: custom colour/tab/LF escaped on terminal, raw on pipe; terminator raw."""
+    """Custom colour/tab/LF escaped on terminal, raw on pipe; terminator raw."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -70,7 +70,7 @@ def test_log_custom_row_b_escapes_whole_text_and_keeps_terminator(
 def test_log_custom_row_c_custom_traceback_readers(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row c: custom formatters reading traceback print escaped on one line on pty."""
+    """Custom formatters reading traceback print escaped on one line on pty."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -125,7 +125,7 @@ def test_log_custom_row_c_custom_traceback_readers(
 def test_log_custom_row_d_structured_json_matches_on_terminal_and_pipe(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row d: JSON formatter with ensure_ascii=True prints identical lines on pty and pipe."""
+    """JSON formatter with ensure_ascii=True prints identical lines on pty and pipe."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -195,7 +195,7 @@ def test_log_custom_row_d_structured_json_matches_on_terminal_and_pipe(
 def test_log_custom_row_e_1_stdout_pipe_stderr_pty_same_run(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row e (1): stdout pipe stays raw while stderr pseudo-terminal escapes."""
+    """Stdout pipe stays raw while stderr pseudo-terminal escapes."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -227,7 +227,7 @@ def test_log_custom_row_e_1_stdout_pipe_stderr_pty_same_run(
 def test_log_custom_row_e_2_file_proxy_follows_wrapped_stream(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row e (2): Rich FileProxy around sys.__stderr__ escapes on pty, raw on pipe."""
+    """Rich FileProxy around sys.__stderr__ escapes on pty, raw on pipe."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -280,7 +280,7 @@ def test_log_custom_row_e_2_file_proxy_follows_wrapped_stream(
 def test_log_custom_row_e_3_and_6_missing_or_raising_isatty_and_fileno_wrapper(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row e (3) and (6): no isatty / raising isatty (with or without fileno) stays raw."""
+    """No isatty / raising isatty (with or without fileno) stays raw."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -340,7 +340,7 @@ def test_log_custom_row_e_3_and_6_missing_or_raising_isatty_and_fileno_wrapper(
 def test_log_custom_row_e_4_stderr_redirected_to_file_stays_raw(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row e (4): stderr redirected to a real file prints custom text raw."""
+    """Stderr redirected to a real file prints custom text raw."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -387,7 +387,7 @@ def test_log_custom_row_e_4_stderr_redirected_to_file_stays_raw(
 def test_log_custom_row_e_5_dynamic_stream_reassigned_between_calls(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row e (5): dynamic stream property re-evaluates sys.stderr at each call."""
+    """Dynamic stream property re-evaluates sys.stderr at each call."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -437,7 +437,7 @@ def test_log_custom_row_e_5_dynamic_stream_reassigned_between_calls(
 def test_log_custom_row_f_raw_transports_unchanged(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row f: FileHandler and StreamHandler(StringIO) stay raw on pty and pipe."""
+    """FileHandler and StreamHandler(StringIO) stay raw on pty and pipe."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -472,7 +472,7 @@ def test_log_custom_row_f_raw_transports_unchanged(
 def test_log_custom_row_g_tqdm_style_emit_calling_self_format(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row g: StreamHandler subclass calling self.format and self.stream.write."""
+    """StreamHandler subclass calling self.format and self.stream.write."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -516,7 +516,7 @@ def test_log_custom_row_g_tqdm_style_emit_calling_self_format(
 def test_log_custom_row_h_handler_own_format_and_super_format(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row h: unchanged base format stays native; own and appended text are custom."""
+    """Unchanged base format stays native; own and appended text are custom."""
     probe = terminal_probe_driver
     root = probe_helpers.pipeline_project(
         probe,
@@ -558,10 +558,10 @@ def test_log_custom_row_h_handler_own_format_and_super_format(
     )
 
 
-# What each row i pipeline.py runs before its own case: F, the subclasses of (1) and (12), a record
-# with message M, the checks of (11), a recording process stderr for (12) and (18), a handler lock
-# that shows when a thread tries it, and the immutable-type flag of (19) to (21). A failed assertion
-# makes `pivot list` exit non-zero.
+# What the pipeline.py of each case below runs before its own case: F, the subclasses Own and
+# OwnHandle, a record with message M, checks that a handler and its classes are unchanged after
+# its calls, a recording process stderr, a handler lock that shows when a thread tries it, and a
+# class's immutable-type flag. A failed assertion makes `pivot list` exit non-zero.
 _ROW_I_SOURCE = r"""
 import contextlib, ctypes, inspect, io, logging, logging.handlers, queue, sys, threading
 
@@ -576,7 +576,7 @@ def _record(message):
 
 @contextlib.contextmanager
 def _unchanged(handler, own=()):
-    # (11): after the call, the handler's stream is the one from before (no case here sets a stream
+    # After the call, the handler's stream is the one from before (no case here sets a stream
     # of its own), its class is the same, each attribute named in own, which the handler set
     # itself, stays, and every other entry of its __dict__ is the same object as before.
     stream, cls, fields = handler.stream, type(handler), dict(vars(handler))
@@ -591,7 +591,7 @@ def _unchanged(handler, own=()):
 
 @contextlib.contextmanager
 def _classes_unchanged(*classes):
-    # (11): each class's __dict__, its keys with the identity of each value read through vars, is
+    # Each class's __dict__, its keys with the identity of each value read through vars, is
     # the same after the last call as before the first.
     before = [(cls, dict(vars(cls))) for cls in classes]
     yield
@@ -617,7 +617,7 @@ def _log_checked(handler, record, *, name='row-i', own=(), expect_error=False):
 
 
 class Own(logging.StreamHandler):
-    # (1): the stream is an instance attribute; emit writes OWN, a TAB, the message and a LF in
+    # The stream is an instance attribute; emit writes OWN, a TAB, the message and a LF in
     # one write.
     def emit(self, record):
         self.stream.write('OWN\t' + record.getMessage() + '\n')
@@ -625,7 +625,7 @@ class Own(logging.StreamHandler):
 
 
 class OwnHandle(Own):
-    # (12): its own handle filters the record and runs emit under the handler's lock; after emit
+    # Its own handle filters the record and runs emit under the handler's lock; after emit
     # returns, it notes how many writes reached the process's stderr (a Recording) during this
     # call, then writes AFTER and a TAB to its stream.
     def __init__(self, stream=None):
@@ -724,20 +724,21 @@ def _immutable(*classes):
         for cell in cells:
             cell.value &= ~_IMMUTABLE
 """
-# The line of (1)'s emit for a record with message M: escaped on a terminal, as written on a pipe.
+# The line of Own's emit for a record with message M: escaped on a terminal, as written on a pipe.
 _OWN_ESCAPED = f"OWN\\x09{_VISIBLE}\n"
 _OWN_RAW = f"OWN\t{_RAW}\n"
 
 
 def _row_i_project(probe: terminal_probe.Probe, name: str, source: str) -> pathlib.Path:
-    """A probe project whose ``pipeline.py`` runs the row i helpers, then ``source`` (dedented)."""
+    """A probe project whose ``pipeline.py`` runs the shared helpers, then ``source`` (dedented)."""
     return probe_helpers.pipeline_project(probe, name, _ROW_I_SOURCE + textwrap.dedent(source))
 
 
 def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i: StreamHandler subclasses with own emit, cases (1) to (11)."""
+    """StreamHandler subclasses with own emit, cases (1) to (10) below, each with its handler and
+    classes checked unchanged after its call."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -830,7 +831,7 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
         h8 = Case8(sys.stderr)
         _log_checked(h8, _record(RAW))
 
-        # (9) super().emit(record) with row b's second handler formatter and terminator.
+        # (9) super().emit(record) with a styled formatter and a tab terminator.
         class StyledFormatter(logging.Formatter):
             def format(self, record):
                 return '\x1b[31m' + record.getMessage() + '\x1b[0m\n\tdetail\n'
@@ -890,8 +891,8 @@ def test_log_custom_row_i_emit_subclass_collector_cases_1_to_11(
 def test_log_custom_row_i_case_12_own_handle_collects_until_handle_returns(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (12): an own ``handle`` that writes AFTER once ``emit`` returns; on the
-    terminal the whole call is written once, escaped, when ``handle`` returns."""
+    """An own ``handle`` that writes AFTER once ``emit`` returns; on the terminal the whole call
+    is written once, escaped, when ``handle`` returns."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -918,9 +919,9 @@ def test_log_custom_row_i_case_12_own_handle_collects_until_handle_returns(
 def test_log_custom_row_i_case_13_kept_stream_stays_bound_to_the_first_stream(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (13): an ``emit`` that keeps the stream of its first call shows three
-    records; after ``setStream(B)`` the kept stream still writes to the first stream, as natively,
-    and B holds nothing."""
+    """An ``emit`` that keeps the stream of its first call shows three records; after
+    ``setStream(B)`` the kept stream still writes to the first stream, as natively, and B holds
+    nothing."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -954,9 +955,10 @@ def test_log_custom_row_i_case_13_kept_stream_stays_bound_to_the_first_stream(
 def test_log_custom_row_i_case_13_kept_stream_written_from_a_copied_context_after_the_call(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (13), with a context copied during the first call: after that call, a
-    write through the kept stream from the copied context goes on to the first stream as written,
-    never lost; a call made in the copied context, and a later call, each collect anew."""
+    """An ``emit`` that keeps the stream of its first call, and a context copied during that call:
+    after the call, a write through the kept stream from the copied context goes on to the first
+    stream as written, never lost; a call made in the copied context, and a later call, each
+    collect anew."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -993,9 +995,8 @@ def test_log_custom_row_i_case_13_kept_stream_written_from_a_copied_context_afte
 def test_log_custom_row_i_case_14_stream_property_setter_keeps_the_real_stream(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (14): ``self.stream = self.stream`` through a settable ``stream``
-    property raises nothing, the backing field keeps the real stream and the class keeps its
-    original descriptor."""
+    """``self.stream = self.stream`` through a settable ``stream`` property raises nothing, the
+    backing field keeps the real stream and the class keeps its original descriptor."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1033,8 +1034,8 @@ def test_log_custom_row_i_case_14_stream_property_setter_keeps_the_real_stream(
 def test_log_custom_row_i_case_15_no_subclass_of_the_handler_class(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (15): classes whose ``__init_subclass__`` raises or records each
-    subclass, each with a read-only ``stream`` property: no error and no subclass is made."""
+    """Classes whose ``__init_subclass__`` raises or records each subclass, each with a read-only
+    ``stream`` property: no error and no subclass is made."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1099,8 +1100,8 @@ def test_log_custom_row_i_case_15_no_subclass_of_the_handler_class(
 def test_log_custom_row_i_case_16_wrapper_stays_until_the_last_overlapping_call(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (16): two instances of one class with a read-only ``stream`` property
-    logged from two threads; the class shows the wrapper until the last of their calls ends."""
+    """Two instances of one class with a read-only ``stream`` property logged from two threads;
+    the class shows the wrapper until the last of their calls ends."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1177,20 +1178,20 @@ def test_log_custom_row_i_case_16_wrapper_stays_until_the_last_overlapping_call(
 def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_calls(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i, beside (16): one handler with its own ``handle`` logged from two
-    threads. B tries the handler's lock, through ``acquire`` or a ``with`` statement, while A's
-    call waits inside ``emit``; on the terminal both lines show escaped, each collected whole,
-    and B's never as written. Pivot holds no lock across an own ``handle``, so on the terminal,
-    once A's ``handle`` lets the lock go, B's ``emit`` and A's collected final write race for it:
-    the two lines can print in either order. On a pipe nothing is collected, so A's line, which
-    its ``emit`` writes under the lock that B waits for, prints first."""
+    """One handler with its own ``handle`` logged from two threads. B tries the handler's lock,
+    through ``acquire`` or a ``with`` statement, while A's call waits inside ``emit``; on the
+    terminal both lines show escaped, each collected whole, and B's never as written. Pivot holds
+    no lock across an own ``handle``, so on the terminal, once A's ``handle`` lets the lock go,
+    B's ``emit`` and A's collected final write race for it: the two lines can print in either
+    order. On a pipe nothing is collected, so A's line, which its ``emit`` writes under the lock
+    that B waits for, prints first."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
         "custom-row-i-16-same-handler",
         r"""
         class Racing(Own):
-            # The emit of (1) and an own handle that takes the lock through acquire. A's emit
+            # Own's emit and an own handle that takes the lock through acquire. A's emit
             # waits on the gate; B's attempt at the lock, however it is taken, signals first.
             def __init__(self, stream):
                 super().__init__(stream)
@@ -1253,12 +1254,12 @@ def test_log_custom_row_i_case_16_same_handler_from_two_threads_collects_both_ca
 def test_log_custom_row_i_case_16_console_deferral_takes_the_handler_lock_first(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i, beside (16), with the TUI's console deferral on a root handler. (a) A
-    handler with its own ``emit``: the deferral's release prints its held records while a live call
-    from another thread waits for the handler's lock, then the live record prints. (b) A plain
-    ``StreamHandler`` whose lock the main thread holds while the deferral ends: a live call from
-    another thread waits for that lock before it takes the deferral's, so the release takes the
-    handler's lock again, then the deferral's, and ends. Held and live records print once."""
+    """The TUI's console deferral on a root handler. (a) A handler with its own ``emit``: the
+    deferral's release prints its held records while a live call from another thread waits for
+    the handler's lock, then the live record prints. (b) A plain ``StreamHandler`` whose lock the
+    main thread holds while the deferral ends: a live call from another thread waits for that
+    lock before it takes the deferral's, so the release takes the handler's lock again, then the
+    deferral's, and ends. Held and live records print once."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1504,9 +1505,8 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
 def test_log_custom_row_i_case_17_refusing_metaclass_still_collects(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (17): a handler class whose metaclass refuses ``__setattr__`` and
-    ``__delattr__``, with a read-only ``stream`` property: covered as (1), class ``__dict__``
-    as before."""
+    """A handler class whose metaclass refuses ``__setattr__`` and ``__delattr__``, with a
+    read-only ``stream`` property: collected like ``Own``, class ``__dict__`` as before."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1545,8 +1545,8 @@ def test_log_custom_row_i_case_17_refusing_metaclass_still_collects(
 def test_log_custom_row_i_case_18_logger_queue_listener_and_memory_handler_routes(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (18): the subclasses of (12) and (1) reached through
-    ``Logger.callHandlers``, a ``QueueListener`` and a ``MemoryHandler``'s ``flush``."""
+    """``OwnHandle`` and ``Own`` reached through ``Logger.callHandlers``, a ``QueueListener`` and
+    a ``MemoryHandler``'s ``flush``."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1592,13 +1592,13 @@ def test_log_custom_row_i_case_18_logger_queue_listener_and_memory_handler_route
 def test_log_custom_row_i_case_18_duck_handlers_get_the_logged_record_on_every_route(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i, beside (18): handlers that logging takes with only ``level`` and
-    ``handle``, a plain class, one with ``__slots__``, a ``Mock`` and a ``Mock`` with a
-    ``StreamHandler`` spec, reached through ``Logger.callHandlers``, a ``QueueListener`` and a
-    ``MemoryHandler``'s ``flush``: each gets the logged record itself, and its own writes to the
-    process's stderr print as written. They stay attached through an embedded call that attaches
-    more of them and a real ``logging.Handler`` and logs a typed record: its end closes only the
-    real handler and gives the logger back its own handler list and level, ducks still in it."""
+    """Handlers that logging takes with only ``level`` and ``handle``, a plain class, one with
+    ``__slots__``, a ``Mock`` and a ``Mock`` with a ``StreamHandler`` spec, reached through
+    ``Logger.callHandlers``, a ``QueueListener`` and a ``MemoryHandler``'s ``flush``: each gets
+    the logged record itself, and its own writes to the process's stderr print as written. They
+    stay attached through an embedded call that attaches more of them and a real
+    ``logging.Handler`` and logs a typed record: its end closes only the real handler and gives
+    the logger back its own handler list and level, ducks still in it."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1728,10 +1728,9 @@ def test_log_custom_row_i_case_18_duck_handlers_get_the_logged_record_on_every_r
 def test_log_custom_row_i_case_18_reentry_through_another_own_emit_stays_collected(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i, beside (18): handler A's own ``emit`` logs to handler B, whose own
-    ``emit`` logs back to A. On the terminal, A's second record is collected into A's first call
-    and B's call is collected on its own: no control character prints raw, and each record
-    reaches its handler's ``emit`` once."""
+    """Handler A's own ``emit`` logs to handler B, whose own ``emit`` logs back to A. On the
+    terminal, A's second record is collected into A's first call and B's call is collected on its
+    own: no control character prints raw, and each record reaches its handler's ``emit`` once."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1783,8 +1782,8 @@ def test_log_custom_row_i_case_18_reentry_through_another_own_emit_stays_collect
 def test_log_custom_row_i_case_19_immutable_property_class_runs_unchanged(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (19): an immutable handler class with a read-only ``stream`` property
-    runs its ``emit`` unchanged; a mutable class with the same property beside it is covered."""
+    """An immutable handler class with a read-only ``stream`` property runs its ``emit``
+    unchanged; a mutable class with the same property beside it is covered."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1813,7 +1812,7 @@ def test_log_custom_row_i_case_19_immutable_property_class_runs_unchanged(
                 return sys.stderr
 
             def emit(self, record):
-                # What the class shows during its call, read as (16) reads it
+                # What the class shows during its call, through vars and inspect.getattr_static
                 during.append((vars(Mutable)['stream'], inspect.getattr_static(Mutable, 'stream')))
                 self.stream.write('OWN\t' + record.getMessage() + '\n')
                 self.flush()
@@ -1847,8 +1846,7 @@ def test_log_custom_row_i_case_19_immutable_property_class_runs_unchanged(
 def test_log_custom_row_i_case_20_immutable_class_with_stream_attribute_is_covered(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (20): an immutable handler class whose stream is an instance
-    attribute: covered as (1)."""
+    """An immutable handler class whose stream is an instance attribute: collected like ``Own``."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -1873,9 +1871,9 @@ def test_log_custom_row_i_case_20_immutable_class_with_stream_attribute_is_cover
 def test_log_custom_row_i_case_21_mutable_subclass_of_immutable_property_class(
     terminal_probe_driver: terminal_probe.Probe,
 ) -> None:
-    """c-log-custom row i (21): a mutable subclass that inherits its read-only ``stream``
-    property from an immutable class: covered as (1), the wrapper on the subclass during the
-    call, both classes' ``__dict__`` as before after it."""
+    """A mutable subclass that inherits its read-only ``stream`` property from an immutable
+    class: collected like ``Own``, the wrapper on the subclass during the call, both classes'
+    ``__dict__`` as before after it."""
     probe = terminal_probe_driver
     root = _row_i_project(
         probe,
@@ -2129,7 +2127,7 @@ def test_log_custom_row_i_empty_emit_does_not_write_or_flush(
 
 
 # =============================================================================
-# Unit test for plan D11 step 4 table row: nested FileProxy around a terminal
+# Unit test: nested FileProxy around a terminal
 # =============================================================================
 
 
@@ -2155,7 +2153,7 @@ class _StubStream:
     ),
 )
 def test_is_terminal_follows_nested_file_proxy(inner_tty: bool, expected: bool) -> None:
-    """Plan D11 step 4: FileProxy around a FileProxy around a terminal (or non-terminal)."""
+    """FileProxy around a FileProxy around a terminal (or non-terminal) answers as the file."""
     inner: Any = _StubStream(inner_tty)
     console = rich.console.Console(file=inner)
     first_proxy: Any = rich.file_proxy.FileProxy(console, inner)

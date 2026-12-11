@@ -93,35 +93,36 @@ All commands support:
   tabs and line breaks included, and prints as written on a pipe or a redirected file.
   The handler's terminator stays as written.
   For a `StreamHandler` subclass with its own `emit` or its own `handle`, defined on its class
-  or bound on the instance, Pivot collects writes to the handler's `stream` on a terminal. The
-  four routes are `logging.Logger.callHandlers`, Pivot's `logging.Handler.handle` hook,
-  `logging.handlers.QueueListener.handle` and `logging.handlers.MemoryHandler.flush`.
-  Collection is set up once per call and lasts for the whole call of a subclass's own
-  `handle`, with or without an `emit` of its own, including writes before and after `emit`.
+  or bound on the instance, Pivot collects writes to the handler's `stream` on a terminal when a
+  logger, a `logging.handlers.QueueListener` or the flush of a `logging.handlers.MemoryHandler`
+  hands it a record; an own `emit` is also collected when other code calls the handler's base
+  `handle`. Collection lasts for the whole call of a subclass's own `handle`, with or without an
+  `emit` of its own, including writes before and after `emit`.
   The combined text appears when `emit`, or an own `handle`, returns or raises. Every control
   character is escaped except one final line feed. This escapes even a native formatter's own
   tabs and colours and a terminator tab written by `super().emit`. URL credentials in this
   collected terminal output stay as written; on a pipe, the native formatter hides them.
-  The TUI's console deferral wrapper alone starts no collection: a plain handler beneath it
-  keeps the native formatting, and an own `handle` that the wrapper saved is still collected.
-  Any other wrapper of `handle`, such as a `functools.partial`, counts as an own `handle`.
-  A collector the handler keeps stays bound to its original stream: later writes collect
-  into a collecting call of that same handler on that stream, and otherwise pass unchanged
-  to that stream, even after `setStream`. The handler's class never changes. While a
-  collecting call of a class's instances runs, and until any writes queued behind its end are
-  idle, `vars(cls)` and `inspect.getattr_static` show a wrapper of its `stream` property, also
-  on a subclass that inherits the property; the class's entries are as before once that work ends.
+  While the TUI runs, a plain handler keeps the native formatting and an own `handle` is still
+  collected. Any wrapper of `handle` other than Pivot's own, such as a `functools.partial`,
+  counts as an own `handle`.
+  A stream object that the handler's code reads from `stream` during a collecting call and keeps
+  stays bound to its original stream: later writes through it collect into a collecting call of
+  that same handler on that stream, and otherwise pass unchanged to that stream, even after
+  `setStream`. The handler's class never changes. While a collecting call of a class's instances
+  runs, and until any writes queued behind its end are written, the class's own attributes show
+  Pivot's wrapper in place of its `stream` property, also on a subclass that inherits the
+  property; the class's attributes are as before once that work ends.
   On a pipe or a redirected file, writes appear immediately and formatting follows the
   native or custom rule above. Four cases are outside this output rule: writes to another
   stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
-  `handle` by other code outside the four routes, whose base `handle` then emits as it does
-  for a handler without an own `handle`; writes that a subclass's own `handle` makes to its
-  stream after another thread replaced that stream during the call, with `setStream` or by
-  assignment, which reach the terminal as written, and a `setStream` from another thread that
-  lands while Pivot puts its stand-in in place or the stream back, which can be undone (do not
-  swap a handler's stream from another thread while it logs); and a call whose stream
-  descriptor's defining class and handler class are both immutable. That last call runs
-  unchanged.
+  `handle` by other code, not through a logger, a `QueueListener` or a `MemoryHandler`'s flush,
+  whose base `handle` then emits as it does for a handler without an own `handle`; writes that
+  a subclass's own `handle` makes to its stream after another thread replaced that stream during
+  the call, with `setStream` or by assignment, which reach the terminal as written, and a
+  `setStream` from another thread that lands while Pivot swaps its collector in or puts the
+  stream back, which can be undone (do not swap a handler's stream from another thread while it
+  logs); and a call whose stream descriptor's defining class and handler class are both
+  immutable. That last call runs unchanged.
   Collection also costs a stall where a stream's `flush()` waits for another thread's write to
   it: when a thread started in a context copied during a collecting call on a terminal logs
   through the handler and then waits in that `flush()` for a third thread's write straight to the
@@ -135,7 +136,8 @@ All commands support:
   The console command protects logs and warnings through process exit.
   Embedded invocations restore the caller's diagnostic hooks, log handlers and levels.
   File, queue, socket and in-memory handlers on other streams, and raw stage stdout and stderr,
-  keep the original values.
+  keep the original values. [CLI Development](../contributing/cli.md#diagnostic-messages)
+  describes how Pivot applies these rules.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).

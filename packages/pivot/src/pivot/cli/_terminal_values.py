@@ -16,8 +16,9 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 
-# The ``__qualname__`` that Python 3.13's ``logging/__init__.py`` gives each method spec Decision 6
-# names, as each class gives it: an inherited method keeps the defining class's name.
+# The ``__qualname__`` that Python 3.13's ``logging/__init__.py`` gives each method that
+# is_native_formatter reads, as each class gives it: an inherited method keeps the defining
+# class's name.
 _FORMATTER_METHODS = {
     "format": "Formatter.format",
     "formatMessage": "Formatter.formatMessage",
@@ -57,11 +58,10 @@ _FIELDS = string.Formatter()
 def is_native_formatter(
     formatter: logging.Formatter, safe_formatter: type[logging.Formatter]
 ) -> bool:
-    """Whether the native path builds ``formatter``'s line (spec Decision 6, "The formatter"):
-    its class is ``logging.Formatter`` or ``safe_formatter``, its style's class is one of
-    logging's three, no instance attribute replaces a method, and each method is logging's own
-    by its globals and its qualname (``safe_formatter``'s ``format`` and ``formatException``
-    are its own, in its own module)."""
+    """Whether the native path builds ``formatter``'s line: its class is ``logging.Formatter`` or
+    ``safe_formatter``, its style's class is one of logging's three, no instance attribute
+    replaces a method, and each method is logging's own by its globals and its qualname
+    (``safe_formatter``'s ``format`` and ``formatException`` are its own, in its own module)."""
     kind = type(formatter)
     if kind is not logging.Formatter and kind is not safe_formatter:
         return False
@@ -87,11 +87,10 @@ def is_native_formatter(
 
 
 def is_terminal(stream: object) -> bool:
-    """Whether ``stream`` is a terminal (spec Decision 6, "The terminal"): its ``isatty()`` is
-    true. A Rich ``FileProxy``, whose own answer is always false, is asked through the file it
-    wraps, and so on through nested proxies; Rich is read from ``sys.modules``, never imported.
-    A stream with no ``isatty``, or whose ``isatty`` raises, is not a terminal; its file
-    descriptor is never asked instead."""
+    """Whether ``stream`` is a terminal: its ``isatty()`` is true. A Rich ``FileProxy``, whose own
+    answer is always false, is asked through the file it wraps, and so on through nested proxies;
+    Rich is read from ``sys.modules``, never imported. A stream with no ``isatty``, or whose
+    ``isatty`` raises, is not a terminal; its file descriptor is never asked instead."""
     module = sys.modules.get("rich.file_proxy")
     proxy = None if module is None else getattr(module, "FileProxy", None)
     try:
@@ -108,8 +107,10 @@ def is_terminal(stream: object) -> bool:
 
 def native_line(formatter: logging.Formatter, record: logging.LogRecord) -> str:
     """``formatter``'s line for ``record`` in ``logging.Formatter.format``'s order, with each
-    outside text escaped where it enters the line (spec Decision 6, "A native formatter", steps
-    1 to 6). It writes no attribute of the record, and reads only the fields the format places.
+    outside text escaped where it enters the line. It writes no attribute of the record, and reads
+    only the fields the format places. Its steps, as the comments here and in the line builders
+    number them: 1 the message, 2 the time, 3 the format's fields, 4 the exception, 5 the stack,
+    and 6 the line feed before each of the last two.
     """
     # Step 1, once per call. logging's own getMessage is ``str(msg) % args``, which
     # percent_message computes with each argument converted once, keeping a composed template's
