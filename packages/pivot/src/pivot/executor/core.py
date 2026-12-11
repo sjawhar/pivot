@@ -273,17 +273,19 @@ def _reduce_bound_method(
 ) -> tuple[typing.Callable[..., object], tuple[object, object]]:
     """Pickle by name only when the worker can reconstruct this binding before receiver state.
 
-    loky replaces cloudpickle's bound-method reducer with ``getattr(owner, name)``. For a
-    referenced receiver class, ``_referenced_method_binding`` proves that native lookup binds the
-    same function to the same receiver, without running a candidate getter or class-namespace key
-    equality. An instance must also have readable native dictionary storage with exact-string keys
-    and no shadow, or no dictionary storage.
+    loky replaces cloudpickle's bound-method reducer with ``getattr(owner, name)``. An instance
+    receiver, whichever way its class is sent, must have no dictionary storage, or readable native
+    dictionary storage with exact-string keys and no entry under the name. For a referenced
+    receiver class, ``_referenced_method_binding`` proves that native lookup binds the same
+    function to the same receiver, without running a candidate getter or class-namespace key
+    equality.
 
     A class sent by value loads empty, and gets its attributes only after its whole dictionary
     unpickles. A base sent by value whose dictionary reaches a subclass gets the attributes that
-    reach the subclass only after the worker rebuilds it (``Pickler``). Keep the existing
-    first-MRO-definer and ``super`` checks for those classes: a pydantic validator held in its
-    own schema is not available yet, even if ``BaseModel`` defines the same name.
+    reach the subclass only after the worker rebuilds it (``Pickler``). So for a class sent by
+    value, the first class of its MRO that defines the name must be sent by reference, and
+    ``super`` must give this method: a pydantic validator held in its own schema is not available
+    yet, even if ``BaseModel`` defines the same name.
 
     An unproved binding goes as cloudpickle's function and receiver. Proven Cython classmethods
     such as ``pd.Timestamp.now`` keep loky's form, since pickle finds their functions only

@@ -149,9 +149,9 @@ real dictionary through a native descriptor, even when a property hides it. A pr
 including a false value or the bound method itself, requires `MethodType`: loading by name could
 return that value, or ask for state that the worker has not rebuilt yet. A missing native
 descriptor proves absence only when the native `type.__dictoffset__` is zero. Inaccessible
-storage also requires `MethodType`. Native iteration checks that every key in each class
-namespace and in the instance dictionary is an exact `str`, before keyed lookups can invoke a
-colliding key's equality.
+storage also requires `MethodType`. Before this read makes any keyed lookup, native iteration
+checks that every key of each class namespace and of the instance dictionary is an exact `str`,
+so a colliding key's equality cannot run.
 
 For a referenced receiver class, Pivot proves the binding without calling candidate getters.
 The first `__getattribute__` entry in the receiver type's native MRO must be
@@ -170,20 +170,20 @@ a metaclass-only classmethod binds the metaclass instead. Properties, custom des
 descriptor subclasses, raw bound methods, static methods, missing entries and mismatches use
 `MethodType`. The proof neither invokes a descriptor nor compares methods for equality.
 
-For a receiver class sent by value, the existing reconstruction checks remain: the first MRO
-class defining the name must be sent by reference, and `getattr(super(owner_class, owner), name)`
+For a receiver class sent by value, two reconstruction checks apply: the first MRO class
+defining the name must be sent by reference, and `getattr(super(owner_class, owner), name)`
 must give the same method. A class sent by value loads empty and receives its attributes last;
 its own pydantic validator can be needed before that, as can a method of a base whose dictionary
 reaches a subclass. The native instance-dictionary condition also applies to this branch.
 
-Ordinary `pandas.Timestamp.now` and `fromordinal`, and unchanged inherited versions on a
-by-value subclass, keep `getattr`: their exact classmethod descriptors wrap the same functions.
+Ordinary `pandas.Timestamp.now` and `fromordinal` keep `getattr`: their exact classmethod
+descriptors wrap the same functions. Unchanged inherited versions on a by-value subclass keep it
+too, since `Timestamp`, sent by reference, defines the name and `super` gives the same method.
 Pickle finds those Cython functions only through the class. If a custom getter or another opaque
 binding prevents the proof, Pivot instead uses `MethodType`; serialization can then raise
 `exceptions.UnsendableValueError` in the coordinator before any worker runs. This is an accepted
-limit, rather than risking a wrong attribute at load. The metadata reads that
-`core._sent_by_value` already makes are unchanged and can run metaclass code; the new proof adds
-no receiver-hook reads.
+limit, rather than risking a wrong attribute at load. The metadata reads of
+`core._sent_by_value` can run metaclass code; the binding proof reads no receiver hook.
 
 ### Joblib backends inside a stage
 
