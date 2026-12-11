@@ -227,6 +227,12 @@ class WatchCoordinator:
                     affected.update(engine_graph.get_downstream_stages(self._graph, stage))
         return sorted(affected)
 
+    def count_affecting_paths(self, paths: list[pathlib.Path]) -> int:
+        """Count distinct normalized paths that affect at least one stage."""
+        return len(
+            {project.normalize_path(path) for path in paths if self.get_affected_stages([path])}
+        )
+
     def _is_ignored_input_change(
         self, identity: pivot_types.ArtifactIdentity, path: pathlib.Path
     ) -> bool:

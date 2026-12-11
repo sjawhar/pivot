@@ -4388,9 +4388,11 @@ class Engine:
         if not affected:
             return
 
+        coordinator = self._get_watch_coordinator()
+        assert coordinator is not None, "affected stages require a watch coordinator"
         _logger.info(
             "Data changed: %d file(s) affect %d stage(s)",
-            len(filtered_paths),
+            coordinator.count_affecting_paths(filtered_paths),
             len(affected),
         )
         await self._execute_affected_stages(affected)
