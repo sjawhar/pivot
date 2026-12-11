@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from tests import helpers
+from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
     import pathlib
@@ -389,6 +390,7 @@ def test_merged_config_list_labels_many_resources_within_30_seconds(
 # The warning a config command prints inside a project whose merged configuration holds a global
 # `core.state_dir`
 _GLOBAL_STATE_DIR_IGNORED = "core.state_dir in <global file> is ignored; set it in <project file>\n"
+_GLOBAL_CORE_WITH_SHARED_MAPPING = b"core: {state_dir: /globalstate, a: &m {x: 1}, b: *m}\n"
 
 
 @pytest.mark.parametrize(
@@ -446,6 +448,55 @@ def test_global_state_dir_is_ignored_inside_a_project_whatever_its_key_s_tag(
         assert proc.stdout == shown, proc.stdout
         assert proc.stderr == warned, proc.stderr
     assert paths["global"].read_bytes() == raw_config, "Inspection rewrote config"
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "options", "expected"),
+    [
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_MAPPING,
+            (),
+            (0, "core = a mapping (global)\n", _GLOBAL_STATE_DIR_IGNORED),
+            id="plain-with-warning",
+        ),
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_MAPPING,
+            ("--json",),
+            (0, json.dumps({"core": "a mapping"}, indent=2) + "\n", ""),
+            id="json-without-warning",
+        ),
+        pytest.param(
+            _GLOBAL_CORE_WITH_SHARED_MAPPING
+            + config_file_cases.mappings_chained("m", 1000)
+            .replace("manchors:\n", "default_remote:\n", 1)
+            .encode(),
+            (),
+            (
+                1,
+                "",
+                "Error: Invalid YAML in <global file>: cannot build the value at line 1002\n",
+            ),
+            id="later-refusal-without-warning",
+        ),
+    ],
+)
+def test_global_listing_keeps_ignored_state_dir_warning(
+    tmp_path: pathlib.Path,
+    raw_config: bytes,
+    options: tuple[str, ...],
+    expected: tuple[int, str, str],
+) -> None:
+    """Only a successful plain global listing warns about an ignored state directory."""
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"global": raw_config})
+    code, stdout, stderr = expected
+    warned = stderr.replace("<global file>", str(paths["global"])).replace(
+        "<project file>", str(paths["local"])
+    )
+
+    listing = helpers.run_pivot(root, home, "config", "list", "--global", *options, timeout=30)
+
+    assert paths["global"].read_bytes() == raw_config, "Inspection rewrote config"
+    assert (listing.returncode, listing.stdout, listing.stderr) == (code, stdout, warned)
 
 
 def test_merged_config_list_labels_rows_of_plain_keys(tmp_path: pathlib.Path) -> None:

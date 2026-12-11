@@ -19,6 +19,7 @@ from pivot import cli, config_files, exceptions, state_dir
 from pivot.cli import completion
 from pivot.config import round_trip
 from pivot.remote import config as remote_config
+from tests import helpers
 from tests.cli import config_file_cases
 
 if TYPE_CHECKING:
@@ -2148,6 +2149,29 @@ def test_a_deep_key_lists_or_is_refused_as_at_the_base(
 # -----------------------------------------------------------------------------
 # R4: a key nested deeper than the stack gets Pivot's own refusal
 # -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "options", [pytest.param((), id="plain"), pytest.param(("--json",), id="json")]
+)
+def test_scoped_listing_keeps_original_entry_line(
+    tmp_path: pathlib.Path, options: tuple[str, ...]
+) -> None:
+    """A deep key keeps its value's source line when that value is shown by kind."""
+    raw_config = (
+        _chain_under("default_remote", _DEPTH) + f"? *k{_DEPTH}\n: {{a: &m {{x: 1}}, b: *m}}\n"
+    ).encode()
+    root, home, paths = helpers.git_project_with_config(tmp_path, {"local": raw_config})
+    path = paths["local"]
+
+    listing = helpers.run_pivot(root, home, "config", "list", "--local", *options, timeout=30)
+
+    assert path.read_bytes() == raw_config, "Inspection rewrote config"
+    assert (listing.returncode, listing.stdout, listing.stderr) == (
+        1,
+        "",
+        f"Error: Invalid YAML in {path}: cannot build the value at line 1004\n",
+    )
 
 
 @pytest.mark.parametrize(
