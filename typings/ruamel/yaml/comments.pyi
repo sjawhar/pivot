@@ -2,6 +2,7 @@ import collections
 from collections.abc import Iterator, Mapping, MutableSet
 from typing import Any, override
 
+comment_attrib: str
 merge_attrib: str
 
 class LineCol:
