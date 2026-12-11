@@ -2,17 +2,19 @@
 
 `prepare_code` gives each class body's compiler-generated `__firstlineno__` constant that no
 other instruction loads a fresh integer of the same value (a class marker), so a class keeps the
-source of the compilation that built it, and collects a weak reference to every code object of
-the final tree (`code_refs`), which selects the compilation's bytes. Preparation reads nothing
-else: it publishes no source state, inspects no resident module and reserves no execution;
+source of the compilation that built it. The same bottom-up walk collects a weak reference to
+every final code object, which selects the compilation's bytes. Preparation reads nothing else:
+it publishes no source state, inspects no resident module and reserves no execution;
 `loaded_source` records what it returns.
 """
 
 from __future__ import annotations
 
+import array
 import dis
 import marshal
 import os
+import sys
 import types
 import weakref
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -28,6 +30,12 @@ if TYPE_CHECKING:
 class MarkerConstant(NamedTuple):
     marker: int
     original: int
+
+
+class _ClassConstant(NamedTuple):
+    slot: int
+    value: int
+    unique: bool
 
 
 class PreparedCode(NamedTuple):
@@ -54,17 +62,10 @@ def _fresh_int(value: int) -> int:
     return cast("int", marshal.loads(b"l" + (len(digits) // 2).to_bytes(4, "little") + digits))
 
 
-def _mark_classes(
-    code: types.CodeType, markers: list[MarkerConstant], shared: set[int]
-) -> types.CodeType:
-    constants = list(code.co_consts)
-    changed = False
-    for index, value in enumerate(constants):
-        if isinstance(value, types.CodeType):
-            constants[index] = _mark_classes(value, markers, shared)
-            changed |= constants[index] is not value
+def _class_constant_dis(code: types.CodeType) -> _ClassConstant | None:
+    """The class marker decision, from the original class body's fully decoded instructions."""
     if code.co_name == "<module>" or "__firstlineno__" not in code.co_names:
-        return code.replace(co_consts=tuple(constants)) if changed else code
+        return None
     instructions = tuple(dis.get_instructions(code))
     for index, instruction in enumerate(instructions):
         if instruction.opname != "STORE_NAME" or instruction.argval != "__firstlineno__":
@@ -85,22 +86,103 @@ def _mark_classes(
         load = instructions[index - 1]
         if load.opname != "LOAD_CONST" or load.arg is None:
             break
-        value = constants[load.arg]
+        value = code.co_consts[load.arg]
         if type(value) is not int or value <= 0:
             break
         # A shared compiler slot is also a user scalar. Never replace its identity.
         uses = [
             item for item in instructions if item.opcode in dis.hasconst and item.arg == load.arg
         ]
-        if len(uses) == 1:
-            marker = _fresh_int(value)
-            constants[load.arg] = marker
-            markers.append(MarkerConstant(marker, value))
-            changed = True
+        return _ClassConstant(load.arg, value, len(uses) == 1)
+    return None
+
+
+_STORE_NAME = dis.opmap["STORE_NAME"]
+_PROLOGUE = bytes(
+    dis.opmap[name]
+    for name in ("LOAD_NAME", "STORE_NAME", "LOAD_CONST", "STORE_NAME", "LOAD_CONST")
+)
+
+
+def _unit(opcode: int, arg: int) -> int:
+    """One wordcode unit as `array("H")` holds it, in native byte order."""
+    return int.from_bytes(bytes((opcode, arg)), sys.byteorder)
+
+
+def _class_constant_fast(
+    code: types.CodeType,
+) -> _ClassConstant | None | types.NotImplementedType:
+    """`_class_constant_dis`'s decision, read from CPython 3.13 wordcode; NotImplemented
+    where the raw units alone cannot prove it."""
+    if code.co_name == "<module>" or "__firstlineno__" not in code.co_names:
+        return None
+    bytecode = code.co_code
+    name = code.co_names.index("__firstlineno__")
+    # Without EXTENDED_ARG (an aligned opcode byte: an operand byte may equal it) each raw
+    # operand is the full argument, so a name past one byte can only be named through it.
+    if (
+        dis.EXTENDED_ARG in bytecode[::2]
+        or name > 255
+        or code.co_names.count("__firstlineno__") != 1
+    ):
+        return NotImplemented
+    # co_code zeros every inline CACHE unit, so no cache matches a nonzero opcode, and the
+    # aligned units give C-level index and count.
+    units = array.array("H", bytecode)
+    try:
+        index = units.index(_unit(_STORE_NAME, name))
+    except ValueError:
+        return None
+    start = 2 * index
+    # The prologue's opcodes take no inline caches in 3.13: these are the 5 instructions before.
+    if index < 5 or bytecode[start - 10 : start : 2] != _PROLOGUE:
+        return NotImplemented
+    module_name, module, qualname, qualname_name, slot = bytecode[start - 9 : start : 2]
+    value = code.co_consts[slot]
+    if (
+        code.co_names[module_name] != "__name__"
+        or code.co_names[module] != "__module__"
+        or code.co_consts[qualname] != code.co_qualname
+        or code.co_names[qualname_name] != "__qualname__"
+        or type(value) is not int
+        or value <= 0
+    ):
+        return NotImplemented
+    uses = sum(units.count(_unit(opcode, slot)) for opcode in dis.hasconst)
+    return _ClassConstant(slot, value, uses == 1)
+
+
+def _prepare_tree(
+    code: types.CodeType,
+    markers: list[MarkerConstant],
+    shared: set[int],
+    refs: dict[int, weakref.ReferenceType[types.CodeType]],
+) -> types.CodeType:
+    """Mark `code`'s tree bottom-up and return its final node; an unchanged subtree is reused."""
+    constants: list[object] | None = None
+    for index, value in enumerate(code.co_consts):
+        if isinstance(value, types.CodeType):
+            child = _prepare_tree(value, markers, shared, refs)
+            if child is not value:
+                if constants is None:
+                    constants = list(code.co_consts)
+                constants[index] = child
+    decision = _class_constant_fast(code)
+    if decision is NotImplemented:
+        decision = _class_constant_dis(code)
+    if decision is not None:
+        if decision.unique:
+            marker = _fresh_int(decision.value)
+            if constants is None:
+                constants = list(code.co_consts)
+            constants[decision.slot] = marker
+            markers.append(MarkerConstant(marker, decision.value))
         else:
-            shared.add(value)
-        break
-    return code.replace(co_consts=tuple(constants)) if changed else code
+            shared.add(decision.value)
+    if constants is not None:
+        code = code.replace(co_consts=tuple(constants))
+    refs[id(code)] = weakref.ref(code)
+    return code
 
 
 def nested_codes(code: types.CodeType) -> Iterator[types.CodeType]:
@@ -122,11 +204,12 @@ def prepare_code(code: types.CodeType, filename: str, name: str, data: bytes) ->
     """Prepare the final code tree once, outside publication and its retries."""
     markers = list[MarkerConstant]()
     shared = set[int]()
-    code = _mark_classes(code, markers, shared)
+    refs = dict[int, weakref.ReferenceType[types.CodeType]]()
+    code = _prepare_tree(code, markers, shared, refs)
     return PreparedCode(
         code,
         source_types.Loaded(filename, os.path.realpath(filename), name, data, digest_of(data)),
-        code_refs(code),
+        types.MappingProxyType(refs),
         tuple(markers),
         frozenset(shared),
     )
