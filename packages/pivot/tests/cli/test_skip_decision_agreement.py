@@ -539,7 +539,8 @@ def test_dry_run_allow_missing_with_an_output_on_neither_disk_nor_cache_is_run(
 def test_a_changed_or_missing_metric_output_is_run(tmp_path: pathlib.Path, damage: str) -> None:
     root = _project(tmp_path, "metric")
     _seed(root)
-    output = root / "data/test/value.txt"
+    with _loaded(root) as pipeline:
+        output = helpers.get_output_path("test/value", pipeline=pipeline)
     output.unlink()
     if damage == "changed":
         output.write_text("other")
