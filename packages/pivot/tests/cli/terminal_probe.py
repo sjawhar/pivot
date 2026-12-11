@@ -442,18 +442,20 @@ def completion_capture(
     extra_env: Mapping[str, str] | None = None,
     *,
     terminal: bool = False,
+    executable: str | None = None,
+    variable: str = "_PIVOT_COMPLETE",
 ) -> Capture:
-    args = ("pivot", *words, incomplete)
+    args = ("pivot" if executable is None else executable, *words, incomplete)
     # Fish passes the current token as typed (`commandline -t`), quoted as COMP_WORDS is.
     fish_cword = shlex.quote(incomplete) if incomplete else ""
     env = {
-        "_PIVOT_COMPLETE": f"{shell}_complete",
+        variable: f"{shell}_complete",
         "COMP_WORDS": shlex.join(args),
         "COMP_CWORD": fish_cword if shell == "fish" else str(len(args) - 1),
     }
     if extra_env is not None:
         env.update(extra_env)
-    return probe.run(root, extra_env=env, terminal=terminal)
+    return probe.run(root, extra_env=env, terminal=terminal, executable=executable)
 
 
 def protocol_bytes(
