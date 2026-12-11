@@ -50,7 +50,7 @@ from pivot.types import (
 if TYPE_CHECKING:
     import concurrent.futures
     import pathlib
-    from collections.abc import Generator
+    from collections.abc import Generator, Sequence
 
     import networkx as nx
 
@@ -226,6 +226,35 @@ type _Wrapped = tuple[
 ]
 
 
+def _take_every_handler_lock(
+    handlers: Sequence[logging.Handler], locks: contextlib.ExitStack
+) -> None:
+    """Take every handler's lock into ``locks``, never waiting on one while holding another.
+
+    A handler's emit can log through another handler while it holds its own lock, so taking the
+    locks one by one in a fixed order can deadlock against it. As C++'s ``std::lock`` does,
+    block on one lock and try each other without blocking; on a miss, let every lock go and
+    block first on the one missed. A handler listed twice is taken twice, as its RLock allows.
+    """
+    if not handlers:
+        return
+    first = 0
+    while True:
+        with contextlib.ExitStack() as attempt:
+            attempt.enter_context(handlers[first].lock)  # pyright: ignore[reportArgumentType] - as handle_with takes it
+            for index, handler in enumerate(handlers):
+                if index == first:
+                    continue
+                # Positional: a threading lock names it blocking, a multiprocessing lock block.
+                if not handler.lock.acquire(False):  # pyright: ignore[reportOptionalMemberAccess] - Handler.__init__ creates it
+                    first = index
+                    break
+                attempt.callback(handler.lock.release)  # pyright: ignore[reportOptionalMemberAccess] - Handler.__init__ creates it
+            else:
+                locks.enter_context(attempt.pop_all())
+                return
+
+
 class _ConsoleDeferral:
     """Attach console filters, and start the Textual TUI only after every write they passed."""
 
@@ -271,17 +300,20 @@ class _ConsoleDeferral:
         First, under every handler's lock and then every deferral lock, so that no passing
         native write or flush, which logging's own handle makes under both (handle_with), is
         running: set "TUI started" and note a cutoff under the count's lock, then let every lock
-        go. Then, holding no lock, wait until no own-handle or collecting call of these handlers
-        that started before the cutoff still runs; a collecting call's final write and flush take
-        no handler lock, so this wait is what covers them. A later call sees "TUI started" in its
-        filter and holds its record, so it cannot keep takeover waiting, and an older call that
-        waits on a newer one cannot deadlock it.
+        go. The handler locks are taken at once, never one waited on while another is held
+        (_take_every_handler_lock), since a handler's emit can log through another handler while
+        it holds its own lock. Then, holding no lock, wait until no own-handle or collecting call
+        of these handlers that started before the cutoff still runs; a collecting call's final
+        write and flush take no handler lock, so this wait is what covers them. A later call sees
+        "TUI started" in its filter and holds its record, so it cannot keep takeover waiting, and
+        an older call that waits on a newer one cannot deadlock it.
         """
         handlers = [handler for handler, _, _, _ in self._handlers]
         with contextlib.ExitStack() as locks:
-            # All handler locks before any hold lock, as every other path takes them.
-            for handler in handlers:
-                locks.enter_context(handler.lock)  # pyright: ignore[reportArgumentType] - as handle_with takes it
+            _take_every_handler_lock(handlers, locks)
+            # The deferral locks can be taken in order: a path that waits on another lock while
+            # it holds one (handle_with, release) holds its handler's lock first, which takeover
+            # holds by now, and an own handle's paths hold one alone, briefly, waiting on nothing.
             for _, hold, _, _ in self._handlers:
                 locks.enter_context(hold.filter_lock)
             cutoff = _own_emit.start_after(self._tui_started.set)
