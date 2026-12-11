@@ -196,6 +196,26 @@ List the registered stages, and each template of a mapped stage (`pipeline.map`)
 
 The TUI asks once it connects, and again after each reload, so that a template's row reads "not yet expanded" before the `stages_expanded` event arrives.
 
+### explain
+
+The `explain` query takes `stage` and predicts through `pivot.skip.decide`, as
+`pivot status --explain` does. A decided stage or instance retains all existing
+explanation fields and adds `outcome`, `run_key` and `waits_on`. The six outcomes
+are `skip`, `restore`, `run_cache`, `run`, `cannot_run` and `waits`. The run key
+is the full 64-hex key when inputs are known, otherwise null. `waits_on` names
+direct producers that must finish first, not every stale ancestor.
+
+Local rows are always considered when eligible. The query uses the remote
+selected by `remote.run_cache`, like one-shot `pivot repro` and `pivot status`;
+an unusable configured remote makes the query fail. This differs from the
+serving session's own runs, which never read remote run-cache rows. The query
+restores nothing and downloads no objects into the cache.
+
+`stage_completed` events returned by `events_since` also carry the additive
+`outcome` and `run_key` fields when a stage decision was made. They are absent
+on events without a decision, such as blocked, cancelled or expansion-failure
+results. Execution's JSONL schema remains version 4.
+
 ### Mapped stage names in `run`, `stage_info` and `explain`
 
 A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods take, as the CLI does. `engine/stage_queries.py` answers all three:
@@ -207,8 +227,13 @@ A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods t
   - otherwise: `'demo/cut@a' is not yet expanded: 'demo/cut' adds its instances when a run finds 'demo/plan' current`.
 - `explain` of a template explains each instance it expanded into: `will_run` is true when one would run, and `reason` reads `Expanded into 3 stages; would run: demo/cut@b (Input dependencies changed)` or `Expanded into 3 stages; none would run`. A template that has not expanded, or an instance not expanded, gets `will_run: true` and a reason starting `Not yet expanded:`, followed by what it waits for as `stage_info` gives it.
 - Once a run has read the producer's files to expand a template (`Engine.expansion_keys`: until the next run starts), an instance whose key no file has names no stage: `stage_info` and `explain` refuse it as `pivot status` refuses its name, `Unknown stage(s): demo/cut@zzz`.
-- `explain` reads lock files in a worker thread, but takes the registry's stages and the `params.yaml` overrides on the event loop first: a run start removes every instance there, so the thread never reads a registry a run start is changing.
+- `explain` runs the shared prediction walk in a worker thread and reads `params.yaml` there, rather than using an event-loop snapshot of the overrides.
 - `commit` reads the registry in its worker thread, so it holds `Engine.reading_registry()` while the thread runs: a run start's removal of the instances, and an expansion's adding them, wait until the commit has read every stage.
+
+An expanded template's summary has no single stage outcome or run key.
+A template waiting on a non-current producer adds `outcome: "waits"`,
+`run_key: null` and `waits_on: ["<producer>"]`. Other unexpanded summaries,
+including failed expansion or targets left out of a run, carry no decision fields.
 
 ### cancel
 
