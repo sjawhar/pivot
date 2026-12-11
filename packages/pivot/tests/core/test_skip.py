@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pydantic
@@ -20,6 +21,7 @@ from pivot.types import (
     ArtifactTag,
     ChangeDecision,
     ChangeType,
+    DeferredWrites,
     DepChange,
     DirHash,
     FileHash,
@@ -1108,9 +1110,46 @@ def _helper_no_row() -> skip.RowFound | None:
     return None
 
 
+def _helper_unusable_row() -> skip.RowFound | skip.LocalRow | None:
+    """A local run-cache row filed at the stage's key that cannot restore it."""
+    return skip.LocalRow.UNUSABLE
+
+
 def _helper_remote_row(run_key: str) -> skip.RowFound:
     """The remote's run-cache row at ``run_key``, every object it names on the remote."""
     return _helper_row("remote", run_cache.RowHit(run_key, _helper_row_entry(), [_OTHER_HASH]))
+
+
+def _helper_read_remote(asked: list[str], stage: skip.DecisionStage, run_key: str) -> skip.RowFound:
+    """A remote that holds ``_helper_remote_row`` at every run key; notes each key it is asked."""
+    asked.append(run_key)
+    return _helper_remote_row(run_key)
+
+
+def _helper_file_no_row(db: state.StateDB, input_hash: str, on_disk: HashInfo) -> None:
+    """File no local run-cache row."""
+
+
+def _helper_file_unusable_row(db: state.StateDB, input_hash: str, on_disk: HashInfo) -> None:
+    """File at ``input_hash`` the row of ``_helper_row_entry``, whose output object neither the
+    workspace (which holds ``on_disk``) nor the cache holds."""
+    db.apply_deferred_writes(
+        _STAGE, DeferredWrites(run_cache_input_hash=input_hash, run_cache_entry=_helper_row_entry())
+    )
+
+
+def _helper_file_usable_row(db: state.StateDB, input_hash: str, on_disk: HashInfo) -> None:
+    """File at ``input_hash`` a row whose output is ``on_disk``, the output the workspace holds."""
+    db.apply_deferred_writes(
+        _STAGE,
+        DeferredWrites(
+            run_cache_input_hash=input_hash,
+            run_cache_entry=run_history.RunCacheEntry(
+                run_id="20260101_000000_0000000b",
+                output_hashes=[run_history.output_hash_to_entry(_STAGE, on_disk)],
+            ),
+        ),
+    )
 
 
 @dataclasses.dataclass
@@ -1123,7 +1162,7 @@ class _Observer:
     reads: UnavailableReads | None = None
     restoration: worker.OutputRestoreResult = _OUTPUTS_MATCH
     link_error: exceptions.UnreadableLinkError | None = None
-    local: skip.RowFound | None = None
+    local: skip.RowFound | skip.LocalRow | None = None
     remote: skip.RowFound | run_cache.RowMiss | None = None
     calls: list[tuple[str, object]] = dataclasses.field(default_factory=list[tuple[str, object]])
 
@@ -1151,7 +1190,9 @@ class _Observer:
         self.calls.append(("unavailable_outputs_reason", [ref.identity for ref in unavailable]))
         return explain_mod.OUTPUTS_MISSING_REASON
 
-    def local_row(self, stage: skip.DecisionStage, input_hash: str) -> skip.RowFound | None:
+    def local_row(
+        self, stage: skip.DecisionStage, input_hash: str
+    ) -> skip.RowFound | skip.LocalRow | None:
         self.calls.append(("local_row", input_hash))
         return self.local
 
@@ -1401,16 +1442,22 @@ def test_decide_reads_no_row_for_an_ineligible_stage(cause: _Cause) -> None:
             ("run", explain_mod.OUTPUTS_MISSING_REASON, None, Recovery.PULL_OUTPUTS),
             id="no-local-row",
         ),
+        pytest.param(
+            _helper_unusable_row,
+            ("run", explain_mod.OUTPUTS_MISSING_REASON, None, Recovery.PULL_OUTPUTS),
+            id="unusable-local-row",
+        ),
     ],
 )
 def test_decide_lost_outputs_take_the_local_row_and_never_the_remote(
-    local_row: Callable[[], skip.RowFound | None],
+    local_row: Callable[[], skip.RowFound | skip.LocalRow | None],
     expected: tuple[str, str, str | None, Recovery | None],
 ) -> None:
     """Step 9: the lock matches, but the output neither matches it nor can be restored from the
     cache. The stage's local run-cache row, read at the local key of its run key, restores it
-    when there is one; without one the stage runs for the observer's reason, with `pivot pull`
-    as its recovery. The remote's row is never read, though it would restore the stage."""
+    when there is one that can; without one the stage runs for the observer's reason, with
+    `pivot pull` as its recovery. The remote's row is never read, though it would restore the
+    stage."""
     stage = _helper_stage()
     key = _helper_run_key(stage)
     observer = _Observer(
@@ -1486,6 +1533,59 @@ def test_decide_local_row_before_remote_row(
     assert decision.row is not None, decision
     assert decision.row.source == source
     assert _helper_rows_read(observer) == [(name, asked[name]) for name in reads]
+
+
+@pytest.mark.parametrize(
+    ("file_row", "expected", "remote_reads"),
+    [
+        pytest.param(
+            _helper_file_no_row, ("run_cache", "remote run cache", "remote"), 1, id="no-row"
+        ),
+        pytest.param(
+            _helper_file_unusable_row, ("run", "No previous run", None), 0, id="unusable-row"
+        ),
+        pytest.param(
+            _helper_file_usable_row, ("run_cache", "local run cache", "local"), 0, id="usable-row"
+        ),
+    ],
+)
+def test_decide_reads_the_remote_row_only_when_no_local_row_is_filed(
+    tmp_path: pathlib.Path,
+    file_row: Callable[[state.StateDB, str, HashInfo], None],
+    expected: tuple[str, str, str | None],
+    remote_reads: int,
+) -> None:
+    """Step 10 through the workspace observer: no lock, the workspace holds an output, and the
+    remote holds a row that would restore the stage. With no local row filed at the stage's key,
+    the remote's row is read once and taken. A filed row that can restore the stage is taken
+    and the remote is not read. A filed row that cannot (neither the workspace nor the cache
+    holds the object it names) runs the stage for its lock's reason, and the remote's row is not
+    read in its place."""
+    workspace = helpers.workspace_store(tmp_path, {})
+    output = workspace.resolve_display_path(_OUT_REF)
+    output.parent.mkdir(parents=True)
+    output.write_text("written")
+    stage = _helper_stage(deps={})
+    key = _helper_run_key(stage, explain_mod.DependencyHashes({}, [], []))
+    asked = list[str]()
+    with state.StateDB(tmp_path / ".pivot") as db:
+        file_row(db, run_history.local_run_cache_key(key), workspace.hash_artifact(_OUT_REF, db))
+        observer = explain_mod.WorkspaceObserver(
+            workspace,
+            db,
+            state_dir=tmp_path / ".pivot",
+            project_root=tmp_path,
+            read_remote=functools.partial(_helper_read_remote, asked),
+        )
+
+        decision = skip.decide(stage, None, observer, force=False)
+
+    assert (decision.outcome, decision.reason, decision.source, decision.run_key) == (
+        *expected,
+        key,
+    )
+    assert decision.miss is None
+    assert asked == [key] * remote_reads
 
 
 @pytest.mark.parametrize(

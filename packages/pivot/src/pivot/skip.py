@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 import json
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -113,6 +114,14 @@ class RowFound(NamedTuple):
     fetched: list[str]
 
 
+class LocalRow(enum.Enum):
+    """A row filed at the stage's local key that cannot restore the stage, as
+    ``Observer.local_row`` reports it. Unlike no row (None), ``decide`` reads no remote row in
+    its place, and runs the stage."""
+
+    UNUSABLE = "unusable"
+
+
 class Decision(NamedTuple):
     """One stage's outcome, explanation and the observations needed to apply it."""
 
@@ -144,7 +153,10 @@ class Observer(Protocol):
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str: ...
 
-    def local_row(self, stage: DecisionStage, input_hash: str) -> RowFound | None: ...
+    def local_row(self, stage: DecisionStage, input_hash: str) -> RowFound | LocalRow | None:
+        """The local row filed at ``input_hash`` that can restore the stage;
+        ``LocalRow.UNUSABLE`` for a filed row that cannot; None when none is filed."""
+        ...
 
     def remote_row(
         self, stage: DecisionStage, run_key: str
@@ -385,8 +397,12 @@ def decide(
     row = None
     miss = None
     if eligible:
-        row = observer.local_row(stage, run_history.local_run_cache_key(run_key))
-        if row is None and not matching_lock:
+        local = observer.local_row(stage, run_history.local_run_cache_key(run_key))
+        if isinstance(local, RowFound):
+            row = local
+        elif local is None and not matching_lock:
+            # Only a key with no local row filed reads the remote: a filed row that cannot
+            # restore the stage leaves it to run, for the reason the lock gave.
             remote = observer.remote_row(stage, run_key)
             if isinstance(remote, RowFound):
                 row = remote

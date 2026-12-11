@@ -499,7 +499,9 @@ class WorkspaceObserver:
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
         return _unavailable_outputs_reason(self.store, unavailable)
 
-    def local_row(self, stage: skip.DecisionStage, input_hash: str) -> skip.RowFound | None:
+    def local_row(
+        self, stage: skip.DecisionStage, input_hash: str
+    ) -> skip.RowFound | skip.LocalRow | None:
         entry = worker.run_cache_row(self.state_db, stage.name, input_hash)
         if entry is None:
             return None
@@ -513,7 +515,7 @@ class WorkspaceObserver:
             restore=False,
         )
         if checked is None:
-            return None
+            return skip.LocalRow.UNUSABLE
         entries = checked["file_hash_entries"]
         if self.file_hash_entries is not None:
             self.file_hash_entries.extend(entries)
