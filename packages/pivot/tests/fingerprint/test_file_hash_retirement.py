@@ -695,7 +695,7 @@ def _helper_lifetime_worker_trust(
     unreadable: set[str],
 ) -> None:
     frozen = dict(info["fingerprint"])
-    effective = worker._effective_source_fingerprint(info, frozen)
+    effective = worker.effective_source_fingerprint(info, frozen)
     assert source_races.native_unreadable(effective) == unreadable, effective
     _helper_lifetime_worker_tiers(root, effective, reusable=not unreadable)
     edited, refused = worker._untrusted_modules(

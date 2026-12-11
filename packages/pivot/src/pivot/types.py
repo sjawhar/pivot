@@ -252,6 +252,8 @@ class StageResult(TypedDict):
     # names the failure. Absent otherwise: the console prints `reason`, traceback included.
     display_reason: NotRequired[str]
     reason: str
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     input_hash: str | None  # None only for early failures before dep hashing
     # The line naming why the stage's remote run-cache row restored nothing
     # (`remote.run_cache.describe_miss`); absent when no row was read or the remote holds none
@@ -691,6 +693,19 @@ class ChangeDecision(TypedDict, total=False):
 # run-cache row ("local"), or the remote's run-cache row ("remote")
 type RunCacheSource = Literal["local", "remote"]
 
+type DecisionOutcome = Literal["skip", "restore", "run_cache", "run", "cannot_run", "waits"]
+
+
+class StageDecision(TypedDict):
+    """A stage's reuse decision, in execution order with its direct waiting producers."""
+
+    stage: str
+    outcome: DecisionOutcome
+    source: RunCacheSource | None
+    reason: str
+    run_key: str | None
+    waits_on: list[str]
+
 
 class StageExplanation(TypedDict, total=False):
     """Detailed explanation of why a stage would run."""
@@ -705,6 +720,9 @@ class StageExplanation(TypedDict, total=False):
     upstream_stale: Required[list[str]]
     recovery: Recovery  # what brings it up to date without running it, when something does
     source: RunCacheSource  # set under `--remote-run-cache` alone, for a stage that will not run
+    outcome: DecisionOutcome
+    run_key: str | None
+    waits_on: list[str]
 
 
 def is_remote_hit(info: StageExplanation | PipelineStatusInfo) -> bool:
@@ -787,6 +805,8 @@ class PipelineStatusInfo(TypedDict):
     status: PipelineStatus
     reason: str
     upstream_stale: list[str]
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
@@ -863,6 +883,8 @@ class ExplainStageJson(TypedDict):
     param_changes: list[ParamChange]
     dep_changes: list[DepChangeJson]
     upstream_stale: list[str]
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     recovery: NotRequired[Recovery]  # what brings it up to date without running it, if anything
     source: NotRequired[RunCacheSource]  # as `StageExplanation.source`; last, under the option
 
@@ -1131,6 +1153,8 @@ class StageCompleteEvent(TypedDict):
         StageStatus.FAILED,
     ]
     reason: str
+    outcome: NotRequired[DecisionOutcome]
+    run_key: NotRequired[str | None]
     duration_ms: float
     timestamp: str  # ISO 8601 UTC
 

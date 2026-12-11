@@ -607,7 +607,7 @@ def test_an_output_read_then_restored_in_one_batch_leaves_one_index_entry(
 ) -> None:
     """A repro that restores an edited output from the run cache reads the edited file,
     restores the output as a new inode, and the worker hands both entries to the coordinator
-    in one batch (`worker._try_skip_via_run_cache_with_store`). The edited inode keeps no index
+    in one batch (`worker.try_skip_via_run_cache`). The edited inode keeps no index
     entry: the index holds one entry, for the restored file, and does not grow with each edit
     and restore."""
     state_dir = tmp_path / ".pivot"

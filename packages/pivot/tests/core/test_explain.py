@@ -22,21 +22,26 @@ from pivot import (
     explain,
     loaders,
     project,
+    run_history,
     skip,
     status,
 )
-from pivot.storage import cache, listing, lock, track
+from pivot.storage import cache, listing, lock, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
     ArtifactRef,
     ArtifactTag,
+    DeferredWrites,
     DirHash,
+    FileHash,
+    FileHashEntry,
     HashInfo,
     LockData,
     Recovery,
     StageExplanation,
 )
+from tests import helpers
 
 if TYPE_CHECKING:
     import click.testing
@@ -130,7 +135,7 @@ def test_get_stage_explanation_with_allow_missing_stale_pvt(
         )
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="pvt_stage",
         fingerprint={"self:pvt_stage": "abc"},
         deps={"data": dep},
@@ -374,7 +379,7 @@ def test_diff_deps_unchanged() -> None:
 
 def test_get_stage_explanation_no_lock(tmp_path: pathlib.Path) -> None:
     """Returns 'No previous run' when no lock file exists."""
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="new_stage",
         fingerprint={"self:new_stage": "abc123"},
         deps={},
@@ -395,6 +400,9 @@ def test_get_stage_explanation_no_lock(tmp_path: pathlib.Path) -> None:
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=run_history.stage_run_key({"self:new_stage": "abc123"}, {}, [], {}, []),
+        waits_on=[],
     )
 
 
@@ -404,7 +412,7 @@ def test_get_stage_explanation_unchanged(tmp_path: pathlib.Path) -> None:
     manifest = {"self:unchanged_stage": "abc123"}
     _write_lock(state_dir, "unchanged_stage", manifest)
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="unchanged_stage",
         fingerprint=manifest,
         deps={},
@@ -417,7 +425,7 @@ def test_get_stage_explanation_unchanged(tmp_path: pathlib.Path) -> None:
     )
 
     assert result["will_run"] is False
-    assert result["reason"] == ""
+    assert result["reason"] == "unchanged"
     assert result["code_changes"] == []
     assert result["param_changes"] == []
     assert result["dep_changes"] == []
@@ -430,7 +438,7 @@ def test_get_stage_explanation_without_state_db_has_no_side_effects(
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "unchanged_stage", {"self:unchanged_stage": "abc123"})
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="unchanged_stage",
         fingerprint={"self:unchanged_stage": "abc123"},
         deps={},
@@ -486,7 +494,7 @@ def _explain_with_outputs(
         else:
             path.write_text(text)
 
-    return explain.get_stage_explanation(
+    return helpers.explain_stage(
         stage_name="s",
         fingerprint=manifest,
         deps={},
@@ -631,7 +639,7 @@ def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_rea
         )
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="s",
         fingerprint=manifest,
         deps={},
@@ -652,6 +660,9 @@ def test_a_lock_without_bits_whose_outputs_are_unavailable_gives_the_no_bits_rea
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=run_history.stage_run_key(manifest, {}, [], {}, [table]),
+        waits_on=[],
     )
 
 
@@ -664,7 +675,7 @@ def test_get_stage_explanation_code_changed(tmp_path: pathlib.Path) -> None:
         {"self:code_stage": "old_hash", "func:helper": "helper_old"},
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="code_stage",
         fingerprint={"self:code_stage": "new_hash", "func:helper": "helper_old"},
         deps={},
@@ -696,7 +707,7 @@ def test_get_stage_explanation_params_changed(tmp_path: pathlib.Path) -> None:
         {"self:param_stage": "abc"},
         params={"learning_rate": 0.01},
     )
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="param_stage",
         fingerprint={"self:param_stage": "abc"},
         deps={},
@@ -729,7 +740,7 @@ def test_get_stage_explanation_deps_changed(tmp_path: pathlib.Path) -> None:
         dep_hashes={dep.identity: {"hash": "0d0d0d0d0d0d0d0d", "isexec": False}},
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="dep_stage",
         fingerprint={"self:dep_stage": "abc"},
         deps={"input": dep},
@@ -766,7 +777,7 @@ def test_get_stage_explanation_multiple_changes(tmp_path: pathlib.Path) -> None:
         dep_hashes={dep.identity: {"hash": "0000000000000001", "isexec": False}},
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="multi_stage",
         fingerprint={"self:multi_stage": "new_code"},
         deps={"input": dep},
@@ -790,7 +801,7 @@ def test_get_stage_explanation_missing_deps(tmp_path: pathlib.Path) -> None:
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "missing_deps_stage", {"self:missing_deps_stage": "abc"})
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="missing_deps_stage",
         fingerprint={"self:missing_deps_stage": "abc"},
         deps={"input": dep},
@@ -821,7 +832,7 @@ def test_get_stage_explanation_invalid_params(tmp_path: pathlib.Path) -> None:
         params={"learning_rate": 0.01},
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="stage",
         fingerprint={"self:stage": "abc"},
         deps={},
@@ -846,7 +857,7 @@ def test_get_stage_explanation_invalid_params_does_not_echo_a_secret(
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "stage", {"self:stage": "abc"}, params={"pin": "x"})
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="stage",
         fingerprint={"self:stage": "abc"},
         deps={},
@@ -880,7 +891,7 @@ def test_get_stage_explanation_force_without_changes(
     if create_lock:
         _write_lock(state_dir, stage_name, fingerprint)
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name=stage_name,
         fingerprint=fingerprint,
         deps={},
@@ -902,15 +913,18 @@ def test_get_stage_explanation_force_without_changes(
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=run_history.stage_run_key(fingerprint, {}, [], {}, []),
+        waits_on=[],
     )
 
 
 def test_get_stage_explanation_force_with_code_changes(tmp_path: pathlib.Path) -> None:
-    """Code changes remain the primary explanation for a forced run."""
+    """A forced run retains code diffs but gives the forced outcome's reason."""
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "code_stage", {"self:code_stage": "old_hash"})
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="code_stage",
         fingerprint={"self:code_stage": "new_hash"},
         deps={},
@@ -925,7 +939,7 @@ def test_get_stage_explanation_force_with_code_changes(tmp_path: pathlib.Path) -
 
     assert result["will_run"] is True
     assert result["is_forced"] is True
-    assert result["reason"] == "Code changed"
+    assert result["reason"] == "forced"
     assert len(result["code_changes"]) == 1
     assert result["code_changes"][0]["key"] == "self:code_stage"
 
@@ -936,7 +950,7 @@ def test_get_stage_explanation_force_with_missing_deps(tmp_path: pathlib.Path) -
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "dep_stage", {"self:dep_stage": "abc"})
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="dep_stage",
         fingerprint={"self:dep_stage": "abc"},
         deps={"input": dep},
@@ -1391,7 +1405,7 @@ def test_get_stage_explanation_with_allow_missing_uses_pvt_hash(
     tracked_trie: pygtrie.Trie[str] = pygtrie.Trie()
     tracked_trie[pathlib.Path(normalized_path).parts] = normalized_path
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="pvt_stage",
         fingerprint={"self:pvt_stage": "abc"},
         deps={"data": dep},
@@ -1418,7 +1432,7 @@ def test_get_stage_explanation_allow_missing_untracked_still_fails(
     state_dir = tmp_path / ".pivot"
     _write_lock(state_dir, "stage", {"self:stage": "abc"})
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="stage",
         fingerprint={"self:stage": "abc"},
         deps={"data": dep},
@@ -1450,7 +1464,7 @@ def test_get_stage_explanation_allow_missing_uses_lock_file_hash(
         dep_hashes={dep.identity: {"hash": "4321432143214321", "isexec": False}},
     )
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="lock_fallback_stage",
         fingerprint={"self:lock_fallback_stage": "abc"},
         deps={"data": dep},
@@ -1496,7 +1510,7 @@ def test_get_stage_explanation_restorable_of_dry_run_keep_going_has_no_lock_fall
         )
     tracked_trie = pygtrie.Trie((pathlib.Path(path).parts, path) for path in tracked_files)
 
-    result = explain.get_stage_explanation(
+    result = helpers.explain_stage(
         stage_name="restorable_stage",
         fingerprint={"self:restorable_stage": "abc"},
         deps={"data": dep},
@@ -1524,7 +1538,7 @@ def _helper_explain_assume_restored(
     state_dir = tmp_path / ".pivot"
     dep = _input_ref("data.csv")
     _write_lock(state_dir, "restored_stage", {"self:restored_stage": "abc"}, dep_hashes=recorded)
-    return explain.get_stage_explanation(
+    return helpers.explain_stage(
         stage_name="restored_stage",
         fingerprint={"self:restored_stage": "abc"},
         deps={"data": dep},
@@ -1549,7 +1563,11 @@ def test_get_stage_explanation_assume_restored_of_dry_run_keep_going_takes_the_l
     )
 
     assert not (tmp_path / "data.csv").exists()
-    assert (result["will_run"], result["reason"], result["dep_changes"]) == (False, "", []), result
+    assert (result["will_run"], result["reason"], result["dep_changes"]) == (
+        False,
+        "unchanged",
+        [],
+    ), result
 
 
 def test_get_stage_explanation_assume_restored_of_dry_run_keep_going_hashes_an_unrecorded_dep(
@@ -1566,3 +1584,150 @@ def test_get_stage_explanation_assume_restored_of_dry_run_keep_going_hashes_an_u
     assert [(change["old_hash"], change["new_hash"]) for change in result["dep_changes"]] == [
         (None, _BETA_HASH)
     ], result
+
+
+@pytest.mark.parametrize(
+    "producer_hash",
+    [pytest.param(None, id="fresh-producer"), pytest.param(_BETA_HASH, id="locked-producer")],
+)
+def test_workspace_observer_waits_for_a_producer_without_reading_its_missing_output(
+    tmp_path: pathlib.Path, producer_hash: str | None
+) -> None:
+    dep = _input_ref("produced.txt")
+    stage = skip.DecisionStage(
+        name="test/consumer",
+        fingerprint={},
+        params_instance=None,
+        overrides=None,
+        deps={"part": dep},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    known = None if producer_hash is None else FileHash(hash=producer_hash, isexec=False)
+    observer = explain.WorkspaceObserver(
+        _store(tmp_path),
+        None,
+        state_dir=tmp_path / ".pivot",
+        project_root=tmp_path,
+        known={dep.identity: FileHash(hash=_A_CSV_HASH, isexec=False)},
+        lock_known={dep.identity: known},
+    )
+
+    decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
+
+    assert (decision.outcome, decision.reason, decision.run_key, decision.waits_on) == (
+        "waits",
+        "Upstream stale (test/producer)",
+        None,
+        ["test/producer"],
+    )
+    assert decision.dep_hashes == ({} if known is None else {dep.identity: known})
+    assert "recovery" not in decision.explanation
+    assert not (tmp_path / "data/raw/produced.txt").exists()
+
+
+def test_workspace_observer_still_refuses_a_missing_external_input_while_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    produced = _input_ref("produced.txt")
+    external = _input_ref("external.txt")
+    stage = skip.DecisionStage(
+        name="test/consumer",
+        fingerprint={},
+        params_instance=None,
+        overrides=None,
+        deps={"part": produced, "external": external},
+        outs=[],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    observer = explain.WorkspaceObserver(
+        _store(tmp_path),
+        None,
+        state_dir=tmp_path / ".pivot",
+        project_root=tmp_path,
+        lock_known={produced.identity: None},
+    )
+
+    decision = skip.decide(stage, None, observer, force=False, waits_on=["test/producer"])
+
+    assert (decision.outcome, decision.reason, decision.run_key, decision.waits_on) == (
+        "cannot_run",
+        "Missing deps: external.txt",
+        None,
+        [],
+    )
+
+
+def test_workspace_observer_local_row_keeps_the_restored_lock_and_file_hash_entries(
+    tmp_path: pathlib.Path,
+) -> None:
+    workspace = _store(tmp_path)
+    output = _output_ref("test/s", "table", ArtifactTag.DATA)
+    path = workspace.resolve_display_path(output)
+    path.parent.mkdir(parents=True)
+    path.write_text("value: 1\n")
+    record = executor.worker.hash_output(path)[0]
+    stage = skip.DecisionStage(
+        name="test/s",
+        fingerprint={"self:s": "abc123"},
+        params_instance=None,
+        overrides=None,
+        deps={},
+        outs=[output],
+        incremental=False,
+        unsafe_fingerprint=False,
+        instance_of="test/mapped",
+    )
+    run_key = run_history.stage_run_key(stage.fingerprint, {}, [], {}, stage.outs)
+    entry = run_history.RunCacheEntry(
+        run_id="20260101_000000_0000000a",
+        output_hashes=[
+            run_history.OutputHashEntry(path="test/s:table", hash=record["hash"], isexec=False)
+        ],
+    )
+    entries = list[FileHashEntry]()
+    state_dir = tmp_path / ".pivot"
+    with state.StateDB(state_dir) as state_db:
+        state_db.apply_deferred_writes(
+            stage.name,
+            [],
+            DeferredWrites(
+                run_cache_input_hash=run_history.local_run_cache_key(run_key), run_cache_entry=entry
+            ),
+        )
+        observer = explain.WorkspaceObserver(
+            workspace,
+            state_db,
+            state_dir=state_dir,
+            project_root=tmp_path,
+            file_hash_entries=entries,
+        )
+
+        decision = skip.decide(stage, None, observer, force=False)
+
+    assert (decision.outcome, decision.reason, decision.source, decision.run_key) == (
+        "run_cache",
+        "local run cache",
+        "local",
+        run_key,
+    )
+    row = decision.row
+    assert row is not None
+    assert row.entry == entry
+    assert (row.hit, row.reads, row.fetched) == (None, [], [])
+    assert row.output_hashes == {"test/s:table": record}
+    assert row.lock_data == LockData(
+        code_manifest=stage.fingerprint,
+        params={},
+        dep_hashes={},
+        output_hashes={output.identity: record},
+        output_paths=executor.worker.lock_output_paths(stage.outs, workspace, tmp_path),
+        instance_of="test/mapped",
+    )
+    assert row.file_hash_entries == entries
+    assert len(entries) == 1
+    assert path.read_text() == "value: 1\n"

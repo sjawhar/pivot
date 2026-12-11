@@ -1157,7 +1157,7 @@ def _execute_stage(
         instance_of = stage_info["instance_of"] if "instance_of" in stage_info else None
 
         production_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_info["state_dir"]))
-        current_fingerprint = _effective_source_fingerprint(stage_info, stage_info["fingerprint"])
+        current_fingerprint = effective_source_fingerprint(stage_info, stage_info["fingerprint"])
         stage_outs = stage_info["outs"]
 
         params_instance = stage_info["params"]
@@ -2050,7 +2050,7 @@ def restore_outputs_to_hashes(
     return available
 
 
-def _effective_source_fingerprint(
+def effective_source_fingerprint(
     stage_info: WorkerStageInfo, manifest: dict[str, str]
 ) -> dict[str, str]:
     outputs = {types.identity_key(out.identity) for out in stage_info["outs"]}
@@ -3766,7 +3766,7 @@ class RunCacheSkipResult(TypedDict):
     reads: list[str]  # the objects the restored run read by hash, for the lock it writes
 
 
-def _run_cache_row(
+def run_cache_row(
     state_db: state.StateDB | None,
     stage_name: str,
     input_hash: str,
@@ -3803,7 +3803,7 @@ def _row_output_hashes(
     return output_hashes
 
 
-def _try_skip_via_run_cache_with_store(
+def try_skip_via_run_cache(
     entry: run_history.RunCacheEntry,
     stage_outs: list[types.ArtifactRef],
     store: store_mod.WorkspaceStore,
@@ -3814,7 +3814,7 @@ def _try_skip_via_run_cache_with_store(
     restore: bool = True,
 ) -> RunCacheSkipResult | None:
     """Restore all cached outputs from the run-cache row ``entry``: the local one
-    (``_run_cache_row``) or one read from the remote (``_read_remote_row``). With ``restore``
+    (``run_cache_row``) or one read from the remote (``_read_remote_row``). With ``restore``
     False, only check that every output can be restored, writing nothing to the workspace or
     cache (``restore_outputs_to_hashes``).
 
@@ -3903,7 +3903,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     (``run_history.run_cache_restores``), an
     incremental output, an unsafe fingerprint, an untrusted current fingerprint or a lock with a
     rerun mark (``skip.rerun_mark_reason``). Which row: the local run cache's at the first 16
-    characters of its run key (``_run_cache_row``, in ``state_db``, None for none); else, when no
+    characters of its run key (``run_cache_row``, in ``state_db``, None for none); else, when no
     lock matches (``skip.check_stage``: a matching lock whose outputs merely cannot be restored
     reads no remote row), the remote's, read by ``read_remote`` at the 64-hex run key into the
     cache's object root, filed with the run id
@@ -3911,7 +3911,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
     remote row. A local row is never passed over for the remote's. What it restores, inside
     ``unit`` (the worker's naming unit), where the local row is read again (a row a prune
     removed since restores nothing): the row's outputs and reads
-    (``_try_skip_via_run_cache_with_store``, which with ``restore`` False only checks that the
+    (``try_skip_via_run_cache``, which with ``restore`` False only checks that the
     outputs can be restored, in ``state_dir``); for the remote's row with ``restore`` False,
     nothing is checked locally, since the read confirmed that the remote holds every object the
     row names; and the lock a restore writes (``restored_lock_data``). ``commit`` then runs on
@@ -3939,7 +3939,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         stage.code_manifest, stage.params, stage.deps.values(), dep_hashes, stage.outs
     )
     input_hash = run_history.local_run_cache_key(run_key)
-    entry = _run_cache_row(state_db, stage.name, input_hash)
+    entry = run_cache_row(state_db, stage.name, input_hash)
     source: types.RunCacheSource = "local"
     hit: run_cache.RowHit | None = None
     if entry is None:
@@ -3966,7 +3966,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
         source = "remote"
     with unit():
         if source == "local":
-            entry = _run_cache_row(state_db, stage.name, input_hash)
+            entry = run_cache_row(state_db, stage.name, input_hash)
             if entry is None:
                 return None
         if source == "remote" and not restore:
@@ -3979,7 +3979,7 @@ def take_run_cache_row[T](  # noqa: PLR0913 - the stage, the stores, and how eac
                 reads=entry["reads"] if "reads" in entry else [],
             )
         else:
-            restored = _try_skip_via_run_cache_with_store(
+            restored = try_skip_via_run_cache(
                 entry,
                 stage.outs,
                 store,

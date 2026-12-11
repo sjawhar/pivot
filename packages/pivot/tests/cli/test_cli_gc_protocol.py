@@ -265,7 +265,7 @@ _gate = os.environ.get("GC_TEST_ROW_GATE")
 if _gate:
     from pivot.executor import worker as _worker
 
-    _original = _worker._run_cache_row
+    _original = _worker.run_cache_row
 
     def _held(*args, **kwargs):
         row = _original(*args, **kwargs)
@@ -277,7 +277,7 @@ if _gate:
                 time.sleep(0.02)
         return row
 
-    _worker._run_cache_row = _held
+    _worker.run_cache_row = _held
 """
 
 

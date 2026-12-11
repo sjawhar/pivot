@@ -869,9 +869,9 @@ def _only_the_remote_row(entry: run_history.RunCacheEntry) -> dict[str, run_hist
 
 
 def _worker_lookup(project: _RemoteRowProject, entry: run_history.RunCacheEntry) -> None:
-    """`worker._run_cache_row`, the read of the run-cache tier, finds the row."""
+    """`worker.run_cache_row`, the read of the run-cache tier, finds the row."""
     with state.StateDB(project.state_dir, readonly=True) as db:
-        found = worker._run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
+        found = worker.run_cache_row(db, _REMOTE_STAGE, _REMOTE_KEY)
     assert found == entry
 
 
@@ -970,7 +970,7 @@ def _lock_ordering_prefetch(project: _RemoteRowProject, entry: run_history.RunCa
 @pytest.mark.parametrize(
     "reader",
     [
-        pytest.param(_worker_lookup, id="worker._run_cache_row"),
+        pytest.param(_worker_lookup, id="worker.run_cache_row"),
         pytest.param(_prune_run_cache, id="StateDB.prune_run_cache"),
         pytest.param(_prune_runs, id="StateDB.prune_runs"),
         pytest.param(_engine_run_history, id="Engine._write_run_history"),

@@ -67,6 +67,7 @@ from pivot import (
     parameters,
     project,
     registry,
+    skip,
 )
 from pivot import fingerprint as fingerprint_mod
 from pivot import state_dir as state_dir_mod
@@ -240,29 +241,28 @@ def _stage_explanation(  # noqa: PLR0913 - the stage, and each option of its exp
     assume_restored: Mapping[str, Collection[ArtifactIdentity]] | None,
 ) -> StageExplanation:
     """The explanation of ``stage_name`` (registered as ``info``, its records in ``state_dir``)
-    by its lock ``lock_data`` (``explain.get_stage_explanation``), as ``_explanations_for`` and
+    by its lock ``lock_data`` (``skip.decide``), as ``_explanations_for`` and
     the walk (``_Walk``) both ask for it: its dependencies' hashes from ``producer_hashes`` where
     it holds them, each file it hashes added to ``entries``, the listings it cannot use named in
     ``unreadable``, and its own entry of ``assume_restored`` (None: no dependency is)."""
-    return explain.get_stage_explanation(
-        stage_name,
-        cast("dict[str, str]", info["fingerprint"]),
-        info["deps"],
-        list(info["outs"]),
-        info["params"],
-        overrides,
-        state_dir,
-        store,
-        lock_data=lock_data,
-        force=force,
-        allow_missing=allow_missing,
-        tracked_files=tracked_files,
-        tracked_trie=tracked_trie,
-        producer_hashes=producer_hashes,
-        file_hash_entries=entries,
-        unreadable_listings=unreadable,
-        assume_restored=() if assume_restored is None else assume_restored[stage_name],
+    stage = skip.DecisionStage.of(
+        info, fingerprint=cast("dict[str, str]", info["fingerprint"]), overrides=overrides
     )
+    with state_mod.open_readonly(state_dir, create=False) as state_db:
+        observer = explain.WorkspaceObserver(
+            store,
+            state_db,
+            state_dir=state_dir,
+            project_root=project.get_project_root(),
+            known=producer_hashes,
+            allow_missing=allow_missing,
+            tracked_files=tracked_files,
+            tracked_trie=tracked_trie,
+            file_hash_entries=entries,
+            unreadable_listings=unreadable,
+            assume_restored=() if assume_restored is None else assume_restored[stage_name],
+        )
+        return skip.decide(stage, lock_data, observer, force=force).explanation
 
 
 def _failed_explanation(stage_name: str, error: Exception) -> StageExplanation:

@@ -1538,3 +1538,25 @@ def test_decide_unreadable_link_is_run() -> None:
 
     assert _helper_decided(decision) == ("run", str(_LINK_ERROR), None, _helper_run_key(stage), [])
     assert _helper_rows_read(observer) == []
+
+
+def test_decide_remote_miss_preserves_the_matching_locks_read_recovery() -> None:
+    stage = _helper_stage()
+    observer = _Observer(
+        _HASHES,
+        reads=UnavailableReads(reason="Read objects missing", pullable=True),
+        remote=_MISS_OBJECT,
+    )
+
+    decision = skip.decide(stage, _helper_last_lock(), observer, force=False)
+
+    assert _helper_decided(decision) == (
+        "run",
+        f"Read objects missing; remote run cache: {_MISS_OBJECT.detail}",
+        None,
+        _helper_run_key(stage),
+        [],
+    )
+    assert decision.miss == _MISS_OBJECT
+    assert "recovery" in decision.explanation
+    assert decision.explanation["recovery"] is Recovery.PULL_READS

@@ -438,7 +438,7 @@ def test_no_fingerprint_loader_source_trust_precedes_every_reuse_tier(
         assert loaded_source.digests()[route.name] != clean[route.name]
     else:
         assert trust == "clean", trust
-    effective = worker._effective_source_fingerprint(info, manifest)
+    effective = worker.effective_source_fingerprint(info, manifest)
     if trust == "clean":
         assert effective == manifest
     else:

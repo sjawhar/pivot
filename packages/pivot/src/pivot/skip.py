@@ -1,22 +1,19 @@
-"""Unified skip detection — single source of truth for 'will this stage run?'
-
-Covers Tier 2 (lock file comparison). Tier 1 (generation check) is invoked by
-callers before this function when a StateDB is available. Tier 3 (run cache)
-is handled by callers after this function when changed=True.
-"""
-
 from __future__ import annotations
 
+import dataclasses
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from pivot import types
+import pydantic
+
+from pivot import exceptions, types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
     ChangeType,
     CodeChange,
     DepChange,
+    FileHashEntry,
     HashInfo,
     LockData,
     ParamChange,
@@ -26,7 +23,12 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from pivot import explain, parameters, run_history
+    from pivot.executor import worker
+    from pivot.registry import RegistryStageInfo
+    from pivot.remote import run_cache
 
 # A code manifest carries one of these prefixes, followed by module names, when it does not
 # describe the user code its stage runs: modules a run imported that the fingerprint does not
@@ -56,6 +58,368 @@ _RERUN_MARK_REASONS = {
 # The reason a lock gives that records a single file with no executable bit, when nothing else
 # makes its stage changed (``records_no_executable_bits``)
 NO_EXECUTABLE_BITS_REASON = "Lock written before Pivot recorded executable bits"
+
+UNCHANGED_REASON = "unchanged"
+RESTORE_REASON = "restore outputs from cache"
+LOCAL_RUN_CACHE_REASON = "local run cache"
+REMOTE_RUN_CACHE_REASON = "remote run cache"
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class DecisionStage:
+    """The stage definition and effective fingerprint whose reuse is being decided."""
+
+    name: str
+    fingerprint: dict[str, str]
+    params_instance: pydantic.BaseModel | None
+    overrides: parameters.ParamsOverrides | None
+    deps: dict[str, types.ArtifactRef]
+    outs: list[types.ArtifactRef]
+    incremental: bool
+    unsafe_fingerprint: bool
+    instance_of: str | None
+
+    @classmethod
+    def of(
+        cls,
+        info: RegistryStageInfo,
+        *,
+        fingerprint: dict[str, str],
+        overrides: parameters.ParamsOverrides | None,
+    ) -> DecisionStage:
+        return cls(
+            name=info["name"],
+            fingerprint=fingerprint,
+            params_instance=info["params"],
+            overrides=overrides,
+            deps=info["deps"],
+            outs=info["outs"],
+            incremental=bool(info["incremental_inputs"]),
+            unsafe_fingerprint=info["unsafe_fingerprint"],
+            instance_of=info["instance_of"] if "instance_of" in info else None,
+        )
+
+
+class RowFound(NamedTuple):
+    """A usable run-cache row and the lock its restore writes."""
+
+    source: types.RunCacheSource
+    entry: run_history.RunCacheEntry
+    output_hashes: dict[str, HashInfo]
+    reads: list[str]
+    lock_data: LockData
+    file_hash_entries: list[FileHashEntry]
+    hit: run_cache.RowHit | None
+    fetched: list[str]
+
+
+class Decision(NamedTuple):
+    """One stage's outcome, explanation and the observations needed to apply it."""
+
+    outcome: types.DecisionOutcome
+    reason: str
+    source: types.RunCacheSource | None
+    run_key: str | None
+    waits_on: list[str]
+    explanation: types.StageExplanation
+    params: dict[str, Any] | None
+    dep_hashes: dict[types.ArtifactIdentity, HashInfo]
+    to_restore: list[types.ArtifactRef]
+    row: RowFound | None
+    miss: run_cache.RowMiss | None
+
+
+class Observer(Protocol):
+    """Read the workspace and cache without choosing a stage's outcome."""
+
+    def dependency_hashes(
+        self, stage: DecisionStage, lock_data: LockData | None, *, waiting: bool
+    ) -> explain.DependencyHashes: ...
+
+    def restart_refusal(self, stage: DecisionStage, lock_data: LockData) -> str | None: ...
+
+    def unavailable_reads(self, lock_data: LockData) -> UnavailableReads | None: ...
+
+    def outputs(self, stage: DecisionStage, lock_data: LockData) -> worker.OutputRestoreResult: ...
+
+    def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str: ...
+
+    def local_row(self, stage: DecisionStage, input_hash: str) -> RowFound | None: ...
+
+    def remote_row(
+        self, stage: DecisionStage, run_key: str
+    ) -> RowFound | run_cache.RowMiss | None: ...
+
+
+def _decision(  # noqa: PLR0913 - keep the outcome and its explanation consistent
+    stage: DecisionStage,
+    outcome: types.DecisionOutcome,
+    reason: str,
+    *,
+    force: bool,
+    run_key: str | None,
+    params: dict[str, Any] | None,
+    dep_hashes: dict[types.ArtifactIdentity, HashInfo],
+    changes: ChangeDecision | None = None,
+    source: types.RunCacheSource | None = None,
+    waits_on: Sequence[str] = (),
+    to_restore: list[types.ArtifactRef] | None = None,
+    row: RowFound | None = None,
+    miss: run_cache.RowMiss | None = None,
+    recovery: Recovery | None = None,
+) -> Decision:
+    waiting = list(waits_on)
+    explanation = types.StageExplanation(
+        stage_name=stage.name,
+        will_run=outcome in ("run", "cannot_run", "waits"),
+        is_forced=force,
+        reason=reason,
+        code_changes=changes["code_changes"]
+        if changes is not None and "code_changes" in changes
+        else [],
+        param_changes=changes["param_changes"]
+        if changes is not None and "param_changes" in changes
+        else [],
+        dep_changes=changes["dep_changes"]
+        if changes is not None and "dep_changes" in changes
+        else [],
+        upstream_stale=waiting,
+        outcome=outcome,
+        run_key=run_key,
+        waits_on=waiting,
+    )
+    if source is not None:
+        explanation["source"] = source
+    if recovery is not None:
+        explanation["recovery"] = recovery
+    return Decision(
+        outcome=outcome,
+        reason=reason,
+        source=source,
+        run_key=run_key,
+        waits_on=waiting,
+        explanation=explanation,
+        params=params,
+        dep_hashes=dep_hashes,
+        to_restore=to_restore if to_restore is not None else [],
+        row=row,
+        miss=miss,
+    )
+
+
+def decide(
+    stage: DecisionStage,
+    lock_data: LockData | None,
+    observer: Observer,
+    *,
+    force: bool,
+    waits_on: Sequence[str] = (),
+) -> Decision:
+    """Decide one stage: validate inputs, compare its lock, then try local and remote rows."""
+    # These modules reach skip through their own imports; loading them here also keeps the
+    # CLI's import of the lock comparison independent of the executor and remote clients.
+    from pivot import display, parameters, run_history
+
+    try:
+        params = parameters.get_effective_params(stage.params_instance, stage.name, stage.overrides)
+    except pydantic.ValidationError as error:
+        assert stage.params_instance is not None, "only params validation raises here"
+        return _decision(
+            stage,
+            "cannot_run",
+            display.compose(
+                "Invalid params.yaml:\n{error}",
+                error=parameters.describe_validation_error(type(stage.params_instance), error),
+            ),
+            force=force,
+            run_key=None,
+            params=None,
+            dep_hashes={},
+        )
+
+    hashed = observer.dependency_hashes(stage, lock_data, waiting=bool(waits_on))
+    hashes = hashed.hashes
+    if hashed.missing or hashed.unreadable:
+        code_changes = (
+            diff_code_manifests(lock_data["code_manifest"], stage.fingerprint)
+            if lock_data is not None
+            else []
+        )
+        param_changes = diff_params(lock_data["params"], params) if lock_data is not None else []
+        reasons = list[str]()
+        if code_changes:
+            reasons.append("Code changed")
+        if param_changes:
+            reasons.append("Params changed")
+        if hashed.missing:
+            reasons.append(f"Missing deps: {', '.join(hashed.missing)}")
+        if hashed.unreadable:
+            reasons.append(f"Unreadable deps: {', '.join(hashed.unreadable)}")
+        return _decision(
+            stage,
+            "cannot_run",
+            "; ".join(reasons),
+            force=force,
+            run_key=None,
+            params=params,
+            dep_hashes=hashes,
+            changes=ChangeDecision(
+                changed=True,
+                reason="; ".join(reasons),
+                code_changes=code_changes,
+                param_changes=param_changes,
+            ),
+        )
+
+    run_key = (
+        None
+        if waits_on
+        else run_history.stage_run_key(
+            strip_rerun_marks(stage.fingerprint), params, stage.deps.values(), hashes, stage.outs
+        )
+    )
+    if not force and lock_data is not None:
+        refused = observer.restart_refusal(stage, lock_data)
+        if refused is not None:
+            return _decision(
+                stage,
+                "cannot_run",
+                f"Refused: {refused}",
+                force=force,
+                run_key=run_key,
+                params=params,
+                dep_hashes=hashes,
+            )
+
+    changes = check_stage(
+        lock_data,
+        stage.fingerprint,
+        params,
+        hashes,
+        [out.identity for out in stage.outs],
+        explain=True,
+        force=force,
+        unavailable_reads=None
+        if force or waits_on or lock_data is None
+        else observer.unavailable_reads(lock_data),
+    )
+    if waits_on:
+        from pivot import status
+
+        return _decision(
+            stage,
+            "waits",
+            f"{status.UPSTREAM_STALE_REASON_PREFIX} ({', '.join(waits_on)})",
+            force=force,
+            run_key=None,
+            waits_on=waits_on,
+            params=params,
+            dep_hashes=hashes,
+            changes=changes,
+        )
+    assert run_key is not None, "known inputs have a run key"
+    if force:
+        return _decision(
+            stage,
+            "run",
+            rerun_mark_reason(stage.fingerprint, current=True) or "forced",
+            force=force,
+            run_key=run_key,
+            params=params,
+            dep_hashes=hashes,
+            changes=changes,
+        )
+
+    eligible = not (
+        stage.incremental
+        or stage.unsafe_fingerprint
+        or not run_history.run_cache_restores(stage.outs)
+        or rerun_mark_reason(stage.fingerprint, current=True) is not None
+        or (lock_data is not None and rerun_mark_reason(lock_data["code_manifest"]) is not None)
+    )
+    reason = changes["reason"]
+    recovery = None
+    matching_lock = not changes["changed"]
+    if matching_lock or "recovery" in changes:
+        from pivot.executor import worker as worker_mod
+
+        assert lock_data is not None, "a matching or recoverable stage has a lock"
+        try:
+            outputs = observer.outputs(stage, lock_data)
+        except exceptions.UnreadableLinkError as error:
+            return _decision(
+                stage,
+                "run",
+                str(error),
+                force=force,
+                run_key=run_key,
+                params=params,
+                dep_hashes=hashes,
+                changes=changes,
+            )
+        pullable = _pull_restores_all(outputs.unavailable, outputs.empty_dirs_unrecorded)
+        if matching_lock:
+            if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
+                return _decision(
+                    stage,
+                    "restore" if outputs.to_restore else "skip",
+                    RESTORE_REASON if outputs.to_restore else UNCHANGED_REASON,
+                    force=force,
+                    run_key=run_key,
+                    params=params,
+                    dep_hashes=hashes,
+                    changes=changes,
+                    source="local",
+                    to_restore=outputs.to_restore,
+                )
+            reason = (
+                observer.unavailable_outputs_reason(outputs.unavailable)
+                if outputs.unavailable
+                else worker_mod.empty_dirs_unrecorded_reason(outputs.empty_dirs_unrecorded)
+            )
+            if outputs.unavailable and pullable:
+                recovery = Recovery.PULL_OUTPUTS
+        elif pullable and "recovery" in changes:
+            recovery = changes["recovery"]
+
+    row = None
+    miss = None
+    if eligible:
+        row = observer.local_row(stage, run_history.local_run_cache_key(run_key))
+        if row is None and not matching_lock:
+            remote = observer.remote_row(stage, run_key)
+            if isinstance(remote, RowFound):
+                row = remote
+            elif remote is not None and remote.kind != "no_row":
+                miss = remote
+                reason = display.compose(
+                    "{reason}; remote run cache: {detail}", reason=reason, detail=remote.detail
+                )
+    if row is not None:
+        return _decision(
+            stage,
+            "run_cache",
+            LOCAL_RUN_CACHE_REASON if row.source == "local" else REMOTE_RUN_CACHE_REASON,
+            force=force,
+            run_key=run_key,
+            params=params,
+            dep_hashes=hashes,
+            changes=changes,
+            source=row.source,
+            row=row,
+        )
+    return _decision(
+        stage,
+        "run",
+        reason,
+        force=force,
+        run_key=run_key,
+        params=params,
+        dep_hashes=hashes,
+        changes=changes,
+        miss=miss,
+        recovery=recovery,
+    )
 
 
 def _is_rerun_mark(key: str) -> bool:
@@ -411,3 +775,14 @@ def _records_match(old: HashInfo, new: HashInfo) -> bool:
     if "nfiles" in old or "nfiles" in new:
         return old == new
     return old["hash"] == new["hash"] and types.bits_agree(old["isexec"], new["isexec"])
+
+
+def _pull_restores_all(
+    unavailable: list[types.ArtifactRef], empty_dirs_unrecorded: list[types.ArtifactRef]
+) -> bool:
+    """Whether ``pivot pull`` restores every output of ``unavailable``: none is a metric, which is
+    not cached, and no output holds empty directories its listing does not record, which a
+    restore would delete."""
+    return not empty_dirs_unrecorded and all(
+        ref.tag is not types.ArtifactTag.METRIC for ref in unavailable
+    )
