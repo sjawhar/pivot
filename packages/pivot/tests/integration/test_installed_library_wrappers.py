@@ -755,3 +755,48 @@ VALUE = Value()
     )
 
     _helper_assert_runs_as_python(project, code, command)
+
+
+@pytest.mark.parametrize("command", _COMMANDS)
+@pytest.mark.parametrize(
+    "reduction",
+    [
+        pytest.param("(int,)", id="short-tuple"),
+        pytest.param("(int, [])", id="non-tuple-arguments"),
+        pytest.param("NotImplemented", id="not-implemented"),
+        pytest.param("'MISSING'", id="missing-global"),
+    ],
+)
+def test_a_bad_own_reduction_names_the_directly_captured_value(
+    wlib_venv: installed_dists.Venv,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: tuple[str, ...],
+    reduction: str,
+) -> None:
+    """A directly read value whose reduction cannot pickle needs the contextual refusal."""
+    code = _HelperCode(
+        f"""\
+class Value:
+    def __reduce_ex__(self, protocol):
+        return {reduction}
+
+    def __call__(self, x):
+        return x * x + 1000
+
+
+VALUE = Value()
+""",
+        "VALUE(3)",
+        _UNSAFE,
+    )
+    project = _helper_project(tmp_path, monkeypatch, wlib_venv, code)
+
+    ran = installed_dists.run_pivot(project, *command, "--json")
+
+    _helper_assert_never_ran(project, ran, shlex.join((*command, "--json")))
+    reason = _helper_reason(ran)
+    assert _helper_names(reason, "VALUE") and _helper_names(reason, "Value"), (
+        f"the refusal must name VALUE and its own type:\n{installed_dists.shown(ran)}"
+    )
+    assert _FIX in reason.lower(), f"the refusal must give the inside-stage repair: {reason}"
