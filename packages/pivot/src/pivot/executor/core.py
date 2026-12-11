@@ -336,10 +336,10 @@ def _referenced_method_binding(
     class_mro_checked: bool = False,
 ) -> bool:
     """Whether native lookup proves this binding from a plain function or exact classmethod."""
-    owner = _METHOD_SELF(method)
+    owner = method.__self__
     owner_type = type(owner)
     is_class = owner is owner_class
-    function = _METHOD_FUNC(method)
+    function = method.__func__
     native_getter = type.__getattribute__ if is_class else object.__getattribute__
     getter_verified = False
     type_entry_found = False
@@ -348,13 +348,17 @@ def _referenced_method_binding(
         namespace = _CLASS_DICT(cls)
         if not class_mro_checked and any(type(key) is not str for key in namespace):
             return False
-        if not getter_verified and "__getattribute__" in namespace:
-            if namespace["__getattribute__"] is not native_getter:
-                return False
-            getter_verified = True
-        if not type_entry_found and name in namespace:
-            type_entry = namespace[name]
-            type_entry_found = True
+        if not getter_verified:
+            getter = namespace.get("__getattribute__", _ABSENT)
+            if getter is not _ABSENT:
+                if getter is not native_getter:
+                    return False
+                getter_verified = True
+        if not type_entry_found:
+            candidate = namespace.get(name, _ABSENT)
+            if candidate is not _ABSENT:
+                type_entry = candidate
+                type_entry_found = True
         if getter_verified and type_entry_found:
             break
     if not getter_verified:
@@ -388,21 +392,17 @@ def _referenced_method_binding(
         namespace = _CLASS_DICT(cls)
         if any(type(key) is not str for key in namespace):
             return False
-        if name not in namespace:
+        raw = namespace.get(name, _ABSENT)
+        if raw is _ABSENT:
             continue
-        raw = namespace[name]
         return type(raw) is classmethod and _CLASSMETHOD_FUNC(cast("object", raw)) is function
 
-    # Only a class receiver can bind a metaclass-only function. A metaclass classmethod instead
-    # binds the metaclass, which is the original receiver only if the class is its own metaclass.
-    if not type_entry_found:
-        return False
-    if type(type_entry) is _stdlib_types.FunctionType:
-        return type_entry is function
+    # Only a metaclass-only plain function binds the class receiver; a metaclass-only
+    # classmethod binds the metaclass instead.
     return (
-        type(type_entry) is classmethod
-        and owner_type is owner_class
-        and _CLASSMETHOD_FUNC(cast("object", type_entry)) is function
+        type_entry_found
+        and type(type_entry) is _stdlib_types.FunctionType
+        and type_entry is function
     )
 
 
@@ -2163,10 +2163,11 @@ _PARTIAL_ARGS: Final = cast(
 _PARTIAL_KEYWORDS: Final = cast(
     "typing.Callable[[object], dict[str, object]]", vars(functools.partial)["keywords"].__get__
 )
-# ``dict``'s own ``values``, ``items``, iteration and ``get``, and ``tuple``'s own iteration,
-# typed for the receivers here: a dictionary that a stage hands over (a function's globals,
-# keyword defaults or attributes, an instance's ``__dict__``) can be a subclass of ``dict``, and a
-# function's closure or defaults a subclass of ``tuple``, whose own methods would run its code.
+# ``dict``'s own ``values``, ``items``, iteration, ``get`` and membership, and ``tuple``'s own
+# iteration, typed for the receivers here: a dictionary that a stage hands over (a function's
+# globals, keyword defaults or attributes, an instance's ``__dict__``) can be a subclass of
+# ``dict``, and a function's closure or defaults a subclass of ``tuple``, whose own methods
+# would run its code.
 _DICT_VALUES: Final = cast("typing.Callable[[object], Iterable[object]]", dict.values)
 _DICT_ITEMS: Final = cast("typing.Callable[[object], Iterable[tuple[object, object]]]", dict.items)
 _DICT_KEYS: Final = cast("typing.Callable[[object], Iterable[object]]", dict.__iter__)

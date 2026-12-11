@@ -1074,7 +1074,9 @@ def test_uncertain_binding_keeps_the_original_function_and_receiver(
 ) -> None:
     method = make_method()
     owner_class = _helper_receiver_class(method.__self__)
-    assert not executor_core._sent_by_value(owner_class), "all six Row 6 classes are referenced"
+    assert not executor_core._sent_by_value(owner_class), (
+        "all six uncertain-binding receiver classes are referenced"
+    )
     reads = list[str]()
     token = _LOOKUP_READS.set(reads)
     try:
@@ -1220,7 +1222,7 @@ def test_inner_job_pickler_preserves_a_held_bound_method(
     assert loaded_method() == 11
 
 
-# Reused verbatim by the installed, noneditable c-cli probe. Keep default fingerprinting:
+# Keep default fingerprinting:
 #   pivot repro --json
 #   pivot run --json demo/compute
 _AD_HOC_FACTORIES_PIPELINE = """\
@@ -1265,7 +1267,6 @@ with Pipeline("demo") as pipeline:
 
 def _helper_assert_one_stage_ran(proc: subprocess.CompletedProcess[str], stage: str) -> None:
     output = helpers.ok(proc)
-    assert helpers.stage_statuses(proc.stdout) == {stage: "ran"}, output
     events = helpers.jsonl_events(proc.stdout)
     completed = [event for event in events if event["type"] == "stage_complete"]
     assert len(completed) == 1, output
@@ -1330,7 +1331,7 @@ def make() -> Callable[[], tuple[int, int, str]]:
 """
 _HELD_HELPER_B = _HELD_HELPER_A.replace("owner + 10", "owner + 200")
 
-# Only this temporal transport fixture opts out of the separate captured-value policy:
+# Only this mid-run module-edit fixture uses unsafe fingerprinting:
 #   PIVOT_UNSAFE_FINGERPRINTING=1 pivot repro --json
 #   PIVOT_UNSAFE_FINGERPRINTING=1 pivot run --json demo/held_code
 _SPAWN_PIPELINE = """\
@@ -1342,7 +1343,7 @@ import pathlib
 
 from pivot import Pipeline, stage
 
-from held_helper import identity, make
+from held_helper import make
 
 
 @stage

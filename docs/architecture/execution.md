@@ -140,8 +140,9 @@ Pivot's bound-method reducer (`core._reduce_bound_method`) uses `getattr(owner, 
 when the worker can reconstruct that binding before the receiver's state loads. Otherwise it
 sends `types.MethodType(func, owner)`, preserving the original function, receiver and aliases
 within the pickle. The same reducer handles coordinator tasks, results and bound methods inside
-code that `core._JobPickler` sends by value to a stage's standard-library pool. It does not
-change `ForkingPickler`'s top-level bound-method dispatch.
+code that `core._JobPickler` sends by value to a stage's process pool (unless a joblib queue
+registers its own bound-method reducer). It does not change `ForkingPickler`'s top-level
+bound-method dispatch.
 
 Every instance receiver must have no dictionary entry under the method's name. Pivot reads the
 real dictionary through a native descriptor, even when a property hides it. A present entry,
@@ -165,7 +166,7 @@ Only an exact plain function or exact `classmethod` can prove the binding, with 
 identity and the receiver that native lookup would bind. Thus a plain function in a class's own
 namespace does not prove a method manually bound to that class, and a classmethod does not
 prove a method bound to an instance. A metaclass-only function binds its class receiver, while
-a metaclass classmethod normally binds a different receiver. Properties, custom descriptors,
+a metaclass-only classmethod binds the metaclass instead. Properties, custom descriptors,
 descriptor subclasses, raw bound methods, static methods, missing entries and mismatches use
 `MethodType`. The proof neither invokes a descriptor nor compares methods for equality.
 
