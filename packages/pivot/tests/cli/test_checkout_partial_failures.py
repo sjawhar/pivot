@@ -12,7 +12,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, types
-from pivot.cli import checkout as checkout_mod
+from pivot.cli import _checkout_restore
 from pivot.cli import update as update_mod
 from pivot.storage import cache, ownership, track
 
@@ -447,11 +447,11 @@ def test_differing_tracked_directory_finishes_both_groups(
         (directory / "a.txt").write_text("local changes")
         for path in outputs:
             path.unlink()
-        original = checkout_mod._checkout_files_async
+        original = _checkout_restore._checkout_files_async
         finished = asyncio.Event()
 
         @functools.wraps(original)
-        async def ordered(*args: Any, **kwargs: Any) -> list[checkout_mod.RestoreOutcome]:  # noqa: ANN401 - forwards the wrapped call's arguments unchanged
+        async def ordered(*args: Any, **kwargs: Any) -> list[_checkout_restore.RestoreOutcome]:  # noqa: ANN401 - forwards the wrapped call's arguments unchanged
             files = args[0]
             assert isinstance(files, dict)
             # Only the stage-output group waits, so a misidentified group cannot deadlock.
@@ -463,7 +463,7 @@ def test_differing_tracked_directory_finishes_both_groups(
             finally:
                 finished.set()
 
-        monkeypatch.setattr(checkout_mod, "_checkout_files_async", ordered)
+        monkeypatch.setattr(_checkout_restore, "_checkout_files_async", ordered)
         result = runner.invoke(cli.cli, ["checkout"])
 
         assert result.exit_code == 1, result.output
