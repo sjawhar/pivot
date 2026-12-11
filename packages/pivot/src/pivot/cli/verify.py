@@ -120,7 +120,7 @@ def _tracked_listing_failures(
                 StageVerifyInfo(
                     name=project.to_relative_path(path, project_root),
                     status="failed",
-                    reason=f"{e}. {e.REMEDY}",
+                    reason=e.with_remedy(),
                     missing_files=[],
                 )
             )
@@ -413,7 +413,7 @@ def _verify_stages(
                 stage_info["name"], local_hashes, allow_missing, project_root, tracked_files
             )
         except exceptions.CorruptListingError as e:
-            listing_problems[stage_info["name"]] = f"{e}. {e.REMEDY}"
+            listing_problems[stage_info["name"]] = e.with_remedy()
             continue
         stage_hash_to_paths[stage_info["name"]] = hash_to_paths
         all_missing_hashes.update(hash_to_paths.keys())

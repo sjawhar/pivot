@@ -137,7 +137,7 @@ def _helper_publish(
 ) -> str:
     """Upload content, point the stage's lock at it, commit, and return the new HEAD."""
     source.write_config(bucket.url)
-    source.write_lock(stage_name, {None: types.FileHash(hash=bucket.put(content))})
+    source.write_lock(stage_name, {None: types.FileHash(hash=bucket.put(content), isexec=False)})
     return source.commit(message)
 
 
@@ -284,7 +284,9 @@ def test_import_without_out_writes_a_path_without_a_colon(
     stage_name = artifact.partition(":")[0]
     source.write_config(bucket.url)
     if member is None:
-        source.write_lock(stage_name, {lock_key: types.FileHash(hash=bucket.put(content))})
+        source.write_lock(
+            stage_name, {lock_key: types.FileHash(hash=bucket.put(content), isexec=False)}
+        )
     else:
         hashed = _helper_directory(bucket, {member: content})
         source.write_lock(stage_name, {lock_key: hashed["record"]}, directories=[hashed])
@@ -347,7 +349,7 @@ def test_import_rejects_source_without_usable_remote(
 ) -> None:
     if config_text is not None:
         source.write(".pivot/config.yaml", config_text)
-    source.write_lock("smoke/total", {None: types.FileHash(hash="0123456789abcdef")})
+    source.write_lock("smoke/total", {None: types.FileHash(hash="0123456789abcdef", isexec=False)})
     source.commit("broken remote config")
 
     result = runner.invoke(cli.cli, ["import", str(source.root), "smoke/total"])
@@ -366,7 +368,9 @@ def test_import_warns_on_non_string_default_remote(
         ".pivot/config.yaml",
         yaml.safe_dump({"remotes": {"origin": bucket.url}, "default_remote": 7}),
     )
-    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"only remote"))})
+    source.write_lock(
+        "smoke/total", {None: types.FileHash(hash=bucket.put(b"only remote"), isexec=False)}
+    )
     source.commit("non-string default")
 
     result = runner.invoke(
@@ -408,7 +412,9 @@ def test_import_reads_a_source_default_remote_written_in_any_yaml_text_form(
 ) -> None:
     """The import downloads from such a remote and records it in the .pvt as its text."""
     source.write(".pivot/config.yaml", config_text.format(url=bucket.url))
-    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"text remote"))})
+    source.write_lock(
+        "smoke/total", {None: types.FileHash(hash=bucket.put(b"text remote"), isexec=False)}
+    )
     head = source.commit("default remote as YAML text")
 
     data_path = _helper_import(runner, source, "smoke/total", "total.txt")
@@ -504,7 +510,7 @@ def test_import_unknown_artifact_lists_some_available_and_counts_the_rest(
     names = [f"smoke/s{index:02d}" for index in range(total)]
     source.write_config(bucket.url)
     for name in names:
-        source.write_lock(name, {None: types.FileHash(hash="0123456789abcdef")})
+        source.write_lock(name, {None: types.FileHash(hash="0123456789abcdef", isexec=False)})
     source.commit("many stages")
 
     result = runner.invoke(cli.cli, ["import", str(source.root), "smoke/missing"])
@@ -526,7 +532,10 @@ def test_import_refuses_name_of_two_outputs(
     images = _helper_directory(bucket, {"a.csv": b"1"})
     source.write_lock(
         "smoke/build",
-        {"images": images["record"], "images/a.csv": types.FileHash(hash="2222222222222222")},
+        {
+            "images": images["record"],
+            "images/a.csv": types.FileHash(hash="2222222222222222", isexec=False),
+        },
         directories=[images],
     )
     source.commit("colliding identities")
@@ -583,7 +592,7 @@ def test_import_rejects_remote_content_that_does_not_match_its_hash(
     claimed = xxhash.xxh64(b"what the lock promises").hexdigest()
     bucket.put(b"tampered bytes", as_hash=claimed)
     source.write_config(bucket.url)
-    source.write_lock("smoke/total", {None: types.FileHash(hash=claimed)})
+    source.write_lock("smoke/total", {None: types.FileHash(hash=claimed, isexec=False)})
     source.commit("corrupt remote")
 
     result = runner.invoke(cli.cli, ["import", str(source.root), "smoke/total", "--out", "t.txt"])
@@ -788,7 +797,9 @@ def test_update_reads_a_source_default_remote_written_in_any_yaml_text_form(
     _helper_publish(source, bucket, "smoke/total", b"v1", "v1")
     data_path = _helper_import(runner, source, "smoke/total", "total.txt")
     source.write(".pivot/config.yaml", config_text.format(url=bucket.url))
-    source.write_lock("smoke/total", {None: types.FileHash(hash=bucket.put(b"version two"))})
+    source.write_lock(
+        "smoke/total", {None: types.FileHash(hash=bucket.put(b"version two"), isexec=False)}
+    )
     new_head = source.commit("v2, default remote as YAML text")
 
     result = runner.invoke(cli.cli, ["update", "total.txt"])
@@ -851,13 +862,13 @@ def test_update_failure_of_one_import_does_not_stop_the_others(
     runner: click.testing.CliRunner, source: _Source, bucket: _Bucket, consumer: pathlib.Path
 ) -> None:
     source.write_config(bucket.url)
-    source.write_lock("smoke/a", {None: types.FileHash(hash=bucket.put(b"a1"))})
-    source.write_lock("smoke/b", {None: types.FileHash(hash=bucket.put(b"b1"))})
+    source.write_lock("smoke/a", {None: types.FileHash(hash=bucket.put(b"a1"), isexec=False)})
+    source.write_lock("smoke/b", {None: types.FileHash(hash=bucket.put(b"b1"), isexec=False)})
     source.commit("v1")
     a_path = _helper_import(runner, source, "smoke/a", "a.txt")
     b_path = _helper_import(runner, source, "smoke/b", "b.txt")
-    source.write_lock("smoke/a", {None: types.FileHash(hash=bucket.put(b"a2"))})
-    source.write_lock("smoke/b", {None: types.FileHash(hash=bucket.put(b"b2"))})
+    source.write_lock("smoke/a", {None: types.FileHash(hash=bucket.put(b"a2"), isexec=False)})
+    source.write_lock("smoke/b", {None: types.FileHash(hash=bucket.put(b"b2"), isexec=False)})
     source.commit("v2")
     a_path.unlink()
     a_path.mkdir()  # a directory now sits where a's file is restored
@@ -897,7 +908,7 @@ def test_update_with_corrupt_remote_keeps_last_good_file(
     data_path = _helper_import(runner, source, "smoke/total", "total.txt")
     claimed = xxhash.xxh64(b"v2").hexdigest()
     bucket.put(b"tampered", as_hash=claimed)
-    source.write_lock("smoke/total", {None: types.FileHash(hash=claimed)})
+    source.write_lock("smoke/total", {None: types.FileHash(hash=claimed, isexec=False)})
     source.commit("v2 with corrupt remote copy")
 
     result = runner.invoke(cli.cli, ["update"])

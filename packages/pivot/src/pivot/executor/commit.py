@@ -163,20 +163,33 @@ def _commit_stages(
             # the outputs are hashed, so a stage with one is never skipped here. The run writes
             # its keys together and the reader drops a malformed key on its own, so a record
             # without the manifest and the output hashes (one holding only another feature's key)
-            # decides nothing.
+            # decides nothing. The run's outputs and inputs are each taken by hash and executable
+            # bit (``_recorded_hashes_and_bits``). A record an older Pivot wrote holds no inputs or
+            # no bits (``run_lacks``): its outputs are matched by their bytes alone, and they
+            # cannot be checked against the inputs of now.
             run_record = stage_db.get_no_commit_record(stage_name)
             run_manifest: dict[str, str] | None = None
-            run_outputs: dict[str, str] | None = None
-            run_inputs: tuple[dict[str, str], dict[str, object]] | None = None
+            run_outputs: dict[str, types.HashAndBit] | None = None
+            run_inputs: tuple[dict[str, types.HashAndBit], dict[str, object]] | None = None
+            run_lacks: str | None = None
             if (
                 run_record is not None
                 and "code_manifest" in run_record
                 and "output_hashes" in run_record
             ):
                 run_manifest = run_record["code_manifest"]
-                run_outputs = run_record["output_hashes"]
-                if "dep_hashes" in run_record and "params" in run_record:
-                    run_inputs = (run_record["dep_hashes"], run_record["params"])
+                dep_bits = run_record["dep_isexec"] if "dep_isexec" in run_record else None
+                output_bits = run_record["output_isexec"] if "output_isexec" in run_record else None
+                run_outputs = _recorded_hashes_and_bits(run_record["output_hashes"], output_bits)
+                if "dep_hashes" not in run_record or "params" not in run_record:
+                    run_lacks = "holds no inputs"
+                elif dep_bits is None or output_bits is None:
+                    run_lacks = "holds no executable bits"
+                else:
+                    run_inputs = (
+                        _recorded_hashes_and_bits(run_record["dep_hashes"], dep_bits),
+                        run_record["params"],
+                    )
             # The stage's own *.pvt files are the ones its lock or its nocommit: record lists.
             # Every other *.pvt in an output is a user's: the commit refuses before it would
             # claim one, so a later run cannot delete it as the stage's.
@@ -224,11 +237,7 @@ def _commit_stages(
                             claims=claims,
                         ),
                     )
-                except (
-                    exceptions.OutputOwnershipError,
-                    exceptions.UnreadableLinkError,
-                    OSError,
-                ) as exc:
+                except (exceptions.OutputOwnershipError, exceptions.CacheError, OSError) as exc:
                     logger.error(
                         "Stage '%s': %s", stage_name, _output_failure(identity_key, out_path, exc)
                     )
@@ -242,30 +251,45 @@ def _commit_stages(
             # The outputs on disk are the ones a --no-commit run wrote: they came from the inputs
             # it read, so a lock may record them only with those inputs. An input or param that
             # changed since refuses the stage, before the unit, so nothing names these outputs,
-            # as does a record that holds no inputs to check. Unless the record is stale (its
-            # inputs or its code are not the ones on disk now; a run that skips the stage from its
-            # lock leaves an earlier run's record) and the previous lock records these same
-            # outputs with the inputs of now: the lock then certifies where the outputs came from,
-            # so the stage commits with its code manifest and reads, which retires the record;
-            # running it again would only skip it again. A record of the inputs and code on disk
-            # now is where the outputs came from, and is recorded as it is.
-            output_content_hashes = {
-                types.identity_key(identity): (
-                    hashed["record"]["hash"] if "listing" in hashed else hashed["hash"]
+            # as does a record that holds no inputs or no executable bits to check. Unless the
+            # record is stale (its inputs or its code are not the ones on disk now; a run that
+            # skips the stage from its lock leaves an earlier run's record) and the previous lock
+            # records these same outputs with the inputs of now: the lock then certifies where the
+            # outputs came from, so the stage commits with its code manifest and reads, which
+            # retires the record; running it again would only skip it again. A record of the
+            # inputs and code on disk now is where the outputs came from, and is recorded as it
+            # is. Outputs and inputs compare by hash and executable bit, so a `chmod` of an input
+            # since the run is an input change, and one of an output makes the outputs others than
+            # the run wrote (the "trust me" commit below records the bit on disk).
+            output_hashes_and_bits = {
+                types.identity_key(identity): types.hash_and_bit(
+                    hashed["record"] if "listing" in hashed else hashed
                 )
                 for identity, (_, hashed) in prepared.items()
             }
+            current_deps = {key: types.hash_and_bit(info) for key, info in dep_hashes.items()}
             lock_records_these = (
                 previous_lock is not None
                 and skip.params_equal(previous_lock["params"], current_params)
                 and previous_lock["dep_hashes"] == dep_hashes_by_identity
                 and {
-                    types.identity_key(identity): hash_info["hash"]
+                    types.identity_key(identity): types.hash_and_bit(hash_info)
                     for identity, hash_info in previous_lock["output_hashes"].items()
                 }
-                == output_content_hashes
+                == output_hashes_and_bits
             )
-            writer_manifest = run_manifest if run_outputs == output_content_hashes else None
+            # The run's record names these outputs: each key with its bytes and, where the record
+            # holds the bit, its executable bit (``types.bits_agree``)
+            run_wrote_these = (
+                run_outputs is not None
+                and run_outputs.keys() == output_hashes_and_bits.keys()
+                and all(
+                    run_outputs[key][0] == content_hash
+                    and types.bits_agree(run_outputs[key][1], bit)
+                    for key, (content_hash, bit) in output_hashes_and_bits.items()
+                )
+            )
+            writer_manifest = run_manifest if run_wrote_these else None
             run_reads = (
                 run_record["reads"] if run_record is not None and "reads" in run_record else []
             )
@@ -279,7 +303,6 @@ def _commit_stages(
                 changed = list[str]()
                 if run_inputs is not None:
                     run_deps, run_params = run_inputs
-                    current_deps = {key: info["hash"] for key, info in dep_hashes.items()}
                     changed = [
                         key
                         for key in sorted(run_deps.keys() | current_deps.keys())
@@ -300,12 +323,13 @@ def _commit_stages(
                         writer_manifest, previous_lock["code_manifest"]
                     )
                     writer_reads = lock_reads
-                elif run_inputs is None:
+                elif run_lacks is not None:
                     logger.error(
-                        "Stage '%s': its --no-commit record holds no inputs (an older Pivot "
-                        + "wrote it), so its outputs cannot be checked against the inputs of now; "
-                        + "run it again — skipping",
+                        "Stage '%s': its --no-commit record %s (an older Pivot wrote it), so its "
+                        + "outputs cannot be checked against the inputs of now; run it again — "
+                        + "skipping",
                         stage_name,
+                        run_lacks,
                     )
                     failed.append(stage_name)
                     continue
@@ -337,7 +361,6 @@ def _commit_stages(
             carried = skip.carry_rerun_marks(
                 run_manifest, skip.carry_rerun_marks(lock_manifest, fingerprint)
             )
-            current_dep_hashes = {key: info["hash"] for key, info in dep_hashes.items()}
             of_the_code_and_inputs_now = (
                 previous_lock is not None
                 and skip.strip_rerun_marks(previous_lock["code_manifest"]) == fingerprint
@@ -347,7 +370,7 @@ def _commit_stages(
                 run_manifest is not None
                 and run_inputs is not None
                 and skip.strip_rerun_marks(run_manifest) == fingerprint
-                and run_inputs[0] == current_dep_hashes
+                and run_inputs[0] == current_deps
                 and skip.params_equal(run_inputs[1], current_params)
             )
             if (
@@ -412,11 +435,7 @@ def _commit_stages(
                                 )
                             )
                         )
-                    except (
-                        exceptions.OutputOwnershipError,
-                        exceptions.UnreadableLinkError,
-                        OSError,
-                    ) as exc:
+                    except (exceptions.OutputOwnershipError, exceptions.CacheError, OSError) as exc:
                         logger.error(
                             "Stage '%s': %s",
                             stage_name,
@@ -534,19 +553,7 @@ def _commit_stages(
                     if read_hashes:
                         deferred["run_cache_entry"]["reads"] = read_hashes
             if not reusable:
-                older_key = worker.older_pivot_input_hash(
-                    fingerprint,
-                    current_params,
-                    stage_info["deps"].values(),
-                    dep_hashes_by_identity,
-                    stage_outs,
-                    hashed_dirs,
-                    store.cache_dir,
-                )
-                deferred["run_cache_delete_input_hashes"] = [
-                    input_hash,
-                    *([] if older_key is None else [older_key]),
-                ]
+                deferred["run_cache_delete_input_hashes"] = [input_hash]
             if file_hash_entries:
                 deferred["file_hash_entries"] = file_hash_entries
             if fetched := fetches.fetched():
@@ -562,10 +569,23 @@ def _commit_stages(
     return committed, failed
 
 
+def _recorded_hashes_and_bits(
+    hashes: dict[str, str], bits: dict[str, bool] | None
+) -> dict[str, types.HashAndBit]:
+    """Each entry of a ``--no-commit`` record's ``hashes`` by its hash and executable bit, from
+    ``bits`` (its ``dep_isexec`` or ``output_isexec``): None for a key the map does not hold (a
+    directory, whose listing holds its files' bits), and for every key without the map (a record
+    an older Pivot wrote)."""
+    return {
+        key: (content_hash, None if bits is None or key not in bits else bits[key])
+        for key, content_hash in hashes.items()
+    }
+
+
 def _output_failure(
     identity_key: str,
     out_path: pathlib.Path,
-    exc: exceptions.OutputOwnershipError | exceptions.UnreadableLinkError | OSError,
+    exc: exceptions.OutputOwnershipError | exceptions.CacheError | OSError,
 ) -> str:
     """Describe why an output cannot be committed.
 
@@ -574,7 +594,10 @@ def _output_failure(
     something stands at ``out_path`` and the path differs from ``out_path`` itself. A first
     path whose name is a restore staging name (``cache.is_restore_staging_name``, which a
     restore lock's name is not) is not named as a missing member: its gone directory may be
-    named instead. Other ``FileNotFoundError`` cases report the error and its paths.
+    named instead. Other ``FileNotFoundError`` cases report the error and its paths. A
+    ``CacheError`` other than ``UnreadableLinkError``, which names its link, is reported after the
+    output's key with its own message: a ``CacheModeCollisionError`` (no checkout mode can give a
+    file the executable bit it needs from its cache object) names the file and the object.
     """
     if isinstance(exc, FileNotFoundError):
         missing = _missing_under(exc, out_path)

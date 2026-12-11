@@ -305,8 +305,7 @@ class WorkspaceStore:
                 warn_left_out_symlinks=warn_left_out_symlinks,
             )
         else:
-            file_hash, _ = cache.hash_file(path, None)
-            hashed = types.FileHash(hash=file_hash)
+            hashed = cache.hash_file_record(path, None)
         if self._cache_dir is not None and ref.tag is not types.ArtifactTag.METRIC:
             # Linking to the cache replaces each workspace file (symlink mode: the directory)
             self.refuse_output_replacements(
@@ -363,11 +362,14 @@ class WorkspaceStore:
             )
         return hashed["record"] if "listing" in hashed else hashed
 
-    def cached_listing(self, output_hash: types.DirHash) -> listing.DirListing | None:
-        """The listing this store's cache holds for a directory, or None."""
+    def cached_listing(
+        self, output_hash: types.DirHash, *, recorded_by: str = listing.LOCK_OR_PVT_RECORDS
+    ) -> listing.DirListing | None:
+        """The cached directory listing, or None; hash, count and size refusals name
+        ``recorded_by`` (``cache.cached_listing``)."""
         if self._cache_dir is None:
             return None
-        return cache.cached_listing(self._cache_dir, output_hash)
+        return cache.cached_listing(self._cache_dir, output_hash, recorded_by=recorded_by)
 
     def restore_from_cache(
         self,
@@ -453,8 +455,7 @@ class WorkspaceStore:
                 ignored=self._input_member_filter(ref),
             )
             return _record(hashed, hashed_dirs)
-        file_hash, _ = cache.hash_file(path, state_db, pending=pending)
-        return types.FileHash(hash=file_hash)
+        return cache.hash_file_record(path, state_db, pending=pending)
 
     def recorded_input_hash(
         self,

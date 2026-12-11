@@ -80,7 +80,7 @@ def _hash_info_and_listing(
     draw: st.DrawFn,
 ) -> tuple[HashInfo, listing.HashedDirectory | None]:
     if draw(st.booleans()):
-        return FileHash(hash=draw(_hashes)), None
+        return FileHash(hash=draw(_hashes), isexec=draw(st.booleans())), None
     hashed = _hashed_directory(draw(_directory_listings))
     return hashed["record"], hashed
 

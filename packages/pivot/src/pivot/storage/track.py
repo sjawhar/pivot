@@ -54,6 +54,9 @@ class PvtData(TypedDict):
     hash: str  # Content hash; a directory's is its listing's
     size: int  # Total size (file or sum of directory)
     nfiles: NotRequired[int]  # For directories only
+    # A file's owner execute bit; absent in a .pvt written before Pivot recorded it, which
+    # reads as not executable (``pvt_to_hash_info``). A directory's listing holds its files' bits.
+    isexec: NotRequired[bool]
     source: NotRequired[ImportSource]  # Import source metadata
 
 
@@ -62,7 +65,7 @@ type PvtSkip = Callable[[pathlib.Path, PvtData | None], bool]
 
 
 _REQUIRED_KEYS = frozenset({"path", "hash", "size"})
-_VALID_KEYS = frozenset({"path", "hash", "size", "nfiles", "source"})
+_VALID_KEYS = frozenset({"path", "hash", "size", "nfiles", "isexec", "source"})
 # Keys an older pivot wrote for a directory, with its files listed in the .pvt itself.
 _OLD_FORMAT_KEYS = frozenset({"num_files", "manifest", "empty_dirs"})
 _REQUIRED_SOURCE_KEYS = frozenset({"repo", "rev", "rev_lock", "stage", "path", "remote"})
@@ -85,6 +88,8 @@ def is_pvt_data(data: object) -> TypeGuard[PvtData]:
     if not isinstance(str_data["path"], str) or not isinstance(str_data["hash"], str):
         return False
     if not all(_is_count(str_data[key]) for key in ("size", "nfiles") if key in str_data):
+        return False
+    if "isexec" in str_data and not isinstance(str_data["isexec"], bool):
         return False
     if "source" in str_data:
         source = str_data["source"]
@@ -974,11 +979,14 @@ def discover_import_pvt_files(
 
 
 def pvt_to_hash_info(pvt_data: PvtData) -> HashInfo:
-    """Convert PvtData to HashInfo format for cache operations."""
+    """Convert PvtData to HashInfo format for cache operations. A file .pvt written before Pivot
+    recorded the executable bit reads as not executable."""
     from pivot.types import DirHash, FileHash
 
     if "nfiles" not in pvt_data:
-        return FileHash(hash=pvt_data["hash"])
+        return FileHash(
+            hash=pvt_data["hash"], isexec=pvt_data["isexec"] if "isexec" in pvt_data else False
+        )
     return DirHash(hash=pvt_data["hash"], size=pvt_data["size"], nfiles=pvt_data["nfiles"])
 
 

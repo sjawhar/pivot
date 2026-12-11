@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import pathlib
+import stat
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 from unittest.mock import AsyncMock
 
@@ -1812,6 +1813,30 @@ def test_status_explain_shows_code_changes(
 
         assert result.exit_code == 0, result.output
         assert "Code Changes:" in result.output
+
+
+def test_explain_names_a_bit_only_input_change(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A `chmod` that gives the stage's input its executable bit, its bytes the same, makes the
+    stage stale with `Input dependencies changed`. `pivot status --explain` says the input's
+    executable bit changed, rather than that its hash went from one value to the same value."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _write_input(cwd)
+        _write_process_pipeline()
+        repro = runner.invoke(cli.cli, ["repro"])
+        assert repro.exit_code == 0, repro.output
+        input_path = cwd / "data" / "raw" / "input.txt"
+        input_hash, _ = cache.hash_file(input_path)
+        input_path.chmod(input_path.stat().st_mode | stat.S_IXUSR)
+
+        result = runner.invoke(cli.cli, ["status", "--explain"])
+
+        assert result.exit_code == 0, result.output
+        assert "WILL RUN" in result.output, result.output
+        assert "Reason: Input dependencies changed" in result.output, result.output
+        assert "executable bit" in result.output.lower(), result.output
+        assert f"Old: {input_hash}" not in result.output, result.output
 
 
 def test_status_explain_short_flag(

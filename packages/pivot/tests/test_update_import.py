@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -311,3 +312,65 @@ def test_update_import_artifact_removed(tmp_path: pathlib.Path, mocker: MockerFi
 
     with pytest.raises(exceptions.PivotError, match="not found in remote outputs"):
         asyncio.run(import_artifact.update_import(pvt_path))
+
+
+async def test_update_applies_a_bit_only_change(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    moto_s3_bucket: str,
+    aioboto3_s3_client: S3Client,
+) -> None:
+    """An import whose .pvt a pivot wrote before it recorded executable bits (no bit, read as
+    not executable), of a source whose lock at that same commit records the file executable with
+    the same bytes: the update records the bit, gives the file its bit, and reports the metadata
+    updated."""
+    remote_url = f"s3://{moto_s3_bucket}/test-prefix/"
+    content = b"#!/bin/sh\necho imported\n"
+    file_hash = xxhash.xxh64(content).hexdigest()
+    data_path = tmp_path / "run.sh"
+    data_path.write_bytes(content)
+    data_path.chmod(0o644)
+    pvt_path = track.get_pvt_path(data_path)
+    track.write_pvt_file(
+        pvt_path,
+        _make_pvt_data(
+            path="run.sh", hash=file_hash, size=len(content), rev_lock="samesha", remote=remote_url
+        ),
+    )
+    _setup_resolve_mocks(
+        mocker,
+        remote_url=remote_url,
+        lock_outs=[{"key": None, "hash": file_hash, "isexec": True}],
+        rev_lock="samesha",
+    )
+    key = keys.hash_to_key("test-prefix/", file_hash)
+    await aioboto3_s3_client.put_object(Bucket=moto_s3_bucket, Key=key, Body=content)
+    mocker.patch(
+        "pivot.remote.storage.S3Remote",
+        autospec=True,
+        return_value=remote_mod.S3Remote(remote_url),
+    )
+
+    result = await import_artifact.update_import(pvt_path)
+
+    assert (result["metadata_updated"], result["old_rev"], result["new_rev"]) == (
+        True,
+        "samesha",
+        "samesha",
+    )
+    assert track.read_pvt_file(pvt_path) == {
+        "path": "run.sh",
+        "hash": file_hash,
+        "size": len(content),
+        "isexec": True,
+        "source": {
+            "repo": "https://github.com/org/repo",
+            "rev": "main",
+            "rev_lock": "samesha",
+            "stage": "train",
+            "path": "train",
+            "remote": remote_url,
+        },
+    }
+    assert data_path.read_bytes() == content
+    assert data_path.stat().st_mode & stat.S_IXUSR, "the update gives the file its bit"
