@@ -150,22 +150,37 @@ def _tracked_expected(data_path: str, pvt_data: track.PvtData, cache_dir: pathli
     return Expected(output_hash, read_members)
 
 
-def _on_disk_matches_expected(
+_DIFFERENT_CONTENT = "with different content"
+
+
+def _on_disk_difference(
     path: pathlib.Path,
     expected_hash: HashInfo,
     cache_dir: pathlib.Path,
     state_db: state.StateDB | None,
     pending: list[tuple[pathlib.Path, os.stat_result, str]],
-) -> bool:
-    if is_dir_hash(expected_hash):
+) -> str | None:
+    """How the entry at ``path`` differs from ``expected_hash``, as the refusal to overwrite it
+    names it, or None when it matches. A single file whose bytes match and whose executable bit
+    does not (``types.bits_agree``: a record written before Pivot recorded the bit, ``isexec``
+    None, compares by its bytes alone) is named by its bit."""
+    if "nfiles" in expected_hash:
         if not path.is_dir():
-            return False
+            return _DIFFERENT_CONTENT
         actual = cache.hash_directory(path, state_db, cache_dir=cache_dir, pending=pending)
-        return actual["record"]["hash"] == expected_hash["hash"]
+        return None if actual["record"]["hash"] == expected_hash["hash"] else _DIFFERENT_CONTENT
     if not path.is_file():
-        return False
-    actual_hash, _ = cache.hash_file(path, state_db, pending=pending)
-    return actual_hash == expected_hash["hash"]
+        return _DIFFERENT_CONTENT
+    actual_file = cache.hash_file_record(path, state_db, pending=pending)
+    if actual_file["hash"] != expected_hash["hash"]:
+        return _DIFFERENT_CONTENT
+    if types.bits_agree(expected_hash["isexec"], actual_file["isexec"]):
+        return None
+    return (
+        "with the recorded content but "
+        + ("without" if expected_hash["isexec"] else "with")
+        + " the executable bit"
+    )
 
 
 def _stage_claims_readers(
@@ -346,7 +361,7 @@ def _restore_path_locked(
         except exceptions.ListingMissingError:
             return RestoreOutcome("missing", path.name, missing_files=total)
         except exceptions.CorruptListingError as e:
-            logger.warning("Cannot restore %s: %s. %s", path, e, e.REMEDY)
+            logger.warning("Cannot restore %s: %s", path, e.with_remedy())
             return RestoreOutcome("missing", path.name, missing_files=total)
         # The ownership checks read the restored directory's files from the listing just read
         target = target.copy()
@@ -356,14 +371,12 @@ def _restore_path_locked(
             case CheckoutBehavior.ERROR:
                 read = list[tuple[pathlib.Path, os.stat_result, str]]()
                 with _open_hash_cache_for_checkout(hash_state_dir) as state_db:
-                    matches = _on_disk_matches_expected(
-                        path, output_hash, cache_dir, state_db, read
-                    )
+                    difference = _on_disk_difference(path, output_hash, cache_dir, state_db, read)
                 record(read)
-                if matches:
+                if difference is None:
                     return RestoreOutcome("skipped", path.name, skipped_files=total)
                 raise click.ClickException(
-                    f"'{path.name}' already exists with different content. "
+                    f"'{path.name}' already exists {difference}. "
                     + "Use --force to overwrite or --only-missing to skip existing files."
                 )
             case CheckoutBehavior.SKIP_EXISTING:

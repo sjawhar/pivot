@@ -75,7 +75,7 @@ from pivot.executor import worker
 from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, lock, member_skip, track
+from pivot.storage import listing, lock, member_skip, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -97,6 +97,7 @@ from pivot.types import (
     StageExplanation,
     TrackedFileInfo,
     TrackedFileStatus,
+    hash_and_bit,
     identity_key,
     is_dir_hash,
 )
@@ -413,8 +414,8 @@ class WalkResult(NamedTuple):
     """Each stage resolved from a row (local or remote): the lock a restore of it writes
     (``worker.restored_lock_data``)."""
     listings: dict[str, listing.DirListing]
-    """Each listing read from the remote or decoded from an inline directory row during the walk,
-    by directory hash, checked against its record."""
+    """Each listing read from the remote during the walk, by directory hash, checked against its
+    record."""
     misses: dict[str, run_cache.RowMiss]
     """Each stage whose remote row restores nothing for a cause other than there being no row
     (``run_cache.lookup_row``), with that miss."""
@@ -606,7 +607,6 @@ class _Walk:
         producer_hashes = self._producer_hashes(
             deps.values(), self.producers, unreadable, resolved=self.result.resolved_listing
         )
-        hashed_dirs = dict[str, listing.HashedDirectory]()
         with state_mod.open_readonly(state_dir, create=False) as state_db:
             hashed = explain.dependency_hashes(
                 deps,
@@ -618,7 +618,6 @@ class _Walk:
                 tracked_files=self.tracked_files,
                 tracked_trie=self.tracked_trie,
                 file_hash_entries=entries,
-                hashed_dirs=hashed_dirs,
             )
         # The explanation hashes no dependency again: it hashes only those this could not, and
         # names them as it does without the walk
@@ -651,7 +650,6 @@ class _Walk:
                         identity_key(identity): hash_info
                         for identity, hash_info in hashed.hashes.items()
                     },
-                    hashed_dirs=hashed_dirs,
                     lock_data=lock_data,
                     instance_of=info["instance_of"] if "instance_of" in info else None,
                 ),
@@ -682,7 +680,6 @@ class _Walk:
         self.result.restored_locks[stage_name] = taken.lock_data
         self.producers.replace(stage_name, taken.lock_data)
         self.result.listings.update(listings)
-        self.result.listings.update(taken.listings)
         if taken.hit is not None:
             self.result.hits[stage_name] = taken.hit
         entries.extend(taken.file_hash_entries)
@@ -1448,13 +1445,12 @@ def get_tracked_files_status(
             path = pathlib.Path(abs_path_str)
             rel_path = str(path.relative_to(project_root))
 
+            # A file compares by its hash and executable bit, a `.pvt` without the bit reading as
+            # not executable (``track.pvt_to_hash_info``); a directory by its listing's hash
             try:
-                if path.is_dir():
-                    current_hash = cache.hash_directory(
-                        path, state_db, cache_dir=cache_dir, pending=pending
-                    )["record"]["hash"]
-                else:
-                    current_hash, _ = cache.hash_file(path, state_db, pending=pending)
+                current = hash_and_bit(
+                    worker.hash_output(path, state_db, cache_dir=cache_dir, pending=pending)[0]
+                )
             except FileNotFoundError:
                 results.append(
                     TrackedFileInfo(
@@ -1470,7 +1466,7 @@ def get_tracked_files_status(
                     path=rel_path,
                     status=(
                         TrackedFileStatus.MODIFIED
-                        if current_hash != track_data["hash"]
+                        if current != hash_and_bit(track.pvt_to_hash_info(track_data))
                         else TrackedFileStatus.CLEAN
                     ),
                     size=track_data["size"],

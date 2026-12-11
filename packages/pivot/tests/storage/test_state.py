@@ -1951,8 +1951,10 @@ def test_capacity_warning_names_pivot_gc_and_prints_one_percent_sign(
 _RAN = NoCommitRun(
     code_manifest={"func:helpers.plain": "1f2e"},
     dep_hashes={"seed.txt": "5c6d"},
+    dep_isexec={"seed.txt": False},
     params={"n": 2},
     output_hashes={"p/use_plain": "9a8b"},
+    output_isexec={"p/use_plain": False},
     output_paths={"p/use_plain": "data/p/use_plain.yaml"},
 )
 # The key another feature writes into the same record: `*.pvt` directory members.
@@ -2034,6 +2036,42 @@ def test_a_no_commit_record_reads_each_valid_field_it_knows(
         db.put_raw(b"nocommit:p/use_plain", json.dumps(stored).encode())
 
         assert db.get_no_commit_record("p/use_plain") == expected
+
+
+# A `--no-commit` run's record with the bit of its file dependency and of its file output
+_RAN_WITH_BITS: dict[str, object] = {
+    **_RAN,
+    "dep_isexec": {"seed.txt": False},
+    "output_isexec": {"p/use_plain": True},
+}
+
+
+def _helper_with_bits_without(key: str) -> dict[str, object]:
+    return {field: value for field, value in _RAN_WITH_BITS.items() if field != key}
+
+
+@pytest.mark.parametrize("key", ["dep_isexec", "output_isexec"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("true", id="a-string"),
+        pytest.param([True], id="a-list"),
+        pytest.param({"seed.txt": "true"}, id="a-string-bit"),
+        pytest.param({"seed.txt": 1}, id="a-number-bit"),
+        pytest.param({"seed.txt": None}, id="a-null-bit"),
+    ],
+)
+def test_a_no_commit_bit_map_that_is_not_booleans_reads_as_absent(
+    tmp_path: pathlib.Path, key: str, value: object
+) -> None:
+    """A `--no-commit` run records the executable bit of each file dependency it read and each
+    file output it wrote, in two maps keyed as its hashes are. A map that is not one of booleans
+    is dropped on its own, as each malformed key the record declares is, and hides no other key:
+    `pivot commit` reads the record as one without that map."""
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(b"nocommit:p/use_plain", json.dumps({**_RAN_WITH_BITS, key: value}).encode())
+
+        assert db.get_no_commit_record("p/use_plain") == _helper_with_bits_without(key)
 
 
 _OLDER_RUN = {

@@ -102,7 +102,8 @@ def _helper_move_the_state_dir_past_an_older_lock(space: gc_project.Workspace) -
     newer = space.copy()
     newer["stages_dir"] = space["root"] / "state" / "stages"
     gc_project.write_lock(
-        newer, outs={None: types.FileHash(hash=gc_project.publish(space, "newer-lock"))}
+        newer,
+        outs={None: types.FileHash(hash=gc_project.publish(space, "newer-lock"), isexec=False)},
     )
 
 
@@ -758,9 +759,7 @@ _REFUSAL_CASES = (
         write=_helper_write_pvt,
         break_listing=_helper_lock_out_the_cache_copy,
         cause=_U,
-        reason="{record} records the directory {hash}: {cache}: cannot be read ([Errno "
-        + str(errno.EACCES)
-        + "] {denied}: '{cache}')",
+        reason="{record} records the directory {hash}: {cache}: cannot be read ({denied})",
         step=_helper_give_access_back_to_the_cache_copy,
         after=None,
         rows={"default": "P1", "moved": "P1"},

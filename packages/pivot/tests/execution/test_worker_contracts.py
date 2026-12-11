@@ -825,8 +825,10 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     assert deferred["no_commit_record"] == NoCommitRun(
         code_manifest=info["fingerprint"],
         dep_hashes={"raw": cache.hash_file(raw)[0]},
+        dep_isexec={"raw": False},
         params={},
         output_hashes={_STAGE: cache.hash_file(output)[0]},
+        output_isexec={_STAGE: False},
         output_paths={_STAGE: f"data/{_STAGE}.txt"},
     )
 
@@ -2242,7 +2244,9 @@ def test_incremental_input_that_cannot_be_restored_names_the_fix(
     ref = _incremental("a", cast("loaders.Loader[object, object]", loaders.Text()))
     state_dir = tmp_path / ".pivot"
     lock_path = lock.StageLock(_STAGE, lock.get_stages_dir(state_dir)).path
-    output_hashes = {ref.identity: FileHash(hash="0123456789abcdef")} if recorded else {}
+    output_hashes = dict[types.ArtifactIdentity, types.HashInfo]()
+    if recorded:
+        output_hashes[ref.identity] = FileHash(hash="0123456789abcdef", isexec=False)
     lock_data = LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes=output_hashes)
 
     with pytest.raises(exceptions.CacheRestoreError) as exc_info:
@@ -2286,7 +2290,7 @@ def test_incremental_restore_keeps_a_tracked_file_at_the_output_path(
         code_manifest={},
         params={},
         dep_hashes={},
-        output_hashes={ref.identity: FileHash(hash="0123456789abcdef")},
+        output_hashes={ref.identity: FileHash(hash="0123456789abcdef", isexec=False)},
     )
 
     with pytest.raises(exceptions.PivotError, match=r"skip/consume/a\.txt\.pvt"):

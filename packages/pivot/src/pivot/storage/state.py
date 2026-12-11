@@ -44,9 +44,10 @@ _SM_PREFIX = b"sm:"  # Stage manifest cache entries
 # and the `*.pvt` files Pivot wrote into its outputs as its own (`pvt_members`)
 _NOCOMMIT_PREFIX = b"nocommit:"
 # The keys `types.NoCommitRecord` declares that are each a str -> str mapping the reader validates
-# alone; `params` is a JSON object, `reads` a list of content hashes and `instance_of` a string,
-# each validated alone too.
+# alone; the bit maps are each a str -> bool mapping, `params` is a JSON object, `reads` a list of
+# content hashes and `instance_of` a string, each validated alone too.
 _NO_COMMIT_FIELDS = ("code_manifest", "dep_hashes", "output_hashes", "output_paths", "pvt_members")
+_NO_COMMIT_BIT_FIELDS = ("dep_isexec", "output_isexec")
 _NO_COMMIT_PARAMS = "params"
 _NO_COMMIT_READS = "reads"
 _NO_COMMIT_INSTANCE_OF = "instance_of"
@@ -56,6 +57,7 @@ _NO_COMMIT_INSTANCE_OF = "instance_of"
 _NO_COMMIT_RUN_FIELDS = (
     "code_manifest",
     "dep_hashes",
+    *_NO_COMMIT_BIT_FIELDS,
     _NO_COMMIT_PARAMS,
     "output_hashes",
     "output_paths",
@@ -424,9 +426,9 @@ def _make_key_dep_generation(stage_name: str, dep_identity: str) -> bytes:
     return _DEP_PREFIX + f"{stage_name}:{dep_identity}".encode()
 
 
-def _is_str_dict(value: object) -> typing.TypeGuard[dict[str, str]]:
+def _is_dict_of[T](value: object, kind: type[T]) -> typing.TypeGuard[dict[str, T]]:
     return isinstance(value, dict) and all(
-        isinstance(key, str) and isinstance(item, str)
+        isinstance(key, str) and isinstance(item, kind)
         for key, item in typing.cast("dict[object, object]", value).items()
     )
 
@@ -1248,9 +1250,9 @@ class StateDB:
     def get_no_commit_record(self, stage_name: str) -> NoCommitRecord | None:
         """The stage's `nocommit:` record, or None (absent, or not a JSON object).
 
-        Each key `types.NoCommitRecord` declares (`code_manifest`, `dep_hashes`, `params`,
-        `output_hashes`, `output_paths`, `pvt_members`, `reads`, `instance_of`) is validated on
-        its own: a malformed one is dropped and hides no other.
+        Each key `types.NoCommitRecord` declares (`code_manifest`, `dep_hashes`, `dep_isexec`,
+        `params`, `output_hashes`, `output_isexec`, `output_paths`, `pvt_members`, `reads`,
+        `instance_of`) is validated on its own: a malformed one is dropped and hides no other.
         Every other key reads as stored, and a record without these keys reads as present.
         """
         self._check_closed()
@@ -1260,7 +1262,10 @@ class StateDB:
         if record is None:
             return None
         for field in _NO_COMMIT_FIELDS:
-            if field in record and not _is_str_dict(record[field]):
+            if field in record and not _is_dict_of(record[field], str):
+                del record[field]
+        for field in _NO_COMMIT_BIT_FIELDS:
+            if field in record and not _is_dict_of(record[field], bool):
                 del record[field]
         if _NO_COMMIT_PARAMS in record and not isinstance(record[_NO_COMMIT_PARAMS], dict):
             del record[_NO_COMMIT_PARAMS]
@@ -1326,7 +1331,7 @@ class StateDB:
                 record = _json_object(value) or dict[str, object]()
                 pvt_members = dict[str, str]()
                 current = record.get("pvt_members")
-                if _is_str_dict(current):
+                if _is_dict_of(current, str):
                     pvt_members.update(current)
                 pvt_members.update(members)
                 record["pvt_members"] = dict(sorted(pvt_members.items()))

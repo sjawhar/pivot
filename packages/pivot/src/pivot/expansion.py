@@ -43,6 +43,17 @@ if TYPE_CHECKING:
     from pivot.storage import store as store_mod
 
 
+class MissingListing(NamedTuple):
+    """A directory listing that neither the committed file, the cache nor a pull dry run's
+    ``fetched`` holds (``Expansion["listings"]``)."""
+
+    record: types.DirHash
+    """The directory's record: the cache object at its hash is the listing a pull fetches."""
+    recorded_by: str
+    """The words for hash, count and size refusals: ``listing.RUN_CACHE_ROW_RECORDS`` for a
+    producer the run-cache walk resolved from a row, else ``listing.LOCK_OR_PVT_RECORDS``."""
+
+
 class Expansion(TypedDict):
     """What expanding a pipeline's templates gave.
 
@@ -55,8 +66,8 @@ class Expansion(TypedDict):
             instances adds those alone).
         not_expanded: Each template left unexpanded, with why.
         listings: For a template whose producer is current but whose listing neither the
-            committed file nor the cache holds, the record of that listing: the cache object a
-            pull fetches from the remote before it expands again.
+            committed file nor the cache holds, its record and recorder (``MissingListing``).
+            A pull fetches the cache object at the record's hash before it expands again.
         refused: Each template of ``not_expanded`` that a refusal left unexpanded (a listing
             that cannot be read, a file whose key cannot name a stage, a refusal of
             ``plan_instances``, an instance another stage's name or output path holds); its
@@ -77,7 +88,7 @@ class Expansion(TypedDict):
     expanded: dict[str, list[str]]
     listed: dict[str, list[str]]
     not_expanded: dict[str, str]
-    listings: dict[str, types.DirHash]
+    listings: dict[str, MissingListing]
     refused: set[str]
 
 
@@ -94,7 +105,9 @@ def without_templates(result: Expansion, names: Collection[str]) -> Expansion:
         not_expanded={
             name: why for name, why in result["not_expanded"].items() if name not in names
         },
-        listings={name: record for name, record in result["listings"].items() if name not in names},
+        listings={
+            name: missing for name, missing in result["listings"].items() if name not in names
+        },
         refused={name for name in result["refused"] if name not in names},
     )
 
@@ -544,9 +557,9 @@ class _SourceKeys(NamedTuple):
     """The (key, file key) of each file of the directory, or why its templates cannot expand
     (``refusal_reason`` words it): ``ListingMissingError`` or ``CorruptListingError`` when no
     listing could be read, ``PipelineConfigError`` when a file's key cannot name a stage."""
-    missing: types.DirHash | None
-    """The record of the directory's listing when neither the committed file, the cache nor
-    ``fetched`` holds it, else None."""
+    missing: MissingListing | None
+    """The missing listing's record and recorder, else None when the committed file, the cache
+    or ``fetched`` holds it."""
 
 
 def _source_keys(
@@ -566,15 +579,17 @@ def _source_keys(
     else the cache's object, as a restore of the row reads it, never an older lock's committed
     file; for any other, ``read_keys``. Then ``workspace`` or (for a missing listing only)
     ``fetched``. Or why its templates cannot expand, with the record of a listing that none
-    holds."""
+    holds, including the words for hash, count and size refusals: a run-cache row's for a
+    producer the walk resolved from a row, its lock's for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
+    recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
     try:
         if record is not None and walked is not None:
             members = (
                 walked.members
                 if walked.members is not None
-                else listing.read(None, record, cache_dir)
+                else listing.read(None, record, cache_dir, recorded_by=recorded_by)
             )
             return _SourceKeys(keys_of(members), None)
         return _SourceKeys(
@@ -603,7 +618,7 @@ def _source_keys(
             return _SourceKeys(e, None)
         members = None if record is None or fetched is None else fetched.get(record["hash"])
         if members is None:
-            return _SourceKeys(e, record)
+            return _SourceKeys(e, None if record is None else MissingListing(record, recorded_by))
         try:
             return _SourceKeys(keys_of(members), None)
         except exceptions.PipelineConfigError as error:

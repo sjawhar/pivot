@@ -21,8 +21,12 @@ def _helper_lock_data(reads: list[str] | None) -> LockData:
     data = LockData(
         code_manifest={"self:plan": "aaaaaaaaaaaaaaaa"},
         params={},
-        dep_hashes={ArtifactIdentity("counted.pin", None): FileHash(hash="1111111111111111")},
-        output_hashes={ArtifactIdentity("p/plan", None): FileHash(hash="2222222222222222")},
+        dep_hashes={
+            ArtifactIdentity("counted.pin", None): FileHash(hash="1111111111111111", isexec=False)
+        },
+        output_hashes={
+            ArtifactIdentity("p/plan", None): FileHash(hash="2222222222222222", isexec=False)
+        },
     )
     if reads is not None:
         data["reads"] = reads

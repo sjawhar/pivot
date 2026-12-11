@@ -99,7 +99,7 @@ This creates the `.pvt` file but skips the download. Run `pivot update` later to
 
 The `.pvt` file is a YAML sidecar that tracks where the artifact came from. Commit it to version control; it is how Pivot knows this file is an import and where to update it from.
 
-The `.pvt` file records: the source repo URL, the git ref and locked commit SHA, the producing stage and artifact identity, the content hash, and the remote storage URL.
+The `.pvt` file records: the source repo URL, the git ref and locked commit SHA, the producing stage and artifact identity, the content hash, the file's executable bit (`isexec`, as the source records it; `false` when the source's lock was written before Pivot recorded executable bits), and the remote storage URL. A downloaded file gets that bit.
 
 > **Tip:** `.pvt` files work with `pivot checkout`: if the data file is missing but the `.pvt` exists and the hash is in your local cache, `pivot checkout` restores it.
 
@@ -137,6 +137,7 @@ pivot update data/raw/model.pkl --rev v3.0.0
 - If the resolved SHA differs from the locked one, it checks whether the content hash changed
 - If the hash changed, it downloads the new file
 - If only the SHA changed (same content), it updates the `.pvt` metadata without re-downloading
+- If only the source file's executable bit changed, it records the new bit in the `.pvt` and gives it to the local file
 
 ## Pull Imported Files
 

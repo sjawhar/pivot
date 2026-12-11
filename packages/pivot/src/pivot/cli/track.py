@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import pathlib
 import shlex
+import stat
 from typing import TYPE_CHECKING, TypedDict
 
 import click
@@ -221,8 +222,11 @@ def _track_single_path(
         )
     else:
         file_hash, file_stat = cache.hash_file(path, pending=read)
-        objects = [(path, file_hash, False)]
-        pvt_data = track_mod.PvtData(path=path.name, hash=file_hash, size=file_stat.st_size)
+        isexec = bool(file_stat.st_mode & stat.S_IXUSR)
+        objects = [(path, file_hash, isexec)]
+        pvt_data = track_mod.PvtData(
+            path=path.name, hash=file_hash, size=file_stat.st_size, isexec=isexec
+        )
     for source, key, executable in objects:
         cache.copy_to_cache(source, cache.get_cache_path(cache_dir, key), executable=executable)
     if listing_data is not None:

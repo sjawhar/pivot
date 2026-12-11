@@ -2,10 +2,10 @@
 
 """A lock the stage-import check marked is never satisfied from the run cache, through the CLI.
 
-An entry filed for the same input hash by an earlier run (0.5.2, or `pivot commit`) would restore
-an output the check never saw over the flagged run's output. A marked lock never consults the
-run cache, at any input hash, and a flagged run or a `pivot commit` that carries the mark deletes
-any entry at its own input hash.
+An entry filed for the same input hash by an earlier run (`pivot commit`, or one written as
+0.5.2 wrote its entry) would restore an output the check never saw over the flagged run's
+output. A marked lock never consults the run cache, at any input hash, and a flagged run or a
+`pivot commit` that carries the mark deletes any entry at its own input hash.
 """
 
 import json
@@ -89,17 +89,25 @@ def _edit_lib(project: pathlib.Path) -> None:
 def _leave_0_5_2_state(project: pathlib.Path, home: pathlib.Path) -> None:
     """Leave the project as a `pivot repro` at 0.5.2 leaves it: its lock, and its run-cache entry.
 
-    One run supplies the output object and the run history; then the lock is replaced by 0.5.2's
-    bytes and the run-cache entry 0.5.2 files for this input is written. 0.5.2 wrote, for this
-    project, key `runcache:t/count:6656b60bc9776467` and value
-    `{"output_hashes":[{"hash":"2ad953167adbd9db","path":"t/count"}],"run_id":"<its run>"}`; the
-    input hash is read back from this version's run history, which records the same one.
+    One run supplies the output object and the run history; its lock records the same `deps` and
+    `outs` as 0.5.2's, each also with its file's executable bit, which 0.5.2 did not record. Then
+    the lock is replaced by 0.5.2's bytes and the run-cache entry 0.5.2 files for this input is
+    written. 0.5.2 wrote, for this project, key `runcache:t/count:6656b60bc9776467` and value
+    `{"output_hashes":[{"hash":"2ad953167adbd9db","path":"t/count"}],"run_id":"<its run>"}`;
+    this helper writes that value at the input hash this version's run history records for the
+    run.
     """
     _ok(helpers.run_pivot(project, home, "repro"))
     assert _value(project) == 4
     lock = project / ".pivot" / "stages" / "t" / "count.lock"
     fixture = yaml.safe_load(_LOCK_0_5_2)
     written = yaml.safe_load(lock.read_text())
+    entries = [*written["deps"], *written["outs"]]
+    assert [entry.get("isexec") for entry in entries] == [False, False], (
+        f"this version records the input's and the output's executable bit: {entries}"
+    )
+    for entry in entries:
+        del entry["isexec"]
     assert written["deps"] == fixture["deps"], "input bytes differ from the 0.5.2 fixture"
     assert written["outs"] == fixture["outs"], "output bytes differ from the 0.5.2 fixture"
     lock.write_text(_LOCK_0_5_2)
@@ -116,7 +124,7 @@ def _leave_0_5_2_state(project: pathlib.Path, home: pathlib.Path) -> None:
         )
         db.put_raw(f"runcache:t/count:{input_hash}".encode(), entry.encode())
     _ok(helpers.run_pivot(project, home, "repro"))
-    assert _value(project) == 4, "the 0.5.2 lock is reused, as the docs state"
+    assert _value(project) == 4, "the repro after the 0.5.2 state must keep 0.5.2's result"
 
 
 def test_d1_forced_run_after_an_edit_is_not_undone_by_a_0_5_2_run_cache_entry(

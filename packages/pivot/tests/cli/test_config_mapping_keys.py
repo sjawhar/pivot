@@ -17,6 +17,7 @@ import ruamel.yaml.comments
 import conftest
 from pivot import cli, config_files, exceptions, state_dir
 from pivot.cli import completion
+from pivot.config import round_trip
 from pivot.remote import config as remote_config
 from tests.cli import config_file_cases
 
@@ -200,8 +201,8 @@ def _row14(layout: str, n: int) -> dict[str, str]:
             pairs = textwrap.indent(_row1(n), "  - ")
             return dict.fromkeys(("local", "global"), f"a:\n  b: !!pairs\n{pairs}")
         case "l2":
-            # `z: 1` puts `p:` on line 2, so the line 1 both listings name can only be the line a
-            # `!!pairs` value counts as starting at, not the line of the key `p`
+            # `z: 1` puts the pairs tag on line 2, distinct from the line 1 fallback for a value
+            # with no recorded position; both listings name the tag line
             pairs = textwrap.indent(_row1(n), "- ")
             return dict.fromkeys(("local", "global"), f"z: 1\np: !!pairs\n{pairs}")
         case _:
@@ -1195,10 +1196,6 @@ _BASE_P3_N12_WRITES: dict[str, tuple[_Outcome, str]] = {
     ),
     "remove-remote": ((0, "None", ""), "cache:\n  dir: x\n"),
 }
-# The refusal of a write whose text does not read back, in `_written_text`'s words, which it
-# raises after its `try` statement, so with no cause or context: what P3's writes at n = 30 and
-# row 15's give, which no test runs at the base, as the base reads no file that deep in a test's
-# time
 _CANNOT_WRITE = (
     "Cannot write <tmp>/.pivot/config.yaml without changing what it means; the file is unchanged"
 )
@@ -1545,7 +1542,7 @@ _EXIT_STATUS = slice(1)
 def _inventory_params() -> list[Any]:
     """The inventory test's cases: each reader but the writers and `pivot import` (row 10) on
     each file of rows 1 to 3, 4b and P1 (P4 and P5 among them), in each scope it reads; then the
-    writers on P3's files."""
+    writers on P3's files at n = 12."""
     params = list[Any]()
     for row, (builder, depths) in _COUNTED_FILES.items():
         for n, scope in itertools.product(depths, ("local", "global")):
@@ -1570,10 +1567,9 @@ def _inventory_params() -> list[Any]:
     for row in ("row1", "row2", "row3"):
         builder = _COUNTED_FILES[row][0]
         at_12 = {"local": _p3(builder(12))}
-        at_30 = {"local": _p3(builder(30))}
         for reader in _WRITERS:
             outcome, rest = _BASE_P3_N12_WRITES[reader]
-            params += [
+            params.append(
                 pytest.param(
                     at_12,
                     "local",
@@ -1582,18 +1578,19 @@ def _inventory_params() -> list[Any]:
                     _WHOLE_OUTCOME,
                     {"local": _BASE_P3_N12_KEYS[row] + rest},
                     id=f"p3-{row}-n12-local-{reader}",
-                ),
-                pytest.param(
-                    at_30,
-                    "local",
-                    reader,
-                    _CANNOT_WRITE_OUTCOMES[reader],
-                    _WHOLE_OUTCOME,
-                    at_30,
-                    id=f"p3-{row}-n30-local-{reader}",
-                ),
-            ]
+                )
+            )
     return params
+
+
+def _p3_n30_params() -> list[Any]:
+    """The writers on P3's files of rows 1 to 3 at n = 30, whose keys are too long for ruamel's
+    line width."""
+    return [
+        pytest.param(row, reader, id=f"p3-{row}-n30-local-{reader}")
+        for row in ("row1", "row2", "row3")
+        for reader in _WRITERS
+    ]
 
 
 def _base_output_params() -> list[Any]:
@@ -1650,15 +1647,15 @@ _ROW14_LISTED = ("a", "a-prime", "b", "c", "d", "d-list", "e", "g", "k", "l1", "
 _ROW14_MERGED = ("a", "a-prime", "b", "e", "h", "i", "j1", "j2")
 # The one line each scoped listing names, by layout, where row 14 asserts one (any line of the
 # file elsewhere): where the deep key's top-level value starts, line 2 for a chain under one
-# top-level key and line 1 for a `!!pairs` value, which records no line, as (l2)'s `p`; but the
-# plain listing shows a list or pairs as one row's value, so it names the line where that value
-# starts: its first item's for (k)'s list under `a.b.c`, line 1 for (l1)'s pairs under `a.b`
+# top-level key and for (l2)'s pairs tag. The plain listing shows a list or pairs as one row's
+# value, so it names that value's start: the first item's line for (k)'s list under `a.b.c`,
+# the tag's line 2 for (l1)'s pairs under `a.b`
 _ROW14_LISTING_LINES = {
     "c": {"scoped-config-list": 2, "scoped-config-list-json": 2},
     "g": {"scoped-config-list": 2, "scoped-config-list-json": 2},
     "k": {"scoped-config-list": 4, "scoped-config-list-json": 2},
-    "l1": {"scoped-config-list": 1, "scoped-config-list-json": 2},
-    "l2": {"scoped-config-list": 1, "scoped-config-list-json": 1},
+    "l1": {"scoped-config-list": 2, "scoped-config-list-json": 2},
+    "l2": {"scoped-config-list": 2, "scoped-config-list-json": 2},
 }
 _MERGED_LISTINGS = ("merged-config-list", "merged-config-list-json")
 # The line where the project file's `resources:` or `remotes:` value starts in (h) and (i): the
@@ -1823,9 +1820,8 @@ def test_each_config_reader_computes_each_key_hash_from_its_items_once(
     through aliases or written out, around a list key in row 3), row 4b (a list key holding
     them), P1 (them as a resource's or a remote's name), P4 (completion) and P5
     (`state_dir_is_configured`), each ending as the base ends at n = 2 (in full where that
-    outcome shows no key, else in its exit status) and writing nothing; and P3's writes, which at
-    n = 12 give the base's outcome and bytes, and at n = 30 refuse with `Cannot write <file>
-    without changing what it means; the file is unchanged`, leaving the file as it was."""
+    outcome shows no key, else in its exit status) and writing nothing; and P3's writes at
+    n = 12, which give the base's outcome and bytes."""
     paths = _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
@@ -1833,6 +1829,28 @@ def test_each_config_reader_computes_each_key_hash_from_its_items_once(
     assert key_hash_counter.repeats == [], key_hash_counter.repeats
     assert outcome[compared] == expected[compared], _helper_shown(outcome)
     assert {scope: paths[scope].read_text() for scope in after} == after
+
+
+@pytest.mark.parametrize(("row", "reader"), _p3_n30_params())
+def test_a_write_beside_keys_30_deep_hashes_each_once_and_keeps_what_they_mean(
+    config_project: pathlib.Path, key_hash_counter: _KeyHashCounter, row: str, reader: str
+) -> None:
+    """P3's writes on rows 1 to 3 at n = 30, whose keys do not fit on one line, compute the hash
+    of each mapping key and list key from their items at most once, give the outcome the base
+    gives at n = 12, and leave a file that reads as the keys of the file before the write, then
+    the text the base writes after them at n = 12: the keys keep what they mean and the write
+    makes its own edit, in whatever text it writes the keys."""
+    keys = _COUNTED_FILES[row][0](30)
+    _helper_write_files(config_project, {"local": _p3(keys)})
+    outcome, rest = _BASE_P3_N12_WRITES[reader]
+
+    got = _helper_run(reader, "local", config_project)
+
+    assert key_hash_counter.repeats == [], key_hash_counter.repeats
+    assert got == outcome, _helper_shown(got)
+    written = _helper_parse_project_file(config_project)
+    intended = config_files.parse_yaml(keys + rest, "src", as_dict=False)
+    assert round_trip.same_meaning(written, intended), "The write changed what the file means"
 
 
 @pytest.mark.parametrize("n", [pytest.param(n, id=f"row10-n{n}") for n in (2, 12, 30)])
@@ -2113,13 +2131,12 @@ def test_a_key_deeper_than_the_stack_is_refused_as_a_value_too_deep_is(
     stderr line `Error: Invalid YAML in <file>: cannot build the value at line <n>`. With
     `--json`, n is the line where the deep key's top-level value starts. The plain listing names
     the same line, except that a deep key inside a value a row shows (a list or a `!!pairs`
-    value) is refused at the line where that value starts. In both, a `!!pairs` value counts as
-    starting at line 1, as it records no line. `_ROW14_LISTING_LINES` holds the exact line
-    asserted for each layout it names; any line of the file passes for the others. The merged
-    readers end as the base ends at n = 2 where one file holds keys the model ignores, and
-    otherwise refuse so, naming the project file; `config get` ends as at n = 2 at the base or
-    refuses so. No output says `Unexpected`, no command ends with a traceback, and no file
-    changes."""
+    value) is refused at the line where that value starts. A `!!pairs` value with no anchor, as
+    here, starts at its tag. `_ROW14_LISTING_LINES` holds the exact line asserted for each layout
+    it names; any line of the file passes for the others. The merged readers end as the base ends
+    at n = 2 where one file holds keys the model ignores, and otherwise refuse so, naming the
+    project file; `config get` ends as at n = 2 at the base or refuses so. No output says
+    `Unexpected`, no command ends with a traceback, and no file changes."""
     paths = _helper_write_files(config_project, files)
 
     outcome = _helper_run(reader, scope, config_project)
