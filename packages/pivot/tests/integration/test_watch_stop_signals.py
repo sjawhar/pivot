@@ -235,6 +235,7 @@ if "loky.backend.popen_loky_posix" in sys.orig_argv:
 """
 
 _LARGE_BOOTSTRAP_GATE = """\
+import fcntl
 import os
 import pathlib
 import sys
@@ -242,9 +243,14 @@ import time
 
 gate = pathlib.Path({gate!r})
 if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
+    read_fd, write_fd = os.pipe()
+    capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+    os.close(read_fd)
+    os.close(write_fd)
     paths = gate / "paths"
     paths.mkdir()
-    for index in range(1024):
+    length = len(str(paths / (str(0).zfill(4) + "-" + "x" * 155)))
+    for index in range(2 * capacity // length + 1):
         path = paths / (str(index).zfill(4) + "-" + "x" * 155)
         path.mkdir()
         sys.path.append(str(path))
