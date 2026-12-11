@@ -227,7 +227,7 @@ A template (`demo/cut`) and an instance (`demo/cut@a`) are names these methods t
   - otherwise: `'demo/cut@a' is not yet expanded: 'demo/cut' adds its instances when a run finds 'demo/plan' current`.
 - `explain` of a template explains each instance it expanded into: `will_run` is true when one would run, and `reason` reads `Expanded into 3 stages; would run: demo/cut@b (Input dependencies changed)` or `Expanded into 3 stages; none would run`. A template that has not expanded, or an instance not expanded, gets `will_run: true` and a reason starting `Not yet expanded:`, followed by what it waits for as `stage_info` gives it.
 - Once a run has read the producer's files to expand a template (`Engine.expansion_keys`: until the next run starts), an instance whose key no file has names no stage: `stage_info` and `explain` refuse it as `pivot status` refuses its name, `Unknown stage(s): demo/cut@zzz`.
-- `explain` runs the shared prediction walk in a worker thread and reads `params.yaml` there, rather than using an event-loop snapshot of the overrides.
+- `explain` runs the shared prediction walk in a worker thread while holding `Engine.reading_registry()`: a run start's removal of the instances, and an expansion's adding them, wait until the walk has read the registry. The walk reads `params.yaml` in the thread, not from an event-loop snapshot of the overrides.
 - `commit` reads the registry in its worker thread, so it holds `Engine.reading_registry()` while the thread runs: a run start's removal of the instances, and an expansion's adding them, wait until the commit has read every stage.
 
 An expanded template's summary has no single stage outcome or run key.
