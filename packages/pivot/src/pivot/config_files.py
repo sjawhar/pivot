@@ -22,7 +22,7 @@ import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 
-from pivot import display, exceptions
+from pivot import display, exceptions, gc_guard
 
 NOT_FOUND: object = object()
 
@@ -101,7 +101,8 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
     @override
     def compose_document(self) -> Any:
         try:
-            return super().compose_document()
+            with gc_guard.pause_gc():
+                return super().compose_document()
         except RecursionError:
             raise _BuildError(self.parser.last_event.start_mark.line + 1) from None
 
@@ -183,7 +184,9 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         # Build each node's contents before `construct_object` returns, never later from a
         # generator `construct_document` runs; ruamel resets this after each document
         self.deep_construct: bool = True
-        return super().construct_document(node)
+        # Paused once per document, not in `construct_object`, which runs once per node.
+        with gc_guard.pause_gc():
+            return super().construct_document(node)
 
     @override
     def construct_object(self, node: ruamel.yaml.nodes.Node, deep: bool = False) -> Any:
@@ -541,7 +544,10 @@ def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
     that aliases nest about 1,000 levels deep pass the limit. With no file to name the error goes
     on, for the caller to refuse or let through."""
     try:
-        yield
+        # Automatic GC must not run finalizers in the deepest frames of the caller's walk, which
+        # leave them too little stack to finish.
+        with gc_guard.pause_gc():
+            yield
     except RecursionError:
         if file is None:
             raise

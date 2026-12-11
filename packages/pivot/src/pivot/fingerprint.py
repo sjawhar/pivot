@@ -49,6 +49,7 @@ from pivot import (
     ast_utils,
     display,
     exceptions,
+    gc_guard,
     import_origin,
     installed_distributions,
     loaded_source,
@@ -4997,7 +4998,8 @@ def _literal_value(expression: ast.expr | None) -> object:
     if expression is None:
         return _NOT_A_LITERAL
     try:
-        return ast.literal_eval(expression)
+        with gc_guard.pause_gc():
+            return ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         return _NOT_A_LITERAL
 
@@ -5057,9 +5059,10 @@ def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
     # which iteration scans whole, can be far larger than its size after removals.
     members = tuple(value)
     try:
-        if not all(any(equals_literal(member, item) for member in members) for item in literal):
-            return False
-        return all(any(equals_literal(member, item) for item in literal) for member in members)
+        with gc_guard.pause_gc():
+            if not all(any(equals_literal(member, item) for member in members) for item in literal):
+                return False
+            return all(any(equals_literal(member, item) for item in literal) for member in members)
     except RecursionError:
         return False
 
@@ -5104,7 +5107,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
             resolved[name] = annotation
         elif isinstance(annotation, str):
             try:
-                result = eval(annotation, globalns)
+                with gc_guard.pause_gc():
+                    result = eval(annotation, globalns)
             except Exception:
                 continue
             if isinstance(result, str):
@@ -5144,7 +5148,8 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
                     globalns = getattr(unwrap(func), "__globals__", {})
                 else:
                     globalns = None
-                hints = typing.get_type_hints(func, globalns=globalns)
+                with gc_guard.pause_gc():
+                    hints = typing.get_type_hints(func, globalns=globalns)
             except Exception:
                 hints = _resolve_annotations_individually(func)
         # Cache result if function is weakly referenceable
