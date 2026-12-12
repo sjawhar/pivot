@@ -33,7 +33,12 @@ For each stage function, Pivot:
    normalize (strip docstrings, rename `def` to `func`) → `ast.dump()` →
    `xxhash64`
 2. **Walks closure variables** — `inspect.getclosurevars()` finds globals
-   and nonlocals the function references
+   and nonlocals the function references. The globals of the code nested in
+   the function (a lambda, a generator expression, a nested function or class
+   body) are the names its instructions read as globals: an attribute such as
+   `split` in `w.split()` is not one, even where a module-level function or
+   stage is named `split`, and a global the nested code only assigns or
+   deletes is not read
 3. **Recurses transitively** — every user-code callable found in step 2
    gets the same treatment, and *its* dependencies are merged into the
    manifest. A user class the stage reaches has its callable members walked:
@@ -203,7 +208,7 @@ and a thread native code starts outside `_thread`:
   dynamically. Upgrading from 0.10.4, a stage that reaches a library installed
   from git, a local directory or a local wheel or sdist gains that library's
   `dist:` key, so it reruns once as Code changed, and a stage that reaches none
-  keeps its code manifest, with four exceptions, each of which reruns once as
+  keeps its code manifest, with five exceptions, each of which reruns once as
   Code changed: a stage in a virtual environment uv built with
   `UV_LINK_MODE=symlink`, where 0.10.4 took every library as user code; a
   stage that reaches a file linked into `site-packages` that no editable
@@ -212,11 +217,16 @@ and a thread native code starts outside `_thread`:
   package's name (`company.local.f()`), whose module Pivot now walks, so a
   value in it that no fingerprint records refuses the stage, as it does in a
   top-level module (`core.unsafe_fingerprinting` turns that into a warning);
-  and a stage whose recorded class identity or sourceless hash included an
+  a stage whose recorded class identity or sourceless hash included an
   exact empty `__annotations__` dict, or an exact `__slotnames__` list of exact
   strings matching the list Pivot computes from `__slots__` without user or
-  metaclass code. Those entries no longer count.
-  The fingerprint caches' schema goes from 43 to 48, so Pivot computes each
+  metaclass code, entries that no longer count; and a stage whose nested code
+  (a lambda, a generator expression, a nested function or class body) reads an
+  attribute named like a module-level value, or only assigns or deletes a
+  global, which loses that value's false entry (a stage that Pivot refused for
+  that value now runs). A global that nested code reads is still recorded, so
+  a change to its value still reruns the stage.
+  The fingerprint caches' schema goes from 43 to 49, so Pivot computes each
   stage's manifest once more, which reruns nothing by itself. Upgrading
   from 0.5.6 or earlier, every stage with outputs reruns
   once as Code changed, because each output's tag (`out:<key>:tag`) joined the
