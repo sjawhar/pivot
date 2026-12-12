@@ -1260,20 +1260,25 @@ def _hashed_directory(
     """The listing bytes and members of directory ``record``: the caller's, else the committed
     listing, checked against ``record``, for a directory this run did not list (a run-cache hit
     or an output already on disk), read in this order: ``source``, the file beside the stage's
-    current lock, when it is not ``target`` and its bytes hash to ``record`` (bytes that also
-    differ from the cache's object at that hash are an XXH64 collision, refused before anything
-    is written, ``listing.read_bytes_if_matching``; a file that cannot be read, and any other
-    bytes, belong to the lock this write supersedes and draw no warning); then ``target``, the
-    file ``StageLock.write`` writes, or the cache's object (``listing.read_bytes``). A refusal
-    of a hash, count or size names ``recorded_by``, who records ``record``."""
+    current lock, when it is not ``target``, then ``target``, the file ``StageLock.write``
+    writes, each when its bytes hash to ``record`` (bytes that also differ from the cache's
+    object at that hash are an XXH64 collision, refused before anything is written,
+    ``listing.read_bytes_if_matching``); then the cache's object. A file that cannot be read,
+    and any other bytes, belong to the lock this write supersedes and draw no warning; only when
+    the cache lacks the object too is ``target`` refused as every listing read refuses it
+    (``listing.read_bytes``). A refusal of a hash, count or size names ``recorded_by``, who
+    records ``record``."""
     if record["hash"] in hashed_dirs:
         hashed = hashed_dirs[record["hash"]]
         return hashed["data"], hashed["listing"]
-    if source != target:
-        data = listing.read_bytes_if_matching(source, record, cache_dir, recorded_by=recorded_by)
+    for path in (source, target) if source != target else (target,):
+        data = listing.read_bytes_if_matching(path, record, cache_dir, recorded_by=recorded_by)
         if data is not None:
-            return data, listing.parse(data, record, source, recorded_by=recorded_by)
-    data = listing.read_bytes(target, record, cache_dir, recorded_by=recorded_by)
+            return data, listing.parse(data, record, path, recorded_by=recorded_by)
+    try:
+        data = listing.read_bytes(None, record, cache_dir, recorded_by=recorded_by)
+    except exceptions.ListingMissingError:
+        data = listing.read_bytes(target, record, cache_dir, recorded_by=recorded_by)
     return data, listing.parse(data, record, target, recorded_by=recorded_by)
 
 
