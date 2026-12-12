@@ -71,6 +71,10 @@ DOC_KEYS = frozenset({
     "level", "variant", "tag", "hook_perf_ns", "hook_process_cpu_s", "exit_perf_ns", "rusage_self",
     "rusage_children", "installed", "open_calls", "snapshots", "future_done", "fields", "records",
 })
+ROW_FIELDS = frozenset({
+    "id", "end", "kind", "fn", "phase", "label", "stage", "tid", "parent", "ctx_parent",
+    "cpu_incl_ns", "cpu_excl_ns", "wall_ns", "step_wall_ns", "t0_ns", "steps", "outcome", "status",
+})
 SNAP_KEYS = frozenset({"at", "perf_ns", "process_cpu_s", "threads", "exited", "self_ns"})
 SCAN_DEFS = ("non-full passes", "all passes", "all passes + nested state")
 PRIMARY = ("ratio of sums", "all", "coarse", "kept", "decide + settle-task", "non-full passes")
@@ -107,8 +111,8 @@ PREDICTIONS: dict[str, dict[str, dict[str, Any]]] = {
     },
 }
 FAN_FIELDS = (
-    "t_submit_ms", "admission_ms", "prep_wall_ms", "decision_wall_ms", "path_ms",
-    "pool_start_wall_ms", "execution_ms", "tail_ms", "decision_tail_ms", "collected_ms", "span_ms",
+    "t_submit_ms", "admission_ms", "prep_wall_ms", "decision_wall_ms", "lock_wait_ms", "own_work_ms",
+    "path_ms", "pool_start_wall_ms", "execution_ms", "tail_ms", "completion_tail_ms", "collected_ms", "span_ms",
 )
 
 
@@ -134,12 +138,49 @@ def load_targets(hook_path: pathlib.Path) -> dict[str, set[str]]:
     return expected
 
 
+def is_number(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def is_count(value: Any) -> bool:
+    return type(value) is int and value >= 0 and is_number(value)
+
+
+def valid_step(row: Any) -> bool:
+    if not isinstance(row, dict) or not STEP_KEYS <= row.keys():
+        return False
+    if not all(isinstance(row[key], str) for key in ("project", "kind")):
+        return False
+    if row["variant"] not in ("base", "head") or row["level"] not in ("plain", "coarse", "fine"):
+        return False
+    if not is_count(row["position"]) or row["position"] not in (0, 1) or not is_count(row["rep"]):
+        return False
+    if type(row["exit_code"]) is not int or not is_count(row["leftover_procs"]):
+        return False
+    if not all(is_number(row[key]) and row[key] >= 0 for key in ("cpu_s", "wall_s")):
+        return False
+    if not all(row[key] is None or is_count(row[key]) for key in ("ran", "cached")):
+        return False
+    if not isinstance(row["records"], list) or not all(
+        isinstance(name, str) and name and "\0" not in name for name in row["records"]
+    ):
+        return False
+    directory = row["record_dir"]
+    if directory is not None and not (isinstance(directory, str) and directory and "\0" not in directory):
+        return False
+    return directory is not None if row["level"] != "plain" else not row["records"]
+
+
 def read_steps(path: pathlib.Path) -> tuple[list[dict[str, Any]], int]:
-    """The rows of steps.jsonl that parse and carry every key the analysis reads, and how many
-    lines did not (a truncated last line, a row of another schema, an unreadable file)."""
+    """The usable rows of steps.jsonl, and the number of malformed or unreadable lines."""
     try:
         lines = path.read_text().splitlines() if path.exists() else []
-    except OSError:
+    except (OSError, UnicodeError):
         return [], 1
     steps: list[dict[str, Any]] = []
     malformed = 0
@@ -148,36 +189,145 @@ def read_steps(path: pathlib.Path) -> tuple[list[dict[str, Any]], int]:
             continue
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             malformed += 1
             continue
-        if not isinstance(row, dict) or not STEP_KEYS <= row.keys():
+        if not valid_step(row):
             malformed += 1
             continue
         steps.append(row)
     return steps, malformed
 
 
+def valid_row(row: dict[str, Any]) -> bool:
+    if not all(is_count(row[key]) for key in (
+        "id", "end", "tid", "cpu_incl_ns", "wall_ns", "step_wall_ns", "t0_ns", "steps",
+    )):
+        return False
+    if type(row["cpu_excl_ns"]) is not int or not is_number(row["cpu_excl_ns"]):
+        return False
+    if row["end"] <= row["id"] or not all(
+        row[key] is None or (is_count(row[key]) and row[key] < row["id"])
+        for key in ("parent", "ctx_parent")
+    ):
+        return False
+    if row["kind"] not in ("sync", "async", "gen", "hop"):
+        return False
+    if not all(isinstance(row[key], str) and row[key] for key in ("fn", "status")):
+        return False
+    if not all(row[key] is None or isinstance(row[key], str) for key in ("phase", "label", "stage")):
+        return False
+    outcome = row["outcome"]
+    if outcome is not None and type(outcome) not in (str, bool, int):
+        return False
+    if type(outcome) is int and not is_number(outcome):
+        return False
+    if row["fn"] in ("settle_stage", "Engine._try_skip_in_coordinator", "WorkerPool.submit"):
+        if not isinstance(row["stage"], str):
+            return False
+    return row["fn"] != "settle_stage" or row["status"] != "ok" or isinstance(outcome, str)
+
+
+def valid_snapshot(snapshot: Any) -> bool:
+    if not isinstance(snapshot, dict) or not SNAP_KEYS <= snapshot.keys():
+        return False
+    if snapshot["at"] not in ("run-start", "run-end", "exit") or not is_count(snapshot["perf_ns"]):
+        return False
+    if not is_number(snapshot["process_cpu_s"]) or snapshot["process_cpu_s"] < 0:
+        return False
+    for key in ("threads", "exited"):
+        if not isinstance(snapshot[key], list):
+            return False
+        for thread in snapshot[key]:
+            if not isinstance(thread, dict) or not {"name", "ident", "native_id", "cpu_ns"} <= thread.keys():
+                return False
+            if not isinstance(thread["name"], str):
+                return False
+            if any(thread[field] is not None and not is_count(thread[field]) for field in ("ident", "native_id", "cpu_ns")):
+                return False
+            if key == "exited" or thread["cpu_ns"] is not None:
+                if not all(is_count(thread[field]) for field in ("ident", "native_id", "cpu_ns")):
+                    return False
+            if key == "exited" and not is_count(thread.get("perf_ns")):
+                return False
+    if not isinstance(snapshot["self_ns"], dict):
+        return False
+    for tid, ns in snapshot["self_ns"].items():
+        if str(int(tid)) != tid or int(tid) < 0 or not is_count(ns):
+            return False
+    return True
+
+
 def read_record(path: pathlib.Path) -> dict[str, Any] | None:
-    """One collector record with every field the analysis reads, or None."""
+    """One collector record safe for both analyses to consume, or None."""
     try:
         document = json.loads(path.read_text())
-        if not DOC_KEYS <= document.keys() or not all(SNAP_KEYS <= s.keys() for s in document["snapshots"]):
+        if not isinstance(document, dict) or not DOC_KEYS <= document.keys():
             return None
+        if document["variant"] not in ("base", "head") or document["level"] not in ("coarse", "fine"):
+            return None
+        if not isinstance(document["tag"], str):
+            return None
+        if not all(is_count(document[key]) for key in ("hook_perf_ns", "exit_perf_ns")):
+            return None
+        if not is_number(document["hook_process_cpu_s"]) or document["hook_process_cpu_s"] < 0:
+            return None
+        for key in ("rusage_self", "rusage_children"):
+            usage = document[key]
+            if not isinstance(usage, dict) or not {"utime", "stime"} <= usage.keys():
+                return None
+            if not all(is_number(usage[field]) and usage[field] >= 0 for field in ("utime", "stime")):
+                return None
+        if not isinstance(document["installed"], list) or not all(
+            isinstance(name, str) for name in document["installed"]
+        ):
+            return None
+        if not isinstance(document["open_calls"], list):
+            return None
+        for call in document["open_calls"]:
+            if not isinstance(call, list) or len(call) != 3:
+                return None
+            if not is_count(call[0]) or not isinstance(call[1], str) or not is_count(call[2]):
+                return None
+        if not isinstance(document["snapshots"], list) or not all(
+            valid_snapshot(snapshot) for snapshot in document["snapshots"]
+        ):
+            return None
+        if not isinstance(document["future_done"], list):
+            return None
+        for future in document["future_done"]:
+            if not isinstance(future, dict) or not {"submit_id", "perf_ns"} <= future.keys():
+                return None
+            if not all(is_count(future[key]) for key in ("submit_id", "perf_ns")):
+                return None
         fields = document["fields"]
-        document["rows"] = [dict(zip(fields, row, strict=True)) for row in document["records"]]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        if not isinstance(fields, list) or not all(isinstance(field, str) for field in fields):
+            return None
+        if len(fields) != len(ROW_FIELDS) or set(fields) != ROW_FIELDS:
+            return None
+        if not isinstance(document["records"], list) or not all(
+            isinstance(row, list) for row in document["records"]
+        ):
+            return None
+        rows = [dict(zip(fields, row, strict=True)) for row in document["records"]]
+        if not all(valid_row(row) for row in rows) or len({row["id"] for row in rows}) != len(rows):
+            return None
+        document["rows"] = rows
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return None
     return document
 
 
 def read_leak(path: pathlib.Path) -> dict[str, float] | None:
-    """A variant's measured collector residual per wrapped call, in µs (a negative reading, which
-    is noise, bounds as zero), or None when its validate file does not give it."""
+    """A variant's upper residual allowances in µs; negative control noise bounds as zero."""
     try:
         values = json.loads(path.read_text())["leak_us"]
-        return {kind: max(0.0, float(values[kind])) for kind in ("sync", "async", "gen_item")}
-    except (OSError, ValueError, KeyError, TypeError):
+        if not isinstance(values, dict) or not all(
+            is_number(values.get(kind)) for kind in ("sync", "async", "async_step", "hop", "gen_item")
+        ):
+            return None
+        return {kind: max(0.0, float(values[kind])) for kind in ("sync", "async", "async_step", "hop", "gen_item")}
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return None
 
 
@@ -255,6 +405,10 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
     state_in_scan = 0
     task_off_cpu = 0
     calls = {"sync": 0, "hop": 0, "async": 0, "async_extra_steps": 0, "gen_items": 0}
+    leak_ms = None if leak is None else {
+        "window": 0.0,
+        "by_bucket": dict.fromkeys(("scan_open", "scan_all", "state_in_scan", "prep", "decide", "settle-task"), 0.0),
+    }
     for row in in_window:
         where = "loop" if row["tid"] == loop_tid else "worker"
         phase = row["phase"] or "unlabelled"
@@ -282,15 +436,30 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
             calls["hop"] += 1
         else:
             calls["sync"] += 1
-    # The residual a wrapped call leaves in its caller, per diag6_validate.py's control 17. A hop
-    # has a coroutine wrapper and a synchronous one; each coroutine step after the first leaves
-    # at most one synchronous call's residual.
-    leak_bound = None if leak is None else (
-        (calls["sync"] + calls["async_extra_steps"]) * leak["sync"]
-        + calls["async"] * leak["async"]
-        + calls["hop"] * (leak["sync"] + leak["async"])
-        + calls["gen_items"] * leak["gen_item"]
-    ) / 1000
+        if leak is not None:
+            if row["kind"] == "async":
+                allowance = leak["async"] + max(0, row["steps"] - 1) * leak["async_step"]
+            elif row["kind"] == "gen":
+                allowance = row["steps"] * leak["gen_item"]
+            else:
+                allowance = leak[row["kind"]]
+            allowance /= 1000
+            leak_ms["window"] += allowance
+            landing_id = row["parent"]
+            if landing_id is None and row["kind"] == "hop":
+                landing_id = row["ctx_parent"]
+            landing = by_id.get(landing_id)
+            if landing is not None:
+                buckets = leak_ms["by_bucket"]
+                landing_phase = landing["phase"]
+                if landing_phase == "scan":
+                    buckets["scan_all"] += allowance
+                    if scan_entry(landing, by_id) == "open":
+                        buckets["scan_open"] += allowance
+                elif landing_phase == "state" and by_id.get(landing["parent"], {}).get("phase") == "scan":
+                    buckets["state_in_scan"] += allowance
+                elif landing_phase in ("prep", "decide", "settle-task"):
+                    buckets[landing_phase] += allowance
     totals = {p: (cpu["loop"].get(p, 0) + cpu["worker"].get(p, 0)) / MS for p in set(cpu["loop"]) | set(cpu["worker"])}
     by_at = {s["at"]: s for s in snaps}
     self_usage = document["rusage_self"]
@@ -314,7 +483,8 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
         "attributed_ms": {k: v / MS for k, v in attributed.items()},
         "unattributed_ms": {k: (window_threads[k] - attributed[k] - window_self[k]) / MS for k in attributed},
         "calls": calls,
-        "leak_bound_ms": leak_bound,
+        "leak_ms": leak_ms,
+        "leak_bound_ms": None if leak_ms is None else leak_ms["window"],
         "process_window_ms": process_window * 1000,
         "process_ms": (self_usage["utime"] + self_usage["stime"]) * 1000,
         "pre_run_ms": None if pre_run is None else pre_run * 1000,
@@ -327,8 +497,8 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
 
 
 def timeline(document: dict[str, Any], rows: list[dict], windows: list, in_window: list[dict], loop_tid: int | None) -> dict[str, Any] | None:
-    """The path of the one stage that runs (fan-100 edit), in ms of this process's clock. None
-    when the command submitted no stage or more than one; ``missing`` names each absent anchor."""
+    """The elapsed path of the one submitted stage, in ms of this process's clock. ``missing``
+    names absent or duplicate anchors; no single submit or run window gives None."""
     submits = [r for r in rows if r["fn"] == "WorkerPool.submit"]
     if len(submits) != 1 or not windows:
         return None
@@ -340,8 +510,11 @@ def timeline(document: dict[str, Any], rows: list[dict], windows: list, in_windo
     preps = [r for r in rows if r["fn"] in ("prepare_worker_info", "add_sent_submodules") and r["stage"] == stage]
     deciders = [r for r in rows if r["fn"] in ("settle_stage", "Engine._try_skip_in_coordinator") and r["stage"] == stage]
     done = [d for d in document["future_done"] if d["submit_id"] == submits[0]["id"]]
-    # Every completed stage, cached or run, emits stage_completed from _handle_stage_completion in
-    # both variants; _emit_terminal_stage serves only cancelled, failed and template stages.
+    decision_stages = {
+        r["stage"] for r in rows if r["fn"] in ("settle_stage", "Engine._try_skip_in_coordinator")
+    }
+    completions = collections.Counter(r["stage"] for r in rows if r["label"] == "emit:stage_completed")
+    completed = [r for r in rows if r["label"] == "emit:stage_completed" and r["stage"] == stage]
     others_completed = [
         r["t0_ns"] + r["wall_ns"] for r in rows
         if r["label"] == "emit:stage_completed" and r["stage"] not in (None, stage)
@@ -349,15 +522,25 @@ def timeline(document: dict[str, Any], rows: list[dict], windows: list, in_windo
     missing = [
         name for name, found in (
             ("admission", admitted), ("preparation", preps), ("decision", deciders),
-            ("future end", done), ("other stages' completion events", others_completed),
+            ("other stages' completion events", others_completed),
         ) if not found
     ]
+    if len(done) != 1:
+        missing.append(f"future end for submit {submits[0]['id']}: expected 1, found {len(done)}")
+    for decided_stage in sorted(decision_stages | {stage}):
+        count = completions[decided_stage]
+        if count != 1:
+            missing.append(f"stage_completed for {decided_stage}: expected 1, found {count}")
+    for extra_stage in sorted(set(completions) - decision_stages, key=str):
+        missing.append(f"stage_completed without a decision for {extra_stage}")
     if missing:
         return {"stage": stage, "incomplete": True, "missing": missing}
     done_t = done[0]["perf_ns"]
-    completed = [r for r in rows if r["label"] == "emit:stage_completed" and r["stage"] == stage]
     prep_wall = sum(r["wall_ns"] for r in preps)
     decision_wall = sum(r["wall_ns"] for r in deciders)
+    lock_wait = sum(
+        r["wall_ns"] for r in rows if r["fn"] == "LocalFlockLockService.acquire_many" and r["stage"] == stage
+    )
     pool_start = sum(r["wall_ns"] for r in rows if r["fn"] == "Engine._ensure_worker_pool" and r["t0_ns"] < submit_t)
     # Only calls that ended before the submit: a call that spans it (the run's own coroutine, a
     # settle task) cannot be clipped, since the collector keeps no step times.
@@ -373,12 +556,14 @@ def timeline(document: dict[str, Any], rows: list[dict], windows: list, in_windo
         "admission_ms": (admitted[0]["t0_ns"] - run_start) / MS,
         "prep_wall_ms": prep_wall / MS,
         "decision_wall_ms": decision_wall / MS,
+        "lock_wait_ms": lock_wait / MS,
+        "own_work_ms": (prep_wall + decision_wall - lock_wait) / MS,
         "path_ms": (admitted[0]["t0_ns"] - run_start + prep_wall + decision_wall) / MS,
         "pool_start_wall_ms": pool_start / MS,
         "execution_ms": (done_t - submit_t) / MS,
         "tail_ms": (run_end - done_t) / MS,
-        "decision_tail_ms": max(0, max(others_completed) - done_t) / MS,
-        "collected_ms": ((completed[0]["t0_ns"] - done_t) / MS) if completed else None,
+        "completion_tail_ms": max(0, max(others_completed) - done_t) / MS,
+        "collected_ms": (completed[0]["t0_ns"] - done_t) / MS,
         "span_ms": (document["exit_perf_ns"] - document["hook_perf_ns"]) / MS,
         "loop_cpu_of_calls_ended_before_submit_ms": ended_before,
     }
@@ -393,6 +578,9 @@ def outcomes(document: dict[str, Any]) -> dict[str, Any]:
         "submits": sorted(r["stage"] for r in pick("WorkerPool.submit")),
         "prepare": len(pick("prepare_worker_info")),
         "completed_stages": len({r["stage"] for r in rows if r["label"] == "emit:stage_completed"}),
+        "completed_stage_names": sorted(
+            (r["stage"] for r in rows if r["label"] == "emit:stage_completed"), key=str,
+        ),
         "non_ok": sorted({(r["fn"], r["status"]) for r in rows if r["status"] != "ok"}),
         "functions": sorted({r["fn"] for r in rows}),
     }
@@ -455,6 +643,14 @@ def oracle(project: str, variant: str, found: dict[str, Any]) -> list[str]:
     stages = [s for s, _ in (settle if variant == "head" else checks)]
     if len(set(stages)) != len(stages) or len(stages) != 100:
         problems.append(f"{len(stages)} decisions over {len(set(stages))} stages")
+    completed = found["completed_stage_names"]
+    if len(completed) != 100 or completed != sorted(stages):
+        problems.append(
+            f"stage_completed events {len(completed)} over {len(set(completed))} stages; "
+            f"missing {sorted(set(stages) - set(completed))}; "
+            f"extra {sorted(set(completed) - set(stages), key=str)}; "
+            f"duplicates {sorted((s for s, n in collections.Counter(completed).items() if n > 1), key=str)}"
+        )
     if project == "diamond-100":
         if variant == "head" and any(o != "skip:free" for _, o in settle):
             problems.append(f"head settle outcomes {sorted({o for _, o in settle})}")
@@ -515,10 +711,9 @@ def summary(values: list[float], stat=statistics.median) -> dict[str, Any]:  # n
 
 
 def share(pairs: list[tuple[float, float]], statistic: str) -> dict[str, Any]:
-    """The share of the paired difference of a reference (the window CPU, or the in-process span)
-    that one bucket's paired difference makes, with the reference's own estimate."""
+    """A paired segment's share of its reference difference, with joint bootstrap uncertainty."""
     if not pairs:
-        return {"n": 0}
+        return {"n": 0, "se_delta": None, "detectable_distance_80": None}
 
     def ratio(sample: list[tuple[float, ...]]) -> float | None:
         if statistic == "ratio of sums":
@@ -540,9 +735,17 @@ def share(pairs: list[tuple[float, float]], statistic: str) -> dict[str, Any]:
         undefined = 0 if estimate is not None else BOOT
         w_lo = w_hi = window(pairs)
     half = (hi - lo) / 2 if math.isfinite(lo) and math.isfinite(hi) else None
+    mean_den = statistics.fmean(pair[1] for pair in pairs)
+    se_delta = None
+    if statistic == "ratio of sums" and len(pairs) > 1 and mean_den != 0 and estimate is not None:
+        se_delta = math.sqrt(
+            sum((num - estimate * den) ** 2 for num, den in pairs) / (len(pairs) * (len(pairs) - 1))
+        ) / mean_den
     return {
         "n": len(pairs), "estimate": estimate, "ci90": [lo, hi], "half_width": half,
         "undefined_draws": undefined, "window_estimate": window(pairs), "window_ci90": [w_lo, w_hi],
+        "se_delta": se_delta,
+        "detectable_distance_80": None if se_delta is None else 2.487 * se_delta,
     }
 
 
@@ -561,35 +764,41 @@ def bucket_rule(result: dict[str, Any]) -> str:
     return "inconclusive"
 
 
-def rule(scan: dict[str, Any], pd: dict[str, Any]) -> str:
-    """The registered decision rule on one branch: limit unless the window's paired CPU excess
-    has a 90% interval above zero; then each bucket's share on its own. Two buckets that both
-    account (signed shares, so other work offsets them) give no single target: a limit."""
+def rule_parts(scan: dict[str, Any], pd: dict[str, Any]) -> dict[str, Any]:
+    """A failed window gate leaves the bucket events unresolved; two accounting buckets give no
+    single target even though signed shares permit both to account."""
+    parts = {"limit": None, "scan": None, "pd": None, "text": "no data"}
     if scan.get("n", 0) == 0:
-        return "no data"
+        return parts
     w_lo = scan["window_ci90"][0]
     if not math.isfinite(w_lo):
-        return "no data"
+        return parts
     if not w_lo > 0:
-        return "limit: no head run-window CPU excess"
+        return {**parts, "limit": True, "text": "limit: no head run-window CPU excess"}
     s, p = bucket_rule(scan), bucket_rule(pd)
     if s == "accounts" and p == "accounts":
-        return "limit: scan and preparation-plus-decision both account"
-    return f"scan {s}; preparation and decision {p}"
+        return {
+            "limit": True, "scan": s, "pd": p,
+            "text": "limit: scan and preparation-plus-decision both account",
+        }
+    return {"limit": False, "scan": s, "pd": p, "text": f"scan {s}; preparation and decision {p}"}
 
 
-def wall_rule(result: dict[str, Any]) -> str:
-    """The fan-100 wall rule on one branch: limit unless the in-process span's paired excess has
-    a 90% interval above zero; then the segment's share of it, as a bucket."""
+def rule(scan: dict[str, Any], pd: dict[str, Any]) -> str:
+    return rule_parts(scan, pd)["text"]
+
+
+def wall_rule(result: dict[str, Any], reference: str = "in-process span") -> str:
+    """The elapsed-share rule needs a positive reference excess before classifying a segment."""
     if result.get("n", 0) == 0:
         return "no data"
     w_lo = result["window_ci90"][0]
     if not math.isfinite(w_lo):
         return "no data"
     if not w_lo > 0:
-        return "limit: no head in-process span excess"
+        return f"limit: no head {reference} excess"
     outcome = bucket_rule(result)
-    return {"accounts": "delays", "falsified": "does not delay"}.get(outcome, outcome)
+    return {"falsified": "under a quarter"}.get(outcome, outcome)
 
 
 def interval_score(interval: tuple[float, float], observed: float | None, level: float) -> float | None:
@@ -617,20 +826,33 @@ def score_predictions(primary: dict[str, Any], all_passes: dict[str, Any], fan: 
             "median d_span ms": fan.get("span_ms", {}).get("estimate"),
             "median d_path ms": fan.get("path_ms", {}).get("estimate"),
         }
-        rule_text = row["rule"]
-        limit = rule_text.startswith("limit")
+        parts = row["rule_parts"]
+        limit = parts["limit"]
+        resolved = ("accounts", "falsified", "inconclusive")
+
+        def scan_event(outcome: str) -> bool | None:
+            if limit is None or (not limit and parts["scan"] not in resolved):
+                return None
+            return False if limit else parts["scan"] == outcome
+
+        def wall_event(name: str) -> bool | None:
+            outcome = fan.get(name, "no data")
+            return None if outcome.startswith("no data") else outcome == "accounts"
+
         happened = {
             "limit": limit,
-            "scan accounts": "scan accounts" in rule_text,
-            "scan falsified": "scan falsified" in rule_text,
-            "scan inconclusive": "scan inconclusive" in rule_text,
-            "prep + decision accounts, given no limit": None if limit else "preparation and decision accounts" in rule_text,
+            "scan accounts": scan_event("accounts"),
+            "scan falsified": scan_event("falsified"),
+            "scan inconclusive": scan_event("inconclusive"),
+            "prep + decision accounts, given no limit": (
+                parts["pd"] == "accounts" if limit is False and parts["pd"] in resolved else None
+            ),
             "CPU rule: limit": limit,
-            "CPU rule: scan accounts": "scan accounts" in rule_text,
-            "wall: delays submission": fan.get("rule_submission") == "delays",
-            "wall: delays completion": fan.get("rule_completion") == "delays",
+            "CPU rule: scan accounts": scan_event("accounts"),
+            "wall: delays submission": wall_event("rule_path"),
+            "wall: delays completion": wall_event("rule_completion_tail"),
         }
-        if rule_text == "no data":
+        if limit is None:
             happened = dict.fromkeys(happened)
         scores[project] = {
             "intervals": {
@@ -763,12 +985,74 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         s = paired(project, level, lambda e: scan_of(e, scan_def), keep)
         p = paired(project, level, lambda e: pd_of(e, decision == "decide only"), keep)
         by_rep_w = {rep: vb - va for rep, va, vb in w}
-        scan = share([(vb - va, by_rep_w[rep]) for rep, va, vb in s if rep in by_rep_w], statistic)
-        pd = share([(vb - va, by_rep_w[rep]) for rep, va, vb in p if rep in by_rep_w], statistic)
+        scan_pairs = [(rep, vb - va, by_rep_w[rep]) for rep, va, vb in s if rep in by_rep_w]
+        pd_pairs = [(rep, vb - va, by_rep_w[rep]) for rep, va, vb in p if rep in by_rep_w]
+        scan = share([(num, den) for _, num, den in scan_pairs], statistic)
+        pd = share([(num, den) for _, num, den in pd_pairs], statistic)
+
+        def bound_of(entry: dict[str, Any], bucket: str) -> float | None:
+            leak = entry["ledger"]["leak_ms"]
+            if leak is None:
+                return None
+            if bucket == "window":
+                return leak["window"]
+            buckets = leak["by_bucket"]
+            if bucket == "scan":
+                if scan_def == "non-full passes":
+                    return buckets["scan_open"]
+                return buckets["scan_all"] + (
+                    buckets["state_in_scan"] if scan_def == "all passes + nested state" else 0.0
+                )
+            return buckets["prep"] + buckets["decide"] + (
+                buckets["settle-task"] if decision != "decide only" else 0.0
+            )
+
+        # Subtracting independent command allowances would cancel contamination that need not
+        # be shared: true head-minus-base shifts by anything from -B_head to +B_base.
+        bounds = None if any(leaks.get(v) is None for v in ("base", "head")) else {
+            bucket: {
+                rep: (-vb, va)
+                for rep, va, vb in paired(project, level, lambda e: bound_of(e, bucket), keep)
+            }
+            for bucket in ("scan", "pd", "window")
+        }
+
+        def widened(observed: dict[str, Any], pairs: list[tuple[int, float, float]], bucket: str) -> dict[str, Any] | None:
+            if bounds is None:
+                return None
+            if not pairs:
+                return dict(observed)
+            corners = [
+                share([
+                    (num + bounds[bucket][rep][ni], den + bounds["window"][rep][di])
+                    for rep, num, den in pairs
+                ], statistic)
+                for ni, di in itertools.product((0, 1), repeat=2)
+            ]
+            lo = min(c["ci90"][0] for c in corners)
+            hi = max(c["ci90"][1] for c in corners)
+            return {
+                **observed, "ci90": [lo, hi],
+                "half_width": (hi - lo) / 2 if math.isfinite(lo) and math.isfinite(hi) else None,
+                "window_ci90": [
+                    min(c["window_ci90"][0] for c in corners),
+                    max(c["window_ci90"][1] for c in corners),
+                ],
+                "undefined_draws": max(c["undefined_draws"] for c in corners),
+            }
+
+        scan_widened = widened(scan, scan_pairs, "scan")
+        pd_widened = widened(pd, pd_pairs, "pd")
+        parts = rule_parts(scan, pd)
         return {
             "scan_share": scan, "prep_decision_share": pd,
+            "scan_share_widened": scan_widened, "prep_decision_share_widened": pd_widened,
             "d_scan_ms": summary(diffs(s)), "d_prep_decision_ms": summary(diffs(p)), "d_window_ms": summary(diffs(w)),
-            "rule": rule(scan, pd),
+            "rule": parts["text"], "rule_parts": parts,
+            "rule_widened": (
+                "no data: collector residual unknown" if scan_widened is None or pd_widened is None
+                else rule(scan_widened, pd_widened)
+            ),
         }
 
     branches = []
@@ -809,18 +1093,15 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     for project, row in primary.items():
         coarse = [b for b in branches if b["project"] == project and b["level"] == "coarse"]
         same = sum(b["rule"] == row["rule"] for b in coarse)
-        leak_diff = summary(diffs(paired(project, "coarse", lambda e: e["ledger"]["leak_bound_ms"])))
-        window = row["scan_share"].get("window_estimate")
-        leak_ok = row["rule"].startswith("limit") or (
-            leak_diff.get("n", 0) > 0 and window is not None and window > 0 and abs(leak_diff["estimate"]) < 0.25 * window
-        )
+        same_widened = sum(b["rule_widened"] == row["rule"] for b in coarse)
         k = censored[project]["excluded or missing"]
+        robust = same == len(coarse) and same_widened == len(coarse) and k == 0
         robustness[project] = {
             "coarse branches": len(coarse), "same rule as primary": same,
+            "same widened rule as primary": same_widened,
             "censored coarse pairs": k,
-            "leak bound paired median ms": leak_diff.get("estimate"),
-            "leak bound under a quarter of the window excess": leak_ok,
-            "robust": same == len(coarse) and k == 0 and leak_ok,
+            "robust": robust,
+            "claim_valid": robust and not failed_checks,
         }
     result["robustness"] = robustness
 
@@ -871,29 +1152,34 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         for p in ended_phases
     }
 
-    def fan_share(field: str, statistic: str, keep) -> dict[str, Any]:  # noqa: ANN001
-        span = {rep: vb - va for rep, va, vb in paired("fan-100", "coarse", tl("span_ms"), keep)}
+    def fan_share(field: str, reference: str, statistic: str, keep) -> dict[str, Any]:  # noqa: ANN001
+        denominator = {rep: vb - va for rep, va, vb in paired("fan-100", "coarse", tl(reference), keep)}
         segment = paired("fan-100", "coarse", tl(field), keep)
-        return share([(vb - va, span[rep]) for rep, va, vb in segment if rep in span], statistic)
+        return share([(vb - va, denominator[rep]) for rep, va, vb in segment if rep in denominator], statistic)
 
     fan_branches = []
     for statistic, reps in itertools.product(("ratio of sums", "ratio of medians"), ("all", "without the first pair")):
         keep = (lambda rep: True) if reps == "all" else (lambda rep: rep not in (0, 1))
-        submission = fan_share("path_ms", statistic, keep)
-        completion = fan_share("decision_tail_ms", statistic, keep)
+        path = fan_share("path_ms", "span_ms", statistic, keep)
+        own_work = fan_share("own_work_ms", "path_ms", statistic, keep)
+        completion_tail = fan_share("completion_tail_ms", "span_ms", statistic, keep)
         fan_branches.append({
             "statistic": statistic, "reps": reps,
-            "submission_share": submission, "completion_share": completion,
-            "rule_submission": wall_rule(submission), "rule_completion": wall_rule(completion),
+            "path_share": path, "own_work_share": own_work, "completion_tail_share": completion_tail,
+            "rule_path": wall_rule(path),
+            "rule_own_work": wall_rule(own_work, "elapsed path"),
+            "rule_completion_tail": wall_rule(completion_tail),
         })
     fan["branches"] = fan_branches
-    fan["rule_submission"] = fan_branches[0]["rule_submission"]
-    fan["rule_completion"] = fan_branches[0]["rule_completion"]
+    fan_rule_names = ("path", "own_work", "completion_tail")
+    for name in fan_rule_names:
+        fan[f"rule_{name}"] = fan_branches[0][f"rule_{name}"]
     fan_censored = censored["fan-100"]["excluded or missing"]
     fan["robust"] = {
         name: fan_censored == 0 and all(b[f"rule_{name}"] == fan[f"rule_{name}"] for b in fan_branches)
-        for name in ("submission", "completion")
+        for name in fan_rule_names
     }
+    fan["claim_valid"] = {name: robust and not failed_checks for name, robust in fan["robust"].items()}
     result["fan_edit_timeline"] = fan
     result["prediction_scores"] = score_predictions(primary, all_passes, fan)
     result["plain_paired_ms"] = {
@@ -937,12 +1223,21 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     lines += [f"rows {len(steps)} of {result['planned_rows']} planned; malformed {malformed}; duplicate {len(duplicates)}; unplanned {len(unplanned)}",
               f"exclusions {len(exclusions)}"]
     for project, row in primary.items():
-        lines.append(f"PRIMARY {project}: {row['rule']} (robust {robustness[project]})")
+        lines.append(
+            f"PRIMARY {project}: {row['rule']}; rule_widened {row['rule_widened']}; "
+            f"robust {robustness[project]['robust']}; claim_valid {robustness[project]['claim_valid']}"
+        )
         lines.append(f"  scan share {row['scan_share']}")
         lines.append(f"  prep+decision share {row['prep_decision_share']}")
+        lines.append(f"  widened scan share {row['scan_share_widened']}")
+        lines.append(f"  widened prep+decision share {row['prep_decision_share_widened']}")
     for name, row in strata.items():
         lines.append(f"STRATUM {name}: {row['rule']}")
-    lines.append(f"FAN submission: {fan['rule_submission']}; completion: {fan['rule_completion']} (robust {fan['robust']})")
+    for name in fan_rule_names:
+        lines.append(
+            f"FAN elapsed share rule_{name}: {fan[f'rule_{name}']}; "
+            f"robust {fan['robust'][name]}; claim_valid {fan['claim_valid'][name]}"
+        )
     lines.append(f"fan edit timeline: {json.dumps({k: fan[k] for k in FAN_FIELDS}, default=str)}")
     result_path.with_suffix(".txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
@@ -985,7 +1280,7 @@ def instrumented(out: pathlib.Path, step: dict[str, Any], entry: dict[str, Any],
         if step["project"] == "fan-100":
             path = book["timeline"]
             if path is None or path["incomplete"]:
-                reasons.append(f"E8 path anchors missing {(path or {}).get('missing', 'no single submit')}")
+                reasons.append(f"E8 path anchors invalid {(path or {}).get('missing', 'no single submit or run window')}")
         entry["ledger"] = book
         entry["outcomes"] = found
         entry["fn_counts"] = collections.Counter(r["fn"] for r in document["rows"])
@@ -1027,48 +1322,51 @@ def analyse_control(out: pathlib.Path, result_path: pathlib.Path, hook_path: pat
             continue
         check(f"{tag} record identity", (document["variant"], document["level"], document["tag"]) == (step["variant"], step["level"], f"chain-10/{step['kind']}/{step['rep']}"),
               [document["variant"], document["level"], document["tag"]])
-        found = outcomes(document)
-        installed = set(document["installed"])
-        want = expected[f"{step['variant']}/{step['level']}"]
-        check(f"{tag} installed set", installed == want, sorted(want ^ installed))
-        rows = document["rows"]
-        check(f"{tag} every record ended", all(r["end"] > r["id"] for r in rows))
-        check(f"{tag} ids unique", len({r["id"] for r in rows}) == len(rows))
-        check(f"{tag} no open call", not document["open_calls"], document["open_calls"][:5])
-        check(f"{tag} key functions recorded", need[step["variant"]] <= set(found["functions"]), sorted(need[step["variant"]] - set(found["functions"])))
-        book = ledger(document, step, None)
-        check(f"{tag} one run window", book["windows"] >= 1 and book["window_marks"][0] == book["window_marks"][1], book["window_marks"])
-        check(f"{tag} thread clocks readable", book["unreadable_clocks"] == 0, book["unreadable_clocks"])
-        for where in ("loop", "worker"):
-            check(f"{tag} {where} ledger bound",
-                  book["attributed_ms"][where] + book["window_self_ms"][where] <= book["window_thread_ms"][where] * 1.05 + 1,
-                  [book["attributed_ms"][where], book["window_self_ms"][where], book["window_thread_ms"][where]])
-        check(f"{tag} scan CPU recorded", book["loop_phase_ms"].get("scan", 0) > 0, book["loop_phase_ms"])
-        check(f"{tag} scan entries labelled", "unlabelled" not in book["scan_by_entry_ms"], book["scan_by_entry_ms"])
-        check(f"{tag} a completion event for each stage", found["completed_stages"] == 10, found["completed_stages"])
-        if step["kind"] == "warm":
-            if step["variant"] == "head":
-                check(f"{tag} ten settles skip", [o for _, o in found["settle"]] == ["skip:free"] * 10, found["settle"])
-                check(f"{tag} ten prepares", found["prepare"] == 10, found["prepare"])
-            else:
-                check(f"{tag} ten skip checks skip", [o for _, o in found["skip_checks"]] == ["True"] * 10, found["skip_checks"])
-            check(f"{tag} no submit", not found["submits"], found["submits"])
-        if step["kind"] == "touch":
-            check(f"{tag} ten submits", len(found["submits"]) == 10, found["submits"])
-            check(f"{tag} ten futures done", len(document["future_done"]) == 10, len(document["future_done"]))
-            if step["variant"] == "head":
-                check(f"{tag} ten settles run", [o for _, o in found["settle"]] == ["run:held"] * 10, found["settle"])
-            else:
-                check(f"{tag} ten skip checks miss", [o for _, o in found["skip_checks"]] == ["False"] * 10, found["skip_checks"])
-            check(f"{tag} decision CPU on a worker thread",
-                  sum(v for k, v in book["worker_phase_ms"].items() if k in DECISION_PHASES) > 0, book["worker_phase_ms"])
-        if step["level"] == "fine":
-            counts = fine_counts(document)
-            check(f"{tag} readiness checks recorded", sum(counts["can_start"].values()) >= 10, counts["can_start"])
-            if step["variant"] == "head":
-                check(f"{tag} hashes recorded", sum(counts["hash_file_by_phase"].values()) > 0, counts["hash_file_by_phase"])
-                check(f"{tag} dependency hashes carry their role",
-                      any("/dependency/" in key for key in counts["hash_file_by_role"]), counts["hash_file_by_role"])
+        try:
+            found = outcomes(document)
+            installed = set(document["installed"])
+            want = expected[f"{step['variant']}/{step['level']}"]
+            check(f"{tag} installed set", installed == want, sorted(want ^ installed))
+            rows = document["rows"]
+            check(f"{tag} every record ended", all(r["end"] > r["id"] for r in rows))
+            check(f"{tag} ids unique", len({r["id"] for r in rows}) == len(rows))
+            check(f"{tag} no open call", not document["open_calls"], document["open_calls"][:5])
+            check(f"{tag} key functions recorded", need[step["variant"]] <= set(found["functions"]), sorted(need[step["variant"]] - set(found["functions"])))
+            book = ledger(document, step, None)
+            check(f"{tag} one run window", book["windows"] >= 1 and book["window_marks"][0] == book["window_marks"][1], book["window_marks"])
+            check(f"{tag} thread clocks readable", book["unreadable_clocks"] == 0, book["unreadable_clocks"])
+            for where in ("loop", "worker"):
+                check(f"{tag} {where} ledger bound",
+                      book["attributed_ms"][where] + book["window_self_ms"][where] <= book["window_thread_ms"][where] * 1.05 + 1,
+                      [book["attributed_ms"][where], book["window_self_ms"][where], book["window_thread_ms"][where]])
+            check(f"{tag} scan CPU recorded", book["loop_phase_ms"].get("scan", 0) > 0, book["loop_phase_ms"])
+            check(f"{tag} scan entries labelled", "unlabelled" not in book["scan_by_entry_ms"], book["scan_by_entry_ms"])
+            check(f"{tag} a completion event for each stage", found["completed_stages"] == 10, found["completed_stages"])
+            if step["kind"] == "warm":
+                if step["variant"] == "head":
+                    check(f"{tag} ten settles skip", [o for _, o in found["settle"]] == ["skip:free"] * 10, found["settle"])
+                    check(f"{tag} ten prepares", found["prepare"] == 10, found["prepare"])
+                else:
+                    check(f"{tag} ten skip checks skip", [o for _, o in found["skip_checks"]] == ["True"] * 10, found["skip_checks"])
+                check(f"{tag} no submit", not found["submits"], found["submits"])
+            if step["kind"] == "touch":
+                check(f"{tag} ten submits", len(found["submits"]) == 10, found["submits"])
+                check(f"{tag} ten futures done", len(document["future_done"]) == 10, len(document["future_done"]))
+                if step["variant"] == "head":
+                    check(f"{tag} ten settles run", [o for _, o in found["settle"]] == ["run:held"] * 10, found["settle"])
+                else:
+                    check(f"{tag} ten skip checks miss", [o for _, o in found["skip_checks"]] == ["False"] * 10, found["skip_checks"])
+                check(f"{tag} decision CPU on a worker thread",
+                      sum(v for k, v in book["worker_phase_ms"].items() if k in DECISION_PHASES) > 0, book["worker_phase_ms"])
+            if step["level"] == "fine":
+                counts = fine_counts(document)
+                check(f"{tag} readiness checks recorded", sum(counts["can_start"].values()) >= 10, counts["can_start"])
+                if step["variant"] == "head":
+                    check(f"{tag} hashes recorded", sum(counts["hash_file_by_phase"].values()) > 0, counts["hash_file_by_phase"])
+                    check(f"{tag} dependency hashes carry their role",
+                          any("/dependency/" in key for key in counts["hash_file_by_role"]), counts["hash_file_by_role"])
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError, ZeroDivisionError, OverflowError) as exc:
+            check(f"{tag} record content", False, f"{type(exc).__name__}: {exc}")
     passed = all(c["pass"] for c in checks)
     result_path.write_text(json.dumps({"passed": passed, "checks": checks}, indent=1, default=str))
     for c in checks:

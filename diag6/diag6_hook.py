@@ -234,7 +234,6 @@ def install(*, force: bool = False) -> None:
     import resource
     import threading
     import time
-    import weakref
 
     if _state:
         return
@@ -442,18 +441,37 @@ def install(*, force: bool = False) -> None:
 
     def snapshot(at: str) -> None:
         c0 = thread_ns()
-        # A thread leaving _bootstrap_inner must not invalidate its pthread clock between
-        # enumeration and clock_gettime. Its exit record takes the same lock below.
+        # The registry survives Thread._delete: deregistration and publishing an exit cannot put
+        # a thread in neither population, and an OS thread cannot end while this lock is held.
         with clock_lifetime:
             threads = [
+                {
+                    "name": info["name"],
+                    "ident": info["ident"],
+                    "native_id": info["native_id"],
+                    "cpu_ns": clock_of(info["ident"]),
+                }
+                for info in live_threads.values()
+            ]
+            threads.append(
+                {
+                    "name": main_thread.name,
+                    "ident": main_thread.ident,
+                    "native_id": main_thread.native_id,
+                    "cpu_ns": clock_of(main_thread.ident),
+                }
+            )
+            known = {info["ident"] for info in threads}
+            threads.extend(
                 {
                     "name": thread.name,
                     "ident": thread.ident,
                     "native_id": thread.native_id,
-                    "cpu_ns": thread_cpu(thread),
+                    "cpu_ns": None,
                 }
                 for thread in threading.enumerate()
-            ]
+                if thread.ident not in known
+            )
             usage = resource.getrusage(resource.RUSAGE_SELF)
             snapshots.append(
                 {
@@ -514,6 +532,7 @@ def install(*, force: bool = False) -> None:
         return wrapper
 
     def record_hop(fn):  # noqa: ANN001, ANN202
+        _state["original_run_sync"] = fn
         @functools.wraps(fn)
         async def run_sync(func, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
             c_pro = thread_ns()
@@ -558,41 +577,44 @@ def install(*, force: bool = False) -> None:
 
         return run_sync
 
-    # A clock is read only for the main thread, the calling thread, or a thread whose exit takes
-    # clock_lifetime (it started through the patched _bootstrap_inner). Any other thread could end,
-    # and its pthread id be reused, between enumeration and clock_gettime: its clock is unreadable.
-    guarded: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
+    live_threads: dict[int, dict[str, object]] = {}
     main_thread = threading.main_thread()
 
-    def thread_cpu(thread: threading.Thread) -> int | None:
+    def clock_of(ident: int | None) -> int | None:
         try:
-            if thread is threading.current_thread():
+            if ident == threading.get_ident():
                 return thread_ns()
-            if thread is not main_thread and thread not in guarded:
-                return None
-            return time.clock_gettime_ns(time.pthread_getcpuclockid(thread.ident))  # pyright: ignore
+            return time.clock_gettime_ns(time.pthread_getcpuclockid(ident))  # pyright: ignore
         except Exception:  # noqa: BLE001
             return None
 
+    def thread_cpu(thread: threading.Thread) -> int | None:
+        with clock_lifetime:
+            if thread is threading.current_thread() or thread is main_thread:
+                return clock_of(thread.ident)
+            info = live_threads.get(id(thread))
+            return None if info is None else clock_of(info["ident"])  # pyright: ignore
+
     _state["snapshot"] = snapshot
+    _state["clock_lifetime"] = clock_lifetime
+    _state["live_threads"] = live_threads
 
     original_bootstrap = threading.Thread._bootstrap_inner  # pyright: ignore[reportAttributeAccessIssue]
 
     def bootstrap_inner(self):  # noqa: ANN001, ANN202
-        guarded.add(self)
+        info = {
+            "name": self.name,
+            "ident": threading.get_ident(),
+            "native_id": threading.get_native_id(),
+        }
+        with clock_lifetime:
+            live_threads[id(self)] = info
         try:
             original_bootstrap(self)
         finally:
             with clock_lifetime:
-                exited.append(
-                    {
-                        "name": self.name,
-                        "ident": self.ident,
-                        "native_id": self.native_id,
-                        "cpu_ns": thread_ns(),
-                        "perf_ns": perf_ns(),
-                    }
-                )
+                exited.append({**info, "cpu_ns": thread_ns(), "perf_ns": perf_ns()})
+                del live_threads[id(self)]
 
     threading.Thread._bootstrap_inner = bootstrap_inner  # pyright: ignore[reportAttributeAccessIssue]
 

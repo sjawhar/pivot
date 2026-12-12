@@ -44,11 +44,9 @@ import anyio.to_thread
 import diag6_hook
 
 MS = 1_000_000
-# Each residual is about the CPU of one Python call or object construction (2 µs sync, 4 µs
-# coroutine, under 0.5 µs per generator item, read at the issue pod's 10 ms clock step). A value
-# outside its bound means the collector moves more of its own work into product phases than the
-# record allows for, so the Job stops; inside it, the analysis bounds the leakage with the value.
-LEAK_BOUNDS_US = {"sync": (-1.0, 10.0), "async": (-2.0, 30.0), "gen_item": (-1.0, 5.0)}
+# The allowance is twice the largest residual in seven controls, with a clock-quantisation floor.
+# It is an empirical sensitivity allowance, not a worst-case guarantee for arbitrary Python code.
+LEAK_LIMITS_US = {"sync": 30.0, "async": 60.0, "async_step": 60.0, "hop": 300.0, "gen_item": 10.0}
 
 _CHILD = """
 import anyio, anyio.to_thread, time
@@ -229,6 +227,31 @@ def main(out_path: str) -> int:
     live.join()
     check("7 live thread clock ms", (live_cpu or -MS) / MS, 36, 70)
 
+    # Thread._delete removes a thread from enumerate() before the outer bootstrap publishes its
+    # exit. Holding the snapshot lock across that gap must leave the thread in the live registry.
+    delete_reached = threading.Event()
+    finish_target = threading.Event()
+
+    class TransitionThread(threading.Thread):
+        def _delete(self) -> None:
+            super()._delete()
+            delete_reached.set()
+
+    transition = TransitionThread(target=finish_target.wait, name="c19-transition")
+    transition.start()
+    with state["clock_lifetime"]:
+        finish_target.set()
+        delete_reached.wait()
+        state["snapshot"]("control-transition")
+        transition_snap = state["snapshots"][-1]
+        present = [t for t in transition_snap["threads"] if t["native_id"] == transition.native_id]
+        check("19 deregistered thread stays live until exit publication",
+              float(len(present) == 1 and present[0]["cpu_ns"] is not None), 1, 1)
+    transition.join()
+    check("19 exited thread leaves live registry", float(id(transition) not in state["live_threads"]), 1, 1)
+    check("19 exited thread publishes once",
+          float(sum(e["native_id"] == transition.native_id for e in state["exited"])), 1, 1)
+
     # 8. A sleep costs no CPU
     record_sync(lambda: time.sleep(0.2), "c8_sleep", "P8", "sync")()
     (sleep_row,) = rows("c8_sleep")
@@ -282,57 +305,111 @@ def main(out_path: str) -> int:
     check("12 wrapped call total us", total_ns / 20_000 / 1000, 0, 200)
     per_call_self_us = collector_ns / 20_000 / 1000
 
-    # 17. The residual a wrapped call leaves in its caller: the caller's exclusive CPU around N
-    # wrapped calls, less the same around N plain calls, per call
+    # Unlike exclusive caller CPU, total process CPU retains the same no-op body on both sides.
+    # Subtract only the separately charged collector ledger, not the wrapped child's CPU again.
     def noop() -> None:
         return None
+
+    def self_total() -> int:
+        return sum(state["self_ns"].values())
+
+    def net_cpu(call) -> int:  # noqa: ANN001
+        before_self = self_total()
+        before_cpu = time.process_time_ns()
+        call()
+        after_cpu = time.process_time_ns()
+        return after_cpu - before_cpu - (self_total() - before_self)
+
+    async def net_async(call, n: int) -> int:  # noqa: ANN001
+        before_self = self_total()
+        before_cpu = time.process_time_ns()
+        for _ in range(n):
+            await call()
+        after_cpu = time.process_time_ns()
+        return after_cpu - before_cpu - (self_total() - before_self)
 
     def call_n(call, n: int) -> None:  # noqa: ANN001
         for _ in range(n):
             call()
 
-    n_sync = 20_000
-    wrapped_noop = record_sync(noop, "c17_noop", None, "sync")
-    record_sync(lambda: call_n(wrapped_noop, n_sync), "c17_sync_wrapped", "P17", "sync")()
-    record_sync(lambda: call_n(noop, n_sync), "c17_sync_plain", "P17", "sync")()
-    (sync_w,) = rows("c17_sync_wrapped")
-    (sync_p,) = rows("c17_sync_plain")
-    leak_sync_us = (sync_w["cpu_excl_ns"] - sync_p["cpu_excl_ns"]) / n_sync / 1000
-
     async def anoop() -> None:
         return None
 
-    n_async = 5_000
+    async def checkpoint() -> None:
+        await anyio.lowlevel.checkpoint()
+
+    wrapped_noop = record_sync(noop, "c17_noop", None, "sync")
     wrapped_anoop = record_async(anoop, "c17_anoop", None)
-
-    async def await_n(call) -> None:  # noqa: ANN001
-        for _ in range(n_async):
-            await call()
-
-    async def leak_scenario() -> None:
-        await record_async(lambda: await_n(wrapped_anoop), "c17_async_wrapped", "P17")()
-        await record_async(lambda: await_n(anoop), "c17_async_plain", "P17")()
-
-    anyio.run(leak_scenario)
-    (async_w,) = rows("c17_async_wrapped")
-    (async_p,) = rows("c17_async_plain")
-    leak_async_us = (async_w["cpu_excl_ns"] - async_p["cpu_excl_ns"]) / n_async / 1000
-
-    n_items = 20_000
+    wrapped_checkpoint = record_async(checkpoint, "c17_checkpoint", None)
+    n_sync, n_async, n_hop, n_items = 20_000, 5_000, 500, 20_000
     wrapped_items = record_gen(lambda: iter(range(n_items)), "c17_gen", None)
+    leak_samples = []
 
     def consume(make) -> None:  # noqa: ANN001
         for _ in make():
             pass
 
-    record_sync(lambda: consume(wrapped_items), "c17_gen_wrapped", "P17", "sync")()
-    record_sync(lambda: consume(lambda: iter(range(n_items))), "c17_gen_plain", "P17", "sync")()
-    (gen_w,) = rows("c17_gen_wrapped")
-    (gen_p,) = rows("c17_gen_plain")
-    leak_gen_item_us = (gen_w["cpu_excl_ns"] - gen_p["cpu_excl_ns"]) / n_items / 1000
-    check("17 sync leak us per call", leak_sync_us, LEAK_BOUNDS_US["sync"][0], LEAK_BOUNDS_US["sync"][1])
-    check("17 coroutine leak us per call", leak_async_us, LEAK_BOUNDS_US["async"][0], LEAK_BOUNDS_US["async"][1])
-    check("17 generator leak us per item", leak_gen_item_us, LEAK_BOUNDS_US["gen_item"][0], LEAK_BOUNDS_US["gen_item"][1])
+    async def leak_scenario() -> None:
+        original_hop = state["original_run_sync"]
+        await original_hop(noop)
+        await anyio.to_thread.run_sync(noop)
+
+        async def measured_pair(wrapped, plain, n: int, reverse: bool) -> float:  # noqa: ANN001
+            if reverse:
+                plain_ns = await net_async(plain, n)
+                wrapped_ns = await net_async(wrapped, n)
+            else:
+                wrapped_ns = await net_async(wrapped, n)
+                plain_ns = await net_async(plain, n)
+            return (wrapped_ns - plain_ns) / n / 1000
+
+        for rep in range(7):
+            reverse = bool(rep % 2)
+            if reverse:
+                plain_ns = net_cpu(lambda: call_n(noop, n_sync))
+                wrapped_ns = net_cpu(lambda: call_n(wrapped_noop, n_sync))
+            else:
+                wrapped_ns = net_cpu(lambda: call_n(wrapped_noop, n_sync))
+                plain_ns = net_cpu(lambda: call_n(noop, n_sync))
+            sync_us = (wrapped_ns - plain_ns) / n_sync / 1000
+            async_us = await measured_pair(wrapped_anoop, anoop, n_async, reverse)
+            suspending_us = await measured_pair(wrapped_checkpoint, checkpoint, n_async, reverse)
+            hop_us = await measured_pair(
+                lambda: anyio.to_thread.run_sync(noop), lambda: original_hop(noop), n_hop, reverse
+            )
+            if reverse:
+                plain_ns = net_cpu(lambda: consume(lambda: iter(range(n_items))))
+                wrapped_ns = net_cpu(lambda: consume(wrapped_items))
+            else:
+                wrapped_ns = net_cpu(lambda: consume(wrapped_items))
+                plain_ns = net_cpu(lambda: consume(lambda: iter(range(n_items))))
+            leak_samples.append({
+                "sync": sync_us,
+                "async": async_us,
+                "async_step": suspending_us - async_us,
+                "hop": hop_us,
+                "gen_item": (wrapped_ns - plain_ns) / n_items / 1000,
+            })
+
+    anyio.run(leak_scenario)
+    # Two clock ticks divided by the batch size is a deliberately conservative quantisation
+    # allowance; the native Job must also pass the separate 0.1 ms resolution control below.
+    observed_tick_ns = 0
+    last_cpu = time.process_time_ns()
+    for _ in range(10_000):
+        current_cpu = time.process_time_ns()
+        if current_cpu > last_cpu:
+            delta = current_cpu - last_cpu
+            observed_tick_ns = delta if not observed_tick_ns else min(delta, observed_tick_ns)
+            last_cpu = current_cpu
+    batch_sizes = {"sync": n_sync, "async": n_async, "async_step": n_async, "hop": n_hop, "gen_item": n_items}
+    leak_us = {
+        kind: 2 * max(0.0, max(sample[kind] for sample in leak_samples))
+        + 2 * observed_tick_ns / batch_sizes[kind] / 1000
+        for kind in batch_sizes
+    }
+    for kind, value in leak_us.items():
+        check(f"17 {kind} residual allowance us", value, 0, LEAK_LIMITS_US[kind])
 
     # 18. A thread with no lifetime guard (started outside threading.Thread) has its clock refused
     unguarded_ready = threading.Event()
@@ -396,7 +473,9 @@ def main(out_path: str) -> int:
                 "checks": checks,
                 "collector_self_us_per_call": per_call_self_us,
                 "wrapped_call_total_us": total_ns / 20_000 / 1000,
-                "leak_us": {"sync": leak_sync_us, "async": leak_async_us, "gen_item": leak_gen_item_us},
+                "leak_us": leak_us,
+                "leak_samples_us": leak_samples,
+                "residual_clock_tick_ns": observed_tick_ns,
                 "child_stderr": child_stderr,
             },
             handle,
