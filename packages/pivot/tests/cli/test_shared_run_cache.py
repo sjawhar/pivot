@@ -512,9 +512,10 @@ def test_a_miss_is_named_on_stderr_in_every_output_mode(
 ) -> None:
     """A25: the remote's row of p/first is not JSON. The stdout of clone B's `pivot repro
     --remote-run-cache` is what the same run prints with no row at that key (p/first runs,
-    p/second and p/third restore from their rows), wall-clock values aside; its stderr holds one
-    warning naming the stage, the remote URL, the row key and the cause; neither stream holds an
-    HTTP client's exception text."""
+    p/second and p/third restore from their rows), wall-clock values aside, except that the
+    JSON result of p/first ends its reason with the miss, as every decision does; its stderr
+    holds one warning naming the stage, the remote URL, the row key and the cause; neither stream
+    holds an HTTP client's exception text."""
     bucket = _s3_bucket(moto_services["s3"])
     made = _clones(tmp_path, bucket.remote)
     _run_and_push(made, bucket.remote)
@@ -531,7 +532,6 @@ def test_a_miss_is_named_on_stderr_in_every_output_mode(
 
     helpers.ok(missed)
     helpers.ok(unmissed)
-    assert normalized(missed.stdout) == normalized(unmissed.stdout), missed.stdout
     head = f"Stage 'p/first': remote run cache miss at {bucket.remote.url}/ac/p/first/{key}.json: "
     (warning,) = _lines_starting(missed.stderr, head)
     assert warning.endswith(". The stage runs."), warning
@@ -539,6 +539,12 @@ def test_a_miss_is_named_on_stderr_in_every_output_mode(
     assert "cannot be read" in detail, warning
     assert _json_error(b"not json") in detail, warning
     assert _lines_starting(unmissed.stderr, "Stage 'p/first': remote run cache miss") == []
+    expected = normalized(unmissed.stdout)
+    if args:
+        for event in cast("list[dict[str, object]]", expected):
+            if event["type"] == "stage_complete" and event["stage"] == "p/first":
+                event["reason"] = f"{event['reason']}; remote run cache: {detail}"
+    assert normalized(missed.stdout) == expected, missed.stdout
     for text in ("Traceback", "botocore", "aiohttp", "ClientError", "RequestInfo"):
         assert text not in missed.stdout + missed.stderr, text
 

@@ -730,7 +730,7 @@ def test_consumer_of_a_subdirectory_of_a_directory_output_fails_naming_the_produ
     assert results["test/nest"]["status"] == "ran", results
     assert results["test/read"]["status"] == "failed", results
     reason = results["test/read"]["reason"]
-    assert reason == "unreadable deps: test/nest:x.d (a directory, not a file)", reason
+    assert reason == "Unreadable deps: test/nest:x.d (a directory, not a file)", reason
     assert "Traceback" not in reason, reason
 
 
