@@ -151,13 +151,21 @@ The worker loads them again with each stage, so a value one stage sets on them r
 stage.
 
 A function sent by value carries cloudpickle's selected globals plus module values read by
-class bodies and annotation scopes nested in it (`core._globals_sent`). A class-local binding
-avoids sending the same-named module value only when it is definitely bound when the read can
-occur. Generic method annotations read when the method is defined; lazy type aliases read when
-forced. Pivot finds these reads from code without executing user code.
+class bodies and annotation scopes nested in it (`core._globals_sent`). Except for builtin
+names below, a class-local binding avoids sending the same-named module value only when it is
+definitely bound when the read can occur. Generic method annotations read when the method is
+defined; lazy type aliases read when forced.
 
-For an alias forced after the class statement, Pivot judges the need for a module value against
-the namespace the statement leaves. It does not track bindings added to the class afterward.
+A class statement with no bases and no keywords builds as `__build_class__(body, name)`. Its
+namespace is an exact dict, whose name operations run no code, also with a decorator or closure.
+Other statements (bases, keywords, `*`/`**` arguments or generic classes), and an unidentified
+build call, may use a metaclass's `__prepare__` namespace. Pivot then counts `LOAD_NAME`,
+`STORE_NAME`, `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF` as points where
+other code can force a lazy alias, using the bindings before each instruction. Pivot reads only
+code to decide this; it never evaluates bases or metaclasses.
+
+Body bindings remain the proof in either kind of statement. Pivot does not follow namespace
+changes by mappings, metaclasses, hooks, `locals()` or `exec`, or changes after the statement.
 With unsafe fingerprinting enabled so the captured lock reaches serialization, this stage is
 refused with `exceptions.UnsendableValueError` naming `LIMIT`:
 
@@ -176,13 +184,32 @@ def stage():
 ```
 
 Plain Python and the prior pickler return `3` here. Pivot still selects the module lock because
-the class statement never binds `LIMIT`. This refusal is an accepted compatibility cost of the
-class-statement boundary, not a corrected execution failure. Put `LIMIT = 3` inside `Cap`'s
-body, before `type A = LIMIT`, to avoid sending the unrelated module lock.
+the class statement never binds `LIMIT`. A name only `__prepare__` seeds likewise counts as a
+module read. Binding the name in the class body avoids both refusals; in this example, put
+`LIMIT = 3` before `type A = LIMIT`.
 
-A binding made inside the class statement remains live: rebinding `Cap.LIMIT` to `9` before
-forcing the alias makes it read `9`. Deleting that class binding before forcing the alias keeps
-a loud `NameError`; Pivot substitutes no saved class value, module value or placeholder.
+Two other shapes can refuse a stage that previously ran:
+
+- In a statement with bases or keywords, a lazy scope created before the body binds its name
+  sends the module value. If that value is unsendable, bind the name before the lazy scope.
+- A module global whose name the `builtins` module holds when the stage is pickled is sent
+  whenever a class scope reads it, whatever the body binds. If it is unsendable, rename the module
+  global, or the class binding and its reads, to a non-colliding name.
+
+All these refusals are contextual `UnsendableValueError`s naming the module value: accepted
+compatibility costs, not corrected failures. They permit no stale value, placeholder or broader
+refusal.
+Absent module globals, including ordinary builtins, add nothing; module metadata already
+supplied by cloudpickle is not sent twice.
+
+A class binding remains live: rebinding `Cap.LIMIT` to `9` before forcing the alias makes it
+read `9`. Deleting the binding, or a namespace dropping a body binding, keeps a loud `NameError`
+for a non-builtin name. If a module global shares the lost binding's name with a builtin held at
+pickling, the read uses the sent module value, never the builtin. Builtins added at run time are
+not modelled.
+Neither are finalizers and weakref callbacks, garbage collection, other threads, signal handlers,
+trace/profile/monitoring hooks or a replaced `__build_class__`.
+
 These are serialization rules, not broader acceptance of captured values by fingerprinting.
 They change no fingerprint or cache schema: the stage pickle is not a cache key.
 
@@ -335,7 +362,7 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   loky gives as `Could not pickle the task to send it to the workers.`
 
 The direct global reads above include those of nested class bodies and annotation scopes
-selected by `core._globals_sent`, under the class-statement boundary described above.
+selected by `core._globals_sent`, under the class-statement and pickle-time builtin-name rules above.
 
 The pickle can reach an unsendable value before a helper whose code reads it directly. If the
 value's own reduction or one of its checks fails before a direct read is known, Pivot retains

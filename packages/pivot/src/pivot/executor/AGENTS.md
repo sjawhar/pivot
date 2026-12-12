@@ -103,28 +103,64 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - `core._class_body_global_reads`, `core._eager_class_annotation_reads` and
     `core._lazy_class_annotation_reads` distinguish evaluation points. Generic method
     annotations read when the method is defined; lazy aliases are judged at later instructions
-    that may run code and force them, and at class completion. This analysis reads code only,
-    never executing user code. `core._CLASS_SCOPE_GLOBALS` caches names by code, not values.
-  - The analysis covers the class statement, not later changes to the resulting class.
+    that may run code and force them, and at class completion. `core._CLASS_SCOPE_READS` caches
+    ordered `(name, falls_back)` facts per code object, never values or the names held by
+    `builtins`; `core._globals_sent` reads those builtin names at each pickle.
+  - `core._plain_class_statement` and `core._plain_build_call` read the enclosing code's build
+    call, without evaluating bases or metaclasses. A statement with no bases and no keywords
+    builds as `__build_class__(body, name)` and gets `type.__prepare__`'s exact-dict namespace.
+    Its name operations run no code, also for a decorated class or one with a closure (W4e,
+    W14). Other statements (bases, keywords, `*`/`**` arguments or generic classes), and a body
+    whose build call is unidentified, can take a metaclass's `__prepare__` namespace. For these,
+    `core._class_scope_quiet` treats each of `core._CLASS_NAMESPACE_OPS` as a possible forcing
+    point: `LOAD_NAME`, `STORE_NAME`, `DELETE_NAME`, `SETUP_ANNOTATIONS` and
+    `LOAD_FROM_DICT_OR_DEREF`. The alias is judged against bindings before the instruction
+    (W11). Name analysis reads code only, never executing user code.
+  - Body bindings remain the proof even with bases or keywords (W12). The analysis does not
+    follow namespace changes by a custom mapping, a metaclass's `__prepare__` or `__new__`,
+    `__set_name__` or `__init_subclass__` hooks, `locals()` or `exec`. A name only `__prepare__`
+    seeds is a module read (W16). Nor does it follow changes after the class statement.
     `test_worker_pickling.py`'s `_CLASS_BODY_READS` keeps these boundary controls:
     - W10: the class binds `LIMIT = 3` and defines `type A = LIMIT`; deleting `Cap.LIMIT` after
-      the statement, before forcing the alias, keeps the loud `NameError`. No module fallback,
-      stale class value or placeholder is substituted.
+      the statement, before forcing the alias, keeps the loud `NameError`. For this non-builtin
+      name, no module fallback, stale class value or placeholder is substituted.
     - W10b: rebinding that existing class name to `Cap.LIMIT = 9` before forcing the alias uses
       the live value `9`, without capturing the same-named module lock.
-    - W10c: where the class statement never binds `LIMIT`, adding `Cap.LIMIT = 3` afterward does
-      not stop the selector sending the module value. A sendable module value still permits the
-      alias to return `3`. A module lock instead causes a contextual `UnsendableValueError`
-      naming `LIMIT`, where the prior pickler returned `3`
-      (`test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fallback`).
-      This refusal is an accepted compatibility cost of the chosen boundary, not a corrected
-      failure or a claim that more precise tracking is impossible. Binding the name inside the
-      class statement avoids it.
+    - W15: a custom namespace that drops the body's `LIMIT` binding keeps the loud `NameError`.
+      The analysis does not follow what the namespace does with a body binding.
+  - A module global whose name the `builtins` module holds when the stage is pickled is sent
+    whenever a class scope reads that name, whatever the body binds. A lost class binding then
+    reads the module value, never the builtin (W17), including after the statement or when a
+    namespace drops the binding. Builtins added at run time are not modelled.
+  - The boundary has three accepted compatibility costs, each a contextual
+    `UnsendableValueError` naming the module value where the prior pickler ran, not a corrected
+    execution failure:
+    - W10c and W16: a name only other code binds, after or during the statement, still sends the
+      module value. W10c's sendable module value permits the alias to return the later class
+      value `3`, but a module lock is refused. Binding the name in the class body avoids the
+      refusal, also when only `__prepare__` would otherwise bind it (W16).
+    - W13: in a statement with bases or keywords, a lazy scope created before the body binds
+      its name sends the module value; an unsendable one is refused. The alias's own store can
+      force it before the binding. Bind the name before the lazy scope to avoid the refusal.
+    - W17b: an unsendable module global sharing a builtin's name is refused when a class scope
+      reads that name, even with a class binding. Rename the module global, or the class binding
+      and its reads, to a non-colliding name to avoid the refusal.
+    `test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fallback` and
+    `test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name` cover these costs.
+    They permit no stale value, placeholder or broader refusal, and do not claim that more
+    precise tracking is impossible.
+  - Finalizers and weakref callbacks, garbage collection, other threads, signal handlers,
+    trace/profile/monitoring hooks and a replaced `__build_class__` are not modelled as forcing
+    points.
   - The bytecode and annotation-scope patterns are CPython 3.13's, including the immediate call
-    of a generic-parameter scope and `dis.Bytecode.exception_entries`. Before widening
-    `requires-python` in `packages/pivot/pyproject.toml`, run `test_worker_pickling.py`'s
-    W1–W10c cases, base-globals and original-globals-order checks, carried-function refusal
-    checks and shared-module-dictionary control against the proposed Python version.
+    of a generic-parameter scope, `dis.Bytecode.exception_entries` and the two-argument build-call
+    pattern in `core._plain_build_call` (`MAKE_FUNCTION`, any `SET_FUNCTION_ATTRIBUTE`
+    instructions, the name's `LOAD_CONST`, then `CALL 2`). Before widening `requires-python` in
+    `packages/pivot/pyproject.toml`, run `test_worker_pickling.py`'s W1–W17b cases, including
+    `test_a_class_namespace_operation_can_force_an_alias_before_a_later_binding` (W11) and the
+    W12–W17b controls and accepted costs, plus the base-globals and original-globals-order
+    checks, carried-function refusal checks and shared-module-dictionary control against the
+    proposed Python version.
   This is a serialization rule, not broader acceptance of captured values. It changes no
   fingerprint or cache schema: the stage pickle is not a cache key
   (`run_history.compute_run_key`).
