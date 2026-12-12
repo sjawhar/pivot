@@ -2331,9 +2331,6 @@ def _collect_nested_code_globals(code: types.CodeType) -> frozenset[str]:
 
 
 def _nested_code_global_reads(code: types.CodeType) -> frozenset[str]:
-    """The scan `_collect_nested_code_globals` memoizes: the global reads of each code object that
-    `code`'s constants hold, and those of its own nested code through
-    `_collect_nested_code_globals`."""
     nested_globals = set[str]()
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
