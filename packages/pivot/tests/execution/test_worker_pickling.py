@@ -3235,6 +3235,25 @@ forcer = Forcer()
 
 """
 
+# A key hashed as "x" whose comparison forces alias ``box[0]``: an annotation store of x runs code.
+_ANNOTATION_KEY_FORCER = """\
+box = []
+
+
+class Key:
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        box[0].__value__
+        return False
+
+
+key = Key()
+
+
+"""
+
 # The decision table: what sends a stage, its module's source, the expression of the loaded stage
 # `obj` that a fresh interpreter evaluates, and the outcome there
 # (`_helper_loaded_in_a_fresh_interpreter`).
@@ -3770,22 +3789,8 @@ def stage():
     pytest.param(
         _helper_stage_sent_alone,
         _SCALAR_LIMIT
+        + _ANNOTATION_KEY_FORCER
         + """\
-box = []
-
-
-class Key:
-    def __hash__(self):
-        return hash("x")
-
-    def __eq__(self, other):
-        box[0].__value__
-        return False
-
-
-key = Key()
-
-
 def stage():
     class Cap:
         LIMIT = 3
@@ -3805,22 +3810,8 @@ def stage():
     pytest.param(
         _helper_stage_sent_alone,
         _SCALAR_LIMIT
+        + _ANNOTATION_KEY_FORCER
         + """\
-box = []
-
-
-class Key:
-    def __hash__(self):
-        return hash("x")
-
-    def __eq__(self, other):
-        box[0].__value__
-        return False
-
-
-key = Key()
-
-
 def stage():
     class Cap:
         LIMIT = 3
@@ -3841,22 +3832,8 @@ def stage():
     pytest.param(
         _helper_stage_sent_alone,
         _SCALAR_LIMIT
+        + _ANNOTATION_KEY_FORCER
         + """\
-box = []
-
-
-class Key:
-    def __hash__(self):
-        return hash("x")
-
-    def __eq__(self, other):
-        box[0].__value__
-        return False
-
-
-key = Key()
-
-
 def stage():
     class Cap:
         LIMIT = 3
@@ -3877,22 +3854,8 @@ def stage():
     pytest.param(
         _helper_stage_sent_alone,
         _SCALAR_LIMIT
+        + _ANNOTATION_KEY_FORCER
         + """\
-box = []
-
-
-class Key:
-    def __hash__(self):
-        return hash("x")
-
-    def __eq__(self, other):
-        box[0].__value__
-        return False
-
-
-key = Key()
-
-
 def stage():
     class Cap:
         LIMIT = 3
@@ -3916,22 +3879,8 @@ def stage():
     pytest.param(
         _helper_stage_sent_alone,
         _SCALAR_LIMIT
+        + _ANNOTATION_KEY_FORCER
         + """\
-box = []
-
-
-class Key:
-    def __hash__(self):
-        return hash("x")
-
-    def __eq__(self, other):
-        box[0].__value__
-        return False
-
-
-key = Key()
-
-
 def stage():
     class Cap:
         LIMIT = 3
