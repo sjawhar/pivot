@@ -12,45 +12,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pickled: stage functions, output TypedDicts and loader instances are module-level, and queues
   are manager queues, not `multiprocessing.Queue()` (`docs/contributing/gotchas.md`,
   Multiprocessing).
-- loky's bound-method reducer uses `getattr(owner, name)`. The executor's `job_reducers`
-  (`core._reduce_bound_method`), which loky also uses for results, and `core._JobPickler` keep
-  that form only when the binding is safe to reconstruct before the receiver's state loads.
-  The shared dictionary check and referenced binding proof require exact-string method names,
-  callable type names and namespace keys before comparison.
-  - For every instance receiver, a native dictionary read must find no entry under the method's
-    name. Any present value, even false or the method itself, requires `MethodType(func, owner)`.
-    A missing native descriptor proves absence only if the native `type.__dictoffset__` is zero.
-    If the native read raises `AttributeError` or its result's actual type is not `dict` or a
-    subclass, storage is opaque and requires `MethodType`. This read and the proof below reject
-    non-exact-string keys by native key iteration before any keyed lookup, so no key equality runs.
-  - For a referenced receiver class, `core._referenced_method_binding` requires the native
-    `object.__getattribute__` or `type.__getattribute__`, including an explicit alias. It reads
-    native class, metaclass and descriptor MROs and namespaces after verifying exact-string keys,
-    respecting metaclass data-descriptor precedence. An exact plain Python function, an exact
-    `classmethod`, or a raw Cython function must bind the identical function and correct receiver.
-    A raw `cython_function_or_method` or `fused_cython_function` also needs its exact type's own
-    native `__get__` wrapper: a type name, borrowed slot or subclass is not enough. This is the
-    only candidate binding descriptor invoked by the proof; native metadata and storage readers
-    also run. The binding arguments follow where lookup found the entry:
-    `(owner, type(owner))` for an instance's class or a class's metaclass, `(None, owner)` for a
-    class's own MRO. The result must be an exact `MethodType` with identical `__func__` and
-    `__self__`. No custom getter or method equality runs.
-  - For a class sent by value (`core._sent_by_value`), the first MRO class defining the name
-    must be sent by reference, and lookup through `super(owner_class, owner)` must give this
-    method. A class sent by value loads empty and gets its attributes last; a pydantic validator
-    held in its own schema is not there yet. A base whose dictionary reaches a subclass can also
-    lack that method (next item).
-  Every unproved binding uses `types.MethodType(func, owner)`, preserving ad-hoc functions and
-  receiver aliases. Proven Cython instance methods such as `pd.NaT.floor` and
-  `pd.offsets.BusinessHour().rollforward`, and classmethods such as `pd.Timestamp.now` and
-  `fromordinal`, keep `getattr`, since pickle finds their functions only through the class.
-  The accepted boundary is a Cython function behind a descriptor other than classmethod, or under
-  a custom getter. An unproved binding can raise `UnsendableValueError` in the coordinator before
-  any worker runs. A raw Cython function bound to its own class uses `MethodType` when native
-  lookup leaves it unbound; the raw function behind `NaT.floor` is then refused. This refusal is
-  safer than loading a wrong attribute.
-  The metadata reads of `core._sent_by_value` can run metaclass code; the binding proof reads
-  no receiver hook.
+- loky's bound-method reducer uses `getattr(owner, name)`. `core._reduce_bound_method`, the
+  executor's `job_reducers` (which loky also uses for results, and `core._JobPickler` installs),
+  keeps that form only where a native proof shows that the worker gets the same function bound to
+  the same receiver before the receiver's state loads; otherwise it sends
+  `types.MethodType(func, owner)`. The binding proof runs no receiver hook (the metadata reads of
+  `core._sent_by_value` can). A Cython function the proof cannot show, such as one under a custom
+  getter, is refused in the coordinator (`UnsendableValueError`) rather than loaded as a wrong
+  attribute. The rules: the docstrings of `core._reduce_bound_method` and
+  `core._referenced_method_binding`, `docs/architecture/execution.md` ("Bound methods") and
+  `tests/execution/test_bound_method_pickling.py`.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
   cloudpickle's, except for a function, a module and a class sent by value, and for an object
