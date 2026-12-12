@@ -59,12 +59,9 @@ def update(targets: tuple[str, ...], rev: str | None, dry_run: bool) -> None:
     if targets:
         pairs = list[tuple[pathlib.Path, track.PvtData]]()
         for t in targets:
-            t_path = pathlib.Path(t)
-            if t_path.suffix == ".pvt":
-                pvt_path = project.normalize_path(t_path, base=root)
-            else:
-                pvt_path = track.get_pvt_path(project.normalize_path(t_path, base=root))
+            pvt_path = project.normalize_path(t, base=root)
             try:
+                pvt_path = track.get_pvt_path(track.data_path_for(pvt_path))
                 # Opening a FIFO would wait for a writer.
                 pvt_data = track.read_pvt_file(pvt_path) if pvt_path.is_file() else None
             except OSError:

@@ -113,10 +113,11 @@ def _dedupe_targets(targets: tuple[str, ...], failed: Collection[pathlib.Path] =
     seen = set[str]()
     unique = list[str]()
     for target in targets:
-        # Convert .pvt to data path
         target_path = pathlib.Path(target)
-        if target_path.suffix == ".pvt" and project.normalize_path(target_path) not in failed:
-            target = str(track.get_data_path(target_path))
+        if target_path.suffix == ".pvt":
+            normalized = project.normalize_path(target_path)
+            if normalized not in failed and track.data_path_for(normalized) != normalized:
+                target = str(track.get_data_path(target_path))
 
         resolved = cli_targets.resolve_cli_target(target, all_stages)
         if resolved is not None:
@@ -144,9 +145,9 @@ def _validate_and_build_files(
     is. A path target restores the tracked path's own content when the path is tracked, and the
     stage output otherwise.
 
-    Targets should already have .pvt suffixes converted by _dedupe_targets(), except sidecars
-    whose listing lookup failed. Those remain known failed targets, returned separately for
-    control-path validation, never preflight or restore.
+    Targets should already have .pvt sidecar paths converted by _dedupe_targets(), except
+    sidecars whose listing lookup failed. Those remain known failed targets, returned
+    separately for control-path validation, never preflight or restore.
 
     Raises:
         click.ClickException: For path traversal or unknown targets.

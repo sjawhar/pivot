@@ -509,12 +509,7 @@ def _normalize_cli_targets(
     targets: tuple[str, ...],
     known_stages: set[str] | None = None,
 ) -> tuple[str, ...]:
-    """Normalize CLI file targets by resolving from cwd and stripping .pvt suffixes.
-
-    Stage names (matched against known_stages) are passed through unchanged.
-    File paths are resolved relative to cwd (not project root) and .pvt
-    suffixes are stripped to get the data file path.
-    """
+    """Normalize data-or-sidecar file targets from cwd, preserving stage identities."""
     normalized = list[str]()
     project_root = project.get_project_root()
 
@@ -528,16 +523,10 @@ def _normalize_cli_targets(
                 )
                 continue
 
-        original = target
-        target_path = pathlib.Path(target)
-        if target_path.suffix == ".pvt":
-            target = str(track.get_data_path(target_path))
-
-        relative = project.relative_within(
-            project.normalize_path(target, base=pathlib.Path.cwd()), project_root
-        )
+        target_path = project.normalize_path(target, base=pathlib.Path.cwd())
+        relative = project.relative_within(track.data_path_for(target_path), project_root)
         if relative is None:
-            raise click.ClickException(f"Target '{original}' resolves outside project root")
+            raise click.ClickException(f"Target '{target}' resolves outside project root")
 
         normalized.append(str(project_root / relative))
 

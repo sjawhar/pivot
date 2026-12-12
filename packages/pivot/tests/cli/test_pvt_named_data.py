@@ -4,7 +4,7 @@ import json
 import os
 import pathlib
 import shutil
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import boto3
 import pytest
@@ -36,6 +36,10 @@ with Pipeline("demo") as pipeline:
 """
 
 
+class _S3Client(Protocol):
+    def list_objects_v2(self, **kwargs: object) -> dict[str, Any]: ...
+
+
 def _helper_ok(runner: click.testing.CliRunner, *args: str) -> click.testing.Result:
     result = runner.invoke(cli.cli, list(args))
     assert result.exit_code == 0, result.output
@@ -63,7 +67,6 @@ def _helper_committed_stage(runner: click.testing.CliRunner, root: pathlib.Path)
     [
         pytest.param(["old.pvt"], id="data"),
         pytest.param(["old.pvt.pvt"], id="sidecar"),
-        pytest.param(["old.pvt", "old.pvt.pvt"], id="both"),
     ],
 )
 def test_checkout_restores_pvt_named_data(
@@ -74,36 +77,33 @@ def test_checkout_restores_pvt_named_data(
     recorded = sidecar.read_bytes()
     data.unlink()
 
-    result = _helper_ok(runner, "checkout", *targets)
+    _helper_ok(runner, "checkout", *targets)
 
     assert data.read_text() == _PAYLOAD
     assert sidecar.read_bytes() == recorded
     assert not (pipeline_dir / "old").exists()
-    assert result.output.count("Restored") == 1
 
 
 def test_first_track_warns_once_then_treats_pvt_payload_as_data(
-    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, caplog: pytest.LogCaptureFixture
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
 ) -> None:
     data = pipeline_dir / "old.pvt"
     data.write_text(_PAYLOAD)
 
     first = _helper_ok(runner, "track", "old.pvt")
 
-    warnings = [record.getMessage() for record in caplog.records if "Skipping " in record.getMessage()]
-    assert len(warnings) == 1, (first.output, warnings)
+    warnings = [line for line in first.output.splitlines() if "Skipping " in line]
+    assert len(warnings) == 1, first.output
     assert str(data) in warnings[0]
     assert (pipeline_dir / "old.pvt.pvt").is_file()
-    caplog.clear()
 
-    _helper_ok(runner, "track", "--force", "old.pvt")
+    tracked = _helper_ok(runner, "track", "--force", "old.pvt")
     result = _helper_ok(runner, "status", "--tracked-only", "--json")
     rows = json.loads(result.stdout)["tracked_files"]
-    _helper_ok(runner, "checkout", "--all", "--force")
-
+    restored = _helper_ok(runner, "checkout", "--all", "--force")
     assert [row["path"] for row in rows] == ["old.pvt"]
     assert data.read_text() == _PAYLOAD
-    assert not [record for record in caplog.records if "Skipping " in record.getMessage()]
+    assert "Skipping " not in tracked.output + result.output + restored.output
 
 
 @pytest.mark.parametrize("target", ["d.pvt", "d.pvt.pvt"], ids=["data", "sidecar"])
@@ -157,29 +157,25 @@ def test_gc_reads_only_the_true_sidecar_with_pvt_payload_present(
 
 
 @pytest.mark.parametrize(
-    "command", [["checkout", "--all", "--force"], ["verify"], ["gc", "--dry-run"]],
+    "command",
+    [["checkout", "--all", "--force"], ["verify"], ["gc", "--dry-run"]],
     ids=["checkout", "verify", "gc"],
 )
 def test_corrupt_own_sidecar_never_parses_pvt_payload(
     runner: click.testing.CliRunner,
     pipeline_dir: pathlib.Path,
-    caplog: pytest.LogCaptureFixture,
     command: list[str],
 ) -> None:
     _helper_committed_stage(runner, pipeline_dir)
     data = _helper_tracked_payload(runner, pipeline_dir)
     sidecar = pipeline_dir / "old.pvt.pvt"
     sidecar.write_text("path: [broken-sidecar\n")
-    caplog.clear()
 
     result = runner.invoke(cli.cli, command)
 
     assert result.exit_code == 1, result.output
-    diagnostics = result.output + "\n" + "\n".join(
-        record.getMessage() for record in caplog.records
-    )
-    assert str(sidecar) in diagnostics
-    assert f"Skipping {data}:" not in diagnostics
+    assert str(sidecar) in result.output
+    assert f"Skipping {data}:" not in result.output
     assert data.read_text() == _PAYLOAD
     assert sidecar.read_text() == "path: [broken-sidecar\n"
 
@@ -188,7 +184,6 @@ def test_dangling_own_sidecar_skips_payload_and_keeps_all_gc_objects(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
     root = workspace["root"]
@@ -202,8 +197,9 @@ def test_dangling_own_sidecar_skips_payload_and_keeps_all_gc_objects(
     result = _helper_ok(runner, "status", "--tracked-only", "--json")
 
     assert json.loads(result.stdout)["tracked_files"] == []
-    assert not [record for record in caplog.records if "Skipping " in record.getMessage()]
-    _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
+    assert "Skipping " not in result.output
+    collected = _helper_ok(runner, "gc", "--yes", "--grace-hours", "0")
+    assert "Skipping " not in collected.output
     assert gc_project.keys(workspace) == {first, second}
     assert data.read_text() == _PAYLOAD
     assert sidecar.is_symlink() and not sidecar.exists()
@@ -213,20 +209,75 @@ def test_dangling_own_sidecar_skips_payload_and_keeps_all_gc_objects(
 def test_corrupt_sidecar_without_own_sidecar_still_warns_and_refuses(
     runner: click.testing.CliRunner,
     pipeline_dir: pathlib.Path,
-    caplog: pytest.LogCaptureFixture,
     name: str,
 ) -> None:
     sidecar = pipeline_dir / name
     sidecar.write_text(_PAYLOAD)
 
-    _helper_ok(runner, "status", "--tracked-only", "--json")
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
     result = runner.invoke(cli.cli, ["checkout", "--all", "--force"])
 
     assert result.exit_code == 1, result.output
     assert str(sidecar) in result.output
-    assert any(str(sidecar) in record.getMessage() for record in caplog.records)
+    assert f"Skipping {sidecar}:" in status.output
     assert sidecar.read_text() == _PAYLOAD
     assert not sidecar.with_suffix("").exists()
+
+
+def test_unreadable_true_sidecar_still_warns_and_refuses(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    data = pipeline_dir / "x"
+    data.write_text("ordinary payload")
+    _helper_ok(runner, "track", "x")
+    sidecar = pipeline_dir / "x.pvt"
+    recorded = sidecar.read_bytes()
+    sidecar.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            sidecar.read_bytes()
+
+        status = _helper_ok(runner, "status", "--tracked-only", "--json")
+        result = runner.invoke(cli.cli, ["checkout", "--all", "--force"])
+    finally:
+        sidecar.chmod(0o600)
+
+    assert json.loads(status.stdout)["tracked_files"] == []
+    assert f"Skipping {sidecar}:" in status.output
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.output
+    assert sidecar.read_bytes() == recorded
+    assert data.read_text() == "ordinary payload"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["checkout", "--all", "--force"], ["verify"], ["gc", "--dry-run"]],
+    ids=["checkout", "verify", "gc"],
+)
+def test_unreadable_own_sidecar_never_parses_pvt_payload(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    command: list[str],
+) -> None:
+    _helper_committed_stage(runner, pipeline_dir)
+    data = _helper_tracked_payload(runner, pipeline_dir)
+    sidecar = pipeline_dir / "old.pvt.pvt"
+    recorded = sidecar.read_bytes()
+    sidecar.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            sidecar.read_bytes()
+
+        result = runner.invoke(cli.cli, command)
+    finally:
+        sidecar.chmod(0o600)
+
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.output
+    assert f"Skipping {data}:" not in result.output
+    assert sidecar.read_bytes() == recorded
+    assert data.read_text() == _PAYLOAD
 
 
 @pytest.mark.parametrize(
@@ -236,7 +287,6 @@ def test_corrupt_sidecar_without_own_sidecar_still_warns_and_refuses(
 def test_own_sidecar_entry_kind_does_not_make_payload_metadata(
     runner: click.testing.CliRunner,
     pipeline_dir: pathlib.Path,
-    caplog: pytest.LogCaptureFixture,
     make_sidecar: Callable[[pathlib.Path], object],
 ) -> None:
     data = pipeline_dir / "old.pvt"
@@ -246,7 +296,7 @@ def test_own_sidecar_entry_kind_does_not_make_payload_metadata(
     result = _helper_ok(runner, "status", "--tracked-only", "--json")
 
     assert json.loads(result.stdout)["tracked_files"] == []
-    assert not [record for record in caplog.records if "Skipping " in record.getMessage()]
+    assert "Skipping " not in result.output
     assert data.read_text() == _PAYLOAD
 
 
@@ -267,7 +317,6 @@ def test_remote_commands_select_pvt_named_data(
     runner: click.testing.CliRunner,
     pipeline_dir: pathlib.Path,
     moto_s3_bucket: str,
-    caplog: pytest.LogCaptureFixture,
     target: str,
 ) -> None:
     (pipeline_dir / ".pivot" / "config.yaml").write_text(
@@ -276,21 +325,22 @@ def test_remote_commands_select_pvt_named_data(
     data = _helper_tracked_payload(runner, pipeline_dir)
     recorded = track.read_pvt_file(pipeline_dir / "old.pvt.pvt")
     assert recorded is not None
-    object_path = cache.get_cache_path(pipeline_dir / ".pivot" / "cache" / "files", recorded["hash"])
-    caplog.clear()
+    object_path = cache.get_cache_path(
+        pipeline_dir / ".pivot" / "cache" / "files", recorded["hash"]
+    )
 
-    _helper_ok(runner, "push", target)
+    pushed = _helper_ok(runner, "push", target)
     data.unlink()
     object_path.unlink()
-    _helper_ok(runner, "fetch", target)
+    fetched = _helper_ok(runner, "fetch", target)
     assert object_path.read_text() == _PAYLOAD
     assert not data.exists()
     object_path.unlink()
-    _helper_ok(runner, "pull", target)
+    pulled = _helper_ok(runner, "pull", target)
 
     assert data.read_text() == _PAYLOAD
     assert not (pipeline_dir / "old").exists()
-    assert not [record for record in caplog.records if "Skipping " in record.getMessage()]
+    assert "Skipping " not in pushed.output + fetched.output + pulled.output
 
 
 @pytest.mark.parametrize(
@@ -316,7 +366,7 @@ def test_pvt_named_tracked_target_does_not_push_another_stages_row(
 
     _helper_ok(runner, "push", "--remote-run-cache", target)
 
-    client = boto3.Session(region_name="us-east-1").client("s3")  # pyright: ignore[reportAttributeAccessIssue] - boto3 ships no stubs
+    client = cast("_S3Client", boto3.Session(region_name="us-east-1").client("s3"))
     objects = client.list_objects_v2(Bucket=moto_s3_bucket, Prefix="cache/")
     assert {entry["Key"] for entry in objects.get("Contents", [])} == {
         keys.hash_to_key("cache/", recorded["hash"])

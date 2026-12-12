@@ -1854,6 +1854,8 @@ def collect_roots(
                 scope["root"], {}, scope["state_dir"], object_root
             )
             for pvt_path in walked.pvt_paths:
+                if track.data_path_for(pvt_path) == pvt_path:
+                    continue
                 roots["counts"]["pvt_files"] += 1
                 with _listing_refusal(scope, "pvt"):
                     roots["named"] |= _pvt_keys(pvt_path, object_root, stage_member)

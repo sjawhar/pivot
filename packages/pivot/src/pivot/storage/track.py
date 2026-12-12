@@ -322,6 +322,17 @@ def get_data_path(pvt_path: pathlib.Path) -> pathlib.Path:
     return pvt_path.with_suffix("")
 
 
+def data_path_for(path: pathlib.Path) -> pathlib.Path:
+    """Resolve a data-or-sidecar path; an entry at its own sidecar makes it data."""
+    if path.suffix != ".pvt":
+        return path
+    try:
+        get_pvt_path(path).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return get_data_path(path)
+    return path
+
+
 def _followed_mode(path: pathlib.Path) -> int | None:
     """The mode of what stands at ``path``, symlinks followed, from one ``stat``, which never
     opens the path, so a FIFO never holds it up. None where nothing does: a ``stat`` error that
@@ -626,7 +637,7 @@ def _read_pvt_files(
 ) -> dict[str, PvtData]:
     result = dict[str, PvtData]()
     for pvt_path in candidates:
-        if not pvt_path.is_file():
+        if data_path_for(pvt_path) == pvt_path or not pvt_path.is_file():
             continue
         parsed = _load_pvt(pvt_path)
         data = parsed[0] if isinstance(parsed, tuple) else None
