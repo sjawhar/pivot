@@ -33,7 +33,6 @@ class _Probe:
     contexts: set[int]
     next_call: int
     next_context: int
-    gated: bool
     stop_observed: bool
     armed_context: int | None
     native_type: type[RustNotify]
@@ -45,7 +44,6 @@ class _Probe:
         self.contexts = set[int]()
         self.next_call = 0
         self.next_context = 0
-        self.gated = False
         self.stop_observed = False
         self.armed_context = None
         self.native_type = watchfiles.main.RustNotify  # pyright: ignore[reportPrivateImportUsage] - watchfiles.main re-exports RustNotify from _rust_notify
@@ -96,8 +94,7 @@ class _NativeStop:
     def is_set(self) -> bool:
         gated = False
         with self.probe.lock:
-            if not self.probe.gated and (self.probe.directory / "arm").exists():
-                self.probe.gated = True
+            if self.probe.armed_context is None and (self.probe.directory / "arm").exists():
                 self.probe.armed_context = self.context
                 gated = True
                 # This callback is made by RustNotify.watch, not its Python wrapper.
@@ -108,11 +105,7 @@ class _NativeStop:
         if stopped:
             hold_final = False
             with self.probe.lock:
-                if (
-                    self.probe.gated
-                    and not self.probe.stop_observed
-                    and self.probe.armed_context == self.context
-                ):
+                if not self.probe.stop_observed and self.probe.armed_context == self.context:
                     self.probe.stop_observed = True
                     hold_final = True
                     self.probe._record_locked("stop_observed", call=self.call, context=self.context)

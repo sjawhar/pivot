@@ -368,7 +368,7 @@ class _NativeTuiRun:
         path = self.directory / "native.jsonl"
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text().splitlines()]
+        return helpers.jsonl_events(path.read_text())
 
     def diagnostics(self) -> str:
         return self.log.read_text(errors="replace") + "\n" + repr(self.records())
@@ -835,7 +835,8 @@ def test_a_pipeline_loaded_after_an_edit_reads_and_fills_the_new_state_dir_s_cac
         assert _cached_keys(root / state_dir, b"fp:") == 4, (state_dir, ran.stderr)
 
 
-# C1/C2/C4 run only in CI or plan v10's pinned builds-bet c-quit Job, never in the issue pod.
+# These tests abandon daemon imports: run them only in isolated CI/build jobs, never in the
+# issue pod.
 # Record the runtime surface with these commands alongside the pytest/JUnit output:
 # readlink -f /usr/bin/python3.13
 # /usr/bin/python3.13 -VV
