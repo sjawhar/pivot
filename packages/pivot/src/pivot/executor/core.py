@@ -636,7 +636,10 @@ def _plain_build_call(instructions: Sequence[dis.Instruction], start: int) -> bo
 
 
 def _class_body_states(code: _stdlib_types.CodeType) -> _ClassScopeStates:
-    """The class body's control flow and definitely bound names before each instruction."""
+    """The class body's control flow and definitely bound names before each instruction. An
+    exception handler is entered with the names bound before each instruction of its protected
+    range, so it keeps only what every instruction there that can raise has bound: neither an
+    empty entry state nor the protected block's final state."""
     instructions = list(dis.get_instructions(code))
     offsets = {instruction.offset: index for index, instruction in enumerate(instructions)}
     successors = [list[tuple[int, bool]]() for _ in instructions]
