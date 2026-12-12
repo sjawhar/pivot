@@ -181,8 +181,13 @@ discovery's checked loader):
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
 - `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its
-  cleanup. A stage that catches it and returns has its result discarded before any output is
-  written.
+  cleanup. If Python discards that exact `WorkerTerminated` instance at a weakref callback or
+  `__del__` finalizer boundary, Pivot's `sys.unraisablehook` confirms the discarded instance and
+  arms a one-shot continuation (`sys.monitoring`, falling back to `sys.settrace`) to redeliver the
+  stop signal on the caller's next instruction, without silencing other unraisable reports or
+  extending the 10 s grace. A stage that replaces `sys.unraisablehook` itself bypasses this
+  recovery and falls back to the 10 s grace. A stage that catches `WorkerTerminated` and returns
+  has its result discarded before any output is written.
 - Every exit first SIGKILLs the processes still descended from the worker (psutil). A process
   that detached from that tree is not reached.
 

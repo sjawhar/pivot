@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from multiprocessing import Queue
     from multiprocessing.process import BaseProcess
-    from types import ModuleType, TracebackType
+    from types import CodeType, FrameType, ModuleType, TracebackType
 
 
 logger = logging.getLogger(__name__)
@@ -637,6 +637,11 @@ _EXIT_PERMIT_POLL_S = 1.0
 # (``unwind_when_stopped``), so a stop sent while it starts waits for those handlers.
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
+# Tool name and lookup order when arming one-shot stop recovery via ``sys.monitoring``.
+# Prefer the two unreserved IDs (3, 4) before profiler/coverage/debugger/optimizer slots.
+_RECOVERY_TOOL_NAME = "pivot.worker_stop_recovery"
+_RECOVERY_TOOL_IDS = (3, 4, 2, 1, 0, 5)
+
 
 class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as KeyboardInterrupt does
     """Raised in a worker's running stage when its run is cancelled or its Pivot process dies.
@@ -677,17 +682,32 @@ class _StopState:
     stop_requested: bool = False
     # WorkerTerminated was raised into the running stage; never raise it again mid-cleanup.
     interrupted: bool = False
+    # The exact WorkerTerminated instance raised by the stop handler, and which signal raised it.
+    # Matched by object identity in ``_recover_discarded_stop`` if Python discards it at a
+    # weakref callback or finalizer boundary.
+    interrupted_exc: WorkerTerminated | None = None
+    interrupted_signal: int | None = None
     # The worker exits once the running stage has unwound and it may exit (``_exit_permitted``),
     # after SIGTERM or parent death; it runs no stage meanwhile.
     exit_requested: bool = False
     exit_timer_started: bool = False
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     # Read once by ``unwind_when_stopped``: the Pivot process that started this worker, the
-    # semaphore loky gave it (None in a process multiprocessing did not start), and whether it
-    # inherited SIGTERM as ignored.
+    # semaphore loky gave it (None in a process multiprocessing did not start), whether it
+    # inherited SIGTERM as ignored, and the unraisable hook replaced by stop recovery.
     parent_pid: int | None = None
     exit_lock: _ExitLock | None = None
     sigterm_ignored: bool = False
+    previous_unraisablehook: Callable[[sys.UnraisableHookArgs], Any] | None = None
+    # Pending one-shot recovery armed after a discarded stop, cleared on fire or stage exit.
+    recovery_tool_id: int | None = None
+    recovery_code: CodeType | None = None
+    recovery_frame: FrameType | None = None
+    recovery_signal: int | None = None
+    recovery_using_trace: bool = False
+    recovery_previous_trace: Callable[[FrameType, str, Any], Any] | None = None
+    recovery_previous_frame_trace: Callable[[FrameType, str, Any], Any] | None = None
+    recovery_previous_frame_opcodes: bool = False
 
 
 _stop = _StopState()
@@ -738,6 +758,29 @@ def _tgkill() -> Callable[[int, int, int], int] | None:
     )
 
 
+def _send_main_thread_signal(pid: int, signum: int) -> None:
+    """Send ``signum`` to the main thread of worker ``pid`` via tgkill, else ``os.kill``."""
+    tgkill = _tgkill()
+    if tgkill is None:
+        os.kill(pid, signum)
+        return
+    # A process's main thread has the process's id as its thread id. tgkill to a process whose
+    # main thread has exited while others run reaches no thread; a loky worker never gets there,
+    # because it leaves its main thread only through os._exit, which ends the whole process.
+    if tgkill(pid, pid, signum) == 0:
+        return
+    error = ctypes.get_errno()
+    if error == errno.ESRCH:
+        raise ProcessLookupError(error, os.strerror(error))
+    logger.warning(
+        "tgkill could not send %s to worker %s (%s); sending it to the process",
+        signal.Signals(signum).name,
+        pid,
+        os.strerror(error),
+    )
+    os.kill(pid, signum)
+
+
 def terminate(pid: int) -> None:
     """Send worker ``pid`` SIGTERM (``_stop_worker``) at its main thread, where its stage runs.
 
@@ -765,24 +808,7 @@ def terminate(pid: int) -> None:
     ``WorkerPool`` SIGKILLs the worker after the grace; with ``os.kill`` another thread could
     take it and the worker exit sooner. Its cleanup runs either way, from Ctrl-C's SIGINT.
     """
-    tgkill = _tgkill()
-    if tgkill is None:
-        os.kill(pid, signal.SIGTERM)
-        return
-    # A process's main thread has the process's id as its thread id. tgkill to a process whose
-    # main thread has exited while others run reaches no thread; a loky worker never gets there,
-    # because it leaves its main thread only through os._exit, which ends the whole process.
-    if tgkill(pid, pid, signal.SIGTERM) == 0:
-        return
-    error = ctypes.get_errno()
-    if error == errno.ESRCH:
-        raise ProcessLookupError(error, os.strerror(error))
-    logger.warning(
-        "tgkill could not send SIGTERM to worker %s (%s); sending it to the process",
-        pid,
-        os.strerror(error),
-    )
-    os.kill(pid, signal.SIGTERM)
+    _send_main_thread_signal(pid, signal.SIGTERM)
 
 
 def kill_descendants(pid: int) -> None:
@@ -871,6 +897,144 @@ def _start_exit_timer() -> None:
     )
 
 
+def _raise_stop(signum: int) -> NoReturn:
+    """Record and raise one specific ``WorkerTerminated`` instance for ``signum``."""
+    exc = WorkerTerminated()
+    _stop.interrupted = True
+    _stop.interrupted_exc = exc
+    _stop.interrupted_signal = signum
+    raise exc
+
+
+def _disarm_recovery() -> None:
+    """Clear any pending one-shot stop recovery and release its monitoring or trace hook."""
+    tool_id = _stop.recovery_tool_id
+    code = _stop.recovery_code
+    frame = _stop.recovery_frame
+    using_trace = _stop.recovery_using_trace
+    previous_trace = _stop.recovery_previous_trace
+    previous_frame_trace = _stop.recovery_previous_frame_trace
+    previous_frame_opcodes = _stop.recovery_previous_frame_opcodes
+
+    _stop.recovery_tool_id = None
+    _stop.recovery_code = None
+    _stop.recovery_frame = None
+    _stop.recovery_signal = None
+    _stop.recovery_using_trace = False
+    _stop.recovery_previous_trace = None
+    _stop.recovery_previous_frame_trace = None
+    _stop.recovery_previous_frame_opcodes = False
+
+    if tool_id is not None:
+        if code is not None:
+            sys.monitoring.set_local_events(tool_id, code, 0)
+        sys.monitoring.register_callback(tool_id, sys.monitoring.events.INSTRUCTION, None)
+        sys.monitoring.free_tool_id(tool_id)
+
+    if using_trace:
+        sys.settrace(previous_trace)
+        if frame is not None:
+            frame.f_trace_opcodes = previous_frame_opcodes
+            frame.f_trace = previous_frame_trace
+
+
+def _redeliver_on_instruction(_code: CodeType, _offset: int) -> None:
+    """One-shot ``sys.monitoring`` callback: redeliver a discarded stop in ``recovery_frame``."""
+    caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - inspect monitored frame
+    if caller is not _stop.recovery_frame:
+        return
+    signum = _stop.recovery_signal
+    _disarm_recovery()
+    if not _stop.stage_running or signum is None:
+        return
+    if _stop.exit_requested:
+        signum = signal.SIGTERM
+    _stop.interrupted = False
+    _send_main_thread_signal(os.getpid(), signum)
+
+
+def _redeliver_on_trace(
+    frame: FrameType, event: str, arg: Any
+) -> Callable[[FrameType, str, Any], Any] | None:
+    """Fallback trace wrapper when all six ``sys.monitoring`` tool IDs are already occupied."""
+    if frame is _stop.recovery_frame and event in ("opcode", "line", "return"):
+        signum = _stop.recovery_signal
+        previous_frame_trace = _stop.recovery_previous_frame_trace
+        previous_frame_opcodes = _stop.recovery_previous_frame_opcodes
+        _disarm_recovery()
+        next_trace = previous_frame_trace
+        if previous_frame_trace is not None and (event != "opcode" or previous_frame_opcodes):
+            next_trace = previous_frame_trace(frame, event, arg)
+            frame.f_trace = next_trace
+        if _stop.stage_running and signum is not None:
+            if _stop.exit_requested:
+                signum = signal.SIGTERM
+            _stop.interrupted = False
+            _send_main_thread_signal(os.getpid(), signum)
+        return next_trace
+    if frame is _stop.recovery_frame:
+        previous_frame_trace = _stop.recovery_previous_frame_trace
+        if previous_frame_trace is not None:
+            _stop.recovery_previous_frame_trace = previous_frame_trace(frame, event, arg)
+        return _redeliver_on_trace
+    if event == "call":
+        previous_trace = _stop.recovery_previous_trace
+        return previous_trace(frame, event, arg) if previous_trace is not None else None
+    return None
+
+
+def _arm_recovery(caller: FrameType, signum: int) -> None:
+    """Arm one-shot stop redelivery on the next instruction of ``caller``."""
+    for tool_id in _RECOVERY_TOOL_IDS:
+        if sys.monitoring.get_tool(tool_id) is not None:
+            continue
+        try:
+            sys.monitoring.use_tool_id(tool_id, _RECOVERY_TOOL_NAME)
+        except ValueError:
+            continue
+        _stop.recovery_tool_id = tool_id
+        _stop.recovery_code = caller.f_code
+        _stop.recovery_frame = caller
+        _stop.recovery_signal = signum
+        sys.monitoring.register_callback(
+            tool_id, sys.monitoring.events.INSTRUCTION, _redeliver_on_instruction
+        )
+        sys.monitoring.set_local_events(tool_id, caller.f_code, sys.monitoring.events.INSTRUCTION)
+        return
+
+    # All six monitoring tool IDs are occupied: fall back to a chaining trace wrapper.
+    _stop.recovery_frame = caller
+    _stop.recovery_signal = signum
+    _stop.recovery_using_trace = True
+    _stop.recovery_previous_trace = sys.gettrace()
+    _stop.recovery_previous_frame_trace = caller.f_trace
+    _stop.recovery_previous_frame_opcodes = caller.f_trace_opcodes
+    sys.settrace(_redeliver_on_trace)
+    caller.f_trace = _redeliver_on_trace
+    caller.f_trace_opcodes = True
+
+
+def _recover_discarded_stop(unraisable: sys.UnraisableHookArgs) -> None:
+    """Confirm and recover an exact ``WorkerTerminated`` instance discarded at a C boundary."""
+    if (
+        threading.current_thread() is threading.main_thread()
+        and _stop.stage_running
+        and _stop.interrupted_exc is not None
+        and unraisable.exc_value is _stop.interrupted_exc
+    ):
+        signum = _stop.interrupted_signal
+        _stop.interrupted_exc = None
+        _stop.interrupted_signal = None
+        caller = sys._getframe(0).f_back  # pyright: ignore[reportPrivateUsage] - nearest frame
+        if caller is None:
+            return
+        target = signal.SIGTERM if _stop.exit_requested or signum is None else signum
+        _arm_recovery(caller, target)
+        return
+    previous = _stop.previous_unraisablehook or sys.__unraisablehook__
+    previous(unraisable)
+
+
 def _interrupt_stage(_signum: int, _frame: object) -> None:
     """SIGINT handler of a worker: Ctrl-C at a terminal, which reaches Pivot and its workers at
     once. Interrupt the running stage once, so its cleanup runs, and keep the worker up until
@@ -879,8 +1043,7 @@ def _interrupt_stage(_signum: int, _frame: object) -> None:
     if not _stop.stage_running or _stop.interrupted:
         return
     _stop.stop_requested = True
-    _stop.interrupted = True
-    raise WorkerTerminated
+    _raise_stop(signal.SIGINT)
 
 
 def _stop_worker(_signum: int, _frame: object) -> None:
@@ -907,9 +1070,10 @@ def _stop_worker(_signum: int, _frame: object) -> None:
             _exit_worker(0)
         return
     if _stop.interrupted:
+        if _stop.recovery_signal is not None:
+            _stop.recovery_signal = signal.SIGTERM
         return
-    _stop.interrupted = True
-    raise WorkerTerminated
+    _raise_stop(signal.SIGTERM)
 
 
 def _raise_if_stopped() -> None:
@@ -956,6 +1120,9 @@ def unwind_when_stopped(parent_pid: int) -> None:
     # loky worker and holds no semaphore.
     if multiprocessing.parent_process() is not None:
         _stop.exit_lock = _exit_lock_of(multiprocessing.current_process())
+    if sys.unraisablehook is not _recover_discarded_stop:
+        _stop.previous_unraisablehook = sys.unraisablehook
+        sys.unraisablehook = _recover_discarded_stop
     signal.signal(signal.SIGTERM, _stop_worker)
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signal.signal(signal.SIGINT, _interrupt_stage)
@@ -1878,7 +2045,10 @@ def user_code_files() -> list[str]:
 def _begin_stage() -> None:
     """Mark a stage running, clearing a Ctrl-C that interrupted the previous one. The running
     flag is set last, so a stop signal before it is handled as one to an idle worker."""
+    _disarm_recovery()
     _stop.interrupted = False
+    _stop.interrupted_exc = None
+    _stop.interrupted_signal = None
     if not _stop.exit_requested:
         _stop.stop_requested = False
     _stop.stage_running = True
@@ -1920,6 +2090,9 @@ def execute_stage(
         )
     finally:
         _stop.stage_running = False
+        _stop.interrupted_exc = None
+        _stop.interrupted_signal = None
+        _disarm_recovery()
         # Every way out of the stage drops its recorded failure, whose frames hold the stage's
         # locals and loaded inputs, so a warm worker does not keep them until its next stage.
         stage_io.clear()
