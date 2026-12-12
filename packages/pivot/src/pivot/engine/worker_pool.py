@@ -347,7 +347,7 @@ class WorkerPool:
         self._in_run = False
         self._stop_keepalives()
         if self._executor is not None:
-            self._executor.shutdown(wait=True)
+            executor_core.shutdown_executor(self._executor, kill_workers=False)
             self._executor = None
         if self._manager is not None:
             self._manager.shutdown()
@@ -370,6 +370,10 @@ class WorkerPool:
         Before its grace expires, a worker whose coordinator still lives waits for permission
         to exit (``worker.permit_exit``), so a group SIGTERM cannot end its cleanup early merely
         because an idle sibling received the signal first.
+
+        The stop then waits, at most 5 s in all, for loky's manager thread and the call queue's
+        feeder thread (``executor_core.shutdown_executor``), so the call queue's semaphores are
+        released here and not on a daemon thread that pivot's exit can stop.
         """
         self._accepting = False
         self._in_run = False
@@ -382,7 +386,7 @@ class WorkerPool:
                     self._stop_workers(executor)
                 finally:
                     # Only shutdown wakes loky's manager thread once its workers are gone.
-                    executor.shutdown(wait=False, kill_workers=True)
+                    executor_core.shutdown_executor(executor, kill_workers=True)
         finally:
             if self._manager is not None:
                 self._manager.shutdown()
