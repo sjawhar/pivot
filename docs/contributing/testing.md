@@ -131,56 +131,17 @@ and JSON consumers, and `packages/pivot/tests/fingerprint/test_recursion_gc.py` 
 `packages/pivot/tests/test_gc_guard.py` holds the guard's nested-scope, overlapping-thread,
 failed-entry and real-fork cases.
 
-`packages/pivot/tests/recursion_gc_support.py` holds the finalizer, monitoring, run, GC-state
-and thread-overlap instrumentation. `packages/pivot/tests/recursion_gc_cases.py` defines each
-boundary once, with its deep-input and non-recursion-error preparations together. Rows 2, 3,
-5 and 6 use those same cases, partitioned by domain without a separate error inventory. The
-support modules contain no collected tests.
+Use `sys.monitoring` to arm automatic collection near the recursion limit. An explicit
+`gc.collect()` still runs while automatic collection is disabled, so collect explicitly only
+before and after the walk. Compare clean and armed calls at the same stack depth, because a
+deep-input refusal can depend on the remaining frames.
 
-The finalizers need 20 stack frames and record completion or failure. The tests arm automatic
-collection near the recursion limit with `sys.monitoring`, then compare the result with a clean
-run at the same stack depth. They collect explicitly only before and after the walk:
-`gc.collect()` inside the walk would still collect while automatic collection is disabled, so
-it would not exercise the same case.
+Protect error-to-text conversion separately from the call under test. Pydantic renders a
+refused input recursively again in `str(ValidationError)`, which can create a second GC fault.
+Initialize Hypothesis's persistent Python GC timing callback in isolated runs, because earlier
+`@given` tests leave it installed.
 
-The harness pauses automatic collection only while converting a caught error to text, not
-around the call under test. Pydantic renders a refused input recursively again in
-`str(ValidationError)`, after the validator's own pause ends. That reporting walk must not
-introduce a second GC fault. Each test module has a local fixture that calls the shared
-initialization helper for Hypothesis's persistent Python GC timing callback. Isolated runs
-therefore also exercise the process state left by earlier `@given` tests, without a globally
-autouse fixture.
-
-Each guarded walk also has cases for a caller that disabled collection, a non-recursion error,
-and overlapping threads. In the shared issue pod, run only small named non-fork checks:
-
-```bash
-uv run pytest \
-  packages/pivot/tests/test_gc_guard.py::test_gc_guard_nested_scopes_restore_state \
-  --cov --cov-fail-under=0
-```
-
-Whole boundary files perform no fork or reaper operations, but a full selection can exceed the
-pod's three-minute work limit. Send runs that exceed that limit to a Job; do not reduce the
-tests to make them fit. On a suitable machine without that work limit, run both complete
-boundary files and every non-fork guard function in one pytest process:
-
-```bash
-uv run pytest \
-  packages/pivot/tests/test_recursion_gc_guard.py \
-  packages/pivot/tests/fingerprint/test_recursion_gc.py \
-  packages/pivot/tests/test_gc_guard.py::test_gc_guard_nested_scopes_restore_state \
-  packages/pivot/tests/test_gc_guard.py::test_gc_guard_failed_entry_restores_state \
-  packages/pivot/tests/test_gc_guard.py::test_gc_guard_failed_entry_preserves_active_pause \
-  packages/pivot/tests/test_gc_guard.py::test_gc_guard_thread_overlap_keeps_gc_disabled_until_last_thread_exits \
-  --cov --cov-fail-under=0
-```
-
-The fork cases use real `os.fork()` and reap their children; one starts a subprocess that
-forks. Each fork callback writes its short marker and newline together with one `os.write`,
-so parent and child cannot interleave parts of a record in the shared capture pipe.
-Run the complete guard file only in remote CI or a Job, never in the shared issue pod.
-In that remote environment, run all three test files together:
+Run the boundary and guard suites together:
 
 ```bash
 uv run pytest \
@@ -190,12 +151,9 @@ uv run pytest \
   --cov --cov-fail-under=0
 ```
 
-Guard-entry cases inject one-shot failures before and after disabling GC or registering the
-calling thread. Failed `__enter__` gets no `__exit__`: entry must undo its collector and
-bookkeeping changes, preserve existing pauses, and re-raise the same exception object without
-changing thresholds. The cases check a later balanced pause and a fork after failed registration;
-only real pauses on the surviving thread may remain in the child. Cleanup assumes no second
-interruption.
+The guard suite uses real `os.fork()` and reaps its children. If the environment prohibits
+these operations, select non-fork test functions by name instead of running the whole file.
+Use one-shot fault injection so cleanup can finish without a second injected interruption.
 
 ## Coverage
 

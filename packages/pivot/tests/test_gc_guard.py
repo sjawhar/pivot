@@ -125,7 +125,6 @@ def isolated_gc_guard_entry(monkeypatch: pytest.MonkeyPatch) -> Generator[pytest
     before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
     try:
         with monkeypatch.context() as isolated:
-            # A red assertion must not leave the old guard's leaked counts in the test process.
             isolated.setattr(gc_guard, "_depth", 0)
             isolated.setattr(gc_guard, "_was_enabled", False)
             isolated.setattr(gc_guard, "_thread_depths", dict[int, int]())
@@ -419,7 +418,6 @@ def test_gc_guard_fork_child_restores_state(
     enabled: bool,
     expected_at_fork: bool,
 ) -> None:
-    # Job/CI only: forking or reaping in the shared issue pod can end other agents' work.
     before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
     entered, leave = threading.Event(), threading.Event()
     errors = list[BaseException]()
@@ -508,7 +506,6 @@ def test_gc_guard_failed_entry_fork_keeps_only_surviving_pauses(
     fault: _EntryFault,
     error_type: type[BaseException],
 ) -> None:
-    # Job/CI only: forking or reaping in the shared issue pod can end other agents' work.
     gc.set_threshold(711, 11, 11)
     support._helper_set_gc_enabled(enabled)
     with _helper_guard_pauses_elsewhere(other_pauses):
@@ -555,7 +552,6 @@ def test_gc_guard_failed_entry_fork_keeps_only_surviving_pauses(
 
 
 def test_gc_guard_fork_callback_registered_first_can_pause() -> None:
-    # Job/CI only: this subprocess forks; forking in the shared issue pod can end other agents' work.
     script = """
 import functools
 import gc
