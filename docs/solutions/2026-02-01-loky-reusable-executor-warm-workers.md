@@ -196,7 +196,12 @@ when accepting a worker's clean exit or shutting down its executor; Pivot's stop
 only after detaching the worker. An upgrade must recheck this handshake (`executor/AGENTS.md`).
 Once `_processes` is cleared,
 only `executor.shutdown` wakes loky's manager thread, so `hard_cancel` calls it in a `finally`: a
-coordinator whose manager thread is left waiting never exits. Start any new long-lived child
+coordinator whose manager thread is left waiting never exits. After `executor.shutdown` the stop
+waits, at most 5 s in all, for loky's manager thread and the call queue's feeder thread
+(`core.shutdown_executor`), so the queue's three semaphores are unlinked and taken off loky's
+resource tracker on the stop's thread; a daemon feeder that dropped them last could be stopped by
+the exit between the two, and the tracker then reported a leaked semlock. `WorkerPool.shutdown`
+stops the executor the same way. Start any new long-lived child
 process with one of these initializers.
 
 The SIGTERM goes to the main thread (`tgkill`), not to the process (`os.kill`), because the stage

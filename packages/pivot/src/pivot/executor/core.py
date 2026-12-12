@@ -24,6 +24,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 import types as _stdlib_types
 import typing
 import weakref
@@ -3264,6 +3265,40 @@ def create_fresh_executor(
 ) -> loky.ProcessPoolExecutor:
     """Force loky to replace its reusable executor without waiting for a worker to warm."""
     return _get_executor(max_workers, idle_timeout_s=idle_timeout_s, kill_workers=True)
+
+
+# The longest ``shutdown_executor`` waits for loky's manager and feeder threads, both together.
+_EXECUTOR_THREADS_JOIN_S: Final = 5.0
+
+
+def shutdown_executor(executor: loky.ProcessPoolExecutor, *, kill_workers: bool) -> None:
+    """Shut ``executor`` down, then wait for its manager thread and its call queue's feeder.
+
+    The call queue holds three named semaphores; when the last reference to the queue goes, each
+    is unlinked and then taken off loky's resource tracker, on the thread that dropped it. The
+    feeder, a daemon thread that nothing waits for, holds the queue through its arguments and can
+    drop it last: an exit then stops that thread between a semaphore's unlink and its write to the
+    tracker, and the tracker reports the semaphore leaked. Holding the queue here until both
+    threads have ended makes the last reference go on the calling thread, so the semaphores are
+    cleaned up before this returns. The two waits share ``_EXECUTOR_THREADS_JOIN_S``; a thread
+    still running then is left, and the queue is cleaned up at exit, as without the wait.
+    """
+    # loky internals: ``_call_queue`` and ``_executor_manager_thread``, which ``shutdown`` sets to
+    # None, and the queue's feeder thread ``_thread``. Check them in a new loky release before
+    # widening ``loky>=3.5.6,<3.8``.
+    call_queue = executor._call_queue
+    manager_thread = executor._executor_manager_thread
+    executor.shutdown(wait=False, kill_workers=kill_workers)
+    deadline = time.monotonic() + _EXECUTOR_THREADS_JOIN_S
+    if manager_thread is not None:
+        manager_thread.join(max(0.0, deadline - time.monotonic()))
+        # A manager thread still running may be starting the feeder, which cannot be joined yet.
+        if manager_thread.is_alive():
+            return
+    # Read only now: the manager thread's first put to the queue starts the feeder.
+    feeder_thread = None if call_queue is None else call_queue._thread
+    if feeder_thread is not None:
+        feeder_thread.join(max(0.0, deadline - time.monotonic()))
 
 
 # Whether the coordinator sends each module cloudpickle pickles by value that a stage reads through
