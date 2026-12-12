@@ -13,6 +13,7 @@ GENERIC_REPORTS = (
     "Internal error",
     "maximum recursion depth exceeded",
     "Maximum serialization depth exceeded",
+    "Circular reference detected (depth exceeded)",
     "Traceback",
 )
 

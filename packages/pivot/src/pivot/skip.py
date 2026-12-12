@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from pivot import types
+from pivot import gc_guard, types
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
@@ -355,7 +355,13 @@ def params_equal(old: object, new: object) -> bool:
     (``parameters.get_effective_params``), so the text is the canonical encoding. Python
     equality alone would call a NaN param changed on every run, because nan != nan.
     """
-    return json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True)
+    try:
+        with gc_guard.pause_gc():
+            return json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True)
+    except RecursionError:
+        # Current params are capped at depth 254 by Pydantic, so a value past CPython's C JSON
+        # recursion limit cannot equal them.
+        return False
 
 
 def diff_dep_hashes(

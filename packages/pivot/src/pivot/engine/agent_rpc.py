@@ -1017,6 +1017,7 @@ class AgentRpcSource:
                 if not line.strip():
                     continue
 
+                method_for_error: str | None = None
                 try:
                     request = _REQUEST_DECODER.decode(line.decode())
                 except (ValueError, RecursionError):
@@ -1025,12 +1026,27 @@ class AgentRpcSource:
                     # its recursion limit, or an integer of more than 4,300 digits
                     response = _json_rpc_error(-32700, "Parse error", None)
                 else:
+                    if isinstance(request, dict):
+                        raw_method = cast("dict[object, object]", request).get("method")
+                        if isinstance(raw_method, str):
+                            method_for_error = raw_method
                     response = await self._handle_request(request, send)
 
-                if response is not None and not await self._send_response(
-                    conn, _encode_wire(response)
-                ):
-                    return
+                if response is not None:
+                    try:
+                        wire_bytes = _encode_wire(response)
+                    except rpc_wire.WireNestingError:
+                        label = (
+                            f"RPC '{method_for_error}' reply" if method_for_error else "RPC reply"
+                        )
+                        fallback = _json_rpc_error(
+                            _ERR_INTERNAL,
+                            f"{label} is nested too deep to encode",
+                            response["id"],
+                        )
+                        wire_bytes = _encode_wire(fallback)
+                    if not await self._send_response(conn, wire_bytes):
+                        return
 
     async def _handle_request(
         self,

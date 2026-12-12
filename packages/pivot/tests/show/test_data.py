@@ -5,6 +5,7 @@ import json
 import math
 import random
 import struct
+import sys
 import typing
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ from pivot.types import (
     RowChange,
     SchemaChange,
 )
+from tests import deep_input_support, recursion_gc_support
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -2327,3 +2329,74 @@ def test_select_data_files_head_outs_not_list(
     result = _select(["."])["head_hashes"]
 
     assert result == {"data/process_data.csv": None}
+
+
+def test_read_jsonl_deep_line_refuses_naming_file(tmp_path: Path) -> None:
+    path = tmp_path / "deep.jsonl"
+    text = '{"val":' + "[" * 15000 + "1" + "]" * 15000 + "}\n"
+    path.write_text(text)
+    with pytest.raises(data.DataError) as refused:
+        data.load_dataframe(path, DataFileFormat.JSONL)
+    assert str(refused.value) == f"Data file {path} is nested too deep to parse (line 1)"
+    deep_input_support.assert_no_generic_report(str(refused.value))
+    assert path.read_text() == text
+
+
+def test_read_jsonl_keeps_decoder_boundary(tmp_path: Path) -> None:
+    # CPython 3.13 C JSON decoder limit is 10 * sys.getrecursionlimit() (measured base max 9982 at
+    # stack depth 31 under pytest, 9997 standalone); margin 10 keeps the boundary close to base.
+    path = tmp_path / "deep.jsonl"
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 10
+    path.write_text('{"val":' + "[" * depth + "1" + "]" * depth + "}\n")
+    frame = data.load_dataframe(path, DataFileFormat.JSONL)
+    assert (len(frame), list(frame.columns)) == (1, ["val"])
+
+
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+def test_diff_data_files_keeps_stack_safe_deep_rows(tmp_path: Path, suffix: str) -> None:
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 60) // 2
+    old = tmp_path / f"old.{suffix}"
+    new = tmp_path / f"new.{suffix}"
+    record = '{"id":1,"val":' + "[" * depth + "LEAF" + "]" * depth + "}"
+    text = "[" + record + "]" if suffix == "json" else record + "\n"
+    old.write_text(text.replace("LEAF", "1"))
+    new.write_text(text.replace("LEAF", "2"))
+    result = data.diff_data_files(
+        old,
+        new,
+        "data/p/deep." + suffix,
+        data_format=data.detect_format(old),
+        change_type=ChangeType.MODIFIED,
+    )
+    assert (result["old_rows"], result["new_rows"], result["reorder_only"]) == (1, 1, False)
+    assert [change["change_type"] for change in result["row_changes"]] == [ChangeType.MODIFIED]
+
+
+def test_format_diff_table_deep_value_refuses_naming_file() -> None:
+    value: object = 1
+    for _ in range(1000):
+        value = [value]
+    result = DataDiffResult(
+        path="data/p/deep.json",
+        change_type=ChangeType.MODIFIED,
+        old_rows=1,
+        new_rows=1,
+        old_cols=["val"],
+        new_cols=["val"],
+        schema_changes=[],
+        row_changes=[
+            RowChange(
+                key=0,
+                change_type=ChangeType.MODIFIED,
+                old_values={"val": value},
+                new_values={"val": 1},
+            )
+        ],
+        reorder_only=False,
+        truncated=False,
+        summary_only=False,
+    )
+    with pytest.raises(data.DataError) as refused:
+        data.format_diff_table([result], OutputFormat.JSON)
+    assert str(refused.value) == "Data file data/p/deep.json is nested too deep to format"
+    deep_input_support.assert_no_generic_report(str(refused.value))

@@ -9,6 +9,7 @@ import os
 import shutil
 import socket
 import stat
+import sys
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, cast
@@ -20,7 +21,7 @@ import pytest
 
 from pivot import compose, config, executor, loaders
 from pivot.compose import Pipeline
-from pivot.engine import rpc_wire, sources
+from pivot.engine import rpc_wire, sources, stage_queries
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
@@ -40,7 +41,8 @@ from pivot.types import (
     OnError,
     StageExplanation,
 )
-from tests import helpers
+from tests import deep_input_support, helpers, recursion_gc_support
+from tests.integration import serve_test_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -2723,3 +2725,279 @@ async def test_rpc_diff_output_answers_a_modified_file_with_a_datetime_column(
     assert [change["new_values"] for change in result["row_changes"]] == [
         {"v": 3, "when": "2024-01-04 00:00:00"}
     ]
+
+
+def _helper_deep_rpc_value(depth: int, leaf: int = 1) -> object:
+    value: object = leaf
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _helper_deep_explanation(stage_name: str, depth: int) -> StageExplanation:
+    return StageExplanation(
+        stage_name=stage_name,
+        will_run=True,
+        is_forced=False,
+        reason="Params changed",
+        code_changes=[],
+        param_changes=[
+            {
+                "key": "a_deep",
+                "old_value": _helper_deep_rpc_value(depth),
+                "new_value": None,
+                "change_type": ChangeType.REMOVED,
+            }
+        ],
+        dep_changes=[],
+        upstream_stale=[],
+    )
+
+
+def _helper_store_cached_data(cache_dir: Path, content: str) -> str:
+    source = cache_dir / f"source-{len(content)}-{hash(content) & 0xFFFF}.tmp"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(content)
+    file_hash, _ = cache.hash_file(source)
+    cached = cache.get_cache_path(cache_dir / "files", file_hash)
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, cached)
+    source.unlink()
+    return file_hash
+
+
+@pytest.mark.anyio
+async def test_rpc_events_since_deep_event_returns_named_error_and_keeps_serving(
+    tmp_path: Path,
+) -> None:
+    buffer = EventBuffer(max_events=10)
+    buffer.handle_sync(
+        StageStarted(
+            type="stage_started",
+            seq=1,
+            stage="p/s",
+            index=1,
+            total=1,
+            run_id="run",
+            explanation=_helper_deep_explanation("p/s", 1000),
+        )
+    )
+    socket_path = tmp_path / "agent.sock"
+    async with serve_test_support.empty_engine(tmp_path) as engine:
+        handler = AgentRpcHandler(engine=engine, event_buffer=buffer)
+        async with (
+            serve_test_support.serving(socket_path, handler=handler),
+            await serve_test_support.Connection.open(socket_path) as conn,
+        ):
+            await conn.send(
+                {"jsonrpc": "2.0", "method": "events_since", "params": {"version": 0}, "id": 1}
+            )
+            first = await conn.reply()
+            await conn.send({"jsonrpc": "2.0", "method": "status", "id": 2})
+            second = await conn.reply()
+    assert first == {
+        "jsonrpc": "2.0",
+        "error": {
+            "code": -32603,
+            "message": "RPC 'events_since' reply is nested too deep to encode",
+        },
+        "id": 1,
+    }
+    deep_input_support.assert_no_generic_report(cast("dict[str, str]", first["error"])["message"])
+    assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
+
+
+async def _helper_deep_explain_query(
+    _engine: object, _pipeline: object, stage: str
+) -> StageExplanation:
+    return _helper_deep_explanation(stage, 1000)
+
+
+@pytest.mark.anyio
+async def test_rpc_explain_deep_reply_returns_named_error_on_same_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stage_queries, "explain", _helper_deep_explain_query)
+    socket_path = tmp_path / "agent.sock"
+    async with serve_test_support.empty_engine(tmp_path) as engine:
+        handler = AgentRpcHandler(engine=engine)
+        async with (
+            serve_test_support.serving(socket_path, handler=handler),
+            await serve_test_support.Connection.open(socket_path) as conn,
+        ):
+            await conn.send(
+                {"jsonrpc": "2.0", "method": "explain", "params": {"stage": "p/s"}, "id": 1}
+            )
+            first = await conn.reply()
+            await conn.send({"jsonrpc": "2.0", "method": "status", "id": 2})
+            second = await conn.reply()
+    assert first == {
+        "jsonrpc": "2.0",
+        "error": {"code": -32603, "message": "RPC 'explain' reply is nested too deep to encode"},
+        "id": 1,
+    }
+    deep_input_support.assert_no_generic_report(cast("dict[str, str]", first["error"])["message"])
+    assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "old_text", "new_text"),
+    [
+        pytest.param(
+            "data/p/make_data.json",
+            '[{"id":1,"val":' + "[" * 500 + "1" + "]" * 500 + "}]",
+            '[{"id":1,"val":' + "[" * 500 + "2" + "]" * 500 + "}]",
+            id="json-500",
+        ),
+        pytest.param(
+            "data/p/make_data.json",
+            '[{"id":1,"val":' + "[" * 15000 + "1" + "]" * 15000 + "}]",
+            '[{"id":1,"val":' + "[" * 15000 + "2" + "]" * 15000 + "}]",
+            id="json-15000",
+        ),
+        pytest.param(
+            "data/p/make_data.jsonl",
+            '{"__pivot_dataframe_metadata__":{"version":1,'
+            + '"columns":[{"name":"id","dtype":"int64"},{"name":"val","dtype":"object"}],'
+            + '"temporal_columns":{}}}\n'
+            + '{"id":1,"val":'
+            + "[" * 15000
+            + "1"
+            + "]" * 15000
+            + "}\n",
+            '{"__pivot_dataframe_metadata__":{"version":1,'
+            + '"columns":[{"name":"id","dtype":"int64"},{"name":"val","dtype":"object"}],'
+            + '"temporal_columns":{}}}\n'
+            + '{"id":1,"val":'
+            + "[" * 15000
+            + "2"
+            + "]" * 15000
+            + "}\n",
+            id="jsonl-header-15000",
+        ),
+    ],
+)
+async def test_rpc_diff_output_deep_file_returns_named_error_and_keeps_serving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    old_text: str,
+    new_text: str,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
+    old_hash = _helper_store_cached_data(cache_dir, old_text)
+    new_hash = _helper_store_cached_data(cache_dir, new_text)
+    socket_path = tmp_path / "agent.sock"
+    async with serve_test_support.empty_engine(tmp_path) as engine:
+        handler = AgentRpcHandler(engine=engine)
+        async with (
+            serve_test_support.serving(socket_path, handler=handler),
+            await serve_test_support.Connection.open(socket_path) as conn,
+        ):
+            await conn.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "diff_output",
+                    "params": {"path": path, "old_hash": old_hash, "new_hash": new_hash},
+                    "id": 1,
+                }
+            )
+            first = await conn.reply()
+            await conn.send({"jsonrpc": "2.0", "method": "status", "id": 2})
+            second = await conn.reply()
+    assert first == {
+        "jsonrpc": "2.0",
+        "error": {
+            "code": -32602,
+            "message": f"Invalid params: Data file {path} is nested too deep to compare",
+        },
+        "id": 1,
+    }
+    deep_input_support.assert_no_generic_report(cast("dict[str, str]", first["error"])["message"])
+    assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
+
+
+@pytest.mark.anyio
+async def test_rpc_diff_output_existing_data_error_keeps_invalid_params_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
+    file_hash = _helper_store_cached_data(cache_dir, '{"id": 1}\n')
+    socket_path = tmp_path / "agent.sock"
+    async with serve_test_support.empty_engine(tmp_path) as engine:
+        handler = AgentRpcHandler(engine=engine)
+        async with (
+            serve_test_support.serving(socket_path, handler=handler),
+            await serve_test_support.Connection.open(socket_path) as conn,
+        ):
+            await conn.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "diff_output",
+                    "params": {
+                        "path": "data/p/lines.dat",
+                        "old_hash": None,
+                        "new_hash": file_hash,
+                    },
+                    "id": 1,
+                }
+            )
+            reply = await conn.reply()
+    assert reply == {
+        "jsonrpc": "2.0",
+        "error": {"code": -32602, "message": "Invalid params: Unsupported data format: .dat"},
+        "id": 1,
+    }
+
+
+@pytest.mark.anyio
+async def test_rpc_wire_and_diff_keep_stack_safe_depths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 60
+    wire_event = StageStarted(
+        type="stage_started",
+        seq=1,
+        stage="p/s",
+        index=1,
+        total=1,
+        run_id="run",
+        explanation=_helper_deep_explanation("p/s", depth),
+    )
+    held = rpc_wire.held_events([(1, wire_event)], rpc_wire.MAX_REPLY_SIZE)
+    assert len(held) == 1
+    assert json.loads(rpc_wire.wire_text({"events": held}))["events"][0]["version"] == 1
+    diff_depth = depth // 2
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
+    old_hash = _helper_store_cached_data(
+        cache_dir, '[{"id":1,"val":' + "[" * diff_depth + "1" + "]" * diff_depth + "}]"
+    )
+    new_hash = _helper_store_cached_data(
+        cache_dir, '[{"id":1,"val":' + "[" * diff_depth + "2" + "]" * diff_depth + "}]"
+    )
+    socket_path = tmp_path / "agent.sock"
+    async with serve_test_support.empty_engine(tmp_path) as engine:
+        handler = AgentRpcHandler(engine=engine)
+        async with (
+            serve_test_support.serving(socket_path, handler=handler),
+            await serve_test_support.Connection.open(socket_path) as conn,
+        ):
+            await conn.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "diff_output",
+                    "params": {
+                        "path": "data/p/make_data.json",
+                        "old_hash": old_hash,
+                        "new_hash": new_hash,
+                    },
+                    "id": 1,
+                }
+            )
+            reply = await conn.reply()
+    result = cast("dict[str, object]", reply["result"])
+    assert (result["old_rows"], result["new_rows"], result["reorder_only"]) == (1, 1, False)

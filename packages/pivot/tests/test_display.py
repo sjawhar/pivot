@@ -18,8 +18,8 @@ import pytest
 import rich.text
 from hypothesis import strategies as st
 
-from pivot import config_files, display
-from tests import helpers, rich_text_rows
+from pivot import config_files, display, exceptions
+from tests import deep_input_support, helpers, recursion_gc_support, rich_text_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -952,3 +952,28 @@ def test_to_json_refuses_a_non_finite_float_that_reaches_json_dumps(
 
 def test_to_json_indent_matches_json_dumps() -> None:
     assert display.to_json({"a": [1, 2]}, indent=2) == json.dumps({"a": [1, 2]}, indent=2)
+
+
+def _helper_deep_json_value(depth: int) -> object:
+    value: object = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_to_json_with_source_refuses_deep_value_by_name() -> None:
+    with pytest.raises(exceptions.PivotError) as refused:
+        display.to_json(_helper_deep_json_value(1000), source="Metric file m.yaml")
+    assert str(refused.value) == "Metric file m.yaml is nested too deep to encode as JSON"
+    deep_input_support.assert_no_generic_report(str(refused.value))
+
+
+def test_to_json_without_source_keeps_recursion_error() -> None:
+    with pytest.raises(RecursionError):
+        display.to_json(_helper_deep_json_value(1000))
+
+
+def test_to_json_keeps_stack_safe_deep_value() -> None:
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40
+    value = _helper_deep_json_value(depth)
+    assert display.to_json(value) == "[" * depth + "1" + "]" * depth

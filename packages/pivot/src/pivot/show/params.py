@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import logging
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
-from pivot import display, git, parameters
+from pivot import display, exceptions, gc_guard, git, parameters
 from pivot.show import common
 from pivot.types import ChangeType, OutputFormat
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Generator, Iterable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -122,18 +123,34 @@ def diff_params(
                         stage=stage, key=key, old=old_val, new=None, change_type=ChangeType.REMOVED
                     )
                 )
-            elif not _values_equal(old_val, new_val):
-                diffs.append(
-                    ParamDiff(
-                        stage=stage,
-                        key=key,
-                        old=old_val,
-                        new=new_val,
-                        change_type=ChangeType.MODIFIED,
+            else:
+                with _refusing_deep_param(stage, key, "compare"):
+                    equal = _values_equal(old_val, new_val)
+                if not equal:
+                    diffs.append(
+                        ParamDiff(
+                            stage=stage,
+                            key=key,
+                            old=old_val,
+                            new=new_val,
+                            change_type=ChangeType.MODIFIED,
+                        )
                     )
-                )
 
     return diffs
+
+
+@contextlib.contextmanager
+def _refusing_deep_param(stage: str, key: str, action: str) -> Generator[None]:
+    """Refuse ``stage``'s parameter ``key`` as nested too deep to ``action`` when the walk in the
+    block passes Python's recursion limit."""
+    try:
+        with gc_guard.pause_gc():
+            yield
+    except RecursionError:
+        raise exceptions.PivotError(
+            f"Parameter '{key}' of stage '{stage}' is nested too deep to {action}"
+        ) from None
 
 
 def _values_equal(a: ParamValue, b: ParamValue) -> bool:
@@ -152,6 +169,23 @@ def _apply_precision(value: ParamValue, precision: int) -> ParamValue:
     return value
 
 
+def _format_json_values(
+    payload: Mapping[str, Any] | list[Any],
+    entries: Iterable[tuple[str, str, ParamValue]],
+) -> str:
+    """Serialize ``payload`` as JSON. If recursion overflows, name the first of ``entries``, the
+    ``(stage, key, value)`` triples ``payload`` holds in order, too deep to serialize alone."""
+    try:
+        with gc_guard.pause_gc():
+            return common.format_json(payload)
+    except RecursionError:
+        for stage, key, value in entries:
+            with _refusing_deep_param(stage, key, "format"):
+                # Same wrappers and frames as ``payload``: a boundary depth names its key.
+                common.format_json({stage: {key: value}})
+        raise exceptions.PivotError("Parameters are nested too deep to format") from None
+
+
 def format_params_table(
     params: Mapping[str, Mapping[str, ParamValue]],
     output_format: OutputFormat | None,
@@ -159,16 +193,24 @@ def format_params_table(
 ) -> str:
     """Format params for display. output_format: None (plain), 'json', or 'md'."""
     if output_format == OutputFormat.JSON:
-        rounded = {
-            stage: {k: _apply_precision(v, precision) for k, v in stage_params.items()}
-            for stage, stage_params in params.items()
-        }
-        return common.format_json(rounded)
+        rounded = dict[str, dict[str, ParamValue]]()
+        for stage, stage_params in params.items():
+            rounded[stage] = {}
+            for key, value in stage_params.items():
+                with _refusing_deep_param(stage, key, "format"):
+                    rounded[stage][key] = _apply_precision(value, precision)
+        entries = (
+            (stage, key, value)
+            for stage, stage_params in rounded.items()
+            for key, value in stage_params.items()
+        )
+        return _format_json_values(rounded, entries)
 
     rows = list[list[str]]()
     for stage, stage_params in sorted(params.items()):
         for key, value in sorted(stage_params.items()):
-            rows.append([stage, key, _format_value(value, precision)])
+            with _refusing_deep_param(stage, key, "format"):
+                rows.append([stage, key, _format_value(value, precision)])
 
     return common.format_table(
         rows, ["Stage", "Key", "Value"], output_format, "No parameters found."
@@ -182,29 +224,35 @@ def format_diff_table(
 ) -> str:
     """Format param diffs for display."""
     if output_format == OutputFormat.JSON:
-        rounded_diffs = [
-            ParamDiff(
-                stage=d["stage"],
-                key=d["key"],
-                old=_apply_precision(d["old"], precision),
-                new=_apply_precision(d["new"], precision),
-                change_type=d["change_type"],
+        rounded_diffs = list[ParamDiff]()
+        for d in diffs:
+            stage = d["stage"]
+            key = d["key"]
+            with _refusing_deep_param(stage, key, "format"):
+                old_val = _apply_precision(d["old"], precision)
+                new_val = _apply_precision(d["new"], precision)
+            rounded_diffs.append(
+                ParamDiff(
+                    stage=stage,
+                    key=key,
+                    old=old_val,
+                    new=new_val,
+                    change_type=d["change_type"],
+                )
             )
-            for d in diffs
-        ]
-        return common.format_json(rounded_diffs)
+        entries = (
+            (d["stage"], d["key"], value) for d in rounded_diffs for value in (d["old"], d["new"])
+        )
+        return _format_json_values(rounded_diffs, entries)
 
     rows = list[list[str]]()
     for diff in diffs:
-        rows.append(
-            [
-                diff["stage"],
-                diff["key"],
-                _format_value(diff["old"], precision),
-                _format_value(diff["new"], precision),
-                diff["change_type"],
-            ]
-        )
+        stage = diff["stage"]
+        key = diff["key"]
+        with _refusing_deep_param(stage, key, "format"):
+            old_text = _format_value(diff["old"], precision)
+            new_text = _format_value(diff["new"], precision)
+        rows.append([stage, key, old_text, new_text, diff["change_type"]])
 
     return common.format_table(
         rows, ["Stage", "Key", "Old", "New", "Change"], output_format, "No parameter changes."

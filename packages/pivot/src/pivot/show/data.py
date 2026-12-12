@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import tabulate
 
-from pivot import config, display, loaders
+from pivot import config, display, exceptions, gc_guard, loaders
 from pivot.storage import cache
 from pivot.types import (
     ChangeType,
@@ -92,8 +92,15 @@ class DataDiffEntry(TypedDict):
     change_type: ChangeType
 
 
-class DataError(Exception):
+class DataError(exceptions.PivotError):
     """Error loading or processing data files."""
+
+
+class _DeepDataError(DataError):
+    """Internal marker so ``diff_data_files`` rewrites temp cache paths to ``path_display``."""
+
+
+_PANDAS_DEPTH_LIMIT_MESSAGE = "Reached object decoding depth limit"
 
 
 def detect_format(path: pathlib.Path) -> DataFileFormat:
@@ -157,19 +164,36 @@ def _read_jsonl(path: pathlib.Path, max_rows: int | None = None) -> pandas.DataF
     other line by line with its keys and values as the file holds them (see ``_read_json``),
     at most ``max_rows`` records."""
     records = list[object]()
-    with path.open(encoding="utf-8") as f:
-        for line_num, line in enumerate(f, 1):
-            if not line.strip():
-                continue
-            try:
-                record = cast("object", json.loads(line))
-            except json.JSONDecodeError as e:
-                raise ValueError(f"Invalid JSON at {path}:{line_num}: {e}") from e
-            if line_num == 1 and loaders._parse_jsonl_header(record, path) is not None:  # pyright: ignore[reportPrivateUsage] - the loader's own header rule, without changing loaders.py
-                return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
-            records.append(record)
-            if max_rows is not None and len(records) >= max_rows:
-                break
+    line_num = 0
+    try:
+        with path.open(encoding="utf-8") as f, gc_guard.pause_gc():
+            for line_num, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = cast("object", json.loads(line))
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"Invalid JSON at {path}:{line_num}: {e}") from e
+                if line_num == 1 and loaders._parse_jsonl_header(record, path) is not None:  # pyright: ignore[reportPrivateUsage] - the loader's own header rule, without changing loaders.py
+                    try:
+                        return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
+                    except RecursionError:
+                        raise _DeepDataError(
+                            f"Data file {path} is nested too deep to parse"
+                        ) from None
+                    except ValueError as e:
+                        if _PANDAS_DEPTH_LIMIT_MESSAGE in str(e):
+                            raise _DeepDataError(
+                                f"Data file {path} is nested too deep to parse"
+                            ) from None
+                        raise
+                records.append(record)
+                if max_rows is not None and len(records) >= max_rows:
+                    break
+    except RecursionError:
+        raise _DeepDataError(
+            f"Data file {path} is nested too deep to parse (line {line_num})"
+        ) from None
     return _parsed_frame(records)
 
 
@@ -537,6 +561,35 @@ def diff_data_files(
     could not be read, such as a git HEAD object missing from the local cache; that side's
     rows and columns are None.
     """
+    try:
+        with gc_guard.pause_gc():
+            return _diff_data_files_inner(
+                old_path,
+                new_path,
+                path_display,
+                data_format=data_format,
+                change_type=change_type,
+                key_columns=key_columns,
+                max_rows=max_rows,
+            )
+    except (_DeepDataError, RecursionError):
+        raise DataError(f"Data file {path_display} is nested too deep to compare") from None
+    except ValueError as e:
+        if _PANDAS_DEPTH_LIMIT_MESSAGE in str(e):
+            raise DataError(f"Data file {path_display} is nested too deep to compare") from None
+        raise
+
+
+def _diff_data_files_inner(
+    old_path: pathlib.Path | None,
+    new_path: pathlib.Path | None,
+    path_display: str,
+    *,
+    data_format: DataFileFormat,
+    change_type: ChangeType,
+    key_columns: list[str] | None = None,
+    max_rows: int = 10000,
+) -> DataDiffResult:
     if old_path is None or new_path is None:
         old_df = None if old_path is None else load_dataframe(old_path, data_format)
         new_df = None if new_path is None else load_dataframe(new_path, data_format)
@@ -814,7 +867,19 @@ def format_diff_table(
 ) -> str:
     """Format diff results for display."""
     if output_format == OutputFormat.JSON:
-        return display.to_json(diffs, default=json_default, indent=2)
+        try:
+            with gc_guard.pause_gc():
+                return display.to_json(diffs, default=json_default, indent=2)
+        except RecursionError:
+            for diff in diffs:
+                try:
+                    with gc_guard.pause_gc():
+                        display.to_json([diff], default=json_default, indent=2)
+                except RecursionError:
+                    raise DataError(
+                        f"Data file {diff['path']} is nested too deep to format"
+                    ) from None
+            raise DataError("Data diff is nested too deep to format") from None
 
     if not diffs:
         return "No data file changes."
@@ -834,27 +899,35 @@ def format_row_changes_table(
 ) -> str:
     """Format row changes as a table."""
     if output_format == OutputFormat.JSON:
-        return display.to_json(row_changes, default=json_default, indent=2)
+        try:
+            with gc_guard.pause_gc():
+                return display.to_json(row_changes, default=json_default, indent=2)
+        except RecursionError:
+            raise DataError("Data diff rows are nested too deep to format") from None
 
     if not row_changes:
         return "No row changes."
 
     # Build table rows
     rows = list[list[str]]()
-    for change in row_changes:
-        change_char = STATUS_SYMBOLS[change["change_type"]]
-        row = [change_char, display.escape_control(str(change["key"]))]
+    try:
+        with gc_guard.pause_gc():
+            for change in row_changes:
+                change_char = STATUS_SYMBOLS[change["change_type"]]
+                row = [change_char, display.escape_control(str(change["key"]))]
 
-        values = (
-            change["new_values"]
-            if change["change_type"] != ChangeType.REMOVED
-            else change["old_values"]
-        )
-        if values:
-            for col in columns:
-                val = values.get(col, "")
-                row.append(display.escape_control(str(val)) if val is not None else "")
-        rows.append(row)
+                values = (
+                    change["new_values"]
+                    if change["change_type"] != ChangeType.REMOVED
+                    else change["old_values"]
+                )
+                if values:
+                    for col in columns:
+                        val = values.get(col, "")
+                        row.append(display.escape_control(str(val)) if val is not None else "")
+                rows.append(row)
+    except RecursionError:
+        raise DataError("Data diff rows are nested too deep to format") from None
 
     headers = ["", "Key"] + [display.escape_control(col) for col in columns]
     tablefmt = "github" if output_format == "md" else "plain"

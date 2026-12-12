@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from typing import TYPE_CHECKING, Annotated
 
 import pandas as pd
 import pytest
+import yaml
 
-from pivot import cli, compose, discovery, executor, loaders, project
+from pivot import cli, compose, discovery, executor, loaders, project, yaml_config
 from pivot.storage import cache, lock
+from tests import deep_input_support, recursion_gc_cases
 
 if TYPE_CHECKING:
     import pathlib
@@ -1362,3 +1365,196 @@ size: 14
     assert "Restored" in result.output
     assert data_file.is_symlink() is expect_symlink
     assert data_file.read_text() == "cached content"
+
+
+def _helper_data_snapshot(root: pathlib.Path) -> tuple[dict[str, bytes], list[str]]:
+    files = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+        and not ({".git", "__pycache__", "cache", "locks", "state.lmdb"} & set(path.parts))
+    }
+    status = [
+        line
+        for line in subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        if not any(
+            skip in line
+            for skip in (".pivot/state.lmdb/", ".pivot/cache/", ".pivot/locks/", "__pycache__/")
+        )
+    ]
+    return files, status
+
+
+def _helper_seed_diff(
+    runner: click.testing.CliRunner,
+    monkeypatch: MonkeyPatch,
+    root: pathlib.Path,
+    commit: Callable[[str], str],
+    suffix: str,
+    old: str,
+) -> pathlib.Path:
+    monkeypatch.setattr(project, "_project_root_cache", None)
+    (root / ".pivot").mkdir(exist_ok=True)
+    if suffix == "json":
+        (root / "pipeline.py").write_text(
+            "from typing import Annotated\n"
+            + "from pivot import Pipeline, loaders, stage\n"
+            + "@stage\n"
+            + "def make_data() -> Annotated[\n"
+            + "    list[dict[str, object]], loaders.JSON[list[dict[str, object]]](empty_factory=list)\n"
+            + "]:\n"
+            + '    return [{"id": 1, "val": 1}]\n'
+            + 'with Pipeline("p") as pipeline:\n'
+            + "    make_data()\n"
+        )
+    else:
+        (root / "pipeline.py").write_text(
+            "import pandas as pd\n"
+            + "from pivot import Pipeline, stage\n"
+            + "@stage\n"
+            + "def make_data() -> pd.DataFrame:\n"
+            + '    return pd.DataFrame([{"id": 1, "val": 1}])\n'
+            + 'with Pipeline("p") as pipeline:\n'
+            + "    make_data()\n"
+        )
+    output = root / "data" / "p" / f"make_data.{suffix}"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(old)
+    committed = runner.invoke(cli.cli, ["--quiet", "commit"])
+    assert committed.exit_code == 0, committed.output
+    commit("Seed data without executing a stage")
+    return output
+
+
+def _helper_nested_record(depth: int, leaf: int) -> str:
+    return '{"id":1,"val":' + "[" * depth + str(leaf) + "]" * depth + "}"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "depth", "header"),
+    [
+        pytest.param("json", 500, "", id="json-500"),
+        pytest.param("jsonl", 500, "", id="jsonl-500"),
+        pytest.param("json", 15000, "", id="json-15000"),
+        pytest.param(
+            "jsonl",
+            15000,
+            '{"__pivot_dataframe_metadata__":{"version":1,'
+            + '"columns":[{"name":"id","dtype":"int64"},{"name":"val","dtype":"object"}],'
+            + '"temporal_columns":{}}}\n',
+            id="jsonl-header-15000",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param([], id="plain"),
+        pytest.param(["--json"], id="json"),
+        pytest.param(["--md"], id="md"),
+        pytest.param(["--positional"], id="positional"),
+        pytest.param(["--key", "id"], id="key"),
+        pytest.param(["--summary"], id="summary"),
+    ],
+)
+def test_diff_deep_json_and_jsonl_refuse_naming_file(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    suffix: str,
+    depth: int,
+    header: str,
+    option: list[str],
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    old = _helper_nested_record(depth, 1)
+    old = "[" + old + "]" if suffix == "json" else header + old + "\n"
+    output = _helper_seed_diff(runner, monkeypatch, root, commit, suffix, old)
+    new = _helper_nested_record(depth, 2)
+    output.unlink()
+    output.write_text("[" + new + "]" if suffix == "json" else header + new + "\n")
+    before = _helper_data_snapshot(root)
+    rel_path = f"data/p/make_data.{suffix}"
+    result = runner.invoke(cli.cli, ["--quiet", "diff", "--no-tui", *option, rel_path])
+    deep_input_support.assert_cli_refusal(
+        result, f"Data file {rel_path} is nested too deep to compare"
+    )
+    assert _helper_data_snapshot(root) == before
+
+
+@pytest.mark.parametrize("verbosity", [[], ["--verbose"]])
+def test_diff_existing_data_error_normal_and_verbose_have_no_unexpected_or_traceback(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: MonkeyPatch,
+    verbosity: list[str],
+) -> None:
+    root, commit = git_repo
+    monkeypatch.chdir(root)
+    output = _helper_seed_diff(
+        runner, monkeypatch, root, commit, "json", '[{"id":1,"val":1},{"id":1,"val":2}]'
+    )
+    output.unlink()
+    output.write_text('[{"id":1,"val":3}]')
+    before = _helper_data_snapshot(root)
+    result = runner.invoke(
+        cli.cli, [*verbosity, "diff", "--no-tui", "--key", "id", "data/p/make_data.json"]
+    )
+    message = (
+        "Duplicate key [1] in old file at rows 0 and 1. "
+        "Key columns must be unique for key-based diff."
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr.endswith(f"Error: {message}\n")
+    deep_input_support.assert_no_generic_report(result.stderr)
+    assert "Unhandled exception" not in result.stderr
+    assert _helper_data_snapshot(root) == before
+
+
+def test_get_deep_git_tree_path_refuses_by_name(
+    runner: click.testing.CliRunner, git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    repo_path, _ = git_repo
+    (repo_path / ".pivot" / "cache" / "files").mkdir(parents=True)
+    monkeypatch.chdir(repo_path)
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    deep_path = recursion_gc_cases._helper_storage_git_tree(repo_path, 1200)
+    before = recursion_gc_cases._helper_storage_snapshot(repo_path)
+    result = runner.invoke(cli.cli, ["--quiet", "get", "--rev", "HEAD", deep_path, "-o", "out.txt"])
+    deep_input_support.assert_cli_refusal(
+        result, f"Git path '{deep_path}.pvt' is nested too deep to read"
+    )
+    assert not (repo_path / "out.txt").exists()
+    assert recursion_gc_cases._helper_storage_snapshot(repo_path) == before
+
+
+def test_get_rev_deep_pvt_under_safeloader_reports_target_error_and_restores_valid_sibling(
+    runner: click.testing.CliRunner, git_repo: GitRepo, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    repo_path, commit = git_repo
+    (repo_path / ".pivot" / "cache" / "files").mkdir(parents=True)
+    monkeypatch.chdir(repo_path)
+    monkeypatch.setattr(project, "_project_root_cache", repo_path)
+    (repo_path / "good.txt").write_text("good content")
+    (repo_path / "bad.txt.pvt").write_text(recursion_gc_cases._helper_storage_yaml(550))
+    commit("Add good file and deep pvt")
+    (repo_path / "good.txt").unlink()
+    result = runner.invoke(cli.cli, ["--quiet", "get", "--rev", "HEAD", "bad.txt", "good.txt"])
+    assert result.exit_code == 1, result.output
+    assert result.stderr == ""
+    assert (
+        f"Error: {repo_path / 'bad.txt'} - bad.txt.pvt at HEAD is not a valid .pvt file: "
+        + "YAML is nested too deep"
+    ) in result.stdout
+    deep_input_support.assert_no_generic_report(result.output)
+    assert not (repo_path / "bad.txt").exists()
+    assert (repo_path / "good.txt").read_text() == "good content"

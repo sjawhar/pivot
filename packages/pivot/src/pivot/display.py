@@ -35,6 +35,9 @@ from typing import TYPE_CHECKING, LiteralString, Self, cast, override
 import ruamel.yaml.comments
 import ruamel.yaml.scalarbool
 
+import pivot.exceptions
+from pivot import gc_guard
+
 if TYPE_CHECKING:
     import rich.text
 
@@ -686,6 +689,7 @@ def to_json(
     indent: int | None = None,
     default: collections.abc.Callable[[object], object] | None = None,
     sort_keys: bool = False,
+    source: str | None = None,
 ) -> str:
     """Encode ``value`` as one RFC 8259 JSON text.
 
@@ -694,16 +698,26 @@ def to_json(
     ``JSON.parse``) accept the text. ``default`` converts other objects as ``json.dumps`` does,
     and its results get the same treatment. ``sort_keys`` orders each object's keys, for a text
     two equal values must share. ``allow_nan=False`` refuses any non-finite float that gets
-    past the conversion.
+    past the conversion. When ``source`` is given, a ``RecursionError`` becomes a ``PivotError``
+    naming ``source``; without ``source``, ``RecursionError`` propagates for callers that own
+    their own refusal.
     """
     finite_default = None if default is None else _finite_default(default)
-    return json.dumps(
-        _finite(value),
-        indent=indent,
-        default=finite_default,
-        sort_keys=sort_keys,
-        allow_nan=False,
-    )
+    try:
+        with gc_guard.pause_gc():
+            return json.dumps(
+                _finite(value),
+                indent=indent,
+                default=finite_default,
+                sort_keys=sort_keys,
+                allow_nan=False,
+            )
+    except RecursionError:
+        if source is None:
+            raise
+        raise pivot.exceptions.PivotError(
+            f"{source} is nested too deep to encode as JSON"
+        ) from None
 
 
 def _finite_default(
