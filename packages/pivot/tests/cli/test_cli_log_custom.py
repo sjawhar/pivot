@@ -1349,13 +1349,14 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
     """A passing own-emit record reaches the consumer before TUI takeover, including its flush.
 
     Gate the real forwarding stream's write, then its flush, with the busy handler first and
-    last among two console handlers. On a pipe the gated write runs under the handler's lock,
-    so takeover's attempt to take that lock contends; synchronize on that contention. On a
-    terminal the collected final write holds no handler lock, so takeover takes the lock, marks
-    the TUI started, lets the lock go and waits for the counted call; synchronize on that
-    release, then check that takeover has still not returned two seconds later, while the
-    write is held. No sleep: a takeover that does not wait for the passing write fails either
-    check, and the order of write, flush and takeover is asserted once both are released.
+    last among two console handlers. On a pipe the gated write runs under the handler's lock and
+    its deferral's lock, so takeover's attempt to take the deferral's lock contends, whether it
+    blocks on that lock or only tries it; synchronize on that contention. On a terminal the
+    collected final write holds neither lock, so takeover takes the deferral's lock, marks the
+    TUI started, lets the lock go and waits for the counted call; synchronize on that release,
+    then check that takeover has still not returned two seconds later, while the write is held.
+    No sleep: a takeover that does not wait for the passing write fails either check, and the
+    order of write, flush and takeover is asserted once both are released.
     """
     probe = terminal_probe_driver
     root = _row_i_project(
@@ -1394,19 +1395,24 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                     super().flush()
 
         class TakeoverLock(SignalingLock):
-            # The thread named takeover sets boundary when it finds the lock held, and each time it
-            # lets the lock go, which on a terminal is once it has marked the TUI started.
+            # The busy handler's deferral lock, the only lock takeover takes. The thread named
+            # takeover sets boundary when it finds the lock held, whether it blocks on it or only
+            # tries it, and each time it lets the lock go, which on a terminal is once it has
+            # marked the TUI started. acquire takes an RLock's arguments, as takeover tries each
+            # deferral lock but its first without blocking; only a blocking wait is bounded.
             def __init__(self, lock, boundary):
                 super().__init__(lock, 'takeover')
                 self.boundary = boundary
 
-            def acquire(self):
+            def acquire(self, blocking=True, timeout=-1):
                 if threading.current_thread().name == self.watch:
                     if self.lock.acquire(blocking=False):
                         return True
                     self.boundary.set()
+                if not blocking:
+                    return self.lock.acquire(blocking=False)
                 if not self.lock.acquire(timeout=10):
-                    raise RuntimeError('handler lock did not become available')
+                    raise RuntimeError('deferral lock did not become available')
                 return True
 
             def release(self):
@@ -1425,7 +1431,6 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                 takeover_done = threading.Event()
                 errors = []
                 active = Own(sink)
-                active.lock = TakeoverLock(active.lock, boundary)
                 idle = logging.StreamHandler(sink)
                 idle.setLevel(logging.CRITICAL)
                 handlers = [idle]
@@ -1448,13 +1453,17 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                     except BaseException as error:
                         errors.append(error)
                     finally:
-                        # On a terminal, takeover that skips the busy handler's lock returns at once,
-                        # then signals the boundary here.
+                        # On a terminal, takeover that skips the busy handler's deferral lock
+                        # returns at once, then signals the boundary here.
                         boundary.set()
 
                 writer = threading.Thread(target=_pass_record, name='passing')
                 starter = threading.Thread(target=_take_over, name='takeover')
                 with _run_common.defer_console_logging(hold_now=False) as console:
+                    hold = next(
+                        f for f in active.filters if isinstance(f, _run_common._HoldWhileTuiRuns)
+                    )
+                    hold._lock = TakeoverLock(hold.filter_lock, boundary)
                     try:
                         writer.start()
                         assert sink.writing.wait(10), ('write never started', errors)

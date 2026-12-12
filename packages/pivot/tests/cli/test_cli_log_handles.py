@@ -541,10 +541,10 @@ def test_overlapping_own_handle_calls_of_one_handler_each_keep_their_collection(
     assert pipe_result.stderr == _OVERLAP_PIPE.encode(), pipe_result
 
 
-# A handler's RLock that the cases below wrap, forwarding each use to it, through acquire and a
-# with statement alike; a subclass adds a case's signal or pause. A wait for the lock longer than
-# timeout, 30 seconds unless a case sets its own, raises, so a lock held across a call, or two
-# locks taken in opposite orders, fails the case instead of hanging it.
+# A handler's RLock, or a console deferral's, that the cases below wrap, forwarding each use to it,
+# through acquire and a with statement alike; a subclass adds a case's signal or pause. A wait for
+# the lock longer than timeout, 30 seconds unless a case sets its own, raises, so a lock held
+# across a call, or two locks taken in opposite orders, fails the case instead of hanging it.
 _FORWARDING_LOCK = r"""
 class ForwardingLock:
     timeout = 30
@@ -554,7 +554,7 @@ class ForwardingLock:
 
     def acquire(self):
         if not self.lock.acquire(timeout=self.timeout):
-            raise RuntimeError(f'waited {self.timeout} seconds for the handler lock')
+            raise RuntimeError(f'waited {self.timeout} seconds for the lock')
         return True
 
     def release(self):
@@ -569,10 +569,21 @@ class ForwardingLock:
     def __getattr__(self, name):
         return getattr(self.lock, name)
 """
+# wrap_deferral_lock puts wrapper(lock, *args) in place of the lock of the TUI's console deferral
+# on handler, the only lock that takeover takes. A case calls it inside the deferral, before
+# another thread logs.
+_WRAP_DEFERRAL_LOCK = r"""
+from pivot.cli import _run_common
+
+
+def wrap_deferral_lock(handler, wrapper, *args):
+    hold = next(f for f in handler.filters if isinstance(f, _run_common._HoldWhileTuiRuns))
+    hold._lock = wrapper(hold.filter_lock, *args)
+"""
 # Root's only handler, beneath the TUI's console deferral with hold_now=False, in two scenarios,
 # each with its own handler, process stderr and events. Takeover starts in a thread named
 # takeover while the record passing-<name> is still in a call of the handler. Once takeover has
-# marked the TUI started and let the handler's lock go, it has still not returned two seconds
+# marked the TUI started and let the deferral's lock go, it has still not returned two seconds
 # later, since it waits for the running call; probe-<name>, logged then, is held. Takeover ends
 # only after the passing record's collected write and flush; held-<name>, logged after takeover,
 # is held too, and both held records print at release. (a) passing-a waits inside its own handle.
@@ -581,6 +592,7 @@ class ForwardingLock:
 # process's stderr, before that write goes through.
 _TAKEOVER_BESIDE_OWN_HANDLE = (
     _FORWARDING_LOCK
+    + _WRAP_DEFERRAL_LOCK
     + r"""
 import logging, sys, threading
 from pivot.cli import _run_common
@@ -596,7 +608,7 @@ class Steps:
         self.handled = threading.Event()  # passing-b's own handle returns
         self.paused = threading.Event()  # passing-b's collected final write waits to go through
         self.resume = threading.Event()  # lets that write go through
-        self.takeover_released = threading.Event()  # takeover has let the handler's lock go
+        self.takeover_released = threading.Event()  # takeover has let the deferral's lock go
 
 
 class Recording:
@@ -631,9 +643,9 @@ class Recording:
 
 
 class StepLock(ForwardingLock):
-    # The thread named takeover sets takeover_released each time it lets the lock go. A wait of
-    # 60 seconds raises; it outlasts each of the main thread's waits, so a lock held across a call
-    # fails the main one.
+    # The deferral's lock: the thread named takeover sets takeover_released each time it lets the
+    # lock go. A wait of 60 seconds raises; it outlasts each of the main thread's waits, so a lock
+    # held across a call fails the main one.
     timeout = 60
 
     def __init__(self, lock, steps):
@@ -651,7 +663,6 @@ class WritesWhenPassing(logging.StreamHandler):
     # message to its stream; passing-a's call then waits at the gate, passing-b's returns.
     def __init__(self, stream, steps):
         super().__init__(stream)
-        self.lock = StepLock(self.lock, steps)
         self.steps = steps
 
     def handle(self, record):
@@ -705,12 +716,13 @@ def _scenario(name, steps, reached, resume):
     handler = WritesWhenPassing(sink, steps)
     root.handlers[:] = [handler]
     with _run_common.defer_console_logging(hold_now=False) as console:
+        wrap_deferral_lock(handler, StepLock, steps)
         passing = _started('passing-' + name, _log, 'passing-' + name + ':' + RAW)
         takeover = None
         try:
             assert reached.wait(30), ('passing-' + name + ' never reached its wait', errors)
             takeover = _started('takeover', _take_over, console, sink)
-            assert steps.takeover_released.wait(30), ('takeover kept the handler lock', errors)
+            assert steps.takeover_released.wait(30), ('takeover kept the deferral lock', errors)
             takeover.join(2)
             assert takeover.is_alive(), ('takeover returned while passing-' + name + ' ran', errors)
             root.warning('probe-' + name + ':' + RAW)
@@ -755,7 +767,7 @@ def test_console_takeover_waits_for_an_own_handle_that_holds_no_lock(
 ) -> None:
     """Beneath the TUI's console deferral, an own ``handle`` runs with no lock held, and the
     TUI's takeover waits for its call. (a) While the own ``handle`` runs, takeover takes the
-    handler's lock, marks the TUI started, lets the lock go and waits: it has not returned two
+    deferral's lock, marks the TUI started, lets the lock go and waits: it has not returned two
     seconds later, a record logged then is held, and takeover ends only after the running
     call's collected write and flush. (b) On a terminal, in the gap between the own
     ``handle``'s return and its collected write, takeover also waits for the collecting call,
@@ -1211,9 +1223,11 @@ class Recording:
         self.target.flush()
 """
 # A ForwardingLock whose release the thread named takeover signals: it sets released as it lets
-# the lock go, once it has marked the TUI started.
+# the lock go, once it has marked the TUI started. A case puts it in place of the deferral's lock
+# with wrap_deferral_lock.
 _SIGNALS_RELEASE = (
     _FORWARDING_LOCK
+    + _WRAP_DEFERRAL_LOCK
     + r"""
 released = threading.Event()
 
@@ -1369,7 +1383,7 @@ def test_console_deferral_prints_a_warning_filtered_twice_in_its_call_once(
 
 
 # Root's only handler, beneath the TUI's console deferral with hold_now=False; the process's
-# stderr keeps each write, and the handler's lock is a SignalsRelease. On the thread named first,
+# stderr keeps each write, and the deferral's lock is a SignalsRelease. On the thread named first,
 # the own handle's filters accept the record before takeover, then the handle waits until
 # takeover has marked the TUI started and let the lock go, and gives the record to the base
 # handle, which filters it again: super, the record; copy, a copy of it; pool, the record on a
@@ -1391,7 +1405,7 @@ def _filtered_before_takeover(handler, record):
         return False
     if threading.current_thread().name == 'first':
         filtered.set()
-        assert released.wait(30), 'takeover never let the handler lock go'
+        assert released.wait(30), 'takeover never let the deferral lock go'
     return True
 
 
@@ -1400,12 +1414,12 @@ def _refiltered_after_takeover(handler_class):
     sink = sys.stderr = Recording(previous)
     handler = handler_class(sink)
     handler.setFormatter(logging.Formatter('E:%(message)s'))
-    handler.lock = SignalsRelease(handler.lock)
     root = logging.getLogger()
     saved = root.handlers[:]
     root.handlers[:] = [handler]
     try:
         with _run_common.defer_console_logging(hold_now=False) as console:
+            wrap_deferral_lock(handler, SignalsRelease)
             threads = [_started('first', root.warning, 'refiltered:' + RAW)]
             try:
                 assert filtered.wait(30), ('first never passed its own filter', errors)
@@ -1720,8 +1734,8 @@ def test_console_deferral_prints_once_a_warning_whose_first_handling_did_not_pri
     probe_helpers._helper_assert_matching_pair(probe, root, expected.encode())
 
 
-# Root's only handler, beneath the TUI's console deferral with hold_now=False; its lock is a
-# SignalsRelease, and its formatter writes HD: and the message. An own handle gives the record
+# Root's only handler, beneath the TUI's console deferral with hold_now=False; its deferral's lock
+# is a SignalsRelease, and its formatter writes HD: and the message. An own handle gives the record
 # to the base handle, which filters and writes it; on the thread named first, the handle then
 # waits until takeover has marked the TUI started and let the lock go, and only then returns.
 _SEQUENTIAL_STEPS = (
@@ -1740,19 +1754,19 @@ class PassesThenWaits(logging.StreamHandler):
         handled = super().handle(record)
         if threading.current_thread().name == 'first':
             inside.set()
-            assert released.wait(30), 'takeover never let the handler lock go'
+            assert released.wait(30), 'takeover never let the deferral lock go'
         return handled
 
 
 def _in_deferral(scenario):
     handler = PassesThenWaits(sys.stderr)
     handler.setFormatter(logging.Formatter('HD:%(message)s'))
-    handler.lock = SignalsRelease(handler.lock)
     root = logging.getLogger()
     saved = root.handlers[:]
     root.handlers[:] = [handler]
     try:
         with _run_common.defer_console_logging(hold_now=False) as console:
+            wrap_deferral_lock(handler, SignalsRelease)
             scenario(root, console)
             assert errors == [], errors
     finally:
