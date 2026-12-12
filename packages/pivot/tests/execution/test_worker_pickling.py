@@ -3531,8 +3531,11 @@ def stage():
         + """\
 def stage():
     class Cap:
+        # Bound before the alias, so the load of it below is definitely bound and the LIST_EXTEND
+        # is the only point between the alias and LIMIT = 3.
+        it = forcer
         type A = LIMIT
-        seen = [*forcer]
+        seen = [*it]
         LIMIT = 3
 
     return Cap.seen[0], Cap.A.__value__
@@ -3548,9 +3551,12 @@ def stage():
         + """\
 def stage(flag):
     class Cap:
+        # Bound before the alias, so the load of it below is definitely bound and the LIST_EXTEND
+        # is the only point between the alias and LIMIT = 3.
+        it = forcer
         type A = LIMIT
-        # The LIST_EXTEND after the constant tuple is also the jump target that brings forcer.
-        seen = [*(forcer if flag is None else (1, 2, 3))]
+        # The LIST_EXTEND after the constant tuple is also the jump target that brings it.
+        seen = [*(it if flag is None else (1, 2, 3))]
         LIMIT = 3
 
     return Cap.seen[0], Cap.A.__value__
@@ -4182,6 +4188,20 @@ def stage():
             "'LIMIT'",
             id="w18-binding-only-inside-a-loop",
         ),
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        table = {"k": 1}
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+            "'LIMIT'",
+            id="w18-one-key-dict-display",
+        ),
     ],
 )
 def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
@@ -4202,8 +4222,10 @@ def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
       reads that name, so a lost class binding never reads the builtin. Renaming the module
       global, or the class binding and its reads, to a name no builtin has avoids it.
     - W18: definite assignment does not follow correlated conditions or a binding made only in a
-      loop body, so a read after either is a possible module read. Binding ``LIMIT``
-      unconditionally before the read avoids it.
+      loop body, so a read after either is a possible module read. An instruction not known to be
+      code-free, such as a one-key dict display's ``BUILD_MAP``, is a point where an alias before
+      the binding may be forced, so the alias's read is a possible module read too. Binding
+      ``LIMIT`` unconditionally before the read, or before the alias, avoids it.
     """
     stage = cast(
         "Callable[[], int]", _helper_stage_sent_alone(monkeypatch, source, "wp_class_scope_cost")
