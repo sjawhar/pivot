@@ -159,9 +159,10 @@ defined; lazy type aliases read when forced.
 A class statement with no bases and no keywords builds as `__build_class__(body, name)`. Its
 namespace is an exact dict, whose name operations run no code, also with a decorator or closure.
 A bare generic class `class Cap[T]:` is such a statement too: its build call adds only the
-compiler's `.generic_base`, a `typing.Generic[...]` whose metaclass is `type`. Other statements
-(bases, keywords or `*`/`**` arguments, on a generic class too), and an unidentified build call,
-may use a metaclass's `__prepare__` namespace. Pivot then counts `LOAD_NAME`,
+compiler's `.generic_base`, a `typing.Generic[...]` whose metaclass is `type`, within the bound on
+run-time replacements stated below. Other statements (bases, keywords or `*`/`**` arguments, on a
+generic class too), and an unidentified build call, may use a metaclass's `__prepare__`
+namespace. Pivot then counts `LOAD_NAME`,
 `STORE_NAME`, `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF` as points where
 other code can force a lazy alias, using the bindings before each instruction. Pivot reads only
 code to decide this; it never evaluates bases or metaclasses.
@@ -248,11 +249,12 @@ builtin held at pickling, the read uses the sent module value, never the builtin
 
 Some events add no point and select no name: builtins added or removed at run time, a closure
 read of an unbound enclosing variable, finalizers and weakref callbacks, garbage collection,
-other threads, signal handlers, trace/profile/monitoring hooks, namespace changes that other code
-makes through `__classdict__`, as through `locals()` or `exec`, and code that replaces the
-interpreter's class-building machinery at run time: a replaced `__build_class__`, or a replaced
-`typing` object that `INTRINSIC_SUBSCRIPT_GENERIC` or another type-parameter intrinsic calls
-(such as `typing._GenericAlias`).
+other threads, signal handlers, trace/profile/monitoring hooks, and namespace changes that other
+code makes through `__classdict__`, as through `locals()` or `exec`. Code that replaces or
+changes at run time `__build_class__`, or a `typing` object or attribute that a bare generic
+class's build runs, is not modelled either: what a type-parameter intrinsic calls, such as
+`typing._GenericAlias`, and the `__mro_entries__` that `__build_class__` calls on the compiler's
+`.generic_base`. No other run-time replacement is excluded.
 The function still carries one set of sent globals, the union of the names every other read and
 point selected. A lazy alias such an event forces looks a name up as Python does: in the class
 namespace, then in those sent globals, then in the worker's builtins. It finds a module value

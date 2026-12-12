@@ -125,9 +125,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     generic class `class Cap[T]:` is such a statement too (`w14b-bare-generic-class-is-plain`,
     `w14b-bare-generic-class-nested-in-a-plain-class-is-plain`):
     its build call adds only the compiler's `.generic_base`, a `typing.Generic[...]` whose
-    metaclass is `type`. Other statements (bases, keywords or `*`/`**` arguments, on a generic
-    class too), and a body whose build call is unidentified, can take a metaclass's
-    `__prepare__` namespace. For these, `core._class_scope_quiet` treats each of
+    metaclass is `type`, within the bound on run-time replacements in the excluded events below.
+    Other statements (bases, keywords or `*`/`**` arguments, on a generic class too), and a body
+    whose build call is unidentified, can take a metaclass's `__prepare__` namespace. For these,
+    `core._class_scope_quiet` treats each of
     `core._CLASS_NAMESPACE_OPS` as a possible forcing point: `LOAD_NAME`, `STORE_NAME`,
     `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF`. The alias is judged
     against bindings before the instruction
@@ -223,16 +224,17 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
       refusal.
   - Excluded events add no point and select no name: builtins added or removed at run time, a
     closure read of an unbound enclosing variable, finalizers and weakref callbacks, garbage
-    collection, other threads, signal handlers, trace/profile/monitoring hooks, namespace
+    collection, other threads, signal handlers, trace/profile/monitoring hooks, and namespace
     changes that other code makes through `__classdict__`, `locals()` or `exec` (such as a key
-    whose comparison runs code put into the namespace), and code that replaces the interpreter's
-    class-building machinery at run time: a replaced `__build_class__`, or a replaced `typing`
-    object that `INTRINSIC_SUBSCRIPT_GENERIC` or another type-parameter intrinsic calls (such as
-    `typing._GenericAlias`). The function still carries one set of sent globals, the union of the
-    names every other read and point selected, so a lazy alias such an event forces looks a name
-    up as Python does (class namespace, sent globals, the worker's builtins): it finds a module
-    value another rule selected, or a builtin the stage added at run time, and otherwise raises
-    `NameError`.
+    whose comparison runs code put into the namespace). Code that replaces or changes at run time
+    `__build_class__`, or a `typing` object or attribute that a bare generic class's build runs,
+    is not modelled either: what a type-parameter intrinsic calls, such as `typing._GenericAlias`,
+    and the `__mro_entries__` that `__build_class__` calls on the compiler's `.generic_base`. No
+    other run-time replacement is excluded. The function still carries one set of sent globals,
+    the union of the names every other read and point selected, so a lazy alias such an event
+    forces looks a name up as Python does (class namespace, sent globals, the worker's
+    builtins): it finds a module value another rule selected, or a builtin the stage added at
+    run time, and otherwise raises `NameError`.
   - The bytecode and annotation-scope patterns are CPython 3.13's, including the immediate call
     of a generic-parameter scope, `dis.Bytecode.exception_entries`, the code-free instructions
     of `core._class_scope_quiet` and the two build-call patterns in `core._plain_build_call`.
