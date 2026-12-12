@@ -79,6 +79,27 @@ D32 holds such a loader in a partial: unchanged states hit; adding an equal memb
 removes `values:`; deleting it misses and restores `values:`; each rebuilt replay matches a
 fresh walk.
 
+Value tokens alone also lost the holder partition on manifest replay. An equal-valued own
+class attribute or `model_config` added or removed changes the raw-MRO defining class; an
+alias rebound to an equal-valued, same-named module merges or splits raw namespace holders.
+Equal-content functions owning defaults have the same omission when an alias becomes a
+separate function with the same code, globals and defaults, or merges back.
+`_read_owner` selects the producer's canonical holder; `_holder_token` labels existing value
+holders in recorded-read order alongside unchanged value tokens. `_binding_owner` shares
+the producer's module-namespace and exact bound-method normalization. `ca`/`mc` select
+`_class_attribute_item`'s defining class, and `lr` keeps its indexed MRO owner. Own
+class/model/function bindings keep their own holders. Sourceless namespace bindings record
+their forms and class holders too. Incoming references to existing value holders also retain
+their labels, even on deduplicated child edges. Only owners in binding families with actual
+value keys receive labels, absence holders included. Traversal creates no holder or value
+contribution, and code-only objects get no target label. The table retains objects only while
+recording or replaying; neither raw addresses nor a process-global owner table are stored.
+
+Unchanged shared-value rows still replay. Every value read requires its adjacent
+`holder`-prefixed companion, so earlier rows without holder observations, including earlier
+schema-49 rows, miss safely. Schema 49 and the legacy47/48 controls stay unchanged.
+`_value_token`/`function_identity` are content descriptions, not runtime alias identity.
+
 `_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
 rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
 existing eligibility of stage/cache inner functions. Schema 49 prevents replay of old AST and
@@ -98,4 +119,10 @@ Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_r
 `::test_only_an_object_its_name_holds_uses_the_persistent_row`,
 `::test_a_manifest_cached_under_schema_47_is_not_replayed`,
 `::test_equal_or_absent_observations_add_no_values_entry[wrapper-parameter-named-wrapped]`,
+`test_shared_key_owner_replay.py::test_equal_class_attribute_owner_change_keeps_replay_equal_to_a_fresh_walk`,
+`test_shared_key_binding_owner_replay.py::test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sharing_changes`,
+`::test_equal_model_config_owner_change_keeps_replay_equal_to_a_fresh_walk`,
+`::test_same_definition_function_value_holders_preserve_replay`,
+`::test_deleting_an_equal_held_loader_base_value_invalidates_a_row_without_values`
+(the last is an existing indexed-value boundary, not independent owner-label evidence),
 and `test_shared_key_corpus.py::test_corpus_manifests_agree_cold_warm_and_replayed`.

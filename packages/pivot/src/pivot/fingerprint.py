@@ -143,7 +143,8 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle writes where it is the
 # canonical list `copyreg._slotnames` computes, out of the class's identity and of the hash of a
 # class with no source, so such a class's hash changes once.
-# Version 49 records all shared-key `values:`; only name-resolving objects use persistent AST rows.
+# Version 49 records shared-key values and their replay holders; only name-resolving objects use
+# persistent AST rows.
 _CACHE_SCHEMA_VERSION = 49
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
@@ -1217,9 +1218,9 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
 def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
     """Try to load a cached manifest; returns None on miss.
 
-    A hit needs every recorded source file unchanged, every live value the walk read to
-    give the same token again (`_recorded_reads_hold`), and every module the manifest names by
-    name to resolve where it did (`_by_name_origins`). Values computed at import from the
+    A hit needs every recorded source file unchanged, every live value and binding-holder
+    partition the walk read unchanged (`_recorded_reads_hold`), and every module the manifest names
+    by name to resolve where it did (`_by_name_origins`). Values computed at import from the
     environment or a data file change without touching any source file, and a project file can
     take over a name a library held (vendoring `helpers.py` where `helpers` was installed)
     without changing any file the walk read.
@@ -1687,6 +1688,8 @@ def _read_token(owner: Any, step: str) -> str:
         return "absent"
     if step in ("mc", "lc"):
         return f"config:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
+    if step.startswith("ns:"):
+        return f"namespace:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     if step == "wr" and _is_user_class_instance(value):
         return f"wrapped:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     if step.startswith("d:"):
@@ -1694,6 +1697,47 @@ def _read_token(owner: Any, step: str) -> str:
     if step.startswith("ca:") and _is_user_enum_member(value):
         return f"enum:{_enum_member_text(value)}"
     return _value_token(value)
+
+
+def _binding_owner(owner: object) -> object:
+    """Normalize a rendering holder without giving a temporary bound method its own identity."""
+    if type(owner) is types.MethodType:
+        return owner.__func__
+    if issubclass(type(owner), types.ModuleType):
+        return _module_namespace(cast("types.ModuleType", owner))
+    return owner
+
+
+def _read_owner(owner: Any, step: str) -> object | None:
+    """The producer's canonical binding holder, or None for traversal and coverage steps."""
+    kind, _, arg = step.partition(":")
+    holder: object
+    try:
+        match kind:
+            case "g":
+                holder = cast("types.FunctionType", _method_function(owner)).__globals__
+            case "ca" | "mc":
+                resolved = _class_attribute_item(owner, arg if kind == "ca" else "model_config")
+                holder = owner if resolved is None else resolved[0]
+            case "lr":
+                holder = _class_mro(owner)[int(arg.partition(":")[0])]
+            case "a" | "c" | "d" | "m" | "fd" | "lc" | "wr" | "schema" | "ns":
+                holder = owner
+            case _:
+                # Traversal and coverage steps add no rendering holder of their own.
+                return None
+    except _READ_ERRORS:
+        return _UNREAD
+    return _binding_owner(holder)
+
+
+def _holder_token(holder: object, holders: dict[int, tuple[object, int]]) -> str:
+    """Label an existing value holder in read order, retaining it only for this traversal."""
+    holder = _binding_owner(holder)
+    identity = id(holder)
+    if identity not in holders:
+        holders[identity] = (holder, len(holders))
+    return str(holders[identity][1])
 
 
 def _record_read(owner: Any, step: str) -> None:
@@ -1727,12 +1771,8 @@ def _binding_scope(
     node = _current_node()
     fresh = member is None
     if member is None:
-        if type(owner) is types.MethodType:
-            owner = owner.__func__
-        elif issubclass(type(owner), types.ModuleType):
-            owner = _module_namespace(cast("types.ModuleType", owner))
         path = _walk_path.get() if step is None else (*_walk_path.get(), step)
-        member = _BindingMember(kind, binding_ref, owner, path)
+        member = _BindingMember(kind, binding_ref, _binding_owner(owner), path)
     token = _active_binding.set(member)
     try:
         yield member
@@ -1752,13 +1792,16 @@ def _put_value(key: str, value: str) -> None:
 
 
 def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
-    """Return whether every read recorded from `func` gives its recorded token again.
+    """Check each value read and its adjacent canonical-holder label without expanding code.
 
-    A replay reads values and takes tokens only: it expands no node, so nothing it meets can
-    record a refusal or an entry (`_record_refusal` outside an expansion would report one)."""
+    Labels use first observation order, not addresses or content identity. Every value token
+    needs a companion; incoming references also label existing value holders, even on repeated
+    edges. No code-only object gets a target label, and old rows without companions miss."""
     assert _expanding.get() is None, "a cache hit is checked inside a node's expansion"
     owners: dict[tuple[str, ...], Any] = {(): func}
-    for entry in reads:
+    holders = dict[int, tuple[object, int]]()
+    entries = iter(reads)
+    for entry in entries:
         if not isinstance(entry, list) or len(cast("list[object]", entry)) != 2:
             return False
         path, token = cast("list[object]", entry)
@@ -1768,10 +1811,26 @@ def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
         if not all(isinstance(step, str) for step in steps):
             return False
         names = cast("list[str]", steps)
+        if names[0] == "value-holder":
+            holder = _walk_to(tuple(names[1:]), owners)
+            if holder is _UNREAD or _holder_token(holder, holders) != token:
+                return False
+            continue
         owner = _walk_to(tuple(names[:-1]), owners)
         if owner is _UNREAD or _read_token(owner, names[-1]) != token:
             return False
-    return True
+        companion = next(entries, None)
+        holder_path = ["holder", *names]
+        if companion == [holder_path, "none"]:
+            continue
+        holder = _read_owner(owner, names[-1])
+        if (
+            holder is None
+            or holder is _UNREAD
+            or companion != [holder_path, _holder_token(holder, holders)]
+        ):
+            return False
+    return bool(reads)
 
 
 def _walk_to(path: tuple[str, ...], owners: dict[tuple[str, ...], Any]) -> Any:
@@ -2048,9 +2107,14 @@ def _project(
     absence across producer sites, grouped by binding and owner identity. Only a key with at
     least two holders and at least two distinct observations gains `values:<key>`, hashed with
     stable first-reach tags, never owner addresses. Code contributions stay separate. Refusals
-    and, with `recording`, reads use each node's first-reach path as before.
+    and, with `recording`, reads use each node's first-reach path as before. Each value read keeps
+    its token and an adjacent `holder`-prefixed companion from one traversal-local label table.
+    Every incoming edge to an existing value holder also records its label, even when the child
+    was already reached; code-only objects gain no target label or value contribution.
     """
     reads = list[tuple[tuple[str, ...], str]]()
+    read_values = list[tuple[tuple[str, ...], str, object | None]]()
+    incoming = list[tuple[tuple[str, ...], object]]()
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
     bindings = dict[str, list[tuple[_BindingMember, tuple[str, ...]]]]()
@@ -2076,10 +2140,11 @@ def _project(
                 _merge_source(active_sources, rel_path, digest)
         if recording:
             if has_witness:
-                reads.append(((*path, "source"), _read_token(node.obj, "source")))
-            reads.extend(
-                ((*path, *steps), _read_token(owner, step)) for steps, owner, step in node.reads
-            )
+                read_values.append(((*path, "source"), _read_token(node.obj, "source"), None))
+            for steps, owner, step in node.reads:
+                read_values.append(
+                    ((*path, *steps), _read_token(owner, step), _read_owner(owner, step))
+                )
         for refusal in node.refusals:
             _report_refusal(
                 refusal.message,
@@ -2087,6 +2152,8 @@ def _project(
                 path=(*path, *refusal.path),
             )
         for steps, child in sorted(node.children, key=lambda edge: edge[0]):
+            if recording:
+                incoming.append(((*path, *steps), child.obj))
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
@@ -2129,6 +2196,20 @@ def _project(
         manifest[f"values:{key}"] = xxhash.xxh64(
             json.dumps(sorted(records), separators=(",", ":")).encode()
         ).hexdigest()
+    if recording:
+        value_owners = {identity for by_owner in holders.values() for identity in by_owner}
+        read_holders = dict[int, tuple[object, int]]()
+        for path, value_token, holder in read_values:
+            reads.append((path, value_token))
+            holder_token = (
+                _holder_token(holder, read_holders)
+                if holder is not None and id(holder) in value_owners
+                else "none"
+            )
+            reads.append((("holder", *path), holder_token))
+        for path, target in incoming:
+            if id(_binding_owner(target)) in value_owners:
+                reads.append((("value-holder", *path), _holder_token(target, read_holders)))
     return reads
 
 
@@ -8212,8 +8293,8 @@ def _process_sourceless_namespace(cls: type) -> None:
     naming the class and the entry. Its functions are its members (`_process_user_methods`) or
     code the class's hash records (`_sourceless_function_form`: what `namedtuple` and
     `make_dataclass` generate), and a pydantic model's generated entries are its schema's
-    (`_process_model_schema`), so none of them is a value root. A cache hit reads the class's hash
-    again where it reads the class."""
+    (`_process_model_schema`), so none of them is a value root. A cache hit reads each included
+    namespace entry by its form and canonical class holder, as well as the incoming class hash."""
     key = _current_node().key
     namespace = _class_namespace(cls)
     pydantic = "__pydantic_fields__" in namespace
@@ -8229,6 +8310,7 @@ def _process_sourceless_namespace(cls: type) -> None:
             continue
         binding = f"{key}.{name}"
         step = f"ns:{name}"
+        _record_read(cls, step)
         with _binding_scope("sourceless-namespace", binding, step, cls), _walking(step):
             message = _sourceless_opaque_message(_definition_ref(cls), name)
             _admit(_form(value), binding, message)

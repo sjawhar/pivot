@@ -92,6 +92,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   states hit; adding or deleting a missing member misses; rebuilt replays match fresh walks.
   The `configured-loader-through-its-own-global` control keeps loader config separate from
   the global binding of its class and adds no `values:` entry.
+- **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
+  after a true unchanged stored hit: defining-holder changes cannot replay a stale `values:` digest.
+- **`test_shared_key_binding_owner_replay.py`** - Same-named module namespace alias merge/split,
+  equal-content function default-holder alias merge/split and equal-valued own/inherited
+  `model_config` changes after real stored hits. The held-loader boundary starts with equal
+  values and no `values:` entry; deleting one base's value must miss and match a fresh walk.
 - **`test_shared_key_corpus.py`** - Complete project/stage inventory and equal cold, warm,
   replayed and repeated in-process manifests without `values:` additions, preserving expected
   `owner:` code contributions.
@@ -305,6 +311,11 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Missing globals and class/receiver/module attributes are added and deleted in one process; unchanged states replay their cached manifest | ✅ | `test_shared_key_values.py::test_missing_name_invalidates_manifest_cache` |
 | A live loader base gains and loses a missing member, across repeated fresh loader fingerprints | ✅ (full manifest changes; not a stage-cache replay assertion) | `test_shared_key_values.py::test_live_loader_missing_name_changes_manifest` |
 | D32: a held loader's same-named MRO owners observe value beside absence; adding an equal member removes `values:`, deleting it restores `values:`; owner-indexed `lr:INDEX:REF` reads invalidate each change and replay unchanged states | ✅ (cold, invalidated, fresh and rebuilt-row replay manifests agree) | `test_shared_key_values.py::test_held_loader_same_named_mro_owners_invalidate_manifest_cache` |
+| Adding or removing an equal-valued own class attribute changes only its defining holder after a true unchanged stored hit | ✅ (replayed and fresh manifests agree) | `test_shared_key_owner_replay.py::test_equal_class_attribute_owner_change_keeps_replay_equal_to_a_fresh_walk` (`add-own`, `remove-own`) |
+| Same-named module namespaces merge from three holders into two or split back to three while output stays `1:2:1` | ✅ (real stored-hit control; replayed and fresh manifests agree) | `test_shared_key_binding_owner_replay.py::test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sharing_changes` |
+| An alias to a function owning a default becomes a separate function with the same code, globals and defaults, or merges back; only `values:` changes | ✅ (real stored-hit control; replayed and fresh manifests agree) | `test_shared_key_binding_owner_replay.py::test_same_definition_function_value_holders_preserve_replay` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| An equal-valued own `model_config` is added or removed after a real stored hit | ✅ (defining holder checked beside the configuration form) | `test_shared_key_binding_owner_replay.py::test_equal_model_config_owner_change_keeps_replay_equal_to_a_fresh_walk` (`add-own`, `remove-own`) |
+| A held loader starts with equal same-named base values and no `values:` entry, then loses one base's value | ✅ (indexed `lr` value/absence control; not independent evidence for the new holder labels) | `test_shared_key_binding_owner_replay.py::test_deleting_an_equal_held_loader_base_value_invalidates_a_row_without_values` |
 | Shared-key manifests remain equal on repeated walks, manifest replay and a second process with warm AST rows | ✅ | `test_shared_key_values.py::test_one_process_fingerprints_a_shared_key_stage_alike`, `::test_a_second_process_on_a_warm_state_gives_the_cold_manifest` |
 | Displaced functions/classes, property accessors, unresolved singledispatchmethod functions and decorator-replaced functions skip persistent AST rows; plain/class/static methods, stage/cache inner functions and line/column-keyed lambdas keep their existing eligibility | ✅ (gate decisions) | `test_shared_key_values.py::test_only_an_object_its_name_holds_uses_the_persistent_row` |
 | Stale manifests stored under schema 47 or schema 48 replay under their own version, but not under schema 49 | ✅ (recomputed) | `test_shared_key_values.py::test_a_manifest_cached_under_schema_47_is_not_replayed` |
@@ -314,6 +325,16 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | One wrapper object writes two values under one key through its parameter and wrapper target | ❌ (one-holder limit; test pins no `values:` entry) | `test_shared_key_values.py::test_equal_or_absent_observations_add_no_values_entry[wrapper-parameter-named-wrapped]` |
 | An unreadable default under a shared key | ✅ (refused, no lock) | `test_shared_key_values.py::test_an_unreadable_default_under_a_shared_key_is_refused` |
 | Compatibility projects, including closures, properties, singledispatchmethod, cached helpers, extra keyword defaults and one owner read through two sites | 🚫 (no `values:`; cold, warm and replayed manifests agree, with expected `owner:` contributions) | `test_shared_key_corpus.py::test_the_corpus_holds_every_project_and_stage`, `::test_corpus_manifests_agree_cold_warm_and_replayed` |
+
+Manifest-cache recording and replay use the same canonical-holder labels, assigned in recorded-read
+order across producer sites. Each value token keeps a required `holder`-prefixed companion.
+Only holders of binding families with actual value keys receive labels; traversal, coverage and
+bindings without value keys record `none`. Every incoming reference to an existing value holder
+also records its label, including deduplicated child edges; a code-only object gets no target
+label. A missing companion makes an old row miss safely, including an earlier schema-49 row.
+Schema 49 and the legacy47/48 controls remain unchanged. Holder labels are portable observations
+of alias relationships, not raw addresses or `_value_token` content identity. They do not change
+ordinary entries, `values:` rendering, absence rules or refusal boundaries.
 
 ---
 

@@ -114,6 +114,41 @@ loader-member tag also includes `mro:<i>`, the defining class's index on the que
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
 before hashing makes the digest independent of object addresses and process identity.
 
+Manifest-cache replay preserves that holder partition as well as each read's value token.
+Recording and replay assign a portable integer label at each holder's first recorded read,
+using one table across producer sites. Each `[path, value token]` read has an adjacent
+`[["holder", ...path], holder label]` companion. Only owners of a binding family with an
+actual value key receive labels; traversal, coverage and bindings with no such key use `none`.
+Absence holders in a family with a value key still count. The table keeps the actual objects
+alive only for the observation traversal. No address or process-global owner table enters a
+stored row.
+
+The holder lookup follows the producer: globals use the function's actual raw namespace,
+module attributes use the module's raw namespace, and bound methods use their underlying
+function for its own cells and defaults. Class-attribute (`ca`) and model-configuration (`mc`)
+reads use the nearest raw-MRO defining class; a missing class attribute uses the queried class.
+Own class members, dataclass fields, model schemas and sourceless namespace entries use their
+own class or model, and wrapper targets and native cache settings use the wrapper. Sourceless
+namespace entries are replayed by their forms, without running a value's `repr`.
+Traversal into a value creates no holder for its container, descriptor or partial.
+
+Adding or deleting an equal-valued own class attribute or `model_config` can change the
+defining holder without changing the value token. Rebinding a same-named module alias can
+merge or split raw namespace holders while all scalar reads stay equal. The same applies to
+two equal-content functions when they own defaults: an alias can become a separate function
+with the same code, globals and defaults, or merge back, changing only `values:`. Recording
+therefore also labels every incoming reference to an existing value holder, including edges
+to a child already visited. These `value-holder`-prefixed observations use the same table as
+binding reads. They create no holder or value contribution for a traversal step, and a
+code-only function or class with no value binding gets no target label. These changes must
+miss and rebuild the row; unchanged shared-value stages remain cacheable. `_value_token` and
+`function_identity` describe content, not runtime alias identity.
+
+Schema 49 stays in use. Rows written before holder companions were recorded miss safely when
+a companion is missing, including earlier schema-49 rows. Schema-47 and schema-48 controls
+still use their own versioned keys; they cannot replay under schema 49. These replay
+observations do not change ordinary manifest entries or `values:` rendering.
+
 Loader-member cache reads use `lr:INDEX:REF`, where `INDEX` is the defining owner's MRO position
 and `REF` is its manifest reference. Replaying `lr:REF` alone would merge same-named bases: a
 present `Base.X` could hide another base's missing `Base.X`. `_owned_loader_member_lookup`
@@ -1478,8 +1513,12 @@ class and module attributes, instance-only receiver names such as `self._x`, and
 members add empty records and recorded reads. A missing loader name adds at most one member and
 read per user class on the searched MRO. Collection retains those records plus their written
 value pairs; rendering sorts the observations for each shared key. A manifest-cache hit replays
-the extra reads to check that a missing name is still missing. This adds in-memory collection
-and replay work even when no `values:` entry is rendered; it is not only a rendering cost.
+the extra reads to check that a missing name is still missing and the canonical-holder
+partition is unchanged. Each value token has a holder companion, including `none` when it
+introduces no holder of a value key. Incoming references to existing value holders are
+recorded even when a node is already visited. The label table is local to recording or replay
+and retains no holder afterward. This adds in-memory collection, stored-read bytes and replay
+work even when no `values:` entry is rendered; it is not only a rendering cost.
 
 Parameter reads use `_read_default_step` instead of listing every default for every read.
 For plain functions with exact code, defaults containers and keyword names, it checks keyword

@@ -37,6 +37,32 @@ with Pipeline("probe") as pipeline:
     result()
 """
 
+_FUNCTION_SOURCE = """import types
+from pivot import Pipeline, stage
+
+
+def _helper(x=1):
+    return x
+
+_FIRST = _helper
+
+def _helper(x=2):
+    return x
+
+_SECOND = _helper
+_THIRD = types.FunctionType(_FIRST.__code__, globals(), "_helper", _FIRST.__defaults__)
+A = _FIRST
+B = _SECOND
+C = {initial}
+
+@stage
+def result() -> str:
+    return str(A()) + ":" + str(B()) + ":" + str(C())
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
 _MODEL_CONFIG_SOURCE = """import pydantic
 
 from pivot import Pipeline, stage
@@ -179,6 +205,48 @@ def test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sh
     fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert info["func"]() == "1:2:1"
     assert replayed == fresh, "Equal module values do not preserve namespace-holder sharing"
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"),
+    [
+        pytest.param("_FIRST", "_THIRD", id="split-two-holders-into-three"),
+        pytest.param("_THIRD", "_FIRST", id="merge-three-holders-into-two"),
+    ],
+)
+def test_same_definition_function_value_holders_preserve_replay(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial: str,
+    replacement: str,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    source = _FUNCTION_SOURCE.format(initial=initial).encode()
+    route.write(source)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    values_key = "values:default:pipeline._helper.x"
+    assert values_key in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+    assert info["func"]() == "1:2:1"
+
+    monkeypatch.setattr(module, "C", getattr(module, replacement))
+    assert route.path.read_bytes() == source, "Only the live function-holder sharing may change"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:2:1"
+    assert cold[values_key] != fresh[values_key], "The value-holder partition must change"
+    assert {key: value for key, value in cold.items() if not key.startswith("values:")} == {
+        key: value for key, value in fresh.items() if not key.startswith("values:")
+    }, "This case changes no ordinary entry or code hash"
+    assert replayed == fresh, "Equal function contents do not preserve default-holder sharing"
 
 
 @pytest.mark.parametrize(
