@@ -383,7 +383,9 @@ def _helper_native_dictionary_type(
         )
         slots[1] = _PyTypeSlot(73, ctypes.cast(getsets, ctypes.c_void_p))
     else:
-        # READONLY keeps the Py_T_OBJECT/Py_T_OBJECT_EX storage NULL after allocation.
+        # Allocation leaves the slot NULL, so Py_T_OBJECT reads it as None and Py_T_OBJECT_EX
+        # raises AttributeError. Give these instances no attributes: an attribute write fills
+        # the slot, and the type's non-GC dealloc never frees a dictionary stored there.
         members[1] = _PyMemberDef(b"__dict__", member_type, offset, 1, None)
     spec = _PyTypeSpec(
         ctypes.cast(name_buffer, ctypes.c_char_p),
@@ -394,7 +396,8 @@ def _helper_native_dictionary_type(
     )
     receiver_class = cast("type[Any]", _PY_TYPE_FROM_SPEC(ctypes.byref(spec)))
     receiver_class._helper_entry = _helper_entry
-    # CPython retains pointers into these arrays; their zero-filled final entries terminate them.
+    # CPython keeps pointers into `getsets` and to the member names that `members` holds, so
+    # both must outlive the type. Zero-filled final entries terminate the tables.
     return receiver_class, (name_buffer, members, getsets, slots, spec)
 
 
