@@ -96,6 +96,15 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   the global binding of its class and adds no `values:` entry.
 - **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
   after a true unchanged stored hit: defining-holder changes cannot replay a stale `values:` digest.
+- **`test_shared_key_partial_owner_replay.py`** - A repeated partial argument that aliases one
+  equal-content default holder splits into a third holder or merges back after a real stored hit.
+  Runtime stays `1:2:1`, only `values:` changes, and replay matches a fresh walk.
+- **`test_shared_key_reach_owner_replay.py`** - Repeated no-default function paths retain their
+  globals holders through namespace splits and merges. An intermediate alias split with the
+  same terminal holders must structurally decline, match fresh bytes and then genuinely hit its
+  rebuilt row. A holder-bearing cycle and both views of one loader class also genuinely replay.
+  A persisted holder program containing an oversized JSON integer must miss and rebuild the
+  fully fresh manifest instead of returning its corrupted cached entries.
 - **`test_shared_key_binding_owner_replay.py`** - Same-named module namespace alias merge/split,
   equal-content function default-holder alias merge/split and equal-valued own/inherited
   `model_config` changes after real stored hits. Separate split/merge cases cover distinct
@@ -333,6 +342,11 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Distinct functions split or merge equal same-named globals namespaces loaded from identical recorded bytes; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; independent globals-owner boundary) | `test_shared_key_binding_owner_replay.py::test_equal_global_namespaces_keep_replay_equal_to_a_fresh_walk_when_sharing_changes` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
 | Distinct loader classes split or merge equal same-definition MRO bases; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; indexed position alone does not preserve cross-loader base sharing) | `test_shared_key_binding_owner_replay.py::test_equal_loader_mro_holders_keep_replay_equal_to_a_fresh_walk_when_sharing_changes` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
 | A stage-root alias splits into a separate equal-content default holder or merges back; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; root and incoming holder relationships retained) | `test_shared_key_binding_owner_replay.py::test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| A repeated partial argument aliasing one default holder becomes a third equal-content holder, or merges back; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; each report occurrence is traced before `_admit` acts on each object once) | `test_shared_key_partial_owner_replay.py::test_a_partial_function_holder_alias_keeps_replay_equal_to_a_fresh_walk` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| A repeated no-default function alias splits or merges while its raw globals namespace holds a shared value key | ✅ (real stored-hit controls; runtime and ordinary entries unchanged; replay equals fresh in both directions) | `test_shared_key_reach_owner_replay.py::test_repeated_function_paths_preserve_their_globals_holder_partition` |
+| An intermediate function alias splits while its terminal globals holders remain the same | ✅ (structural miss; byte-identical fresh result; rebuilt row genuinely hits) | `test_shared_key_reach_owner_replay.py::test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds` |
+| A holder-bearing function cycle and CLASS/LOADER_CLASS views of one exact class remain unchanged | ✅ (real stored hit, equal cold/replayed/fresh manifests) | `test_shared_key_reach_owner_replay.py::test_holder_cycles_and_both_views_of_one_loader_class_replay_a_stored_row` |
+| A persisted holder program contains an oversized JSON integer | ✅ (real stored-hit control; malformed candidate misses and rebuilds the fully fresh manifest) | `test_shared_key_reach_owner_replay.py::test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuilds` |
 | Shared-key manifests remain equal on repeated walks, manifest replay and a second process with warm AST rows | ✅ | `test_shared_key_values.py::test_one_process_fingerprints_a_shared_key_stage_alike`, `::test_a_second_process_on_a_warm_state_gives_the_cold_manifest` |
 | Displaced functions/classes, property accessors, unresolved singledispatchmethod functions and decorator-replaced functions skip persistent AST rows; plain/class/static methods, stage/cache inner functions and line/column-keyed lambdas keep their existing eligibility | ✅ (gate decisions) | `test_shared_key_values.py::test_only_an_object_its_name_holds_uses_the_persistent_row` |
 | Stale manifests stored under schema 47, 48 or 49 replay under their own version, but not under schema 50 | ✅ (recomputed) | `test_shared_key_values.py::test_a_manifest_cached_under_schema_47_is_not_replayed` |
@@ -343,28 +357,31 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | An unreadable default under a shared key | ✅ (refused, no lock) | `test_shared_key_values.py::test_an_unreadable_default_under_a_shared_key_is_refused` |
 | Compatibility projects, including closures, properties, singledispatchmethod, cached helpers, extra keyword defaults and one owner read through two sites | 🚫 (no `values:`; cold, warm and replayed manifests agree, with expected `owner:` contributions) | `test_shared_key_corpus.py::test_the_corpus_holds_every_project_and_stage`, `::test_corpus_manifests_agree_cold_warm_and_replayed` |
 
-Manifest-cache recording and replay use the same canonical-holder labels, assigned in recorded-read
-order across producer sites. Each value token keeps a required `holder`-prefixed companion.
-Only `g`, `a`, `ca`, `mc` and indexed `lr` select per-read owners: raw globals/module namespaces
-and raw-MRO defining classes can differ from their node targets. The eight local selectors
-`c`, `d`, `m`, `fd`, `lc`, `wr`, `schema` and `ns` use `none`; their former normalized candidates
-are covered by root/incoming targets when eligible. This is a selector-candidate proof, not a
-claim that every producer uses the node as its owner: the `c` producer's generic
-`_method_function` differs from the exact-bound-method normalization in `_binding_owner`.
+Manifest-cache recording compiles a shared holder program from the renderer's eligible binding
+members and every child/report occurrence. Each exact object has separate root-reachable view
+blocks. Local Observe instructions carry a value-or-owner lens, relative path and expected
+holder label; Follow instructions reference another program and view without copying descendant
+sets. Labels are assigned in renderer member-consumption order with the distinguished root
+seed. All owners in a family containing a written key remain eligible, including absence-only
+owners. An intermediate with no value of its own has no holder label, but its Follow references
+still reach eligible holders. `_read_step(..., binding_owner=True)` selects raw namespaces and
+defining/indexed MRO owners using the same dispatcher as ordinary value reads.
 
-The target stream starts with the root's empty path and includes every incoming reference,
-even deduplicated child edges. The existing actual-value-owner filter admits only holders of
-binding families with actual value keys, absence holders included. The root seed creates no
-member, holder or value, and a code-only object gets no target label. Form-safe `ns` reads,
-whole-owner `:schema`/`:config` binding suffixes and explicit missing-name reads remain unchanged;
-no reads are derived from binding-member paths to bypass the missing-name read gate.
+Reverse reachability prunes only blocks with no eligible holder beneath them. Replay installs
+an exact bidirectional cold-program/live-receiver correspondence before following cycles and
+checks each view once. It separately checks expected holder labels against normalized live
+holders by bijection. Splits and merges may conservatively miss even when terminal holders stay
+the same; a fresh manifest still decides the stage skip. Paths retain occurrence multiplicity;
+ambiguous rank/key navigation declines rather than conflating occurrences. Receiver-relative
+selector tries retain no global state. Compilation/pruning is O(C) for the complete pre-prune
+input; storage/replay bookkeeping is O(S) for retained instructions, references and selector
+steps, plus accessor/token work.
 
-A missing companion or a now-unneeded owner label makes an old row miss through existing
-validation. Schema 50 also rejects rows from both schema-49 lineages: main's rows lack
-shared-value observations, while the shared-value branch's rows can retain false nested-global
-reads. The legacy-row regression covers 47, 48 and 49. Holder labels are portable observations of
-alias relationships, not raw addresses or `_value_token` content identity. They do not change
-ordinary entries, `values:` rendering, absence rules or refusal boundaries.
+Ordinary entries, read tokens, `values:` rendering, missing-name reads, refusal boundaries,
+form-safe `ns` reads and whole-owner `:schema`/`:config` binding suffixes are unchanged. The
+program occupies a `holder-program` read record; older draft rows without it miss. Schema 50
+and its 47/48/49 legacy controls stay unchanged. A values-only replay/fresh difference is a
+holder-replay defect; ordinary-entry and code-hash differences concern code-node replay.
 
 ---
 

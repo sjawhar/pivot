@@ -752,12 +752,16 @@ class _Refusal:
 
 @dataclasses.dataclass(slots=True, eq=False)
 class _BindingMember:
-    """One considered binding, its strong owner and relative path, and every ordered value write."""
+    """One considered binding: its strong owner, its relative path (the render tag), the lens
+    that locates the owner on replay, and every ordered value write. The lens is `holder` when
+    the path's last step selects its owner (`_read_step` with `binding_owner`), and
+    `value-holder` when the owner is the object the path reaches."""
 
     kind: str
     binding_ref: str
     owner: object
     path: tuple[str, ...]
+    lens: str
     written: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
 
 
@@ -771,8 +775,9 @@ class _Node:
     """One code object of a `_Walk` and what its own edges found. Paths are relative to the node:
     `reads` holds each read's path, owner and step (tokenized only by a recording projection),
     `children` each edge, `refusals` what its edges refused, and `sources` the files it hashed.
-    `members` keeps each considered binding's owner by identity, path and ordered value writes,
-    including empty observations and repeated writes that `entries` alone would lose."""
+    `members` keeps each considered binding's owner by identity, render tag, owner lens and
+    ordered writes, including empty observations. `reaches` keeps every form-report path to a
+    child view, including occurrences `_admit` did not expand again."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
@@ -783,6 +788,9 @@ class _Node:
         default_factory=list[tuple[tuple[str, ...], Any, str]]
     )
     children: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
+        default_factory=list[tuple[tuple[str, ...], "_Node"]]
+    )
+    reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], "_Node"]]
     )
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
@@ -1526,11 +1534,30 @@ _READ_ERRORS = (
 )
 
 
-def _read_step(owner: Any, step: str) -> Any:
-    """Return the value `step` reaches from `owner`, or `_UNREAD` when nothing is there."""
+def _read_step(
+    owner: Any, step: str, *, binding_owner: bool = False, unambiguous: bool = False
+) -> Any:
+    """Return the value `step` reaches from `owner`, or `_UNREAD` when nothing is there.
+
+    With `binding_owner`, return the holder of the binding `step` reads instead, also where its
+    value is absent: a function's raw globals for `g`, the function whose cells
+    `_process_closure_values` reads for `c`, the nearest raw-MRO class defining a `ca`
+    attribute or `mc` configuration (the queried class where none does), the class at the MRO
+    index of `lr`, and `owner` itself for any other step (`_holder_token` normalizes each)."""
     kind, _, arg = step.partition(":")
     try:
         match kind:
+            case "g" if binding_owner:
+                return cast("types.FunctionType", _method_function(owner)).__globals__
+            case "c" if binding_owner:
+                return _method_function(owner)
+            case "ca" | "mc" if binding_owner:
+                resolved = _class_attribute_item(owner, arg if kind == "ca" else "model_config")
+                return owner if resolved is None else resolved[0]
+            case "lr" if binding_owner:
+                return _class_mro(owner)[int(arg.partition(":")[0])]
+            case _ if binding_owner:
+                return owner
             case "g":
                 return _dict_get(owner.__globals__, arg, _UNREAD)
             case "c":
@@ -1582,12 +1609,12 @@ def _read_step(owner: Any, step: str) -> Any:
             case "cls":
                 return cast("type[Any]", type(owner))
             case _:
-                return _value_part(owner, kind, arg)
+                return _value_part(owner, kind, arg, unambiguous=unambiguous)
     except _READ_ERRORS:
         return _UNREAD
 
 
-def _value_part(owner: Any, kind: str, arg: str) -> Any:
+def _value_part(owner: Any, kind: str, arg: str, *, unambiguous: bool = False) -> Any:
     """What a value step (`_read_step`) reaches inside a value, read with the accessor `_form`
     reads it with."""
     match kind:
@@ -1603,11 +1630,14 @@ def _value_part(owner: Any, kind: str, arg: str) -> Any:
             members = owner.items if type(owner) is _Contents else list(owner)
             order, ranks = _ranked([_form(member).text for member in members])
             rank = int(arg)
+            if unambiguous and ranks.count(rank) > 1:
+                return _UNREAD
             return next(members[index] for index in order if ranks[index] == rank)
         case "k" | "kk":
-            key, item = next(
-                (key, item) for key, item in _mapping_items(owner) if _form(key).text == arg
-            )
+            matches = ((key, item) for key, item in _mapping_items(owner) if _form(key).text == arg)
+            key, item = next(matches)
+            if unambiguous and next(matches, _UNREAD) is not _UNREAD:
+                return _UNREAD
             return item if kind == "k" else key
         case "at":
             return cast("dict[str, Any]", _instance_dict(_type_of(owner), owner))[arg]
@@ -1716,31 +1746,38 @@ def _binding_owner(owner: object) -> object:
     return owner
 
 
-def _read_owner(owner: Any, step: str) -> object | None:
-    """Select binding holders not covered by the root and incoming node targets."""
-    kind, _, arg = step.partition(":")
-    holder: object
-    try:
-        match kind:
-            case "g":
-                holder = cast("types.FunctionType", _method_function(owner)).__globals__
-            case "ca" | "mc":
-                resolved = _class_attribute_item(owner, arg if kind == "ca" else "model_config")
-                holder = owner if resolved is None else resolved[0]
-            case "lr":
-                holder = _class_mro(owner)[int(arg.partition(":")[0])]
-            case "a":
-                holder = owner
-            case _:
-                # Local holders use node targets; traversal and coverage add no holder.
-                return None
-    except _READ_ERRORS:
-        return _UNREAD
-    return _binding_owner(holder)
+type _HolderObserve = tuple[str, tuple[str, ...], str]
+type _HolderFollow = tuple[tuple[str, ...], int, int]
+
+
+class _HolderView(TypedDict):
+    observe: list[_HolderObserve]
+    follow: list[_HolderFollow]
+
+
+type _HolderProgram = list[list[_HolderView]]
+
+
+class _HolderPath(TypedDict):
+    value: Any
+    steps: dict[str, "_HolderPath"]
+
+
+def _holder_path(path: tuple[str, ...], cache: _HolderPath) -> Any:
+    """Resolve receiver-relative selectors in a trie, without copying growing path prefixes."""
+    for step in path:
+        child = cache["steps"].get(step)
+        if child is None:
+            owner = cache["value"]
+            value = owner if owner is _UNREAD else _read_step(owner, step, unambiguous=True)
+            child = _HolderPath(value=value, steps={})
+            cache["steps"][step] = child
+        cache = child
+    return cache["value"]
 
 
 def _holder_token(holder: object, holders: dict[int, tuple[object, int]]) -> str:
-    """Label an existing value holder in read order, retaining it only for this traversal."""
+    """Label a holder in the order the trace observes it, retaining it for this traversal."""
     holder = _binding_owner(holder)
     identity = id(holder)
     if identity not in holders:
@@ -1780,7 +1817,8 @@ def _binding_scope(
     fresh = member is None
     if member is None:
         path = _walk_path.get() if step is None else (*_walk_path.get(), step)
-        member = _BindingMember(kind, binding_ref, _binding_owner(owner), path)
+        lens = "value-holder" if step is None else "holder"
+        member = _BindingMember(kind, binding_ref, _binding_owner(owner), path, lens)
     token = _active_binding.set(member)
     try:
         yield member
@@ -1800,16 +1838,11 @@ def _put_value(key: str, value: str) -> None:
 
 
 def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
-    """Check each value read and its adjacent canonical-holder label without expanding code.
-
-    Labels use first observation order, not addresses or content identity. Every value token
-    needs a companion; incoming references also label existing value holders, even on repeated
-    edges. No code-only object gets a target label, and old rows without companions miss."""
+    """Validate ordinary read tokens and the shared holder program without expanding code."""
     assert _expanding.get() is None, "a cache hit is checked inside a node's expansion"
     owners: dict[tuple[str, ...], Any] = {(): func}
-    holders = dict[int, tuple[object, int]]()
-    entries = iter(reads)
-    for entry in entries:
+    program_seen = False
+    for entry in reads:
         if not isinstance(entry, list) or len(cast("list[object]", entry)) != 2:
             return False
         path, token = cast("list[object]", entry)
@@ -1819,26 +1852,150 @@ def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
         if not all(isinstance(step, str) for step in steps):
             return False
         names = cast("list[str]", steps)
-        if names[0] == "value-holder":
-            holder = _walk_to(tuple(names[1:]), owners)
-            if holder is _UNREAD or _holder_token(holder, holders) != token:
+        if names == ["holder-program"]:
+            if program_seen or not _holder_program_holds(func, token):
                 return False
+            program_seen = True
             continue
         owner = _walk_to(tuple(names[:-1]), owners)
         if owner is _UNREAD or _read_token(owner, names[-1]) != token:
             return False
-        companion = next(entries, None)
-        holder_path = ["holder", *names]
-        if companion == [holder_path, "none"]:
-            continue
-        holder = _read_owner(owner, names[-1])
-        if (
-            holder is None
-            or holder is _UNREAD
-            or companion != [holder_path, _holder_token(holder, holders)]
+    return program_seen
+
+
+def _decoded_holder_path(raw: object) -> tuple[str, ...] | None:
+    if not isinstance(raw, list):
+        return None
+    steps = cast("list[object]", raw)
+    if not all(isinstance(step, str) for step in steps):
+        return None
+    return tuple(cast("list[str]", steps))
+
+
+def _decoded_holder_program(text: str) -> _HolderProgram | None:
+    """Decode the cache boundary once, including all reference bounds, in O(S)."""
+    try:
+        raw: object = json.loads(text)
+    except (ValueError, RecursionError):
+        # The integer digit limit raises plain ValueError, not JSONDecodeError.
+        return None
+    if not isinstance(raw, list):
+        return None
+    programs = list[list[_HolderView]]()
+    for raw_program in cast("list[object]", raw):
+        if not isinstance(raw_program, list) or not raw_program:
+            return None
+        views = list[_HolderView]()
+        for raw_view in cast("list[object]", raw_program):
+            if not isinstance(raw_view, dict):
+                return None
+            fields = cast("dict[str, object]", raw_view)
+            raw_observe, raw_follow = fields.get("observe"), fields.get("follow")
+            if not isinstance(raw_observe, list) or not isinstance(raw_follow, list):
+                return None
+            observe = list[_HolderObserve]()
+            follow = list[_HolderFollow]()
+            for instruction in cast("list[object]", raw_observe):
+                if not isinstance(instruction, list) or len(cast("list[object]", instruction)) != 3:
+                    return None
+                lens, steps, label = cast("list[object]", instruction)
+                path = _decoded_holder_path(steps)
+                if (
+                    lens not in ("holder", "value-holder")
+                    or path is None
+                    or (lens == "holder" and not path)
+                    or not isinstance(label, str)
+                ):
+                    return None
+                observe.append((cast("str", lens), path, label))
+            for instruction in cast("list[object]", raw_follow):
+                if not isinstance(instruction, list) or len(cast("list[object]", instruction)) != 3:
+                    return None
+                steps, target, view = cast("list[object]", instruction)
+                path = _decoded_holder_path(steps)
+                if path is None or type(target) is not int or type(view) is not int:
+                    return None
+                if target < 0 or view < 0:
+                    return None
+                follow.append((path, target, view))
+            views.append(_HolderView(observe=observe, follow=follow))
+        programs.append(views)
+    for views in programs:
+        for block in views:
+            for _, target, view in block["follow"]:
+                if target >= len(programs) or view >= len(programs[target]):
+                    return None
+    return programs
+
+
+def _holder_receiver_matches(
+    program: int,
+    receiver: object,
+    receivers: dict[int, object],
+    programs: dict[int, int],
+) -> bool:
+    """Claim an exact receiver before following cycles; False is a structural cache decline."""
+    if program in receivers and receivers[program] is not receiver:
+        return False
+    previous = programs.get(id(receiver))
+    if previous is not None and previous != program:
+        return False
+    receivers[program] = receiver
+    programs[id(receiver)] = program
+    return True
+
+
+def _holder_program_holds(func: Callable[..., Any], text: str) -> bool:
+    """Check the retained graph once per view, with separate receiver and holder bijections."""
+    programs = _decoded_holder_program(text)
+    if programs is None:
+        return False
+    if not programs:
+        return True
+    receivers = dict[int, object]()
+    receiver_programs = dict[int, int]()
+    holders = dict[str, object]()
+    holder_labels = dict[int, str]()
+    paths = dict[int, _HolderPath]()
+    visited = set[tuple[int, int]]()
+    pending = collections.deque([(0, 0, cast("object", func))])
+    while pending:
+        program, view, receiver = pending.popleft()
+        if receiver is _UNREAD or not _holder_receiver_matches(
+            program, receiver, receivers, receiver_programs
         ):
             return False
-    return bool(reads)
+        if (program, view) in visited:
+            continue
+        visited.add((program, view))
+        owners = paths.get(program)
+        if owners is None:
+            owners = _HolderPath(value=receiver, steps={})
+            paths[program] = owners
+        block = programs[program][view]
+        for lens, path, label in block["observe"]:
+            if lens == "holder":
+                owner = _holder_path(path[:-1], owners)
+                if owner is _UNREAD:
+                    return False
+                holder = _read_step(owner, path[-1], binding_owner=True)
+            else:
+                holder = _holder_path(path, owners)
+            if holder is _UNREAD:
+                return False
+            holder = _binding_owner(holder)
+            if label in holders:
+                if holders[label] is not holder:
+                    return False
+            elif id(holder) in holder_labels:
+                return False
+            else:
+                holders[label] = holder
+                holder_labels[id(holder)] = label
+        for path, target, target_view in block["follow"]:
+            reached = _holder_path(path, owners)
+            pending.append((target, target_view, reached))
+    return True
 
 
 def _walk_to(path: tuple[str, ...], owners: dict[tuple[str, ...], Any]) -> Any:
@@ -2106,6 +2263,57 @@ def _expand(node: _Node, walk: _Walk) -> None:
         _active_source_map.reset(sources_token)
 
 
+def _compile_holder_program(
+    nodes: list[_Node],
+    edges: dict[_Node, list[tuple[tuple[str, ...], _Node]]],
+    observations: dict[_Node, list[_HolderObserve]],
+    labels: dict[int, tuple[object, int]],
+) -> _HolderProgram:
+    """Share root-reachable views by exact object; reverse-prune in O(C), store O(S).
+
+    C includes all nodes, local instructions, occurrence edges and selector steps before
+    pruning. S counts the retained instructions and selectors. Back-references, not copied
+    transitive sets, represent cycles and shared descendants. Each replay program admits only
+    one receiver and each view executes once, so replay bookkeeping is O(S), not a product of
+    cold programs and live receivers. Accessor/token work is separate.
+    """
+    parents = dict[_Node, list[_Node]]()
+    for node in nodes:
+        identity = id(_binding_owner(node.obj))
+        if node is not nodes[0] and identity in labels:
+            observations.setdefault(node, []).insert(
+                0, ("value-holder", (), str(labels[identity][1]))
+            )
+    for node in nodes:
+        for _, child in edges[node]:
+            parents.setdefault(child, []).append(node)
+    retained = set(observations)
+    pending = collections.deque(retained)
+    while pending:
+        for parent in parents.get(pending.popleft(), ()):
+            if parent not in retained:
+                retained.add(parent)
+                pending.append(parent)
+    programs = list[list[_HolderView]]()
+    objects = dict[int, int]()
+    addresses = dict[_Node, tuple[int, int]]()
+    for node in nodes:
+        if node not in retained:
+            continue
+        identity = id(node.obj)
+        if identity not in objects:
+            objects[identity] = len(programs)
+            programs.append([])
+        program = objects[identity]
+        addresses[node] = (program, len(programs[program]))
+        programs[program].append(_HolderView(observe=observations.get(node, []), follow=[]))
+    for node, (program, view) in addresses.items():
+        programs[program][view]["follow"].extend(
+            (path, *addresses[child]) for path, child in edges[node] if child in retained
+        )
+    return programs
+
+
 def _project(
     root: _Node, manifest: dict[str, str], *, recording: bool = False
 ) -> list[tuple[tuple[str, ...], str]]:
@@ -2115,21 +2323,24 @@ def _project(
     absence across producer sites, grouped by binding and owner identity. Only a key with at
     least two holders and at least two distinct observations gains `values:<key>`, hashed with
     stable first-reach tags, never owner addresses. Code contributions stay separate. Refusals
-    and, with `recording`, reads use each node's first-reach path as before. Each value read keeps
-    its token and an adjacent `holder`-prefixed companion from one traversal-local label table.
-    The root and every incoming edge to an existing value holder also record its label, even
-    when the child was already reached; code-only objects gain no target label or contribution.
+    and, with `recording`, reads use each node's first-reach path as before.
+
+    The recording projection also compiles the renderer's eligible members and all incoming
+    occurrences into a shared holder program. Object programs retain separate node views;
+    Follow instructions compose their relative lenses beneath repeated receivers without
+    copying descendant sets. Structural replay declines are cache misses, never holder labels
+    or a separate stage-skip decision.
     """
     reads = list[tuple[tuple[str, ...], str]]()
-    read_values = list[tuple[tuple[str, ...], str, object | None]]()
-    incoming = list[tuple[tuple[str, ...], object]]()
-    if recording:
-        incoming.append(((), root.obj))
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
-    bindings = dict[str, list[tuple[_BindingMember, tuple[str, ...]]]]()
+    bindings = dict[str, list[tuple[_BindingMember, _Node, tuple[str, ...]]]]()
+    nodes = list[_Node]()
+    edges = dict[_Node, list[tuple[tuple[str, ...], _Node]]]()
     while queue:
         node, path = queue.popleft()
+        if recording:
+            nodes.append(node)
         has_witness = node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
         )
@@ -2142,7 +2353,7 @@ def _project(
             if member.kind == "loader-member":
                 index = _mro_index(_class_mro(node.obj), cast("type", member.owner))
                 tag = (*tag, f"mro:{index}")
-            bindings.setdefault(member.binding_ref, []).append((member, tag))
+            bindings.setdefault(member.binding_ref, []).append((member, node, tag))
         if (evidence := _active_evidence.get()) is not None:
             _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
@@ -2150,29 +2361,46 @@ def _project(
                 _merge_source(active_sources, rel_path, digest)
         if recording:
             if has_witness:
-                read_values.append(((*path, "source"), _read_token(node.obj, "source"), None))
+                reads.append(((*path, "source"), _read_token(node.obj, "source")))
             for steps, owner, step in node.reads:
-                read_values.append(
-                    ((*path, *steps), _read_token(owner, step), _read_owner(owner, step))
-                )
+                reads.append(((*path, *steps), _read_token(owner, step)))
         for refusal in node.refusals:
             _report_refusal(
                 refusal.message,
                 downgradable=refusal.downgradable,
                 path=(*path, *refusal.path),
             )
-        for steps, child in sorted(node.children, key=lambda edge: edge[0]):
-            if recording:
-                incoming.append(((*path, *steps), child.obj))
+        children = sorted(node.children, key=lambda edge: edge[0])
+        if recording:
+            edges[node] = [*children, *node.reaches]
+        for steps, child in children:
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
     holders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]()
-    for members in bindings.values():
-        family = {key for member, _ in members for key, _ in member.written}
+    families = {
+        binding: {key for member, _, _ in members for key, _ in member.written}
+        for binding, members in bindings.items()
+    }
+    labels = dict[int, tuple[object, int]]()
+    holder_observations = dict[_Node, list[_HolderObserve]]()
+    root_holder = _binding_owner(root.obj)
+    if recording and any(
+        member.owner is root_holder
+        for binding, members in bindings.items()
+        if families[binding]
+        for member, _, _ in members
+    ):
+        holder_observations[root] = [("value-holder", (), _holder_token(root.obj, labels))]
+    for binding, members in bindings.items():
+        family = families[binding]
         if not family:
             continue
-        for member, tag in members:
+        for member, node, tag in members:
+            if recording:
+                holder_observations.setdefault(node, []).append(
+                    (member.lens, member.path, _holder_token(member.owner, labels))
+                )
             written = dict[str, set[str]]()
             for key, value in member.written:
                 written.setdefault(key, set[str]()).add(value)
@@ -2207,19 +2435,8 @@ def _project(
             json.dumps(sorted(records), separators=(",", ":")).encode()
         ).hexdigest()
     if recording:
-        value_owners = {identity for by_owner in holders.values() for identity in by_owner}
-        read_holders = dict[int, tuple[object, int]]()
-        for path, value_token, holder in read_values:
-            reads.append((path, value_token))
-            holder_token = (
-                _holder_token(holder, read_holders)
-                if holder is not None and id(holder) in value_owners
-                else "none"
-            )
-            reads.append((("holder", *path), holder_token))
-        for path, target in incoming:
-            if id(_binding_owner(target)) in value_owners:
-                reads.append((("value-holder", *path), _holder_token(target, read_holders)))
+        program = _compile_holder_program(nodes, edges, holder_observations, labels)
+        reads.append((("holder-program",), json.dumps(program, separators=(",", ":"))))
     return reads
 
 
@@ -7295,7 +7512,11 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     does a callable pivot loader, as a non-scalar capture; and a user class instance above a
     by-name mark refuses it as main refused it. Each object is acted on once, at the first of its
     paths in sorted order, so many instances of one class add one edge, and the edges and
-    messages follow no visit order."""
+    messages follow no visit order. Each report also retains its child view at every raw path,
+    before per-object admission removes repeated occurrences from the ordinary graph."""
+    node = _current_node()
+    prefix = _walk_path.get()
+    targets = dict[tuple[_ReportKind, object], _Node]()
     first = dict[tuple[_ReportKind, object], _Report]()
     for report in form.reports:
         path, kind, obj = report
@@ -7304,6 +7525,7 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
         if found is None or path < found[0]:
             first[key] = report
     for path, kind, obj in sorted(first.values(), key=lambda report: report[0]):
+        start = len(node.children)
         with _walking(*path):
             match kind:
                 case _ReportKind.FUNCTION:
@@ -7332,6 +7554,14 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                     _record_refusal(message, downgradable=True)
                 case _ReportKind.HOOKED:
                     _record_refusal(_hooked_class_message(obj), downgradable=True)
+        for index in range(start, len(node.children)):
+            steps, child = node.children[index]
+            if child.obj is obj and steps == (*prefix, *path):
+                targets[(kind, obj if type(obj) is str else id(obj))] = child
+    for path, kind, obj in form.reports:
+        child = targets.get((kind, obj if type(obj) is str else id(obj)))
+        if child is not None:
+            node.reaches.append(((*prefix, *path), child))
 
 
 def _binding_text(binding: str, path: tuple[str, ...]) -> str:

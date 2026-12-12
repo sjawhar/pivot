@@ -83,36 +83,35 @@ Value tokens alone also lost the holder partition on manifest replay. An equal-v
 class attribute or `model_config` added or removed changes the raw-MRO defining class; an
 alias rebound to an equal-valued, same-named module merges or splits raw namespace holders.
 Equal-content functions owning defaults have the same omission when an alias becomes a
-separate function with the same code, globals and defaults, or merges back.
-`_read_owner` selects only `g`, `a`, `ca`, `mc` and indexed `lr`: the function's raw globals
-namespace, the module's raw namespace, the nearest raw-MRO defining class for class attributes
-or model config, and the indexed loader MRO owner. Distinct functions can share or split equal
-globals namespaces while remaining distinct themselves; distinct loader classes can share or
-split equal same-definition bases without changing their MRO indices.
+separate function with the same code, globals and defaults, or merges back, including a
+repeated partial argument that `_admit` acts on only at its first path. Distinct functions can
+share or split equal globals namespaces while remaining distinct themselves; distinct loader
+classes can share or split equal same-definition bases without changing their MRO indices.
 
-The eight local selectors `c`, `d`, `m`, `fd`, `lc`, `wr`, `schema` and `ns` no longer label a
-per-read owner. Their former candidate was `_binding_owner(node.obj)`, so an eligible root or
-incoming target already observes it. This does not assert producer equality: the `c` producer
-uses generic `_method_function` (`getattr(__func__)`), which can differ from `_binding_owner`'s
-exact-bound-method normalization for a plain function with custom `__func__`. Both helpers and
-binding ownership stay unchanged. Class members and fields keep their class-node targets;
-schemas and sourceless entries keep their model/class targets; wrappers retain their `wr`
-children, or `u` children for native library wrappers. Form-safe `ns` value reads and whole-owner
-`:schema`/`:config` binding suffixes stay intact.
+Recording compiles the renderer's eligible binding members and every child/report occurrence
+into shared object programs with separate root-reachable node-view blocks. Observe instructions
+carry a relative value-or-owner lens and expected holder label; Follow references compose those
+lenses under every occurrence without copying descendant sets. `_binding_scope` supplies the
+lens, and `_read_step(..., binding_owner=True)` resolves semantic owners, including raw globals
+for `g`, the cell-owning function for `c`, defining classes for `ca`/`mc` and indexed MRO owners
+for `lr`. All owners of a family with a written key are eligible, including owners that wrote
+nothing themselves. Labels are assigned once in renderer member-consumption order with the
+root seed. Intermediates without values gain no holder labels, but their descendant namespaces
+and class holders are still checked beneath every incoming occurrence.
 
-`_holder_token` labels existing value holders in recorded-read order alongside unchanged value
-tokens. The target stream starts with the root at the empty path, then includes every incoming
-reference, even deduplicated child edges. The root needs its own anchor even when recursive
-edges already reach it. The same actual-value-owner filter admits targets and per-read owners:
-only owners in binding families with actual value keys receive labels, absence holders
-included. The root seed adds no member, holder or value contribution; code-only objects get no
-target label. No reads are synthesized from binding-member paths, so missing-name replay still
-requires the producer's explicit recorded reads. The label table retains objects only while
-recording or replaying; neither raw addresses nor a process-global owner table are stored.
+Reverse reachability removes blocks without an eligible Observe beneath them. Replay installs
+a bidirectional cold-program/live-receiver correspondence before following references, then
+executes each view once and validates normalized terminal holders against expected labels by
+bijection. A split or merge conservatively misses even with equal terminal holders; fresh
+manifests still decide stage reuse, and rebuilt unchanged rows can hit. Selector tries are local
+to exact receivers. Ambiguous rank/key paths decline rather than conflating occurrences.
+Compilation/pruning is O(C) for the complete input; retained storage and replay bookkeeping are
+O(S), including selector steps, plus existing accessor/token costs. Cycles use back-references.
 
-Unchanged shared-value rows still replay. Every value read requires its adjacent
-`holder`-prefixed companion. Missing companions and now-unneeded per-read owner labels miss
-through existing validation. `_value_token`/`function_identity` describe content, not alias identity.
+Wrappers retain `wr` children (`u` for native library wrappers), form-safe `ns` reads and
+`:schema`/`:config` binding suffixes. Explicit producer reads still check missing values. The
+program is a `holder-program` read record; draft rows without it miss. `_value_token` and
+`function_identity` describe content, not alias identity. No process-global owner state is stored.
 
 `_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
 rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
@@ -125,7 +124,8 @@ nested-global reads. The legacy-row regression covers 47, 48 and 49.
 Limit: one holder that writes two values under one key still gets no `values:` entry, so an
 earlier write can remain hidden. This is not a new code-multiplicity fix: repeated code bodies
 and swaps among three same-named functions remain outside it; code `owner:` contributions are
-separate.
+separate. A values-only replay/fresh difference belongs to holder replay; an ordinary-entry or
+code-hash difference concerns code-node alias replay.
 
 Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage`,
 `::test_a_shared_key_value_in_a_loader_reruns_the_stage`,
@@ -137,6 +137,10 @@ Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_r
 `::test_a_manifest_cached_under_schema_47_is_not_replayed`,
 `::test_equal_or_absent_observations_add_no_values_entry[wrapper-parameter-named-wrapped]`,
 `test_shared_key_owner_replay.py::test_equal_class_attribute_owner_change_keeps_replay_equal_to_a_fresh_walk`,
+`test_shared_key_partial_owner_replay.py::test_a_partial_function_holder_alias_keeps_replay_equal_to_a_fresh_walk`,
+`test_shared_key_reach_owner_replay.py::test_repeated_function_paths_preserve_their_globals_holder_partition`,
+`::test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds`,
+`::test_holder_cycles_and_both_views_of_one_loader_class_replay_a_stored_row`,
 `test_shared_key_binding_owner_replay.py::test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sharing_changes`,
 `::test_equal_model_config_owner_change_keeps_replay_equal_to_a_fresh_walk`,
 `::test_same_definition_function_value_holders_preserve_replay`,

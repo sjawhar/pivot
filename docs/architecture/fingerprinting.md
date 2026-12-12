@@ -115,43 +115,52 @@ loader-member tag also includes `mro:<i>`, the defining class's index on the que
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
 before hashing makes the digest independent of object addresses and process identity.
 
-Manifest-cache replay preserves that holder partition as well as each read's value token.
-Recording and replay assign a portable integer label at each holder's first recorded read,
-using one table across producer sites. Each `[path, value token]` read has an adjacent
-`[["holder", ...path], holder label]` companion. Only owners of a binding family with an
-actual value key receive labels; traversal, coverage and bindings with no such key use `none`.
-Absence holders in a family with a value key still count. The table keeps the actual objects
-alive only for the observation traversal. No address or process-global owner table enters a
-stored row.
+Manifest-cache replay preserves that holder partition as well as each read's value token. The
+recording projection compiles a validation-only graph from the renderer's own binding members
+and incoming occurrences. Each exact object has one shared program with separate blocks for its
+root-reachable node views: a loader class can have both `CLASS` and `LOADER_CLASS` blocks.
+Ordinary nodes, entries and render tags stay unchanged.
 
-Only five read kinds select a per-read holder: `g` uses the function's actual raw globals
-namespace, `a` uses the module's raw namespace, `ca` and `mc` use the nearest raw-MRO defining
-class, and `lr` uses its indexed MRO owner. A missing class attribute uses the queried class.
-These selectors preserve namespace or defining-class sharing that node targets alone do not
-cover. The `lr` index identifies a position, not shared base identity across loader classes.
+The graph has two instructions:
 
-Eight node-local selector candidates need no per-read identity label:
+- **Observe** holds a value-or-owner lens, a relative path and an expected holder label.
+  `_binding_scope` selects the lens while it still knows whether the binding has a final step.
+  The projection assigns labels once in renderer member-consumption order, starting with the
+  distinguished empty-path root seed when eligible. Only owners of a family with a written value
+  key receive labels, including an owner whose own members wrote nothing.
+- **Follow** holds a relative path and a reference to another object's program and view block.
+  Every incoming occurrence retains its reference, even where `_admit` acted on that object at
+  another path or `_project` already visited its node. `_Node.reaches` retains the form-report
+  occurrences and their actual child views, including memoized subtree reports. Intermediate
+  objects need no holder label: their programs still lead to the holders beneath them.
 
-| Read kind | Why the root/incoming targets cover the former selector's candidate |
-|-----------|-------------------------------------------------------------------|
-| `c` | The candidate was `_binding_owner(node.obj)`, regardless of which function the cell producer chose. |
-| `d` | The read's function is the node target, not its defaults container or default value. |
-| `m` | The queried class is the node target, not its accessor or partial. |
-| `fd` | The queried class owns its declared fields; inherited fields are visited on base nodes. |
-| `lc` | The exact native cache wrapper is the node target, not its settings or wrapped function. |
-| `wr` | The wrapper is the node target; its target still has an ordinary read and child path. |
-| `schema` | The model class is the class-node target; the aggregate schema read stays in place. |
-| `ns` | The sourceless class is the class-node target; each namespace value keeps its form-safe read. |
+Reverse reachability from Observe instructions removes blocks with no holder beneath them.
+Shared references and back-references represent descendants and cycles; no program copies a
+transitive holder set. Paths remain occurrence lists rather than a map keyed by path.
 
-The proof concerns the former selector's candidate, not universal producer ownership. Each of
-these eight selectors returned `_binding_owner` of the recorded read owner, which is the current
-node's object. An incoming target observes that same normalized candidate with the same
-value-owner filter. In particular, the `c` producer uses generic `_method_function`
-(`getattr(__func__)`), while `_binding_owner` unwraps only an exact bound method. A plain function
-with a custom `__func__` can therefore have a different producer owner. Neither normalization
-helper nor binding ownership changes. User wrappers reach their targets through `wr` children;
-native library wrappers use `u` children, not hidden inline defaults. Traversal into a value
-creates no holder for its container, descriptor or partial.
+An Observe with a `value-holder` lens resolves the object at its path. A `holder` lens resolves
+the prefix, then selects the final step's semantic owner with
+`_read_step(..., binding_owner=True)`, whether or not the value is present: `g` gives the raw
+globals namespace, `c` the function whose cells `_process_closure_values` reads, `ca` and `mc`
+the nearest raw-MRO defining class (the queried class when no class defines the name), and `lr`
+the class at its MRO index. Every other step gives the object read from. `_binding_owner`
+normalizes holders, not navigation receivers: modules become raw namespaces and bound methods
+become their functions. Defining owners are resolved again on replay; class attributes and
+model config are never fixed to their cold MRO positions. The render-only `mro:INDEX` tag suffix
+is not navigation. User wrappers keep `wr` children; native library wrappers keep `u` children.
+
+Replay maintains two bijections. Expected holder labels must correspond exactly to normalized
+live holders. Independently, each retained cold object program must have exactly one live
+receiver, and each receiver exactly one program. These structural assignments happen before
+following references, so cycles terminate and each view block executes once. A split or merge
+returns a normal manifest-cache miss even if the terminal holders still happen to be equal.
+The fresh manifest still decides whether a stage runs, and its rebuilt row can hit next time.
+Program addresses are not holder labels and never add manifest contributions.
+
+Path-resolution tries belong to exact receivers and share selector results without copying
+growing path prefixes. Ambiguous set-rank or mapping-key selectors decline the candidate rather
+than silently combining distinct occurrences. Actual objects stay alive only for the traversal;
+no address or process-global owner table enters a stored row.
 
 Adding or deleting an equal-valued own class attribute or `model_config` can change the
 defining holder without changing the value token. Rebinding a same-named module alias can
@@ -160,25 +169,23 @@ likewise change which raw globals namespace they share, and distinct loader clas
 or split equal same-definition MRO bases. An equal-content function alias can split or merge
 default holders, including the stage root, changing only `values:`.
 
-Recording therefore labels every incoming reference to an existing value holder, including
-edges to a child already visited, and seeds that target stream with the root at the empty path.
-Recursive edges can already target the root, but do not guarantee that distinguished anchor.
-These `value-holder`-prefixed observations use the same table as binding reads. The existing
-value-owner filter admits a target only if its normalized identity already holds a binding
-family with an actual value key. The root seed adds no member, holder or value contribution;
-code-only functions and classes still get no target label. Replay resolves the empty path to
-the stage function without a new resolver. These sharing changes must miss and rebuild the row;
-unchanged shared-value stages remain cacheable. `_value_token` and `function_identity` describe
-content, not runtime alias identity.
+A repeated partial argument that splits into a third equal-content default holder must miss.
+So must an alias to a no-default function that splits into another equal-content function whose
+globals form a separate holder. Follow instructions compose the same relative owner lenses
+below every occurrence; they do not stop at an intermediate that owns no value itself.
+`_value_token` and `function_identity` describe content, not runtime alias identity. A difference
+confined to `values:` is a holder-replay defect; ordinary-entry or code-hash differences concern
+code-node replay, which this trace does not replace.
 
 Schema 50 keys persistent AST and manifest rows anew. Main's schema 49 had instruction-based
 nested-global discovery but no shared-value observations. The shared-value branch's schema 49
 had shared-value and holder observations and the name-resolution gate, but could retain false
 nested-global reads. Rows from either lineage must miss, as must schema-47 and schema-48 rows.
-The legacy-row regression covers 47, 48 and 49. Missing holder companions and now-unneeded
-per-read owner labels also fail the existing companion validation. These replay observations do
-not change ordinary manifest entries, ordinary read tokens or `values:` rendering. Reads are not
-synthesized from `_BindingMember.path`; missing-name replay still depends on explicit producer reads.
+The legacy-row regression covers 47, 48 and 49. The shared program is stored in a
+`holder-program` read record; draft rows without it miss. Malformed programs, including JSON
+integer-conversion failures, also miss. These observations change neither ordinary manifest
+entries, ordinary read tokens nor `values:` rendering. Value reads are not synthesized from
+binding-member paths: missing-name replay still uses explicit producer reads.
 
 Loader-member cache reads use `lr:INDEX:REF`, where `INDEX` is the defining owner's MRO position
 and `REF` is its manifest reference. Replaying `lr:REF` alone would merge same-named bases: a
@@ -1544,12 +1551,15 @@ class and module attributes, instance-only receiver names such as `self._x`, and
 members add empty records and recorded reads. A missing loader name adds at most one member and
 read per user class on the searched MRO. Collection retains those records plus their written
 value pairs; rendering sorts the observations for each shared key. A manifest-cache hit replays
-the extra reads to check that a missing name is still missing and the canonical-holder
-partition is unchanged. Each value token has a holder companion, including `none` when it
-introduces no holder of a value key. Incoming references to existing value holders are
-recorded even when a node is already visited. The label table is local to recording or replay
-and retains no holder afterward. This adds in-memory collection, stored-read bytes and replay
-work even when no `values:` entry is rendered; it is not only a rendering cost.
+the extra reads to check that a missing name is still missing. Holder recording examines the
+complete root-reachable compilation input C: every node/view, local instruction, occurrence
+reference and selector step before pruning. Compilation and reverse pruning take O(C)
+bookkeeping, in addition to existing render/accessor costs. S counts the retained instructions,
+references and selector steps. Shared storage and replay bookkeeping are O(S): each cold program
+has at most one live receiver, each view executes once, and selector tries avoid copying path
+prefixes. There are no copied transitive holder lists or per-occurrence descendant expansions.
+Accessor and token costs are separate. These costs apply even when no `values:` entry renders;
+collection and replay are not only rendering costs.
 
 Parameter reads use `_read_default_step` instead of listing every default for every read.
 For plain functions with exact code, defaults containers and keyword names, it checks keyword
