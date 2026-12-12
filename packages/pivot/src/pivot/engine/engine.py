@@ -4425,7 +4425,7 @@ class Engine:
 
         self._reload_done = anyio.Event()
         try:
-            reran = await self._reload_and_rerun(event)
+            reran = await self._reload_and_rerun()
         finally:
             self._reload_done.set()
         await self._replay_restarts()
@@ -4438,7 +4438,7 @@ class Engine:
             DataArtifactChanged(type="data_artifact_changed", paths=event["data_paths"])
         )
 
-    async def _reload_and_rerun(self, _event: CodeOrConfigChanged) -> bool:
+    async def _reload_and_rerun(self) -> bool:
         """Reload the edited pipeline off the event loop, then re-run every stage, or the
         targets the session was started with (``targets``).
 
@@ -4458,8 +4458,7 @@ class Engine:
 
         # Pin the producing directory before user imports can change it, with the same best-effort
         # resolution as fingerprint cache lookups. Keep completed candidates: lookups validate them.
-        with contextlib.suppress(Exception):
-            _ = state_dir_mod.locate_state_dir(project.get_project_root())
+        _ = fingerprint._producing_state_dir()  # pyright: ignore[reportPrivateUsage] - cache pin
 
         # Reload registry - returns the old stages on success, the error message on failure
         reload_result = await self._reload_registry()

@@ -1968,11 +1968,7 @@ async def test_reload_prunes_the_queue_before_its_first_await() -> None:
 
         engine._emit_reload_event = emit_reload  # pyright: ignore[reportAttributeAccessIssue] - test mock
         with pytest.raises(_StopReloadError):
-            await engine._reload_and_rerun(
-                CodeOrConfigChanged(
-                    type="code_or_config_changed", paths=["pipeline.py"], data_paths=[]
-                )
-            )
+            await engine._reload_and_rerun()
 
     assert seen == [[]], "the queue should be pruned before the reload's first await"
 

@@ -868,16 +868,16 @@ def _helper_run_manifest_reload(
 
 
 @pytest.mark.parametrize(
-    ("storage", "outcome", "buffered", "reload_count"),
+    ("storage", "outcome", "reload_count"),
     [
-        pytest.param("buffered", "cancelled", True, 0, id="buffered-cancelled"),
-        pytest.param("buffered", "rejected", True, 1, id="buffered-rejected"),
-        pytest.param("persisted", "cancelled", False, 0, id="persisted-cancelled"),
-        pytest.param("persisted", "rejected", False, 1, id="persisted-rejected"),
+        pytest.param("buffered", "cancelled", 0, id="buffered-cancelled"),
+        pytest.param("buffered", "rejected", 1, id="buffered-rejected"),
+        pytest.param("persisted", "cancelled", 0, id="persisted-cancelled"),
+        pytest.param("persisted", "rejected", 1, id="persisted-rejected"),
     ],
 )
 def test_aborted_reload_preserves_completed_manifest_candidates(
-    tmp_path: pathlib.Path, storage: str, outcome: str, buffered: bool, reload_count: int
+    tmp_path: pathlib.Path, storage: str, outcome: str, reload_count: int
 ) -> None:
     home, root = _project(tmp_path, "state")
     (root / "s1").mkdir()
@@ -887,8 +887,6 @@ def test_aborted_reload_preserves_completed_manifest_candidates(
     evidence = _helper_run_manifest_reload(tmp_path, home, root, [outcome, storage, ""])
 
     original = evidence["original"]
-    assert evidence["buffered_before_reload"] is buffered
-    assert evidence["import_entered"], evidence
     assert not evidence["import_returned"], "the blocked import must not be released for quit"
     assert not evidence["completions"], "an aborted import cannot produce a replacement run"
     assert len(evidence["reloads"]) == reload_count, evidence["reloads"]

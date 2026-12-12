@@ -2070,7 +2070,7 @@ def _helper_hold_the_watcher_restart(
     awatch = watchfiles.awatch
 
     async def _held(
-        *paths: pathlib.Path, debounce: int, stop_event: anyio.Event
+        *paths: pathlib.Path, debounce: int, stop_event: threading.Event
     ) -> AsyncIterator[set[tuple[watchfiles.Change, str]]]:
         if not reached.is_set():
             reached.set()

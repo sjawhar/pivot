@@ -69,8 +69,6 @@ class ReloadEvidence(TypedDict):
     original: Candidate
     before_flush: Candidate | None
     after_flush: Candidate | None
-    buffered_before_reload: bool
-    import_entered: bool
     import_returned: bool
     reloads: list[engine_types.PipelineReloaded]
     completions: list[StageCompletion]
@@ -156,14 +154,12 @@ class _ReloadEvents:
     completions: list[StageCompletion]
     reloaded: anyio.Event
     finished: anyio.Event
-    import_entered: bool
 
     def __init__(self) -> None:
         self.reloads = list[engine_types.PipelineReloaded]()
         self.completions = list[StageCompletion]()
         self.reloaded = anyio.Event()
         self.finished = anyio.Event()
-        self.import_entered = False
 
     async def handle(self, event: engine_types.OutputEvent) -> None:
         match event["type"]:
@@ -231,7 +227,6 @@ async def _helper_reload(
                         assert entered_read is not None
                         await anyio.wait_readable(entered_read)
                         assert os.read(entered_read, 1) == b"1"
-                        events.import_entered = True
                         assert eng.is_reloading, "quit must overlap the blocked real import"
                         assert not events.reloads, "no replacement reload may finish before quit"
                     case "rejected" | "pin":
@@ -243,7 +238,6 @@ async def _helper_reload(
                 tasks.cancel_scope.cancel()
     if entered_read is not None and mode == "rejected":
         assert os.read(entered_read, 1) == b"1"
-        events.import_entered = True
     return events
 
 
@@ -267,8 +261,6 @@ async def _helper_main(root: pathlib.Path, mode: str, storage: str, change: str)
             original=original,
             before_flush=before_flush,
             after_flush=after_flush,
-            buffered_before_reload=storage == "buffered",
-            import_entered=events.import_entered,
             import_returned=(root / "import_returned").exists(),
             reloads=events.reloads,
             completions=events.completions,

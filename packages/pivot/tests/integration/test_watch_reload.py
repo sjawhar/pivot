@@ -134,7 +134,7 @@ class _ScriptedWatch:
         await self._send.send({(watchfiles.Change.modified, str(path)) for path in paths})
 
     async def awatch(
-        self, *_paths: object, debounce: int, stop_event: anyio.Event
+        self, *_paths: object, debounce: int, stop_event: threading.Event
     ) -> AsyncGenerator[_Batch]:
         async for batch in self._recv:
             yield batch
