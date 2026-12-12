@@ -1263,6 +1263,7 @@ async def test_engine_cancel_during_coordinator_settle_releases_resources_withou
             remote: run_cache.RemoteRef | None,
             remote_unreachable: threading.Event,
             on_lock_status: artifact_lock.StatusCallback | None = None,
+            read_dbs: settle.ReadStateDBs | None = None,
         ) -> settle.Settled:
             anyio.from_thread.run(engine._handle_cancel_requested)
             return _helper_settled_run(stage_name)
@@ -2759,6 +2760,7 @@ class _HelperSettles:
         remote: run_cache.RemoteRef | None,
         remote_unreachable: threading.Event,
         on_lock_status: artifact_lock.StatusCallback | None = None,
+        read_dbs: settle.ReadStateDBs | None = None,
     ) -> settle.Settled:
         with self._lock:
             self.calls.append(stage_name)
