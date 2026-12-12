@@ -3822,6 +3822,88 @@ def stage():
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "binding"),
+    [
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
+class Base:
+    pass
+
+
+def stage():
+    class Cap(Base):
+        type A = LIMIT
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+            "'LIMIT'",
+            id="w13-alias-before-the-binding-in-a-class-with-a-base",
+        ),
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
+def stage():
+    class Meta(type):
+        @classmethod
+        def __prepare__(mcls, name, bases):
+            return {"LIMIT": 3}
+
+    class Cap(metaclass=Meta):
+        size = LIMIT
+
+    return Cap.size
+""",
+            "'LIMIT'",
+            id="w16-name-only-the-metaclass-namespace-binds",
+        ),
+        pytest.param(
+            """\
+import threading
+
+sum = threading.Lock()
+
+
+def stage():
+    class Cap:
+        sum = 3
+        size = sum
+
+    return Cap.size
+""",
+            "'sum'",
+            id="w17b-builtin-named-global-under-a-class-binding",
+        ),
+    ],
+)
+def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
+    monkeypatch: pytest.MonkeyPatch, source: str, binding: str
+) -> None:
+    """Refusing each of these stages is an accepted compatibility cost of the class-statement
+    analysis, not a corrected failure: plain Python runs it and returns 3, as did the pickler
+    before this change. The refusal names the module value, so no stale output is reused.
+
+    - W13: in a class statement with a base, a metaclass's namespace can run code at the alias's
+      own store, before the body binds ``LIMIT``. Binding ``LIMIT`` before the alias avoids it.
+    - W16: only the metaclass's ``__prepare__`` binds ``LIMIT``, which the analysis does not
+      follow, so the body's read is a module read. Binding ``LIMIT`` in the body avoids it.
+    - W17b: a module global that shares its name with a builtin is sent wherever a class scope
+      reads that name, so a lost class binding never reads the builtin. Renaming the module
+      global, or the class binding and its reads, to a name no builtin has avoids it.
+    """
+    stage = cast(
+        "Callable[[], int]", _helper_stage_sent_alone(monkeypatch, source, "wp_class_scope_cost")
+    )
+    assert stage() == 3, "plain Python runs the stage"
+
+    assert _helper_dump_error(stage) == (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding=binding, kind="_thread.lock"),
+    ), "the pickler should refuse the module lock by name, as it refuses a nested def's read"
+
+
 def test_the_skipped_base_global_names_are_those_cloudpickle_carries() -> None:
     """A cloudpickle release that changes its base globals must fail this compatibility check."""
     code = _helper_run_time_module(
