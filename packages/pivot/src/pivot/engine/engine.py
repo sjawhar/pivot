@@ -274,6 +274,8 @@ class _RunScope:
     state_dbs: dict[pathlib.Path, state_mod.StateDB] = field(
         default_factory=dict[pathlib.Path, state_mod.StateDB]
     )
+    # The read-only StateDB of each state directory the settles read, opened once for the run
+    read_dbs: settle.ReadStateDBs = field(default_factory=settle.ReadStateDBs)
     # The output queue and shutdown event of the drain the run's pool start started, if one did
     drain: tuple[mp.Queue[OutputMessage], threading.Event] | None = None
 
@@ -2515,6 +2517,7 @@ class Engine:
         pickle_trials: executor_core.PickleTrials = {}
         # Per-stage StateDB cache: routes deferred writes to correct database
         state_dbs = dict[pathlib.Path, state_mod.StateDB]()
+        read_dbs = settle.ReadStateDBs()
 
         # The lock and listing files as they stand before this run, so the run names each one
         # it writes that git ignores, whatever path wrote it (a run, a run-cache restore).
@@ -2604,6 +2607,7 @@ class Engine:
                     start_times=stage_start_times,
                     durations=stage_durations,
                     state_dbs=state_dbs,
+                    read_dbs=read_dbs,
                 )
                 self._run_scope = scope
                 try:
@@ -2686,6 +2690,7 @@ class Engine:
                 for db in state_dbs.values():
                     db.close()
                 state_dbs.clear()
+                read_dbs.close()
 
             self._run_scope = None
             if self._worker_pool is not None and self._worker_pool.in_run:
@@ -3091,6 +3096,7 @@ class Engine:
                         remote=self._run_remote_run_cache,
                         remote_unreachable=self._remote_unreachable,
                         on_lock_status=self._lock_waiter(stage_name),
+                        read_dbs=scope.read_dbs,
                     )
                 )
                 if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:

@@ -9,7 +9,9 @@ on its outputs, for the worker that runs it until the stage ends. No worker deci
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import threading
 from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import exceptions, explain, parameters, reads, run_history, skip, stage_io, types
@@ -22,7 +24,33 @@ from pivot.types import DeferredWrites, FileHashEntry, HashInfo, LockData, Stage
 
 if TYPE_CHECKING:
     import pathlib
-    import threading
+
+
+class ReadStateDBs:
+    """The read-only StateDB of each state directory a run's settles read, opened once for the
+    run and shared by its settles, each reading in transactions of its own. A directory with no
+    database yet is opened by the first settle that finds one there."""
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._opened: contextlib.ExitStack = contextlib.ExitStack()
+        self._dbs: dict[pathlib.Path, state.StateDB] = {}
+
+    def get(self, state_dir: pathlib.Path) -> state.StateDB | None:
+        """``state_dir``'s database (``state.open_readonly``), None where there is none to read."""
+        with self._lock:
+            if state_dir not in self._dbs:
+                db = self._opened.enter_context(state.open_readonly(state_dir, create=False))
+                if db is None:
+                    return None
+                self._dbs[state_dir] = db
+            return self._dbs[state_dir]
+
+    def close(self) -> None:
+        """Close every database this opened; the run's settles have all ended."""
+        with self._lock:
+            self._dbs.clear()
+            self._opened.close()
 
 
 class Settled(NamedTuple):
@@ -45,6 +73,7 @@ def settle_stage(
     remote: run_cache.RemoteRef | None,
     remote_unreachable: threading.Event,
     on_lock_status: artifact_lock.StatusCallback | None = None,
+    read_dbs: ReadStateDBs | None = None,
 ) -> Settled:
     """Decide ``stage_name`` and do what the decision says, in the coordinator's process.
 
@@ -68,7 +97,9 @@ def settle_stage(
     row: a row only turns a run into a run-cache restore, and both go on to WRITE. Once any
     settle of the run finds the remote unreachable, it sets ``remote_unreachable``, and no settle
     reads the remote after that. ``on_lock_status`` is told each time an artifact lock is not
-    free yet (``artifact_lock.LocalFlockLockService.acquire_many``).
+    free yet (``artifact_lock.LocalFlockLockService.acquire_many``). ``read_dbs`` holds the
+    run's read-only state databases, shared by its settles; without it, the settle opens the
+    stage's own for each decision.
     """
     try:
         store = store_mod.store_from_spec(stage_info["store_spec"])
@@ -97,6 +128,7 @@ def settle_stage(
             project_root=project_root,
             project_state_dir=state_dir_mod.locate_state_dir(project_root),
             rows=rows,
+            read_dbs=read_dbs,
         ).settle(on_lock_status)
     finally:
         # An exception that leaves pivot's own I/O here, as a failed write of the lock, is kept in
@@ -231,16 +263,23 @@ class _Settle(NamedTuple):
     project_root: pathlib.Path
     project_state_dir: pathlib.Path
     rows: _RemoteRows | None
+    read_dbs: ReadStateDBs | None
 
     @property
     def state_dir(self) -> pathlib.Path:
         """The stage's state directory: its lock, its artifact locks and its records."""
         return self.info["state_dir"]
 
+    def _state_db(self) -> contextlib.AbstractContextManager[state.StateDB | None]:
+        """The stage's state database to read, the run's shared one where the run gave them."""
+        if self.read_dbs is not None:
+            return contextlib.nullcontext(self.read_dbs.get(self.state_dir))
+        return state.open_readonly(self.state_dir, create=False)
+
     def settle(self, on_lock_status: artifact_lock.StatusCallback | None) -> Settled:
         with (
             self._locked(artifact_lock.LockMode.READ, on_lock_status),
-            state.open_readonly(self.state_dir, create=False) as state_db,
+            self._state_db() as state_db,
         ):
             decided = self._decide(state_db, read_remote=False)
             if decided.decision.outcome in ("skip", "cannot_run"):
@@ -255,7 +294,7 @@ class _Settle(NamedTuple):
             # The first decision under WRITE, and one more when what the first found to apply was
             # gone when it applied it (a row a prune removed, a remote row the restore cannot use)
             for _ in range(2):
-                with state.open_readonly(self.state_dir, create=False) as state_db:
+                with self._state_db() as state_db:
                     decided = self._decide(state_db, read_remote=True)
                     result = (
                         None
