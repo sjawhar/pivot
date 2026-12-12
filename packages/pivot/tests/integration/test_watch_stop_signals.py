@@ -835,7 +835,6 @@ _MONITORING_CAPACITY_HOOK = """\
     armed_codes = set[tuple[int, types.CodeType]]()
 
     def _helper_record_report(report: "sys.UnraisableHookArgs") -> None:
-        global partial_callback_inspected
         owner = report.object
         with (gate / "reports.jsonl").open("a") as output:
             output.write(json.dumps(dict(
@@ -845,30 +844,23 @@ _MONITORING_CAPACITY_HOOK = """\
                 callback=getattr(owner, "__qualname__", type(owner).__name__),
                 traceback=report.exc_traceback is not None,
                 err_msg=report.err_msg,
-                tools=[sys.monitoring.get_tool(slot) for slot in range(6)],
-                events=[sys.monitoring.get_events(slot) for slot in range(6)],
-                local_events=(
-                    [sys.monitoring.get_local_events(slot, stage_code) for slot in range(6)]
-                    if stage_code is not None
-                    else None
-                ),
-                armed_local_events=[
-                    sys.monitoring.get_local_events(slot, code)
-                    for slot, code in armed_codes
-                ],
             )) + "\\n")
-        if (
-            {fault_mode!r} in ("audit-partial-removal-denied", "audit-partial-removal-allowed")
-            and not partial_callback_inspected
-        ):
-            partial_callback_inspected = True
-            callback = sys.monitoring.register_callback(4, sys.monitoring.events.INSTRUCTION, None)
-            sys.monitoring.register_callback(4, sys.monitoring.events.INSTRUCTION, callback)
-            (gate / "partial-callback.json").write_text(json.dumps(dict(
-                survived=callback is sys.modules["pivot.executor.worker"]._on_recovery_instruction,
-                absent=callback is None,
-            )))
 
+    def _helper_finish_observing() -> None:
+        state = dict(
+            tools=[sys.monitoring.get_tool(slot) for slot in range(6)],
+            events=[sys.monitoring.get_events(slot) for slot in range(6)],
+            local_events=(
+                [sys.monitoring.get_local_events(slot, stage_code) for slot in range(6)]
+                if stage_code is not None
+                else None
+            ),
+            armed_local_events=[
+                sys.monitoring.get_local_events(slot, code)
+                for slot, code in armed_codes
+            ],
+        )
+        (gate / "after-recovery.json").write_text(json.dumps(state))
     for slot in {pre_slots!r}:
         sys.monitoring.use_tool_id(slot, "startup-observer-" + str(slot))
     sys.unraisablehook = _helper_record_report
@@ -900,6 +892,15 @@ _MONITORING_CAPACITY_HOOK = """\
                     (gate / "set-events-refused").write_text("refused")
                 raise PermissionError("mid-arm-set-events-refusal")
             _original_set_events(tool_id, events)
+            if set_events_refused and not (gate / "mid-arm-after-rollback.json").exists():
+                rolled_back = dict(
+                    events=[sys.monitoring.get_events(slot) for slot in range(6)],
+                    armed_local_events=[
+                        sys.monitoring.get_local_events(slot, code)
+                        for slot, code in armed_codes
+                    ],
+                )
+                (gate / "mid-arm-after-rollback.json").write_text(json.dumps(rolled_back))
 
         sys.monitoring.set_events = _helper_refuse_nonzero_events
         sys.monitoring.set_local_events = _helper_record_local_events
@@ -939,7 +940,7 @@ _MONITORING_CAPACITY_HOOK = """\
 
     class _CapacityHandlerList(collections.UserList):
         def remove(self, handler_ref: object) -> None:
-            global stage_code
+            global stage_code, partial_callback_inspected
             super().remove(handler_ref)
             if (
                 callback_held
@@ -983,6 +984,19 @@ _MONITORING_CAPACITY_HOOK = """\
                     ],
                 )
                 (gate / "partial-state.json").write_text(json.dumps(partial_state))
+                partial_callback_inspected = True
+                callback = sys.monitoring.register_callback(
+                    4, sys.monitoring.events.INSTRUCTION, None
+                )
+                sys.monitoring.register_callback(
+                    4, sys.monitoring.events.INSTRUCTION, callback
+                )
+                (gate / "partial-callback.json").write_text(json.dumps(dict(
+                    survived=(
+                        callback is sys.modules["pivot.executor.worker"]._on_recovery_instruction
+                    ),
+                    absent=callback is None,
+                )))
             if {fault_mode!r} == "audit-after-startup":
                 sys.addaudithook(_helper_refuse_late_callbacks)
                 try:
@@ -1104,25 +1118,43 @@ _OBSERVER_CALLBACK_HOOK = """\
     import json
     import types
 
+{pre_setup}
     observer_kind = {kind!r}
     observer_form = {form!r}
     armed = False
     tick_code = None
     monitor_instructions = 0
+    disabled_line_count = 0
+    disabled_line_before = 0
     trace_counts = dict(call=0, line=0, opcode=0, return_event=0)
+
+    def _helper_disabled_line() -> int:
+        value = 1
+        return value + 1
+
+    def _helper_monitor_line(code: types.CodeType, _line: int) -> object:
+        global disabled_line_count
+        if code is _helper_disabled_line.__code__:
+            disabled_line_count += 1
+            return sys.monitoring.DISABLE
+        return None
 
     class _HeldFinalizer:
         def __del__(self) -> None:
             _helper_hold_callback()
 
     def _helper_record_observer_snapshot(name: str) -> None:
+        if name == "observer-after" and observer_kind == "monitor":
+            _helper_disabled_line()
         snapshot = dict(
             monitor_instructions=monitor_instructions,
+            disabled_line_before=disabled_line_before,
+            disabled_line_after=disabled_line_count,
+            tools=[sys.monitoring.get_tool(slot) for slot in range(6)],
             trace_counts=dict(trace_counts),
             trace_is_observer=sys.gettrace() is _helper_trace,
         )
         (gate / (name + ".json")).write_text(json.dumps(snapshot))
-
     def _helper_monitor(_code: object, _offset: int) -> None:
         global monitor_instructions
         monitor_instructions += 1
@@ -1169,15 +1201,28 @@ _OBSERVER_CALLBACK_HOOK = """\
             _helper_hold_callback()
 
     def _helper_install_observer(tick: types.FunctionType) -> None:
-        global tick_code
+        global tick_code, disabled_line_before
         tick_code = tick.__code__
         if observer_kind == "monitor":
-            tool = next(slot for slot in range(6) if sys.monitoring.get_tool(slot) is None)
-            sys.monitoring.use_tool_id(tool, "existing-observer")
+            tool = next(
+                (slot for slot in range(6) if sys.monitoring.get_tool(slot) is None),
+                0,
+            )
+            if sys.monitoring.get_tool(tool) is None:
+                sys.monitoring.use_tool_id(tool, "existing-observer")
             sys.monitoring.register_callback(
                 tool, sys.monitoring.events.INSTRUCTION, _helper_monitor
             )
+            sys.monitoring.register_callback(
+                tool, sys.monitoring.events.LINE, _helper_monitor_line
+            )
             sys.monitoring.set_local_events(tool, tick_code, sys.monitoring.events.INSTRUCTION)
+            sys.monitoring.set_local_events(
+                tool, _helper_disabled_line.__code__, sys.monitoring.events.LINE
+            )
+            _helper_disabled_line()
+            disabled_line_before = disabled_line_count
+            _helper_disabled_line()
         elif observer_kind == "trace":
             sys.settrace(_helper_trace)
 
@@ -1789,7 +1834,7 @@ def _helper_assert_callback_stage_stopped(
 
 
 def _helper_check_pre_3_4_5(
-    _gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    _gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> None:
     assert tools_before[:3] == [None, None, None], (
         f"worker must leave debugger/coverage/profiler slots untouched: {tools_before}"
@@ -1799,26 +1844,28 @@ def _helper_check_pre_3_4_5(
         "startup-observer-4",
         "startup-observer-5",
     ], f"unexpected startup tool slots: {tools_before}"
-    assert reports[0]["tools"] == tools_before, (
-        f"monitoring tool ownership changed after the discarded stop: {reports[0]}"
+    assert after["tools"] == tools_before, (
+        f"monitoring tool ownership changed across recovery: {after}"
     )
-    assert reports[0]["events"] == [0] * 6, f"unexpected global events: {reports[0]}"
+    assert after["events"] == [0] * 6, f"unexpected global events: {after}"
+    assert after["local_events"] == [0] * 6, f"unexpected local events: {after}"
 
 
 def _helper_check_pre_all_6(
-    _gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    _gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> None:
     assert tools_before == [f"startup-observer-{slot}" for slot in range(6)], (
         f"all six slots should remain occupied by startup observers: {tools_before}"
     )
-    assert reports[0]["tools"] == tools_before, (
-        f"monitoring tool ownership changed after the discarded stop: {reports[0]}"
+    assert after["tools"] == tools_before, (
+        f"monitoring tool ownership changed across recovery: {after}"
     )
-    assert reports[0]["events"] == [0] * 6, f"unexpected global events: {reports[0]}"
+    assert after["events"] == [0] * 6, f"unexpected global events: {after}"
+    assert after["local_events"] == [0] * 6, f"unexpected local events: {after}"
 
 
 def _helper_check_mid_arm_rollback(
-    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> None:
     assert (gate / "set-events-refused").exists(), (
         "mid-arm set_events refusal did not fire; partial-setup rollback was not exercised"
@@ -1831,20 +1878,21 @@ def _helper_check_mid_arm_rollback(
     assert any(tool is not None for tool in tools_before), (
         f"worker should have reserved a monitoring tool id before mid-arm refusal: {tools_before}"
     )
-    assert reports[0]["events"] == [0] * 6, (
-        f"mid-arm rollback left global monitoring events enabled: {reports[0]}"
+    rolled_back = json.loads((gate / "mid-arm-after-rollback.json").read_text())
+    assert rolled_back["events"] == [0] * 6, (
+        f"mid-arm rollback left global monitoring events enabled: {rolled_back}"
     )
-    assert reports[0]["local_events"] == [0] * 6, (
-        f"mid-arm rollback left local monitoring events enabled: {reports[0]}"
+    assert rolled_back["armed_local_events"], "no armed code objects were recorded"
+    assert all(event == 0 for event in rolled_back["armed_local_events"]), (
+        f"mid-arm rollback left a bounded ancestor's local events enabled: {rolled_back}"
     )
-    assert reports[0]["armed_local_events"], "no armed code objects were recorded"
-    assert all(event == 0 for event in reports[0]["armed_local_events"]), (
-        f"mid-arm rollback left a bounded ancestor's local events enabled: {reports[0]}"
+    assert after["events"] == [0] * 6, (
+        f"unexpected global monitoring events during cleanup: {after}"
     )
 
 
 def _helper_check_audit_before_startup(
-    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> None:
     assert (gate / "audit-refused").exists(), "startup audit hook did not fire"
     assert (gate / "audit-rollback-refused").exists(), (
@@ -1853,16 +1901,14 @@ def _helper_check_audit_before_startup(
     assert tools_before == [None] * 6, (
         f"failed startup callback registration left a tool ID claimed: {tools_before}"
     )
-    assert reports[0]["events"] == [0] * 6, (
-        f"startup audit refusal left global events enabled: {reports[0]}"
-    )
-    assert reports[0]["local_events"] == [0] * 6, (
-        f"startup audit refusal left local events enabled: {reports[0]}"
+    assert after["events"] == [0] * 6, f"startup audit refusal left global events enabled: {after}"
+    assert after["local_events"] == [0] * 6, (
+        f"startup audit refusal left local events enabled: {after}"
     )
 
 
 def _helper_check_partial_rollback(
-    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> dict[str, Any]:
     state = json.loads((gate / "partial-state.json").read_text())
     assert state["registration_attempts"] == 2, state
@@ -1876,16 +1922,16 @@ def _helper_check_partial_rollback(
     assert state["local_events_after_failure"] == [0] * 6, state
     assert state["events_after_reinitialization"] == [0] * 6, state
     assert state["local_events_after_reinitialization"] == [0] * 6, state
-    assert reports[0]["tools"] == tools_before, reports
-    assert reports[0]["events"] == [0] * 6, reports
-    assert reports[0]["local_events"] == [0] * 6, reports
+    assert after["tools"] == tools_before, after
+    assert after["events"] == [0] * 6, after
+    assert after["local_events"] == [0] * 6, after
     return state
 
 
 def _helper_check_partial_removal_denied(
-    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> None:
-    state = _helper_check_partial_rollback(gate, tools_before, reports)
+    state = _helper_check_partial_rollback(gate, tools_before, after)
     callback = json.loads((gate / "partial-callback.json").read_text())
     assert callback["survived"], (
         "rollback did not leave the first registered Pivot callback installed"
@@ -1898,9 +1944,9 @@ def _helper_check_partial_removal_denied(
 
 
 def _helper_check_partial_removal_allowed(
-    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+    gate: pathlib.Path, tools_before: list[str | None], after: dict[str, Any]
 ) -> None:
-    state = _helper_check_partial_rollback(gate, tools_before, reports)
+    state = _helper_check_partial_rollback(gate, tools_before, after)
     callback = json.loads((gate / "partial-callback.json").read_text())
     assert callback["absent"], "successful rollback left a callback installed"
     assert state["tools_after_failure"] == [None] * 6, state
@@ -1911,6 +1957,15 @@ def _helper_check_partial_removal_allowed(
 def _helper_check_monitor_normal(before: dict[str, Any], after: dict[str, Any]) -> None:
     assert after["monitor_instructions"] > before["monitor_instructions"], (
         f"monitoring callback stopped firing after recovery: before={before}, after={after}"
+    )
+    assert after["disabled_line_before"] > 0, (
+        f"monitoring LINE callback did not fire before DISABLE: {after}"
+    )
+    assert after["disabled_line_after"] == after["disabled_line_before"], (
+        f"recovery re-enabled a DISABLEd monitoring LINE event: before={before}, after={after}"
+    )
+    assert after["tools"] == before["tools"], (
+        f"monitoring tool ownership changed across recovery: before={before}, after={after}"
     )
 
 
@@ -2650,16 +2705,16 @@ def test_plain_watch_startup_falls_back_to_optimizer_id_when_unreserved_ids_are_
         ),
     ],
 )
-def test_plain_watch_forwards_discarded_stop_when_no_monitoring_id_or_audit_refuses_arm(
+def test_plain_watch_recovers_discarded_stop_when_no_monitoring_id_or_audit_refuses_arm(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     pre_slots: tuple[int, ...],
     fault_mode: str,
-    check_state: Callable[[pathlib.Path, list[str | None], list[dict[str, Any]]], None],
+    check_state: Callable[[pathlib.Path, list[str | None], dict[str, Any]], None],
 ) -> None:
-    """A discarded stop still forwards its original report and rolls back partial monitoring
-    setup when IDs are exhausted or arming is refused; teardown stays bounded. These checks do
-    not establish that the running stage completed its cleanup."""
+    """When sys.monitoring IDs are occupied before startup or an audit hook refuses registration
+    or arming, Pivot rolls back partial monitoring state, keeps every existing tool untouched,
+    and still runs the stage's KeyboardInterrupt cleanup via deferred watchdog redelivery."""
     project = tmp_path / "project"
     child_pid = tmp_path / "child.pid"
     gate = tmp_path / "gate"
@@ -2667,7 +2722,7 @@ def test_plain_watch_forwards_discarded_stop_when_no_monitoring_id_or_audit_refu
     _helper_create_project(
         project,
         _CALLBACK_PIPELINE.format(
-            child_pid=str(child_pid), gate=str(gate), on_interrupt=_CALLBACK_CLEANUP
+            child_pid=str(child_pid), gate=str(gate), on_interrupt=_CALLBACK_OBSERVED_CLEANUP
         ),
     )
     callback_kind = "logging._removeHandlerRef"
@@ -2688,28 +2743,23 @@ def test_plain_watch_forwards_discarded_stop_when_no_monitoring_id_or_audit_refu
         proc.send_signal(signal.SIGTERM)
         exit_code = _helper_wait_for_exit(proc, 30, described, tmp_path)
         took = time.monotonic() - signalled
-        assert (gate / "stop-delivered").read_text() == "SIGTERM", _helper_logs(tmp_path)
-        assert (gate / "callback-complete").exists(), _helper_logs(tmp_path)
-        raised_id = int((gate / "raised-id").read_text())
+        _helper_assert_callback_stage_stopped(
+            session=proc.pid,
+            exit_code=exit_code,
+            took=took,
+            described=described,
+            callback_kind=callback_kind,
+            stage_name="churn",
+            gate=gate,
+            project=project,
+            tmp_path=tmp_path,
+            private_tmp=private_tmp,
+            child_pid=child,
+        )
+        assert not _helper_read_jsonl(gate / "reports.jsonl"), _helper_logs(tmp_path)
         tools_before: list[str | None] = json.loads((gate / "tools-before.json").read_text())
-        reports = _helper_read_jsonl(gate / "reports.jsonl")
-        assert len(reports) == 1, f"expected one forwarded report, got {reports}"
-        assert reports[0]["type"] == "WorkerTerminated", reports
-        assert reports[0]["exception"] == raised_id, (
-            f"forwarded report exception identity changed: {reports[0]} vs {raised_id}"
-        )
-        assert reports[0]["callback"] == "_removeHandlerRef", reports
-        assert reports[0]["traceback"] is True, reports
-        assert reports[0]["err_msg"] is None, reports
-        check_state(gate, tools_before, reports)
-        assert took <= 20, (
-            f"pivot took {took:.1f} s to stop after {described}\n{_helper_logs(tmp_path)}"
-        )
-        _helper_assert_stopped_cleanly(
-            proc.pid, exit_code, described, tmp_path, private_tmp, _helper_check_human_stdout
-        )
-        assert not _helper_is_live(child), f"the stage's child {child} outlived {described}"
-        _helper_assert_stage_not_committed(project, "churn", described)
+        after_recovery: dict[str, Any] = json.loads((gate / "after-recovery.json").read_text())
+        check_state(gate, tools_before, after_recovery)
     finally:
         _helper_kill_session(proc)
 
@@ -2769,17 +2819,36 @@ def test_plain_watch_callback_recovery_survives_later_register_callback_audit_ho
         _helper_kill_session(proc)
 
 
+_PRE_ALL_6_SETUP = """\
+    for _slot in range(6):
+        sys.monitoring.use_tool_id(_slot, "startup-observer-" + str(_slot))
+"""
+
+_PRE_AUDIT_SETUP = """\
+    def _helper_refuse_startup_callbacks(event: str, _args: tuple[object, ...]) -> None:
+        if event == "sys.monitoring.register_callback":
+            raise PermissionError("startup-register-callback-refused")
+
+    sys.addaudithook(_helper_refuse_startup_callbacks)
+"""
+
+
 @pytest.mark.parametrize(
-    "stops",
+    ("stops", "pre_setup"),
     [
-        pytest.param([(False, signal.SIGTERM, 0.0)], id="sigterm"),
-        pytest.param([(True, signal.SIGINT, 0.0)], id="group-sigint"),
+        pytest.param([(False, signal.SIGTERM, 0.0)], "", id="sigterm"),
+        pytest.param([(True, signal.SIGINT, 0.0)], "", id="group-sigint"),
+        pytest.param([(False, signal.SIGTERM, 0.0)], _PRE_ALL_6_SETUP, id="sigterm-pre-all-6"),
+        pytest.param(
+            [(False, signal.SIGTERM, 0.0)], _PRE_AUDIT_SETUP, id="sigterm-audit-before-startup"
+        ),
     ],
 )
 def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage_cleanup(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     stops: list[tuple[bool, int, float]],
+    pre_setup: str,
 ) -> None:
     """A stop arriving while the replaced sys.unraisablehook handles an unrelated failure lets
     that hook finish, crosses the nested try boundary, and runs the stage's cleanup."""
@@ -2793,7 +2862,9 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
     )
     callback_kind = "previous sys.unraisablehook"
     described = f"{_helper_describe(stops)} inside {callback_kind}"
-    hook = _OBSERVER_CALLBACK_HOOK.format(kind="previous", form="normal-return")
+    hook = _OBSERVER_CALLBACK_HOOK.format(
+        kind="previous", form="normal-return", pre_setup=pre_setup
+    )
     proc = _helper_start_watch_with_sitecustomize(
         project,
         tmp_path,
@@ -2829,13 +2900,14 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
 
 
 @pytest.mark.parametrize(
-    ("observer_kind", "form", "stops", "check_observer"),
+    ("observer_kind", "form", "stops", "check_observer", "pre_setup"),
     [
         pytest.param(
             "monitor",
             "normal-return",
             [(False, signal.SIGTERM, 0.0)],
             _helper_check_monitor_normal,
+            "",
             id="monitor-normal-sigterm",
         ),
         pytest.param(
@@ -2843,13 +2915,23 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
             "normal-return",
             [(True, signal.SIGINT, 0.0)],
             _helper_check_monitor_normal,
+            "",
             id="monitor-normal-group-sigint",
+        ),
+        pytest.param(
+            "monitor",
+            "normal-return",
+            [(False, signal.SIGTERM, 0.0)],
+            _helper_check_monitor_normal,
+            _PRE_ALL_6_SETUP,
+            id="monitor-normal-sigterm-pre-all-6",
         ),
         pytest.param(
             "monitor",
             "typeerror-unwind",
             [(False, signal.SIGTERM, 0.0)],
             _helper_check_observer_unwind,
+            "",
             id="monitor-typeerror-sigterm",
         ),
         pytest.param(
@@ -2857,6 +2939,7 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
             "typeerror-unwind",
             [(True, signal.SIGINT, 0.0)],
             _helper_check_observer_unwind,
+            "",
             id="monitor-typeerror-group-sigint",
         ),
         pytest.param(
@@ -2864,6 +2947,7 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
             "normal-return",
             [(False, signal.SIGTERM, 0.0)],
             _helper_check_trace_normal,
+            "",
             id="trace-normal-sigterm",
         ),
         pytest.param(
@@ -2871,13 +2955,23 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
             "normal-return",
             [(True, signal.SIGINT, 0.0)],
             _helper_check_trace_normal,
+            "",
             id="trace-normal-group-sigint",
+        ),
+        pytest.param(
+            "trace",
+            "normal-return",
+            [(False, signal.SIGTERM, 0.0)],
+            _helper_check_trace_normal,
+            _PRE_ALL_6_SETUP,
+            id="trace-normal-sigterm-pre-all-6",
         ),
         pytest.param(
             "trace",
             "typeerror-unwind",
             [(False, signal.SIGTERM, 0.0)],
             _helper_check_observer_unwind,
+            "",
             id="trace-typeerror-sigterm",
         ),
         pytest.param(
@@ -2885,6 +2979,7 @@ def test_plain_watch_stop_inside_previous_unraisablehook_preserves_running_stage
             "typeerror-unwind",
             [(True, signal.SIGINT, 0.0)],
             _helper_check_observer_unwind,
+            "",
             id="trace-typeerror-group-sigint",
         ),
     ],
@@ -2896,6 +2991,7 @@ def test_plain_watch_stop_inside_observer_callback_finalizer_preserves_cleanup(
     form: str,
     stops: list[tuple[bool, int, float]],
     check_observer: Callable[[dict[str, Any], dict[str, Any]], None],
+    pre_setup: str,
 ) -> None:
     """A stop discarded inside a finalizer run by an active sys.monitoring or sys.settrace
     callback still interrupts the running stage for cleanup and preserves active opcode tracing."""
@@ -2909,7 +3005,7 @@ def test_plain_watch_stop_inside_observer_callback_finalizer_preserves_cleanup(
     )
     callback_kind = f"{observer_kind} ({form}) finalizer"
     described = f"{_helper_describe(stops)} inside {callback_kind}"
-    hook = _OBSERVER_CALLBACK_HOOK.format(kind=observer_kind, form=form)
+    hook = _OBSERVER_CALLBACK_HOOK.format(kind=observer_kind, form=form, pre_setup=pre_setup)
     proc = _helper_start_watch_with_sitecustomize(
         project,
         tmp_path,

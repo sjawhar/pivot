@@ -3119,3 +3119,51 @@ def test_background_child_holding_stage_stdout_does_not_keep_the_worker_alive(
         if pid_file.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+def test_recover_discarded_stop_forwards_report_and_clears_latch_when_no_recovery_channel_is_available(
+    monkeypatch: pytest.MonkeyPatch,
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+) -> None:
+    """When neither a monitoring tool nor the watchdog redelivery thread can arm recovery, a
+    confirmed discarded stop clears the interrupted latch and forwards the exact report unchanged."""
+    forwarded: list[sys.UnraisableHookArgs] = []
+    observed = list[tuple[bool, object]]()
+    raised = list[worker.WorkerTerminated]()
+    state = worker._StopState(previous_unraisablehook=forwarded.append)
+    monkeypatch.setattr(worker, "_stop", state)
+
+    class _DiscardingFinalizer:
+        def __del__(self) -> None:
+            try:
+                worker._raise_stop(sys._getframe(0))
+            except worker.WorkerTerminated as exc:
+                raised.append(exc)
+                raise
+
+    def _unrecoverable_discard(data: str) -> str:
+        state.stop_requested = True
+        subject = _DiscardingFinalizer()
+        del subject
+        observed.append((state.interrupted, state.interrupted_exc))
+        return data
+
+    original_hook = sys.unraisablehook
+    sys.unraisablehook = worker._recover_discarded_stop
+    try:
+        result = worker.execute_stage(
+            helpers.WORKER_STAGE,
+            helpers.worker_stage_info(_unrecoverable_discard, project, worker_env),
+            worker_env,
+            output_queue,
+        )
+    finally:
+        sys.unraisablehook = original_hook
+
+    assert result["status"] == StageStatus.FAILED, result["reason"]
+    assert observed == [(False, None)], observed
+    assert len(raised) == 1
+    assert len(forwarded) == 1
+    assert forwarded[0].exc_value is raised[0]

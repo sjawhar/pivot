@@ -703,7 +703,7 @@ class _StopState:
     # A failed rollback may retain an owned ID, but only complete registration may arm recovery.
     recovery_reservation_attempted: bool = False
     recovery_tool_id: int | None = None
-    recovery_mode: Literal["idle", "tracking", "continuation"] = "idle"
+    recovery_mode: Literal["idle", "tracking", "continuation", "deferred"] = "idle"
     recovery_acknowledged: bool = False
     recovery_transaction: int = 0
     origin_stack: tuple[FrameType, ...] = ()
@@ -713,6 +713,8 @@ class _StopState:
     recovery_dispatch_frame: FrameType | None = None
     recovery_local_codes: set[CodeType] = dataclasses.field(default_factory=set)
     recovery_global_active: bool = False
+    redelivery_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    redelivery_thread_alive: bool = False
 
 
 _stop = _StopState()
@@ -937,15 +939,16 @@ def _reserve_recovery_tool() -> None:
                 with contextlib.suppress(Exception):
                     sys.monitoring.free_tool_id(tool_id)
             logger.warning(
-                "Stop-callback recovery unavailable: sys.monitoring callback registration "
-                + "refused at worker startup (%s)",
+                "sys.monitoring callback recovery unavailable: registration refused at worker "
+                + "startup (%s); using deferred watchdog redelivery",
                 error,
             )
             return
         _stop.recovery_tool_id = tool_id
         return
     logger.warning(
-        "Stop-callback recovery unavailable: no sys.monitoring tool ID in %s could be reserved",
+        "sys.monitoring callback recovery unavailable: no tool ID in %s free; "
+        + "using deferred watchdog redelivery",
         _RECOVERY_TOOL_IDS,
     )
 
@@ -1000,6 +1003,7 @@ def _clear_recovery_events() -> None:
     _stop.recovery_global_active = False
     _stop.continuation_frames = ()
     _stop.recovery_mode = "idle"
+    _stop.redelivery_event.clear()
     try:
         tool_id = _stop.recovery_tool_id
         if tool_id is None:
@@ -1175,16 +1179,29 @@ def _on_continuation_unwind(_code: CodeType, _offset: int, _exception: BaseExcep
     _fire_continuation(frame)
 
 
+def _arm_deferred_redelivery(frames: tuple[FrameType, ...]) -> bool:
+    """Fall back to the watchdog thread when no ``sys.monitoring`` continuation can be armed."""
+    if not _stop.redelivery_thread_alive or not frames:
+        return False
+    _stop.continuation_frames = frames
+    _stop.recovery_mode = "deferred"
+    _stop.redelivery_event.set()
+    return True
+
+
 def _arm_continuation(caller: FrameType | None) -> bool:
-    """Arm ancestor-frame continuation on INSTRUCTION and PY_UNWIND down to ``execute_stage``."""
-    if _stop.recovery_mode == "continuation" and _stop.continuation_frames:
+    """Arm ancestor-frame continuation on INSTRUCTION and PY_UNWIND down to ``execute_stage``,
+    falling back to deferred watchdog signal delivery when monitoring cannot be armed."""
+    if _stop.recovery_mode in ("continuation", "deferred") and _stop.continuation_frames:
         return True
-    tool_id = _stop.recovery_tool_id
-    if tool_id is None or _stop.recovery_transaction > 0:
+    if _stop.recovery_transaction > 0:
         return False
     frames = _bounded_stage_frames(caller)
     if not frames:
         return False
+    tool_id = _stop.recovery_tool_id
+    if tool_id is None:
+        return _arm_deferred_redelivery(frames)
     _clear_recovery_events()
     _stop.recovery_transaction += 1
     try:
@@ -1199,7 +1216,7 @@ def _arm_continuation(caller: FrameType | None) -> bool:
         return True
     except Exception:
         _clear_recovery_events()
-        return False
+        return _arm_deferred_redelivery(frames)
     finally:
         _stop.recovery_transaction -= 1
 
@@ -1263,6 +1280,7 @@ def _shield_boundary(frame: FrameType | None) -> tuple[FrameType | None, bool]:
     mutating = False
     mutation_codes = (
         _arm_continuation.__code__,
+        _arm_deferred_redelivery.__code__,
         _arm_tracking.__code__,
         _clear_recovery_events.__code__,
         _disarm_recovery.__code__,
@@ -1284,9 +1302,29 @@ def _shield_boundary(frame: FrameType | None) -> tuple[FrameType | None, bool]:
     return hook_frame, mutating
 
 
+def _in_active_trace_callback(frame: FrameType | None) -> bool:
+    """Return whether ``frame`` sits inside the active ``sys.settrace`` callback."""
+    trace_fn = sys.gettrace()
+    if trace_fn is None:
+        return False
+    trace_code = getattr(trace_fn, "__code__", None)
+    if not isinstance(trace_code, _stdlib_types.CodeType):
+        func = getattr(trace_fn, "__func__", None)
+        trace_code = getattr(func, "__code__", None)
+    if not isinstance(trace_code, _stdlib_types.CodeType) and callable(trace_fn):
+        trace_code = getattr(trace_fn.__call__, "__code__", None)
+    if not isinstance(trace_code, _stdlib_types.CodeType):
+        return False
+    while frame is not None:
+        if frame.f_code is trace_code:
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _request_stop(frame: FrameType | None) -> None:
     """Interrupt the running stage, deferring via ancestor continuation if inside recovery."""
-    if not _stop.stage_running or _stop.interrupted:
+    if not _stop.stage_running:
         return
     if _stop.recovery_dispatch_frame is not None:
         # The continuation has completed teardown; its deliberate signal consumes the pending
@@ -1294,8 +1332,24 @@ def _request_stop(frame: FrameType | None) -> None:
         _raise_stop(_stop.recovery_dispatch_frame)
     hook_frame, mutating = _shield_boundary(frame)
     if hook_frame is not None or mutating or _stop.recovery_transaction > 0:
-        if hook_frame is not None and not mutating and _stop.recovery_transaction == 0:
+        if (
+            not _stop.interrupted
+            and hook_frame is not None
+            and not mutating
+            and _stop.recovery_transaction == 0
+        ):
             _arm_continuation(hook_frame.f_back)
+        return
+    if _stop.recovery_mode == "deferred":
+        # Raising inside a sys.settrace callback makes CPython clear sys.settrace; let the
+        # callback return and take the watchdog's next signal outside it.
+        if _in_active_trace_callback(frame):
+            return
+        _disarm_recovery()
+        _stop.interrupted = False
+        _stop.interrupted_exc = None
+        _raise_stop(frame)
+    if _stop.interrupted:
         return
     _raise_stop(frame)
 
@@ -1381,6 +1435,8 @@ def unwind_when_stopped(parent_pid: int) -> None:
     # loky worker and holds no semaphore.
     if multiprocessing.parent_process() is not None:
         _stop.exit_lock = _exit_lock_of(multiprocessing.current_process())
+    with contextlib.suppress(Exception):
+        _tgkill()
     _reserve_recovery_tool()
     if sys.unraisablehook is not _recover_discarded_stop:
         _stop.previous_unraisablehook = sys.unraisablehook
@@ -1392,14 +1448,42 @@ def unwind_when_stopped(parent_pid: int) -> None:
     assert main_thread is not None
 
     def _watch_parent() -> None:
-        poll = threading.Event()
+        pause = threading.Event()
+        backoff = 0.001
         while os.getppid() == parent_pid:
-            poll.wait(1)
+            if _stop.stage_running and _stop.recovery_mode == "deferred":
+                # Deliver immediately on wake; if a shielded boundary is still on the stack,
+                # _request_stop defers harmlessly and the next retry lands once it returns.
+                signum = signal.SIGTERM if _stop.exit_requested else signal.SIGINT
+                delivered = False
+                with contextlib.suppress(Exception):
+                    _send_main_thread_signal(os.getpid(), signum)
+                    delivered = True
+                if not delivered:
+                    with contextlib.suppress(Exception):
+                        signal.pthread_kill(main_thread, signum)
+                        delivered = True
+                if not delivered:
+                    _stop.recovery_mode = "idle"
+                    _stop.continuation_frames = ()
+                    _stop.redelivery_event.clear()
+                    _stop.interrupted = False
+                    _stop.interrupted_exc = None
+                    continue
+                pause.wait(backoff)
+                backoff = min(backoff * 2, 0.02)
+                continue
+            backoff = 0.001
+            _stop.redelivery_event.clear()
+            if _stop.stage_running and _stop.recovery_mode == "deferred":
+                continue
+            _stop.redelivery_event.wait(1.0)
         _stop.exit_requested = True  # first: a stage starting now keeps stop_requested set
         _stop.stop_requested = True
         _start_exit_timer()
         signal.pthread_kill(main_thread, signal.SIGTERM)
 
+    _stop.redelivery_thread_alive = True
     _start_pivot_thread(
         threading.Thread(target=_watch_parent, daemon=True, name="pivot-parent-watch")
     )

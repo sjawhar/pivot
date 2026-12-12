@@ -203,12 +203,16 @@ discovery's checked loader):
   the ID only when no Pivot callback remains installed. If an audit hook refuses removal of an
   installed callback, the ID stays owned with zero local and global event masks and is never used
   for recovery. Repeated initialization neither retries registration nor consumes another slot.
-  **Unresolved cleanup failure:** IDs 3, 4, and 5 already occupied before worker startup, or an
-  audit hook already refusing `sys.monitoring.register_callback` before worker startup, prevent
-  tool registration. A cooperating stage can miss cleanup in that environment; the 10 s grace
-  bounds exit, not successful cleanup. A failed reservation or registration emits a startup
-  warning. An unrecovered discard is forwarded unchanged and clears `interrupted` so a later
-  signal can still interrupt. A stop deferred from the hook chain produces no discard report.
+  When no `sys.monitoring` continuation can be armed (IDs 3, 4, and 5 occupied before worker
+  startup, an initial audit hook refusing `sys.monitoring.register_callback`, or a mid-arming
+  monitoring failure), Pivot leaves every existing monitoring and tracing tool untouched and falls
+  back to deferred main-thread signal redelivery from the worker's watchdog thread (`tgkill`,
+  falling back to `pthread_kill`), shielding active `sys.unraisablehook` and `sys.settrace`
+  callbacks so the stage's `KeyboardInterrupt` cleanup still runs within the original 10 s grace.
+  If neither monitoring nor the watchdog can arm recovery, the discarded report is forwarded
+  unchanged and `interrupted` is cleared. Under stock CPython 3.13, a discarded callback on the
+  final instruction of a `try:` block immediately before a `return` outside its exception-table
+  range cannot re-enter that `try:` handler even with a free monitoring ID; nothing is committed.
   Replacing `sys.unraisablehook`, rewriting `exc.__traceback__` (for example with
   `with_traceback(None)`), clearing exceptions in native code without reporting, or catching and
   swallowing the stop in an observer can bypass recovery, as swallowing `KeyboardInterrupt` can.
