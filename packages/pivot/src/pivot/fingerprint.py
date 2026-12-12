@@ -1843,9 +1843,9 @@ def invalidate_manifests_for_paths(
 ) -> None:
     """Invalidate cached manifests that reference changed source files.
 
-    A reload runs this where the edited pipeline will run, so the stored manifests of that
-    state directory are the ones scanned. A pending manifest that reads a changed file is
-    dropped wherever it is filed, because it must reach no state directory.
+    Stored manifests are scanned in the current producing state directory. Matching pending
+    manifests are dropped wherever they are filed. Watch reloads retain completed candidates
+    and rely on lookup validation instead of calling this selective invalidation API.
     """
     if not paths:
         return

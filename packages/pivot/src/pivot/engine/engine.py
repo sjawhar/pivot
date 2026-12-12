@@ -4438,7 +4438,7 @@ class Engine:
             DataArtifactChanged(type="data_artifact_changed", paths=event["data_paths"])
         )
 
-    async def _reload_and_rerun(self, event: CodeOrConfigChanged) -> bool:
+    async def _reload_and_rerun(self, _event: CodeOrConfigChanged) -> bool:
         """Reload the edited pipeline off the event loop, then re-run every stage, or the
         targets the session was started with (``targets``).
 
@@ -4456,8 +4456,10 @@ class Engine:
         # filed under the directory they were produced in.
         config_io.clear_config_cache()
 
-        # Invalidate manifest cache entries for changed source files
-        fingerprint.invalidate_manifests_for_paths(event["paths"])
+        # Pin the producing directory before user imports can change it, with the same best-effort
+        # resolution as fingerprint cache lookups. Keep completed candidates: lookups validate them.
+        with contextlib.suppress(Exception):
+            _ = state_dir_mod.locate_state_dir(project.get_project_root())
 
         # Reload registry - returns the old stages on success, the error message on failure
         reload_result = await self._reload_registry()
@@ -4480,7 +4482,7 @@ class Engine:
         # Emit reload event
         await self._emit_reload_event(old_stages)
 
-        # Flush manifest cache so cached manifests survive the reload
+        # Persist completed manifest candidates after a successful reload.
         fingerprint.flush_manifest_cache()
 
         # The reloaded pipeline holds no expansion: each template (Pipeline.map) is a stage of

@@ -100,7 +100,7 @@ def _helper_candidate(directory: pathlib.Path, stage_name: str) -> Candidate | N
 
 def _helper_completed_candidate(
     pipeline: PipelineLike, directory: pathlib.Path, storage: str
-) -> tuple[Candidate, bool]:
+) -> Candidate:
     func = pipeline.get_stage("test/process")["func"]
     manifest = fingerprint.get_stage_fingerprint_cached("test/process", func)
     fingerprint.flush_and_close()
@@ -112,7 +112,7 @@ def _helper_completed_candidate(
 
     match storage:
         case "persisted":
-            return candidate, False
+            return candidate
         case "buffered":
             # Observe the encoder's real bytes, then force the identical public computation to
             # miss. The second candidate stays buffered; no private pending-write state is read.
@@ -123,7 +123,7 @@ def _helper_completed_candidate(
             assert fingerprint.get_stage_fingerprint_cached("test/process", func) == manifest
             assert metrics.summary()["fingerprint.manifest_cache.miss"]["count"] == 1
             assert _helper_candidate(directory, "test/process") is None
-            return candidate, True
+            return candidate
         case _:
             raise AssertionError(f"unknown candidate storage: {storage}")
 
@@ -255,7 +255,9 @@ async def _helper_main(root: pathlib.Path, mode: str, storage: str, change: str)
         pipeline = discovery.discover_pipeline()
         assert pipeline is not None
         directory = state_dir.locate_state_dir(root)
-        original, buffered = _helper_completed_candidate(pipeline, directory, storage)
+        # This driver has no filesystem watcher to populate the registry's reload-diff baseline.
+        _ = pipeline.ensure_fingerprint("test/process")
+        original = _helper_completed_candidate(pipeline, directory, storage)
         events = await _helper_reload(root, pipeline, mode, change)
         stage_name = "test/fresh" if mode == "pin" else "test/process"
         before_flush = _helper_candidate(directory, stage_name)
@@ -265,7 +267,7 @@ async def _helper_main(root: pathlib.Path, mode: str, storage: str, change: str)
             original=original,
             before_flush=before_flush,
             after_flush=after_flush,
-            buffered_before_reload=buffered,
+            buffered_before_reload=storage == "buffered",
             import_entered=events.import_entered,
             import_returned=(root / "import_returned").exists(),
             reloads=events.reloads,
