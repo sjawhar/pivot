@@ -17,6 +17,8 @@ from pivot.config import io as config_io
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pytest_mock import MockerFixture
+
     from pivot.config import models
 
 # The error of a refused read is the read's own words: matched whole, or by its start where the
@@ -46,7 +48,7 @@ def _helper_config(root: pathlib.Path) -> pathlib.Path:
     return root / ".pivot" / "config.yaml"
 
 
-def _helper_global_config(_root: pathlib.Path | None = None) -> pathlib.Path:
+def _helper_global_config() -> pathlib.Path:
     return pathlib.Path.home() / ".config" / "pivot" / "config.yaml"
 
 
@@ -85,20 +87,34 @@ def _helper_make_global_dir_unsearchable(root: pathlib.Path) -> None:
     _helper_global_config().parent.chmod(0)
 
 
-def _helper_exists_refusing_target(
+def _helper_make_project_symlink_loop(root: pathlib.Path) -> None:
+    path = _helper_config(root)
+    path.unlink()
+    path.symlink_to(path.name)
+
+
+def _helper_make_global_symlink_loop(root: pathlib.Path) -> None:
+    _helper_write_global(b"core:\n  max_workers: 2\n", root)
+    path = _helper_global_config()
+    path.unlink()
+    path.symlink_to(path.name)
+
+
+def _helper_open_refusing_target(
     self: pathlib.Path,
-    *,
-    original: Callable[[pathlib.Path], bool],
+    *args: object,
+    original: Callable[..., object],
     target: pathlib.Path,
     err: OSError,
-) -> bool:
+    **kwargs: object,
+) -> object:
     if self == target:
         raise err
-    return original(self)
+    return original(self, *args, **kwargs)
 
 
 class _LookupErrorCase(NamedTuple):
-    target_getter: Callable[[pathlib.Path], pathlib.Path]
+    target_getter: Callable[[], pathlib.Path]
     errnum: int
     strerror: str
 
@@ -154,6 +170,14 @@ _REFUSALS = [
         ),
         marks=_NOT_ROOT,
         id="global-dir-unsearchable",
+    ),
+    pytest.param(
+        _Refusal(_helper_make_project_symlink_loop, "Error reading {file}: ", _STARTS),
+        id="project-symlink-loop",
+    ),
+    pytest.param(
+        _Refusal(_helper_make_global_symlink_loop, "Error reading {global_file}: ", _STARTS),
+        id="global-symlink-loop",
     ),
     pytest.param(
         _Refusal(
@@ -259,28 +283,42 @@ def test_reload_config_keeps_the_last_good_config(
     "case",
     [
         pytest.param(
-            _LookupErrorCase(_helper_config, errno.EIO, "Input/output error"), id="project-eio"
+            _LookupErrorCase(config_io.get_local_config_path, errno.EIO, "Input/output error"),
+            id="project-eio",
         ),
         pytest.param(
-            _LookupErrorCase(_helper_config, errno.ESTALE, "Stale file handle"), id="project-estale"
+            _LookupErrorCase(config_io.get_local_config_path, errno.ESTALE, "Stale file handle"),
+            id="project-estale",
         ),
         pytest.param(
-            _LookupErrorCase(_helper_global_config, errno.EIO, "Input/output error"),
+            _LookupErrorCase(config_io.get_local_config_path, errno.EBADF, "Bad file descriptor"),
+            id="project-ebadf",
+        ),
+        pytest.param(
+            _LookupErrorCase(config_files.get_global_config_path, errno.EIO, "Input/output error"),
             id="global-eio",
         ),
         pytest.param(
-            _LookupErrorCase(_helper_global_config, errno.ESTALE, "Stale file handle"),
+            _LookupErrorCase(
+                config_files.get_global_config_path, errno.ESTALE, "Stale file handle"
+            ),
             id="global-estale",
+        ),
+        pytest.param(
+            _LookupErrorCase(
+                config_files.get_global_config_path, errno.EBADF, "Bad file descriptor"
+            ),
+            id="global-ebadf",
         ),
     ],
 )
 def test_reload_config_refuses_lookup_oserror(
     root: pathlib.Path,
     case: _LookupErrorCase,
-    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failed config lookup preserves the last good config and invocation records."""
+    """A failed config open preserves the last good config and invocation records."""
     caplog.set_level(logging.WARNING, logger=state_dir.__name__)
     token = state_dir.begin_invocation(report=True)
     try:
@@ -290,14 +328,17 @@ def test_reload_config_refuses_lookup_oserror(
         assert cache_roots is not None, "the record keeps cache roots"
         cache_roots[root / "previous" / "cache"] = (root / "previous", True)
         kept_cache_roots = dict(cache_roots)
-        target = case.target_getter(root)
+        target = case.target_getter()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch(exist_ok=True)
         err = OSError(case.errnum, case.strerror)
-        monkeypatch.setattr(
+        mocker.patch.object(
             pathlib.Path,
-            "exists",
-            functools.partialmethod(
-                _helper_exists_refusing_target,
-                original=pathlib.Path.exists,
+            "open",
+            autospec=True,
+            side_effect=functools.partial(
+                _helper_open_refusing_target,
+                original=pathlib.Path.open,
                 target=target,
                 err=err,
             ),
@@ -550,10 +591,6 @@ def test_reload_config_outside_a_record_keeps_the_merged_config_on_a_refusal(
     assert state_dir.locate_state_dir(root) == root / "latest"
 
 
-def _helper_absent_config_path(directory: str, root: pathlib.Path) -> pathlib.Path:
-    return root / directory / "config.yaml"
-
-
 _CONFIG_READERS = [
     pytest.param(functools.partial(config_files.load_yaml, as_dict=True), id="load_yaml-dict"),
     pytest.param(functools.partial(config_files.load_yaml, as_dict=False), id="load_yaml-raw"),
@@ -566,22 +603,76 @@ _CONFIG_READERS = [
 
 
 @pytest.mark.parametrize(
-    "prepare",
+    "directory",
     [
-        pytest.param(functools.partial(_helper_absent_config_path, "."), id="missing-file"),
-        pytest.param(functools.partial(_helper_absent_config_path, "missing"), id="missing-parent"),
+        pytest.param(".", id="missing-file"),
+        pytest.param("missing", id="missing-parent"),
     ],
 )
-def test_config_files_absent_returns_empty_defaults(
-    tmp_path: pathlib.Path, prepare: Callable[[pathlib.Path], pathlib.Path]
-) -> None:
+def test_config_files_absent_returns_empty_defaults(tmp_path: pathlib.Path, directory: str) -> None:
     """An absent config file or parent keeps every reader's empty default."""
-    path = prepare(tmp_path)
+    path = tmp_path / directory / "config.yaml"
 
     assert config_files.load_yaml(path, as_dict=True) == {}
     assert config_files.load_yaml(path, as_dict=False) is None
     assert config_files.comment_lines(path) == ""
     assert config_files.read_config_file_value(path, "core.max_workers") == (False, None)
+
+
+def test_config_files_parent_not_directory_returns_empty_defaults(tmp_path: pathlib.Path) -> None:
+    """A config beneath a regular file keeps every reader's empty default."""
+    parent = tmp_path / "not-a-directory"
+    parent.write_text("not a directory")
+    path = parent / "config.yaml"
+
+    assert config_files.load_yaml(path, as_dict=True) == {}
+    assert config_files.load_yaml(path, as_dict=False) is None
+    assert config_files.comment_lines(path) == ""
+    assert config_files.read_config_file_value(path, "core.max_workers") == (False, None)
+
+
+@pytest.mark.parametrize("read", _CONFIG_READERS)
+def test_config_files_symlink_loop_is_refused(
+    tmp_path: pathlib.Path, read: Callable[[pathlib.Path], object]
+) -> None:
+    """A real self-referential config symlink is a refused read, never an absent file."""
+    path = tmp_path / "config.yaml"
+    path.symlink_to(path.name)
+
+    with pytest.raises(exceptions.ConfigError) as refused:
+        read(path)
+
+    cause = refused.value.__cause__
+    assert isinstance(cause, OSError)
+    assert cause.errno == errno.ELOOP
+    assert cause.filename == str(path)
+    assert str(refused.value) == f"Error reading {path}: {cause}"
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        pytest.param(
+            FileNotFoundError(errno.ENOENT, "No such file or directory"), id="late-file-not-found"
+        ),
+        pytest.param(
+            NotADirectoryError(errno.ENOTDIR, "Not a directory"), id="late-not-a-directory"
+        ),
+    ],
+)
+def test_opened_read_failure_is_not_absence(tmp_path: pathlib.Path, err: OSError) -> None:
+    """An exception after a successful open is a read error, not absence or a second yield."""
+    path = tmp_path / "config.yaml"
+    content = "core:\n  max_workers: 2\n"
+    path.write_text(content)
+
+    with pytest.raises(exceptions.ConfigError) as refused, config_files._opened(path) as opened:
+        assert opened is not None, "the existing config was reported absent"
+        assert opened.read() == content
+        raise err
+
+    assert str(refused.value) == f"Error reading {path}: {err}"
+    assert refused.value.__cause__ is err
 
 
 @_NOT_ROOT
@@ -612,6 +703,7 @@ def test_config_files_unsearchable_parent_raises_permission_error(
     [
         pytest.param(errno.EIO, "Input/output error", id="eio"),
         pytest.param(errno.ESTALE, "Stale file handle", id="estale"),
+        pytest.param(errno.EBADF, "Bad file descriptor", id="ebadf"),
     ],
 )
 def test_config_files_lookup_oserror_chains_config_error(
@@ -619,17 +711,18 @@ def test_config_files_lookup_oserror_chains_config_error(
     read: Callable[[pathlib.Path], object],
     errnum: int,
     strerror: str,
-    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
 ) -> None:
-    """Every config reader chains filesystem lookup failures to its config error."""
+    """Every config reader chains filesystem open failures to its config error."""
     path = tmp_path / "config.yaml"
     path.write_text("core:\n  max_workers: 2\n")
     err = OSError(errnum, strerror)
-    monkeypatch.setattr(
+    mocker.patch.object(
         pathlib.Path,
-        "exists",
-        functools.partialmethod(
-            _helper_exists_refusing_target, original=pathlib.Path.exists, target=path, err=err
+        "open",
+        autospec=True,
+        side_effect=functools.partial(
+            _helper_open_refusing_target, original=pathlib.Path.open, target=path, err=err
         ),
     )
 
