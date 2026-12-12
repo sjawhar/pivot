@@ -682,11 +682,10 @@ class _StopState:
     stop_requested: bool = False
     # WorkerTerminated was raised into the running stage; never raise it again mid-cleanup.
     interrupted: bool = False
-    # The exact WorkerTerminated instance raised by the stop handler, and which signal raised it.
-    # Matched by object identity in ``_recover_discarded_stop`` if Python discards it at a
-    # weakref callback or finalizer boundary.
+    # The exact WorkerTerminated instance raised by the stop handler. Matched by object identity
+    # in ``_recover_discarded_stop`` if Python discards it at a weakref callback or finalizer
+    # boundary.
     interrupted_exc: WorkerTerminated | None = None
-    interrupted_signal: int | None = None
     # The worker exits once the running stage has unwound and it may exit (``_exit_permitted``),
     # after SIGTERM or parent death; it runs no stage meanwhile.
     exit_requested: bool = False
@@ -701,9 +700,7 @@ class _StopState:
     previous_unraisablehook: Callable[[sys.UnraisableHookArgs], Any] | None = None
     # Pending one-shot recovery armed after a discarded stop, cleared on fire or stage exit.
     recovery_tool_id: int | None = None
-    recovery_code: CodeType | None = None
     recovery_frame: FrameType | None = None
-    recovery_signal: int | None = None
 
 
 _stop = _StopState()
@@ -893,29 +890,26 @@ def _start_exit_timer() -> None:
     )
 
 
-def _raise_stop(signum: int) -> NoReturn:
-    """Record and raise one specific ``WorkerTerminated`` instance for ``signum``."""
+def _raise_stop() -> NoReturn:
+    """Record and raise one specific ``WorkerTerminated`` instance."""
     exc = WorkerTerminated()
     _stop.interrupted = True
     _stop.interrupted_exc = exc
-    _stop.interrupted_signal = signum
     raise exc
 
 
 def _disarm_recovery() -> None:
     """Clear any pending one-shot stop recovery and release its monitoring tool ID."""
     tool_id = _stop.recovery_tool_id
-    code = _stop.recovery_code
+    frame = _stop.recovery_frame
 
     _stop.recovery_tool_id = None
-    _stop.recovery_code = None
     _stop.recovery_frame = None
-    _stop.recovery_signal = None
 
     if tool_id is None:
         return
-    if code is not None:
-        sys.monitoring.set_local_events(tool_id, code, 0)
+    if frame is not None:
+        sys.monitoring.set_local_events(tool_id, frame.f_code, 0)
     sys.monitoring.set_events(tool_id, 0)
     sys.monitoring.register_callback(tool_id, sys.monitoring.events.INSTRUCTION, None)
     sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_UNWIND, None)
@@ -927,13 +921,11 @@ def _redeliver_if_recovery_frame(caller: FrameType) -> None:
     ``recovery_frame``; ignore every other frame."""
     if caller is not _stop.recovery_frame:
         return
-    signum = _stop.recovery_signal
     _disarm_recovery()
-    if not _stop.stage_running or signum is None:
+    if not _stop.stage_running:
         return
-    if _stop.exit_requested:
-        signum = signal.SIGTERM
     _stop.interrupted = False
+    signum = signal.SIGTERM if _stop.exit_requested else signal.SIGINT
     _send_main_thread_signal(os.getpid(), signum)
 
 
@@ -949,7 +941,7 @@ def _redeliver_on_unwind(_code: CodeType, _offset: int, _exception: BaseExceptio
     _redeliver_if_recovery_frame(caller)
 
 
-def _arm_recovery(caller: FrameType, signum: int) -> None:
+def _arm_recovery(caller: FrameType) -> None:
     """Arm one-shot stop redelivery on the next instruction of ``caller``, or on its unwind
     when the exception a C call raises leaves it before another instruction runs there (a
     finalizer that runs while ``int(obj)`` fails). A process whose six ``sys.monitoring`` tool
@@ -964,9 +956,7 @@ def _arm_recovery(caller: FrameType, signum: int) -> None:
         except ValueError:
             continue
         _stop.recovery_tool_id = tool_id
-        _stop.recovery_code = caller.f_code
         _stop.recovery_frame = caller
-        _stop.recovery_signal = signum
         sys.monitoring.register_callback(
             tool_id, sys.monitoring.events.INSTRUCTION, _redeliver_on_instruction
         )
@@ -981,20 +971,18 @@ def _arm_recovery(caller: FrameType, signum: int) -> None:
 
 def _recover_discarded_stop(unraisable: sys.UnraisableHookArgs) -> None:
     """Confirm and recover an exact ``WorkerTerminated`` instance discarded at a C boundary."""
+    exc = _stop.interrupted_exc
     if (
-        threading.current_thread() is threading.main_thread()
+        exc is not None
+        and unraisable.exc_value is exc
         and _stop.stage_running
-        and _stop.interrupted_exc is not None
-        and unraisable.exc_value is _stop.interrupted_exc
+        and threading.current_thread() is threading.main_thread()
     ):
-        signum = _stop.interrupted_signal
         _stop.interrupted_exc = None
-        _stop.interrupted_signal = None
         caller = sys._getframe(0).f_back  # pyright: ignore[reportPrivateUsage] - nearest frame
         if caller is None:
             return
-        target = signal.SIGTERM if _stop.exit_requested or signum is None else signum
-        _arm_recovery(caller, target)
+        _arm_recovery(caller)
         return
     previous = _stop.previous_unraisablehook or sys.__unraisablehook__
     previous(unraisable)
@@ -1008,7 +996,7 @@ def _interrupt_stage(_signum: int, _frame: object) -> None:
     if not _stop.stage_running or _stop.interrupted:
         return
     _stop.stop_requested = True
-    _raise_stop(signal.SIGINT)
+    _raise_stop()
 
 
 def _stop_worker(_signum: int, _frame: object) -> None:
@@ -1035,10 +1023,8 @@ def _stop_worker(_signum: int, _frame: object) -> None:
             _exit_worker(0)
         return
     if _stop.interrupted:
-        if _stop.recovery_signal is not None:
-            _stop.recovery_signal = signal.SIGTERM
         return
-    _raise_stop(signal.SIGTERM)
+    _raise_stop()
 
 
 def _raise_if_stopped() -> None:
@@ -2013,7 +1999,6 @@ def _begin_stage() -> None:
     _disarm_recovery()
     _stop.interrupted = False
     _stop.interrupted_exc = None
-    _stop.interrupted_signal = None
     if not _stop.exit_requested:
         _stop.stop_requested = False
     _stop.stage_running = True
@@ -2056,7 +2041,6 @@ def execute_stage(
     finally:
         _stop.stage_running = False
         _stop.interrupted_exc = None
-        _stop.interrupted_signal = None
         _disarm_recovery()
         # Every way out of the stage drops its recorded failure, whose frames hold the stage's
         # locals and loaded inputs, so a warm worker does not keep them until its next stage.

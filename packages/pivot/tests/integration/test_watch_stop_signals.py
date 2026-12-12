@@ -104,12 +104,16 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     slow()
 """
 
-# The tester's logging-handler churn loop, with the running-stage row's child and cleanup markers.
+# One stage, test/churn, that starts a child process, records its pid and repeatedly creates and
+# drops logging.StreamHandler instances so a stop can land inside a weakref callback or finalizer.
+# ``on_interrupt`` fills the KeyboardInterrupt handler (cleanup, observed cleanup, or swallowing
+# the recovered stop).
 _CALLBACK_PIPELINE = """\
 import io
 import logging
 import pathlib
 import subprocess
+import sys
 import time
 
 from pivot.compose import Pipeline, stage
@@ -119,20 +123,38 @@ from pivot.compose import Pipeline, stage
 def churn() -> str:
     child = subprocess.Popen(["sleep", "600"])
     pathlib.Path({child_pid!r}).write_text(str(child.pid))
+    gate = pathlib.Path({gate!r})
     try:
-        pathlib.Path({gate!r}, "started").write_text("started")
+        (gate / "started").write_text("started")
         while True:
             handler = logging.StreamHandler(io.StringIO())
             del handler
     except KeyboardInterrupt:
-        pathlib.Path({gate!r}, "cleanup-started").write_text("cleanup started")
-        time.sleep(1)
-        pathlib.Path({gate!r}, "cleanup-complete").write_text("cleanup complete")
-        raise
-
+{on_interrupt}
 
 with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     churn()
+"""
+
+_CALLBACK_CLEANUP = """\
+        (gate / "cleanup-started").write_text("cleanup started")
+        time.sleep(1)
+        (gate / "cleanup-complete").write_text("cleanup complete")
+        raise
+"""
+
+_CALLBACK_OBSERVED_CLEANUP = """\
+        (gate / "cleanup-started").write_text("cleanup started")
+        sys.modules["sitecustomize"]._helper_finish_observing()
+        time.sleep(1)
+        (gate / "cleanup-complete").write_text("cleanup complete")
+        raise
+"""
+
+_CALLBACK_SWALLOW = """\
+        (gate / "stop-swallowed").write_text("swallowed")
+    while True:
+        time.sleep(600)
 """
 
 # Real finalizers report both unrelated failures before the stop and while cleanup holds the latch.
@@ -207,42 +229,6 @@ def _helper_record_unraisable(report) -> None:
 if "loky.backend.popen_loky_posix" in sys.orig_argv:
     sys.unraisablehook = _helper_record_unraisable
 """
-
-_SWALLOW_RECOVERED_PIPELINE = """\
-import io
-import logging
-import pathlib
-import subprocess
-import time
-
-from pivot.compose import Pipeline, stage
-
-
-@stage
-def churn() -> str:
-    child = subprocess.Popen(["sleep", "600"])
-    pathlib.Path({child_pid!r}).write_text(str(child.pid))
-    try:
-        pathlib.Path({gate!r}, "started").write_text("started")
-        while True:
-            handler = logging.StreamHandler(io.StringIO())
-            del handler
-    except KeyboardInterrupt:
-        pathlib.Path({gate!r}, "stop-swallowed").write_text("swallowed")
-    while True:
-        time.sleep(600)
-
-
-with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
-    churn()
-"""
-
-_OBSERVED_CALLBACK_PIPELINE = _CALLBACK_PIPELINE.replace(
-    "import subprocess\n", "import subprocess\nimport sys\n"
-).replace(
-    "        time.sleep(1)\n",
-    '        sys.modules["sitecustomize"]._helper_finish_observing()\n        time.sleep(1)\n',
-)
 
 # The stage's helper, which handles no exception itself, calls int() on an object whose __del__
 # the gate holds. int() fails with TypeError and drops its argument, which runs the finalizer, and
@@ -522,8 +508,8 @@ if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
 # A worker-only sitecustomize gate holds the first callback reached by the running churn stage.
 # The temporary signal observers record a real OS-delivered stop and pass it, with its original
 # frame, to the installed handlers. They neither manufacture an exception nor retry a stop.
-# The gate then finishes, including when a handler raises: a fix can interrupt the stage after
-# Python leaves the callback boundary where it would otherwise discard that exception.
+# The gate then finishes, including when a handler raises, so stop recovery must interrupt the
+# stage after Python leaves the callback boundary where it discards that exception.
 _CALLBACK_STOP_GATE = """\
 import collections
 import logging
@@ -775,6 +761,22 @@ def _helper_start_watch(
             stderr=stderr_file,
             start_new_session=True,
         )
+
+
+def _helper_start_watch_with_sitecustomize(
+    project: pathlib.Path,
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    sitecustomize: str,
+) -> subprocess.Popen[bytes]:
+    """Write ``sitecustomize.py`` under ``tmp_path`` and start watch with it on PYTHONPATH."""
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(sitecustomize)
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    return _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
 
 
 def _helper_logs(tmp_path: pathlib.Path) -> str:
@@ -1178,19 +1180,19 @@ def test_plain_watch_stop_during_a_callback_preserves_running_stage_cleanup(
     gate = tmp_path / "gate"
     gate.mkdir()
     _helper_create_project(
-        project, _CALLBACK_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+        project,
+        _CALLBACK_PIPELINE.format(
+            child_pid=str(child_pid), gate=str(gate), on_interrupt=_CALLBACK_CLEANUP
+        ),
     )
-    startup = tmp_path / "startup"
-    startup.mkdir()
-    (startup / "sitecustomize.py").write_text(
+    described = f"{_helper_describe(stops)} while test/churn ran {callback_kind}"
+    proc = _helper_start_watch_with_sitecustomize(
+        project,
+        tmp_path,
+        private_tmp,
         _CALLBACK_STOP_GATE.format(
             gate=str(gate), callback_kind=callback_kind, callback_hook=callback_hook
-        )
-    )
-    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
-    described = f"{_helper_describe(stops)} while test/churn ran {callback_kind}"
-    proc = _helper_start_watch(
-        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+        ),
     )
     try:
         _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
@@ -1241,12 +1243,8 @@ def test_plain_watch_forwards_unrelated_unraisable_reports_to_the_replaced_hook(
     gate = tmp_path / "gate"
     gate.mkdir()
     _helper_create_project(project, _REPORTING_PIPELINE.format(gate=str(gate)))
-    startup = tmp_path / "startup"
-    startup.mkdir()
-    (startup / "sitecustomize.py").write_text(_UNRAISABLE_REPORT_HOOK.format(gate=str(gate)))
-    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
-    proc = _helper_start_watch(
-        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    proc = _helper_start_watch_with_sitecustomize(
+        project, tmp_path, private_tmp, _UNRAISABLE_REPORT_HOOK.format(gate=str(gate))
     )
     described = "SIGTERM after unrelated finalizer reports"
     try:
@@ -1279,20 +1277,20 @@ def test_plain_watch_stage_swallowing_a_recovered_stop_still_ends_at_grace(
     gate = tmp_path / "gate"
     gate.mkdir()
     _helper_create_project(
-        project, _SWALLOW_RECOVERED_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+        project,
+        _CALLBACK_PIPELINE.format(
+            child_pid=str(child_pid), gate=str(gate), on_interrupt=_CALLBACK_SWALLOW
+        ),
     )
-    startup = tmp_path / "startup"
-    startup.mkdir()
-    (startup / "sitecustomize.py").write_text(
+    proc = _helper_start_watch_with_sitecustomize(
+        project,
+        tmp_path,
+        private_tmp,
         _CALLBACK_STOP_GATE.format(
             gate=str(gate),
             callback_kind="logging._removeHandlerRef",
             callback_hook=_WEAKREF_CALLBACK_HOOK,
-        )
-    )
-    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
-    proc = _helper_start_watch(
-        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+        ),
     )
     described = "SIGTERM inside a weakref callback, swallowed by the stage"
     try:
@@ -1338,21 +1336,21 @@ def test_plain_watch_nested_callback_recovery_preserves_monitoring_and_opcode_tr
     gate = tmp_path / "gate"
     gate.mkdir()
     _helper_create_project(
-        project, _OBSERVED_CALLBACK_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+        project,
+        _CALLBACK_PIPELINE.format(
+            child_pid=str(child_pid), gate=str(gate), on_interrupt=_CALLBACK_OBSERVED_CLEANUP
+        ),
     )
-    startup = tmp_path / "startup"
-    startup.mkdir()
     callback_kind = "nested weakref inside logging._removeHandlerRef"
-    (startup / "sitecustomize.py").write_text(
+    proc = _helper_start_watch_with_sitecustomize(
+        project,
+        tmp_path,
+        private_tmp,
         _CALLBACK_STOP_GATE.format(
             gate=str(gate),
             callback_kind=callback_kind,
             callback_hook=_NESTED_OBSERVED_CALLBACK_HOOK,
-        )
-    )
-    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
-    proc = _helper_start_watch(
-        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+        ),
     )
     described = f"{_helper_describe(stops)} during {callback_kind}"
     try:
@@ -1415,18 +1413,15 @@ def test_plain_watch_stop_during_unwinding_callback_preserves_running_stage_clea
     _helper_create_project(
         project, _UNWINDING_CALLBACK_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
     )
-    startup = tmp_path / "startup"
-    startup.mkdir()
     callback_kind = "_UnwindingFinalizer.__del__"
-    (startup / "sitecustomize.py").write_text(
+    described = f"{_helper_describe(stops)} while test/unwind ran {callback_kind}"
+    proc = _helper_start_watch_with_sitecustomize(
+        project,
+        tmp_path,
+        private_tmp,
         _CALLBACK_STOP_GATE.format(
             gate=str(gate), callback_kind=callback_kind, callback_hook=_UNWINDING_CALLBACK_HOOK
-        )
-    )
-    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
-    described = f"{_helper_describe(stops)} while test/unwind ran {callback_kind}"
-    proc = _helper_start_watch(
-        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+        ),
     )
     try:
         _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
