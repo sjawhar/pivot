@@ -4052,12 +4052,13 @@ def _helper_overlap_settles(tmp_path: pathlib.Path, other_key: str) -> _HelperSe
 class _HelperWaits:
     """Stands for ``concurrent.futures.wait``, the boundary of the engine's thread wait: it
     records the futures of each wait before the real wait starts, so a test can wait for a wait
-    on a future (``armed``). Unbounded, it calls the real wait with no timeout: only a done future
-    or the engine's wake-up ends a wait, never the engine's poll."""
+    on a future (``armed``). While ``unbounded``, which a test may change between waits, it calls
+    the real wait with no timeout: only a done future or the engine's wake-up ends a wait, never
+    the engine's poll."""
 
     def __init__(self, *, unbounded: bool) -> None:
         self._wait = concurrent.futures.wait
-        self._unbounded = unbounded
+        self.unbounded = unbounded
         self._waited = list[set[concurrent.futures.Future[object]]]()
         self._changed = threading.Condition()
 
@@ -4072,7 +4073,7 @@ class _HelperWaits:
             self._waited.append(futures)
             self._changed.notify_all()
         return self._wait(
-            futures, timeout=None if self._unbounded else timeout, return_when=return_when
+            futures, timeout=None if self.unbounded else timeout, return_when=return_when
         )
 
     def count(self) -> int:
@@ -4309,6 +4310,198 @@ async def test_a_live_rescan_waits_for_the_later_start_announcement(
         (_HELPER_FIRST, _HELPER_OTHER), (StageStatus.RAN, "worker completed")
     )
     assert all(_helper_write_free(tmp_path, key) for key in keys.values())
+
+
+@pytest.mark.anyio
+async def test_a_held_start_lets_its_stage_on_while_an_older_worker_still_runs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers. first runs, its worker not yet returned. other's settle takes WRITE on its
+    output, which another process held, and a worker takes other and returns at once, but other's
+    start is held on the event channel. While other is both running and settling, the run waits
+    on first's result twice, so a start pass in between meets the full worker count; other is not
+    collected and keeps its lock. Then the run's wait loses its poll, and other's start goes
+    through while first still runs: other is collected and lets its lock go, and third, which
+    reads other's output, runs, all before first's worker returns. second runs once it has."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, consumers=True)
+    other_key = _helper_out_key(pipeline, _HELPER_OTHER)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(_helper_settled_run, _HELPER_FIRST),
+                _HELPER_OTHER: functools.partial(
+                    _helper_settled_holding, tmp_path, other_key, _HELPER_OTHER
+                ),
+                _HELPER_SECOND: functools.partial(_helper_settled_run, _HELPER_SECOND),
+                _HELPER_THIRD: functools.partial(_helper_settled_run, _HELPER_THIRD),
+            }
+        ),
+    )
+    first_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_FIRST: first_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    waits = _HelperWaits(unbounded=False)
+    monkeypatch.setattr(concurrent.futures, "wait", waits)
+    holder = _helper_take_write(tmp_path, other_key)
+    release_start = anyio.Event()
+    seen = list[tuple[object, ...]]()
+
+    try:
+        async with Engine(pipeline=pipeline) as engine:
+            events = _HelperEvents(engine)
+            send = engine._output_send
+            assert send is not None, "the engine owns its output stream"
+            channel = _HelperHeldStart(send, _HELPER_OTHER, release_start.wait)
+            monkeypatch.setattr(engine, "_output_send", channel)
+
+            async def _announce_other_while_first_runs() -> None:
+                try:
+                    await events.wait_for(lambda: events.started(_HELPER_FIRST))
+                    holder.release()
+                    await channel.reached.wait()
+                    after = waits.count()
+                    assert await anyio.to_thread.run_sync(
+                        waits.armed, first_future, 10, after + 1
+                    ), "the run did not wait twice while other's start was held"
+                    seen.append(
+                        (
+                            {pending.stage_name for pending in engine._futures.values()},
+                            set(engine._settling),
+                            _helper_write_free(tmp_path, other_key),
+                            events.completed(),
+                        )
+                    )
+                    waits.unbounded = True
+                    after = waits.count()
+                    assert await anyio.to_thread.run_sync(waits.armed, first_future, 10, after), (
+                        "no wait without a poll started"
+                    )
+                    release_start.set()
+                    await events.wait_for(
+                        lambda: (_HELPER_THIRD, StageStatus.RAN) in events.completed()
+                    )
+                    seen.append(
+                        (
+                            first_future.done(),
+                            _helper_write_free(tmp_path, other_key),
+                            events.completed(),
+                        )
+                    )
+                finally:
+                    holder.release()
+                    release_start.set()
+                    if not first_future.done():
+                        first_future.set_result(_helper_ran())
+
+            results = dict[str, executor_core.ExecutionSummary]()
+            with anyio.fail_after(30):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(events.capture)
+                    tg.start_soon(_announce_other_while_first_runs)
+                    results = await _helper_orchestrate(engine, tmp_path)
+                    await events.close()
+    finally:
+        holder.release()
+
+    assert seen == [
+        ({_HELPER_FIRST, _HELPER_OTHER}, {_HELPER_OTHER}, False, []),
+        (False, True, [(_HELPER_OTHER, StageStatus.RAN), (_HELPER_THIRD, StageStatus.RAN)]),
+    ], "other was collected or let its lock go while held, or waited for first's worker"
+    assert events.lifecycle(_HELPER_OTHER) == ["stage_started", "stage_completed"]
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD]
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+    assert pool.submitted == [_HELPER_FIRST, _HELPER_OTHER, _HELPER_THIRD, _HELPER_SECOND]
+
+
+@pytest.mark.anyio
+async def test_a_cancel_after_a_full_start_pass_lets_an_unsubmitted_stage_lock_go(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker. first's settle sends it to run holding WRITE on its output, and the worker
+    pool's start, which first's dispatch awaits, is held. While first settles, a start pass meets
+    the full worker count and starts nothing; the run is then cancelled, and the pool's start
+    goes on. No call reaches the pool: first and other each end cancelled once, first's lock is
+    let go and no resource stays held. The engine's next run admits both stages, and both run."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch)
+    first_key = _helper_out_key(pipeline, _HELPER_FIRST)
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles(
+            {
+                _HELPER_FIRST: functools.partial(
+                    _helper_settled_holding, tmp_path, first_key, _HELPER_FIRST
+                ),
+                _HELPER_OTHER: functools.partial(_helper_settled_run, _HELPER_OTHER),
+            }
+        ),
+    )
+    pool_reached, release_pool = anyio.Event(), anyio.Event()
+
+    async def _hold_the_pool_start() -> None:
+        pool_reached.set()
+        await release_pool.wait()
+
+    pool = _HelperRunPool(on_start=_hold_the_pool_start)
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    full_pass = anyio.Event()
+
+    async with Engine(pipeline=pipeline) as engine:
+        engine._run_state = engine_mod._RunState.RUNNING
+        start_pass = engine._start_ready_pass
+
+        async def _pass(scope: engine_mod._RunScope) -> int:
+            started = await start_pass(scope)
+            if not started and engine._settling == {_HELPER_FIRST}:
+                full_pass.set()
+            return started
+
+        monkeypatch.setattr(engine, "_start_ready_pass", _pass)
+        events = _HelperEvents(engine)
+
+        async def _cancel_after_the_full_pass() -> None:
+            try:
+                await pool_reached.wait()
+                await full_pass.wait()
+                await engine._handle_cancel_requested()
+            finally:
+                release_pool.set()
+
+        cancelled = dict[str, executor_core.ExecutionSummary]()
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_cancel_after_the_full_pass)
+                cancelled = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                # Checked before the next run: its settle would wait forever on a lock left held
+                assert (
+                    list(pool.submitted),
+                    _helper_write_free(tmp_path, first_key),
+                    _helper_resources_free(engine),
+                ) == ([], True, True), (
+                    "a call reached the pool after the cancel, or first's lock or a resource "
+                    "stayed held"
+                )
+                # The engine resets both as it starts each run it takes from its queue
+                engine._cancel_event = anyio.Event()
+                engine._run_state = engine_mod._RunState.RUNNING
+                results = await _helper_orchestrate(engine, tmp_path, max_workers=1)
+                await events.close()
+
+    names = [_HELPER_FIRST, _HELPER_OTHER]
+    assert sorted(events.completed()) == sorted(
+        [(name, StageStatus.CANCELLED) for name in names]
+        + [(name, StageStatus.RAN) for name in names]
+    ), "a stage did not end once in each run"
+    assert {name: result["status"] for name, result in cancelled.items()} == dict.fromkeys(
+        names, StageStatus.CANCELLED
+    )
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.RAN, "worker completed"))
+    assert pool.submitted == names
+    assert _helper_write_free(tmp_path, first_key), "first's lock stayed held after the next run"
 
 
 @pytest.mark.anyio
