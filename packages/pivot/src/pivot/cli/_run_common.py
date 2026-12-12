@@ -233,23 +233,22 @@ def _hold_every_deferral_lock(locks: Sequence[threading.RLock]) -> Generator[Non
     A native handle holds its deferral lock while its emit can log through another handler, so
     taking the locks one by one in a fixed order can deadlock against it. As C++'s ``std::lock``
     does, block on one lock and try each other without blocking; on a miss, let every lock go
-    and block first on the one missed. Each attempt belongs to ``held`` before it takes a lock,
-    so an interrupt between locks lets every lock taken go.
+    and block first on the one missed. ``held`` owns each lock from the moment it is taken, so an
+    interrupt between locks lets every lock taken go.
     """
     with contextlib.ExitStack() as held:
         first = 0
         while locks:
-            attempt = held.enter_context(contextlib.ExitStack())
-            attempt.enter_context(locks[first])
+            held.enter_context(locks[first])
             for index, lock in enumerate(locks):
                 if index == first:
                     continue
                 # Pivot's own RLocks: a try without blocking is always valid.
                 if not lock.acquire(False):
-                    attempt.close()
+                    held.close()
                     first = index
                     break
-                attempt.callback(lock.release)
+                held.callback(lock.release)
             else:
                 break
         yield
