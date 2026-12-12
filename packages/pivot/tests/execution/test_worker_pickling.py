@@ -3368,7 +3368,7 @@ def stage():
 """,
         "obj()",
         ("ok", "3"),
-        id="w4e-binding-after-a-lazy-alias-and-a-constant-key-dict",
+        id="w19-constant-key-dict",
     ),
     pytest.param(
         _helper_stage_sent_alone,
@@ -3384,7 +3384,7 @@ def stage():
 """,
         "obj()",
         ("ok", "3"),
-        id="w4e-binding-after-a-lazy-alias-and-a-short-list",
+        id="w19-short-list",
     ),
     pytest.param(
         _helper_stage_sent_alone,
@@ -3400,7 +3400,7 @@ def stage():
 """,
         "obj()",
         ("ok", "3"),
-        id="w4e-binding-after-a-lazy-alias-and-a-constant-list",
+        id="w19-constant-list",
     ),
     pytest.param(
         _helper_stage_sent_alone,
@@ -3419,7 +3419,45 @@ def stage():
 """,
         "obj()",
         ("ok", "3"),
-        id="w4e-binding-after-a-lazy-alias-and-a-keyword-only-default",
+        id="w19-keyword-only-default",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        x: int = 1
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w19-annotated-attribute",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        x: int = 1
+        fields = [1, 2]
+        table = {"a": 1, "b": 2}
+
+        def method(self, *, k=1):
+            return k
+
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w19-common-class-body-shapes",
     ),
     pytest.param(
         _helper_stage_sent_alone,
@@ -3659,6 +3697,124 @@ def stage():
     ),
     pytest.param(
         _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    box = []
+    try:
+        class Cap:
+            LIMIT = 3
+            type A = LIMIT
+            box.append(A)
+            del LIMIT
+            del LIMIT
+            LIMIT = 5
+    except NameError:
+        pass
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w20-class-statement-ended-by-a-delete",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + "TRIGGER = 0\n\n\n"
+        + """\
+def stage():
+    global TRIGGER
+    del TRIGGER
+    box = []
+    try:
+        class Cap:
+            LIMIT = 3
+            type A = LIMIT
+            box.append(A)
+            del LIMIT
+            TRIGGER
+            LIMIT = 5
+    except NameError:
+        pass
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w20b-class-statement-ended-by-a-deleted-global",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+box = []
+
+
+class Key:
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        box[0].__value__
+        return False
+
+
+key = Key()
+
+
+def stage():
+    class Cap:
+        LIMIT = 3
+        __annotations__[key] = 0
+        type A = LIMIT
+        box.append(A)
+        del LIMIT
+        x: int = 1
+        LIMIT = 5
+
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w21-annotation-store-after-the-body-stores-its-own-key",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+box = []
+
+
+class Key:
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        box[0].__value__
+        return False
+
+
+key = Key()
+
+
+def stage():
+    class Cap:
+        LIMIT = 3
+        type B = __annotations__
+        B.__value__[key] = 0
+        type A = LIMIT
+        box.append(A)
+        del LIMIT
+        x: int = 1
+        LIMIT = 5
+
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w21-annotation-store-after-an-alias-escapes-the-annotations",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
         _LOCKED_LIMIT
         + """\
 class Base:
@@ -3814,7 +3970,10 @@ def test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpr
     where it is evaluated: a generic method's annotations as the method is defined, a lazy alias's
     value at each later instruction of the class body that can run code and as the class
     completes, against the class dictionary the class statement leaves, which code after the class
-    statement can still change (a ``del``, a new value). Everywhere else the module's value is
+    statement can still change (a ``del``, a new value). An instruction that can end the class
+    statement by an exception is such a point too, as the stage can force an alias that escaped
+    once the statement ends; an annotated attribute's store is not, while the class body leaves
+    its ``__annotations__`` to the compiler. Everywhere else the module's value is
     sent, so a binding on one branch only, a deleted binding, and a binding inside the protected
     block or after the read leave the read the module's value, also in a method of a class sent
     by value; where the class binds the name at the read, a lock the module holds is not sent and
@@ -3994,6 +4153,35 @@ def stage():
             "'sum'",
             id="w17b-builtin-named-global-under-a-class-binding",
         ),
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
+def stage(flag=True):
+    class Cap:
+        if flag:
+            LIMIT = 3
+        if flag:
+            size = LIMIT
+
+    return Cap.size
+""",
+            "'LIMIT'",
+            id="w18-binding-under-a-correlated-condition",
+        ),
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
+def stage():
+    class Cap:
+        for _ in range(1):
+            LIMIT = 3
+        size = LIMIT
+
+    return Cap.size
+""",
+            "'LIMIT'",
+            id="w18-binding-only-inside-a-loop",
+        ),
     ],
 )
 def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
@@ -4013,6 +4201,9 @@ def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
     - W17b: a module global that shares its name with a builtin is sent wherever a class scope
       reads that name, so a lost class binding never reads the builtin. Renaming the module
       global, or the class binding and its reads, to a name no builtin has avoids it.
+    - W18: definite assignment does not follow correlated conditions or a binding made only in a
+      loop body, so a read after either is a possible module read. Binding ``LIMIT``
+      unconditionally before the read avoids it.
     """
     stage = cast(
         "Callable[[], int]", _helper_stage_sent_alone(monkeypatch, source, "wp_class_scope_cost")
