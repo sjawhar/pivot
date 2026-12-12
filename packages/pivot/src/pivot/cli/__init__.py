@@ -768,13 +768,15 @@ def _flush_fingerprint_caches() -> None:
 
 
 def main() -> None:
-    """Public CLI entry point for embedders. Serve mode changes no signal state here: the
-    caller's handlers decide what SIGTERM and Ctrl-C do, and the caller owns shutdown."""
+    """Public CLI entry point for embedders. Pivot adds no stop-signal handling for plain watch
+    or serve here. The caller owns shutdown and decides what SIGTERM does. On the main thread,
+    asyncio's runner temporarily handles default SIGINT and restores it afterward."""
     cli()
 
 
 def _console_main() -> None:
-    """Own the console process's diagnostics and serve-mode signals through process shutdown."""
+    """Own the console process's diagnostics, and the stop signals of plain watch and serve mode,
+    through process shutdown."""
     token = _standalone_invocation.set(True)
     console = _console_call.set(True)
     warnings.formatwarning = _format_warning
@@ -787,8 +789,8 @@ def _console_main() -> None:
 
 
 if __name__ == "__main__":
-    # Run as a script, this file is a second copy of the module. Serve reads the flag of the
-    # package, pivot.cli, so the script runs that copy's console entry point.
+    # Run as a script, this file is a second copy of the module. Watch and serve read the flag of
+    # the package, pivot.cli, so the script runs that copy's console entry point.
     import pivot.cli
 
     pivot.cli._console_main()  # pyright: ignore[reportPrivateUsage] - the same module, imported as the package
