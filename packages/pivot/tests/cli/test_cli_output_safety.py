@@ -1352,6 +1352,9 @@ def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
 def _want_rpc_explain(shown: str, text: str) -> _Wanted:
     reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
     explanation = dict(_helper_explanation("p/_helper_cut", reason))
+    # An expansion failure carries no decision
+    for key in ("outcome", "run_key", "waits_on"):
+        del explanation[key]
     reply = {"jsonrpc": "2.0", "result": explanation, "id": 1}
     return _Wanted(printed=[reply], inputs=[], lines=[])
 
@@ -1479,7 +1482,7 @@ def _want_explain_text(shown: str, text: str) -> _Wanted:
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/leak: would run ({_one_line(_explanation_error(shown))})\n"
+    line = f"  demo/leak: would fail ({_one_line(_explanation_error(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
