@@ -3024,6 +3024,10 @@ class Engine:
         ):
             return 0
         pipeline = self._require_pipeline()
+        # A full worker count admits nothing: return before the schedule's names are copied. The
+        # loop checks again before each stage, since each stage the pass starts takes a place.
+        if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
+            return 0
         started = 0
         for stage_name in self._stage_names_as_added():
             if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
