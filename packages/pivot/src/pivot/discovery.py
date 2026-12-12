@@ -1053,7 +1053,7 @@ def _discover_all_pipelines(
     if not config_paths:
         return None
 
-    pipelines = list[PipelineLike]()
+    pipelines = list[tuple[pathlib.Path, PipelineLike]]()
     first_by_name = dict[str, tuple[pathlib.Path, PipelineLike]]()
     for path in config_paths:
         try:
@@ -1071,23 +1071,7 @@ def _discover_all_pipelines(
             _log_skipped_module(strict, f"--all: {path} declares no Pivot pipeline, skipping ({e})")
             continue
         except Exception as e:
-            if strict:
-                raise DiscoveryError(
-                    display.compose(
-                        "Failed to load pipeline from {path}: {error}",
-                        path=path,
-                        error=display.text_of(e),
-                    )
-                ) from e
-            logger.warning(
-                display.compose(
-                    "--all: failed to load pipeline from {path}, skipping ({error})",
-                    path=path,
-                    error=display.text_of(e),
-                )
-            )
-            if on_load_failure is not None:
-                on_load_failure()
+            _skip_failed_pipeline(path, e, strict=strict, on_load_failure=on_load_failure)
             continue
         if pipeline is None:
             _log_skipped_module(strict, f"--all: {path} declares no Pivot pipeline, skipping")
@@ -1109,16 +1093,24 @@ def _discover_all_pipelines(
                 + f"'{pipeline.name}' as {first_path.relative_to(root)}; skipping"
             )
             continue
-        pipelines.append(pipeline)
+        pipelines.append((path, pipeline))
         logger.info(f"  {pipeline.name}: {path} ({len(pipeline.list_stages())} stages)")
 
     if not pipelines:
         return None
 
     combined = Pipeline("all", root=root)
-    for pipeline in pipelines:
-        combined.include(pipeline)
+    included = 0
+    for path, pipeline in pipelines:
+        try:
+            combined.include(pipeline)
+        except Exception as e:
+            _skip_failed_pipeline(path, e, strict=strict, on_load_failure=on_load_failure)
+            continue
+        included += 1
 
+    if included == 0:
+        return None
     if logger.isEnabledFor(logging.DEBUG):
         local_outputs = set[str]()
         all_deps = set[str]()
@@ -1135,10 +1127,7 @@ def _discover_all_pipelines(
             logger.debug(
                 f"--all: dependency path(s) not produced by any discovered pipeline: {sample}{suffix}"
             )
-
-    logger.debug(
-        f"Discovered {len(pipelines)} pipelines with {len(combined.list_stages())} total stages"
-    )
+    logger.debug(f"Discovered {included} pipelines with {len(combined.list_stages())} total stages")
     return combined
 
 
@@ -1204,6 +1193,34 @@ def glob_all_pipelines(project_root: pathlib.Path) -> list[pathlib.Path]:
         results.append(by_dir[directory][0])
 
     return results
+
+
+def _skip_failed_pipeline(
+    path: pathlib.Path,
+    error: Exception,
+    *,
+    strict: bool,
+    on_load_failure: Callable[[], None] | None,
+) -> None:
+    """Refuse the pipeline file that failed to load or include under strict discovery; else warn
+    that ``--all`` skips it and call ``on_load_failure``."""
+    if strict:
+        raise DiscoveryError(
+            display.compose(
+                "Failed to load pipeline from {path}: {error}",
+                path=path,
+                error=display.text_of(error),
+            )
+        ) from error
+    logger.warning(
+        display.compose(
+            "--all: failed to load pipeline from {path}, skipping ({error})",
+            path=path,
+            error=display.text_of(error),
+        )
+    )
+    if on_load_failure is not None:
+        on_load_failure()
 
 
 def _log_skipped_module(strict: bool, message: str) -> None:

@@ -191,13 +191,13 @@ def plan_instances(
         if unknown:
             return _unknown_keys_reason(name, unknown, wanted)
         keys = [(key, file_key) for key, file_key in keys if key in wanted]
-    planned = {
-        info["name"]: info
-        for info in (registry.instantiate(template, key, file_key) for key, file_key in keys)
-    }
     project_root = project.get_project_root()
     refusal: exceptions.PivotError | None
     try:
+        planned = {
+            info["name"]: info
+            for info in (registry.instantiate(template, key, file_key) for key, file_key in keys)
+        }
         refusal = (
             ownership.tracked_output_refusal(
                 checks.missing_tracked,

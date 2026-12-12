@@ -37,6 +37,10 @@ Rules for `pipeline.py`:
 - Errors in the block (unsupported argument types, wrong arity) are collected
   and reported together when the block exits.
 
+A stage whose type annotations, or whose output `TypedDict`, nest too deep for Python's stack is
+refused with an error naming the stage. A mapped stage whose parameters nest too deep is left
+unexpanded, with a reason naming it in `pivot status` and `pivot list`, and `pivot repro` fails.
+
 `Pipeline(name, root=None)` takes the pipeline name. A pipeline keeps its lock files and state in
 the project's configured state directory and its outputs in the project's `data/`, so `root` may
 only be the project root (the top-most directory that contains `.pivot/`) or omitted; discovery
@@ -163,6 +167,10 @@ values and default values) called with the same inputs and input formats, output
 and output formats, params, resources, variant and fingerprint settings; the
 error names the first difference and the source files. A pipeline cannot include
 itself.
+
+Included stage or template metadata nested too deep for Python's stack is refused with an error
+naming both pipelines and the stage or template, and `include()` rolls back. Non-strict `--all`
+discovery skips the failing pipeline and keeps its valid siblings.
 
 A pipeline resolves `core.state_dir` when it loads, and its stages and caches
 use that directory. That includes the fallback to `.pivot` when the value, or

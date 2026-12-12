@@ -88,6 +88,12 @@ the value and the reason. Every problem is listed in one error, and no stage
 runs. A key for a pipeline that this run does not load (running one pipeline of
 several) is skipped.
 
+Parameter values in code or in `params.yaml`, the `params.yaml` file itself, and parameter
+annotations that nest too deep for Python's stack or past Pydantic's serialization depth limit
+are refused with an error naming the stage, the parameter or the file. The error never shows a
+secret's value. A parameter recorded in a stage's lock file that is nested too deep to compare
+marks the stage as changed.
+
 ## Change Detection
 
 Pivot serializes the effective parameters (code values plus `params.yaml`

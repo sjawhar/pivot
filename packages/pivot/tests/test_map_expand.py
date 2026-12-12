@@ -6,12 +6,36 @@ outputs are its own, and it joins the registry under the same name and output-pa
 every other stage. Expansions last until ``reset_expansions``, so no expansion is saved.
 """
 
-import pathlib
-from typing import Annotated, TypedDict
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
 
-from pivot import compose, exceptions, loaders, registry, stage_def, types
+from conftest import isolated_pivot_dir
+from pivot import (
+    cli,
+    compose,
+    discovery,
+    exceptions,
+    expansion,
+    loaders,
+    registry,
+    stage_def,
+    types,
+)
+from pivot.storage import lock as lock_mod
+from pivot.storage import ownership, store
+from tests import deep_input_support, helpers
+from tests import recursion_gc_support as recursion_support
+
+if TYPE_CHECKING:
+    import pathlib
+
+    import click.testing
 
 
 @compose.stage
@@ -224,3 +248,206 @@ def test_each_instance_owns_a_copy_of_the_templates_params(tmp_path: pathlib.Pat
     assert first == declared, "an instance's params equal the template's"
     assert first is not declared, "no instance shares the template's params object"
     assert first is not second, "no two instances share one params object"
+
+
+class _HelperDeepMapParams(stage_def.StageParams):
+    data: Any = None
+
+
+@compose.stage
+def _helper_cut_deep_params(entry: dict[str, int], params: _HelperDeepMapParams) -> dict[str, int]:
+    return {"value": entry["value"] + (1 if params.data is not None else 0)}
+
+
+_MAPPED_DEEP_PIPELINE = """\
+from typing import Annotated, Any
+
+from pivot import Pipeline, StageParams, directory, stage
+from pivot.decorators import no_fingerprint
+
+
+class DeepParams(StageParams):
+    data: Any = None
+
+
+@no_fingerprint()
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a", "b.txt": "b"}
+
+
+@no_fingerprint()
+@stage
+def cut(entry: str, params: DeepParams) -> str:
+    return entry
+
+
+value: Any = 1
+for _ in range(DEPTH):
+    value = [value]
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan()), params=DeepParams(data=value))
+"""
+
+
+def _helper_project_files(root: pathlib.Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+        and not {".git", "__pycache__", "cache", "state.lmdb"} & set(path.relative_to(root).parts)
+    }
+
+
+def _helper_git_status(root: pathlib.Path) -> bytes:
+    return subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def _helper_seed_current_plan(cwd: pathlib.Path) -> None:
+    """Make p/plan current in-process with real output files, cache objects, listing and lock."""
+    loaded = discovery.discover_pipeline(project_root=cwd)
+    assert loaded is not None
+    manifest = loaded.ensure_fingerprint("p/plan")
+    info = loaded.get_stage("p/plan")
+    out_ref = info["outs"][0]
+    out_dir = cwd / "data" / "p" / "plan"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "a.txt").write_text("a")
+    (out_dir / "b.txt").write_text("b")
+    cache_dir = cwd / ".pivot" / "cache" / "files"
+    workspace = store.WorkspaceStore(
+        project_root=cwd, pipeline_name="p", input_bindings={}, cache_dir=cache_dir
+    )
+    out_hash = helpers.commit_output(workspace, out_ref, out_dir)
+    stage_lock = lock_mod.StageLock("p/plan", cwd / ".pivot" / "stages")
+    stage_lock.write(
+        types.LockData(
+            code_manifest=manifest,
+            params={},
+            dep_hashes={},
+            output_hashes={out_ref.identity: out_hash},
+        ),
+        outs=info["outs"],
+        cache_dir=cache_dir,
+    )
+    subprocess.run(["git", "init", "-q"], cwd=cwd, check=True, capture_output=True)
+    (cwd / ".gitignore").write_text("__pycache__/\n.pivot/cache/\n.pivot/state.lmdb/\n")
+    subprocess.run(["git", "add", "."], cwd=cwd, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_mapped_stage_deep_params_refuses_expansion_by_name(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    expected = (
+        "cannot expand over the files of 'p/plan': "
+        + "Mapped stage 'p/cut' parameters are nested too deep to copy"
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_MAPPED_DEEP_PIPELINE.replace("DEPTH", "488"))
+        _helper_seed_current_plan(cwd)
+        before = _helper_project_files(cwd)
+        git_before = _helper_git_status(cwd)
+
+        loaded = discovery.discover_pipeline(project_root=cwd)
+        assert loaded is not None
+        template = loaded.get_template("p/cut")
+        checks = expansion.InstanceChecks(
+            wanted={},
+            missing_tracked=ownership.MissingTracked(paths=[], checkout_attempted=False),
+            allow_uncached_incremental=False,
+            force=False,
+        )
+        planned = expansion.plan_instances(template, [("a", "a.txt"), ("b", "b.txt")], checks)
+        assert planned == expected
+        assert loaded.list_stages() == ["p/plan"]
+
+        listed = runner.invoke(cli.cli, ["--quiet", "list", "--json"])
+        assert listed.exit_code == 0, listed.output
+        deep_input_support.assert_no_generic_report(listed.output)
+        list_payload = json.loads(listed.stdout)
+        assert [stage["name"] for stage in list_payload["stages"]] == ["p/plan"]
+        assert [tpl["name"] for tpl in list_payload["templates"]] == ["p/cut"]
+        assert list_payload["templates"][0]["reason"] == expected
+        assert listed.stderr == ""
+
+        st = runner.invoke(cli.cli, ["status"])
+        assert st.exit_code == 0, st.output
+        deep_input_support.assert_no_generic_report(st.output)
+        assert expected in st.output, st.output
+        assert "p/cut@a" not in st.output
+
+        dry = runner.invoke(cli.cli, ["repro", "--dry-run"])
+        assert dry.exit_code == 0, dry.output
+        deep_input_support.assert_no_generic_report(dry.output)
+        assert expected in dry.output, dry.output
+        assert "p/cut@a" not in dry.output
+
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_status(cwd) == git_before
+
+
+def test_mapped_stage_deep_params_repro_refuses_expansion_by_name(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    expected = (
+        "cannot expand over the files of 'p/plan': "
+        + "Mapped stage 'p/cut' parameters are nested too deep to copy"
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_MAPPED_DEEP_PIPELINE.replace("DEPTH", "488"))
+        _helper_seed_current_plan(cwd)
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "repro"])
+        assert result.exit_code == 1, result.output
+        deep_input_support.assert_no_generic_report(result.output)
+        assert expected in result.output, result.output
+        assert "p/cut@a" not in result.output
+        assert _helper_project_files(cwd) == before
+
+
+def test_mapped_stage_preserves_cyclic_deepcopy_memo(tmp_path: pathlib.Path) -> None:
+    cycle = list[Any]()
+    cycle.append(cycle)
+    with compose.Pipeline("p", root=tmp_path) as pipeline:
+        plan = _helper_plan(_plan_input(pipeline))
+        _helper_cut_deep_params(pipeline.map(plan), params=_HelperDeepMapParams(data=cycle))
+    pipeline.expand_template("p/_helper_cut_deep_params", _PAIRS)
+    first = pipeline.get_stage("p/_helper_cut_deep_params@a")["params"]
+    assert isinstance(first, _HelperDeepMapParams)
+    assert first.data is not cycle
+    assert first.data[0] is first.data
+
+
+def test_mapped_stage_stack_safe_params_keeps_expansion(tmp_path: pathlib.Path) -> None:
+    depth = (sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40) // 2 - 10
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    with compose.Pipeline("p", root=tmp_path) as pipeline:
+        plan = _helper_plan(_plan_input(pipeline))
+        _helper_cut_deep_params(pipeline.map(plan), params=_HelperDeepMapParams(data=value))
+    assert pipeline.expand_template("p/_helper_cut_deep_params", _PAIRS) == [
+        "p/_helper_cut_deep_params@a",
+        "p/_helper_cut_deep_params@b",
+    ]

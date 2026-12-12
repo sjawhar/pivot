@@ -42,7 +42,8 @@ from pivot.executor.worker import _reconstruct_list_kwargs
 from pivot.registry import RegistryStageInfo, _compute_fingerprint
 from pivot.storage import cache, listing, lock
 from pivot.storage import store as store_mod
-from tests import helpers
+from tests import deep_input_support, helpers
+from tests import recursion_gc_support as recursion_support
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -2427,3 +2428,177 @@ def test_lossy_keyed_outputs_warn_naming_each_output(
     assert "timedelta64" in warnings[0]
     assert "Stage 'lossy/_helper_lossy_keyed_outputs' wrote output 'frame'" in warnings[1]
     assert "column 'cell'" in warnings[1]
+
+
+def _helper_deep_compose_source(kind: str, depth: int) -> str:
+    prelude = (
+        "from __future__ import annotations\n"
+        "from typing import Any, Annotated, TypedDict\n"
+        "from pivot import Pipeline, StageParams, stage, directory\n"
+        "from pivot import loaders\n"
+        "class P(StageParams):\n    data: Any = None\n"
+    )
+    if kind == "parameter":
+        return prelude + (
+            "Hint = P\n"
+            "@stage\ndef s(params: Hint) -> str:\n    return 'x'\n"
+            "with Pipeline('p') as pipeline:\n    s(params=P())\n"
+            f"    for _ in range({depth}):\n        Hint = list[Hint]\n"
+        )
+    if kind in {"return", "typeddict"}:
+        nested = "list[Hint]" if kind == "return" else "TypedDict(f'T{i}', {'x': Hint})"
+        return prelude + (
+            "Hint = str\n"
+            f"for i in range({depth}):\n    Hint = {nested}\n"
+            "@stage\ndef s() -> Hint:\n    return 'x'\n"
+            "with Pipeline('p') as pipeline:\n    s()\n"
+        )
+    mapped = "pipeline.map(plan())" if kind == "template" else ""
+    entry = "entry: str, " if kind == "template" else ""
+    return prelude + (
+        "@stage\ndef plan() -> Annotated[dict[str, str], directory, loaders.Text()]:\n"
+        "    return {'a.txt': 'a'}\n"
+        f"@stage\ndef s({entry}params: P) -> str:\n    return 'x'\n"
+        "value = 1\n"
+        f"for _ in range({depth}):\n    value = [value]\n"
+        "with Pipeline('child') as pipeline:\n"
+        f"    s({mapped + ', ' if mapped else ''}params=P(data=value))\n"
+    )
+
+
+def test_deep_parameter_annotation_refuses_stage_by_name(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        helpers.project_module(
+            tmp_path, _helper_deep_compose_source("parameter", 1100), "deep_param_compose"
+        )
+    assert str(caught.value) == "Stage 'p/s': type annotations are nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+
+
+def test_deep_return_annotation_refuses_stage_by_name(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        helpers.project_module(
+            tmp_path, _helper_deep_compose_source("return", 1100), "deep_return_compose"
+        )
+    assert str(caught.value) == "Stage 'p/s': type annotations are nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+
+
+def test_deep_typeddict_output_refuses_stage_by_name(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        helpers.project_module(
+            tmp_path, _helper_deep_compose_source("typeddict", 1100), "deep_td_compose"
+        )
+    assert str(caught.value) == "Stage 'p/s': output type annotation is nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+
+
+@pytest.mark.parametrize("kind", ["parameter", "return", "typeddict"])
+def test_compose_stack_safe_annotations_keep_outputs(
+    tmp_path: pathlib.Path,
+    kind: str,
+) -> None:
+    available = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40
+    depth = available if kind == "typeddict" else available // 2
+    module = helpers.project_module(
+        tmp_path, _helper_deep_compose_source(kind, depth), f"safe_compose_{kind}"
+    )
+    assert module.pipeline.list_stages() == ["p/s"]
+    assert len(module.pipeline.get_stage("p/s")["outs"]) == 1
+
+
+@pytest.mark.parametrize("constructing", [False, True], ids=["after-block", "in-block"])
+def test_include_deep_stage_params_refuses_naming_pipelines_and_stage(
+    tmp_path: pathlib.Path,
+    constructing: bool,
+) -> None:
+    child = helpers.project_module(
+        tmp_path, _helper_deep_compose_source("stage", 487), f"deep_inc_stage_{constructing}"
+    ).pipeline
+    parent = Pipeline("parent", root=tmp_path)
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        if constructing:
+            with parent:
+                parent.include(child)
+        else:
+            parent.include(child)
+    assert str(caught.value) == (
+        "Pipeline 'parent' cannot include stage 'child/s' from 'child': "
+        + "metadata is nested too deep"
+    )
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert parent.list_stages() == []
+    assert parent.list_templates() == []
+    assert parent.input_bindings == {}
+    assert parent.loaded_pipelines == frozenset({"parent"})
+
+
+@pytest.mark.parametrize("constructing", [False, True], ids=["after-block", "in-block"])
+def test_include_deep_template_params_refuses_naming_pipelines_and_template(
+    tmp_path: pathlib.Path,
+    constructing: bool,
+) -> None:
+    child = helpers.project_module(
+        tmp_path, _helper_deep_compose_source("template", 486), f"deep_inc_tpl_{constructing}"
+    ).pipeline
+    parent = Pipeline("parent", root=tmp_path)
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        if constructing:
+            with parent:
+                parent.include(child)
+        else:
+            parent.include(child)
+    assert str(caught.value) == (
+        "Pipeline 'parent' cannot include template 'child/s' from 'child': "
+        + "metadata is nested too deep"
+    )
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert parent.list_stages() == []
+    assert parent.list_templates() == []
+    assert parent.input_bindings == {}
+    assert parent.loaded_pipelines == frozenset({"parent"})
+
+
+@pytest.mark.parametrize("kind", ["stage", "template"])
+def test_include_stack_safe_metadata_keeps_independent_copy(
+    tmp_path: pathlib.Path,
+    kind: str,
+) -> None:
+    depth = (sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40) // 2 - 10
+    child = helpers.project_module(
+        tmp_path, _helper_deep_compose_source(kind, depth), f"safe_inc_{kind}"
+    ).pipeline
+    parent = Pipeline("parent", root=tmp_path)
+    parent.include(child)
+    original = (
+        child.get_template("child/s")["info"] if kind == "template" else child.get_stage("child/s")
+    )["params"]
+    copied = (
+        parent.get_template("child/s")["info"]
+        if kind == "template"
+        else parent.get_stage("child/s")
+    )["params"]
+    assert copied is not None
+    assert copied is not original
+    value = copied.data
+    for _ in range(depth):
+        value = value[0]
+    assert value == 1
+
+
+def test_include_preserves_cyclic_deepcopy_memo(tmp_path: pathlib.Path) -> None:
+    source = (
+        "from typing import Any\n"
+        "from pivot import Pipeline, StageParams, stage\n"
+        "class P(StageParams):\n    data: Any = None\n"
+        "@stage\ndef s(params: P) -> str:\n    return 'x'\n"
+        "cycle: list[Any] = []\n"
+        "cycle.append(cycle)\n"
+        "with Pipeline('child') as pipeline:\n    s(params=P(data=cycle))\n"
+    )
+    child = helpers.project_module(tmp_path, source, "cyclic_inc").pipeline
+    parent = Pipeline("parent", root=tmp_path)
+    parent.include(child)
+    copied = parent.get_stage("child/s")["params"]
+    assert copied is not None
+    assert copied.data[0] is copied.data

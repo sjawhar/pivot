@@ -32,6 +32,7 @@ from . import (
     display,
     exceptions,
     fingerprint,
+    gc_guard,
     parameters,
     path_policy,
     project,
@@ -312,7 +313,7 @@ def _stage_wiring(info: registry.RegistryStageInfo) -> list[tuple[str, object, s
         else (
             type(params).__module__,
             type(params).__qualname__,
-            json.dumps(parameters.encode_params(params), sort_keys=True),
+            json.dumps(parameters.encode_params(params, stage_name=info["name"]), sort_keys=True),
         )
     )
     return [
@@ -498,7 +499,7 @@ def _emit_stage_info(
         )
 
     params_arg_name: str | None = None
-    hints = get_type_hints(func, include_extras=True)
+    hints = _stage_type_hints(func, qualified_name)
     for name, hint in hints.items():
         if name == "return":
             continue
@@ -834,10 +835,12 @@ class Pipeline:
             if existing is not None:
                 _require_same_stage(stage_name, existing, incoming, self._root)
                 continue
-            stage_info = copy.deepcopy(incoming)
+            stage_info = _copy_included(incoming, self._name, "stage", stage_name, other.name)
             self._included_stages[stage_name] = stage_info
             if not self._constructing:
-                self._registry.add_existing(copy.deepcopy(stage_info))
+                self._registry.add_existing(
+                    _copy_included(stage_info, self._name, "stage", stage_name, other.name)
+                )
 
         known_templates = (
             self._included_templates
@@ -854,11 +857,14 @@ class Pipeline:
                     template_name, existing_template, incoming_template, self._root
                 )
                 continue
-            template = copy.deepcopy(incoming_template)
+            template = _copy_included(
+                incoming_template, self._name, "template", template_name, other.name
+            )
             self._included_templates[template_name] = template
             if not self._constructing:
-                self._registry.add_template(copy.deepcopy(template))
-
+                self._registry.add_template(
+                    _copy_included(template, self._name, "template", template_name, other.name)
+                )
         for name, path in other.input_bindings.items():
             if name in self._inputs:
                 existing_path = self._inputs[name].path
@@ -964,7 +970,10 @@ class Pipeline:
                     stage_name, new_registry.get(stage_name), stage_info, self._root
                 )
                 continue
-            new_registry.add_existing(copy.deepcopy(stage_info))
+            source = stage_name.rsplit("/", 1)[0]
+            new_registry.add_existing(
+                _copy_included(stage_info, self._name, "stage", stage_name, source)
+            )
             materialized_stages.add(stage_name)
         materialized_templates = set(new_registry.list_templates())
         for template_name, template in self._included_templates.items():
@@ -973,7 +982,10 @@ class Pipeline:
                     template_name, new_registry.get_template(template_name), template, self._root
                 )
                 continue
-            new_registry.add_template(copy.deepcopy(template))
+            source = template_name.rsplit("/", 1)[0]
+            new_registry.add_template(
+                _copy_included(template, self._name, "template", template_name, source)
+            )
 
         self._check_inputs_against_outputs(new_registry)
 
@@ -1722,19 +1734,48 @@ def _refuse_outputs_named_like_directory_files(specs: list[_OutputSpec], stage_n
                 )
 
 
+def _stage_type_hints(func: Callable[..., object], stage_name: str) -> dict[str, Any]:
+    """Resolve ``func``'s type hints, refusing annotations nested too deep."""
+    try:
+        with gc_guard.pause_gc():
+            return get_type_hints(func, include_extras=True)
+    except RecursionError:
+        raise exceptions.StageDefinitionError(
+            f"Stage '{stage_name}': type annotations are nested too deep"
+        ) from None
+
+
+def _copy_included[T](value: T, target: str, kind: str, name: str, source: str) -> T:
+    """Deep-copy included stage or template metadata, refusing structures nested too deep."""
+    try:
+        with gc_guard.pause_gc():
+            return copy.deepcopy(value)
+    except RecursionError:
+        raise exceptions.PipelineConfigError(
+            f"Pipeline '{target}' cannot include {kind} '{name}' from '{source}': "
+            + "metadata is nested too deep"
+        ) from None
+
+
 def _analyze_return_type(func: Callable[..., object], stage_name: str) -> list[_OutputSpec]:
     """Extract output specs from a function's return type annotation.
 
     ``stage_name`` is the qualified name (``pipeline/function``) messages give the stage.
     """
-    hints = get_type_hints(func, include_extras=True)
+    hints = _stage_type_hints(func, stage_name)
     return_hint = hints.get("return")
     if return_hint is None:
         msg = f"Stage function {func.__name__} must have a return type annotation"
         raise exceptions.StageDefinitionError(msg)
     if return_hint is type(None):
         return []
-    return _parse_output_type(return_hint, SINGLE_OUTPUT_KEY, stage_name)
+    try:
+        with gc_guard.pause_gc():
+            return _parse_output_type(return_hint, SINGLE_OUTPUT_KEY, stage_name)
+    except RecursionError:
+        raise exceptions.StageDefinitionError(
+            f"Stage '{stage_name}': output type annotation is nested too deep"
+        ) from None
 
 
 # --- @stage decorator ---
