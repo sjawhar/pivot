@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
 import threading
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -277,16 +278,25 @@ class _Settle(NamedTuple):
         return state.open_readonly(self.state_dir, create=False)
 
     def settle(self, on_lock_status: artifact_lock.StatusCallback | None) -> Settled:
-        with (
-            self._locked(artifact_lock.LockMode.READ, on_lock_status),
-            self._state_db() as state_db,
-        ):
-            decided = self._decide(state_db, read_remote=False)
-            if decided.decision.outcome in ("skip", "cannot_run"):
-                result = self._apply(decided, state_db)
-                assert result is not None, "a skip or a refusal always applies"
-                return self._settled(decided.decision, result)
-        state.save_file_hashes(self.state_dir, decided.file_hash_entries, create=False)
+        stage_lock = lock.StageLock(self.stage.name, lock.get_stages_dir(self.state_dir))
+        try:
+            os.lstat(stage_lock.path)
+            absent = False
+        except FileNotFoundError:
+            absent = True
+        except OSError:
+            absent = False
+        if not absent:
+            with (
+                self._locked(artifact_lock.LockMode.READ, on_lock_status),
+                self._state_db() as state_db,
+            ):
+                decided = self._decide(state_db, read_remote=False)
+                if decided.decision.outcome in ("skip", "cannot_run"):
+                    result = self._apply(decided, state_db)
+                    assert result is not None, "a skip or a refusal always applies"
+                    return self._settled(decided.decision, result)
+            state.save_file_hashes(self.state_dir, decided.file_hash_entries, create=False)
         held: artifact_lock.LockHandle | None = self._locked(
             artifact_lock.LockMode.WRITE, on_lock_status
         )
