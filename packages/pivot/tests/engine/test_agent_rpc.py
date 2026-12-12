@@ -20,7 +20,7 @@ import pytest
 
 from pivot import compose, config, executor, loaders
 from pivot.compose import Pipeline
-from pivot.engine import rpc_wire, sources
+from pivot.engine import rpc_wire, sources, stage_queries
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
@@ -927,9 +927,12 @@ def test_explain_of_an_expanded_template_names_the_instances_that_would_run(
         async with Engine(pipeline=pipeline) as eng:
             handler = AgentRpcHandler(engine=eng)
             before = await handler.handle_query("explain", {"stage": "p/_helper_cut"})
-            # An instance with no lock has no previous run
+            # An instance with no lock, and no run-cache row to restore it from, has no
+            # previous run
             (lock_file,) = (set_project_root / ".pivot").rglob("_helper_cut@b.lock")
             lock_file.unlink()
+            with state.StateDB(set_project_root / ".pivot") as db:
+                assert db.prune_run_cache(frozenset()) > 0
             after = await handler.handle_query("explain", {"stage": "p/_helper_cut"})
             return cast("StageExplanation", before), cast("StageExplanation", after)
 
@@ -1093,12 +1096,13 @@ def test_explain_gives_the_failure_of_the_mapped_stage_the_run_failed(
     ), chained
 
 
-def test_explain_reads_the_stages_before_a_run_start_removes_the_instances(
+def test_a_run_waits_for_an_rpc_explain_reading_the_stages(
     set_project_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run start removes every instance (`reset_expansions`) on the event loop, which can run
-    while an explanation waits for its worker thread. The explanation reads the stages before
-    it waits, so it explains the instance as the registry held it."""
+    """RPC `explain` reads the registry in a worker thread. A run start removes every instance
+    (`reset_expansions`) and an expansion adds them (`expand_template`): the run makes neither
+    change until the explain has read the stages, so it explains the instance as the registry
+    held it."""
     monkeypatch.chdir(set_project_root)
     (set_project_root / ".git").mkdir(exist_ok=True)
     (set_project_root / "data" / "raw").mkdir(parents=True)
@@ -1106,23 +1110,96 @@ def test_explain_reads_the_stages_before_a_run_start_removes_the_instances(
     executor.run(pipeline=_helper_mapped_pipeline(set_project_root))
     pipeline = _helper_mapped_pipeline(set_project_root)
     pipeline.expand_template("p/_helper_cut", [("a", "a.yaml"), ("b", "b.yaml")])
-    handler = _helper_mapped_handler(pipeline)
-    run_sync = anyio.to_thread.run_sync
+    reading = threading.Event()
+    # Set when the run comes to change the registry: at its wait for readers, or at the change
+    arrived = threading.Event()
+    release = threading.Event()
+    read = threading.Event()
+    # The stages the explain's walk read, and each registry change the run makes with whether
+    # the explain was still reading
+    walked = list[list[str]]()
+    changes = list[tuple[str, bool]]()
+    walk = stage_queries._walk_explanations
 
-    async def _after_a_run_start(func: Callable[[], object]) -> object:
-        pipeline.reset_expansions()
-        return await run_sync(func)
+    def _held_walk(walking: PipelineLike, stages: list[str]) -> list[StageExplanation]:
+        reading.set()
+        release.wait(timeout=30)
+        walked.append(walking.list_stages())
+        explanations = walk(walking, stages)
+        read.set()
+        return explanations
 
-    async def _explain() -> object:
-        with monkeypatch.context() as patched:
-            patched.setattr(anyio.to_thread, "run_sync", _after_a_run_start)
-            return await handler.handle_query("explain", {"stage": "p/_helper_cut@a"})
+    def _recorded(change: str, method: Callable[..., object]) -> Callable[..., object]:
+        def _record(*args: object) -> object:
+            changes.append((change, reading.is_set() and not read.is_set()))
+            arrived.set()
+            return method(*args)
 
-    explanation = cast("StageExplanation", anyio.run(_explain))
+        return _record
 
+    monkeypatch.setattr(stage_queries, "_walk_explanations", _held_walk)
+    monkeypatch.setattr(pipeline, "reset_expansions", _recorded("reset", pipeline.reset_expansions))
+    monkeypatch.setattr(pipeline, "expand_template", _recorded("expand", pipeline.expand_template))
+
+    async def _run() -> object:
+        async with Engine(pipeline=pipeline) as eng:
+            handler = AgentRpcHandler(engine=eng)
+            output_recv = eng._output_recv
+            output_send = eng._output_send
+            assert output_recv is not None
+            assert output_send is not None
+            wait_for_readers = eng._wait_for_registry_readers
+            answers = list[object]()
+
+            async def _arrive_then_wait_for_readers() -> None:
+                arrived.set()
+                await wait_for_readers()
+
+            async def _drain() -> None:
+                async for _ in output_recv:
+                    pass
+
+            async def _explain() -> None:
+                answers.append(await handler.handle_query("explain", {"stage": "p/_helper_cut@a"}))
+
+            async def _start_run() -> None:
+                await anyio.to_thread.run_sync(reading.wait)
+                await eng._orchestrate_execution(
+                    stages=None,
+                    force=False,
+                    single_stage=False,
+                    parallel=True,
+                    max_workers=1,
+                    resource_capacity={},
+                    no_commit=False,
+                    on_error=OnError.FAIL,
+                    cache_dir=None,
+                )
+
+            async def _release() -> None:
+                # Once the run arrives, it next yields waiting for the explain, or only after its
+                # change: the explain goes on with the run held, or with the registry changed
+                await anyio.to_thread.run_sync(arrived.wait)
+                release.set()
+
+            monkeypatch.setattr(eng, "_wait_for_registry_readers", _arrive_then_wait_for_readers)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_drain)
+                async with anyio.create_task_group() as work:
+                    work.start_soon(_explain)
+                    work.start_soon(_start_run)
+                    work.start_soon(_release)
+                await output_send.aclose()
+            return answers[0]
+
+    explanation = cast("StageExplanation", anyio.run(_run))
+
+    instances = ["p/_helper_cut@a", "p/_helper_cut@b"]
+    assert changes == [("reset", False), ("expand", False)], "no change while the explain read"
+    assert walked == [["p/_helper_plan", *instances]], "the walk read the expanded instances"
     assert explanation["stage_name"] == "p/_helper_cut@a"
     assert explanation["will_run"] is False, explanation
-    assert pipeline.list_stages() == ["p/_helper_plan"], "the run start removed the instances"
+    assert pipeline.instances_of("p/_helper_cut") == instances, "the run expanded afterwards"
 
 
 def test_a_run_waits_for_an_rpc_commit_reading_the_stages(

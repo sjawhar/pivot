@@ -394,7 +394,7 @@ def test_no_dependency_output_field_or_stage_name_marks_a_module_used(
     as a list's item, wired as the registry wires it, and one output or a field named each.
     Every word of every key is a user module the worker knows. Only the entries drawn to hash a
     module's code, the stage's own or a loader's, mark it as one the stage used
-    (`loaded_source._manifest_modules`)."""
+    (`loaded_source.manifest_modules`)."""
     stage = f"{kind}/{kind}"
     outputs = {f"{stage}:{field}" for field in _CODE_KINDS} if keyed else {stage}
     prefixes = [f"dep:{name}:" for name in _CODE_KINDS]
@@ -413,4 +413,4 @@ def test_no_dependency_output_field_or_stage_name_marks_a_module_used(
     known = {*_ENTRY_KINDS, "load", "save", "empty", "config", "data", "x", "Reads"}
     known.update(used)
 
-    assert loaded_source._manifest_modules(manifest, outputs, known) == used
+    assert loaded_source.manifest_modules(manifest, outputs, known) == used

@@ -1123,7 +1123,7 @@ def _helper_sent_submodules(
 ) -> tuple[types.ModuleType | str, ...] | None:
     """What the coordinator sends with stage `p/use` of the project at `root`
     (`WorkerStageInfo.sent_submodules`, None for nothing) in the engine run whose trial pickles
-    `pickle_trials` records."""
+    `pickle_trials` records, as it sends the stage to a worker (`add_sent_submodules`)."""
     info = executor_core.prepare_worker_info(
         pipeline.get_stage("p/use"),
         pipeline,
@@ -1140,8 +1140,8 @@ def _helper_sent_submodules(
             input_bindings=pipeline.input_bindings,
             checkout_modes=[],
         ),
-        pickle_trials=pickle_trials,
     )
+    executor_core.add_sent_submodules(info, pipeline.get_stage("p/use"), pickle_trials)
     return info.get("sent_submodules")
 
 

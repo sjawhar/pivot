@@ -104,7 +104,29 @@ pivot status --json --check-imports
 
 The JSON output includes a `stages` array with status (`cached`, `stale`, `not_expanded` for a mapped stage whose producer is not current, or `orphaned` for an instance of a mapped stage whose key left its producer's listing, which the next run that expands that mapped stage removes, or for an instance a stage keeps from when it was mapped, which the next run of that stage removes), a `tracked_files` array, and a `suggestions` list. With `--explain`, each stage entry includes `will_run`, `code_changes`, `param_changes`, `dep_changes`, and `upstream_stale` fields. Each `dep_changes` entry names its artifact as `"identity": {"producer": ..., "key": ...}`, with `key` null for an input or a single-output stage. A stale stage that need not run has a `recovery` field, with or without `--explain`: `pull_outputs` (its lock is current, and `pivot pull` restores its missing outputs), `pull_reads` (`pivot pull` fetches objects it read by hash that the cache lacks), or `upstream` (it is current on its own, and stale only because a stage upstream of it is). The field is present only when that action recovers every reason the stage is stale, its upstream stages included: a stage with a missing output beside a hand-edited metric, or downstream of a stage that must run, has none. `pull_outputs` does not check that a remote is configured; `pull_reads` does. A stale stage with no `recovery` must run. When a remote is configured, the `pivot pull` suggestion counts the `pull_outputs` and `pull_reads` stages.
 
-With `--remote-run-cache`, or with `remote.run_cache: true` and no `--no-remote-run-cache`, each `cached` stage entry also ends with a `source` field: `local` for a stage its lock or the local run cache resolves, `remote` for one the remote's run-cache row would restore, whose `reason` is `remote run cache` ([Sharing Run-Cache Rows](remote-storage.md#sharing-run-cache-rows)). A stale entry has no `source`, nor has any entry when neither turns the walk on.
+Every prediction considers eligible local run-cache rows, with or without
+`--remote-run-cache`. The option, or `remote.run_cache: true` without
+`--no-remote-run-cache`, adds the remote's rows. Only with that remote tier
+enabled does a resolved `cached` entry end in `source`: `local` for a matching
+lock or local row, `remote` for a remote row. A stale entry has no `source`.
+Disabling remote rows does not disable the local walk.
+
+Each decided status row also includes `outcome` and `run_key`, with or without
+`--explain`. `skip`, `restore` and `run_cache` are `cached`; `run`,
+`cannot_run` and `waits` are `stale`. `restore` repairs outputs under a matching
+lock; `run_cache` selects a previous run's row. The run key is 64 hex characters
+or null when inputs are unknown. A mapped stage waiting to expand keeps
+`status: "not_expanded"`, with `outcome: "waits"` and `run_key: null`.
+An orphaned row has neither decision field.
+
+`pivot repro --dry-run --json` and `pivot run --dry-run <targets> --json`
+return one document with a `stages` mapping, not an array or JSONL. Each
+decided entry has `would_run`, `reason`, `outcome` and `run_key`; optional
+`source` comes last, only when the remote tier is enabled. Execution emits
+`stage_complete` JSONL events with additive `outcome` and `run_key` after
+`reason` when a decision was made. Hook-refused, blocked, cancelled and
+expansion-failure events omit them. JSONL schema stays 4. See the
+[decision field reference](../cli/index.md#decision-fields-and-output-words).
 
 With `--check-imports`, an `imports` array holds one entry per imported artifact: `path`, `status` (`up_to_date`, `update_available` or `error`), `current_rev` and `latest_rev` (the first 8 characters of each commit, set for `update_available`), and `error` (the message, or the exception's type name when it has no message, set for `error`); a field that does not apply is null.
 

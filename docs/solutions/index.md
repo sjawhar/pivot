@@ -33,7 +33,7 @@ Documented learnings from bugs, design decisions, and implementation patterns. C
 | [Lambda Fingerprinting Is Non-Deterministic](2026-02-01-lambda-fingerprinting-non-deterministic.md) | 2026-02-01 | Lambdas cause fingerprint changes without code changes |
 | [Single Underscore Functions ARE Tracked](2026-02-01-single-underscore-functions-are-tracked.md) | 2026-02-01 | `_private` functions are included in fingerprints |
 | [Test Helpers Must Be Module-Level](2026-02-01-test-helpers-must-be-module-level.md) | 2026-02-01 | Fingerprinting requires module-level test helpers |
-| [Skip Detection Invariants](2026-02-08-skip-detection-invariants.md) | 2026-02-08 | Three-tier skip detection algorithm invariants |
+| [Skip Detection Invariants](2026-02-08-skip-detection-invariants.md) | 2026-02-08; corrected 2026-12-11 | One skip decision, lock/row order, artifact locks and file-hash write-back; generations removed |
 
 ## Execution & Workers (loky)
 
@@ -49,8 +49,8 @@ Documented learnings from bugs, design decisions, and implementation patterns. C
 | Document | Date | Summary |
 |----------|------|---------|
 | [Atomic Writes: Track FD Closure](2026-02-01-atomic-writes-track-fd-closure.md) | 2026-02-01 | File descriptor leak with mkstemp() atomic writes |
-| [LMDB: Extend StateDB with Prefixes](2026-02-01-lmdb-extend-with-prefixes.md) | 2026-02-01 | Consolidate state into LMDB with key prefixes |
-| [StateDB Key Strategies](2026-02-01-statedb-path-strategies.md) | 2026-02-01 | The absolute path for file hashes (the stat in the entry decides), an identity index for replicas, the artifact identity for generations |
+| [LMDB: Extend StateDB with Prefixes](2026-02-01-lmdb-extend-with-prefixes.md) | 2026-02-01; corrected 2026-12-11 | One LMDB environment with atomic cross-prefix updates; generation state removed |
+| [StateDB Key Strategies](2026-02-01-statedb-path-strategies.md) | 2026-02-01; corrected 2026-12-11 | Lexical file-hash paths, stat validation and an inode index for replicas; generation keys removed |
 | [Incremental outputs restore with COPY mode](2026-02-01-incremental-out-uses-copy-mode.md) | 2026-02-01 | COPY mode prevents cache corruption for incremental outputs |
 
 ## Architecture & Design

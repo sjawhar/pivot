@@ -70,7 +70,6 @@ class WorkerPool:
     _manager: SyncManager | None = None
     _output_queue: mp.Queue[OutputMessage] | None = None
     _shutdown_event: threading.Event | None = None
-    remote_unreachable_event: threading.Event | None = field(init=False, default=None)
     _accepting: bool = True
     _in_run: bool = False
     _max_workers: int = 0
@@ -91,7 +90,6 @@ class WorkerPool:
         max_workers: int,
         loader_modules: Collection[str],
         idle_timeout_s: float | None = None,
-        track_remote_unreachable: bool = False,
     ) -> None:
         """Start a run without shrinking workers warmed by earlier runs.
 
@@ -136,11 +134,6 @@ class WorkerPool:
         self._sources_token = loaded_source.token()
         self._idle_timeout_s = idle_timeout_s
         self._output_queue = typing.cast("mp.Queue[OutputMessage]", self._new_output_queue())
-        if track_remote_unreachable:
-            assert self._manager is not None
-            # EventProxy calls the queue's manager from each worker (inspect.getsource(EventProxy));
-            # a manager that cannot make it fails the run's start, as a failed Queue() does
-            self.remote_unreachable_event = self._manager.Event()
         self._shutdown_event = threading.Event()
         self._accepting = True
         self._in_run = True
@@ -338,7 +331,6 @@ class WorkerPool:
         self._stop_keepalives()
         self._output_queue = None
         self._shutdown_event = None
-        self.remote_unreachable_event = None
         self._in_run = False
 
     def shutdown(self) -> None:
@@ -354,7 +346,6 @@ class WorkerPool:
             self._manager = None
         self._output_queue = None
         self._shutdown_event = None
-        self.remote_unreachable_event = None
 
     def hard_cancel(self) -> None:
         """Stop workers mid-stage and signal the drain thread to stop.
@@ -391,7 +382,6 @@ class WorkerPool:
                 self._shutdown_event.set()
             self._output_queue = None
             self._shutdown_event = None
-            self.remote_unreachable_event = None
 
     @staticmethod
     def _stop_workers(executor: loky.ProcessPoolExecutor) -> None:

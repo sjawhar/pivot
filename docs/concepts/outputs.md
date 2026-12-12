@@ -520,8 +520,8 @@ key's chain only, and a new file runs the producer and the new chain only.
   adds the field to each current-format instance lock it expands, even when the
   instance skips, and a stage that is no longer an instance, such as a variant
   `p/cut@b` that skips on the lock instance `p/cut@b` left, clears it. The run
-  changes nothing else: no other field of the lock or the record, no generation,
-  no run-cache entry. A `--no-commit` run changes no lock, and no record of a
+  changes nothing else: no other field of the lock or the record, and no
+  run-cache entry. A `--no-commit` run changes no lock, and no record of a
   stage it skips. While a `core.state_dir` move leaves a lock in the project's
   other state directory, Pivot keeps the files that lock names. `pivot status`
   reports the old directory rather than counting those files as removed stages.

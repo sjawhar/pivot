@@ -533,13 +533,13 @@ _PULL_ROW_SETUP = (
 
 _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
     _layout(
-        "explain.get_stage_explanation",
+        "skip.decide",
         _VALIDATOR_SETUP
-        + "from pivot import explain, types\nfrom pivot.storage import store\n"
+        + "from pivot import explain, skip, types\nfrom pivot.storage import store\n"
         + "instance = Model.model_construct(x='old', y='old')\n"
         + "workspace = store.WorkspaceStore(pathlib.Path.cwd(), 'p', {})\n"
         + "record = types.LockData(code_manifest={}, params={}, dep_hashes={}, output_hashes={})\n",
-        "explain.get_stage_explanation('p/s', {}, {}, [], instance, parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), pathlib.Path('.pivot'), workspace, lock_data=record)['reason']",
+        "skip.decide(skip.DecisionStage(name='p/s', fingerprint={}, deps={}, outs=[], params_instance=instance, overrides=parameters.ParamsOverrides({'p/s': {'x': 'value', 'y': 'value'}}), incremental=False, unsafe_fingerprint=False, instance_of=None), record, explain.WorkspaceObserver(workspace, None, state_dir=pathlib.Path('.pivot'), project_root=pathlib.Path.cwd()), force=False).explanation['reason']",
         "Invalid params.yaml:\n" + _VALIDATION_LINES,
     ),
     _layout(

@@ -365,7 +365,7 @@ def _helper_rewrite_as_schema_2(lock_path: pathlib.Path) -> None:
             if name.startswith(f"{stage_name}:")
         ]
         db.apply_deferred_writes(
-            stage_name, [], types.DeferredWrites(run_cache_delete_input_hashes=filed)
+            stage_name, types.DeferredWrites(run_cache_delete_input_hashes=filed)
         )
 
 
@@ -1005,8 +1005,9 @@ def test_a_clone_whose_lock_was_put_back_reports_that_stage_and_fetches_its_list
 ) -> None:
     """A lock checked out from an older revision without its listing, in a clone whose cache
     holds only the current revision's objects. The listing is its stage's problem: `status` and
-    `repro --dry-run` report every stage, the consumer's reason naming the file, and a targeted
-    `fetch` and `checkout --force` get that revision's listing and files from the remote."""
+    `repro --dry-run` report every stage, the producer to run and its consumer waiting for it,
+    and a targeted `fetch` and `checkout --force` get that revision's listing and files from the
+    remote."""
     env, bucket = _helper_s3_env(moto_services["s3"])
     src = _helper_words_project(tmp_path / "src")
     _ok(_pivot(src, "config", "set", "remotes.origin", f"s3://{bucket}/cache"))
@@ -1032,7 +1033,10 @@ def test_a_clone_whose_lock_was_put_back_reports_that_stage_and_fetches_its_list
     assert explained.returncode == 0, explained.stdout + explained.stderr
     by_name = {stage["name"]: stage for stage in json.loads(explained.stdout)["stages"]}
     assert by_name["w/explode"]["will_run"] and by_name["w/first"]["will_run"], by_name
-    assert str(_PARTS_LISTING) in by_name["w/first"]["reason"], by_name["w/first"]
+    assert (by_name["w/first"]["outcome"], by_name["w/first"]["upstream_stale"]) == (
+        "waits",
+        ["w/explode"],
+    ), by_name["w/first"]
     assert "w/explode" in dry_run, dry_run
 
     _ok(_pivot(clone, "fetch", "w/explode", env=env))

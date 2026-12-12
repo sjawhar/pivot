@@ -333,6 +333,10 @@ def _validate_stages_required(stages_list: list[str] | None) -> list[str]:
     is_flag=True,
     help="Force re-run of stages, ignoring cache",
 )
+@click.option("--dry-run", "-n", is_flag=True, help="Show what would run without executing")
+@click.option(
+    "--explain", "-e", is_flag=True, help="Show detailed breakdown of why stages would run"
+)
 @click.option(
     "--tui",
     "tui_flag",
@@ -389,6 +393,8 @@ def run(
     ctx: click.Context,
     stages: tuple[str, ...],
     force: bool,
+    dry_run: bool,
+    explain: bool,
     tui_flag: bool,
     as_json: bool,
     show_output: bool,
@@ -429,8 +435,26 @@ def run(
     # Validate mutual exclusions
     _run_common.validate_display_mode(tui_flag, as_json)
     _run_common.validate_show_output(show_output, tui_flag, as_json, quiet)
-    tui_log = _run_common.validate_tui_log(tui_log, as_json, tui_flag)
+    tui_log = _run_common.validate_tui_log(tui_log, as_json, tui_flag, dry_run=dry_run)
     on_error = _run_common.resolve_on_error(fail_fast, keep_going)
+
+    if explain or dry_run:
+        from pivot import status as status_mod
+        from pivot.cli import status as status_cli
+
+        explanations = status_mod.get_pipeline_explanations(
+            stages_list,
+            single_stage=True,
+            all_stages=cli_helpers.get_all_stages(),
+            pipeline=cli_helpers.get_pipeline(),
+            force=force,
+            remote=None,
+        )
+        if explain:
+            status_cli.output_explain_text(explanations)
+        elif not quiet or as_json:
+            _run_common.output_dry_run(explanations, [], {}, as_json=as_json)
+        return
 
     plan = _run_common.planned_run(stages_list, force=force, single_stage=True)
     # A hook's plan for `run` names its targets (`planned_run`); an empty list runs nothing

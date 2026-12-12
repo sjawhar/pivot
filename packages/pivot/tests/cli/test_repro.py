@@ -27,13 +27,14 @@ import pandas as pd
 import pytest
 import rich.live
 import watchfiles
+import yaml
 
 from conftest import isolated_pivot_dir, send_rpc
 from pivot import cli, compose, executor, loaders, types
 from pivot.cli import _run_common
 from pivot.engine import agent_rpc, engine, sinks
 from pivot.engine import types as engine_types
-from pivot.storage import cache, track
+from pivot.storage import cache, lock, track
 from tests import helpers
 from tests.cli import probe_helpers
 from tests.integration import serve_test_support
@@ -689,6 +690,77 @@ def test_repro_explain_allow_missing_uses_pvt_hash(
     # Should NOT show error about missing deps
     assert "Missing deps" not in result.output, f"Got: {result.output}"
     assert result.exit_code == 0, f"Expected success, got: {result.output}"
+
+
+_GROW_PIPELINE = """\
+from typing import Annotated
+
+from pivot import Pipeline, incremental, stage
+
+
+@stage
+def grow(raw: str, previous: str) -> Annotated[str, incremental]:
+    return previous + raw
+
+
+with Pipeline("p") as pipeline:
+    grow(pipeline.input("in.txt"), pipeline.previous())
+"""
+"""`p/grow` appends its input to the output it wrote last: an incremental file output."""
+
+_REFUSED_GROW = "  - p/grow: "
+"""How a refusal starts the line that gives `p/grow`'s reason."""
+
+
+def _helper_as_an_older_pivot_wrote_it(lock_path: pathlib.Path) -> None:
+    """Rewrite a lock that records only files as an older pivot writes it: the same entries, at
+    the top level, under schema 2."""
+    document = yaml.safe_load(lock_path.read_text())
+    document.update(document.pop("records", {}))
+    document["schema_version"] = 2
+    lock_path.write_text(yaml.safe_dump(document, sort_keys=False))
+
+
+def _helper_refused_grow(result: click.testing.Result) -> tuple[int, list[str]]:
+    """A command's exit code and each reason its refusal gives for `p/grow`, once."""
+    lines = result.output.splitlines()
+    reasons = {line.removeprefix(_REFUSED_GROW) for line in lines if line.startswith(_REFUSED_GROW)}
+    return result.exit_code, sorted(reasons)
+
+
+def test_repro_dry_run_and_explain_refuse_a_restart_proof(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """An older pivot rewrote the lock of `p/grow`, an incremental stage, with this pivot's
+    restart proof still beside it. `pivot repro --dry-run` and `pivot repro --explain` refuse
+    before any stage, as `pivot repro` does, with the same reason, and nothing runs."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        (root / "pipeline.py").write_text(_GROW_PIPELINE)
+        raw = root / "data" / "raw" / "in.txt"
+        raw.parent.mkdir(parents=True)
+        raw.write_text("a")
+        first = runner.invoke(cli.cli, ["repro"])
+        assert first.exit_code == 0, first.output
+        _helper_as_an_older_pivot_wrote_it(root / ".pivot" / "stages" / "p" / "grow.lock")
+        raw.write_text("b")
+        output = root / "data" / "p" / "grow.txt"
+        before = output.read_text()
+
+        refused = {
+            " ".join(argv): _helper_refused_grow(runner.invoke(cli.cli, argv))
+            for argv in (["repro", "--dry-run"], ["repro", "--explain"], ["repro"])
+        }
+
+        reason = lock.restarted_reason(
+            lock.StageLock("p/grow", pathlib.Path(".pivot", "stages")),
+            [pathlib.Path(".pivot", "stages", "p", "grow.incremental")],
+        )
+        assert refused == {
+            "repro --dry-run": (1, [reason]),
+            "repro --explain": (1, [reason]),
+            "repro": (1, [reason]),
+        }
+        assert output.read_text() == before, "a refused command ran p/grow"
 
 
 # =============================================================================

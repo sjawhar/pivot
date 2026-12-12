@@ -730,56 +730,72 @@ The scheduler acquires every permit immediately before submitting a stage and re
 
 ## Stage Execution
 
-Each stage execution:
+The coordinator settles each ready stage before dispatching it to a worker
+(`executor.settle.settle_stage`). Settling uses `pivot.skip.decide`, the same
+function as predictions. Its six outcomes and tier order are described under
+[The skip decision](../concepts/caching.md#the-skip-decision).
 
-1. **Acquire Execution Lock** - Prevent concurrent execution of same stage
-2. **Read Lock Data** - Get previous fingerprint and hashes
-3. **Hash Dependencies** - Compute current dependency hashes
-4. **Check Skip Conditions** - Compare fingerprints, params, deps
-5. **Restore or Execute** - Either restore from cache or run function
-6. **Cache Outputs** - Store in content-addressable cache
-7. **Write Lock File** - Record new fingerprint and hashes
-8. **Release Lock**
+The settle computes the effective source fingerprint before taking artifact
+locks. It then holds those locks while reading the lock file, hashing inputs,
+deciding and applying a cached result.
 
-## Three-Tier Skip Detection
+1. Take READ artifact locks on dependencies and outputs, then read the stage's
+   lock and decide from the effective fingerprint, params and workspace inputs.
+2. Apply `skip` or `cannot_run` in the coordinator. A skip records membership
+   unless `--no-commit`; a refusal fails the stage and starts no worker.
+3. For `restore`, `run_cache` or `run`, release READ, take READ on dependencies
+   and WRITE on outputs, read the lock again and decide again. Another process
+   may have changed the stage while the locks were released.
+4. Restore lock outputs or a run-cache row in the coordinator. A row restore
+   rechecks the local row and restores inside a naming unit, writing its lock
+   there when committing. Hashing and downloads happen before the naming unit;
+   `--no-commit` records the restored result for a later commit instead.
+5. For `run`, keep the artifact-lock handle in the coordinator until the worker
+   completes. Send `artifact_locks_held` and the decision's reason and run key
+   with the worker info.
+6. The worker runs the function, caches outputs and writes its lock when
+   committing. It still reads the old lock for incremental restores and source
+   marks, and hashes inputs for the lock it writes, but decides no skip.
+   A direct worker caller that supplies no held-lock flag takes its own locks.
 
-Pivot uses a three-tier skip detection system to minimize unnecessary work:
+If an observed restore can no longer be applied, settling decides again under
+WRITE; two failed applications raise `CacheRestoreError`, not a fallback to a
+worker that makes another decision. The coordinator releases retained artifact
+locks on completion, failure, cancellation and run cleanup. A run that ends
+with a stage still running (its task group cancelled, as a serve stop or a TUI
+quit does) stops its workers first, so no worker writes after its locks go.
 
-```
-                Worker receives stage
-                       │
-                       ▼
-          ┌────────────────────────┐
-          │  Lookup dep hashes     │
-          │  (StateDB cache: O(1)  │
-          │   when metadata match) │
-          └────────────┬───────────┘
-                       │
-                       ▼
-          ┌────────────────────────┐
-Tier 1:   │  Check generation O(1) │──── Match? ──▶ SKIP
-          │  (StateDB lookup)      │
-          └────────────┬───────────┘
-                       │ No match
-                       ▼
-          ┌────────────────────────┐
-Tier 2:   │  Compare lock file     │──── Unchanged? ─▶ SKIP
-          │  (fingerprint+params+  │
-          │   dep_hashes)          │
-          └────────────┬───────────┘
-                       │ Changed
-                       ▼
-          ┌────────────────────────┐
-Tier 3:   │  Check run cache       │──── Hit? ─────▶ SKIP
-          │  (input_hash → outputs)│                (restore from cache)
-          └────────────┬───────────┘
-                       │ No hit
-                       ▼
-                ┌──────────────┐
-                │   EXECUTE    │
-                │  stage func  │
-                └──────────────┘
-```
+### Concurrent settle tasks
+
+`Engine._start_ready_stages` reserves resources and starts one settle task per
+ready stage in the run's task group. Each task calls the synchronous settle on
+a coordinator thread, so one stage waiting for an artifact lock or a remote
+download does not block an independent stage. Settling stages plus running
+futures stay within the configured worker count.
+
+Ready-stage passes are serialized. A settle failure fails its own stage through
+the normal result path, without cancelling sibling settles. Fail-fast still
+applies: settles already in flight finish, cached results can apply, and a
+result that would start a worker after scheduling stops releases its locks.
+The worker pool starts only when a decision needs execution, under a pool-start
+lock so concurrent settles start one pool.
+
+The run's main loop collects worker results, and each pass waits at most
+0.1 s. A stage's result is collected only once its settle task has ended, so
+its start is announced first, even when its worker has already returned. With
+such a result in flight, a coordinator thread waits on those futures and on a
+wake-up of that wait's own. A settle task resolves it on the event loop once
+it has announced a stage it dispatched and once it ends. The pass then reads
+the current futures, so a stage dispatched during the wait is collected
+without waiting for an older stage or for the timeout. With none in flight,
+the pass waits on the event loop for a settle task's notification.
+
+Once the pool takes a stage, the run records the call, the artifact locks it
+holds and its decision before it announces the stage. A cancellation or an
+error during that announcement leaves the locks with the call: an error ends
+the run, and the run's cleanup stops the workers before it lets the locks go.
+
+## Decision observations
 
 ### Dependency Hash Lookup
 
@@ -794,77 +810,50 @@ When all four match the current file's `stat()` result, the cached hash is retur
 
 The cached hash is of the file's bytes. A single file's executable bit (`stat.S_IXUSR`, the owner's execute bit) is part of its record too, and it is read from that same `stat()`, never from StateDB: a `chmod` changes none of the four fields, so the cached hash stays right while the record takes the new bit. The group and other bits are not read.
 
-A dependency is hashed only when it is a regular file or a directory, symlinks followed: `storage.cache.hash_file` decides from the file's `stat`, before the StateDB lookup, and never opens a FIFO, a socket or a device (the rule `storage.regular_file.open_regular_file` states). Such a dependency is unreadable, as a file this user cannot read is, and named with its kind: the stage fails with `unreadable deps: data (a FIFO, not a file)`, and, for a stage that ran before, its explanation says `Unreadable deps: data (a FIFO, not a file)` (one with no lock is explained as `No previous run` before any dependency is hashed). The hash reads a file through `storage.regular_file.open_regular_file`, as a copy into the cache does, so an entry swapped in after the `stat` is refused at once too.
+A dependency is hashed only when it is a regular file or directory, symlinks
+followed. `storage.cache.hash_file` checks its stat before reading StateDB and
+never opens a FIFO, socket or device. The decision reports such an input as
+`cannot_run` with `Unreadable deps: ...`, even without a previous lock.
+`storage.regular_file.open_regular_file` also rejects an entry swapped in
+between the stat and the read.
 
-### Tier 1: Generation Check (O(1))
+### Lock and run-cache observations
 
-The fastest check uses monotonic generation counters to detect changes without comparing hashes:
+`explain.WorkspaceObserver` supplies dependency hashes, restart refusals,
+read-object availability, output checks and row reads to `skip.decide`; it
+chooses no outcome itself. `skip.check_stage` is the lock comparison, called
+only by `decide`.
 
-- Each output has a **generation counter** in StateDB, keyed by its artifact identity and incremented every time the output is written
-- When a stage runs, it **records the generation** of each dependency at that moment
-- On next run: if `recorded_generation == current_generation` for all deps → nothing changed → skip
+Predictions always use `status.walk_run_cache`, in producer order, with one
+read-only StateDB per state directory. A local or remote row contributes its
+restored output hashes to consumers. A stage whose direct producer must run
+gets `waits` and no guessed run key. Single-stage predictions hash inputs
+outside the selected targets from workspace bytes; with no targets, the API
+decides each stage alone.
 
-A dependency on one file of a directory output follows its directory's counter, which moves whenever any of its files are written; when it moved, the file's own hash in Tier 2 decides. A single-file dependency's owner execute bit, read from the stat Tier 1 already takes, must also be the one the lock records, and a lock that records a single file with no bit (one written before Pivot recorded executable bits) is never skipped here: `skip.check_stage` gives its reason.
+Local rows are always considered when eligible. Only a key with no filed
+local row may read the remote; a filed but unusable local row leaves the stage
+to run. `--remote-run-cache` or `remote.run_cache: true` enables remote row
+reads for one-shot `repro` and its predictions. `pivot run` never reads them.
+Predictions use `remote.run_cache.lookup_row` without downloading objects into
+the cache. Execution uses `fetch_row` and verifies downloaded objects before
+the coordinator restores them.
 
-**Example:** Stage `train` depends on `demo/preprocess`'s output.
+A settle reads the remote's row only in its decisions under WRITE: a row only
+turns `run` into `run_cache`, and both go on to WRITE, so the decision under
+READ downloads nothing. It remembers each remote read by run key across those
+decisions.
+A remote-unreachable result sets the run's thread event; later settles that
+see it make no row request. Reads already past the check may still finish
+their retries. The coordinator names the first unreachable report once.
+Workers neither read remote rows nor send remote-unreachable messages.
 
-1. `preprocess` runs and writes its output → generation becomes 5
-2. `train` runs, records `dep_generations: {"demo/preprocess": 5}`
-3. Next run: the generation is still 5 → generations match → skip `train`
-4. `preprocess` runs again → generation becomes 6
-5. Next run: `train` recorded 5, current is 6 → mismatch → fall through to Tier 2
+Force, unsafe fingerprints, incremental stages, outputs the run cache does
+not restore and source-trust rerun marks bypass rows. `--watch`, `--serve` and
+`--tui` accept neither `--remote-run-cache` nor `--push`, including with
+`--dry-run` or `--explain`. RPC `explain` independently uses the configured
+remote to predict a one-shot `repro`, not the session's remote-free runs.
 
-This provides instant O(1) skip detection when nothing has changed.
-
-**File metadata verification:** In addition to generation comparison, Tier 1 optionally verifies that cached file hashes still match the current file metadata (mtime_ns, size, device, inode). This catches external modifications that generation tracking alone wouldn't detect—for example, if an external tool modified a dependency file without going through Pivot.
-
-### Tier 2: Lock File Comparison
-
-If generations don't match, perform a full comparison:
-
-- Code fingerprint (AST hash of function + dependencies)
-- Parameters (Pydantic model values)
-- Dependency hashes (content hashes of all input files, each single file's with its executable bit)
-
-If all match the lock file → skip.
-
-### Tier 3: Run Cache Lookup
-
-If the current inputs differ from the lock file but match a previous execution:
-
-- Compute `input_hash` from fingerprint + params + dep_hashes (each single file's with its executable bit), under a key format no Pivot before executable bits used (`run_history.compute_run_key`), so no entry an earlier Pivot filed is read
-- Look up in run cache: `input_hash → cached_outputs`
-- If found → restore outputs from cache, skip execution
-
-This enables skipping even when switching between branches or reverting changes.
-
-With a remote to read rows from (`pivot repro --remote-run-cache`, or `remote.run_cache: true`),
-the worker's tier 3 then reads the remote: when no lock matches and the local run cache has no
-row (a local row is never passed over for the remote's), it reads the stage's row on the remote
-at the full 64-hex run key and brings into the cache each object the row names, checked against
-its hash (`remote.run_cache.fetch_row`). A hit restores the outputs as a local row does and
-files the row in the local run cache with the run id `__remote__`. A miss other than no row is
-named on stderr by the coordinator (`StageResult.remote_miss`) and the stage runs.
-
-A row read finds the remote unreachable (`exceptions.RemoteUnreachableError`) if no connection
-could be made, an OS error such as a reset broke the connection before the answer began, or a
-read timed out after 60 seconds without progress. The
-[retry rules depend on the backend](../guides/remote-storage.md#when-a-row-restores-nothing).
-The worker sets a shared flag before it puts the finding on the output queue
-(`types.RemoteUnreachable`). A worker that checks the flag after it is set sends no row request,
-even if its stage was already dispatched. A read that already passed the check may still send
-its first request and wait for its retries. If the worker cannot read the flag, it tries the
-remote anyway. The coordinator logs the first report once (`Engine._name_unreachable_remote`),
-whether it comes from the queue or the fallback in `StageResult.remote_unreachable`.
-
-`--force`, a metric or incremental output, and unsafe fingerprinting take no row, local or
-remote. One function makes this decision, `executor.worker.take_run_cache_row`: which row a
-stage takes, whether it may take one, and what it restores. `pivot status`, `--explain` and
-`--dry-run` under `--remote-run-cache` call it too (`status.walk_run_cache`), so they report
-what the run does; they restore nothing and put nothing from the remote into the cache
-(`remote.run_cache.lookup_row` reads each directory listing the cache lacks from the remote
-into a temporary directory). `--watch`, `--serve` and `--tui` take neither `--remote-run-cache`
-nor `--push`, with `--dry-run` or `--explain` too.
 
 ## StateDB Architecture
 
@@ -875,11 +864,12 @@ StateDB is an LMDB-backed key-value store for all pipeline state. Its key prefix
 - Workers open StateDB in `readonly=True` mode (no write contention)
 - Workers collect `DeferredWrites` and return them to the coordinator
 - Coordinator applies all writes atomically in a single LMDB transaction
-- One exception: before a worker writes a `*.pvt` member into a directory output (a run or a run-cache restore), it adds that member to the stage's `nocommit:` record in its own write transaction, so a crash never leaves the stage's member unrecorded. Only a stage that writes such a member pays this write
-
-### Generation tracking
-
-Generation counters enable the O(1) skip check. If a stage recorded dependencies at generations `[5, 3, 7]` and current generations are still `[5, 3, 7]`, skip without further comparison. If any generation differs, fall back to full hash comparison.
+- Before a worker writes a `*.pvt` member into a directory output, it adds that
+  member to the stage's `nocommit:` record in its own transaction, so a crash
+  never leaves the member unrecorded. Coordinator restores use the same
+  ownership rule.
+- StateDB contains no output or dependency generation state. Stat-validated
+  file hashes remain the fast path for unchanged files.
 
 ## Concurrency Safety
 
@@ -895,13 +885,13 @@ Each artifact has a lock file under the stage state directory's `locks/`, taken 
 
 | Who | Deps | Outs | Held |
 |-----|------|------|------|
-| A worker running a stage | READ | WRITE | for the whole run, through the lock file write |
-| The coordinator deciding whether a cached stage skips | READ | READ | for the check |
-| The coordinator restoring a cached stage's outputs from the cache | READ | WRITE | for the check and the restore |
+| Coordinator settling a stage that will run | READ | WRITE | retained through worker completion and its lock write |
+| Coordinator checking a possible skip | READ | READ | for the decision |
+| Coordinator restoring lock outputs or a row | READ | WRITE | for the recheck and restore |
 
 A stage lock is read only after its artifact locks are held, so a waiting process evaluates the state committed by the writer ahead of it.
 
-A cached stage's skip check takes READ on its outputs, so it does not wait for the runs reading them as deps: a widely read output is held READ by every running consumer, and WRITE would wait until none is running. When the check finds an output that differs from the lock but is in the cache, it releases its locks, takes WRITE on the outputs, and decides again from the start, since another process may have restored or rebuilt them in between. Locks are never upgraded in place: two processes each holding READ and waiting for WRITE would wait on each other.
+A possible skip takes READ on its outputs, so it does not wait for the runs reading them as deps: a widely read output is held READ by every running consumer, and WRITE would wait until none is running. When the first decision is `restore`, `run_cache` or `run`, the settle releases its locks, takes WRITE on the outputs, and decides again from the start, since another process may have restored or rebuilt them in between. Locks are never upgraded in place: two processes each holding READ and waiting for WRITE would wait on each other.
 
 ## Multi-Process Safety
 
@@ -921,8 +911,11 @@ The coordinator-worker pattern ensures multi-process safety:
 1. **Worker processes** (readonly): Open StateDB in readonly mode, see consistent MVCC
    snapshots. Collect deferred writes locally instead of writing directly. The one direct
    write is the `nocommit:` record of a `*.pvt` member, made before the member is written.
-2. **Coordinator process** (read-write): Applies all deferred writes in a single atomic
-   transaction after worker completes via `apply_deferred_writes()`.
+2. **Coordinator settles** (readonly decisions): Open StateDB read-only to decide. A skip,
+   restore or refusal returns its deferred writes in the stage result; the hashes read before
+   a WRITE recheck or a worker dispatch are saved best-effort.
+3. **Coordinator process** (read-write): Applies the deferred writes of each worker or settle
+   result in a single atomic transaction via `apply_deferred_writes()`.
 
 This avoids write contention between workers while maintaining consistency.
 
@@ -1043,7 +1036,7 @@ Without this flag, a missing tracked file stops the run, except in leave-out mod
 
 **How it works:** the pre-flight restores each missing file from the hash that its `.pvt` records, and a directory from its listing. It never replaces a file that exists, and no stage runs during the restore. The cache must hold the objects (`pivot pull` fetches them from a remote). After the restore, the normal execution flow continues and may skip stages if nothing else changed. In leave-out mode, the run then excludes only the stages that read a file that the pre-flight could not restore.
 
-Under `repro --all --keep-going`, with neither `--watch` nor `--fail-fast`, `--dry-run` and `--explain` restore nothing. With `--checkout-missing`, a missing tracked file is restorable when the local cache holds every object that its restore needs, the user can read each of them as the restore reads them (the lookup, then an open for reading, which each checkout of an object makes; a symlink restore of a directory whose whole tree the cache holds opens none once it can stat the tree's files, and restores file by file, opening each object, when it cannot: `cache.linked_tree` with `stat_files`, else `cache.missing_linked_objects` with `readable` when copy is among the modes, or `cache.link_checkout_problem` without copy), and the restore can write it: the nearest existing directory above it is one that the user can write in and search (`state_dir.nearest_entry_problem`, which a state directory is checked with too). A symlink restore of a directory whose whole tree the cache holds makes the directory that holds the path before it reads the tree or looks up any member's object (`cache.restore_tree`), so where that directory cannot be made it fails whatever the cache holds, and the dry run checks that first. Where that directory exists and the user cannot write in it, the restore's link of the whole tree fails there, and the restore looks up each member's object before it restores file by file: a member that the cache lacks leaves the path absent, with no warning, as in the dry run (`executor.tracked_restore.check_tracked`), and otherwise the restore cannot stage the directory. Where the run's registration in the cache refuses this process's links (the cache's register is on a filesystem mounted read-only here, which the dry run reads from `os.statvfs`: `naming.register_refuses_links`), the restore copies every object, and the dry run opens each one as the copy does. With no copy among the checkout modes (`cache.refused_link_modes`), the restore refuses where it reaches a link, which stops the run, and the dry run refuses there alone: at the link of a file's object, or of a directory's whole tree that a symlink restore links as it is (`cache.linked_tree`), once the directory that holds the path exists or can be made; and at the link of the first file of a directory restored file by file, once the restore can stage the directory beside the path. Where the restore cannot make or stage that directory, it fails with a `Cannot restore` warning, and a directory whose listing holds no file links nothing, so the restore brings it back. Where the registration allows links and the checkout modes hold no copy, a restore that checks files out one by one (a file, or a directory that links no whole tree as it is) stats each object's owner execute bit and opens the object only as it links it, after that stat (`cache.link_checkout_problem`). An object that the walk's own lookup finds missing, though the availability pass found it, leaves the path absent without a warning and stops the walk before any later collision. It cannot link a file whose bit differs from the one its record holds, the `.pvt`'s or the listing entry's: it refuses with `CacheModeCollisionError` at the first such file, even where the user cannot read that object, and opens no later object. The dry run reads in the same order and raises the same error: for a file once the directory that holds it exists or can be made, and for a directory once the restore can stage it beside the path. A whole tree linked as it is gives each file the bit of the tree's own file and refuses nothing. `executor.tracked_restore.check_tracked` predicts the restore for each missing file that `executor.core.find_missing_tracked_files` finds, sharing with it only the lookup of what it links, so a directory whose listing is unavailable is not restorable, as in the run; a path whose objects or listing the user cannot read (an object, or a directory of the cache, at mode `0o000`) gets the warning that the run's restore gives for the error, and a path that the restore cannot write gets one warning naming the directory, where the run's warning names the error that its write meets. Limit: they write nothing, so they do not register the project in the cache. Where the run's registration fails on a writable filesystem (a cache register that this user cannot write), the run stops before any stage runs while they list the stages; whether a registration writes there, and fails, only the write tells. They count as present each path that such a restore creates: the file or directory, and each file and empty directory of the directory's listing, with every directory that holds one. A dependency the restore does not create still excludes its stage, and so does one the restore creates that is a directory holding a missing tracked file that the restore does not bring back, as in the run. The [`--checkout-missing` row](../cli/index.md) of the CLI reference says where the dry run's `would_run` then comes from the disk. For a mapped stage that they show as not yet expanded, `--dry-run` and `--explain` print a `Notice:` line on stderr only where the run may expand it (`cli/leave_out_dry_run.py` `_log_restore_limits`, with `status.restore_limits`). The mapped stage waits for its producer (`status.expand_current` gives the stages that are not current). Each stage that runs by its own explanation, the producer or a stage upstream of it, has a dependency that is, holds or lies inside a restorable path, by its path or its resolved path (`engine.graph.tracked_overlap`, which asks `storage.path_forms`), and whose hash the explanation does not take from a `.pvt` (`explain.find_tracked_hash`, with the explanation's own store and cache). The rule starts from the dependencies that `get_runnable_stages` found present (`engine.graph.RunnableStages.present`), resolves their symlinks and reads the listings of the restorable directories. Then it explains each of those stages again with `explain.get_stage_explanation`, which reads the stage's lock and hashes its other dependencies on disk, giving each such dependency the hash that the lock recorded (`assume_restored`), as if the restore brought back what the stage last read. The notice is printed when each of those explanations says that the stage would not run, and no stage of the producer and its upstream stages that is current by its own explanation has such a dependency: that stage is current for the disk without the restored path, and the run runs it. So the explanation, not a second rule, decides code, params, other inputs, outputs, `--force` and a stage with no lock. The restore can bring back other contents, so the notice says that the run may add the instances. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents or another executable bit, its `.pvt` was written before Pivot recorded executable bits and so restores without the bit a file the stage read as executable, or the stage never read the file (it was tracked after the stage's last run). It names the last of those stages in execution order (the producer itself when it is one of them), with its first such dependency.
+Under `repro --all --keep-going`, with neither `--watch` nor `--fail-fast`, `--dry-run` and `--explain` restore nothing. With `--checkout-missing`, a missing tracked file is restorable when the local cache holds every object that its restore needs, the user can read each of them as the restore reads them (the lookup, then an open for reading, which each checkout of an object makes; a symlink restore of a directory whose whole tree the cache holds opens none once it can stat the tree's files, and restores file by file, opening each object, when it cannot: `cache.linked_tree` with `stat_files`, else `cache.missing_linked_objects` with `readable` when copy is among the modes, or `cache.link_checkout_problem` without copy), and the restore can write it: the nearest existing directory above it is one that the user can write in and search (`state_dir.nearest_entry_problem`, which a state directory is checked with too). A symlink restore of a directory whose whole tree the cache holds makes the directory that holds the path before it reads the tree or looks up any member's object (`cache.restore_tree`), so where that directory cannot be made it fails whatever the cache holds, and the dry run checks that first. Where that directory exists and the user cannot write in it, the restore's link of the whole tree fails there, and the restore looks up each member's object before it restores file by file: a member that the cache lacks leaves the path absent, with no warning, as in the dry run (`executor.tracked_restore.check_tracked`), and otherwise the restore cannot stage the directory. Where the run's registration in the cache refuses this process's links (the cache's register is on a filesystem mounted read-only here, which the dry run reads from `os.statvfs`: `naming.register_refuses_links`), the restore copies every object, and the dry run opens each one as the copy does. With no copy among the checkout modes (`cache.refused_link_modes`), the restore refuses where it reaches a link, which stops the run, and the dry run refuses there alone: at the link of a file's object, or of a directory's whole tree that a symlink restore links as it is (`cache.linked_tree`), once the directory that holds the path exists or can be made; and at the link of the first file of a directory restored file by file, once the restore can stage the directory beside the path. Where the restore cannot make or stage that directory, it fails with a `Cannot restore` warning, and a directory whose listing holds no file links nothing, so the restore brings it back. Where the registration allows links and the checkout modes hold no copy, a restore that checks files out one by one (a file, or a directory that links no whole tree as it is) stats each object's owner execute bit and opens the object only as it links it, after that stat (`cache.link_checkout_problem`). An object that the walk's own lookup finds missing, though the availability pass found it, leaves the path absent without a warning and stops the walk before any later collision. It cannot link a file whose bit differs from the one its record holds, the `.pvt`'s or the listing entry's: it refuses with `CacheModeCollisionError` at the first such file, even where the user cannot read that object, and opens no later object. The dry run reads in the same order and raises the same error: for a file once the directory that holds it exists or can be made, and for a directory once the restore can stage it beside the path. A whole tree linked as it is gives each file the bit of the tree's own file and refuses nothing. `executor.tracked_restore.check_tracked` predicts the restore for each missing file that `executor.core.find_missing_tracked_files` finds, sharing with it only the lookup of what it links, so a directory whose listing is unavailable is not restorable, as in the run; a path whose objects or listing the user cannot read (an object, or a directory of the cache, at mode `0o000`) gets the warning that the run's restore gives for the error, and a path that the restore cannot write gets one warning naming the directory, where the run's warning names the error that its write meets. Limit: they write nothing, so they do not register the project in the cache. Where the run's registration fails on a writable filesystem (a cache register that this user cannot write), the run stops before any stage runs while they list the stages; whether a registration writes there, and fails, only the write tells. They count as present each path that such a restore creates: the file or directory, and each file and empty directory of the directory's listing, with every directory that holds one. A dependency the restore does not create still excludes its stage, and so does one the restore creates that is a directory holding a missing tracked file that the restore does not bring back, as in the run. The [`--checkout-missing` row](../cli/index.md) of the CLI reference says where the dry run's `would_run` then comes from the disk. For a mapped stage that they show as not yet expanded, `--dry-run` and `--explain` print a `Notice:` line on stderr only where the run may expand it (`cli/leave_out_dry_run.py` `_log_restore_limits`, with `status.restore_limits`). The mapped stage waits for its producer (`status.expand_current` gives the stages that are not current). Each stage that runs by its own explanation, the producer or a stage upstream of it, has a dependency that is, holds or lies inside a restorable path, by its path or its resolved path (`engine.graph.tracked_overlap`, which asks `storage.path_forms`), and whose hash the explanation does not take from a `.pvt` (`explain.find_tracked_hash`, with the explanation's own store and cache). The rule starts from the dependencies that `get_runnable_stages` found present (`engine.graph.RunnableStages.present`), resolves their symlinks and reads the listings of the restorable directories. Then `status.restore_limits` walks those stages through `skip.decide` again, reading each stage's lock and hashing its other dependencies on disk, while giving each restored dependency the hash that the lock recorded (`assume_restored`), as if the restore brought back what the stage last read. The notice is printed when each of those explanations says that the stage would not run, and no stage of the producer and its upstream stages that is current by its own explanation has such a dependency: that stage is current for the disk without the restored path, and the run runs it. So the explanation, not a second rule, decides code, params, other inputs, outputs, `--force` and a stage with no lock. The restore can bring back other contents, so the notice says that the run may add the instances. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents or another executable bit, its `.pvt` was written before Pivot recorded executable bits and so restores without the bit a file the stage read as executable, or the stage never read the file (it was tracked after the stage's last run). It names the last of those stages in execution order (the producer itself when it is one of them), with its first such dependency.
 
 ## Deferred Commit Mode
 
@@ -1059,7 +1052,7 @@ pivot commit
 
 ### How It Works
 
-1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written, with one exception: a stage restored from the remote's run-cache row (`--remote-run-cache`) keeps that row in the local run cache, with the run id `__remote__`, as `pivot pull --remote-run-cache` files it. The row is a record the remote holds, not a result of this run, as the remote index entries for the objects the run's reads fetched are (`engine._deferred_writes_to_apply`); the restore still writes no lock and no generation, and the cache gains only the objects it fetched from the remote. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash, with a single file's executable bit in `dep_isexec`, and the effective params) and the hashes of the outputs it wrote, with a single file's executable bit in `output_isexec`; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
+1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies or run-cache entries are written, with one exception: a stage restored from the remote's run-cache row (`--remote-run-cache`) keeps that row in the local run cache, with the run id `__remote__`, as `pivot pull --remote-run-cache` files it. The row is a record the remote holds, not a result of this run, as the remote index entries for the objects the run's reads fetched are (`engine._deferred_writes_to_apply`); the restore still writes no lock, and the cache gains only the objects it fetched from the remote. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash, with a single file's executable bit in `dep_isexec`, and the effective params) and the hashes of the outputs it wrote, with a single file's executable bit in `output_isexec`; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
 2. `pivot commit [stage_names...]`: computes current workspace state (hashes deps and outputs), writes production lock files, saves outputs to cache, and updates StateDB. Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. It takes as the stage's own only the `*.pvt` files its lock lists, or that its `nocommit:` record lists and that are unchanged since; it refuses, naming it, any other `.pvt` in an output, which may be a user's sidecar. A refusal fails that stage alone; the other stages are still committed, and the CLI and the RPC `commit` both report the full result. A written lock removes the record. The code manifest it writes depends on the outputs:
    - The outputs on disk are the ones a `--no-commit` run wrote (its record): those outputs came from the inputs that run read, so when a dependency or a param differs from its record now, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock and no run-cache entry; run the stage again. The one exception is a stale record, one whose inputs or code are not the ones on disk now: a run that skips a stage from its lock writes no record and removes none, so when the lock already records these same outputs with the inputs of now (a param that changes no output, set and reverted), the stage commits with the lock's code manifest and `reads`, where those outputs came from, which retires the record; when the lock's static code is the record's, the record's rerun marks are kept too, since a mark only adds reruns. With the same inputs it writes the manifest that run recorded, also over a lock of other code (a refactor that kept the output). The run's code is the code the stage ran, which can differ from the code on disk now (a helper edited while the run continued), and a rerun mark the run set stays. An unmarked record files a run-cache entry under that manifest. A marked record stays non-reusable: it files no entry and deletes one at its static input hash.
    - A record that holds the run's code manifest and output hashes but not the inputs it read, or not its single files' executable bits (`dep_isexec`, `output_isexec`), as an older Pivot wrote it, while the outputs on disk are still those: `pivot commit` refuses the stage, since those outputs cannot be checked against the inputs of now; run the stage again. The stale-record exception above applies to it too.

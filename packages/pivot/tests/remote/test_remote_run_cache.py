@@ -2,8 +2,8 @@
 in-process rows of Table A (A1-A20, A22, A24, A26, A27, A29) and Table B (``run_cache.push_row``: B1,
 B2, B4-B8, B12, B24-B26, B28-B35, B37, B38).
 
-Most tests call the worker (``worker.execute_stage``) in this process, as an engine's worker
-process does, for a stage whose ``WorkerStageInfo.remote_run_cache`` names the remote. A clone
+Most tests settle a stage in this process, then run a worker only when its decision says run.
+The settle receives the run's remote explicitly. A clone
 runs the stage, and the test puts on the remote what a push of that run sends: each object the
 run's row names (``upload_file``), then the row's bytes at the stage's 64-hex run key
 (``put_run_cache_entry``). Clone B, at another path and depth, holds the stage's input and no
@@ -13,8 +13,8 @@ there when it started. ``_record`` records every call a remote backend receives 
 the worker's included, so a test sees which rows were read and which objects were downloaded.
 
 A15 and A22 run `pivot repro` (``CliRunner``) on the chain project of
-``test_shared_run_cache``; a spy on ``WorkerPool.submit`` gives the remote each stage was sent to
-a worker with and the result its worker returned. A27 and A29 run `pivot repro` (``CliRunner``) on
+``test_shared_run_cache``; a spy on ``settle.settle_stage`` gives the remote each stage read and
+its decision. A27 and A29 run `pivot repro` (``CliRunner``) on
 projects of their own, and their remote's server records each request it receives, the worker
 processes' included.
 
@@ -59,9 +59,9 @@ from gcloud.aio import storage as gcloud_storage
 import pivot
 from pivot import cli, config, discovery, exceptions, loaders, run_history, skip, types
 from pivot.engine import engine as engine_mod
-from pivot.engine import sources, worker_pool
+from pivot.engine import sources
 from pivot.engine.types import EngineState
-from pivot.executor import worker
+from pivot.executor import settle, worker
 from pivot.remote import blobs, gcs, keys, protocol, run_cache, storage
 from pivot.storage import artifact_lock, cache, listing, lock, naming, state
 from tests import conftest, helpers, test_reads
@@ -87,7 +87,7 @@ _TWIN = "skip/twin"
 # The name every project here gives its remote
 _REMOTE = "origin"
 # What a stage restored from a remote row reports
-_REMOTE_HIT = (types.StageStatus.CACHED, "unchanged (remote run cache)")
+_REMOTE_HIT = (types.StageStatus.CACHED, "remote run cache")
 # What a stage reports when it runs with no lock
 _FIRST_RUN = (types.StageStatus.RAN, "No previous run")
 # The run id a row restored from the remote is filed with
@@ -480,13 +480,11 @@ def _info(
     clone: _Clone,
     stage: _Stage = _SHOUT,
     *,
-    remote: run_cache.RemoteRef | None = None,
     no_commit: bool = False,
     force: bool = False,
     unsafe_fingerprint: bool = False,
 ) -> worker.WorkerStageInfo:
-    """What the coordinator sends a worker to run ``stage`` in ``clone``, with ``remote`` as the
-    run's remote run cache (None: the option is off)."""
+    """The worker's execution inputs for ``stage`` in ``clone``."""
     info = helpers.worker_stage_info(
         stage.func,
         clone.root,
@@ -499,7 +497,6 @@ def _info(
     )
     if stage.incremental_inputs is not None:
         info["incremental_inputs"] = stage.incremental_inputs
-    info["remote_run_cache"] = remote
     return info
 
 
@@ -508,9 +505,11 @@ def _execute(
     info: worker.WorkerStageInfo,
     output_queue: mp.Queue[types.OutputMessage],
     stage_name: str = _STAGE,
-) -> types.StageResult:
-    """Run the stage in this process, as a worker process of ``clone``'s engine does."""
-    return worker.execute_stage(stage_name, info, clone.cache, output_queue)
+    *,
+    remote: run_cache.RemoteRef | None = None,
+) -> tuple[types.StageResult, settle.Settled]:
+    """Settle the stage and run it under its coordinator-held locks when required."""
+    return helpers.settle_and_execute(stage_name, info, clone.cache, output_queue, remote=remote)
 
 
 def _produce(
@@ -520,7 +519,7 @@ def _produce(
     stage_name: str = _STAGE,
 ) -> types.StageResult:
     """``_execute``, for a run in which the stage function must run."""
-    result = _execute(clone, info, output_queue, stage_name)
+    result, _ = _execute(clone, info, output_queue, stage_name)
     assert result["status"] == types.StageStatus.RAN, result["reason"]
     return result
 
@@ -544,12 +543,10 @@ def _filed(entry: run_history.RunCacheEntry) -> run_history.RunCacheEntry:
     return filed
 
 
-def _apply(clone: _Clone, info: worker.WorkerStageInfo, writes: types.DeferredWrites) -> None:
+def _apply(clone: _Clone, _info: worker.WorkerStageInfo, writes: types.DeferredWrites) -> None:
     """Apply a worker's deferred writes to ``clone``'s state, as the coordinator does."""
     with state.StateDB(clone.root / ".pivot") as db:
-        db.apply_deferred_writes(
-            _STAGE, [types.identity_key(out.identity) for out in info["outs"]], writes
-        )
+        db.apply_deferred_writes(_STAGE, writes)
 
 
 def _stage_lock(clone: _Clone, stage_name: str = _STAGE) -> lock.StageLock:
@@ -675,11 +672,11 @@ def _push(
     return _Pushed(key, entry, named)
 
 
-def _miss_detail(result: types.StageResult, url: str, run_key: str) -> str:
+def _miss_detail(result: settle.Settled, url: str, run_key: str) -> str:
     """The cause in the miss ``result`` names: its text is ``describe_miss``'s one line, naming
     the stage, the remote's URL and the row's key, then the cause, then that the stage runs."""
-    assert "remote_miss" in result, "the worker returns the miss"
-    missed = result["remote_miss"]
+    missed = result.remote_miss
+    assert missed is not None, "the coordinator returns the miss"
     head = f"Stage '{_STAGE}': remote run cache miss at {url}/ac/{_STAGE}/{run_key}.json: "
     assert missed.startswith(head), missed
     assert missed.endswith(_MISS_TAIL), missed
@@ -688,11 +685,13 @@ def _miss_detail(result: types.StageResult, url: str, run_key: str) -> str:
     return detail
 
 
-def _ran_after_a_miss(result: types.StageResult, clone: _Clone) -> None:
+def _ran_after_a_miss(result: types.StageResult, settled: settle.Settled, clone: _Clone) -> None:
     """Check that ``result`` is of a stage that ran in ``clone`` for the first time, with
     nothing restored before its function started, and that the remote was reached."""
-    assert (result["status"], result["reason"]) == _FIRST_RUN
-    assert "remote_unreachable" not in result
+    assert result["status"] == types.StageStatus.RAN
+    assert result["reason"] == settled.decision.reason
+    assert result["reason"].startswith("No previous run; remote run cache: "), result
+    assert settled.remote_unreachable is False
     assert _runs(clone) == [""], "the stage function ran once, with no output restored before it"
 
 
@@ -705,7 +704,7 @@ def _ran_after_a_miss(result: types.StageResult, clone: _Clone) -> None:
     ("stage", "reason"),
     [
         pytest.param(_SHOUT, "unchanged", id="lock"),
-        pytest.param(_FIXED, "unchanged (generation)", id="generation"),
+        pytest.param(_FIXED, "unchanged", id="no-deps"),
     ],
 )
 def test_a_matching_lock_reads_no_remote_row(
@@ -716,19 +715,17 @@ def test_a_matching_lock_reads_no_remote_row(
     stage: _Stage,
     reason: str,
 ) -> None:
-    """A1: the stage's lock matches, by the lock comparison (a stage with a dependency) or by
-    the generation tier (a stage with none), and the remote holds a row at the stage's key that
-    would restore it. The stage is restored as at v0.11.3 and the remote receives no call."""
+    """A1: matching locks, with and without dependencies, skip without reading the remote."""
     plain = _info(clone_b, stage)
     _push(remote, clone_b, plain, _produce(clone_b, plain, output_queue))
     calls = _record(mocker, remote)
 
-    again = _execute(clone_b, _info(clone_b, stage, remote=_ref(remote)), output_queue)
+    again, settled = _execute(clone_b, _info(clone_b, stage), output_queue, remote=_ref(remote))
 
     assert (again["status"], again["reason"]) == (types.StageStatus.CACHED, reason)
     assert calls == [], "a stage whose lock matches reads nothing from the remote"
-    assert "remote_miss" not in again
-    assert "remote_unreachable" not in again
+    assert settled.remote_miss is None
+    assert settled.remote_unreachable is False
     assert _runs(clone_b) == [""], "the stage function ran in the first run alone"
 
 
@@ -748,15 +745,15 @@ def test_a_matching_lock_whose_outputs_are_gone_reads_no_remote_row(
     _lose_objects(clone_b, pushed.objects)
     calls = _record(mocker, remote)
 
-    again = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    again, settled = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
     assert (again["status"], again["reason"]) == (
         types.StageStatus.RAN,
-        "outputs missing from cache",
+        "Outputs missing from cache",
     )
     assert calls == [], "a stage whose lock matches reads nothing from the remote"
-    assert "remote_miss" not in again
-    assert "remote_unreachable" not in again
+    assert settled.remote_miss is None
+    assert settled.remote_unreachable is False
     assert _runs(clone_b) == ["", ""], "the stage function ran again, with no output restored"
 
 
@@ -776,11 +773,11 @@ def test_a_local_row_reads_no_remote_row(
     _lose_lock_and_outputs(clone_b)
     calls = _record(mocker, remote)
 
-    again = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    again, _ = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
     assert (again["status"], again["reason"]) == (
         types.StageStatus.CACHED,
-        "unchanged (run cache)",
+        "local run cache",
     )
     assert calls == [], "a stage with a local row reads nothing from the remote"
     assert _output(clone_b).read_text() == "HELLO"
@@ -805,12 +802,12 @@ def test_a_local_row_whose_objects_are_gone_runs_and_reads_no_remote_row(
     _lose_objects(clone_b, pushed.objects)
     calls = _record(mocker, remote)
 
-    again = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    again, settled = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
     assert (again["status"], again["reason"]) == _FIRST_RUN
     assert calls == [], "a stage with a local row reads nothing from the remote"
-    assert "remote_miss" not in again
-    assert "remote_unreachable" not in again
+    assert settled.remote_miss is None
+    assert settled.remote_unreachable is False
     assert _runs(clone_b) == ["", ""], "the stage function ran again, with no output restored"
 
 
@@ -832,15 +829,15 @@ def test_no_remote_row_runs_the_stage(
     (clone_a.root / "raw.txt").write_text("another input")
     other = _info(clone_a)
     _push(remote, clone_a, other, _produce(clone_a, other, output_queue))
-    info = _info(clone_b, remote=_ref(remote))
+    info = _info(clone_b)
     key = _run_key(clone_b, info)
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, info, output_queue)
+    result, settled = _execute(clone_b, info, output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _FIRST_RUN
-    assert "remote_miss" not in result, "a key with no row is no warning"
-    assert "remote_unreachable" not in result
+    assert settled.remote_miss is None, "a key with no row is no warning"
+    assert settled.remote_unreachable is False
     assert _rows_read(calls) == [(_STAGE, key)]
     assert _downloaded(calls) == []
     assert result["input_hash"] == key[:16], "the local key is the run key's first 16 characters"
@@ -863,7 +860,7 @@ def test_a_remote_row_restores_the_stage_without_running_it(
     pushed = _push(remote, clone_a, plain, _produce(clone_a, plain, output_queue))
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    result, settled = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _REMOTE_HIT
     assert _runs(clone_b) == [], "the stage function never ran in clone B"
@@ -871,8 +868,8 @@ def test_a_remote_row_restores_the_stage_without_running_it(
     assert _lock(clone_b) == _lock(clone_a)
     assert _lock(clone_b) is not None
     assert result["input_hash"] == pushed.key[:16]
-    assert "remote_miss" not in result
-    assert "remote_unreachable" not in result
+    assert settled.remote_miss is None
+    assert settled.remote_unreachable is False
     assert _rows_read(calls) == [(_STAGE, pushed.key)]
     deferred = _deferred(result)
     assert "run_cache_input_hash" in deferred
@@ -904,11 +901,11 @@ def test_a_run_cache_restore_writes_its_lock_inside_its_naming_unit(
         _apply(clone_a, plain, _deferred(first))
         _lose_lock_and_outputs(clone_a)
         info = _info(clone_a)
-        expected = (types.StageStatus.CACHED, "unchanged (run cache)")
+        expected = (types.StageStatus.CACHED, "local run cache")
     else:
         restoring = clone_b
         _push(remote, clone_a, plain, first)
-        info = _info(clone_b, remote=_ref(remote))
+        info = _info(clone_b)
         expected = _REMOTE_HIT
     events = list[str]()
     unit = naming.naming_unit
@@ -930,7 +927,9 @@ def test_a_run_cache_restore_writes_its_lock_inside_its_naming_unit(
     monkeypatch.setattr(naming, "naming_unit", watched_unit)
     monkeypatch.setattr(lock.StageLock, "write", watched_write)
 
-    result = _execute(restoring, info, output_queue)
+    result, _ = _execute(
+        restoring, info, output_queue, remote=_ref(remote) if source == "remote" else None
+    )
 
     assert (result["status"], result["reason"]) == expected
     assert events == ["unit opened", "lock written", "unit closed"], (
@@ -960,7 +959,7 @@ def test_a_restore_downloads_only_the_objects_its_row_names(
     (lacking,) = set(pushed.objects) - {cached}
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, _info(clone_b, _BOTH, remote=_ref(remote)), output_queue)
+    result, _ = _execute(clone_b, _info(clone_b, _BOTH), output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _REMOTE_HIT
     assert _downloaded(calls) == [lacking]
@@ -989,7 +988,7 @@ def test_a_remote_row_restores_a_directory_output(
     assert len(pushed.objects) == 3, "the listing and two files"
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, _info(clone_b, _TREE, remote=_ref(remote)), output_queue)
+    result, _ = _execute(clone_b, _info(clone_b, _TREE), output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _REMOTE_HIT
     downloaded = _downloaded(calls)
@@ -1098,7 +1097,7 @@ def test_a_remote_row_brings_the_objects_its_run_read(
     assert len(pushed.objects) == 2, "the output and the object the run read"
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, _info(clone_b, _PINNED, remote=_ref(remote)), output_queue)
+    result, _ = _execute(clone_b, _info(clone_b, _PINNED), output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _REMOTE_HIT
     assert sorted(_downloaded(calls)) == pushed.objects
@@ -1127,7 +1126,7 @@ def test_a_remote_row_whose_objects_are_cached_downloads_nothing(
     _lose_lock_and_outputs(clone_b)
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    result, _ = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _REMOTE_HIT
     assert _rows_read(calls) == [(_STAGE, pushed.key)]
@@ -1155,11 +1154,11 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     cache holds the fetched object and no other."""
     plain = _info(clone_a)
     pushed = _push(remote, clone_a, plain, _produce(clone_a, plain, output_queue))
-    info = _info(clone_b, remote=_ref(remote), no_commit=True)
+    info = _info(clone_b, no_commit=True)
     (output_hash,) = pushed.objects
     raw_hash, _ = cache.hash_file(clone_b.root / "raw.txt")
 
-    result = _execute(clone_b, info, output_queue)
+    result, _ = _execute(clone_b, info, output_queue, remote=_ref(remote))
 
     assert (result["status"], result["reason"]) == _REMOTE_HIT
     assert _runs(clone_b) == [], "the stage function never ran in clone B"
@@ -1193,7 +1192,6 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     _apply(clone_b, info, writes)
     with state.StateDB(clone_b.root / ".pivot", readonly=True) as db:
         assert db.lookup_run_cache(_STAGE, pushed.key[:16]) == _filed(pushed.entry)
-        assert db.get_generation(_STAGE) is None, "a --no-commit run moves no generation"
         assert db.get_no_commit_record(_STAGE) == record
         assert db.remote_hashes_intersection(_REMOTE, {output_hash}) == {output_hash}
 
@@ -1220,14 +1218,14 @@ def test_two_stages_restoring_one_object_both_restore(
     twin_restores = list[tuple[types.StageResult, int]]()
 
     def restore_twin() -> None:
-        twin_info = _info(clone_b, twin, remote=_ref(remote))
-        restored = _execute(clone_b, twin_info, output_queue, _TWIN)
+        twin_info = _info(clone_b, twin)
+        restored, _ = _execute(clone_b, twin_info, output_queue, _TWIN, remote=_ref(remote))
         twin_restores.append((restored, published.stat().st_ino))
 
     calls = _record(mocker, remote)
     _before_first_download(mocker, remote, restore_twin)
 
-    result = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    result, _ = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
     ((twin_result, first_file),) = twin_restores
     assert (twin_result["status"], twin_result["reason"]) == _REMOTE_HIT
@@ -1247,7 +1245,7 @@ def test_a_remote_row_with_an_inline_directory_is_a_named_unreadable_miss(
     its files inline under ``manifest``, and the remote holds those files. No pivot files such a
     row at a key this one computes, so no restore reads it: looking it up and fetching it are an
     unreadable miss naming the directory, and the stage runs."""
-    info = _info(clone_b, _TREE, remote=_ref(remote))
+    info = _info(clone_b, _TREE)
     key = _run_key(clone_b, info)
     path = types.identity_key(_TREE.outs[0].identity)
     source = clone_b.root / "raw.txt"
@@ -1281,9 +1279,9 @@ def test_a_remote_row_with_an_inline_directory_is_a_named_unreadable_miss(
         miss,
         [],
     )
-    result = _execute(clone_b, info, output_queue)
-    _ran_after_a_miss(result, clone_b)
-    assert _miss_detail(result, remote.url, key) == detail
+    result, settled = _execute(clone_b, info, output_queue, remote=_ref(remote))
+    _ran_after_a_miss(result, settled, clone_b)
+    assert _miss_detail(settled, remote.url, key) == detail
 
 
 # =============================================================================
@@ -1335,10 +1333,10 @@ def _misses(
     key = _run_key(clone_a, plain)
     _put_row(remote, key, mangle(json.loads(run_history.serialize_to_bytes(entry))))
 
-    result = _execute(clone_b, _info(clone_b, remote=_ref(remote)), output_queue)
+    result, settled = _execute(clone_b, _info(clone_b), output_queue, remote=_ref(remote))
 
-    _ran_after_a_miss(result, clone_b)
-    detail = _miss_detail(result, remote.url, key)
+    _ran_after_a_miss(result, settled, clone_b)
+    detail = _miss_detail(settled, remote.url, key)
     for pattern in named:
         assert re.search(pattern, detail), (pattern, detail)
 
@@ -1449,10 +1447,10 @@ def test_a_row_whose_object_the_remote_lacks_is_a_named_miss(
     lacking, held = _objects(_row(produced), clone_a)
     pushed = _push(remote, clone_a, plain, produced, objects=[held])
 
-    result = _execute(clone_b, _info(clone_b, _BOTH, remote=_ref(remote)), output_queue)
+    result, settled = _execute(clone_b, _info(clone_b, _BOTH), output_queue, remote=_ref(remote))
 
-    _ran_after_a_miss(result, clone_b)
-    assert lacking in _miss_detail(result, remote.url, pushed.key)
+    _ran_after_a_miss(result, settled, clone_b)
+    assert lacking in _miss_detail(settled, remote.url, pushed.key)
 
 
 def test_a_corrupt_remote_object_is_a_named_miss(
@@ -1474,10 +1472,10 @@ def test_a_corrupt_remote_object_is_a_named_miss(
     tampered.write_bytes(b"tampered")
     asyncio.run(remote.upload_file(tampered, corrupt))
 
-    result = _execute(clone_b, _info(clone_b, _BOTH, remote=_ref(remote)), output_queue)
+    result, settled = _execute(clone_b, _info(clone_b, _BOTH), output_queue, remote=_ref(remote))
 
-    _ran_after_a_miss(result, clone_b)
-    detail = _miss_detail(result, remote.url, pushed.key)
+    _ran_after_a_miss(result, settled, clone_b)
+    detail = _miss_detail(settled, remote.url, pushed.key)
     assert corrupt in detail
     assert test_reads._helper_hash(b"tampered") in detail
     assert "delete" in detail.lower()
@@ -1534,10 +1532,10 @@ def test_a_row_whose_directory_listing_cannot_be_read_is_a_named_miss(
     row = {"run_id": "clone-a-run", "output_hashes": [{**output, "hash": not_a_listing}]}
     _put_row(remote, key, _json(row))
 
-    result = _execute(clone_b, _info(clone_b, _TREE, remote=_ref(remote)), output_queue)
+    result, settled = _execute(clone_b, _info(clone_b, _TREE), output_queue, remote=_ref(remote))
 
-    _ran_after_a_miss(result, clone_b)
-    detail = _miss_detail(result, remote.url, key)
+    _ran_after_a_miss(result, settled, clone_b)
+    detail = _miss_detail(settled, remote.url, key)
     head = f"the listing {not_a_listing} of a directory the row names cannot be read: "
     assert detail.startswith(head), detail
     assert shared._cached(clone_b.root) == {not_a_listing, *_objects(_row(result), clone_b)}
@@ -1557,13 +1555,13 @@ def _row_read_fails(
     """Run the stage in ``clone`` with the remote at ``url``, whose reads fail. Check that the
     stage runs and returns a miss whose cause matches each pattern of ``named`` and holds no
     text of an HTTP client's exception."""
-    info = _info(clone, remote=run_cache.RemoteRef(_REMOTE, url))
+    info = _info(clone)
     key = _run_key(clone, info)
 
-    result = _execute(clone, info, output_queue)
+    result, settled = _execute(clone, info, output_queue, remote=run_cache.RemoteRef(_REMOTE, url))
 
-    _ran_after_a_miss(result, clone)
-    detail = _miss_detail(result, url, key)
+    _ran_after_a_miss(result, settled, clone)
+    detail = _miss_detail(settled, url, key)
     for pattern in named:
         assert re.search(pattern, detail), (pattern, detail)
     for text in _CLIENT_TEXTS:
@@ -1741,38 +1739,41 @@ def test_a_row_over_the_size_limit_is_unreadable(
     """C7: the remote holds, at the stage's key, an object one byte over the size a row may
     hold (``keys.MAX_ROW_BYTES``). The backend refuses it by the size it reports before the
     bytes are read, and the stage runs after a miss of kind ``unreadable`` naming that size."""
-    info = _info(clone_b, remote=_ref(remote))
+    info = _info(clone_b)
     key = _run_key(clone_b, info)
     limit = keys.MAX_ROW_BYTES
     _put_row(remote, key, b" " * (limit + 1))
 
     hit = asyncio.run(run_cache.lookup_row(remote, _STAGE, key, info["outs"], clone_b.files))
-    result = _execute(clone_b, info, output_queue)
+    result, settled = _execute(clone_b, info, output_queue, remote=_ref(remote))
 
     detail = (
         f"the row cannot be read: {_row_url(remote, key)} holds {limit + 1} bytes, more than "
         + f"the {limit} bytes a run-cache row may hold"
     )
     assert hit == run_cache.RowMiss("unreadable", detail)
-    _ran_after_a_miss(result, clone_b)
-    assert _miss_detail(result, remote.url, key) == detail
+    _ran_after_a_miss(result, settled, clone_b)
+    assert _miss_detail(settled, remote.url, key) == detail
 
 
 class _Submitted(NamedTuple):
-    """A stage a run sent to a worker."""
+    """The remote and decision of a stage the coordinator settled."""
 
-    remote: run_cache.RemoteRef | None  # its ``WorkerStageInfo.remote_run_cache``
-    result: types.StageResult  # what the worker returned
+    remote: run_cache.RemoteRef | None
+    result: settle.Settled
 
 
 def _submitted(submit: MockType) -> dict[str, _Submitted]:
-    """Each stage the `pivot repro` runs of this process sent to a worker
-    (``WorkerPool.submit``, spied on): the remote it was sent with, and its worker's result."""
-    sent = dict[str, _Submitted]()
-    for call, future in zip(submit.call_args_list, submit.spy_return_list, strict=True):
-        _, _, stage_name, info, *_ = call.args
-        sent[stage_name] = _Submitted(info["remote_run_cache"], future.result())
-    return sent
+    """Each stage's settle, paired with the remote it was asked to read. Settles run at once and
+    return in the order they end, so each returned settle is joined to its call by its stage."""
+    remotes = {call.args[0]: call.kwargs["remote"] for call in submit.call_args_list}
+    settled = {
+        result.decision.explanation["stage_name"]: result for result in submit.spy_return_list
+    }
+    assert len(remotes) == len(submit.call_args_list), "a stage was settled twice"
+    assert remotes.keys() == settled.keys(), "a settle returned nothing for its stage"
+    assert len(settled) == len(submit.spy_return_list), "a stage's settle returned twice"
+    return {name: _Submitted(remote, settled[name]) for name, remote in remotes.items()}
 
 
 def _chain_project(
@@ -1819,7 +1820,7 @@ def test_an_unreachable_remote_is_named_once_and_every_stage_runs(
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     log = tmp_path / "stage-runs.log"
-    submit = mocker.spy(worker_pool.WorkerPool, "submit")
+    submit = mocker.spy(settle, "settle_stage")
 
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(root, log, url)
@@ -1834,20 +1835,18 @@ def test_an_unreachable_remote_is_named_once_and_every_stage_runs(
         "p/third": None,
     }
     assert {
-        stage: (submitted.result["status"], submitted.result["reason"])
-        for stage, submitted in sent.items()
-    } == dict.fromkeys(shared._CHAIN, _FIRST_RUN)
+        stage: submitted.result.decision.outcome for stage, submitted in sent.items()
+    } == dict.fromkeys(shared._CHAIN, "run")
     first = sent["p/first"].result
-    assert "remote_unreachable" in first
-    assert first["remote_unreachable"] is True
-    assert "remote_miss" in first
-    unreachable = first["remote_miss"]
+    assert first.remote_unreachable is True
+    unreachable = first.remote_miss
+    assert unreachable is not None
     assert unreachable.startswith(f"Remote '{_REMOTE}' ({url}) cannot be reached: "), unreachable
     assert unreachable.endswith(_UNREACHABLE_TAIL), unreachable
     assert "\n" not in unreachable
     for later in ("p/second", "p/third"):
-        assert "remote_unreachable" not in sent[later].result
-        assert "remote_miss" not in sent[later].result
+        assert sent[later].result.remote_unreachable is False
+        assert sent[later].result.remote_miss is None
     stderr = result.stderr.splitlines()
     assert [line for line in stderr if "cannot be reached" in line] == [unreachable]
     assert [line for line in stderr if "remote run cache miss" in line] == []
@@ -1972,16 +1971,20 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A27: `pivot repro --remote-run-cache` with two workers, on an S3 remote whose every
-    connection is reset (``_resetting_server``) and ``remote.retries`` 0. p/slow reads its row,
-    finds the remote unreachable, and runs until p/after has run, so its result comes last.
-    p/scored reads no row (a metric output); it ends 2 s after p/slow's function started, and
-    p/slow's worker put its finding on the output queue before that function started, so the
-    coordinator has had the finding for 2 s when p/scored's end starts p/after. p/after is sent
-    no remote: the remote is asked for p/slow's row alone, every stage runs, and the remote is
-    named once on stderr, with p/slow's read."""
+    connection is reset (``_resetting_server``) and ``remote.retries`` 0. p/slow's settle reads
+    its row and finds the remote unreachable, and p/slow runs until p/after has run, so its
+    result comes last. p/scored reads no row (a metric output); it ends 2 s after p/slow's
+    function started, and p/slow's settle had the finding before p/slow was dispatched, so the
+    coordinator has had it for 2 s when p/scored's end starts p/after. p/after's settle reads no
+    row: the remote is asked for p/slow's row alone, every stage runs, and the remote is named
+    once on stderr, with p/slow's read."""
     url = "s3://unreachable-bucket/cache"
     marks = tmp_path / "marks"
     marks.mkdir()
+    # The settles read rows in this process, whose S3 client settings an earlier test may have
+    # built (``storage._get_s3_config`` keeps them for the process): this run builds its own from
+    # the project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
 
     with (
         _resetting_server() as (endpoint, requests),
@@ -1998,7 +2001,7 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
             )
         )
         result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
-        slow_row = keys.run_cache_key("cache/", "p/slow", shared._run_key(root, "p/slow"))
+        slow_row = keys.run_cache_key("cache/", "p/slow", helpers.lock_run_key(root, "p/slow"))
 
     assert result.exit_code == 0, result.output
     assert sorted(mark.name for mark in marks.iterdir()) == ["after", "scored", "slow"]
@@ -2053,7 +2056,7 @@ def _stop_lock_probe(key: str, _mode: artifact_lock.LockMode, _elapsed: float) -
 def _wait_for_held_lock(
     service: artifact_lock.LocalFlockLockService, key: str, observed: threading.Event
 ) -> None:
-    """Wait for the second worker to hold its first output lock."""
+    """Wait for the second stage's settle to hold its first output lock."""
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         try:
@@ -2069,7 +2072,8 @@ def _wait_for_held_lock(
 
 
 def _release_after_mark(held: artifact_lock.LockHandle, mark: pathlib.Path) -> bool:
-    """Release the second worker after the first stage starts, even if the test must time out."""
+    """Release the second stage's settle after the first stage starts, even if the test must time
+    out."""
     deadline = time.monotonic() + 30
     try:
         while time.monotonic() < deadline:
@@ -2084,18 +2088,22 @@ def _release_after_mark(held: artifact_lock.LockHandle, mark: pathlib.Path) -> b
 def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A29: The first row read is in flight while the second worker waits for its output lock.
-    The second worker gets the lock only after the first read found the remote unreachable.
+    """A29: The first row read is in flight while the second stage's settle waits for its output
+    lock. The second settle gets the lock only after the first read found the remote unreachable.
     Only the first stage reads a row; both stages run and stderr names the remote once."""
     url = "s3://unreachable-bucket/cache"
     marks = tmp_path / "marks"
     marks.mkdir()
     second_dispatched = threading.Event()
 
+    # The settles read rows in this process, whose S3 client settings an earlier test may have
+    # built (``storage._get_s3_config`` keeps them for the process): this run builds its own from
+    # the project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         service = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks")
-        # The worker acquires its two output locks in key order. It can hold "ready" only
-        # after dispatch, and cannot get "waiting" and read a row until the first stage runs.
+        # The second settle acquires its two output locks in key order: it holds "ready" and
+        # waits for "waiting", so it reads no row until the first stage runs.
         wait_for_second = functools.partial(
             _wait_for_held_lock, service, "p/second:ready", second_dispatched
         )
@@ -2126,9 +2134,9 @@ def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
             result = runner.invoke(cli.cli, ["repro", "--remote-run-cache"])
             assert result.exit_code == 0, result.output
             assert released.result(), (result.output, requests)
-        first_row = keys.run_cache_key("cache/", "p/first", shared._run_key(root, "p/first"))
+        first_row = keys.run_cache_key("cache/", "p/first", helpers.lock_run_key(root, "p/first"))
 
-    assert second_dispatched.is_set(), "the second worker did not take its first output lock"
+    assert second_dispatched.is_set(), "the second settle did not take its first output lock"
     assert sorted(mark.name for mark in marks.iterdir()) == ["first", "second"], "both stages ran"
     assert set(requests) == {f"GET /unreachable-bucket/{first_row} HTTP/1.1"}, requests
     named = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
@@ -2175,6 +2183,10 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
     """A failed read in one run does not prevent a different stage from reading in the next."""
     url = "s3://unreachable-bucket/cache"
     log = tmp_path / "stage-runs.log"
+    # The settles read rows in this process, whose S3 client settings an earlier test may have
+    # built (``storage._get_s3_config`` keeps them for the process): these runs build their own
+    # from the project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
     with (
         _resetting_server() as (endpoint, requests),
         conftest.isolated_pivot_dir(runner, tmp_path) as root,
@@ -2195,7 +2207,7 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
                 tg.cancel_scope.cancel()
         assert runs.idle[-1].is_set(), "the second run did not finish"
         rows = (
-            keys.run_cache_key("cache/", stage, shared._run_key(root, stage))
+            keys.run_cache_key("cache/", stage, helpers.lock_run_key(root, stage))
             for stage in ("p/first", "p/second")
         )
         expected = {f"GET /unreachable-bucket/{row} HTTP/1.1" for row in rows}
@@ -2319,7 +2331,7 @@ def _marked_lock(clone: _Clone, output_queue: mp.Queue[types.OutputMessage]) -> 
             ["", "skip/consume.txt"],
             id="rerun-mark",
         ),
-        pytest.param(_SHOUT, {"force": True}, _nothing, "No previous run", [""], id="force"),
+        pytest.param(_SHOUT, {"force": True}, _nothing, "forced", [""], id="force"),
     ],
 )
 def test_a_stage_the_run_cache_never_restores_reads_no_remote_row(
@@ -2355,12 +2367,14 @@ def test_a_stage_the_run_cache_never_restores_reads_no_remote_row(
     arrange(clone_b, output_queue)
     calls = _record(mocker, remote)
 
-    result = _execute(clone_b, _info(clone_b, stage, remote=_ref(remote), **flags), output_queue)
+    result, settled = _execute(
+        clone_b, _info(clone_b, stage, **flags), output_queue, remote=_ref(remote)
+    )
 
     assert (result["status"], result["reason"]) == (types.StageStatus.RAN, reason)
     assert calls == [], "the remote is not read for a stage the run cache never restores"
-    assert "remote_miss" not in result
-    assert "remote_unreachable" not in result
+    assert settled.remote_miss is None
+    assert settled.remote_unreachable is False
     assert _runs(clone_b) == runs
 
 
@@ -2368,7 +2382,7 @@ def _push_chain_stage(remote: _Remote, clone: _Clone, stage_name: str) -> str:
     """Put on ``remote`` what a push of ``stage_name`` of the chain project at ``clone`` sends,
     once a `pivot repro` ran there: each object its local row names, then that row's bytes at
     the stage's 64-hex run key, which is returned."""
-    key = shared._run_key(clone.root, stage_name)
+    key = helpers.lock_run_key(clone.root, stage_name)
     with state.StateDB(clone.root / ".pivot", readonly=True) as db:
         body = dict(db.list_run_cache_rows())[f"{stage_name}:{key[:16]}"]
     _upload(remote, clone, _objects(run_history.deserialize_run_cache_entry(body), clone))
@@ -2394,14 +2408,14 @@ def test_without_the_option_repro_reads_no_remote_row(
         assert ran.exit_code == 0, ran.output
         clone = _Clone(root, root / ".pivot" / "cache")
         pushed = {stage: _push_chain_stage(remote, clone, stage) for stage in shared._CHAIN}
-    submit = mocker.spy(worker_pool.WorkerPool, "submit")
+    submit = mocker.spy(settle, "settle_stage")
     calls = _record(mocker, remote)
 
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         _chain_project(root, log, remote.url)
         result = runner.invoke(cli.cli, ["repro"])
         assert result.exit_code == 0, result.output
-        keys_run = {stage: shared._run_key(root, stage) for stage in shared._CHAIN}
+        keys_run = {stage: helpers.lock_run_key(root, stage) for stage in shared._CHAIN}
 
     assert keys_run == pushed, "the remote holds a row at each stage's key"
     assert shared._ran(log) == [*shared._CHAIN, *shared._CHAIN], "every stage ran again"
@@ -2410,12 +2424,11 @@ def test_without_the_option_repro_reads_no_remote_row(
         shared._CHAIN
     )
     assert {
-        stage: (submitted.result["status"], submitted.result["reason"])
-        for stage, submitted in sent.items()
-    } == dict.fromkeys(shared._CHAIN, _FIRST_RUN)
+        stage: submitted.result.decision.outcome for stage, submitted in sent.items()
+    } == dict.fromkeys(shared._CHAIN, "run")
     for submitted in sent.values():
-        assert "remote_miss" not in submitted.result
-        assert "remote_unreachable" not in submitted.result
+        assert submitted.result.remote_miss is None
+        assert submitted.result.remote_unreachable is False
     assert calls == [], "the command's own process reads nothing from the remote"
     assert "remote run cache" not in result.output
 
@@ -2804,7 +2817,7 @@ def test_a_push_resends_the_lost_object_of_an_existing_row(
 
     pushed = _push_row(remote, clone_b, second)
     fresh = _clone(tmp_path / "c" / "project")
-    restored = _execute(fresh, _info(fresh, remote=_ref(remote)), output_queue)
+    restored, _ = _execute(fresh, _info(fresh), output_queue, remote=_ref(remote))
 
     assert pushed == run_cache.RowPush("repaired", 1, "")
     assert _stored(remote, first.key) == first.body
@@ -2839,7 +2852,7 @@ def test_a_push_resends_an_existing_rows_lost_object_that_this_run_did_not_produ
 
     pushed = _push_row(remote, clone_a, second)
     fresh = _clone(tmp_path / "c" / "project")
-    restored = _execute(fresh, _info(fresh, _STAMPED, remote=_ref(remote)), output_queue)
+    restored, _ = _execute(fresh, _info(fresh, _STAMPED), output_queue, remote=_ref(remote))
 
     assert pushed == run_cache.RowPush("repaired", 2, "")
     assert _stored(remote, first.key) == first.body
@@ -2866,7 +2879,7 @@ def test_a_push_replaces_a_row_whose_object_is_lost_for_good(
 
     pushed = _push_row(remote, clone_b, second)
     fresh = _clone(tmp_path / "c" / "project")
-    restored = _execute(fresh, _info(fresh, _STAMPED, remote=_ref(remote)), output_queue)
+    restored, _ = _execute(fresh, _info(fresh, _STAMPED), output_queue, remote=_ref(remote))
 
     assert pushed == run_cache.RowPush("replaced", 1, "")
     assert _stored(remote, first.key) == second.body
@@ -3082,7 +3095,7 @@ def test_a_push_leaves_a_row_for_other_outputs_and_names_it(
     (output,) = ran.entry["output_hashes"]
     body = _json({**ran.entry, "output_hashes": [{**output, "path": "skip/other"}]})
     _put_row(remote, ran.key, body)
-    info = _info(clone_a, remote=_ref(remote))
+    info = _info(clone_a)
     restore = asyncio.run(
         run_cache.lookup_row(remote, _STAGE, ran.key, info["outs"], clone_a.files)
     )
@@ -3720,7 +3733,7 @@ def test_the_push_key_from_a_lock_equals_the_runs_key(
     code manifest, params and dependency hashes, with the registry's dependencies and outputs)
     is the run key the worker computed in the run that wrote that lock: for a file output, a
     directory output, and a stage that reads one file of a directory."""
-    submit = mocker.spy(worker_pool.WorkerPool, "submit")
+    submit = mocker.spy(settle, "settle_stage")
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         (root / "pipeline.py").write_text(_KEYED_PIPELINE)
         (root / "data" / "raw").mkdir(parents=True)
@@ -3737,7 +3750,7 @@ def test_the_push_key_from_a_lock_equals_the_runs_key(
     assert name.startswith(head), name
     run_key = name.removeprefix(head).removesuffix(".json")
     assert re.fullmatch(r"[0-9a-f]{64}", run_key), name
-    assert run_key[:16] == result["input_hash"], "the pushed key is the run's key"
+    assert run_key == result.decision.run_key, "the pushed key is the coordinator's run key"
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["push", "dry-run"])

@@ -37,12 +37,12 @@ from pivot import (
     config,
     display,
     exceptions,
-    explain,
     hooks,
     import_artifact,
     loaders,
     project,
     run_history,
+    skip,
 )
 from pivot import status as status_mod
 from pivot.cli import _run_common, console
@@ -1091,6 +1091,9 @@ def _helper_explanation(stage: str, reason: str) -> StageExplanation:
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="run",
+        run_key=None,
+        waits_on=[],
     )
 
 
@@ -1349,6 +1352,9 @@ def _drive_rpc_explain(text: str, env: _Env) -> _Shown:
 def _want_rpc_explain(shown: str, text: str) -> _Wanted:
     reason = f"Not yet expanded: 'p/_helper_cut' failed in the latest run: {shown}"
     explanation = dict(_helper_explanation("p/_helper_cut", reason))
+    # An expansion failure carries no decision
+    for key in ("outcome", "run_key", "waits_on"):
+        del explanation[key]
     reply = {"jsonrpc": "2.0", "result": explanation, "id": 1}
     return _Wanted(printed=[reply], inputs=[], lines=[])
 
@@ -1416,9 +1422,7 @@ def _want_show_text(shown: str, text: str) -> _Wanted:
 
 def _fail_explanations(mocker: MockerFixture, text: str) -> None:
     """Make explaining any stage raise ``RuntimeError(text)``."""
-    mocker.patch.object(
-        explain, "get_stage_explanation", autospec=True, side_effect=RuntimeError(text)
-    )
+    mocker.patch.object(skip, "decide", autospec=True, side_effect=RuntimeError(text))
 
 
 def _drive_explained(argv: list[str], exit_code: int, text: str, env: _Env) -> click.testing.Result:
@@ -1478,7 +1482,7 @@ def _want_explain_text(shown: str, text: str) -> _Wanted:
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/leak: would run ({_one_line(_explanation_error(shown))})\n"
+    line = f"  demo/leak: would fail ({_one_line(_explanation_error(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 

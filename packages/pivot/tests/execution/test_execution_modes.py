@@ -11,6 +11,7 @@ from pivot.executor import worker
 from pivot.storage import cache, lock
 from pivot.storage import store as store_mod
 from pivot.types import StageStatus
+from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -85,7 +86,6 @@ def _make_stage_info(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
 
@@ -243,7 +243,9 @@ def test_normal_run_after_no_commit_reruns_and_commits(
         input_bindings={"input": "input.txt"},
         no_commit=False,
     )
-    result2 = worker.execute_stage("test_stage", stage_info_commit, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute(
+        "test_stage", stage_info_commit, worker_env, output_queue
+    )
     assert result2["status"] == StageStatus.RAN, "Should re-run since no lock exists"
     assert execution_count[0] == 2, "Stage should execute again"
 
@@ -305,7 +307,7 @@ def test_run_cache_restores_directory_output(
     shutil.rmtree(output_dir)
     assert not output_dir.exists()
 
-    result2 = worker.execute_stage("test_stage", stage_info, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
     assert result2["status"] == StageStatus.CACHED
     assert execution_count[0] == 1
 
@@ -373,7 +375,7 @@ def test_run_cache_reruns_when_noncached_output_missing(
     assert not metric_file.exists()
     assert output_file.exists(), "Cached output should still exist"
 
-    result2 = worker.execute_stage("test_stage", stage_info, worker_env, output_queue)
+    result2, _ = helpers.settle_and_execute("test_stage", stage_info, worker_env, output_queue)
     assert result2["status"] == StageStatus.RAN
     assert execution_count[0] == 2
 

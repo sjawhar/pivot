@@ -17,8 +17,6 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 |--------|-------------|
 | `hash:` | the absolute path as given (`os.fsencode(os.path.abspath(path))`) → `(mtime_ns, size, dev, inode)` from a `stat()` that follows symlinks, and the content hash |
 | `inode:` | `(st_dev, st_ino)` → the `hash:` key of one path with that identity; served only after the stat and the recorded path's device, inode and change time match |
-| `gen:` | artifact identity (`stage` or `stage:key`) → output generation counter |
-| `dep:` | `stage:dep_identity` → the dependency's generation when the stage ran; a file of a directory output records its directory's identity |
 | `runcache:` | `stage:input_hash` → the run's output hashes (`run_history.RunCacheEntry`), filed under the run's ID (`pivot commit`: a new ID of no recorded run; a row restored from the remote's run cache: `__remote__`) |
 | `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
@@ -28,8 +26,9 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `nocommit:` | stage → `types.NoCommitRecord`: what the stage's outputs hold that no lock records yet |
 
 A file-hash key costs no system call to build; the stat in its value decides whether the cached
-hash still applies, so a link re-pointed at another file no longer matches. Generation keys use
-the artifact identity, so they stay the same wherever an output's path points.
+hash still applies, so a link re-pointed at another file no longer matches.
+Output and dependency generation state, its readers and its writers have been removed.
+An old lock's `dep_generations` key is ignored, with no migration; run-cache keys are unchanged.
 
 A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
 hashes and params), its output hashes and paths, each single file's executable bit among its
@@ -57,7 +56,7 @@ and `pivot gc` keeps the objects it names (`gc._run_cache_keys`). The remote's o
 
 A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeout` (30 s by
 default); a best-effort hash-cache save waits `_WRITE_BACK_TIMEOUT` (2 s). The worker/coordinator
-split and the generation counters are in [Execution Model](execution.md#statedb-architecture).
+split is described in [Execution Model](execution.md#statedb-architecture).
 
 ## File-hash write-back
 
@@ -70,8 +69,8 @@ Every command that hashes, commits or restores a workspace file saves its hash, 
   `state.FileHashBatch`, which writes once per state directory. A stage output's entry goes to
   the StateDB of the output stage's state directory; any other path's to the configured one.
 - A worker returns its entries in `DeferredWrites.file_hash_entries`
-  (`cache.deferred_file_hash_entries`). In a normal run they share the run's own transaction with
-  the stage's generations; under `--no-commit` the coordinator saves them best-effort.
+  (`cache.deferred_file_hash_entries`). In a normal run they share the run's transaction with
+  its run-cache entry and other deferred records; under `--no-commit` hashes are saved best-effort.
 - Every `hash:` write also writes the `inode:` entries, after the hash entries. Which filesystems
   the identity index trusts is decided in `storage/mounts.py`, from `/proc/self/mountinfo`. A
   process reads that table once (`mounts.read_mounts`), not once per StateDB, and again only
@@ -167,16 +166,16 @@ says its order of forms and questions.
   per process; a newer pivot's lock reads as missing.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot
   may have restarted an incremental output; `lock.restart_proofs` refuses the stage in
-  `explain.get_stage_explanation` (status, verify) and in the engine before it schedules.
+  `skip.decide` through `WorkspaceObserver.restart_refusal`, and in the engine before it schedules.
 - Directory listings stay beside the stage's current lock during a `core.state_dir` move.
   Transfer object discovery, including run-cache row pushes, passes the `StageLock` that read
   the lock to `remote.blobs.output_blobs`. If its listing is missing, a listing in the other
   state directory is used only when its bytes match the recorded hash; otherwise the cache's
   copy is read. Explain and mapped expansion locate the current lock with
   `lock.current_stages_dir`.
-- A worker that commits execution or a local/remote row restore returns `lock_written=True`.
-  The coordinator records that lock as current before mapped expansion or completion push,
-  and keeps the record until completion pushes finish. A `--no-commit` run returns no such flag.
+- A worker that commits execution, or a coordinator settle that commits a local/remote row
+  restore, returns `lock_written=True`. The coordinator records that lock as current before
+  mapped expansion or completion push, until pushes finish. `--no-commit` returns no such flag.
 - Every listing read follows `listing._resolve`: a committed listing is taken only when it hashes
   to the recorded hash and equals the cache's copy, if there is one. `listing.OnStale` chooses
   what a stale one does: `REFUSE` for `pivot verify`, `QUIET` for a stage the command does not run.
@@ -196,14 +195,18 @@ A lock lists the objects its run read with `pivot.read_by_hash` (`pivot/reads.py
 top-level `reads` key, as do the run-cache entry (`RunCacheEntry.reads`) and the `nocommit:`
 record.
 
-- Every skip decision passes `reads.lock_unavailable` to `skip.check_stage` (status, explain, the
-  engine's pre-check, the worker's tier 2; tier 1 declines on it). The check is local: an object
-  the cache lacks counts as on the remote only when `remote:` records it for the remote's URL.
+- `skip.decide` obtains read availability through `WorkspaceObserver.unavailable_reads`
+  (`reads.lock_unavailable`) before comparing a non-forced, non-waiting stage's lock.
+  `--allow-missing` does not bypass it. The check sends no remote request: a locally absent
+  object counts as on the default remote only when `remote:` records it for that remote's
+  current URL.
 - A run that fetched an object returns it in `DeferredWrites.remote_hashes`
   (`reads.Recording.fetched`), applied in the run's transaction.
-- When only unavailable reads make a stage stale and a remote may hold them
-  (`types.UnavailableReads.pullable`), `check_stage` sets `Recovery.PULL_READS`; `pivot status`
-  suggests `pivot pull` from that field.
+- When unavailable reads alone make the lock stale and a remote may hold them,
+  `check_stage` records `Recovery.PULL_READS`. `decide` keeps that recovery only when the
+  output check also permits recovery. Status can then suggest `pivot pull`.
+- `verify --allow-missing` retains the shared decision and separately batches
+  `remote.bulk_exists` for missing outputs, inputs and read objects, even indexed read objects.
 - A read names nothing until a lock does, so each commit fetches again any read object the cache
   lost (`reads.fetch_missing`) and, inside its naming unit, refuses to write a lock naming one that
   is still missing (`reads.require_cached`).
@@ -215,7 +218,7 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 
 - Checked before anything is removed: a stage write (a stage with several outputs checks them all
   first, `worker._write_outputs_with_store` → `WorkspaceStore.refuse_output_replacements`; then
-  `WorkspaceStore.prepare_output` checks each one just before clearing it), generation, lock and
+  `WorkspaceStore.prepare_output` checks each one just before clearing it), lock-output and
   run-cache restores (`WorkspaceStore.restore_from_cache`), commits (`WorkspaceStore.prepare_commit`
   and `finish_commit`), an incremental output's restore, `checkout`, `pull` and `get --force`.
 - A stage write writes each output beside its path first (`worker._staging_path`) and replaces an
@@ -292,8 +295,9 @@ describes the protocol and the register as users see them. The writer side is
 `storage/naming.py`; the collector, `storage/gc.py`, imports it. Writers import only `naming`, so
 a worker never pays to import the collector.
 
-- Naming-unit sites (`naming.naming_unit`): `executor/worker.py` (commit and run-cache skip),
-  `executor/commit.py`, `cli/track.py`, `storage/restore.py` (restore from a revision) and
+- Naming-unit sites (`naming.naming_unit`): `executor/worker.py` (execution commit),
+  `executor/settle.py` (row restore), `executor/commit.py`, `cli/track.py`,
+  `storage/restore.py` (restore from a revision) and
   `naming.register_use`. `WorkspaceStore.prepare_commit` hashes and publishes before the unit
   (`cache.publish_hashed_output`); `WorkspaceStore.finish_commit` re-checks and links inside it.
 - The register and the lock files belong to the object store: `naming.store_layout` and

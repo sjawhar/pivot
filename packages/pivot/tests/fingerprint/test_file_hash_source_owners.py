@@ -497,7 +497,6 @@ def _helper_worker_info(root: pathlib.Path, pipeline: compose.Pipeline) -> worke
             cache_dir=str(root / ".pivot" / "cache" / "files"),
             checkout_modes=[cache.CheckoutMode.COPY],
         ),
-        pickle_trials={},
     )
     info["fingerprint"] = dict(info["fingerprint"])
     if "loaded_sources" in info:
@@ -577,7 +576,7 @@ def test_file_hash_keeps_unreadable_for_live_wrapped_untrusted_loader_after_prun
 
         checked_manifest, _used = worker._used_modules(worker_info, clean_manifest, root)
         assert source_races.native_unreadable(checked_manifest) == {helper.name}, checked_manifest
-        effective = worker._effective_source_fingerprint(worker_info, clean_manifest)
+        effective = worker.effective_source_fingerprint(worker_info, clean_manifest)
         assert source_races.native_unreadable(effective) == {helper.name}, effective
         source_races.assert_reuse(effective, reusable=False)
         edited, refused = worker._untrusted_modules(

@@ -49,7 +49,10 @@ ParamsOverrides = dict[str, dict[str, Any]]
 
 
 def load_params_yaml(
-    pipeline: registry.PipelineLike, path: pathlib.Path | None = None
+    pipeline: registry.PipelineLike,
+    path: pathlib.Path | None = None,
+    *,
+    validate_values: bool = True,
 ) -> ParamsOverrides:
     """Load params.yaml from the project root (or ``path``) and check it against ``pipeline``.
 
@@ -63,13 +66,19 @@ def load_params_yaml(
     template's own name is no key when it holds ``@`` (a variant): its instances read only the
     base name and their own.
 
+    With ``validate_values`` False, a value that the params class of one of the pipeline's own
+    stages (a variant included) rejects is returned as written, for that stage's decision to
+    refuse (``skip.decide``). Every other check stays. The values a template or an instance
+    reads are still checked, whether or not a run has added the instance: a run loads this file
+    before it adds any instance, so every instance key is checked as that run sees it.
+
     Raises:
         ParamsError: The file cannot be read or parsed, or its root is not a mapping.
         PipelineConfigError: A key has no pipeline part, names no stage of a pipeline loaded
             in this run, or maps to something other than parameter values; or a stage's
-            params class rejects the values or field names its keys give it. Every problem
-            is listed, grouped by key in file order. A key for a pipeline not loaded in this
-            run is skipped and logged at debug.
+            params class rejects the values (subject to ``validate_values``) or field names its
+            keys give it. Every problem is listed, grouped by key in file order. A key for a
+            pipeline not loaded in this run is skipped and logged at debug.
     """
     if path is None:
         path = project.get_project_root() / "params.yaml"
@@ -128,15 +137,22 @@ def load_params_yaml(
             continue
         if error := _unmatched_key_error(key, valid_keys, loaded):
             key_errors.append(error)
+    # With validate_values False, one of the pipeline's own stages leaves a value its class
+    # rejects to its decision. A run reads this file before it adds an instance, so an instance
+    # key, added or not, and a template's are checked by value here, as the run checks them.
+    stages = {name: pipeline.get_stage(name) for name in stage_names}
     checked = [
-        *((name, pipeline.get_stage(name)["params"]) for name in stage_names),
-        *((name, pipeline.get_template(name)["info"]["params"]) for name in templates),
-        *instance_keys.items(),
+        *(
+            (name, info["params"], validate_values or "instance_of" in info)
+            for name, info in stages.items()
+        ),
+        *((name, pipeline.get_template(name)["info"]["params"], True) for name in templates),
+        *((key, params, True) for key, params in instance_keys.items()),
     ]
-    for stage_name, params in checked:
+    for stage_name, params, values in checked:
         if params is None:
             continue
-        for key, message in _override_errors(params, stage_name, result):
+        for key, message in _override_errors(params, stage_name, result, validate_values=values):
             if message not in errors_by_key[key]:
                 errors_by_key[key].append(message)
     errors = [message for messages in errors_by_key.values() for message in messages]
@@ -146,7 +162,11 @@ def load_params_yaml(
 
 
 def _override_errors(
-    params: pydantic.BaseModel, stage_name: str, overrides: ParamsOverrides
+    params: pydantic.BaseModel,
+    stage_name: str,
+    overrides: ParamsOverrides,
+    *,
+    validate_values: bool = True,
 ) -> list[tuple[str, str]]:
     """Validate a stage's params with its overrides applied, as a run does.
 
@@ -155,6 +175,10 @@ def _override_errors(
     refused at any depth unless its model sets ``extra="allow"``; the walk in
     ``_merge_overrides`` finds them, so values are then checked with ``extra="ignore"``. When
     that check passes, the walk saw every mapping's model, so it saw every unknown key.
+
+    With ``validate_values`` False that last check is left out, so no value is refused: the
+    walk's findings, unknown keys and fields set twice, are all that is returned. An unknown key
+    inside a value that check would refuse may then go unseen, as it does beside the refusal.
     """
     if not any(key in overrides for key in _override_keys(stage_name)):
         return []
@@ -173,13 +197,16 @@ def _override_errors(
     if set_twice:
         return set_twice
     found = list[tuple[str, str]]()
-    try:
-        _ = params_cls.model_validate(data, by_alias=True, by_name=True, extra="ignore")
-    except pydantic.ValidationError as exc:
-        for error in exc.errors():
-            loc = error["loc"]
-            key = _override_key(params_cls, stage_name, loc[0] if loc else None, overrides)
-            found.append((key, f"params.yaml key '{key}': {_describe_error(params_cls, error)}"))
+    if validate_values:
+        try:
+            _ = params_cls.model_validate(data, by_alias=True, by_name=True, extra="ignore")
+        except pydantic.ValidationError as exc:
+            for error in exc.errors():
+                loc = error["loc"]
+                key = _override_key(params_cls, stage_name, loc[0] if loc else None, overrides)
+                found.append(
+                    (key, f"params.yaml key '{key}': {_describe_error(params_cls, error)}")
+                )
     found.extend(
         (key, _unknown_field_message(key, path, owner))
         for key, path, owner in unknown

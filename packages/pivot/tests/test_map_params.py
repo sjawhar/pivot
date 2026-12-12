@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated
 
+import pydantic
 import pytest
 
-from pivot import compose, exceptions, loaders, parameters, stage_def
+from pivot import compose, exceptions, loaders, parameters, registry, stage_def
 
 if TYPE_CHECKING:
     import pathlib
@@ -79,6 +80,53 @@ def test_a_value_the_templates_field_rejects_is_refused(tmp_path: pathlib.Path) 
 
     message = str(excinfo.value)
     assert "p/_helper_cut@a" in message and "factor" in message and "many" in message, message
+
+
+@pytest.mark.parametrize(
+    "key", ["p/_helper_cut", "p/_helper_cut@a"], ids=["template", "instance-not-added"]
+)
+def test_a_template_or_instance_value_is_refused_without_value_validation(
+    tmp_path: pathlib.Path, key: str
+) -> None:
+    """``validate_values=False`` leaves a rejected value to the decision of one of the
+    pipeline's own stages. The template's key and an instance key are no such stage's, so their
+    values are still checked at load."""
+    pipeline = _pipeline(tmp_path)
+    path = tmp_path / "params.yaml"
+    path.write_text(f"{key}:\n  factor: many\n")
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        _HelperCutParams.model_validate({"factor": "many"})
+    described = parameters.describe_validation_error(_HelperCutParams, invalid.value)
+
+    with pytest.raises(exceptions.PipelineConfigError) as refused:
+        parameters.load_params_yaml(pipeline, path, validate_values=False)
+
+    assert str(refused.value) == f"params.yaml key '{key}': {described}"
+
+
+def test_an_added_instances_value_is_refused_without_value_validation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A run loads params.yaml before it adds any instance, so it refuses an instance key's
+    rejected value at load. A prediction loads it again once it has added the instance; with
+    ``validate_values=False`` an added instance is still no stage of the pipeline's own, so the
+    value is refused at load, as the run refuses it, rather than left to the instance's decision.
+    """
+    pipeline = _pipeline(tmp_path)
+    assert pipeline.expand_template("p/_helper_cut", registry.map_instance_keys(["a.yaml"])) == [
+        "p/_helper_cut@a"
+    ]
+    path = tmp_path / "params.yaml"
+    path.write_text("p/_helper_cut@a:\n  factor: many\n")
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        _HelperCutParams.model_validate({"factor": "many"})
+    described = parameters.describe_validation_error(_HelperCutParams, invalid.value)
+
+    with pytest.raises(exceptions.PipelineConfigError) as refused:
+        parameters.load_params_yaml(pipeline, path, validate_values=False)
+
+    assert str(refused.value) == f"params.yaml key 'p/_helper_cut@a': {described}"
+    assert pipeline.list_stages() == ["p/_helper_plan", "p/_helper_cut@a"]
 
 
 def test_an_unknown_field_for_the_template_is_refused(tmp_path: pathlib.Path) -> None:

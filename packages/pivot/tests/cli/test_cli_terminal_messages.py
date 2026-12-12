@@ -893,6 +893,9 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
         param_changes=[],
         dep_changes=[],
         upstream_stale=[],
+        outcome="cannot_run",
+        run_key=None,
+        waits_on=[],
     )
     restored = pickle.loads(pickle.dumps(explanation))
     assert json.loads(display.to_json(restored)) == explanation
@@ -901,7 +904,7 @@ def test_terminal_failed_explanation_keeps_warning_and_reason_layout(
     assert output.getvalue() == (
         "\nStage: "
         + cases.VISIBLE_FRAGMENT
-        + "\n  Status: WILL RUN\n  Reason: Error: "
+        + "\n  Status: WILL FAIL\n  Reason: Error: "
         + fixture["terminal"]
         + "\n"
     )

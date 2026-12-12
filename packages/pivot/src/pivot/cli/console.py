@@ -154,8 +154,7 @@ class Console:
                 self._echo(f"      {self._color('(removed)', 'red')} {removed}")
 
     def explain_stage(self, explanation: StageExplanation) -> None:
-        """Print detailed explanation of why a stage would run. A stage the remote's run-cache
-        row resolves (``source``, under ``--remote-run-cache``) is a skip from that row."""
+        """Print the decision's outcome, run key, reason and input differences."""
         name = explanation["stage_name"]
         will_run = explanation["will_run"]
         is_forced = explanation["is_forced"]
@@ -163,14 +162,24 @@ class Console:
 
         self._echo(f"\nStage: {self._color(display.escape_control(name), 'bold')}")
 
-        if will_run:
+        outcome = explanation["outcome"] if "outcome" in explanation else None
+        if outcome == "cannot_run":
+            status_label = "WILL FAIL"
+        elif outcome == "waits":
+            status_label = "WAITS"
+        elif outcome == "restore":
+            status_label = "RESTORE"
+        elif outcome == "run_cache":
+            tier = "remote" if types.is_remote_hit(explanation) else "local"
+            status_label = f"RESTORE ({tier} run cache)"
+        elif will_run:
             status_label = "WILL RUN (forced)" if is_forced else "WILL RUN"
-            status_text = self._color(status_label, "green", "bold")
-        elif types.is_remote_hit(explanation):
-            status_text = self._color("SKIP (remote run cache)", "yellow")
         else:
-            status_text = self._color("SKIP", "yellow")
+            status_label = "SKIP"
+        status_text = self._color(status_label, "green" if will_run else "yellow", "bold")
         self._echo(f"  Status: {status_text}")
+        if "run_key" in explanation and explanation["run_key"] is not None:
+            self._echo(f"  Run key: {display.escape_control(explanation['run_key'])}")
 
         if reason:
             self._echo(f"  Reason: {display.terminal_message(reason)}")
@@ -196,7 +205,10 @@ class Console:
         """Print ``row``: its name, its kind's status label in its kind's color, and its
         reason."""
         self._echo(f"\nStage: {self._color(display.escape_control(row.name), 'bold')}")
-        self._echo(f"  Status: {self._color(row.kind.label, row.kind.color)}")
+        label = (
+            "WAITS" if row.reason.startswith("Not yet expanded: waits for '") else row.kind.label
+        )
+        self._echo(f"  Status: {self._color(label, row.kind.color)}")
         self._echo(f"  Reason: {display.terminal_message(row.reason)}")
 
     def explain_summary(

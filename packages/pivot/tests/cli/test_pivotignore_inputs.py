@@ -518,4 +518,6 @@ def test_a_missing_tracked_input_is_judged_by_its_pvt_without_ignored_files(
 
     assert result.returncode == 0, result.stdout + result.stderr
     plan = json.loads(result.stdout[result.stdout.index("{") :])
-    assert plan["stages"] == {"p/lane": {"would_run": False, "reason": "unchanged"}}, plan
+    assert plan["stages"] == {
+        "p/lane": helpers.unchanged_row(helpers.lock_run_key(root, "p/lane"))
+    }, plan

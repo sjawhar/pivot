@@ -321,19 +321,30 @@ if (
 
     _mode = _capacity.CapacityMode(os.environ["PIVOT_TEST_CAPACITY_MODE"])
     _original_submit = _worker_pool.WorkerPool.submit
+    # Ready consumers settle side by side, so either may reach the pool first: the second one
+    # submitted waits until the first one runs, so it needs a worker of its own
+    _consumers = []
 
     def _observed_submit(self, fn, /, *args, **kwargs):
         stage = args[0] if args and isinstance(args[0], str) else None
-        if _mode is _capacity.CapacityMode.CAUSE and stage == "resources/grade@1":
-            _capacity.wait_path(_capacity.marker("consumer0.entered"))
+        consumer = (
+            _mode is _capacity.CapacityMode.CAUSE
+            and stage is not None
+            and stage.startswith("resources/grade@")
+        )
+        if consumer and len(_consumers) == 1:
+            first = _consumers[0].rpartition("@")[2]
+            _capacity.wait_path(_capacity.marker(f"consumer{first}.entered"))
         result = _original_submit(self, fn, *args, **kwargs)
         spawned = sorted(self._executor._processes)
         _capacity.record_detail("workers_spawned", stage=stage, workers=spawned)
         _capacity.wait_for_worker_starts(
             _capacity.detail_path(), set(spawned), os.getpid()
         )
-        if _mode is _capacity.CapacityMode.CAUSE and stage == "resources/grade@1":
-            _capacity.marker("consumers.submitted").write_text("ready")
+        if consumer:
+            _consumers.append(stage)
+            if len(_consumers) == 2:
+                _capacity.marker("consumers.submitted").write_text("ready")
         return result
 
     _worker_pool.WorkerPool.submit = _observed_submit

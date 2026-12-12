@@ -302,7 +302,7 @@ pivot repro [STAGES...] [OPTIONS]
 | `--checkout-missing` | Restore tracked files that do not exist on disk from the cache before running. Without `--watch`, `--all --keep-going` then excludes only the stages that read a file that the restore does not bring back: one that the cache lacks, or one whose restore fails, with a `Cannot restore` warning, because the restore could not write it (this user cannot write in and search its nearest existing directory) or read its cache objects, because a socket, a FIFO or a device, or a symlink to one, stands in its place (the restore neither replaces nor opens it), or because it lies in a tracked directory whose committed listing is stale, empty or unreadable with no cached copy. `--dry-run` and `--explain` restore nothing. With `--all --keep-going`, and neither `--watch` nor `--fail-fast`, they count as present each path that the restore brings back: the file or directory itself, and each file and subdirectory that the directory's listing holds. So a stage that reads one of those paths is not excluded for it. A path that the restore does not create, such as a file that the restored directory's listing does not hold, still excludes its stage, as in the run. A stage that reads a created directory holding a missing tracked file that the restore does not bring back is excluded too, as in the run. On a cache whose filesystem is read-only here, the run's restore copies each object, and they read each object as the copy does. They write nothing, so they cannot tell that the run cannot register the project in the cache (a cache register that this user cannot write): the run then stops before any stage runs, while they list the stages. Limit: they take the hash of a cached tracked file from its `.pvt` only for a stage that reads the file or directory itself, or a file of the directory's listing. When a stage reads a directory that holds a cached tracked file, a subdirectory of a restored directory, or a path that reaches a cached tracked file through a symlink, the stage is listed, but its `would_run` and reason come from the files as they are on disk. So when that stage is the producer of a mapped stage, or is upstream of that producer, the dry run can show the producer as one that runs and the mapped stage as one row that is not yet expanded, while the run restores the file, finds the producer current and runs the mapped stage's instances. For such a mapped stage, `--dry-run` and `--explain` print one `Notice:` line on stderr, but only where the run may expand it. The mapped stage waits for its producer. Of the producer and the stages upstream of it, each stage that would run for a reason of its own, not only because a stage upstream of it runs, reads such a path, and its explanation, computed again with each such path at the hash that the stage's lock recorded, says that the stage would not run. No stage of them that would not run reads such a path: the restore changes what that stage reads, so the run runs it. So there is no notice when one of those stages has not run before, is forced (`--force`), or has any other change, such as its code, its params or another input. The notice says that the run *may* expand the mapped stage, because the restore can bring back contents other than the ones the stage last read. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents or another executable bit, its `.pvt` was written before Pivot recorded executable bits and so restores without the bit a file the stage read as executable, or the stage never read the file (it was tracked after the stage's last run). It names the mapped stage, the stage that reads the path (the producer, when the producer is one of those stages), the path and the tracked file. The JSON document on stdout does not change. |
 | `--allow-missing` | Allow missing dep files if tracked (`.pvt` exists). Only affects `--dry-run` and `--explain`. Refused (exit 2) with `--all --keep-going` and neither `--watch` nor `--fail-fast`: that mode excludes each stage with a missing input. |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
-| `--remote-run-cache` / `--no-remote-run-cache` | Restore a stage that no lock matches and the local run cache has no row for from the default remote's run-cache row, with no run; a row that cannot restore it is named on stderr and the stage runs. `--dry-run` and `--explain` show a stage such a row would restore as skipped (`remote run cache`), restoring nothing and putting nothing from the remote into the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Refused (exit 2) with `--watch`, `--serve` and `--tui`, with `--dry-run` or `--explain` too. Default: the `remote.run_cache` config key ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
+| `--remote-run-cache` / `--no-remote-run-cache` | Add the default remote's run-cache row after the lock and eligible local row. Only a key with no local row filed may read the remote; an unusable filed local row makes the stage run. Predictions say `would restore (remote run cache)` or `RESTORE (remote run cache)`, without restoring or storing remote objects locally. Refused (exit 2) with `--watch`, `--serve` and `--tui`, including predictions. Default: `remote.run_cache` ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
 | `--push` / `--no-push` | Push each stage's objects and run-cache row to the default remote as soon as the stage finishes, so that `pivot repro --remote-run-cache` in another clone restores it with no run; a push that fails is named after the summary and the command exits 1. Refused (exit 2) with `--dry-run`, `--explain`, `--watch`, `--serve` and `--tui`. Default: the `remote.push_on_repro` config key |
 
 **Examples:**
@@ -346,6 +346,8 @@ pivot run STAGES... [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--force` / `-f` | Force re-run of stages, ignoring cache |
+| `--dry-run` / `-n` | Predict the selected stages without executing or restoring them |
+| `--explain` / `-e` | Show each selected stage's decision, run key and input differences |
 | `--tui` | Use interactive TUI display (default: plain text) |
 | `--jsonl` / `--json` | Stream results as JSONL (one JSON object per line) |
 | `--show-output` | Stream stage stdout/stderr to terminal |
@@ -357,6 +359,18 @@ pivot run STAGES... [OPTIONS]
 | `--allow-uncached-incremental` | Allow running stages with incremental output files not in cache |
 | `--checkout-missing` | Restore tracked files from cache before running |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
+
+`run` always considers eligible local run-cache rows and never reads remote
+rows. `--dry-run` and `--explain` require targets, like execution, and hash
+workspace bytes for inputs not produced by an earlier selected target. They
+do not add upstream stages. A selected consumer waits on an earlier target
+that must run. Mapped templates and their instances remain refused: use `repro`.
+
+`--explain` takes precedence over `--dry-run` and prints text, even with
+`--json`. Dry-run `--json` prints one document, not execution's JSONL stream.
+Neither prediction calls the `before_run` hook. Accepted execution options
+such as `--no-commit` and `--checkout-missing` do not perform their actions in
+these predictions.
 
 **Examples:**
 
@@ -417,8 +431,52 @@ pivot status [STAGES...] [OPTIONS]
 | `--remote-only` | Show only remote status |
 | `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload, and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds. It lists the remote: a file counts as on the remote only when the listing holds it, whatever the remote index records. It then drops from the remote index each entry the listing lacks, and records each cached file the listing holds |
 | `--check-imports` | Check for import updates (requires network). JSON adds an `imports` field. |
-| `--remote-run-cache` / `--no-remote-run-cache` | Decide each stage as `pivot repro --remote-run-cache` would: a stage that no lock matches and that a local run-cache row, or the default remote's, would restore is cached (reason `local run cache` or `remote run cache`), and JSON names its source (`"source": "local"` or `"remote"`); nothing is restored and nothing from the remote enters the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Default: the `remote.run_cache` config key |
+| `--remote-run-cache` / `--no-remote-run-cache` | Add the default remote's rows to predictions; eligible local rows are considered with or without this option. No outputs are restored and no remote objects enter the local cache; missing directory listings are read into a temporary directory. When enabled, resolved cached JSON rows end with `source`: `local` for the lock or a local row, `remote` for a remote row. Default: `remote.run_cache` |
 | `--all` | Show status across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
+
+#### Decision fields and output words
+
+Execution and predictions use `pivot.skip.decide`. The six `outcome` strings
+are `skip`, `restore`, `run_cache`, `run`, `cannot_run` and `waits`:
+
+| Outcome | Explain text (`Status:`) | Dry-run text |
+|---------|--------------------------|--------------|
+| `skip` | `SKIP` | `would skip` |
+| `restore` | `RESTORE` | `would restore` |
+| `run_cache` | `RESTORE (local run cache)` or `RESTORE (remote run cache)` | `would restore` |
+| `run` | `WILL RUN` or `WILL RUN (forced)` | `would run` |
+| `cannot_run` | `WILL FAIL` | `would fail` |
+| `waits` | `WAITS` | `would wait` |
+
+`restore` repairs outputs under a matching lock; `run_cache` selects a previous
+run's row and can replace a mismatching lock. Explain text prints
+`Run key: <64-hex>` after `Status:` when inputs are known. Invalid params,
+missing or unreadable inputs, and waiting stages have a null key. Dry-run text
+prints the reason in parentheses, not the run key.
+
+JSON adds `outcome` and `run_key` without removing existing fields:
+
+- `status --json` and `status --explain --json` keep a `stages` array. Each
+  decided row includes the two fields after `upstream_stale`, before optional
+  `recovery` and `source`. Status remains `cached` for `skip`, `restore` and
+  `run_cache`, and `stale` for `run`, `cannot_run` and `waits`. A mapped stage
+  waiting to expand keeps `status: "not_expanded"`, adds `outcome: "waits"`
+  and `run_key: null`, and retains its empty `upstream_stale` list.
+- `repro --dry-run --json` and `run --dry-run --json` print one object whose
+  `stages` is a mapping from stage names to objects with `would_run`, `reason`,
+  `outcome` and `run_key`, then optional `source`. `would_run` is true for
+  `run`, `cannot_run` and `waits`; no stage is actually run. The optional
+  `would_remove` mapping names orphaned instances.
+- Execution's `repro --json` and `run --json` emit `stage_complete` JSONL
+  events with `outcome` and `run_key` after `reason` when a decision was made.
+  JSONL schema version stays **4**.
+
+The fields are absent where no stage decision was made: orphaned rows,
+hook-refused, blocked or cancelled events, expansion failures and leave-out
+refused or blocked rows. Mapped waiting rows have the fields only when they
+wait on a producer that is not current. CLI JSON `source` is always last and
+is emitted only when remote-row lookup is enabled; stale rows have none.
+Turning it off does not turn off local row lookup.
 
 ---
 
@@ -1632,7 +1690,7 @@ pivot config unset default_remote
 | `cache.dir` | Cache directory path | `<state dir>/cache` |
 | `cache.checkout_mode` | Checkout mode order; a hard link refused because the cache object is at the filesystem's link limit makes a copy instead | `hardlink,symlink,copy` |
 | `core.max_workers` | Most parallel workers (-1 = all CPUs); a run starts fewer when fewer of its stages can run at once | `-2` |
-| `core.run_history_retention` | Runs kept in run history. When the history holds more, each run's prune drops the oldest runs and the run-cache rows older than the oldest run it keeps, the row `pivot commit` files included ([Tier 3](../concepts/caching.md#tier-3-run-cache-o1-lookup)) | `100` |
+| `core.run_history_retention` | Runs kept in run history. When the history holds more, each run's prune drops the oldest runs and the run-cache rows older than the oldest run it keeps, the row `pivot commit` files included ([Run-cache keys and restores](../concepts/caching.md#run-cache-keys-and-restores)) | `100` |
 | `core.state_dir` | Where Pivot keeps lock files, the state database, the default cache, the RPC socket, secret keys and plot galleries. Set it in the project's `.pivot/config.yaml`; a global value is ignored with a warning, and `config set --global core.state_dir` is refused. Two projects must never point at the same directory | `.pivot` |
 | `resources` | Scheduler resource capacities | `{}` |
 | `remote.jobs` | Parallel transfer jobs | `20` |

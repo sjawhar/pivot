@@ -35,6 +35,7 @@ from pivot import (
     project,
     registry,
     run_history,
+    skip,
     types,
 )
 from pivot import state_dir as state_dir_mod
@@ -69,7 +70,7 @@ from pivot.engine.types import (
     StageStateChanged,
 )
 from pivot.executor import core as executor_core
-from pivot.executor import worker
+from pivot.executor import settle, worker
 from pivot.remote import protocol, run_cache
 from pivot.storage import artifact_lock, lock, member_skip, naming, ownership
 from pivot.storage import state as state_mod
@@ -77,12 +78,9 @@ from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactTag,
     CompletionType,
-    HashInfo,
-    LockData,
     OnError,
     OutputMessage,
     OutputMessageKind,
-    StageExplanation,
     StageResult,
     StageStatus,
     ensure_completion_type,
@@ -90,14 +88,13 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncGenerator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Iterator, Mapping
 
     import networkx as nx
     from anyio.abc import ObjectSendStream, TaskGroup, TaskStatus
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
     from pivot.registry import RegistryStageInfo
-    from pivot.storage.cache import CheckoutMode
 
 __all__ = ["Engine"]
 
@@ -133,14 +130,6 @@ class _RunState(Enum):
     IDLE = "idle"
     RUNNING = "running"
     CANCELLING = "cancelling"
-
-
-class _SkipOutcome(Enum):
-    """What the coordinator's skip check decided for one stage."""
-
-    RUN = "run"  # dispatch the stage to a worker
-    SKIPPED = "skipped"  # recorded cached; its outputs already match the lock
-    NEEDS_RESTORE = "needs_restore"  # cached, but outputs must first be written from the cache
 
 
 class _PendingStage(NamedTuple):
@@ -258,6 +247,49 @@ class _RunPush:
     no_commit: bool
     stop: anyio.Event
     finished: anyio.Event
+
+
+@dataclass(slots=True)
+class _RunScope:
+    """What one run's start passes, settle tasks and result path share
+    (``Engine._orchestrate_execution``)."""
+
+    tasks: TaskGroup  # the run's task group: each settle task, and the workers' output drain
+    cache_dir: pathlib.Path
+    overrides: parameters.ParamsOverrides
+    store_spec: store_mod.StoreSpec
+    force: bool
+    no_commit: bool
+    on_error: OnError
+    run_id: str
+    project_root: pathlib.Path
+    state_dir: pathlib.Path  # the run's default state directory
+    pickle_trials: executor_core.PickleTrials
+    results: dict[str, executor_core.ExecutionSummary] = field(
+        default_factory=dict[str, executor_core.ExecutionSummary]
+    )
+    start_times: dict[str, float] = field(default_factory=dict[str, float])
+    durations: dict[str, float] = field(default_factory=dict[str, float])
+    # One StateDB per state directory a result writes to
+    state_dbs: dict[pathlib.Path, state_mod.StateDB] = field(
+        default_factory=dict[pathlib.Path, state_mod.StateDB]
+    )
+    # The read-only StateDB of each state directory the settles read, opened once for the run
+    read_dbs: settle.ReadStateDBs = field(default_factory=settle.ReadStateDBs)
+    # The output queue and shutdown event of the drain the run's pool start started, if one did
+    drain: tuple[mp.Queue[OutputMessage], threading.Event] | None = None
+
+    def state_db(self, stage_state_dir: pathlib.Path) -> state_mod.StateDB:
+        """The run's StateDB of ``stage_state_dir``, opened once."""
+        if stage_state_dir not in self.state_dbs:
+            self.state_dbs[stage_state_dir] = state_mod.StateDB(stage_state_dir)
+        return self.state_dbs[stage_state_dir]
+
+    def close(self) -> None:
+        """Close every StateDB the run opened."""
+        for db in self.state_dbs.values():
+            db.close()
+        self.state_dbs.clear()
 
 
 # The states of a stage that ``Engine.active_stages`` lists as running, and as pending
@@ -436,13 +468,18 @@ def _deferred_writes_to_apply(
     ``nocommit:`` record, the remote index entries for what the run's reads fetched, and a
     run-cache row restored from the remote (run id ``run_history.REMOTE_RUN_ID``) are
     authoritative: the remote holds those whether or not the run is committed. The file hashes
-    are returned for the best-effort ``state.save_file_hashes``.
+    are returned for the best-effort ``state.save_file_hashes``, as are those of a result that
+    holds nothing but file hashes (a stage the coordinator's settle skipped or restored on its
+    lock) and those of a failed stage: a hash-cache save never fails a stage.
     """
-    if result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
-        return None, []
     if "deferred_writes" not in result:
         return None, []
     deferred = result["deferred_writes"]
+    file_hash_entries = deferred["file_hash_entries"] if "file_hash_entries" in deferred else []
+    if result["status"] not in (StageStatus.RAN, StageStatus.CACHED):
+        return None, file_hash_entries
+    if deferred.keys() <= {"file_hash_entries"}:
+        return None, file_hash_entries
     if not no_commit:
         return deferred, []
     writes = types.DeferredWrites()
@@ -457,7 +494,7 @@ def _deferred_writes_to_apply(
     ):
         writes["run_cache_input_hash"] = deferred["run_cache_input_hash"]
         writes["run_cache_entry"] = deferred["run_cache_entry"]
-    return writes or None, deferred["file_hash_entries"] if "file_hash_entries" in deferred else []
+    return writes or None, file_hash_entries
 
 
 def _split_project_writes(
@@ -633,7 +670,7 @@ def _remove_orphan(
             for directory in records:
                 with state_mod.StateDB(directory) as state_db:
                     state_db.apply_deferred_writes(
-                        instance, [], types.DeferredWrites(clear_no_commit_record=True)
+                        instance, types.DeferredWrites(clear_no_commit_record=True)
                     )
             lock.remove_stage_files(
                 expansion.instance_files([info], default_state_dir=default_state_dir).get(
@@ -765,6 +802,20 @@ def _failed_upstream(
     return None
 
 
+@contextlib.asynccontextmanager
+async def _run_task_group() -> AsyncGenerator[TaskGroup]:
+    """The run's task group. A lone error its body or one of its tasks raises leaves it as
+    itself, not in an ``ExceptionGroup``, as an error raised before any task started would: a
+    caller catches a fingerprint's ``PivotError`` or a ``HiddenDependencyError`` by its type."""
+    try:
+        async with anyio.create_task_group() as tasks:
+            yield tasks
+    except BaseExceptionGroup as group:
+        if len(group.exceptions) == 1:
+            raise group.exceptions[0] from None
+        raise
+
+
 class Engine:
     """Async coordinator for pipeline execution using anyio.
 
@@ -805,6 +856,29 @@ class Engine:
     # Workers the run's first submission starts: the run's resource width
     # (Scheduler.resource_width). Zero once that submission is made.
     _first_submission_workers: int
+    # The running run's settle tasks (``_settle_and_dispatch``): the stages still settling, an
+    # event a settle task sets once it has announced a stage it dispatched and once it ends
+    # (``_notify_progress``; the main loop renews it), the artifact locks each stage sent to a
+    # worker holds until it ends, and the decision that sent it there
+    _settling: set[str]
+    _settled: anyio.Event
+    _held_artifact_locks: dict[str, artifact_lock.LockHandle]
+    _decisions: dict[str, skip.Decision]
+    # The wake-up of the main loop's thread wait in progress (``_wait_for_progress``), which
+    # ``_notify_progress`` resolves on the event loop; None while no such wait runs
+    _wake: concurrent.futures.Future[None] | None
+    # Held while the pool starts, so two settles that reach `run` together start one pool; the
+    # run's first refusal of that start is kept here, and no start is tried again in the run
+    _pool_lock: anyio.Lock
+    _pool_refusal: exceptions.HiddenDependencyError | None
+    # Held by the one start pass that runs (``_start_ready_stages``); a start asked for meanwhile
+    # sets ``_start_again``, and the pass that holds it passes again
+    _start_lock: anyio.Lock
+    _start_again: bool
+    # Set once a settle of the running run finds its remote unreachable: no settle reads it after
+    _remote_unreachable: threading.Event
+    # What the running run's start passes, settle tasks and result path share
+    _run_scope: _RunScope | None
 
     # Run state machine (Task 10/11)
     _run_state: _RunState
@@ -951,6 +1025,17 @@ class Engine:
         self._worker_idle_timeout_s = None
         self._exit_on_completion = True
         self._first_submission_workers = 0
+        self._settling = set[str]()
+        self._settled = anyio.Event()
+        self._held_artifact_locks = dict[str, artifact_lock.LockHandle]()
+        self._decisions = dict[str, skip.Decision]()
+        self._wake = None
+        self._pool_lock = anyio.Lock()
+        self._pool_refusal = None
+        self._start_lock = anyio.Lock(fast_acquire=True)
+        self._start_again = False
+        self._remote_unreachable = threading.Event()
+        self._run_scope = None
 
         # Run state machine (Task 10/11)
         self._run_state = _RunState.IDLE
@@ -2133,11 +2218,12 @@ class Engine:
         remote_run_cache: run_cache.RemoteRef | None = None,
         push: run_cache.RemoteRef | None = None,
     ) -> dict[str, executor_core.ExecutionSummary]:
-        """Orchestrate parallel stage execution with the async event loop. Each stage sent to a
-        worker reads its run-cache row from ``remote_run_cache`` (None: none) when it has no lock
-        that matches and no local row, until a stage finds that remote unreachable. Each stage
-        the run finishes is pushed to ``push`` (None: none) as soon as its writes are applied,
-        and the run waits for its pushes before it writes its history."""
+        """Orchestrate parallel stage execution with the async event loop. Each ready stage is
+        settled in the coordinator (``settle.settle_stage``), whose decision reads its run-cache
+        row from ``remote_run_cache`` (None: none) when it has no lock that matches and no local
+        row, until a settle finds that remote unreachable; only a stage that must run goes to a
+        worker. Each stage the run finishes is pushed to ``push`` (None: none) as soon as its
+        writes are applied, and the run waits for its pushes before it writes its history."""
         import datetime
 
         from pivot import discovery
@@ -2400,10 +2486,13 @@ class Engine:
         # A template holds no resource: it runs nothing, its instances do
         stage_resources.update({name: {} for name in run_templates})
 
-        # Load config. Startup and every reload check params.yaml, so in watch mode an error
-        # here is an edit the watcher has not reported yet: the pipeline becomes invalid.
+        # Load config. Startup and every reload check params.yaml, so in watch mode an error here
+        # is an edit the watcher has not reported yet: the pipeline becomes invalid. A value the
+        # params class of one of the pipeline's own stages rejects is no error here: that stage's
+        # settle decides cannot_run and sends it to no worker. No instance is added yet, so each
+        # instance key's values are checked here.
         try:
-            overrides = parameters.load_params_yaml(pipeline)
+            overrides = parameters.load_params_yaml(pipeline, validate_values=False)
         except (pivot_exceptions.ParamsError, pivot_exceptions.PipelineConfigError) as exc:
             if not self._watches_filesystem():
                 raise
@@ -2429,8 +2518,9 @@ class Engine:
             templates=run_templates,
         )
 
-        # Worker pool is created lazily on first worker dispatch (see _ensure_worker_pool).
-        # If all stages skip in the coordinator, the pool is never started.
+        # Each ready stage is settled in the coordinator (``_settle_and_dispatch``); the worker
+        # pool starts the first time a settle sends a stage to run (``_ensure_worker_pool``), so a
+        # run whose every stage is cached starts none.
 
         # Track results, start times, and actual durations
         results: dict[str, executor_core.ExecutionSummary] = {}
@@ -2438,15 +2528,9 @@ class Engine:
         stage_durations: dict[str, float] = {}
         # This run's trial pickles of the modules sent with its stages (`PickleTrials`)
         pickle_trials: executor_core.PickleTrials = {}
-
         # Per-stage StateDB cache: routes deferred writes to correct database
         state_dbs = dict[pathlib.Path, state_mod.StateDB]()
-
-        def _get_state_db(stage_state_dir: pathlib.Path) -> state_mod.StateDB:
-            """Get or open a StateDB for the given state_dir."""
-            if stage_state_dir not in state_dbs:
-                state_dbs[stage_state_dir] = state_mod.StateDB(stage_state_dir)
-            return state_dbs[stage_state_dir]
+        read_dbs = settle.ReadStateDBs()
 
         # The lock and listing files as they stand before this run, so the run names each one
         # it writes that git ignores, whatever path wrote it (a run, a run-cache restore).
@@ -2478,11 +2562,27 @@ class Engine:
         self._run_remote_run_cache = remote_run_cache
         run_push = await self._start_pushes(push, cache_dir, no_commit=no_commit)
         self._run_push = run_push
+        # This run settles anew: no stage settles or holds artifact locks yet, no wait of the
+        # main loop is in progress, no settle found the remote unreachable, and no start of the
+        # pool was refused
+        self._settling.clear()
+        self._held_artifact_locks.clear()
+        self._decisions.clear()
+        self._wake = None
+        self._start_again = False
+        self._pool_refusal = None
+        self._remote_unreachable = threading.Event()
+        store_spec = store_mod.StoreSpec(
+            cache_dir=str(cache_dir / "files"),
+            project_root=str(project_root),
+            pipeline_name=pipeline.name,
+            input_bindings=pipeline.input_bindings,
+            checkout_modes=checkout_modes,
+        )
 
-        child_refusal: exceptions.HiddenDependencyError | None = None
         try:
-            # Ensure default StateDB exists before skip checks
-            _get_state_db(default_state_dir)
+            # Ensure default StateDB exists before the settles read it
+            state_dbs[default_state_dir] = state_mod.StateDB(default_state_dir)
 
             # The instances a stage of the run keeps from when it was mapped go before any stage
             # starts, unless the run commits nothing: a --no-commit run commits no lock, so it
@@ -2503,252 +2603,111 @@ class Engine:
                         InstancesRemoved(type="instances_removed", stage=stage, removed=instances)
                     )
 
-            # Start initial ready stages (may skip all in coordinator, or lazily create pool)
-            await self._start_ready_stages(
-                cache_dir=cache_dir,
-                overrides=overrides,
-                checkout_modes=checkout_modes,
-                force=force,
-                no_commit=no_commit,
-                stage_start_times=stage_start_times,
-                run_id=run_id,
-                project_root=project_root,
-                state_dir=default_state_dir,
-                results=results,
-                pickle_trials=pickle_trials,
-            )
-
-            # Only start drain thread and main loop if workers were dispatched in this run.
-            if self._worker_pool is not None and self._worker_pool.in_run:
-                output_queue = self._worker_pool.output_queue()
-                shutdown_event = self._worker_pool.shutdown_event()
-
-                # Three-tier shutdown strategy for drain thread:
-                # 1. Sentinel message (None) - primary happy-path signal
-                # 2. shutdown_event - fallback when sentinel delivery fails or queue stays busy
-                # 3. abandon_on_cancel + timeout - final backstop prevents indefinite blocking
-                # All three are needed to handle different failure modes (PR #400 proved this).
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(self._drain_output_queue, output_queue, shutdown_event)
-                    try:
-                        # Main execution loop
-                        while self._futures:
+            # The run's task group holds every settle task and the workers' output drain. The
+            # main loop runs while a stage settles, runs, or a start pass is under way.
+            async with _run_task_group() as tasks:
+                scope = _RunScope(
+                    tasks=tasks,
+                    cache_dir=cache_dir,
+                    overrides=overrides,
+                    store_spec=store_spec,
+                    force=force,
+                    no_commit=no_commit,
+                    on_error=on_error,
+                    run_id=run_id,
+                    project_root=project_root,
+                    state_dir=default_state_dir,
+                    pickle_trials=pickle_trials,
+                    results=results,
+                    start_times=stage_start_times,
+                    durations=stage_durations,
+                    state_dbs=state_dbs,
+                    read_dbs=read_dbs,
+                )
+                self._run_scope = scope
+                try:
+                    await self._start_ready_stages(scope)
+                    while self._futures or self._settling or self._start_lock.locked():
+                        if (
+                            self._futures
+                            and self._worker_pool is not None
+                            and self._worker_pool.in_run
+                        ):
                             self._worker_pool.run_due_keepalives()
-                            # Snapshot futures keys before passing to thread to avoid
-                            # "dictionary changed size during iteration" race condition.
-                            # The main async loop can modify _futures while thread waits.
-                            futures_snapshot = list(self._futures.keys())
-                            # Use default argument to capture snapshot by value, not reference
-                            done = await anyio.to_thread.run_sync(
-                                lambda fs=futures_snapshot: self._wait_for_futures_snapshot(
-                                    fs, timeout=0.1
-                                )
+                        for future in await self._wait_for_progress():
+                            await self._collect(future, scope)
+
+                        # Check error mode
+                        if on_error == OnError.FAIL:
+                            await self._apply_fail_fast(results, run_id)
+
+                        # Start more stages if slots available
+                        await self._start_ready_stages(scope)
+
+                    # Diagnostic: log stages not in results after main loop
+                    missing_by_state: dict[str, list[str]] = {}
+                    for name, state in self._scheduler.stage_states.items():
+                        if name not in results:
+                            missing_by_state.setdefault(state.name, []).append(name)
+                    if missing_by_state:
+                        for state_name, names in missing_by_state.items():
+                            _logger.debug(
+                                "Stages not in results (state=%s): %s",
+                                state_name,
+                                names[:10] if len(names) > 10 else names,
                             )
 
-                            for future in done:
-                                pending = self._futures.pop(future)
-                                stage_name = pending.stage_name
-                                start_time = stage_start_times.get(stage_name, time.perf_counter())
-
-                                try:
-                                    result = future.result()
-                                    self._report_remote_read(result)
-                                    if "user_code_files" in result:
-                                        self._worker_pool.record_user_code_files(
-                                            result["user_code_files"]
-                                        )
-                                    duration_ms = await self._handle_stage_completion(
-                                        stage_name,
-                                        result,
-                                        start_time,
-                                        default_state_dir,
-                                        run_id=run_id,
-                                    )
-                                    stage_durations[stage_name] = duration_ms
-
-                                    writes, file_hash_entries = _deferred_writes_to_apply(
-                                        result, no_commit=no_commit
-                                    )
-                                    if writes is not None or file_hash_entries:
-                                        stage_info = self._get_stage(stage_name)
-                                        stage_state_dir = registry.get_stage_state_dir(
-                                            stage_info, default_state_dir
-                                        )
-                                        if writes is not None:
-                                            output_paths = [
-                                                types.identity_key(out.identity)
-                                                for out in stage_info["outs"]
-                                            ]
-                                            writes, project_writes = _split_project_writes(
-                                                writes, stage_state_dir, default_state_dir
-                                            )
-                                            _get_state_db(stage_state_dir).apply_deferred_writes(
-                                                stage_name, output_paths, writes
-                                            )
-                                            if project_writes is not None:
-                                                _get_state_db(
-                                                    default_state_dir
-                                                ).apply_deferred_writes(
-                                                    stage_name, [], project_writes
-                                                )
-                                        if file_hash_entries:
-                                            state_mod.save_file_hashes(
-                                                stage_state_dir, file_hash_entries, create=False
-                                            )
-                                        if "lock_written" in result and result["lock_written"]:
-                                            # The expansion of a mapped stage and every other
-                                            # read later in this run take the lock this stage
-                                            # just wrote, before any run record names it.
-                                            lock.record_lock_written(stage_name, stage_state_dir)
-
-                                    self._queue_push(
-                                        stage_name, result, default_state_dir, on_lock=False
-                                    )
-
-                                    # Record result
-                                    results[stage_name] = executor_core.ExecutionSummary(
-                                        status=result["status"],
-                                        reason=result["reason"],
-                                        input_hash=result["input_hash"],
-                                    )
-
-                                except Exception as e:
-                                    # A service manager can SIGTERM the worker cgroup at the
-                                    # same time it stops pivot. Let cancellation win over a late
-                                    # TerminatedWorkerError so a deliberate stop is not logged
-                                    # as a stage failure.
-                                    await anyio.lowlevel.checkpoint_if_cancelled()
-                                    error = pending.call.refusal_for(e)
-                                    # One line names the stage and why; --verbose shows the
-                                    # traceback. The reason records the selected error, and the
-                                    # console prints no second copy under the stage line.
-                                    _logger.error(
-                                        "Stage %s failed: %s",
-                                        stage_name,
-                                        exceptions.describe_error(error),
-                                    )
-                                    _logger.debug(
-                                        "Traceback of stage %s's failure", stage_name, exc_info=True
-                                    )
-                                    self._worker_pool.mark_workers_unverified()
-                                    failed_result = StageResult(
-                                        display_reason="",
-                                        status=StageStatus.FAILED,
-                                        reason=str(error),
-                                        input_hash=None,
-                                        output_lines=[],
-                                    )
-                                    duration_ms = await self._handle_stage_completion(
-                                        stage_name,
-                                        failed_result,
-                                        start_time,
-                                        default_state_dir,
-                                        run_id=run_id,
-                                    )
-                                    stage_durations[stage_name] = duration_ms
-                                    results[stage_name] = executor_core.ExecutionSummary(
-                                        status=StageStatus.FAILED,
-                                        reason=str(error),
-                                        input_hash=None,
-                                    )
-
-                            # Check error mode
-                            if on_error == OnError.FAIL:
-                                await self._apply_fail_fast(results, run_id)
-
-                            # Start more stages if slots available
-                            if not self._scheduler.stop_starting_new:
-                                await self._start_ready_stages(
-                                    cache_dir=cache_dir,
-                                    overrides=overrides,
-                                    checkout_modes=checkout_modes,
-                                    force=force,
-                                    no_commit=no_commit,
-                                    stage_start_times=stage_start_times,
-                                    run_id=run_id,
-                                    project_root=project_root,
-                                    state_dir=default_state_dir,
-                                    results=results,
-                                    pickle_trials=pickle_trials,
-                                )
-
-                        # Diagnostic: log stages not in results after main loop
-                        missing_by_state: dict[str, list[str]] = {}
-                        for name, state in self._scheduler.stage_states.items():
-                            if name not in results:
-                                missing_by_state.setdefault(state.name, []).append(name)
-                        if missing_by_state:
-                            for state_name, names in missing_by_state.items():
-                                _logger.debug(
-                                    "Stages not in results (state=%s): %s",
-                                    state_name,
-                                    names[:10] if len(names) > 10 else names,
-                                )
-
-                        # Handle any blocked stages not yet processed
-                        for name, state in self._scheduler.stage_states.items():
-                            if state == StageExecutionState.BLOCKED and name not in results:
-                                failed_upstream = _failed_upstream(
-                                    self._graph, name, results
-                                ) or _first_failed(results)
-                                await self._emit_terminal_stage(
-                                    name,
-                                    StageStatus.BLOCKED,
-                                    f"upstream '{failed_upstream}' failed",
-                                    results,
-                                    run_id=run_id,
-                                )
-
-                        # Send sentinel to stop blocking drain thread without blocking event loop.
-                        # Not redundant: this is the primary shutdown signal for the drain thread;
-                        # the finally sentinel below is the fallback for exception paths.
-                        with contextlib.suppress(queue.Full, OSError, BrokenPipeError):
-                            output_queue.put_nowait(None)
-
-                    finally:
-                        # Ensure drain thread can exit even on exception path.
+                    # Handle any blocked stages not yet processed
+                    for name, state in self._scheduler.stage_states.items():
+                        if state == StageExecutionState.BLOCKED and name not in results:
+                            failed_upstream = _failed_upstream(
+                                self._graph, name, results
+                            ) or _first_failed(results)
+                            await self._emit_terminal_stage(
+                                name,
+                                StageStatus.BLOCKED,
+                                f"upstream '{failed_upstream}' failed",
+                                results,
+                                run_id=run_id,
+                            )
+                finally:
+                    # The drain thread exits on the sentinel, or on the shutdown event when the
+                    # sentinel cannot be delivered; its own timeout and abandonment back them up.
+                    if scope.drain is not None:
+                        output_queue, shutdown_event = scope.drain
                         shutdown_event.set()
                         try:
                             output_queue.put_nowait(None)
-                        except (OSError, queue.Full) as exc:
+                        except (OSError, queue.Full, BrokenPipeError) as exc:
                             _logger.debug(
                                 "Sentinel send failed (will rely on shutdown_event): %s", exc
                             )
 
             if self._cancel_event.is_set():
                 await self._finalize_cancelled_stages(results, run_id)
-
-        except exceptions.HiddenDependencyError as exc:
-            # A one-shot command reports the refusal once, as its Error, with no stage line.
-            if self._exit_on_completion:
-                raise
-            child_refusal = exc
-            # Pool admission failed before submission. A persistent session records it as the
-            # run's failure through ordinary failed-stage completion and fail-fast events, so
-            # sinks, the scheduler and run history agree on the result.
-            for name, state in list(self._scheduler.stage_states.items()):
-                if state == StageExecutionState.PREPARING:
-                    result = StageResult(
-                        status=StageStatus.FAILED,
-                        reason=str(exc),
-                        display_reason="",
-                        input_hash=None,
-                        output_lines=[],
-                    )
-                    stage_durations[name] = await self._handle_stage_completion(
-                        name, result, time.perf_counter(), default_state_dir, run_id=run_id
-                    )
-                    results[name] = executor_core.ExecutionSummary(
-                        status=StageStatus.FAILED, reason=str(exc), input_hash=None
-                    )
-            await self._apply_fail_fast(results, run_id)
         finally:
-            # Close StateDBs first, then release this run's output queue after its drain exits.
+            # Let go of every artifact lock a stage still holds, close StateDBs, then release
+            # this run's output queue after its drain exits. A worker writes under the locks its
+            # settle took (``artifact_locks_held``), so a run that ends with a stage still running
+            # (its task group cancelled, as a serve stop or a TUI quit does) stops its workers
+            # first: no worker writes once its locks are let go.
             with anyio.CancelScope(shield=True):
+                if self._worker_pool is not None and any(
+                    not future.done() for future in self._futures
+                ):
+                    try:
+                        await anyio.to_thread.run_sync(self._worker_pool.hard_cancel)
+                    except OSError as exc:
+                        _logger.debug("Stopping the workers failed (may already be dead): %s", exc)
+                for handle in self._held_artifact_locks.values():
+                    handle.release()
+                self._held_artifact_locks.clear()
                 for db in state_dbs.values():
                     db.close()
                 state_dbs.clear()
+                read_dbs.close()
 
+            self._run_scope = None
             if self._worker_pool is not None and self._worker_pool.in_run:
                 self._worker_pool.end_run()
             self._map_run = None
@@ -2763,6 +2722,12 @@ class Engine:
                     await run_push.finished.wait()
             finally:
                 lock.clear_locks_written()
+
+        # A one-shot command reports a refused start of the pool once, as its Error, with no
+        # stage line, once every settle has ended (``_meet_pool_refusal``).
+        refusal = self._pool_refusal
+        if refusal is not None and self._exit_on_completion:
+            raise refusal
 
         # Write run history after execution completes. The record's order holds each instance
         # the run added (stage_order grows with every expansion), and no template; its targets
@@ -2783,26 +2748,23 @@ class Engine:
             state_dir=default_state_dir,
         )
         self._warn_ignored_committed_files(committed_before, project_root)
-        if child_refusal is not None:
-            raise child_refusal
+        if refusal is not None:
+            # A session's stages that needed a worker failed with the refusal; the session logs
+            # it once (``_run_execution_task``)
+            raise refusal
         return results
 
     def _wait_for_futures_snapshot(
-        self, futures: list[concurrent.futures.Future[StageResult]], timeout: float
-    ) -> set[concurrent.futures.Future[StageResult]]:
-        """Wait for futures with timeout. Called from thread.
-
-        Takes a snapshot of futures to avoid race conditions with the main async
-        loop that may modify self._futures concurrently.
-        """
-        if not futures:
-            return set()
-        done, _ = concurrent.futures.wait(
+        self, futures: Iterable[concurrent.futures.Future[Any]], timeout: float
+    ) -> None:
+        """Wait, on a worker thread, until one of ``futures`` is done or ``timeout`` ends. They
+        are a copy of the stage futures, which the event loop changes meanwhile, and the wait's
+        wake-up (``_wake``), so their results differ in type (``Any``)."""
+        concurrent.futures.wait(
             futures,
             timeout=timeout,
             return_when=concurrent.futures.FIRST_COMPLETED,
         )
-        return done
 
     async def _apply_fail_fast(
         self, results: dict[str, executor_core.ExecutionSummary], run_id: str
@@ -2849,21 +2811,12 @@ class Engine:
         shutdown_event: threading.Event,
     ) -> None:
         """Drain output messages from worker processes: emit a LogLine event for each log line,
-        move a stage's execution state, and name the run's remote as soon as a worker says a
-        stage's row read found it unreachable (``_name_unreachable_remote``).
+        and move a stage's execution state.
 
         Runs a blocking thread that calls queue.get() without polling.
         The thread exits when it receives a sentinel (None).
         Messages are forwarded into the async event loop via anyio.from_thread.run.
         """
-
-        def _remote_unreachable(line: str) -> None:
-            # Runs on the event loop. Once this run's shutdown event is set the run sends no more
-            # stages, so the message changes nothing for it; a drain thread the run abandoned on
-            # its way out can still deliver one while the next run goes on, whose remote it must
-            # not clear.
-            if not shutdown_event.is_set():
-                self._name_unreachable_remote(line)
 
         def _blocking_drain() -> None:
             saw_shutdown = False
@@ -2905,13 +2858,6 @@ class Engine:
                         if current >= new_state:
                             continue
                         anyio.from_thread.run(self._set_stage_state, msg["stage"], new_state)
-                    except Exception:
-                        break
-                    continue
-
-                if msg["kind"] == OutputMessageKind.REMOTE_UNREACHABLE:
-                    try:
-                        anyio.from_thread.run_sync(_remote_unreachable, msg["line"])
                     except Exception:
                         break
                     continue
@@ -3007,210 +2953,477 @@ class Engine:
         """Check whether a ready stage has all requested resources available."""
         return self._scheduler.can_start(stage_name)
 
-    async def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
-        """Lazily begin this run's worker pool on first worker dispatch. Its check of the
-        children's imports runs off this event loop (``WorkerPool.start``)."""
-        if self._worker_pool is None:
-            self._worker_pool = worker_pool_mod.WorkerPool()
-        if not self._worker_pool.in_run:
-            await self._worker_pool.start(
-                max_workers=self._effective_max_workers,
-                loader_modules=registry.loader_modules(self._require_pipeline()),
-                idle_timeout_s=self._worker_idle_timeout_s,
-                track_remote_unreachable=self._run_remote_run_cache is not None,
-            )
-        return self._worker_pool
+    async def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool | None:
+        """This run's worker pool, begun the first time a settle sends a stage to run; None when
+        its start was refused (``exceptions.HiddenDependencyError``). Its check of the
+        children's imports runs off this event loop (``WorkerPool.start``).
 
-    async def _cancel_unsubmitted(
-        self,
-        stage_name: str,
-        results: dict[str, executor_core.ExecutionSummary],
-        run_id: str,
-    ) -> bool:
-        """End ``stage_name``, admitted but not yet submitted, as cancelled when this run is
-        cancelled, releasing its resources. A cancel can arrive while the coordinator's skip
-        check or the pool's start awaited; no stage goes to the pool after it."""
-        if not self._cancel_event.is_set():
+        One start at a time (``_pool_lock``), so two settles that reach `run` together start one
+        pool. The run's first refusal is kept before the lock is let go, and no start is tried
+        again in the run. The first start that returns in the run starts the drain of the
+        workers' output in the run's task group."""
+        async with self._pool_lock:
+            if self._pool_refusal is not None:
+                return None
+            if self._worker_pool is None:
+                self._worker_pool = worker_pool_mod.WorkerPool()
+            pool = self._worker_pool
+            if not pool.in_run:
+                try:
+                    await pool.start(
+                        max_workers=self._effective_max_workers,
+                        loader_modules=registry.loader_modules(self._require_pipeline()),
+                        idle_timeout_s=self._worker_idle_timeout_s,
+                    )
+                except exceptions.HiddenDependencyError as refusal:
+                    self._pool_refusal = refusal
+                    return None
+            scope = self._run_scope
+            if scope is not None and scope.drain is None:
+                scope.drain = (pool.output_queue(), pool.shutdown_event())
+                scope.tasks.start_soon(self._drain_output_queue, *scope.drain)
+            return pool
+
+    async def _cancel_unsubmitted(self, stage_name: str, scope: _RunScope) -> bool:
+        """End ``stage_name``, settled to run but not submitted, as cancelled when this run
+        starts no more stages: it was cancelled, or a stage failed under fail-fast. Its resources
+        are released; the settle task lets its artifact locks go."""
+        if not (self._cancel_event.is_set() or self._scheduler.stop_starting_new):
             return False
         self._scheduler.release_resources(stage_name)
         await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
         await self._emit_terminal_stage(
-            stage_name,
-            StageStatus.CANCELLED,
-            "cancelled",
-            results,
-            run_id=run_id,
+            stage_name, StageStatus.CANCELLED, "cancelled", scope.results, run_id=scope.run_id
         )
         return True
 
-    async def _start_ready_stages(
-        self,
-        cache_dir: pathlib.Path,
-        overrides: parameters.ParamsOverrides,
-        checkout_modes: list[CheckoutMode],
-        force: bool,
-        no_commit: bool,
-        stage_start_times: dict[str, float],
-        run_id: str,
-        project_root: pathlib.Path,
-        state_dir: pathlib.Path,
-        results: dict[str, executor_core.ExecutionSummary],
-        pickle_trials: executor_core.PickleTrials,
-    ) -> None:
-        """Start all eligible stages up to max_workers."""
+    async def _start_ready_stages(self, scope: _RunScope) -> None:
+        """Start the ready stages the worker count leaves room for, each settled in a task of its
+        own (``_settle_and_dispatch``). One pass runs at a time: a start asked for while a pass
+        runs asks that pass to pass again, and the pass that runs passes again until a pass
+        starts nothing and none was asked for."""
         if self._scheduler.stop_starting_new:
             return
-
-        pipeline = self._require_pipeline()
-        store_spec = store_mod.StoreSpec(
-            cache_dir=str(cache_dir / "files"),
-            project_root=str(project_root),
-            pipeline_name=pipeline.name,
-            input_bindings=pipeline.input_bindings,
-            checkout_modes=checkout_modes,
-        )
-        started = 0
-        max_to_start = self._effective_max_workers - len(self._futures)
-        if max_to_start <= 0:
+        if self._start_lock.locked():
+            self._start_again = True
             return
-
-        # Shared read-only StateDBs for skip checks (one per state_dir).
-        # Closed after the loop to avoid repeated LMDB open/close per stage.
-        skip_state_dbs = dict[pathlib.Path, state_mod.StateDB]()
-        try:
-            for stage_name in self._stage_names_as_added():
-                if started >= max_to_start:
+        async with self._start_lock:
+            while True:
+                self._start_again = False
+                started = await self._start_ready_pass(scope)
+                if not started and not self._start_again:
                     break
 
-                if self._cancel_event.is_set():
+    async def _start_ready_pass(self, scope: _RunScope) -> int:
+        """One pass over the schedule: start each ready stage whose resources are free while the
+        stages settling and running stay within the worker count, as a settle task of the run's
+        task group. A template adds its instances, which the pass reaches. Returns how many
+        stages it started."""
+        if self._scheduler.stop_starting_new or (
+            self._pool_refusal is not None and self._exit_on_completion
+        ):
+            return 0
+        pipeline = self._require_pipeline()
+        started = 0
+        for stage_name in self._stage_names_as_added():
+            if self._effective_max_workers - len(self._futures) - len(self._settling) <= 0:
+                break
+            if self._cancel_event.is_set() or self._scheduler.stop_starting_new:
+                break
+            if not self._can_start_stage(stage_name):
+                continue
+
+            # A template starts no worker: it adds its instances, which this loop reaches.
+            # One that fails under fail-fast stops this pass, as a failed stage stops the next.
+            if self._map_run is not None and stage_name in self._map_run.templates:
+                await self._expand_template(stage_name, self._map_run, scope.results, scope.run_id)
+                # An expanded template has no result; a failed one has its failure
+                if self._map_run.fail_fast and stage_name in scope.results:
+                    await self._apply_fail_fast(scope.results, scope.run_id)
                     break
+                continue
 
-                if not self._can_start_stage(stage_name):
-                    continue
-
-                # A template starts no worker: it adds its instances, which this loop reaches.
-                # One that fails under fail-fast stops this pass, as a failed stage stops the next.
-                if self._map_run is not None and stage_name in self._map_run.templates:
-                    await self._expand_template(stage_name, self._map_run, results, run_id)
-                    # An expanded template has no result; a failed one has its failure
-                    if self._map_run.fail_fast and stage_name in results:
-                        await self._apply_fail_fast(results, run_id)
-                        break
-                    continue
-
-                # Reserve every resource before checking the next ready stage.
-                self._scheduler.acquire_resources(stage_name)
-
-                # Transition to PREPARING
+            # Reserve every resource, and count the stage as settling, before the first await
+            self._scheduler.acquire_resources(stage_name)
+            self._settling.add(stage_name)
+            started += 1
+            try:
                 await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
+                worker_info = executor_core.prepare_worker_info(
+                    self._get_stage(stage_name),
+                    pipeline,
+                    scope.overrides,
+                    scope.run_id,
+                    scope.force,
+                    scope.no_commit,
+                    scope.project_root,
+                    default_state_dir=scope.state_dir,
+                    store_spec=scope.store_spec,
+                )
+            except BaseException:
+                self._settling.discard(stage_name)
+                raise
+            scope.start_times[stage_name] = time.perf_counter()
+            scope.tasks.start_soon(self._settle_and_dispatch, stage_name, worker_info, scope)
+        return started
 
-                stage_info = self._get_stage(stage_name)
+    def _lock_waiter(self, stage_name: str) -> artifact_lock.StatusCallback:
+        """The status callback of ``stage_name``'s settle, which runs on a worker thread: the
+        first time an artifact lock is not free, the stage is moved to WAITING_ON_LOCK."""
+        waiting = threading.Event()
 
-                try:
-                    skipped = await self._try_skip_in_coordinator(
+        def _waiting(_key: str, _mode: artifact_lock.LockMode, _elapsed: float) -> None:
+            if waiting.is_set():
+                return
+            waiting.set()
+            anyio.from_thread.run(
+                self._set_stage_state, stage_name, StageExecutionState.WAITING_ON_LOCK
+            )
+
+        return _waiting
+
+    async def _settle_and_dispatch(
+        self, stage_name: str, worker_info: worker.WorkerStageInfo, scope: _RunScope
+    ) -> None:
+        """Settle one ready stage in the coordinator (``settle.settle_stage``, on a worker
+        thread) and do what it settled: a cached or failed result takes the path a worker's
+        result takes (``_complete_stage``), and a stage that must run goes to a worker with its
+        artifact locks held (``_dispatch``). A stage that finished meanwhile keeps its result.
+
+        An error of this task before a worker took the stage fails its stage alone, with
+        ``Error: <message>``, and no sibling is cancelled. Once a worker took it (the run's record
+        of its call, ``_submitted``), the handle is the call's, also when the stage's
+        announcement is cancelled or fails: an error then ends the run, whose cleanup stops the
+        workers before it lets their artifact locks go. Whatever happens, a handle no worker took
+        is let go, the stage stops counting as settling, and the main loop's wait is woken
+        (``_notify_progress``); unless the task ends the run, the next ready stages are started."""
+        settled: settle.Settled | None = None
+        try:
+            try:
+                settled = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        settle.settle_stage,
                         stage_name,
-                        stage_info,
-                        overrides,
-                        force,
-                        store_spec,
-                        state_dir,
-                        project_root,
-                        results,
-                        run_id,
-                        skip_state_dbs=skip_state_dbs,
-                        no_commit=no_commit,
+                        worker_info,
+                        scope.cache_dir,
+                        remote=self._run_remote_run_cache,
+                        remote_unreachable=self._remote_unreachable,
+                        on_lock_status=self._lock_waiter(stage_name),
+                        read_dbs=scope.read_dbs,
                     )
-                except Exception:
-                    _logger.debug(
-                        "Coordinator skip check failed for %s, dispatching to worker",
-                        stage_name,
-                        exc_info=True,
-                    )
-                    skipped = False
-                if skipped:
-                    continue
-                # The skip check leaves the stage WAITING_ON_LOCK when the lock vanished under its
-                # artifact locks or the check raised. Unsubmitted, it is PREPARING: the state whose
-                # stages a refused pool start completes as failed (_orchestrate_execution). Only
-                # that state is restored, so no other state the check left is rewound.
+                )
                 if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:
                     await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
-                # A watch event may cancel this run while its coordinator skip check awaited.
-                if await self._cancel_unsubmitted(stage_name, results, run_id):
-                    continue
-
-                # Stage must run — lazily create pool on first dispatch
-                started += 1
-                pool = await self._ensure_worker_pool()
-                if await self._cancel_unsubmitted(stage_name, results, run_id):
-                    continue
-                worker_info = executor_core.prepare_worker_info(
-                    stage_info,
-                    pipeline,
-                    overrides,
-                    run_id,
-                    force,
-                    no_commit,
-                    project_root,
-                    default_state_dir=state_dir,
-                    store_spec=store_spec,
-                    pickle_trials=pickle_trials,
-                    remote_run_cache=self._run_remote_run_cache,
+                self._report_remote_read(settled)
+                if stage_name in scope.results:
+                    return
+                if settled.result is None:
+                    await self._dispatch(stage_name, worker_info, settled, scope)
+                    return
+                await self._complete_stage(
+                    stage_name,
+                    settled.result,
+                    scope.start_times.get(stage_name, time.perf_counter()),
+                    scope,
+                    on_lock=settled.decision.outcome in ("skip", "restore"),
                 )
-                if (
-                    worker_info["remote_run_cache"] is not None
-                    and (unreachable_event := pool.remote_unreachable_event) is not None
+                if settled.result["status"] == StageStatus.FAILED and (
+                    scope.on_error == OnError.FAIL
                 ):
-                    worker_info["remote_unreachable_event"] = unreachable_event
+                    await self._apply_fail_fast(scope.results, scope.run_id)
+            except Exception as exc:
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                if self._submitted(stage_name):
+                    raise
+                await self._fail_stage(stage_name, exc, scope)
+        finally:
+            if settled is not None and settled.held is not None and not self._submitted(stage_name):
+                settled.held.release()
+            self._settling.discard(stage_name)
+            self._notify_progress()
+        await self._start_ready_stages(scope)
 
-                active_after_parent = len(self._futures)
-                prestart_limit = self._effective_max_workers - active_after_parent
-                direct_consumers = self._scheduler.preview_direct_consumers(
-                    stage_name,
-                    limit=prestart_limit,
+    def _submitted(self, stage_name: str) -> bool:
+        """Whether a worker took ``stage_name``'s call and its result is not collected yet: the
+        run's record of the call (``_futures``), which ``_dispatch`` makes before it announces
+        the stage."""
+        return any(pending.stage_name == stage_name for pending in self._futures.values())
+
+    async def _fail_stage(self, stage_name: str, error: Exception, scope: _RunScope) -> None:
+        """Fail ``stage_name``, which has no result yet, for an error of its settle or of its
+        result's path: FAILED, outcome ``cannot_run``, reason ``Error: <message>``, through the
+        path every result takes, and fail-fast after it. One line names the stage and why;
+        --verbose shows the traceback."""
+        message = exceptions.describe_error(error)
+        _logger.error("Stage %s failed: %s", stage_name, message)
+        _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=error)
+        if stage_name in scope.results:
+            return
+        await self._complete_stage(
+            stage_name,
+            StageResult(
+                status=StageStatus.FAILED,
+                reason=display.compose("Error: {message}", message=message),
+                display_reason="",
+                outcome="cannot_run",
+                run_key=None,
+                input_hash=None,
+                output_lines=[],
+            ),
+            scope.start_times.get(stage_name, time.perf_counter()),
+            scope,
+            on_lock=False,
+        )
+        if scope.on_error == OnError.FAIL:
+            await self._apply_fail_fast(scope.results, scope.run_id)
+
+    async def _dispatch(
+        self,
+        stage_name: str,
+        worker_info: worker.WorkerStageInfo,
+        settled: settle.Settled,
+        scope: _RunScope,
+    ) -> None:
+        """Send a stage its settle sent to run to a worker, with the decision that sent it and
+        its artifact locks held (``worker.WorkerStageInfo``), and announce it with the decision's
+        explanation. A stored refusal of the pool's start, or one this start meets, takes the
+        pool-refusal path (``_meet_pool_refusal``); a run that starts no more stages cancels it.
+        Once the pool takes the call, the run records it, the locks it holds and its decision
+        (``_futures``, ``_held_artifact_locks``, ``_decisions``) before the announcement: the
+        stage's completion, or the run's cleanup, lets the locks go. Once the stage is announced,
+        the main loop's wait is woken (``_notify_progress``)."""
+        decision = settled.decision
+        if self._pool_refusal is not None:
+            await self._meet_pool_refusal(stage_name, decision, scope)
+            return
+        if await self._cancel_unsubmitted(stage_name, scope):
+            return
+        pool = await self._ensure_worker_pool()
+        if pool is None:
+            await self._meet_pool_refusal(stage_name, decision, scope)
+            return
+        # A cancel can arrive while the pool started; no stage goes to the pool after it
+        if stage_name in scope.results or await self._cancel_unsubmitted(stage_name, scope):
+            return
+        executor_core.add_sent_submodules(
+            worker_info, self._get_stage(stage_name), scope.pickle_trials
+        )
+        worker_info["artifact_locks_held"] = True
+        worker_info["decided"] = worker.DecidedRun(reason=decision.reason, run_key=decision.run_key)
+
+        active_after_parent = len(self._futures)
+        prestart_limit = self._effective_max_workers - active_after_parent
+        direct_consumers = self._scheduler.preview_direct_consumers(
+            stage_name,
+            limit=prestart_limit,
+        )
+        prestart_target = max(
+            active_after_parent + direct_consumers, self._first_submission_workers
+        )
+        self._first_submission_workers = 0
+        call = executor_core.StageCall()
+        future = pool.submit(
+            call,
+            stage_name,
+            worker_info,
+            scope.cache_dir,
+            pool.output_queue(),
+            prestart_target=prestart_target,
+        )
+        self._futures[future] = _PendingStage(stage_name, call)
+        if settled.held is not None:
+            self._held_artifact_locks[stage_name] = settled.held
+        self._decisions[stage_name] = decision
+        pool.keep_consumers_warm(stage_name, direct_consumers)
+        scope.start_times[stage_name] = time.perf_counter()
+
+        await self._set_stage_state(stage_name, StageExecutionState.RUNNING)
+        stage_index, total_stages = self._get_stage_index(stage_name)
+        await self.emit(
+            StageStarted(
+                type="stage_started",
+                stage=stage_name,
+                index=stage_index,
+                total=total_stages,
+                run_id=scope.run_id,
+                explanation=decision.explanation,
+            )
+        )
+        self._notify_progress()
+
+    async def _meet_pool_refusal(
+        self, stage_name: str, decision: skip.Decision, scope: _RunScope
+    ) -> None:
+        """What a stage that must run gets once the run's pool start was refused
+        (``_pool_refusal``). A one-shot command records no failure for the refusal: the stage
+        only lets its resources go (its settle task, its artifact locks), and the run raises the
+        refusal once every settle has ended (``_orchestrate_execution``). In a session, a stage
+        with no result yet fails with the refusal's text through the path every result takes,
+        and fail-fast after it."""
+        refusal = self._pool_refusal
+        assert refusal is not None, "a pool refusal is stored before a stage meets it"
+        if self._exit_on_completion:
+            self._scheduler.release_resources(stage_name)
+            return
+        if stage_name in scope.results:
+            return
+        await self._complete_stage(
+            stage_name,
+            StageResult(
+                status=StageStatus.FAILED,
+                reason=str(refusal),
+                display_reason="",
+                outcome=decision.outcome,
+                run_key=decision.run_key,
+                input_hash=None,
+                output_lines=[],
+            ),
+            scope.start_times.get(stage_name, time.perf_counter()),
+            scope,
+            on_lock=False,
+        )
+        if scope.on_error == OnError.FAIL:
+            await self._apply_fail_fast(scope.results, scope.run_id)
+
+    def _notify_progress(self) -> None:
+        """Wake the main loop's wait (``_wait_for_progress``): set ``_settled``, and resolve the
+        wake-up of the thread wait in progress (``_wake``). Called on the event loop only; a
+        second call before the next wait changes nothing."""
+        self._settled.set()
+        wake = self._wake
+        if wake is not None and not wake.done():
+            wake.set_result(None)
+
+    async def _wait_for_progress(self) -> set[concurrent.futures.Future[StageResult]]:
+        """One pass's wait, at most 0.1 s. A stage's future is collected only once the stage has
+        stopped settling (``_settling``), so its start is announced before its result is taken.
+        With such futures, a worker thread waits on them and on this wait's own wake-up
+        (``_wake``), which a settle task resolves once it has announced a stage it dispatched and
+        once it ends (``_notify_progress``); the pass then reads the current futures, so a stage
+        dispatched meanwhile is collected now or waited on by the next pass. With none, it waits
+        on the event loop for that notification (``_settled``). Returns the collectible futures
+        done: none after a wake-up with no result ready."""
+        if self._futures:
+            wake = concurrent.futures.Future[None]()
+            self._wake = wake
+            try:
+                collectible = [
+                    future
+                    for future, pending in self._futures.items()
+                    if pending.stage_name not in self._settling
+                ]
+                if collectible:
+                    # The thread waits on a copy: the event loop changes _futures meanwhile
+                    await anyio.to_thread.run_sync(
+                        lambda: self._wait_for_futures_snapshot([*collectible, wake], timeout=0.1)
+                    )
+                    return {
+                        future
+                        for future, pending in self._futures.items()
+                        if future.done() and pending.stage_name not in self._settling
+                    }
+            finally:
+                if self._wake is wake:
+                    self._wake = None
+        settled = self._settled
+        with anyio.move_on_after(0.1):
+            await settled.wait()
+        if settled.is_set():
+            self._settled = anyio.Event()
+        return set()
+
+    async def _collect(
+        self, future: concurrent.futures.Future[StageResult], scope: _RunScope
+    ) -> None:
+        """Take a worker's result through the path every result takes. A future that raised
+        fails its stage with the error (a submission's own refusal for a pickling failure)."""
+        pending = self._futures.pop(future)
+        stage_name = pending.stage_name
+        start_time = scope.start_times.get(stage_name, time.perf_counter())
+        try:
+            result = future.result()
+        except Exception as e:
+            # A service manager can SIGTERM the worker cgroup at the same time it stops pivot.
+            # Let cancellation win over a late TerminatedWorkerError so a deliberate stop is not
+            # logged as a stage failure.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            error = pending.call.refusal_for(e)
+            # One line names the stage and why; --verbose shows the traceback. The reason
+            # records the selected error, and the console prints no second copy under the stage
+            # line.
+            _logger.error("Stage %s failed: %s", stage_name, exceptions.describe_error(error))
+            _logger.debug("Traceback of stage %s's failure", stage_name, exc_info=True)
+            if self._worker_pool is not None:
+                self._worker_pool.mark_workers_unverified()
+            result = StageResult(
+                display_reason="",
+                status=StageStatus.FAILED,
+                reason=str(error),
+                input_hash=None,
+                output_lines=[],
+            )
+            if (decision := self._decisions.get(stage_name)) is not None:
+                result["outcome"] = decision.outcome
+                result["run_key"] = decision.run_key
+        else:
+            if "user_code_files" in result and self._worker_pool is not None:
+                self._worker_pool.record_user_code_files(result["user_code_files"])
+        try:
+            await self._complete_stage(stage_name, result, start_time, scope, on_lock=False)
+        except Exception as exc:
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            await self._fail_stage(stage_name, exc, scope)
+
+    async def _complete_stage(
+        self,
+        stage_name: str,
+        result: StageResult,
+        start_time: float,
+        scope: _RunScope,
+        *,
+        on_lock: bool,
+    ) -> None:
+        """The one path a stage's result takes, a worker's or its settle's: its StateDB writes
+        and file hashes, the lock it wrote recorded for the rest of the run, its record in the
+        run's results, its completion (``_handle_stage_completion``: its event, its artifact
+        locks and resources let go, the stages it makes ready) and its push. The writes come
+        first, so no stage below it starts before they are applied. ``on_lock``: a stage cached
+        on its matching lock (``_queue_push``)."""
+        writes, file_hash_entries = _deferred_writes_to_apply(result, no_commit=scope.no_commit)
+        if writes is not None or file_hash_entries:
+            stage_info = self._get_stage(stage_name)
+            stage_state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
+            if writes is not None:
+                writes, project_writes = _split_project_writes(
+                    writes, stage_state_dir, scope.state_dir
                 )
-                prestart_target = max(
-                    active_after_parent + direct_consumers, self._first_submission_workers
-                )
-                self._first_submission_workers = 0
-                call = executor_core.StageCall()
-                future = pool.submit(
-                    call,
-                    stage_name,
-                    worker_info,
-                    cache_dir,
-                    pool.output_queue(),
-                    prestart_target=prestart_target,
-                )
-                self._futures[future] = _PendingStage(stage_name, call)
-                pool.keep_consumers_warm(stage_name, direct_consumers)
-
-                stage_start_times[stage_name] = time.perf_counter()
-
-                await self._set_stage_state(stage_name, StageExecutionState.RUNNING)
-
-                explanation = await self._compute_explanation(
-                    stage_name,
-                    worker_info,
-                    stage_info,
-                    overrides,
-                    force,
-                )
-
-                stage_index, total_stages = self._get_stage_index(stage_name)
-                await self.emit(
-                    StageStarted(
-                        type="stage_started",
-                        stage=stage_name,
-                        index=stage_index,
-                        total=total_stages,
-                        run_id=run_id,
-                        explanation=explanation,
+                scope.state_db(stage_state_dir).apply_deferred_writes(stage_name, writes)
+                if project_writes is not None:
+                    scope.state_db(scope.state_dir).apply_deferred_writes(
+                        stage_name, project_writes
+                    )
+            if file_hash_entries:
+                await anyio.to_thread.run_sync(
+                    functools.partial(
+                        state_mod.save_file_hashes, stage_state_dir, file_hash_entries, create=False
                     )
                 )
-        finally:
-            for db in skip_state_dbs.values():
-                db.close()
+            if "lock_written" in result and result["lock_written"]:
+                # The expansion of a mapped stage and every other read later in this run take
+                # the lock this stage just wrote, before any run record names it.
+                lock.record_lock_written(stage_name, stage_state_dir)
+        summary = executor_core.ExecutionSummary(
+            status=result["status"], reason=result["reason"], input_hash=result["input_hash"]
+        )
+        if "outcome" in result:
+            summary["outcome"] = result["outcome"]
+        if "run_key" in result:
+            summary["run_key"] = result["run_key"]
+        scope.results[stage_name] = summary
+        scope.durations[stage_name] = await self._handle_stage_completion(
+            stage_name, result, start_time, scope.state_dir, run_id=scope.run_id
+        )
+        self._queue_push(stage_name, result, scope.state_dir, on_lock=on_lock)
 
     def _stage_names_as_added(self) -> Iterator[str]:
         """Each stage of the schedule in order, then each a template adds while this iterates."""
@@ -3346,384 +3559,28 @@ class Engine:
                 stage, StageStatus.BLOCKED, f"upstream '{name}' failed", results, run_id=run_id
             )
 
-    async def _try_skip_in_coordinator(
-        self,
-        stage_name: str,
-        stage_info: RegistryStageInfo,
-        overrides: parameters.ParamsOverrides,
-        force: bool,
-        store_spec: store_mod.StoreSpec,
-        state_dir: pathlib.Path,
-        project_root: pathlib.Path,
-        results: dict[str, executor_core.ExecutionSummary],
-        run_id: str,
-        skip_state_dbs: dict[pathlib.Path, state_mod.StateDB] | None = None,
-        *,
-        no_commit: bool,
-    ) -> bool:
-        """Skip the stage here, without a worker, when its lock shows it current (generations,
-        then the lock comparison, ``_try_skip_with_locks``); return whether it skipped. As it
-        skips, its lock and its `nocommit:` records get the membership the pipeline gives the
-        stage now where they record another (``worker.record_membership``): the mapped stage of
-        an instance whose lock was written before locks recorded it, and none for a stage that
-        is not an instance, such as a variant that skips on the lock an instance of its name
-        left. A run that commits nothing (``no_commit``) writes neither."""
-        if force:
-            return False
-
-        stage_state_dir = registry.get_stage_state_dir(stage_info, state_dir)
-        store = store_mod.store_from_spec(store_spec, ignore_filter=self._get_ignore_filter())
-        stage_lock = lock.StageLock(stage_name, lock.get_stages_dir(stage_state_dir))
-
-        def _read_lock() -> LockData | None:
-            return stage_lock.read(cache_dir=worker.store_cache_dir(store))
-
-        lock_data = await anyio.to_thread.run_sync(_read_lock)
-        if lock_data is None:
-            return False
-
-        def _ensure_fingerprint() -> dict[str, str]:
-            pipeline = self._require_pipeline()
-            return pipeline.ensure_fingerprint(stage_name)
-
-        current_fingerprint = await anyio.to_thread.run_sync(_ensure_fingerprint)
-
-        try:
-            current_params = parameters.get_effective_params(
-                stage_info["params"], stage_name, overrides
-            )
-        except Exception:
-            return False
-
-        out_paths = [types.identity_key(ref.identity) for ref in stage_info["outs"]]
-
-        async def _skip_under_locks(outs_mode: artifact_lock.LockMode) -> _SkipOutcome:
-            """Take READ on deps and ``outs_mode`` on outs, so no concurrent pivot run writes
-            them mid-check, then decide afresh from the lock file as it is now."""
-            await self._set_stage_state(stage_name, StageExecutionState.WAITING_ON_LOCK)
-
-            def _acquire_artifact_locks() -> artifact_lock.LockHandle:
-                lock_requests = artifact_lock.expand_lock_requests(
-                    stage_info["deps"], stage_info["outs"], project_root, outs_mode=outs_mode
-                )
-                lock_service = artifact_lock.LocalFlockLockService(stage_state_dir / "locks")
-                return lock_service.acquire_many(lock_requests)
-
-            lock_handle = await anyio.to_thread.run_sync(_acquire_artifact_locks)
-            try:
-                locked_data = await anyio.to_thread.run_sync(_read_lock)
-                if locked_data is None:
-                    return _SkipOutcome.RUN
-                await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
-                return await self._try_skip_with_locks(
-                    stage_name,
-                    stage_info,
-                    locked_data,
-                    current_fingerprint,
-                    current_params,
-                    out_paths,
-                    store,
-                    stage_state_dir,
-                    state_dir,
-                    results,
-                    run_id,
-                    skip_state_dbs,
-                    restore=outs_mode is artifact_lock.LockMode.WRITE,
-                    stage_lock=stage_lock,
-                    no_commit=no_commit,
-                )
-            finally:
-                lock_handle.release()
-
-        # Deciding that a cached stage can skip only reads its outputs, so READ on them is
-        # enough, and the check does not wait for runs that read them as deps (a widely read
-        # output is held READ by every running consumer). Only an output that must be written
-        # from the cache needs WRITE. READ is released before WRITE is requested, never
-        # upgraded in place (two upgrading holders would wait on each other), and the whole
-        # decision is made again under WRITE: another run may have restored or rebuilt the
-        # outputs in between.
-        outcome = await _skip_under_locks(artifact_lock.LockMode.READ)
-        if outcome is _SkipOutcome.NEEDS_RESTORE:
-            outcome = await _skip_under_locks(artifact_lock.LockMode.WRITE)
-        return outcome is _SkipOutcome.SKIPPED
-
-    async def _try_skip_with_locks(
-        self,
-        stage_name: str,
-        stage_info: RegistryStageInfo,
-        lock_data: LockData,
-        current_fingerprint: dict[str, str],
-        current_params: dict[str, Any],
-        out_paths: list[str],
-        store: store_mod.WorkspaceStore,
-        stage_state_dir: pathlib.Path,
-        state_dir: pathlib.Path,
-        results: dict[str, executor_core.ExecutionSummary],
-        run_id: str,
-        skip_state_dbs: dict[pathlib.Path, state_mod.StateDB] | None,
-        *,
-        restore: bool,
-        stage_lock: lock.StageLock,
-        no_commit: bool,
-    ) -> _SkipOutcome:
-        """Perform skip detection while artifact locks are held.
-
-        With ``restore``, outputs that differ from the lock are written from the cache, which
-        needs WRITE on them. Without it, nothing is written: a cached stage whose outputs
-        need restoring returns ``NEEDS_RESTORE``, for the caller to decide again under WRITE.
-
-        ``stage_lock`` is the stage's lock as it was read to give ``lock_data``: its directory
-        outputs' committed listings are read beside it, and as the stage skips it records the
-        membership the pipeline gives the stage in that lock and the stage's records
-        (``worker.record_membership``): in the thread call that decided the skip, under the
-        artifact locks it was decided under, so a skip takes no thread hop more than it did
-        before. A run that commits nothing (``no_commit``) writes neither.
-        """
-        from pivot import reads
-        from pivot import skip as skip_mod
-
-        deps = stage_info["deps"]
-
-        def _save_file_hashes(entries: list[types.FileHashEntry]) -> None:
-            """Record file hashes this check read or restored, without creating a database."""
-            state_mod.save_file_hashes(stage_state_dir, entries, create=False)
-
-        def _use_outputs(state_db: state_mod.StateDB) -> _SkipOutcome:
-            outcome = _check_or_restore_outputs(state_db)
-            if outcome is _SkipOutcome.SKIPPED and not no_commit:
-                worker.record_membership(
-                    stage_lock,
-                    lock_data,
-                    stage_state_dir,
-                    stage_info["instance_of"] if "instance_of" in stage_info else None,
-                    reader=state_db,
-                )
-            return outcome
-
-        def _check_or_restore_outputs(state_db: state_mod.StateDB) -> _SkipOutcome:
-            file_hash_entries = list[types.FileHashEntry]()
-            if not restore:
-                checked = worker.restore_outputs_to_hashes(
-                    store,
-                    stage_info["outs"],
-                    lock_data["output_hashes"],
-                    state_db,
-                    state_dir=state_dir,
-                    listing_lock=None if "older_format" in lock_data else stage_lock,
-                    restore=False,
-                    report_changes=True,
-                    file_hash_entries=file_hash_entries,
-                )
-                _save_file_hashes(file_hash_entries)
-                if not checked.available:
-                    return _SkipOutcome.RUN
-                return _SkipOutcome.NEEDS_RESTORE if checked.to_restore else _SkipOutcome.SKIPPED
-            restored = worker.restore_outputs_to_hashes(
-                store,
-                stage_info["outs"],
-                lock_data["output_hashes"],
-                state_db,
-                state_dir=state_dir,
-                listing_lock=None if "older_format" in lock_data else stage_lock,
-                file_hash_entries=file_hash_entries,
-                claims=worker.stage_claims(
-                    store,
-                    stage_info["outs"],
-                    lock_data,
-                    state_db.get_no_commit_record(stage_name),
-                    project.get_project_root(),
-                    stage_lock=stage_lock,
-                ),
-            )
-            _save_file_hashes(file_hash_entries)
-            return _SkipOutcome.SKIPPED if restored else _SkipOutcome.RUN
-
-        def _get_skip_state_db() -> state_mod.StateDB:
-            if skip_state_dbs is not None:
-                if stage_state_dir not in skip_state_dbs:
-                    skip_state_dbs[stage_state_dir] = state_mod.StateDB(
-                        stage_state_dir, readonly=True
-                    )
-                return skip_state_dbs[stage_state_dir]
-            return state_mod.StateDB(stage_state_dir, readonly=True)
-
-        def _try_generation_skip() -> tuple[_SkipOutcome, str | None]:
-            state_db = _get_skip_state_db()
-            try:
-                can_skip = worker.can_skip_via_generation(
-                    stage_name=stage_name,
-                    fingerprint=current_fingerprint,
-                    deps=deps,
-                    outs_paths=out_paths,
-                    current_params=current_params,
-                    lock_data=lock_data,
-                    state_db=state_db,
-                    store=store,
-                )
-                if not can_skip:
-                    return _SkipOutcome.RUN, None
-                input_hash = run_history.stage_input_hash(
-                    current_fingerprint,
-                    current_params,
-                    deps.values(),
-                    lock_data["dep_hashes"],
-                    stage_info["outs"],
-                )
-                return _use_outputs(state_db), input_hash
-            finally:
-                if skip_state_dbs is None:
-                    state_db.close()
-
-        generation_outcome, generation_input_hash = await anyio.to_thread.run_sync(
-            _try_generation_skip
-        )
-        if generation_outcome is _SkipOutcome.NEEDS_RESTORE:
-            return generation_outcome
-        if generation_outcome is _SkipOutcome.SKIPPED:
-            await self._record_cached_stage(
-                stage_name,
-                "unchanged (generation)",
-                generation_input_hash,
-                state_dir,
-                results,
-                run_id=run_id,
-            )
-            return generation_outcome
-
-        def _hash_deps() -> tuple[
-            dict[str, HashInfo], list[str], list[str], types.UnavailableReads | None
-        ]:
-            state_db = _get_skip_state_db()
-            try:
-                dep_hashes, missing, unreadable, file_hash_entries = worker.hash_dependencies(
-                    deps, store, state_db
-                )
-            finally:
-                if skip_state_dbs is None:
-                    state_db.close()
-            _save_file_hashes(file_hash_entries)
-            unavailable_reads = (
-                None
-                if missing or unreadable
-                else reads.lock_unavailable(lock_data, worker.store_cache_dir(store))
-            )
-            return dep_hashes, missing, unreadable, unavailable_reads
-
-        dep_hashes, missing, unreadable, unavailable_reads = await anyio.to_thread.run_sync(
-            _hash_deps
-        )
-        dep_hashes_by_identity = {
-            types.identity_from_key(key): info for key, info in dep_hashes.items()
-        }
-        if missing or unreadable:
-            return _SkipOutcome.RUN
-
-        out_identities = [out.identity for out in stage_info["outs"]]
-        decision = skip_mod.check_stage(
-            lock_data,
-            current_fingerprint,
-            current_params,
-            dep_hashes_by_identity,
-            out_identities,
-            explain=False,
-            force=False,
-            unavailable_reads=unavailable_reads,
-        )
-        if decision["changed"]:
-            return _SkipOutcome.RUN
-
-        input_hash = run_history.stage_input_hash(
-            current_fingerprint,
-            current_params,
-            deps.values(),
-            dep_hashes_by_identity,
-            stage_info["outs"],
-        )
-
-        def _use_lock_outputs() -> _SkipOutcome:
-            state_db = _get_skip_state_db()
-            try:
-                return _use_outputs(state_db)
-            finally:
-                if skip_state_dbs is None:
-                    state_db.close()
-
-        outcome = await anyio.to_thread.run_sync(_use_lock_outputs)
-        if outcome is not _SkipOutcome.SKIPPED:
-            return outcome
-
-        await self._record_cached_stage(
-            stage_name,
-            "unchanged",
-            input_hash,
-            state_dir,
-            results,
-            run_id=run_id,
-        )
-        return outcome
-
-    def _report_remote_read(self, result: StageResult) -> None:
-        """Log at WARNING what the read of a finished stage's remote run-cache row found
-        (``StageResult.remote_miss``), so it reaches stderr in every output mode. A remote the
-        stage could not reach is named by ``_name_unreachable_remote``: the result is the
-        fallback of the message the worker sent as the read returned (``_drain_output_queue``)."""
-        if "remote_miss" not in result:
+    def _report_remote_read(self, settled: settle.Settled) -> None:
+        """Log at WARNING what a settle's read of its stage's remote run-cache row found
+        (``settle.Settled.remote_miss``), so it reaches stderr in every output mode. A remote
+        the read could not reach is named by ``_name_unreachable_remote``."""
+        if settled.remote_miss is None:
             return
-        if "remote_unreachable" in result and result["remote_unreachable"]:
-            self._name_unreachable_remote(result["remote_miss"])
+        if settled.remote_unreachable:
+            self._name_unreachable_remote(settled.remote_miss)
         else:
-            _logger.warning("%s", result["remote_miss"])
+            _logger.warning("%s", settled.remote_miss)
 
     def _name_unreachable_remote(self, line: str) -> None:
         """Stop the run's remote row reads and log the first finding at WARNING.
 
-        The worker sets the run's shared flag and reports the finding on the output queue
-        before its stage runs. The stage's result repeats the report as a fallback. After the
-        first finding no stage of the run starts a row read on this remote; reads already in
-        flight still wait out their retries. Later reports do not log again.
+        The settle that found it set the run's flag (``_remote_unreachable``) as its read
+        returned, so no settle of the run reads a row on this remote after it; reads already in
+        flight still wait out their retries. Later findings do not log again.
         """
         if self._run_remote_run_cache is None:
             return
         self._run_remote_run_cache = None
-        if (
-            self._worker_pool is not None
-            and (unreachable_event := self._worker_pool.remote_unreachable_event) is not None
-        ):
-            with contextlib.suppress(OSError, EOFError):
-                unreachable_event.set()
         _logger.warning("%s", line)
-
-    async def _record_cached_stage(
-        self,
-        stage_name: str,
-        reason: str,
-        input_hash: str | None,
-        state_dir: pathlib.Path,
-        results: dict[str, executor_core.ExecutionSummary],
-        *,
-        run_id: str,
-    ) -> None:
-        result = StageResult(
-            status=StageStatus.CACHED,
-            reason=reason,
-            input_hash=input_hash,
-            output_lines=[],
-        )
-        start_time = time.perf_counter()
-        _ = await self._handle_stage_completion(
-            stage_name,
-            result,
-            start_time,
-            state_dir,
-            run_id=run_id,
-        )
-        self._queue_push(stage_name, result, state_dir, on_lock=True)
-
-        results[stage_name] = executor_core.ExecutionSummary(
-            status=result["status"],
-            reason=result["reason"],
-            input_hash=result["input_hash"],
-        )
 
     async def _start_pushes(
         self, push: run_cache.RemoteRef | None, cache_dir: pathlib.Path, *, no_commit: bool
@@ -3837,60 +3694,6 @@ class Engine:
         elif pushed.outcome == "unreadable":
             _logger.warning("Run-cache push of %s: %s", stage_name, pushed.detail)
 
-    async def _compute_explanation(
-        self,
-        stage_name: str,
-        worker_info: worker.WorkerStageInfo,
-        stage_info: RegistryStageInfo,
-        overrides: parameters.ParamsOverrides,
-        force: bool,
-    ) -> StageExplanation | None:
-        """Compute explanation for why a stage will run, in a worker thread.
-
-        Returns None if computation fails (explanation should never block execution).
-        """
-        from pivot import explain as explain_mod
-
-        def _compute() -> StageExplanation:
-            pipeline = self._require_pipeline()
-            store = store_mod.WorkspaceStore(
-                project_root=worker_info["project_root"],
-                pipeline_name=pipeline.name,
-                input_bindings=pipeline.input_bindings,
-                cache_dir=pathlib.Path(worker_info["store_spec"]["cache_dir"]),
-                ignore_filter=self._get_ignore_filter(),
-            )
-            lock_data = lock.StageLock(
-                stage_name, lock.get_stages_dir(worker_info["state_dir"])
-            ).read(cache_dir=store.cache_dir)
-            file_hash_entries = list[types.FileHashEntry]()
-            explanation = explain_mod.get_stage_explanation(
-                stage_name=stage_name,
-                fingerprint=worker_info["fingerprint"],
-                deps=stage_info["deps"],
-                outs=list(stage_info["outs"]),
-                params_instance=worker_info["params"],
-                overrides=overrides,
-                state_dir=worker_info["state_dir"],
-                store=store,
-                lock_data=lock_data,
-                force=force,
-                allow_missing=True,
-                file_hash_entries=file_hash_entries,
-            )
-            # One attempt, no wait: the run is starting its stages, and the worker hands the
-            # dependency hashes it reads back to the coordinator anyway.
-            state_mod.save_file_hashes(
-                worker_info["state_dir"], file_hash_entries, create=False, timeout=0
-            )
-            return explanation
-
-        try:
-            return await anyio.to_thread.run_sync(_compute)
-        except Exception:
-            _logger.warning("Failed to compute explanation for %s", stage_name, exc_info=True)
-            return None
-
     async def _compute_output_summary(
         self,
         stage_name: str,
@@ -3950,8 +3753,15 @@ class Engine:
         state_dir: pathlib.Path | None = None,
         run_id: str = "",
     ) -> float:
-        """Handle a stage completing execution. Returns duration in milliseconds."""
+        """Handle a stage completing execution. Returns duration in milliseconds.
+
+        The artifact locks a stage sent to a worker held are let go first, and its completion
+        event carries the outcome and run key of its decision when its result has them."""
         duration_ms = (time.perf_counter() - start_time) * 1000
+        held = self._held_artifact_locks.pop(stage_name, None)
+        if held is not None:
+            held.release()
+        self._decisions.pop(stage_name, None)
         # Stop keeping this stage's consumer workers warm; from here they are ordinary idle
         # workers that the consumers reuse or the idle timeout reclaims.
         if self._worker_pool is not None:
@@ -3981,6 +3791,10 @@ class Engine:
         )
         if "display_reason" in result:
             completed["display_reason"] = result["display_reason"]
+        if "outcome" in result:
+            completed["outcome"] = result["outcome"]
+        if "run_key" in result:
+            completed["run_key"] = result["run_key"]
         await self._emit_stage_completed(completed)
 
         # Release scheduler-held resources before downstream stages are considered.

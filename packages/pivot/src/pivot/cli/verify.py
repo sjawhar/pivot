@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 import click
 
 from pivot import config, display, exceptions, project, registry, types
+from pivot import skip as skip_mod
 from pivot import status as status_mod
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
@@ -337,6 +338,15 @@ def _get_stage_missing_hashes(
                 continue
             # File missing from disk and cache - need to check remote
             hash_to_paths.setdefault(hash_val, []).append(path)
+        info = cli_helpers.get_stage(stage_name)
+        stage_dir = registry.get_stage_state_dir(info, config.locate_state_dir())
+        record = lock.StageLock(stage_name, lock.get_stages_dir(stage_dir)).read(
+            cache_dir=config.locate_cache_dir() / "files"
+        )
+        if record is not None and "reads" in record:
+            for content_hash in record["reads"]:
+                if content_hash not in local_hashes:
+                    hash_to_paths.setdefault(content_hash, []).append(content_hash)
 
     return hash_to_paths
 
@@ -364,20 +374,34 @@ def _create_remote_if_needed(allow_missing: bool) -> protocol.RemoteStorage | No
 
 def _status_from_explanations(
     explanations: list[types.StageExplanation],
+    *,
+    allow_missing: bool = False,
 ) -> list[PipelineStatusInfo]:
     """Convert rich explanations to verification status, retaining changed dep identities."""
     statuses = list[PipelineStatusInfo]()
     for explanation in explanations:
+        assert "outcome" in explanation, "verify consumes walked stage decisions"
         reason = explanation["reason"]
+        current = explanation["outcome"] in ("skip", "restore") or (
+            allow_missing
+            and explanation["outcome"] == "run"
+            and "recovery" in explanation
+            and explanation["recovery"] in (types.Recovery.PULL_OUTPUTS, types.Recovery.PULL_READS)
+        )
+        if explanation["outcome"] == "run_cache":
+            # A row restores the stage and replaces its lock: say what the lock does not match
+            reason = skip_mod.lock_change_reason(explanation) or reason
         if reason == "Input dependencies changed" and explanation["dep_changes"]:
             changed = ", ".join(
                 types.identity_key(change["identity"]) for change in explanation["dep_changes"]
             )
             reason = f"{reason}: {changed}"
+        if explanation["outcome"] == "run_cache":
+            reason = f"Lock does not match: {reason}"
         statuses.append(
             PipelineStatusInfo(
                 name=explanation["stage_name"],
-                status=(PipelineStatus.STALE if explanation["will_run"] else PipelineStatus.CACHED),
+                status=PipelineStatus.CACHED if current else PipelineStatus.STALE,
                 reason=reason,
                 upstream_stale=explanation["upstream_stale"],
             )
@@ -572,7 +596,9 @@ def verify(
 
     # Each mapped stage expands into its instances when its producer is current, as a run would
     # expand it; one that cannot fails verification, since its instances cannot be checked.
-    result, known = cli_helpers.expand_mapped_stages(allow_missing=allow_missing)
+    result, known = cli_helpers.expand_mapped_stages(
+        allow_missing=allow_missing, pull_current=allow_missing
+    )
     stages_list, shown_templates = cli_helpers.resolve_mapped_targets(
         cli_helpers.stages_to_list(stages), result
     )
@@ -593,8 +619,9 @@ def verify(
         pipeline=cli_helpers.get_pipeline(),
         allow_missing=allow_missing,
         known=known,
+        pull_current=allow_missing,
     )
-    pipeline_status = _status_from_explanations(explanations)
+    pipeline_status = _status_from_explanations(explanations, allow_missing=allow_missing)
 
     if not pipeline_status:
         raise click.ClickException("No stages to verify.")

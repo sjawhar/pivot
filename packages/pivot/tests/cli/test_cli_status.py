@@ -457,7 +457,7 @@ def test_status_keeps_a_stage_with_a_nan_param_cached(
         for event in map(json.loads, again.output.strip().splitlines())
         if event["type"] == "stage_complete"
     }
-    assert reasons == {"nan/scale": "unchanged", "nan/total": "unchanged (generation)"}, reasons
+    assert reasons == {"nan/scale": "unchanged", "nan/total": "unchanged"}, reasons
 
 
 def test_status_keeps_stage_cached_when_only_resources_change(
@@ -622,9 +622,8 @@ def test_status_and_repro_treat_a_wrongly_shaped_lock_as_missing(
 ) -> None:
     """A hand-edited lock that fails validation behaves exactly like a deleted one.
 
-    status reports the stage stale; repro does not skip it on the bad lock but processes it as
-    a stage with no lock (unchanged inputs restore from the run cache) and writes a valid lock,
-    after which status agrees the stage is cached.
+    status predicts the local row restore; repro processes the stage as one with no lock,
+    restores its unchanged inputs from the run cache and writes a valid lock.
     """
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _write_input(cwd)
@@ -648,22 +647,22 @@ def test_status_and_repro_treat_a_wrongly_shaped_lock_as_missing(
                 document["params"] = []
             lock_path.write_text(yaml.safe_dump(document))
 
-        status = runner.invoke(cli.cli, ["status"])
+        status = runner.invoke(cli.cli, ["status", "--verbose"])
         repro = runner.invoke(cli.cli, ["repro", "--json"])
         repaired = yaml.safe_load(lock_path.read_text())
         status_after = runner.invoke(cli.cli, ["status"])
 
     assert status.exit_code == 0, status.output
-    assert "1 cached, 1 stale" in status.output, status.output
-    assert "test/stage_b" in status.output, status.output
-    assert "No previous run" in status.output, status.output
+    assert "2 cached, 0 stale" in status.output, status.output
+    assert f"\u2713 {'test/stage_b':<20} local run cache\n" in status.output, status.output
+    assert "No previous run" not in status.output, status.output
 
     assert repro.exit_code == 0, repro.output
     events = [json.loads(line) for line in repro.output.splitlines() if line.startswith("{")]
     stage_b = next(
         e for e in events if e["type"] == "stage_complete" and e["stage"] == "test/stage_b"
     )
-    assert stage_b["reason"] == "unchanged (run cache)", stage_b
+    assert stage_b["reason"] == "local run cache", stage_b
 
     assert repaired["deps"][0]["producer"] == "test/stage_a"
     assert repaired["params"] == {}

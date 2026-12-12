@@ -2059,6 +2059,25 @@ def test_source_ownership_follows_the_loaded_module_object(
     assert loaded_source.token() == loaded_source._token_of(loaded_source.digests())
 
 
+def test_a_snapshot_file_with_no_record_that_became_a_fifo_is_changed_without_waiting(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A pipeline's snapshot names a file this process holds no record of, which `changed_files`
+    reads from the disk. A FIFO there is refused at once and counted changed, where a plain open
+    would wait for a writer."""
+    path = tmp_path / "gone.py"
+    os.mkfifo(path)
+    assert loaded_source.digest(str(path)) is None
+
+    changed = helpers.call_without_waiting(
+        lambda: loaded_source.changed_files(frozenset({(str(path), "0" * 16)})),
+        lambda: helpers.free_fifo(path),
+        timeout=10,
+    )
+
+    assert changed == [str(path)]
+
+
 @pytest.mark.parametrize("replacement", ["absent", "not-module", "same-path", "other-path"])
 def test_an_admitted_scan_cannot_claim_a_replaced_module(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, replacement: str

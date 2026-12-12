@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, executor, types
+from pivot import api, cli, compose, discovery, executor, types
 from pivot.engine import agent_rpc
 from pivot.engine import engine as engine_mod
 from pivot.storage import cache, lock, state
@@ -1144,6 +1144,120 @@ def test_bare_commit_takes_a_stage_whose_lock_is_current_but_holds_a_no_commit_r
         assert "Committed 1 stage(s)" in result.output
         with state.StateDB(root / ".pivot", readonly=True) as db:
             assert db.get_no_commit_record("demo/copy") is None
+
+
+_DECISIONS_PIPELINE = """\
+from pivot import Pipeline, StageParams, stage
+
+
+class NoteParams(StageParams):
+    note: str = ""  # changes no output
+
+
+@stage
+def same(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def edited(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def changed(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def revisited(text: str) -> str:
+    return text.upper()
+
+
+@stage
+def recorded(text: str, params: NoteParams) -> str:
+    return text.upper()
+
+
+with Pipeline("demo") as pipeline:
+    same(pipeline.input("same.txt"))
+    edited(pipeline.input("edited.txt"))
+    changed(pipeline.input("changed.txt"))
+    revisited(pipeline.input("revisited.txt"))
+    recorded(pipeline.input("recorded.txt"), params=NoteParams())
+"""
+"""Five stages, each over an input of its own, so each is decided alone."""
+
+
+def _helper_repro(runner: click.testing.CliRunner, summary: str, *options: str) -> None:
+    result = runner.invoke(cli.cli, ["repro", *options])
+    assert result.exit_code == 0, result.output
+    assert summary in result.output, result.output
+
+
+def _helper_one_stage_per_decision(runner: click.testing.CliRunner, root: pathlib.Path) -> None:
+    """Run `_DECISIONS_PIPELINE`, then leave demo/same unchanged (skip), demo/edited's output
+    edited by hand (restore), demo/changed's input edited (run), demo/revisited's input back to
+    bytes an earlier run read (run_cache), and demo/recorded matching its lock while a
+    `--no-commit` run's record is left for it (skip)."""
+    (root / "pipeline.py").write_text(_DECISIONS_PIPELINE)
+    raw = root / "data" / "raw"
+    raw.mkdir(parents=True)
+    for name in ("same", "edited", "changed", "revisited", "recorded"):
+        (raw / f"{name}.txt").write_text(name)
+    _helper_repro(runner, "5 ran, 0 cached")
+    params = root / "params.yaml"
+    params.write_text('demo/recorded:\n  note: "x"\n')
+    _helper_repro(runner, "1 ran, 4 cached", "--no-commit")
+    params.unlink()
+    _helper_repro(runner, "0 ran, 5 cached")
+    (raw / "revisited.txt").write_text("revisited again")
+    _helper_repro(runner, "1 ran, 4 cached")
+    (raw / "revisited.txt").write_text("revisited")
+    output = root / "data" / "demo" / "edited.txt"
+    output.unlink()  # the output links to a read-only cache object
+    output.write_text("HAND EDITED")
+    (raw / "changed.txt").write_text("changed again")
+
+
+def test_commit_with_no_stage_named_commits_exactly_what_stage_decisions_does_not_skip_or_restore(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    """A bare `pivot commit` commits each stage that `pivot.api.stage_decisions` with
+    `single_stage` (every stage decided alone, as `pivot run` decides it) neither skips nor
+    restores, and the stage whose lock matches while it holds a `--no-commit` record. The
+    stages it skips or restores, and their locks, it leaves as they are, an output edited by hand
+    included."""
+    with isolated_pivot_dir(runner, tmp_path) as root:
+        _helper_one_stage_per_decision(runner, root)
+        pipeline = discovery.discover_pipeline(root)
+        assert pipeline is not None, "the project defines a pipeline"
+        decisions = api.stage_decisions(pipeline, single_stage=True)
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert db.get_no_commit_record("demo/recorded") is not None
+        left = ("same", "edited")
+        locks_before = {name: _helper_lock_bytes(root, name) for name in left}
+
+        result = runner.invoke(cli.cli, ["commit"])
+
+        outcomes = {row["stage"]: row["outcome"] for row in decisions}
+        assert outcomes == {
+            "demo/same": "skip",
+            "demo/edited": "restore",
+            "demo/changed": "run",
+            "demo/revisited": "run_cache",
+            "demo/recorded": "skip",
+        }
+        committed = {
+            stage for stage, outcome in outcomes.items() if outcome not in ("skip", "restore")
+        } | {"demo/recorded"}
+        assert result.exit_code == 0, result.output
+        assert f"Committed {len(committed)} stage(s):" in result.output
+        assert {stage for stage in outcomes if f"  {stage}\n" in result.output} == committed
+        assert {name: _helper_lock_bytes(root, name) for name in left} == locks_before
+        assert (root / "data" / "demo" / "edited.txt").read_text() == "HAND EDITED"
+        with state.StateDB(root / ".pivot", readonly=True) as db:
+            assert db.get_no_commit_record("demo/recorded") is None
 
 
 def test_commit_of_a_left_no_commit_record_keeps_the_code_its_lock_records(
