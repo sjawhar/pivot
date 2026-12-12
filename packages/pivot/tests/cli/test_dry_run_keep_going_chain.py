@@ -217,6 +217,17 @@ _CHAINED_ROWS = {
     for chained, over in (("p/build", "p/cut"), ("p/final", "p/build"))
 }
 
+
+def _waiting_row(producer: str) -> dict[str, object]:
+    """The dry run's row of a stage that waits for ``producer``, a stage that runs."""
+    return {
+        "would_run": True,
+        "reason": f"Upstream stale ({producer})",
+        "outcome": "waits",
+        "run_key": None,
+    }
+
+
 _BLOCKED = {"would_run": False, "reason": "upstream 'p/cut' would fail"}
 
 # The start of the reason the run fails p/build with when p/build@a's output is missing
@@ -498,8 +509,10 @@ def test_dry_run_keep_going_leaves_a_mapped_stage_not_expanded_over_a_producer_o
         "run_key": helpers.lock_run_key(root, "p/plan"),
     }
     cut = stages["p/cut"]["reason"]
-    assert cut == "Not yet expanded: waits for 'p/plan': Outputs missing from cache", cut
-    assert (stages["p/cut"]["outcome"], stages["p/cut"]["run_key"]) == ("waits", None)
+    assert cut.startswith("Not yet expanded: the listing of 'p/plan' is missing"), cut
+    assert cut.endswith("and `pivot repro --force p/plan` writes it again"), cut
+    # Counted current, p/plan is no producer p/cut waits for, so the row carries no decision
+    assert "outcome" not in stages["p/cut"], stages["p/cut"]
     assert {name: stages[name] for name in chained} == chained, stderr
     assert all(row["would_run"] for row in stages.values()), document
     assert ran.returncode == 0, ran.stdout + ran.stderr
@@ -631,7 +644,8 @@ def test_dry_run_keep_going_lists_the_instances_of_a_chain_another_pipeline_reac
     report's handles reaches prep/build before prep/cut, and pivot 0.10.4 registered them in that
     order and expanded them in it, so outside a run prep/build and report/final stayed not
     expanded. Each expands after the stage it is mapped over now: the dry run lists every
-    instance, each would run, and the run runs them."""
+    instance, each would run (an instance mapped over another one's output waits for it), and
+    the run runs them."""
     root, home = helpers.git_project(tmp_path)
     helpers.write_pipeline(root, "prep", _PREP_PIPELINE)
     (root / "pipeline.py").write_text(_REPORT_PIPELINE)
@@ -651,14 +665,11 @@ def test_dry_run_keep_going_lists_the_instances_of_a_chain_another_pipeline_reac
     assert document == {
         "stages": {
             "prep/plan": helpers.unchanged_row(helpers.lock_run_key(root, "prep/plan")),
+            **{f"prep/cut@{key}": helpers.run_row(root, f"prep/cut@{key}") for key in "ab"},
             **{
-                name: {
-                    "would_run": True,
-                    "reason": "No previous run",
-                    "outcome": "run",
-                    "run_key": helpers.lock_run_key(root, name),
-                }
-                for name in instances
+                f"{template}@{key}": _waiting_row(f"{over}@{key}")
+                for template, over in (("prep/build", "prep/cut"), ("report/final", "prep/build"))
+                for key in "ab"
             },
         }
     }, stderr
@@ -673,7 +684,8 @@ def test_dry_run_keep_going_lists_the_instances_a_re_entered_pipeline_lists_out_
     alpha/plan ran. Alpha lists beta/build before alpha/cut, which it is mapped over, so pivot
     0.10.4, expanding in that order, left beta/build and alpha/final not expanded outside a run.
     Each expands after the stage it is mapped over now, whatever order alpha lists them in: the
-    dry run lists every instance, each would run, and the run runs them."""
+    dry run lists every instance, each would run (an instance mapped over another one's output
+    waits for it), and the run runs them."""
     root, home = helpers.git_project(tmp_path)
     (root / "pipeline.py").write_text(_REENTERED_PIPELINE)
     helpers.ok(helpers.run_pivot(root, home, "repro", "--all", "alpha/plan"))
@@ -692,14 +704,11 @@ def test_dry_run_keep_going_lists_the_instances_a_re_entered_pipeline_lists_out_
     assert document == {
         "stages": {
             "alpha/plan": helpers.unchanged_row(helpers.lock_run_key(root, "alpha/plan")),
+            **{f"alpha/cut@{key}": helpers.run_row(root, f"alpha/cut@{key}") for key in "ab"},
             **{
-                name: {
-                    "would_run": True,
-                    "reason": "No previous run",
-                    "outcome": "run",
-                    "run_key": helpers.lock_run_key(root, name),
-                }
-                for name in instances
+                f"{template}@{key}": _waiting_row(f"{over}@{key}")
+                for template, over in (("beta/build", "alpha/cut"), ("alpha/final", "beta/build"))
+                for key in "ab"
             },
         }
     }, stderr
@@ -880,7 +889,15 @@ def test_dry_run_keep_going_reads_the_keys_a_no_commit_run_reads(
 
     assert document == {
         "stages": {
-            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan")),
+            # The skip restores data/p/plan/ to its lock's record, without c.txt
+            "p/plan": helpers.unchanged_row(helpers.lock_run_key(root, "p/plan"))
+            if tree == "listing_lost"
+            else {
+                "would_run": False,
+                "reason": "restore outputs from cache",
+                "outcome": "restore",
+                "run_key": helpers.lock_run_key(root, "p/plan"),
+            },
             **{
                 name: helpers.unchanged_row(helpers.lock_run_key(root, name))
                 for name in _CHAIN_INSTANCES

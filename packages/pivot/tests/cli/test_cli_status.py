@@ -647,14 +647,14 @@ def test_status_and_repro_treat_a_wrongly_shaped_lock_as_missing(
                 document["params"] = []
             lock_path.write_text(yaml.safe_dump(document))
 
-        status = runner.invoke(cli.cli, ["status"])
+        status = runner.invoke(cli.cli, ["status", "--verbose"])
         repro = runner.invoke(cli.cli, ["repro", "--json"])
         repaired = yaml.safe_load(lock_path.read_text())
         status_after = runner.invoke(cli.cli, ["status"])
 
     assert status.exit_code == 0, status.output
     assert "2 cached, 0 stale" in status.output, status.output
-    assert "test/stage_b" in status.output, status.output
+    assert f"\u2713 {'test/stage_b':<20} local run cache\n" in status.output, status.output
     assert "No previous run" not in status.output, status.output
 
     assert repro.exit_code == 0, repro.output

@@ -2426,13 +2426,19 @@ def test_repro_rebuilds_a_pivot_033_lock_and_keeps_the_empty_dirs_it_did_not_rec
     status_proc = helpers.run_pivot(root, home, "status", "--explain", "--json")
     helpers.ok(status_proc)
     status = {s["name"]: s for s in json.loads(status_proc.stdout)["stages"]}
-    assert {name: s["status"] for name, s in status.items()} == {
-        "empty/make": "stale",
-        "empty/pack": "stale",
-    }, status
-    assert status["empty/make"]["reason"].startswith(
-        "Output holds empty directories its lock does not record"
-    ), status
+    if state == "run-cache-kept":
+        # The fresh build filed each stage's run-cache entry, which records the directories
+        assert {name: (s["status"], s["reason"]) for name, s in status.items()} == dict.fromkeys(
+            ("empty/make", "empty/pack"), ("cached", "local run cache")
+        ), status
+    else:
+        assert {name: s["status"] for name, s in status.items()} == {
+            "empty/make": "stale",
+            "empty/pack": "stale",
+        }, status
+        assert status["empty/make"]["reason"].startswith(
+            "Output holds empty directories its lock does not record"
+        ), status
     warning = "was written by an older pivot; pivot reads it as it is"
     assert " ".join(status_proc.stderr.split()).count(warning) == 2, status_proc.stderr
 

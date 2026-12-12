@@ -65,8 +65,9 @@ def test_repro_push_does_not_push_a_stage_restored_from_the_remote(
     mocker: MockerFixture,
 ) -> None:
     """B16: one clone ran the chain and pushed its rows. A second clone's `pivot repro
-    --remote-run-cache --push` restores every stage from the remote and pushes none of them:
-    its coordinator makes no call to the remote, and its push line counts nothing."""
+    --remote-run-cache --push` restores every stage from the remote and pushes none of them: it
+    reads the rows it restores and writes nothing to the remote, and its push line counts
+    nothing."""
     log = tmp_path / "stage-runs.log"
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         restores._chain_project(root, log, remote.url)
@@ -81,7 +82,10 @@ def test_repro_push_does_not_push_a_stage_restored_from_the_remote(
 
     assert shared._ran(log) == list(_CHAIN), "the second clone ran no stage"
     assert result.stdout.splitlines()[-1] == shared.pushed_line(_REMOTE)
-    assert calls == [], "nothing restored from the remote is pushed"
+    writes = {"put_run_cache_entry", "replace_run_cache_entry", "upload_batch", "upload_file"}
+    written = [call for call in calls if call.method in writes]
+    assert written == [], "nothing restored from the remote is pushed"
+    assert {call.method for call in calls} >= {"get_run_cache_body"}, calls
     assert restores._row_names(remote) == rows_before
 
 
