@@ -135,6 +135,115 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     churn()
 """
 
+# Real finalizers report both unrelated failures before the stop and while cleanup holds the latch.
+_REPORTING_PIPELINE = """\
+import json
+import pathlib
+import time
+
+from pivot.compose import Pipeline, stage
+from pivot.executor import worker
+
+
+class _ReportFailure:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def __del__(self) -> None:
+        raise self.error
+
+
+def _helper_report_failures(phase: str) -> None:
+    for error in (ValueError(phase), worker.WorkerTerminated(phase)):
+        with pathlib.Path({gate!r}, "expected.jsonl").open("a") as output:
+            output.write(json.dumps(dict(
+                exception=id(error),
+                type=type(error).__name__,
+                message=phase,
+                callback="_ReportFailure.__del__",
+                traceback=True,
+                err_msg=None,
+            )) + "\\n")
+        subject = _ReportFailure(error)
+        del subject
+
+
+@stage
+def report() -> str:
+    _helper_report_failures("before-stop")
+    try:
+        pathlib.Path({gate!r}, "started").write_text("started")
+        time.sleep(600)
+    except KeyboardInterrupt:
+        _helper_report_failures("during-cleanup")
+        pathlib.Path({gate!r}, "cleanup-complete").write_text("complete")
+        raise
+    return "done"
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    report()
+"""
+
+# This hook precedes the initializer's hook and records the runtime's real report, not an echo.
+_UNRAISABLE_REPORT_HOOK = """\
+import json
+import pathlib
+import sys
+
+
+def _helper_record_unraisable(report) -> None:
+    with pathlib.Path({gate!r}, "reports.jsonl").open("a") as output:
+        output.write(json.dumps(dict(
+            exception=id(report.exc_value),
+            type=report.exc_type.__name__,
+            message=str(report.exc_value),
+            callback=report.object.__qualname__,
+            traceback=report.exc_traceback is not None,
+            err_msg=report.err_msg,
+        )) + "\\n")
+
+
+if "loky.backend.popen_loky_posix" in sys.orig_argv:
+    sys.unraisablehook = _helper_record_unraisable
+"""
+
+_SWALLOW_RECOVERED_PIPELINE = """\
+import io
+import logging
+import pathlib
+import subprocess
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def churn() -> str:
+    child = subprocess.Popen(["sleep", "600"])
+    pathlib.Path({child_pid!r}).write_text(str(child.pid))
+    try:
+        pathlib.Path({gate!r}, "started").write_text("started")
+        while True:
+            handler = logging.StreamHandler(io.StringIO())
+            del handler
+    except KeyboardInterrupt:
+        pathlib.Path({gate!r}, "stop-swallowed").write_text("swallowed")
+    while True:
+        time.sleep(600)
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    churn()
+"""
+
+_OBSERVED_CALLBACK_PIPELINE = _CALLBACK_PIPELINE.replace(
+    "import subprocess\n", "import subprocess\nimport sys\n"
+).replace(
+    "        time.sleep(1)\n",
+    '        sys.modules["sitecustomize"]._helper_finish_observing()\n        time.sleep(1)\n',
+)
+
 # Two independent stages occupy separate workers before fast returns and leaves its worker idle.
 _IDLE_WORKER_PIPELINE = """\
 import pathlib
@@ -436,6 +545,117 @@ _FINALIZER_CALLBACK_HOOK = """\
             _helper_hold_callback()
 
     logging.StreamHandler = _FinalizingStreamHandler
+"""
+
+# Nest a weakref callback inside logging's real weakref callback. Observers already own the
+# stage's instruction events and opcode trace when the stop arrives, and inspect them in cleanup.
+_NESTED_OBSERVED_CALLBACK_HOOK = """\
+    import json
+    import weakref
+
+    observer_counts = dict(monitor_before=0, monitor_after=0, trace_before=0, trace_after=0)
+    observer_frame = None
+    observer_tool = None
+    observer_tools = None
+    previous_trace = None
+    previous_frame_trace = None
+    previous_frame_opcodes = False
+
+    def _helper_before() -> None:
+        return None
+
+    def _helper_after() -> None:
+        return None
+
+    def _helper_monitor(code, offset) -> None:
+        if code is _helper_before.__code__:
+            observer_counts["monitor_before"] += 1
+        if code is _helper_after.__code__:
+            observer_counts["monitor_after"] += 1
+
+    def _helper_trace(frame, event, arg):
+        if event == "line":
+            if frame.f_code is _helper_before.__code__:
+                observer_counts["trace_before"] += 1
+            if frame.f_code is _helper_after.__code__:
+                observer_counts["trace_after"] += 1
+        return _helper_trace
+
+    def _helper_arm_observers() -> None:
+        global observer_frame, observer_tool, observer_tools, previous_trace
+        global previous_frame_trace, previous_frame_opcodes
+        observer_frame = sys._getframe(1)
+        while observer_frame.f_code.co_name != "churn":
+            observer_frame = observer_frame.f_back
+        observer_tool = next(tool for tool in range(6) if sys.monitoring.get_tool(tool) is None)
+        sys.monitoring.use_tool_id(observer_tool, "stage-observer")
+        sys.monitoring.register_callback(
+            observer_tool, sys.monitoring.events.INSTRUCTION, _helper_monitor
+        )
+        for code in (observer_frame.f_code, _helper_before.__code__, _helper_after.__code__):
+            sys.monitoring.set_local_events(observer_tool, code, sys.monitoring.events.INSTRUCTION)
+        observer_tools = [sys.monitoring.get_tool(tool) for tool in range(6)]
+        previous_trace = sys.gettrace()
+        previous_frame_trace = observer_frame.f_trace
+        previous_frame_opcodes = observer_frame.f_trace_opcodes
+        sys.settrace(_helper_trace)
+        observer_frame.f_trace = _helper_trace
+        observer_frame.f_trace_opcodes = True
+        _helper_before()
+
+    def _helper_finish_observing() -> None:
+        global observer_frame
+        _helper_after()
+        report = dict(
+            observer_counts,
+            trace_function_preserved=sys.gettrace() is _helper_trace,
+            frame_trace_preserved=observer_frame.f_trace is _helper_trace,
+            frame_opcodes_preserved=observer_frame.f_trace_opcodes,
+            monitor_name_preserved=sys.monitoring.get_tool(observer_tool) == "stage-observer",
+            monitor_events_preserved=sys.monitoring.get_events(observer_tool) == 0,
+            monitor_local_events_preserved=(
+                sys.monitoring.get_local_events(observer_tool, observer_frame.f_code)
+                == sys.monitoring.events.INSTRUCTION
+            ),
+            monitor_tools_preserved=(
+                [sys.monitoring.get_tool(tool) for tool in range(6)] == observer_tools
+            ),
+        )
+        (gate / "observers.json").write_text(json.dumps(report))
+        sys.settrace(previous_trace)
+        observer_frame.f_trace = previous_frame_trace
+        observer_frame.f_trace_opcodes = previous_frame_opcodes
+        for code in (observer_frame.f_code, _helper_before.__code__, _helper_after.__code__):
+            sys.monitoring.set_local_events(observer_tool, code, 0)
+        sys.monitoring.register_callback(observer_tool, sys.monitoring.events.INSTRUCTION, None)
+        sys.monitoring.free_tool_id(observer_tool)
+        observer_frame = None
+
+    class _CallbackSubject:
+        pass
+
+    def _helper_inner_callback(ref: object) -> None:
+        _helper_hold_callback()
+
+    class _NestedHandlerList(collections.UserList):
+        def remove(self, handler_ref: object) -> None:
+            super().remove(handler_ref)
+            if (
+                callback_held
+                or not (gate / "started").exists()
+                or threading.current_thread() is not threading.main_thread()
+                or sys._getframe(1).f_code is not logging._removeHandlerRef.__code__
+            ):
+                return
+            _helper_arm_observers()
+            subject = _CallbackSubject()
+            kept = weakref.ref(subject, _helper_inner_callback)
+            del subject
+            assert kept() is None
+
+    handlers = _NestedHandlerList()
+    handlers.data = logging._handlerList
+    logging._handlerList = handlers
 """
 
 
@@ -951,6 +1171,166 @@ def test_plain_watch_stop_during_a_callback_preserves_running_stage_cleanup(
         )
         locks = sorted(str(path) for path in (project / ".pivot").rglob("churn.lock"))
         assert not locks, f"the interrupted stage's lock {locks} was committed after {described}"
+    finally:
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_forwards_unrelated_unraisable_reports_to_the_replaced_hook(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """Real finalizers keep their exception identity and report fields, also during cleanup."""
+    project = tmp_path / "project"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    _helper_create_project(project, _REPORTING_PIPELINE.format(gate=str(gate)))
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_UNRAISABLE_REPORT_HOOK.format(gate=str(gate)))
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    described = "SIGTERM after unrelated finalizer reports"
+    try:
+        _helper_wait_until_ready(proc, tmp_path, gate / "started", private_tmp)
+        proc.send_signal(signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 30, described, tmp_path)
+        assert (gate / "cleanup-complete").exists(), _helper_logs(tmp_path)
+        expected = [json.loads(line) for line in (gate / "expected.jsonl").read_text().splitlines()]
+        reports = [json.loads(line) for line in (gate / "reports.jsonl").read_text().splitlines()]
+        assert len(expected) == 4, "both exception types must be raised before and during cleanup"
+        assert reports == expected, (
+            "the replaced hook did not receive the original finalizer reports\n"
+            + _helper_logs(tmp_path)
+        )
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, described, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert not (project / "data" / "test" / "report.txt").exists()
+        assert not list((project / ".pivot").rglob("report.lock"))
+    finally:
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_stage_swallowing_a_recovered_stop_still_ends_at_grace(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """A swallowed recovery from a real weakref callback cannot postpone the original grace."""
+    project = tmp_path / "project"
+    child_pid = tmp_path / "child.pid"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    _helper_create_project(
+        project, _SWALLOW_RECOVERED_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+    )
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        _CALLBACK_STOP_GATE.format(
+            gate=str(gate),
+            callback_kind="logging._removeHandlerRef",
+            callback_hook=_WEAKREF_CALLBACK_HOOK,
+        )
+    )
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    described = "SIGTERM inside a weakref callback, swallowed by the stage"
+    try:
+        _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
+        child = int(child_pid.read_text())
+        signalled = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 30, described, tmp_path)
+        took = time.monotonic() - signalled
+        assert (gate / "stop-delivered").read_text() == "SIGTERM", _helper_logs(tmp_path)
+        assert (gate / "callback-complete").exists(), _helper_logs(tmp_path)
+        assert (gate / "stop-swallowed").exists(), (
+            f"the stage never received the recovered stop\n{_helper_logs(tmp_path)}"
+        )
+        assert worker.TERMINATION_GRACE_S - 1 <= took <= 20, (
+            f"pivot took {took:.1f} s to stop after {described}\n{_helper_logs(tmp_path)}"
+        )
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, described, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert not _helper_is_live(child), f"the stage's child {child} outlived {described}"
+        assert not (project / "data" / "test" / "churn.txt").exists()
+        assert not list((project / ".pivot").rglob("churn.lock"))
+    finally:
+        _helper_kill_session(proc)
+
+
+@pytest.mark.parametrize(
+    "stops",
+    [
+        pytest.param([(False, signal.SIGTERM, 0.0)], id="sigterm"),
+        pytest.param([(True, signal.SIGINT, 0.0)], id="group-sigint"),
+    ],
+)
+def test_plain_watch_nested_callback_recovery_preserves_monitoring_and_opcode_trace(
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    stops: list[tuple[bool, int, float]],
+) -> None:
+    """Recovery crosses both weakref boundaries without changing an active monitor or trace."""
+    project = tmp_path / "project"
+    child_pid = tmp_path / "child.pid"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    _helper_create_project(
+        project, _OBSERVED_CALLBACK_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+    )
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    callback_kind = "nested weakref inside logging._removeHandlerRef"
+    (startup / "sitecustomize.py").write_text(
+        _CALLBACK_STOP_GATE.format(
+            gate=str(gate),
+            callback_kind=callback_kind,
+            callback_hook=_NESTED_OBSERVED_CALLBACK_HOOK,
+        )
+    )
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    described = f"{_helper_describe(stops)} during {callback_kind}"
+    try:
+        _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
+        assert (gate / "callback-held").read_text() == callback_kind, _helper_logs(tmp_path)
+        child = int(child_pid.read_text())
+        signalled = time.monotonic()
+        _helper_send_stops(proc, stops)
+        exit_code = _helper_wait_for_exit(proc, 30, described, tmp_path)
+        took = time.monotonic() - signalled
+        assert (gate / "stop-delivered").exists(), _helper_logs(tmp_path)
+        assert (gate / "callback-complete").exists(), _helper_logs(tmp_path)
+        assert (gate / "cleanup-started").exists(), _helper_logs(tmp_path)
+        assert (gate / "cleanup-complete").exists(), _helper_logs(tmp_path)
+        observed = json.loads((gate / "observers.json").read_text())
+        for name in ("monitor_before", "monitor_after", "trace_before", "trace_after"):
+            assert observed[name] > 0, f"{name} received no events: {observed}"
+        for name in (
+            "trace_function_preserved",
+            "frame_trace_preserved",
+            "frame_opcodes_preserved",
+            "monitor_name_preserved",
+            "monitor_events_preserved",
+            "monitor_local_events_preserved",
+            "monitor_tools_preserved",
+        ):
+            assert observed[name], f"{name} changed across recovery: {observed}"
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, described, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert took <= 20, (
+            f"pivot took {took:.1f} s to stop after {described}\n{_helper_logs(tmp_path)}"
+        )
+        assert not _helper_is_live(child), f"the stage's child {child} outlived {described}"
+        assert not (project / "data" / "test" / "churn.txt").exists()
+        assert not list((project / ".pivot").rglob("churn.lock"))
     finally:
         _helper_kill_session(proc)
 
