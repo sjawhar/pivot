@@ -123,31 +123,59 @@ Absence holders in a family with a value key still count. The table keeps the ac
 alive only for the observation traversal. No address or process-global owner table enters a
 stored row.
 
-The holder lookup follows the producer: globals use the function's actual raw namespace,
-module attributes use the module's raw namespace, and bound methods use their underlying
-function for its own cells and defaults. Class-attribute (`ca`) and model-configuration (`mc`)
-reads use the nearest raw-MRO defining class; a missing class attribute uses the queried class.
-Own class members, dataclass fields, model schemas and sourceless namespace entries use their
-own class or model, and wrapper targets and native cache settings use the wrapper. Sourceless
-namespace entries are replayed by their forms, without running a value's `repr`.
-Traversal into a value creates no holder for its container, descriptor or partial.
+Only five read kinds select a per-read holder: `g` uses the function's actual raw globals
+namespace, `a` uses the module's raw namespace, `ca` and `mc` use the nearest raw-MRO defining
+class, and `lr` uses its indexed MRO owner. A missing class attribute uses the queried class.
+These selectors preserve namespace or defining-class sharing that node targets alone do not
+cover. The `lr` index identifies a position, not shared base identity across loader classes.
+
+Eight node-local selector candidates need no per-read identity label:
+
+| Read kind | Why the root/incoming targets cover the former selector's candidate |
+|-----------|-------------------------------------------------------------------|
+| `c` | The candidate was `_binding_owner(node.obj)`, regardless of which function the cell producer chose. |
+| `d` | The read's function is the node target, not its defaults container or default value. |
+| `m` | The queried class is the node target, not its accessor or partial. |
+| `fd` | The queried class owns its declared fields; inherited fields are visited on base nodes. |
+| `lc` | The exact native cache wrapper is the node target, not its settings or wrapped function. |
+| `wr` | The wrapper is the node target; its target still has an ordinary read and child path. |
+| `schema` | The model class is the class-node target; the aggregate schema read stays in place. |
+| `ns` | The sourceless class is the class-node target; each namespace value keeps its form-safe read. |
+
+The proof concerns the former selector's candidate, not universal producer ownership. Each of
+these eight selectors returned `_binding_owner` of the recorded read owner, which is the current
+node's object. An incoming target observes that same normalized candidate with the same
+value-owner filter. In particular, the `c` producer uses generic `_method_function`
+(`getattr(__func__)`), while `_binding_owner` unwraps only an exact bound method. A plain function
+with a custom `__func__` can therefore have a different producer owner. Neither normalization
+helper nor binding ownership changes. User wrappers reach their targets through `wr` children;
+native library wrappers use `u` children, not hidden inline defaults. Traversal into a value
+creates no holder for its container, descriptor or partial.
 
 Adding or deleting an equal-valued own class attribute or `model_config` can change the
 defining holder without changing the value token. Rebinding a same-named module alias can
-merge or split raw namespace holders while all scalar reads stay equal. The same applies to
-two equal-content functions when they own defaults: an alias can become a separate function
-with the same code, globals and defaults, or merge back, changing only `values:`. Recording
-therefore also labels every incoming reference to an existing value holder, including edges
-to a child already visited. These `value-holder`-prefixed observations use the same table as
-binding reads. They create no holder or value contribution for a traversal step, and a
-code-only function or class with no value binding gets no target label. These changes must
-miss and rebuild the row; unchanged shared-value stages remain cacheable. `_value_token` and
-`function_identity` describe content, not runtime alias identity.
+merge or split raw namespace holders while all scalar reads stay equal. Distinct functions can
+likewise change which raw globals namespace they share, and distinct loader classes can share
+or split equal same-definition MRO bases. An equal-content function alias can split or merge
+default holders, including the stage root, changing only `values:`.
 
-Schema 49 stays in use. Rows written before holder companions were recorded miss safely when
-a companion is missing, including earlier schema-49 rows. Schema-47 and schema-48 controls
-still use their own versioned keys; they cannot replay under schema 49. These replay
-observations do not change ordinary manifest entries or `values:` rendering.
+Recording therefore labels every incoming reference to an existing value holder, including
+edges to a child already visited, and seeds that target stream with the root at the empty path.
+Recursive edges can already target the root, but do not guarantee that distinguished anchor.
+These `value-holder`-prefixed observations use the same table as binding reads. The existing
+value-owner filter admits a target only if its normalized identity already holds a binding
+family with an actual value key. The root seed adds no member, holder or value contribution;
+code-only functions and classes still get no target label. Replay resolves the empty path to
+the stage function without a new resolver. These sharing changes must miss and rebuild the row;
+unchanged shared-value stages remain cacheable. `_value_token` and `function_identity` describe
+content, not runtime alias identity.
+
+Schema 49 stays in use. Rows with now-unneeded per-read owner labels fail the existing companion
+validation. Rows written before holder companions were recorded miss safely when a companion is
+missing, including earlier schema-49 rows. Schema-47 and schema-48 controls still use their own
+versioned keys; they cannot replay under schema 49. These replay observations do not change
+ordinary manifest entries, ordinary read tokens or `values:` rendering. Reads are not synthesized
+from `_BindingMember.path`; missing-name replay still depends on explicit producer reads.
 
 Loader-member cache reads use `lr:INDEX:REF`, where `INDEX` is the defining owner's MRO position
 and `REF` is its manifest reference. Replaying `lr:REF` alone would merge same-named bases: a

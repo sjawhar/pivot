@@ -84,21 +84,36 @@ class attribute or `model_config` added or removed changes the raw-MRO defining 
 alias rebound to an equal-valued, same-named module merges or splits raw namespace holders.
 Equal-content functions owning defaults have the same omission when an alias becomes a
 separate function with the same code, globals and defaults, or merges back.
-`_read_owner` selects the producer's canonical holder; `_holder_token` labels existing value
-holders in recorded-read order alongside unchanged value tokens. `_binding_owner` shares
-the producer's module-namespace and exact bound-method normalization. `ca`/`mc` select
-`_class_attribute_item`'s defining class, and `lr` keeps its indexed MRO owner. Own
-class/model/function bindings keep their own holders. Sourceless namespace bindings record
-their forms and class holders too. Incoming references to existing value holders also retain
-their labels, even on deduplicated child edges. Only owners in binding families with actual
-value keys receive labels, absence holders included. Traversal creates no holder or value
-contribution, and code-only objects get no target label. The table retains objects only while
+`_read_owner` selects only `g`, `a`, `ca`, `mc` and indexed `lr`: the function's raw globals
+namespace, the module's raw namespace, the nearest raw-MRO defining class for class attributes
+or model config, and the indexed loader MRO owner. Distinct functions can share or split equal
+globals namespaces while remaining distinct themselves; distinct loader classes can share or
+split equal same-definition bases without changing their MRO indices.
+
+The eight local selectors `c`, `d`, `m`, `fd`, `lc`, `wr`, `schema` and `ns` no longer label a
+per-read owner. Their former candidate was `_binding_owner(node.obj)`, so an eligible root or
+incoming target already observes it. This does not assert producer equality: the `c` producer
+uses generic `_method_function` (`getattr(__func__)`), which can differ from `_binding_owner`'s
+exact-bound-method normalization for a plain function with custom `__func__`. Both helpers and
+binding ownership stay unchanged. Class members and fields keep their class-node targets;
+schemas and sourceless entries keep their model/class targets; wrappers retain their `wr`
+children, or `u` children for native library wrappers. Form-safe `ns` value reads and whole-owner
+`:schema`/`:config` binding suffixes stay intact.
+
+`_holder_token` labels existing value holders in recorded-read order alongside unchanged value
+tokens. The target stream starts with the root at the empty path, then includes every incoming
+reference, even deduplicated child edges. The root needs its own anchor even when recursive
+edges already reach it. The same actual-value-owner filter admits targets and per-read owners:
+only owners in binding families with actual value keys receive labels, absence holders
+included. The root seed adds no member, holder or value contribution; code-only objects get no
+target label. No reads are synthesized from binding-member paths, so missing-name replay still
+requires the producer's explicit recorded reads. The label table retains objects only while
 recording or replaying; neither raw addresses nor a process-global owner table are stored.
 
 Unchanged shared-value rows still replay. Every value read requires its adjacent
-`holder`-prefixed companion, so earlier rows without holder observations, including earlier
-schema-49 rows, miss safely. Schema 49 and the legacy47/48 controls stay unchanged.
-`_value_token`/`function_identity` are content descriptions, not runtime alias identity.
+`holder`-prefixed companion. Missing companions and now-unneeded per-read owner labels miss
+through existing validation, including earlier schema-49 rows. Schema 49 and the legacy47/48
+controls stay unchanged. `_value_token`/`function_identity` describe content, not alias identity.
 
 `_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
 rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
@@ -125,4 +140,8 @@ Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_r
 `::test_same_definition_function_value_holders_preserve_replay`,
 `::test_deleting_an_equal_held_loader_base_value_invalidates_a_row_without_values`
 (the last is an existing indexed-value boundary, not independent owner-label evidence),
+`::test_equal_global_namespaces_keep_replay_equal_to_a_fresh_walk_when_sharing_changes`,
+`::test_equal_loader_mro_holders_keep_replay_equal_to_a_fresh_walk_when_sharing_changes`,
+`::test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk`
+(each in both `split-two-holders-into-three` and `merge-three-holders-into-two` directions),
 and `test_shared_key_corpus.py::test_corpus_manifests_agree_cold_warm_and_replayed`.

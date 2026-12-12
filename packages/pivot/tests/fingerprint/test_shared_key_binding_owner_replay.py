@@ -333,3 +333,231 @@ def test_deleting_an_equal_held_loader_base_value_invalidates_a_row_without_valu
     assert replayed == fresh, "A row without values must detect a newly absent MRO owner"
     assert replayed["const:pipeline.Base.X"] == "1"
     assert "values:const:pipeline.Base.X" in replayed
+
+
+_GLOBAL_CONFIG_SOURCE = b"""X = 1
+
+def first():
+    return X
+
+def third():
+    return X
+"""
+
+_GLOBAL_NAMESPACES_SOURCE = b"""from pivot import Pipeline, stage
+
+A = None
+B = None
+C = None
+
+@stage
+def result() -> str:
+    return str(A()) + ":" + str(B()) + ":" + str(C())
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+_LOADER_MRO_HOLDERS_SOURCE = """import functools
+import pathlib
+from pivot import Pipeline, loaders, stage
+
+
+def _make(value):
+    class Base(loaders.Reader[str]):
+        X = value
+
+        def load(self, path: pathlib.Path) -> str:
+            return str(self.X)
+
+    return Base
+
+_FIRST = _make(1)
+_SECOND = _make(2)
+_THIRD = _make(1)
+
+class ReadsA(_FIRST):
+    pass
+
+class ReadsB(_SECOND):
+    pass
+
+class ReadsC({initial}):
+    pass
+
+
+def _read(a, b, c):
+    path = pathlib.Path("unused")
+    return a.load(path) + ":" + b.load(path) + ":" + c.load(path)
+
+_BOUND = functools.partial(_read, ReadsA(), ReadsB(), ReadsC())
+
+@stage
+def result() -> str:
+    return _BOUND()
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+_ROOT_FUNCTION_SOURCE = """import types
+from pivot import Pipeline, stage
+
+
+def result(x: int = 1) -> str:
+    return str(x) + ":" + str(B.__defaults__[0]) + ":" + str(C.__defaults__[0])
+
+B = types.FunctionType(result.__code__, globals(), "result", (2,))
+THIRD = types.FunctionType(result.__code__, globals(), "result", (1,))
+B.__annotations__ = result.__annotations__.copy()
+THIRD.__annotations__ = result.__annotations__.copy()
+C = {initial}
+result = stage(result)
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"),
+    [
+        pytest.param(0, 2, id="split-two-holders-into-three"),
+        pytest.param(2, 0, id="merge-three-holders-into-two"),
+    ],
+)
+def test_equal_global_namespaces_keep_replay_equal_to_a_fresh_walk_when_sharing_changes(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial: int,
+    replacement: int,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "cfg", "project")
+    config_route.write(_GLOBAL_CONFIG_SOURCE)
+    generations = [config_route.load(monkeypatch) for _ in range(3)]
+    monkeypatch.setattr(generations[1], "X", 2)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_GLOBAL_NAMESPACES_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "A", generations[0].first)
+    monkeypatch.setattr(module, "B", generations[1].first)
+    monkeypatch.setattr(module, "C", generations[initial].third)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:2:1"
+
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "C", generations[replacement].third)
+    assert config_route.path.read_bytes() == _GLOBAL_CONFIG_SOURCE
+    assert route.path.read_bytes() == _GLOBAL_NAMESPACES_SOURCE
+    assert info["func"]() == "1:2:1"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:2:1"
+    assert cold[values_key] != fresh[values_key], "The namespace-holder partition must change"
+    assert {key: value for key, value in cold.items() if not key.startswith("values:")} == {
+        key: value for key, value in fresh.items() if not key.startswith("values:")
+    }, "This case changes no ordinary entry or code hash"
+    assert replayed == fresh, "Distinct functions do not preserve their globals' holder sharing"
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"),
+    [
+        pytest.param("_FIRST", "_THIRD", id="split-two-holders-into-three"),
+        pytest.param("_THIRD", "_FIRST", id="merge-three-holders-into-two"),
+    ],
+)
+def test_equal_loader_mro_holders_keep_replay_equal_to_a_fresh_walk_when_sharing_changes(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial: str,
+    replacement: str,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    source = _LOADER_MRO_HOLDERS_SOURCE.format(initial=initial).encode()
+    route.write(source)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:2:1"
+
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    values_key = "values:const:pipeline._make.<locals>.Base.X"
+    assert values_key in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+
+    original_bases = module.ReadsC.__bases__
+    try:
+        module.ReadsC.__bases__ = (getattr(module, replacement),)
+        assert route.path.read_bytes() == source, "Only the live MRO-holder sharing may change"
+        assert info["func"]() == "1:2:1"
+        replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+        fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+        assert info["func"]() == "1:2:1"
+        assert cold[values_key] != fresh[values_key], "The MRO-holder partition must change"
+        assert {key: value for key, value in cold.items() if not key.startswith("values:")} == {
+            key: value for key, value in fresh.items() if not key.startswith("values:")
+        }, "This case changes no ordinary entry or code hash"
+        assert replayed == fresh, "An MRO index does not preserve sharing across loader classes"
+    finally:
+        module.ReadsC.__bases__ = original_bases
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"),
+    [
+        pytest.param("result", "THIRD", id="split-two-holders-into-three"),
+        pytest.param("THIRD", "result", id="merge-three-holders-into-two"),
+    ],
+)
+def test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial: str,
+    replacement: str,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    source = _ROOT_FUNCTION_SOURCE.format(initial=initial).encode()
+    route.write(source)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    functions = {"result": info["func"], "THIRD": module.THIRD}
+    assert info["func"]() == "1:2:1"
+
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    values_key = "values:default:pipeline.result.x"
+    assert values_key in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "C", functions[replacement])
+    assert route.path.read_bytes() == source, "Only the live root-holder sharing may change"
+    assert info["func"]() == "1:2:1"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:2:1"
+    assert cold[values_key] != fresh[values_key], "The root-holder partition must change"
+    assert {key: value for key, value in cold.items() if not key.startswith("values:")} == {
+        key: value for key, value in fresh.items() if not key.startswith("values:")
+    }, "This case changes no ordinary entry or code hash"
+    assert replayed == fresh, "Incoming edges alone do not anchor the root's value-holder identity"

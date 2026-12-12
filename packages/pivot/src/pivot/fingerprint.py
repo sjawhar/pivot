@@ -1709,7 +1709,7 @@ def _binding_owner(owner: object) -> object:
 
 
 def _read_owner(owner: Any, step: str) -> object | None:
-    """The producer's canonical binding holder, or None for traversal and coverage steps."""
+    """Select binding holders not covered by the root and incoming node targets."""
     kind, _, arg = step.partition(":")
     holder: object
     try:
@@ -1721,10 +1721,10 @@ def _read_owner(owner: Any, step: str) -> object | None:
                 holder = owner if resolved is None else resolved[0]
             case "lr":
                 holder = _class_mro(owner)[int(arg.partition(":")[0])]
-            case "a" | "c" | "d" | "m" | "fd" | "lc" | "wr" | "schema" | "ns":
+            case "a":
                 holder = owner
             case _:
-                # Traversal and coverage steps add no rendering holder of their own.
+                # Local holders use node targets; traversal and coverage add no holder.
                 return None
     except _READ_ERRORS:
         return _UNREAD
@@ -2109,12 +2109,14 @@ def _project(
     stable first-reach tags, never owner addresses. Code contributions stay separate. Refusals
     and, with `recording`, reads use each node's first-reach path as before. Each value read keeps
     its token and an adjacent `holder`-prefixed companion from one traversal-local label table.
-    Every incoming edge to an existing value holder also records its label, even when the child
-    was already reached; code-only objects gain no target label or value contribution.
+    The root and every incoming edge to an existing value holder also record its label, even
+    when the child was already reached; code-only objects gain no target label or contribution.
     """
     reads = list[tuple[tuple[str, ...], str]]()
     read_values = list[tuple[tuple[str, ...], str, object | None]]()
     incoming = list[tuple[tuple[str, ...], object]]()
+    if recording:
+        incoming.append(((), root.obj))
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
     bindings = dict[str, list[tuple[_BindingMember, tuple[str, ...]]]]()
