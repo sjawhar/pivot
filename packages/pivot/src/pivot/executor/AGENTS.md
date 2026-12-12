@@ -138,19 +138,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - Stop a worker with `worker.terminate`, which sends SIGTERM to its main thread (tgkill), not
   with `os.kill`: the kernel can give a process signal to another thread, such as a NumPy
   OpenBLAS thread, and the stage then never stops. Call `worker.permit_exit` first, and only
-  once the worker is out of the executor's `_processes`: before its grace expires, a worker
-  whose coordinator still lives waits for that release before exiting. The grace watchdog
-  remains unconditional, including when the coordinator never detaches the worker.
-- Every worker starts with SIGTERM and SIGINT (`worker.STOP_SIGNALS`) blocked and unblocks them
-  once its handlers are installed (`worker.unwind_when_stopped`): loky lists a worker before its
-  initializer runs, and a stop to the whole process group that killed it then would make loky
-  SIGKILL every other worker, cutting their cleanup off. `core._WorkerProcess` starts each worker
-  through `core._WorkerPopen`, which blocks them in the starting thread, whichever thread that
-  is, only across `fork_exec`, and writes the worker's bootstrap to an anonymous temporary file,
-  not loky's pipe, so a starting worker that has not read it cannot block the coordinator.
-  `core._WorkerProcess` is the `Process` of `core._WORKER_CONTEXT`, which `core._get_executor`
-  passes to loky; pass that one instance, never a new context, so loky's reuse comparison still
-  matches.
+  once the worker is out of the executor's `_processes`.
+- Workers start with SIGTERM and SIGINT blocked until their handlers are installed
+  (`core._WorkerProcess`, `worker.unwind_when_stopped`).
 - Ask loky for an executor only through `core.py` (`create_executor`, `create_fresh_executor`),
   and replace a pool's executor only through `WorkerPool._replace_executor`, which stops the held
   executor first. loky 3.7 keeps one reusable executor per thread, and a watch reload restarts
@@ -162,26 +152,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - Keep `reuse=False if kill_workers else "auto"`. loky replaces a live pool whose creation
   arguments differ; `core._init_worker`'s arguments carry the digests of the loaded user code,
   so a worker never runs an edited module's old code.
-- `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
-  `_max_workers`, `_flags`, `queue_size`, and `_pending_work_items` with each record's `fn`,
-  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count),
-  and so do `WorkerPool._stop_workers` (`_processes`, `_processes_management_lock`) and the
-  worker's stop (`worker._ExitLock`): each worker process's `_worker_exit_lock`, the semaphore
-  `ProcessPoolExecutor._adjust_process_count` gives it acquired, which the worker inherits.
-  Loky releases it when accepting a clean worker exit (`process_result_item`) or shutting down
-  the executor (`shutdown_workers`). `core._WorkerProcess` overrides `LokyProcess._Popen`
-  (`loky/backend/process.py`) to start each worker with `core._WorkerPopen`, which adapts
-  `popen_loky_posix.Popen._launch` and relies on its child entry point's `--pipe` reader
-  (`loky/backend/popen_loky_posix.py`), on `spawn.get_preparation_data`, `reduction.dump` and
-  `fork_exec`; `core._WorkerContext` replaces `LokyContext.Process` (`loky/backend/context.py`).
-  Both rely on every worker start going through `_adjust_process_count`'s
-  `self._context.Process(...).start()`, and `_WorkerPopen._launch` ensures both resource
-  trackers run (`getfd`, `get_preparation_data`) before it blocks the signals because loky
-  3.5.6's `ResourceTracker._launch` unblocks them (`loky/backend/resource_tracker.py`). Check
-  these against a new loky release before widening `loky>=3.5.6,<3.8` in
-  `packages/pivot/pyproject.toml`: read those functions in its `process_executor.py` and
-  `backend/`, and run `packages/pivot/tests/integration/test_watch_stop_signals.py`.
-  Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
+- Before widening `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`, run
+  `packages/pivot/tests/integration/test_watch_stop_signals.py`. The loky internals Pivot reads
+  are named in comments beside the code that reads them.
+- Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
 
 ## Nested parallelism
 

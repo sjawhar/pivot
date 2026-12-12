@@ -652,9 +652,10 @@ class _ExitLock(Protocol):
     """The semaphore loky's executor gives each worker it starts, already acquired, as the
     process object's ``_worker_exit_lock``; the worker holds the same semaphore
     (``ProcessPoolExecutor._adjust_process_count`` in loky's ``process_executor.py``). loky
-    releases it when accepting a clean worker exit or shutting down the executor. Pivot
-    releases it only after detaching the worker: an unannounced exit while loky still lists it
-    would make loky SIGKILL the other workers and cut off their cleanup. In
+    releases it when accepting a clean worker exit (``process_result_item``) or shutting down the
+    executor (``shutdown_workers``). Pivot releases it only after detaching the worker: an
+    unannounced exit while loky still lists it would make loky SIGKILL the other workers and cut
+    off their cleanup. In
     ``tests/integration/test_watch_stop_signals.py``,
     ``test_plain_watch_group_sigterm_preserves_running_stage_cleanup_with_an_idle_worker`` fails
     when a loky release breaks that."""

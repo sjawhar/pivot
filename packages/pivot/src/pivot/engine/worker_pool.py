@@ -401,8 +401,9 @@ class WorkerPool:
 
         A send that fails is logged and the pass goes on, so one worker can never cost the
         others their signal, or the grace, the join and the SIGKILL that bound every stop."""
-        # loky exposes no public list of its worker processes. A watch reload may have
-        # replaced this executor already, which leaves it no lock and no workers.
+        # loky exposes no public list of its worker processes: read its private ``_processes``
+        # under ``_processes_management_lock``. A watch reload may have replaced this executor
+        # already, which leaves it no lock and no workers.
         with executor._processes_management_lock or contextlib.nullcontext():
             processes = list(executor._processes.values())
             executor._processes.clear()

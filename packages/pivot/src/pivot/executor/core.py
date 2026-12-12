@@ -145,6 +145,9 @@ def _current_reusable_executor() -> tuple[
     loky.ProcessPoolExecutor | None, Mapping[str, object] | None
 ]:
     """Return loky's current reusable executor and the arguments that created it."""
+    # loky's private singleton: ``_executor`` and ``_executor_kwargs`` on 3.5.6 and 3.6,
+    # ``_executor_storage`` on 3.7. Check it in a new loky release before widening
+    # ``loky>=3.5.6,<3.8``.
     if hasattr(loky.reusable_executor, "_executor"):
         return (
             loky.reusable_executor._executor,  # pyright: ignore[reportPrivateUsage]
@@ -175,6 +178,8 @@ def is_executor_usable(
     predicate: an executor whose initializer, timeout or another creation argument differs is
     replaced and must be created at the requested width.
     """
+    # loky internals: ``_flags`` (``shutdown``, ``broken``) and ``queue_size``. Check them in a
+    # new loky release before widening ``loky>=3.5.6,<3.8``.
     return (
         executor is not None
         and not executor._flags.shutdown
@@ -2663,6 +2668,13 @@ class _WorkerPopen(loky.backend.popen_loky_posix.Popen):
     own before and after. The rest is loky's: the sentinel pipe, the fds the worker keeps (both
     resource trackers' and those that reducers add through ``duplicate_for_child`` while the
     bootstrap is pickled) and the sentinel's finalizer.
+
+    It adapts loky's private launch: ``popen_loky_posix.Popen._launch`` and that module's child
+    entry point, which reads the bootstrap from ``--pipe`` (``loky/backend/popen_loky_posix.py``),
+    ``spawn.get_preparation_data``, ``reduction.dump``, ``reduction._mk_inheritable``,
+    ``fork_exec.fork_exec`` and ``resource_tracker._resource_tracker.getfd``. Read them, and the
+    internals ``_WorkerProcess`` and ``_WorkerContext`` name, in a new loky release before
+    widening ``loky>=3.5.6,<3.8``.
     """
 
     @override
@@ -2698,8 +2710,9 @@ class _WorkerPopen(loky.backend.popen_loky_posix.Popen):
                 self._fds += [bootstrap.fileno(), child_w, tracker_fd]
                 self.duplicate_for_child(prep_data["mp_tracker_fd"])
                 # getfd() and get_preparation_data have started both resource trackers: on loky
-                # 3.5.6 a tracker launch unblocks both signals in the launching thread, so none
-                # may launch under this mask.
+                # 3.5.6 a tracker launch (``ResourceTracker._launch``, in
+                # ``loky/backend/resource_tracker.py``) unblocks both signals in the launching
+                # thread, so none may launch under this mask.
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, worker.STOP_SIGNALS)
                 try:
                     pid = loky.backend.fork_exec.fork_exec(
@@ -2742,14 +2755,19 @@ class _WorkerProcess(loky.backend.process.LokyProcess):
     @staticmethod
     @override
     def _Popen(process_obj: BaseProcess) -> _WorkerPopen:
-        # ``BaseProcess.start`` passes the process itself.
+        # Overrides ``LokyProcess._Popen`` (``loky/backend/process.py``), which
+        # ``BaseProcess.start`` calls with the process itself.
         return _WorkerPopen(cast("_WorkerProcess", process_obj))
 
 
 @final
 class _WorkerContext(loky.backend.context.LokyContext):
     """loky's context, with ``_WorkerProcess`` as its process class. Module-level, as is that
-    class; ``_WORKER_CONTEXT`` is its one instance."""
+    class; ``_WORKER_CONTEXT`` is its one instance.
+
+    It replaces ``LokyContext.Process`` (``loky/backend/context.py``). Every worker start goes
+    through ``self._context.Process(...).start()`` in ``ProcessPoolExecutor._adjust_process_count``
+    (``loky/process_executor.py``), so every worker of Pivot's executor is a ``_WorkerProcess``."""
 
     Process = _WorkerProcess
 
@@ -2881,6 +2899,9 @@ def submit[T](
     whether or not the pool still holds the ping's future: a consumer release or a bulk stop
     drops that future, and loky can still hold the record in a later run.
     """
+    # loky internals: ``_pending_work_items``, with each record's ``fn``, by which this leaves
+    # ``keepalive_ping`` records out of the pending stage count, and ``_max_workers``. Check them
+    # in a new loky release before widening ``loky>=3.5.6,<3.8``.
     records = worker._snapshot(pool._pending_work_items.values)  # pyright: ignore[reportPrivateUsage] - worker owns the retrying dictionary snapshot
     pending = sum(1 for record in records if record.fn is not keepalive_ping)
     target_workers = max(pending + 1, prestart_target)
