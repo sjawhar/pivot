@@ -602,7 +602,7 @@ _EXTRA_LAYOUT_CASES: tuple[LayoutCase, ...] = (
 # These owners need command context, multiple real files, or real discovery. Their
 # cases live beside the builder cases, and run through the same installed Probe.
 COMMAND_LAYOUT_CASES = (
-    "cli.checkout._checkout_files_async",
+    "cli.checkout._raise_failures",
     "cli.repro.repro",
     "cli.track._track_single_path",
 )

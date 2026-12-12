@@ -230,12 +230,12 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   place (`worker._place_output`). A symlink-mode commit checks a directory output the same way
   through `cache.store_hashed_output`.
 - A forced restore makes one decision, `ownership.forced_restore_refusal`, over targets built once
-  (`checkout._restore_targets`, `restore._restore_targets`), and checks each target three times:
-  with every target before any changes, under its restore lock before its replacement is built
-  (`checkout._restore_path_locked`, `restore._replace_checked`), and at its swap
+  (`_checkout_restore._restore_targets`, `restore._restore_targets`), and checks each target three
+  times: with every target before any changes, under its restore lock before its replacement is
+  built (`_checkout_restore._restore_path_locked`, `restore._replace_checked`), and at its swap
   (`ownership.swap_refusal`, passed to `cache.restore_from_cache` as `before_swap`).
 - A swap's backup cleanup (`cache._remove_backup_left`) catches only `OutputOwnershipError`, so
-  every swap check raises that error itself (`checkout._refuse_swap`).
+  every swap check raises that error itself (`_checkout_restore._refuse_swap`).
 - A stage's own `*.pvt` members: `ownership.stage_members` decides from the lock, the hash a
   restore writes, what this run writes and the `nocommit:` record, read once per command
   (`ownership.StageClaims`). A run records the members its staged outputs hold

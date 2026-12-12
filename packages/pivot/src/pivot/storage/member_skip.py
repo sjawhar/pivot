@@ -53,6 +53,8 @@ def _recorded(
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
     declared: Collection[str],
+    *,
+    attribute_listing_errors: bool = False,
 ) -> _Recorded:
     """``lock.recorded_directories`` for every stage not ``declared``, placed in the project,
     with a reader of each output's own members (``ownership.members_reader``), and the members
@@ -76,7 +78,9 @@ def _recorded(
 
     return _Recorded(
         outputs,
-        ownership.members_reader(project_root, locked, cache_dir),
+        ownership.members_reader(
+            project_root, locked, cache_dir, attribute_listing_errors=attribute_listing_errors
+        ),
         _no_commit_members(project_root, default_state_dir, declared),
     )
 
@@ -115,6 +119,8 @@ def own_member_skip(
     stages: Mapping[str, RegistryStageInfo],
     default_state_dir: pathlib.Path,
     cache_dir: pathlib.Path,
+    *,
+    attribute_listing_errors: bool = False,
 ) -> Callable[[pathlib.Path, track.PvtData | None], bool]:
     """Whether a ``*.pvt`` file is a stage's own member of its output
     (``ownership.stage_members``, the rule every write, restore and commit uses): ``skip`` for
@@ -133,6 +139,8 @@ def own_member_skip(
 
     Any other ``*.pvt`` in an output is the user's: discovery keeps it, and every restore of that
     output refuses it. A stage's claims are read only for an output that holds a ``*.pvt``.
+    ``attribute_listing_errors`` (checkout's) raises ``ownership.ListingLookupError`` for an
+    output whose listing lookup fails (``ownership.members_reader``).
     """
     outputs = ownership.registry_outputs(
         stages, lambda out: project_root / store_mod.relative_output_path(out), default_state_dir
@@ -141,9 +149,17 @@ def own_member_skip(
         project_root,
         lambda path: ownership.locked_output(path, outputs[path], cache_dir),
         cache_dir,
+        attribute_listing_errors=attribute_listing_errors,
     )
     recorded = functools.cache(
-        functools.partial(_recorded, project_root, default_state_dir, cache_dir, stages)
+        functools.partial(
+            _recorded,
+            project_root,
+            default_state_dir,
+            cache_dir,
+            stages,
+            attribute_listing_errors=attribute_listing_errors,
+        )
     )
 
     def skip(pvt_path: pathlib.Path, data: track.PvtData | None) -> bool:
