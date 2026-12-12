@@ -800,6 +800,20 @@ def _failed_upstream(
     return None
 
 
+@contextlib.asynccontextmanager
+async def _run_task_group() -> AsyncGenerator[TaskGroup]:
+    """The run's task group. A lone error its body or one of its tasks raises leaves it as
+    itself, not in an ``ExceptionGroup``, as an error raised before any task started would: a
+    caller catches a fingerprint's ``PivotError`` or a ``HiddenDependencyError`` by its type."""
+    try:
+        async with anyio.create_task_group() as tasks:
+            yield tasks
+    except BaseExceptionGroup as group:
+        if len(group.exceptions) == 1:
+            raise group.exceptions[0] from None
+        raise
+
+
 class Engine:
     """Async coordinator for pipeline execution using anyio.
 
@@ -2573,7 +2587,7 @@ class Engine:
 
             # The run's task group holds every settle task and the workers' output drain. The
             # main loop runs while a stage settles, runs, or a start pass is under way.
-            async with anyio.create_task_group() as tasks:
+            async with _run_task_group() as tasks:
                 scope = _RunScope(
                     tasks=tasks,
                     cache_dir=cache_dir,

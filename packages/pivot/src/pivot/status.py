@@ -1088,7 +1088,8 @@ def restore_limits(
     """Each producer of ``producers`` (not current, ``expand_current``) that the run may find
     current although the dry run with ``--checkout-missing`` of the stages in ``graph`` explains
     it as not current, with why. Of it and its upstream stages, each that runs by its own
-    explanation (``known``, ``expand_current``'s, with ``force``) reads from the disk
+    explanation (``known``, ``expand_current``'s, with ``force``; a stage that waits on its
+    producers there is explained alone, from the files on disk) reads from the disk
     dependencies the restore of ``restorable`` changes (``_restore_reads``, over ``present``),
     and explained again with them at the hashes its lock recorded
     (``WorkspaceObserver``'s ``assume_restored``) would not run; and none that is
@@ -1099,13 +1100,19 @@ def restore_limits(
         return {}
     reads = _restore_reads(pipeline, present, restorable)
     stage_dag = engine_graph.get_stage_dag(graph)
+    chains = {
+        producer: engine_graph.get_execution_order(stage_dag, [producer], single_stage=False)
+        for producer in producers
+    }
+    own = _own_explanations(
+        pipeline, chains, stage_dag, restorable=restorable, known=known, force=force
+    )
     running = dict[str, list[str]]()
-    for producer in producers:
-        chain = engine_graph.get_execution_order(stage_dag, [producer], single_stage=False)
+    for producer, chain in chains.items():
         # A current stage that reads a restored path runs: the restore changes what it reads
-        if any(name in reads for name in chain if not known[name]["will_run"]):
+        if any(name in reads for name in chain if not own[name]["will_run"]):
             continue
-        names = [name for name in chain if known[name]["will_run"]]
+        names = [name for name in chain if own[name]["will_run"]]
         assert names, f"'{producer}' waits, so it or a stage upstream of it runs"
         # A stage that runs with no dependency the restore changes runs after the restore too
         if all(name in reads for name in names):
@@ -1123,7 +1130,7 @@ def restore_limits(
             allow_missing=False,
             known={name: known[name] for name in order if not known[name]["will_run"]},
             restorable=restorable,
-            assume_restored={name: reads[name].keys() for name in order if known[name]["will_run"]},
+            assume_restored={name: reads[name].keys() for name in order if own[name]["will_run"]},
             stage_dag=stage_dag,
         )
     return {
@@ -1131,6 +1138,40 @@ def restore_limits(
         for producer, names in running.items()
         if not any(restored[name]["will_run"] for name in names)
     }
+
+
+def _own_explanations(
+    pipeline: registry.PipelineLike,
+    chains: Mapping[str, list[str]],
+    stage_dag: nx.DiGraph[str],
+    *,
+    restorable: Mapping[str, PvtData],
+    known: Mapping[str, StageExplanation],
+    force: bool,
+) -> dict[str, StageExplanation]:
+    """Each stage of ``chains`` by its own explanation: ``known``'s, but a stage that waits on its
+    producers there decided alone from the files on disk, as ``single_stage`` with no target
+    decides it, so it runs only where its own lock, code or params differ."""
+    stages = {name for chain in chains.values() for name in chain}
+    waiting = sorted(name for name in stages if known[name].get("outcome") == "waits")
+    own = {name: known[name] for name in stages}
+    if not waiting:
+        return own
+    with state_dir_mod.entry_invocation(pipeline.resolved_state_dirs):
+        own.update(
+            _explanations_for(
+                waiting,
+                {name: pipeline.get_stage(name) for name in waiting},
+                pipeline,
+                force=force,
+                allow_missing=False,
+                known=None,
+                restorable=restorable,
+                stage_dag=stage_dag,
+                single_stage=True,
+            )
+        )
+    return own
 
 
 def _restore_reads(
