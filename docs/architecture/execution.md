@@ -151,12 +151,12 @@ real dictionary through a native descriptor, even when a property hides it. A pr
 including a false value or the bound method itself, requires `MethodType`: loading by name could
 return that value, or ask for state that the worker has not rebuilt yet. A missing native
 descriptor proves absence only when the native `type.__dictoffset__` is zero. A nonzero offset
-with no applicable native descriptor requires `MethodType`. An applicable native `__dict__`
-descriptor on a non-`type` instance is assumed to return a `dict` without raising
-`AttributeError`; a custom C extension whose `__dict__` descriptor returns a non-`dict` or raises
-is unsupported. Before this read makes any keyed lookup, native iteration checks that every key
-of each class namespace and of the instance dictionary is an exact `str`, so a colliding key's
-equality cannot run.
+with no applicable native descriptor requires `MethodType`. A native read that raises
+`AttributeError` or returns an object whose actual type is neither `dict` nor a subclass also
+requires `MethodType`: its storage is opaque. Pivot accepts real dictionary subclasses but uses
+native iteration and membership to bypass their hooks. Before this dictionary check makes keyed
+lookups, native iteration checks that every class-namespace and instance-dictionary key is an
+exact `str`, so a colliding key's equality cannot run.
 
 For a referenced receiver class, Pivot proves the binding without calling custom getters.
 The first `__getattribute__` entry in the receiver type's native MRO must be
@@ -179,8 +179,8 @@ a subclass does not prove native binding. Pivot calls that wrapper with the argu
 lookup: `(owner, type(owner))` for an entry in an instance's class MRO or a class's metaclass MRO,
 and `(None, owner)` for an entry in a class receiver's own MRO. The result must be an exact
 `types.MethodType` with the identical function and receiver. This is the proof's only invocation
-of a candidate binding descriptor; native descriptors also read metadata. Properties, custom
-descriptors, descriptor subclasses, raw bound methods, static methods, missing entries and
+of a candidate binding descriptor; native descriptors also read metadata and storage. Properties,
+custom descriptors, descriptor subclasses, raw bound methods, static methods, missing entries and
 mismatches use `MethodType`. The proof runs no receiver hook and compares no methods for equality.
 
 For a receiver class sent by value, two reconstruction checks apply: the first MRO class

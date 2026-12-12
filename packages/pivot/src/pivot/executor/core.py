@@ -282,6 +282,8 @@ def _reduce_bound_method(
     metadata and storage. No receiver hook, custom descriptor or class-namespace key equality runs.
     The shared dictionary check and referenced binding proof require exact-string method names,
     callable type names and namespace keys before comparison.
+    A native dictionary read that raises ``AttributeError`` or returns a non-dict leaves storage
+    opaque and requires ``MethodType``.
 
     A class sent by value loads empty, and gets its attributes only after its whole dictionary
     unpickles. A base sent by value whose dictionary reaches a subclass gets the attributes that
@@ -313,7 +315,12 @@ def _reduce_bound_method(
         descriptor = fingerprint.instance_descriptors(owner_class).dict_descriptor
         if descriptor is None:
             return _stdlib_types.MethodType, (method.__func__, owner)
-        state: object = descriptor.__get__(owner, owner_class)
+        try:
+            state: object = descriptor.__get__(owner, owner_class)
+        except AttributeError:
+            return _stdlib_types.MethodType, (method.__func__, owner)
+        if not issubclass(type(state), dict):
+            return _stdlib_types.MethodType, (method.__func__, owner)
         # Even native membership can run a colliding key's equality. Exclude such keys first,
         # and bypass any dictionary subclass's own iteration and membership methods.
         if any(type(key) is not str for key in _DICT_KEYS(state)) or _DICT_CONTAINS(state, name):

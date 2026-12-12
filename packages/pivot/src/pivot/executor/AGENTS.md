@@ -20,8 +20,9 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - For every instance receiver, a native dictionary read must find no entry under the method's
     name. Any present value, even false or the method itself, requires `MethodType(func, owner)`.
     A missing native descriptor proves absence only if the native `type.__dictoffset__` is zero.
-    This read and the proof below reject non-exact-string keys by native key iteration before
-    any keyed lookup, so no key equality runs.
+    If the native read raises `AttributeError` or its result's actual type is not `dict` or a
+    subclass, storage is opaque and requires `MethodType`. This read and the proof below reject
+    non-exact-string keys by native key iteration before any keyed lookup, so no key equality runs.
   - For a referenced receiver class, `core._referenced_method_binding` requires the native
     `object.__getattribute__` or `type.__getattribute__`, including an explicit alias. It reads
     native class, metaclass and descriptor MROs and namespaces after verifying exact-string keys,
@@ -29,8 +30,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `classmethod`, or a raw Cython function must bind the identical function and correct receiver.
     A raw `cython_function_or_method` or `fused_cython_function` also needs its exact type's own
     native `__get__` wrapper: a type name, borrowed slot or subclass is not enough. This is the
-    only candidate binding descriptor invoked by the proof; native metadata readers also run.
-    The binding arguments follow where lookup found the entry:
+    only candidate binding descriptor invoked by the proof; native metadata and storage readers
+    also run. The binding arguments follow where lookup found the entry:
     `(owner, type(owner))` for an instance's class or a class's metaclass, `(None, owner)` for a
     class's own MRO. The result must be an exact `MethodType` with identical `__func__` and
     `__self__`. No custom getter or method equality runs.
