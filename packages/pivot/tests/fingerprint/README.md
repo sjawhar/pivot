@@ -98,6 +98,12 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   member keys. Set and frozenset swaps preserve joint holder observations despite equal tags;
   distinct-tag tuples retain their first ordinary value. Complete manifests agree across
   separate processes and creation orders; equal singleton observations still add no value entry.
+- **`test_shared_key_cross_owner_ties.py`** - Equal-form helpers keep the association between
+  their own labels and values read from separate module namespaces.
+- **`test_shared_key_relations.py`** - Tied-tag value swaps through called helpers, multi-report
+  members, nested sets, equal-form mapping keys, shared descendants and cycles. Controls cover
+  tuple positions, equal singleton observations, shared versus copied equal-content namespaces,
+  replay/fresh parity and complete-manifest process determinism with a repeated tied subtree.
 - **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
   after a true unchanged stored hit: defining-holder changes cannot replay a stale `values:` digest.
 - **`test_shared_key_partial_owner_replay.py`** - A repeated partial argument that aliases one
@@ -325,6 +331,15 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Three holders repeat values, change their value set or swap the non-first values; factory methods share a definition line | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row5-duplicate-value`, `row5-set-values`, `row5-swap-values`, `factory-same-line-swap`) |
 | Three same-code functions in a set or frozenset swap non-first values under equal reach tags, in either direction | Yes (joint observations retain the pairing) | `test_shared_key_rank_ties.py::test_unordered_holder_swaps_change_the_manifest` |
 | The same unordered holder graph is created in separate processes in all six creation orders | No change (complete manifest bytes agree despite different native first holders) | `test_shared_key_rank_ties.py::test_tied_holder_manifests_are_process_deterministic` |
+| Tied helpers swap values read from separate namespaces, directly or through called helpers | Yes (relations cross holder and node boundaries) | `test_shared_key_cross_owner_ties.py::test_cross_owner_value_swaps_change_the_manifest`, `test_shared_key_relations.py::test_transitive_cross_owner_tied_members_preserve_pairing` |
+| Equal-form unordered partials swap values while each member reports separate label and value functions | Yes (member occurrences retain the pairing) | `test_shared_key_relations.py::test_multi_report_unordered_members_preserve_pairing` |
+| Nested unordered groups swap values between their label/value pairs | Yes (nested occurrences remain grouped) | `test_shared_key_relations.py::test_nested_unordered_groups_preserve_pairing` |
+| Equal-form callable mapping keys pair with swapped callable or scalar values, including a dict inside a set and a dict holding sets | Yes (entry occurrences retain key/value pairing and scalar form texts) | `test_shared_key_relations.py::test_equal_form_dict_callable_values_preserve_pairing`, `::test_equal_form_dict_scalar_values_preserve_pairing` |
+| Rebuilt unordered members change which labelled path reaches a shared value function | Yes (all incoming occurrences remain) | `test_shared_key_relations.py::test_shared_descendant_unordered_members_preserve_pairing` |
+| Value swaps change depth-three results around a six-node dependency cycle or beneath a value-form cycle back to its enclosing set | Yes (refinement follows cycles without unrolling them) | `test_shared_key_relations.py::test_cyclic_six_ring_tied_members_preserve_pairing`, `::test_value_form_cycle_back_to_set_preserves_pairing` |
+| A repeated subtree holding a tied set is formed beneath different outer members first in separate processes | No change (memo replay retains boundaries and complete manifest bytes) | `test_shared_key_relations.py::test_repeated_subtree_holding_tied_set_is_process_deterministic` |
+| Helpers reading one shared equal-valued namespace instead read equal-content copies | No change (equal counting unfoldings; no VALUE aggregate) | `test_shared_key_relations.py::test_shared_and_copied_equal_namespaces_give_equal_manifests` |
+| Tied relation graphs are fingerprinted through the manifest cache before and after a value swap | Replay equals the fresh manifest (an ambiguous candidate may miss) | `test_shared_key_relations.py::test_tied_relation_cached_replay_matches_fresh_walk` |
 | Distinct-tag tuple holders swap non-first values while their first ordinary value is not the minimum | Yes (ordinary first value retained) | `test_shared_key_rank_ties.py::test_tuple_holder_swaps_change_the_manifest` |
 | Equal VALUE observations share tied tags beside differing LABEL observations | No VALUE aggregate (eligibility remains per key) | `test_shared_key_rank_ties.py::test_tied_holder_equal_observations_add_no_value_entry` |
 | A factory-local loader subclass inherits a member from a base with the same qualified name, held in a partial | No key change (ordinary member keeps the loader node's identity suffix) | `test_shared_key_rank_ties.py::test_same_named_held_loader_inheritance_keeps_ordinary_keys` |

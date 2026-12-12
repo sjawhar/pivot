@@ -777,7 +777,9 @@ class _Node:
     `children` each edge, `refusals` what its edges refused, and `sources` the files it hashed.
     `members` keeps each considered binding's owner by identity, render tag, owner lens and
     ordered writes, including empty observations. `reaches` keeps every form-report path to a
-    child view, including occurrences `_admit` did not expand again."""
+    child view, including occurrences `_admit` did not expand again. `occurrences` groups
+    ambiguous reports without changing those flat paths; `form_children` identifies ordinary
+    edges already represented by their raw report occurrences."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
@@ -793,6 +795,11 @@ class _Node:
     reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], "_Node"]]
     )
+    form_children: set[int] = dataclasses.field(default_factory=set[int])
+    occurrences: list["_FormOccurrence"] = dataclasses.field(
+        default_factory=list["_FormOccurrence"]
+    )
+    occurrence_roots: list[int] = dataclasses.field(default_factory=list[int])
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
@@ -2314,25 +2321,173 @@ def _compile_holder_program(
     return programs
 
 
-def _tied_holder_digests(
-    holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]], tied_owners: set[int]
-) -> dict[int, str]:
-    """Preserve cross-key pairing for tied tags without repeating complete owner records."""
-    if not tied_owners:
-        return {}
-    records = {identity: list[tuple[str, list[str | None]]]() for identity in tied_owners}
+def _relation_edges(
+    node: _Node,
+    children: Sequence[int],
+    span: tuple[int, int],
+    prefix: tuple[str, ...],
+    node_indices: dict[_Node, int],
+    occurrence_offset: int,
+) -> list[tuple[str, int]]:
+    """Replace grouped report spans with occurrence edges, keeping every reach exactly once."""
+    edges = list[tuple[str, int]]()
+    cursor, end = span
+    base = len(prefix)
+    for child in children:
+        occurrence = node.occurrences[child]
+        edges.extend(
+            (
+                json.dumps(("reach", node.reaches[index][0][base:]), separators=(",", ":")),
+                node_indices[node.reaches[index][1]],
+            )
+            for index in range(cursor, occurrence.start)
+        )
+        edges.append(
+            (
+                json.dumps(("reach", occurrence.path[base:]), separators=(",", ":")),
+                occurrence_offset + child,
+            )
+        )
+        cursor = occurrence.end
+    edges.extend(
+        (
+            json.dumps(("reach", node.reaches[index][0][base:]), separators=(",", ":")),
+            node_indices[node.reaches[index][1]],
+        )
+        for index in range(cursor, end)
+    )
+    return edges
+
+
+def _relation_digest(
+    nodes: list[_Node],
+    holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]],
+    families: dict[str, set[str]],
+) -> str:
+    """Hash the pruned counting unfolding once, without copying transitive observation sets."""
+    node_indices = {node: index for index, node in enumerate(nodes)}
+    local = list[str]()
+    edges = list[list[tuple[str, int]]]()
+    for node in nodes:
+        # Library loader method hashes can lack source-backed code contributions.
+        value_keys = {key for member in node.members for key, _ in member.written}
+        local.append(
+            json.dumps(
+                (
+                    "node",
+                    node.kind.value,
+                    sorted(
+                        (key, value) for key, value in node.entries.items() if key not in value_keys
+                    ),
+                    _serialized_contributions(node.contributions),
+                ),
+                separators=(",", ":"),
+            )
+        )
+        edges.append(
+            [
+                (json.dumps(("reach", path), separators=(",", ":")), node_indices[child])
+                for index, (path, child) in enumerate(node.children)
+                if index not in node.form_children
+            ]
+        )
+    records = dict[int, list[tuple[str, list[str | None]]]]()
     for key in sorted(holders):
         for identity, (_, values) in holders[key].items():
-            if identity not in records:
-                continue
             observations = cast("set[str | None]", values) if values else {None}
-            records[identity].append(
+            records.setdefault(identity, []).append(
                 (key, sorted(observations, key=lambda value: json.dumps(value)))
             )
-    return {
-        identity: xxhash.xxh64(json.dumps(record, separators=(",", ":")).encode()).hexdigest()
-        for identity, record in records.items()
-    }
+    holder_indices = dict[int, int]()
+    for identity, record in records.items():
+        holder_indices[identity] = len(local)
+        local.append(json.dumps(("holder", record), separators=(",", ":")))
+        edges.append([])
+    for node in nodes:
+        index = node_indices[node]
+        for member in node.members:
+            if families[member.binding_ref]:
+                edges[index].append(
+                    (
+                        json.dumps((member.lens, member.path), separators=(",", ":")),
+                        holder_indices[id(member.owner)],
+                    )
+                )
+        occurrence_offset = len(local)
+        for occurrence in node.occurrences:
+            local.append(
+                json.dumps(("occurrence", occurrence.kind, occurrence.texts), separators=(",", ":"))
+            )
+            edges.append([])
+        edges[index].extend(
+            _relation_edges(
+                node,
+                node.occurrence_roots,
+                (0, len(node.reaches)),
+                (),
+                node_indices,
+                occurrence_offset,
+            )
+        )
+        for offset, occurrence in enumerate(node.occurrences):
+            edges[occurrence_offset + offset] = _relation_edges(
+                node,
+                occurrence.children,
+                (occurrence.start, occurrence.end),
+                occurrence.path,
+                node_indices,
+                occurrence_offset,
+            )
+    parents = dict[int, list[int]]()
+    for index, outgoing in enumerate(edges):
+        for _, child in outgoing:
+            parents.setdefault(child, []).append(index)
+    retained = set(holder_indices.values())
+    pending = collections.deque(retained)
+    while pending:
+        for parent in parents.get(pending.popleft(), ()):
+            if parent not in retained:
+                retained.add(parent)
+                pending.append(parent)
+    colours = {index: xxhash.xxh64(local[index].encode()).hexdigest() for index in retained}
+    count = len(set(colours.values()))
+    while True:
+        refined = {
+            index: xxhash.xxh64(
+                json.dumps(
+                    (
+                        colour,
+                        sorted(
+                            (label, colours[child])
+                            for label, child in edges[index]
+                            if child in retained
+                        ),
+                    ),
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            for index, colour in colours.items()
+        }
+        next_count = len(set(refined.values()))
+        colours = refined
+        if next_count == count:
+            break
+        count = next_count
+    classes = dict[str, tuple[str, list[tuple[str, str, int]]]]()
+    for index, colour in colours.items():
+        if colour in classes:
+            continue
+        multiplicities = collections.Counter(
+            (label, colours[child]) for label, child in edges[index] if child in retained
+        )
+        classes[colour] = (
+            local[index],
+            sorted((label, child, amount) for (label, child), amount in multiplicities.items()),
+        )
+    quotient = [(colour, *classes[colour]) for colour in sorted(classes)]
+    return xxhash.xxh64(
+        json.dumps((quotient, colours[0]), separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _project(
@@ -2344,7 +2499,7 @@ def _project(
     that key uses the least final node value. Binding members retain every write and absence
     across producer sites, grouped by binding and owner identity. Only a key with at least two
     holders and at least two distinct observations gains `values:<key>`, hashed with stable
-    first-reach tags and cross-key observation digests for tied tags, never owner addresses.
+    first-reach tags and one projection-wide relation digest for tied tags, never owner addresses.
     Code contributions stay separate. Refusals and, with `recording`, reads use each node's
     first-reach path as before.
 
@@ -2362,8 +2517,7 @@ def _project(
     edges = dict[_Node, list[tuple[tuple[str, ...], _Node]]]()
     while queue:
         node, path = queue.popleft()
-        if recording:
-            nodes.append(node)
+        nodes.append(node)
         has_witness = node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
         )
@@ -2444,7 +2598,6 @@ def _project(
                     if tag < previous_tag:
                         by_owner[identity] = (tag, values)
     eligible = dict[str, set[tuple[str, ...]]]()
-    tied_owners = set[int]()
     for key, by_owner in holders.items():
         if len(by_owner) < 2:
             continue
@@ -2457,21 +2610,17 @@ def _project(
         tag_counts = collections.Counter(tag for tag, _ in observations)
         tied_tags = {tag for tag, count in tag_counts.items() if count > 1}
         eligible[key] = tied_tags
-        if tied_tags:
-            tied_owners.update(
-                identity for identity, (tag, _) in by_owner.items() if tag in tied_tags
-            )
-    holder_digests = _tied_holder_digests(holders, tied_owners)
+    relation_digest = _relation_digest(nodes, holders, families) if any(eligible.values()) else None
     for key, tied_tags in eligible.items():
         records = list[str]()
-        for identity, (tag, values) in holders[key].items():
+        for tag, values in holders[key].values():
             observed_values = cast("set[str | None]", values) if values else {None}
             record: list[object] = [
                 tag,
                 sorted(observed_values, key=lambda value: json.dumps(value)),
             ]
             if tag in tied_tags:
-                record.append(holder_digests[identity])
+                record.append(relation_digest)
             records.append(json.dumps(record, separators=(",", ":")))
         if tied_tags:
             manifest[key] = representatives[key]
@@ -5978,12 +6127,26 @@ class _ReportKind(enum.Enum):
 type _Report = tuple[tuple[str, ...], _ReportKind, Any]
 
 
+@dataclasses.dataclass(slots=True)
+class _FormOccurrence:
+    """One ambiguous member or entry, with report bounds and explicit nested occurrence indices."""
+
+    kind: str
+    path: tuple[str, ...]
+    texts: tuple[str, ...]
+    start: int
+    end: int
+    children: tuple[int, ...]
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Form:
-    """The form of a value (`_form`): its JSON text, and what the walk acts on inside it."""
+    """A value's JSON text, flat reports, and ambiguous occurrence hierarchy."""
 
     text: str
     reports: tuple[_Report, ...]
+    occurrences: tuple[_FormOccurrence, ...] = ()
+    roots: tuple[int, ...] = ()
 
 
 def _form(value: Any) -> _Form:
@@ -6067,12 +6230,19 @@ class _Frame:
     """One value `_FormBuilder.run` is forming: its row, the value (held, so its id is not reused
     while the memo keeps its form) and its id (None for a row that forms no value of its own:
     `_FormBuilder.parts`), its depth on the path, the `low` of the value that holds it, and where
-    its reports start."""
+    its reports and ambiguous occurrences start."""
 
-    __slots__ = ("depth", "key", "low", "mark", "row", "value")
+    __slots__ = ("depth", "key", "low", "mark", "occurrence_mark", "row", "value")
 
     def __init__(
-        self, row: "_Rows | None", value: Any, key: int | None, depth: int, low: int, mark: int
+        self,
+        row: "_Rows | None",
+        value: Any,
+        key: int | None,
+        depth: int,
+        low: int,
+        mark: int,
+        occurrence_mark: int,
     ) -> None:
         self.row = row
         self.value = value
@@ -6080,6 +6250,7 @@ class _Frame:
         self.depth = depth
         self.low = low
         self.mark = mark
+        self.occurrence_mark = occurrence_mark
 
 
 @typing.final
@@ -6091,10 +6262,11 @@ class _FormBuilder:
     and `reports` what the form reports, each at its path. While `quiet` is set, inside a
     function's identity (whose cells and defaults the function's own node walks: `_admit`),
     nothing is reported. `memo` keeps, by id (the object held, so its id is not reused), the
-    form of each subtree met whose cycles all point below its root, with its reports relative to
-    it: no object in it then reaches its root, so none can be on the path where it is met again,
-    and its text is the same wherever it is met. A subtree with a cycle to its root or above is
-    formed again where it is met: an object in it may then be on the path, and a cycle there.
+    form of each subtree met whose cycles all point below its root, with its reports and
+    occurrence boundaries relative to it: no object in it then reaches its root, so none can be
+    on the path where it is met again, and its text is the same wherever it is met. A subtree
+    with a cycle to its root or above is formed again where it is met: an object in it may then
+    be on the path, and a cycle there.
     `low` is the smallest depth a cycle met in the subtree being formed points to. `labels` and
     `layouts` keep each class's key and layout.
 
@@ -6115,9 +6287,11 @@ class _FormBuilder:
         "layouts",
         "low",
         "memo",
+        "occurrences",
         "path",
         "quiet",
         "reports",
+        "roots",
         "routes",
     )
 
@@ -6125,15 +6299,19 @@ class _FormBuilder:
         self.active = dict[int, int]()
         self.path = list[str]()
         self.reports = list[_Report]()
+        self.occurrences = list[_FormOccurrence]()
+        self.roots = list[int]()
         self.quiet = 0
         self.low = _NO_CYCLE
-        self.memo = dict[int, tuple[Any, Any, int, int, int]]()
+        self.memo = dict[int, tuple[Any, Any, int, int, int, int, int]]()
         self.labels = dict[int, str]()
         self.layouts = dict[int, _Layout]()
         self.routes = dict[int, Callable[[_FormBuilder, Any, type[Any]], Any]]()
 
     def finish(self, built: Any) -> _Form:
-        return _Form(json.dumps(built), tuple(self.reports))
+        return _Form(
+            json.dumps(built), tuple(self.reports), tuple(self.occurrences), tuple(self.roots)
+        )
 
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
         if not self.quiet:
@@ -6151,7 +6329,9 @@ class _FormBuilder:
     def parts(self, row: _Rows) -> Any:
         """The form `row` returns, for a row that forms no value of its own (a partial's arguments
         or keywords, `_partial_forms`)."""
-        return self.run(_Frame(row, None, None, 0, self.low, len(self.reports)))
+        return self.run(
+            _Frame(row, None, None, 0, self.low, len(self.reports), len(self.occurrences))
+        )
 
     def run(self, frame: _Frame) -> Any:
         """Run `frame`'s row, and the row of each part it asks for, on one stack, until `frame`'s
@@ -6200,16 +6380,45 @@ class _FormBuilder:
             return leaf(self, value)
         known = None if self.quiet else self.memo.get(key)
         if known is not None:
-            _, built, start, end, base = known
+            _, built, start, end, base, occurrence_start, occurrence_end = known
             if end > start:
                 prefix = tuple(self.path)
+                report_offset = len(self.reports) - start
                 self.reports.extend(
                     (prefix + path[base:], kind, obj) for path, kind, obj in self.reports[start:end]
                 )
+                if occurrence_end > occurrence_start:
+                    occurrence_offset = len(self.occurrences) - occurrence_start
+                    nested = set[int]()
+                    for occurrence in self.occurrences[occurrence_start:occurrence_end]:
+                        children = tuple(child + occurrence_offset for child in occurrence.children)
+                        nested.update(children)
+                        self.occurrences.append(
+                            _FormOccurrence(
+                                occurrence.kind,
+                                prefix + occurrence.path[base:],
+                                occurrence.texts,
+                                occurrence.start + report_offset,
+                                occurrence.end + report_offset,
+                                children,
+                            )
+                        )
+                    self.roots.extend(
+                        sorted(
+                            (
+                                index
+                                for index in range(
+                                    occurrence_start + occurrence_offset, len(self.occurrences)
+                                )
+                                if index not in nested
+                            ),
+                            key=lambda index: self.occurrences[index].start,
+                        )
+                    )
             return built
         depth = len(self.active)
         self.active[key] = depth
-        frame = _Frame(None, value, key, depth, self.low, len(self.reports))
+        frame = _Frame(None, value, key, depth, self.low, len(self.reports), len(self.occurrences))
         self.low = _NO_CYCLE
         row = _ROWS.get(id(value_type))
         made = self.instance(value) if row is None else row(self, value)
@@ -6235,6 +6444,8 @@ class _FormBuilder:
                 frame.mark,
                 len(self.reports),
                 len(self.path),
+                frame.occurrence_mark,
+                len(self.occurrences),
             )
         return built
 
@@ -6472,22 +6683,48 @@ class _FormBuilder:
         """Each member's form, at `_PENDING_STEP` until all are formed, then sorted by text, its
         reports settled at `s:RANK` (`_ranked`)."""
         forms = list[Any]()
-        spans = list[tuple[int, int]]()
+        if self.quiet:
+            for member in members:
+                forms.append((yield (_PENDING_STEP, member)))
+            order, _ = _ranked([json.dumps(form) for form in forms])
+            return [name, [forms[index] for index in order]]
+        spans = list[tuple[int, int, int, int, tuple[int, ...]]]()
         for member in members:
             start = len(self.reports)
+            occurrence_start = len(self.occurrences)
+            root_start = len(self.roots)
             forms.append((yield (_PENDING_STEP, member)))
-            spans.append((start, len(self.reports)))
+            nested = tuple(self.roots[root_start:])
+            del self.roots[root_start:]
+            spans.append(
+                (start, len(self.reports), occurrence_start, len(self.occurrences), nested)
+            )
         order, ranks = _ranked([json.dumps(form) for form in forms])
-        for span, rank in zip(spans, ranks, strict=True):
-            self.settle(span, f"s:{rank}")
+        counts = collections.Counter(ranks)
+        for (start, end, occurrence_start, occurrence_end, nested), rank in zip(
+            spans, ranks, strict=True
+        ):
+            step = f"s:{rank}"
+            self.settle((start, end), (occurrence_start, occurrence_end), step)
+            if counts[rank] > 1 and end > start:
+                self.roots.append(len(self.occurrences))
+                self.occurrences.append(
+                    _FormOccurrence("member", (*self.path, step), (), start, end, nested)
+                )
+            else:
+                self.roots.extend(nested)
         return [name, [forms[index] for index in order]]
 
-    def settle(self, span: tuple[int, int], step: str) -> None:
-        """Give the reports in `span` their step in place of `_PENDING_STEP`."""
+    def settle(self, span: tuple[int, int], occurrence_span: tuple[int, int], step: str) -> None:
+        """Settle one pending selector in its reports and nested occurrence paths."""
         position = len(self.path)
         for index in range(*span):
             path, kind, obj = self.reports[index]
             self.reports[index] = ((*path[:position], step, *path[position + 1 :]), kind, obj)
+        for index in range(*occurrence_span):
+            occurrence = self.occurrences[index]
+            path = occurrence.path
+            occurrence.path = (*path[:position], step, *path[position + 1 :])
 
     def mapped(self, tag: str, items: list[tuple[Any, Any]], *, ordered: bool) -> Any:
         """`[tag, entries]` for a mapping's `(key, value)` items (`mapped_rows`)."""
@@ -6501,12 +6738,45 @@ class _FormBuilder:
         """Each entry's `[key form, value form]`: its key's reports settled at `kk:<key text>`, its
         value formed at `k:<key text>`; sorted by their texts unless `ordered`."""
         entries = list[Any]()
+        if self.quiet:
+            for key, item in items:
+                key_form = yield (_PENDING_STEP, key)
+                key_text = json.dumps(key_form)
+                entries.append([key_form, (yield (f"k:{key_text}", item))])
+            return [tag, _sorted_entries(entries, ordered)]
+        keys = list[str]()
+        spans = list[tuple[int, int, tuple[int, ...]]]()
         for key, item in items:
             start = len(self.reports)
+            occurrence_start = len(self.occurrences)
+            root_start = len(self.roots)
             key_form = yield (_PENDING_STEP, key)
             key_text = json.dumps(key_form)
-            self.settle((start, len(self.reports)), f"kk:{key_text}")
+            self.settle(
+                (start, len(self.reports)),
+                (occurrence_start, len(self.occurrences)),
+                f"kk:{key_text}",
+            )
             entries.append([key_form, (yield (f"k:{key_text}", item))])
+            keys.append(key_text)
+            spans.append((start, len(self.reports), tuple(self.roots[root_start:])))
+            del self.roots[root_start:]
+        counts = collections.Counter(keys)
+        for entry, key_text, (start, end, nested) in zip(entries, keys, spans, strict=True):
+            if counts[key_text] > 1 and end > start:
+                self.roots.append(len(self.occurrences))
+                self.occurrences.append(
+                    _FormOccurrence(
+                        "entry",
+                        tuple(self.path),
+                        (key_text, json.dumps(entry[1])),
+                        start,
+                        end,
+                        nested,
+                    )
+                )
+            else:
+                self.roots.extend(nested)
         return [tag, _sorted_entries(entries, ordered)]
 
     def mapping(self, value: Any) -> Any:
@@ -7556,8 +7826,8 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     does a callable pivot loader, as a non-scalar capture; and a user class instance above a
     by-name mark refuses it as main refused it. Each object is acted on once, at the first of its
     paths in sorted order, so many instances of one class add one edge, and the edges and
-    messages follow no visit order. Each report also retains its child view at every raw path,
-    before per-object admission removes repeated occurrences from the ordinary graph."""
+    messages follow no visit order. Each report retains its child view at every raw path, with
+    ambiguous member and entry boundaries kept independently of ordinary admission."""
     node = _current_node()
     prefix = _walk_path.get()
     targets = dict[tuple[_ReportKind, object], _Node]()
@@ -7601,11 +7871,29 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
         for index in range(start, len(node.children)):
             steps, child = node.children[index]
             if child.obj is obj and steps == (*prefix, *path):
+                node.form_children.add(index)
                 targets[(kind, obj if type(obj) is str else id(obj))] = child
+    positions = [len(node.reaches)] if form.occurrences else None
     for path, kind, obj in form.reports:
         child = targets.get((kind, obj if type(obj) is str else id(obj)))
         if child is not None:
             node.reaches.append(((*prefix, *path), child))
+        if positions is not None:
+            positions.append(len(node.reaches))
+    if positions is not None:
+        occurrence_offset = len(node.occurrences)
+        for occurrence in form.occurrences:
+            node.occurrences.append(
+                _FormOccurrence(
+                    occurrence.kind,
+                    (*prefix, *occurrence.path),
+                    occurrence.texts,
+                    positions[occurrence.start],
+                    positions[occurrence.end],
+                    tuple(child + occurrence_offset for child in occurrence.children),
+                )
+            )
+        node.occurrence_roots.extend(child + occurrence_offset for child in form.roots)
 
 
 def _binding_text(binding: str, path: tuple[str, ...]) -> str:

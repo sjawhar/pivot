@@ -116,10 +116,24 @@ loader-member tag also includes `mro:<i>`, the defining class's index on the que
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
 before hashing makes the digest independent of object addresses and process identity.
 
-Equal-form members of a set or frozenset can share one tag. Sorting per-key observations alone
-would lose which values occur together on each holder. Each tied holder therefore adds a digest
-of its complete, sorted cross-key observations to its per-key record. That joint record is hashed
-once per holder and its digest reused, rather than copying it into every key's payload.
+Equal-form set members and equal-form mapping keys can share one reach tag. Sorting each key's
+observations, or joining only observations on one holder, loses relations between separate
+holders. Each tied record therefore includes one relation digest for the projection. Distinct-tag
+records keep their existing encoding.
+
+The relation graph retains walk-node views, binding holders and ambiguous member or mapping-entry
+occurrences. An occurrence groups all reports from one member or entry, including nested groups;
+an entry also keeps its key and value form texts, so scalar values need no report of their own.
+Memoized subtrees re-emit those boundaries with their reports. Edges retain selector labels,
+holder lenses and reach multiplicities, without addresses or native iteration positions.
+
+Only projections with an eligible tied key compute the digest. The graph is pruned to root-reachable
+vertices with an observation-bearing holder beneath them. Counting colour refinement starts from
+the recorded code, observations and occurrence labels, then hashes each colour with its sorted
+labelled child-colour multiset until the number of classes stops growing. The sorted stable
+quotient and root colour are hashed once, and that digest is reused for every tied record.
+Shared equal-content descendants and equal-content copies have the same counting unfolding.
+No additional user value is read, and ambiguous replay selectors still decline the cached row.
 
 Only an eligible key with tied tags chooses its ordinary value deterministically: the least
 final `node.entries[key]` value among contributing nodes, never an overwritten historical write.
