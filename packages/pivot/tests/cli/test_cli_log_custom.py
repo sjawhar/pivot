@@ -1394,22 +1394,17 @@ def test_log_custom_row_i_case_16_takeover_waits_for_passing_write_and_flush(
                     super().flush()
 
         class TakeoverLock(SignalingLock):
-            # The thread named takeover sets boundary when it finds the lock held, whether takeover
-            # then waits or tries another order, and each time it lets the lock go, which on a
-            # terminal is once it has marked the TUI started.
+            # The thread named takeover sets boundary when it finds the lock held, and each time it
+            # lets the lock go, which on a terminal is once it has marked the TUI started.
             def __init__(self, lock, boundary):
                 super().__init__(lock, 'takeover')
                 self.boundary = boundary
 
-            def acquire(self, blocking=True, timeout=-1):
+            def acquire(self):
                 if threading.current_thread().name == self.watch:
                     if self.lock.acquire(blocking=False):
                         return True
                     self.boundary.set()
-                    if not blocking:
-                        return False
-                elif not blocking:
-                    return self.lock.acquire(False)
                 if not self.lock.acquire(timeout=10):
                     raise RuntimeError('handler lock did not become available')
                 return True

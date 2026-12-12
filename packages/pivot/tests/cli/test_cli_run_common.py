@@ -21,6 +21,7 @@ import pytest
 
 if TYPE_CHECKING:
     import contextlib
+    import types
     from collections.abc import Callable
 
     from pytest_mock import MockerFixture
@@ -139,6 +140,33 @@ class _ReentrantConsoleHandler(logging.StreamHandler[cases.RecordingStream]):
         if record.name == "row.outer":
             logging.getLogger("row.side").warning("inner")
         super().emit(record)
+
+
+@final
+class _NoArgumentLock:
+    """A handler lock offering only what logging uses: acquire and release with no argument."""
+
+    _lock: threading.RLock
+
+    def __init__(self, lock: threading.RLock) -> None:
+        self._lock = lock
+
+    def acquire(self) -> bool:
+        return self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self._lock.__enter__()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: types.TracebackType | None,
+    ) -> None:
+        self._lock.__exit__(exc_type, exc_value, traceback)
 
 
 # =============================================================================
@@ -300,20 +328,20 @@ def test_defer_console_logging_prints_held_warnings_when_the_tui_raises(
     ],
 )
 @pytest.mark.parametrize(
-    ("takeovers_before_logging", "expected_before_release"),
+    ("hold_now", "expected_before_release"),
     [
         pytest.param(
-            0,
+            False,
             (["row.outer:outer\n", "row.side:inner\n"], ["row.outer:outer\n"]),
             id="no-takeover",
         ),
-        pytest.param(1, (list[str](), list[str]()), id="takeover-already-returned"),
+        pytest.param(True, (list[str](), list[str]()), id="takeover-already-returned"),
     ],
 )
 def test_defer_console_logging_preserves_reentrant_emit_without_a_racing_takeover(
     monkeypatch: pytest.MonkeyPatch,
     root_order: tuple[int, int],
-    takeovers_before_logging: int,
+    hold_now: bool,
     expected_before_release: tuple[list[str], list[str]],
 ) -> None:
     """Rows 3 and 7: nested logging prints now or at release, with both handlers restored."""
@@ -341,11 +369,9 @@ def test_defer_console_logging_preserves_reentrant_emit_without_a_racing_takeove
     before_handles = [handler.handle for handler in handlers]
     before_filters = [list(handler.filters) for handler in handlers]
 
-    with _run_common.defer_console_logging(hold_now=False) as console:
+    with _run_common.defer_console_logging(hold_now=hold_now):
         stderr.watch_deferral(handler_a, list(before_filters[0]))
         stdout.watch_deferral(handler_b, list(before_filters[1]))
-        for _ in range(takeovers_before_logging):
-            console.start_holding()
         outer.warning("outer")
         before_release = (
             sorted("".join(text for text, _ in stderr.writes).splitlines(keepends=True)),
@@ -368,6 +394,51 @@ def test_defer_console_logging_preserves_reentrant_emit_without_a_racing_takeove
     assert all(printing is True for _, printing in stderr.writes + stdout.writes), (
         f"no record may print while holding: stderr={stderr.writes!r}, stdout={stdout.writes!r}"
     )
+    for index, handler in enumerate(handlers):
+        assert handler.handle == before_handles[index], f"row 7: handler {index} handle changed"
+        assert handler.filters == before_filters[index], f"row 7: handler {index} filters changed"
+
+
+@pytest.mark.parametrize("position", [pytest.param(0, id="first"), pytest.param(1, id="second")])
+def test_defer_console_logging_takes_over_a_handler_lock_whose_acquire_takes_no_argument(
+    monkeypatch: pytest.MonkeyPatch, position: int
+) -> None:
+    """Rows 8a and 7: takeover returns and restores both handlers when a handler's lock offers
+    only a with statement and a no-argument acquire, wherever that handler is listed."""
+    stderr = cases.RecordingStream()
+    stdout = cases.RecordingStream()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    streams = [stderr, stdout]
+    handlers = [logging.StreamHandler(stream) for stream in streams]
+    for handler in handlers:
+        handler.addFilter(logging.Filter())
+    monkeypatch.setattr(handlers[position], "lock", _NoArgumentLock(threading.RLock()))
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", handlers)
+    monkeypatch.setattr(root, "level", logging.WARNING)
+    logger = logging.getLogger("row.no_argument_lock")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", True)
+    monkeypatch.setattr(logger, "level", logging.WARNING)
+    before_handles = [handler.handle for handler in handlers]
+    before_filters = [list(handler.filters) for handler in handlers]
+
+    with _run_common.defer_console_logging(hold_now=False) as console:
+        for stream, handler, filters in zip(streams, handlers, before_filters, strict=True):
+            stream.watch_deferral(handler, list(filters))
+        logger.warning("before takeover")
+        console.start_holding()
+        logger.warning("during the TUI")
+        for stream in streams:
+            assert stream.writes == [("before takeover\n", True)], (
+                f"only the warning logged before takeover should print now: {stream.writes!r}"
+            )
+
+    for stream in streams:
+        assert stream.writes == [("before takeover\n", True), ("during the TUI\n", True)], (
+            f"the held warning should print once at release: {stream.writes!r}"
+        )
     for index, handler in enumerate(handlers):
         assert handler.handle == before_handles[index], f"row 7: handler {index} handle changed"
         assert handler.filters == before_filters[index], f"row 7: handler {index} filters changed"

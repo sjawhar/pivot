@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import unittest.mock
 from typing import TYPE_CHECKING, TypedDict, final, override
 
 from pivot import cli
@@ -21,14 +22,25 @@ if TYPE_CHECKING:
 DEADLINE = 30
 
 
+class InterruptResult(TypedDict):
+    point: int
+    interrupted: bool
+    stranded: list[str]
+    release_returned: bool
+    restored: dict[str, bool]
+
+
 class Verdict(TypedDict):
     case: str
     mode: str
+    lock: str
     returned: dict[str, bool]
     trace: list[str]
     errors: list[str]
     writes: dict[str, list[tuple[str, bool | None]]]
     restored: dict[str, bool]
+    interrupts: list[InterruptResult]
+    points: int
 
 
 class RecordingStream(io.StringIO):
@@ -63,6 +75,22 @@ class RecordingStream(io.StringIO):
 
 
 @final
+class _InterruptAtPoint:
+    def __init__(self, target: int) -> None:
+        self.target = target
+        self.count = 0
+        self.active = False
+        self._thread = threading.get_ident()
+
+    def point(self) -> None:
+        if not self.active or threading.get_ident() != self._thread:
+            return
+        self.count += 1
+        if self.count == self.target:
+            raise KeyboardInterrupt
+
+
+@final
 class _ObservedLock:
     def __init__(
         self,
@@ -71,14 +99,18 @@ class _ObservedLock:
         watched: str,
         engaged: threading.Event,
         trace: list[str],
+        injector: _InterruptAtPoint | None = None,
     ) -> None:
         self._lock = lock
         self._label = label
         self._watched = watched
         self._engaged = engaged
         self._trace = trace
+        self._injector = injector
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if self._injector is not None:
+            self._injector.point()
         if threading.current_thread().name != self._watched:
             return self._lock.acquire(blocking, timeout)
         if self._lock.acquire(blocking=False):
@@ -86,6 +118,7 @@ class _ObservedLock:
             self._engaged.set()
             return True
         if not blocking:
+            self._trace.append(f"{self._watched}?{self._label}(missed)")
             return False
         self._trace.append(f"{self._watched}~{self._label}(blocked)")
         self._engaged.set()
@@ -95,6 +128,8 @@ class _ObservedLock:
         self._lock.release()
 
     def __enter__(self) -> _ObservedLock:
+        if self._injector is not None:
+            self._injector.point()
         self.acquire()
         return self
 
@@ -105,6 +140,33 @@ class _ObservedLock:
         traceback: types.TracebackType | None,
     ) -> None:
         self.release()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._lock, name)
+
+
+@final
+class _ContextManagerOnlyLock:
+    def __init__(self, lock: _ObservedLock) -> None:
+        self._lock = lock
+
+    def acquire(self) -> bool:
+        return self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> _ContextManagerOnlyLock:
+        self._lock.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: types.TracebackType | None,
+    ) -> None:
+        self._lock.__exit__(exc_type, exc_value, traceback)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._lock, name)
@@ -146,12 +208,6 @@ def _helper_call(
         returned[name] = True
 
 
-def _helper_exit_deferral(
-    manager: contextlib.AbstractContextManager[_run_common._ConsoleDeferral],
-) -> None:
-    manager.__exit__(None, None, None)
-
-
 def _helper_finish(verdict: Verdict, output_fd: int) -> None:
     # Do not run logging.shutdown: a failed case deliberately leaves handler locks held.
     os.write(output_fd, (json.dumps(verdict) + "\n").encode())
@@ -178,7 +234,9 @@ def _helper_case(verdict: Verdict, output_fd: int) -> None:
         assert lock is not None, f"{label} has no handler lock"
         # Handler.lock's stub does not include lock-compatible proxies.
         observed = _ObservedLock(lock, label, watched, engaged, verdict["trace"])
-        handler.lock = observed  # pyright: ignore[reportAttributeAccessIssue] - same lock API
+        handler.lock = (  # pyright: ignore[reportAttributeAccessIssue] - same context-manager API
+            _ContextManagerOnlyLock(observed) if verdict["lock"] == "cm-only" else observed
+        )
     root = logging.getLogger()
     root.handlers = [handler_b, handler_a] if verdict["case"] == "row2" else [handler_a, handler_b]
     root.setLevel(logging.WARNING)
@@ -196,6 +254,12 @@ def _helper_case(verdict: Verdict, output_fd: int) -> None:
     console = manager.__enter__()
     stderr.watch_deferral(handler_a, list(before_filters["A"]))
     stdout.watch_deferral(handler_b, list(before_filters["B"]))
+    for label, stream in (("A", stderr), ("B", stdout)):
+        hold = stream.hold
+        assert isinstance(hold, _run_common._HoldWhileTuiRuns)
+        hold._lock = _ObservedLock(  # pyright: ignore[reportAttributeAccessIssue] - same lock API
+            hold.filter_lock, f"{label}.hold", watched, engaged, verdict["trace"]
+        )
     logging_thread = threading.Thread(
         name="logging",
         target=_helper_call,
@@ -229,7 +293,7 @@ def _helper_case(verdict: Verdict, output_fd: int) -> None:
         name="release",
         target=_helper_call,
         args=(
-            functools.partial(_helper_exit_deferral, manager),
+            functools.partial(manager.__exit__, None, None, None),
             "release",
             verdict["returned"],
             verdict["errors"],
@@ -246,24 +310,146 @@ def _helper_case(verdict: Verdict, output_fd: int) -> None:
     }
 
 
+def _helper_enter_stack(
+    injector: _InterruptAtPoint,
+    original: Callable[[contextlib.ExitStack], contextlib.ExitStack],
+    stack: contextlib.ExitStack,
+) -> contextlib.ExitStack:
+    injector.point()
+    return original(stack)
+
+
+def _helper_probe_locks(
+    locks: dict[str, threading.Lock | threading.RLock], stranded: list[str]
+) -> None:
+    for label, lock in locks.items():
+        if lock.acquire(False):
+            lock.release()
+        else:
+            stranded.append(label)
+
+
+def _helper_interrupt_case(verdict: Verdict) -> None:
+    target = 1
+    while True:
+        stderr = RecordingStream()
+        stdout = RecordingStream()
+        sys.stderr = stderr
+        sys.stdout = stdout
+        handlers = {"A": logging.StreamHandler(stderr), "B": logging.StreamHandler(stdout)}
+        injector = _InterruptAtPoint(target)
+        watched = threading.current_thread().name
+        engaged = threading.Event()
+        # Annotated, not constructed with dict[...](): threading.RLock is a function at run time.
+        locks: dict[str, threading.Lock | threading.RLock] = {}
+        for label, handler in handlers.items():
+            handler.setFormatter(logging.Formatter("%(name)s:%(message)s"))
+            handler.addFilter(logging.Filter())
+            lock = handler.lock
+            assert lock is not None, f"{label} has no handler lock"
+            locks[label] = lock
+            observed = _ObservedLock(lock, label, watched, engaged, verdict["trace"], injector)
+            handler.lock = (  # pyright: ignore[reportAttributeAccessIssue] - same context-manager API
+                _ContextManagerOnlyLock(observed) if verdict["lock"] == "cm-only" else observed
+            )
+        root = logging.getLogger()
+        root.handlers = list(handlers.values())
+        root.setLevel(logging.WARNING)
+        before_handles = {label: handler.handle for label, handler in handlers.items()}
+        before_filters = {label: list(handler.filters) for label, handler in handlers.items()}
+        manager = _run_common.defer_console_logging(hold_now=False)
+        console = manager.__enter__()
+        stderr.watch_deferral(handlers["A"], list(before_filters["A"]))
+        stdout.watch_deferral(handlers["B"], list(before_filters["B"]))
+        for label, stream in (("A", stderr), ("B", stdout)):
+            hold = stream.hold
+            assert isinstance(hold, _run_common._HoldWhileTuiRuns)
+            locks[f"{label}.hold"] = hold.filter_lock
+            hold._lock = _ObservedLock(  # pyright: ignore[reportAttributeAccessIssue] - same lock API
+                hold.filter_lock, f"{label}.hold", watched, engaged, verdict["trace"], injector
+            )
+        result = InterruptResult(
+            point=target,
+            interrupted=False,
+            stranded=[],
+            release_returned=False,
+            restored={"A": False, "B": False},
+        )
+        # Interrupt before the underlying acquire: taking a lock and then interrupting before
+        # enter_context registers its exit is a window the base implementation shares.
+        original_enter = contextlib.ExitStack.__enter__
+        with unittest.mock.patch.object(
+            contextlib.ExitStack,
+            "__enter__",
+            autospec=True,
+            side_effect=functools.partial(_helper_enter_stack, injector, original_enter),
+        ):
+            injector.active = True
+            try:
+                console.start_holding()
+            except KeyboardInterrupt:
+                result["interrupted"] = True
+            finally:
+                injector.active = False
+        probe = threading.Thread(
+            target=_helper_probe_locks, args=(locks, result["stranded"]), daemon=True
+        )
+        probe.start()
+        probe.join(DEADLINE)
+        if probe.is_alive():
+            verdict["errors"].append(f"row 9 point {target}: lock probe did not return")
+        returned = {"release": False}
+        release = threading.Thread(
+            name=f"release-{target}",
+            target=_helper_call,
+            args=(
+                functools.partial(manager.__exit__, None, None, None),
+                "release",
+                returned,
+                verdict["errors"],
+            ),
+            daemon=True,
+        )
+        release.start()
+        release.join(DEADLINE)
+        result["release_returned"] = returned["release"]
+        result["restored"] = {
+            label: handler.handle == before_handles[label]
+            and handler.filters == before_filters[label]
+            for label, handler in handlers.items()
+        }
+        if injector.count < target:
+            verdict["points"] = target - 1
+            return
+        verdict["interrupts"].append(result)
+        target += 1
+
+
 def _helper_main() -> None:
     output_fd = os.dup(1)
-    case, mode = sys.argv[1:]
+    case, mode, lock = sys.argv[1:]
     verdict = Verdict(
         case=case,
         mode=mode,
+        lock=lock,
         returned={},
         trace=[],
         errors=[],
         writes={},
         restored={"A": False, "B": False},
+        interrupts=[],
+        points=0,
     )
     try:
-        assert case in {"row1", "row2", "row6"}, f"unknown case: {case}"
+        assert case in {"row1", "row2", "row6", "row9"}, f"unknown case: {case}"
         assert mode in {"plain", "hooks"}, f"unknown mode: {mode}"
+        assert lock in {"rlock", "cm-only"}, f"unknown lock kind: {lock}"
         hooks = cli._plain_logs() if mode == "hooks" else contextlib.nullcontext()
         with hooks:
-            _helper_case(verdict, output_fd)
+            if case == "row9":
+                _helper_interrupt_case(verdict)
+            else:
+                _helper_case(verdict, output_fd)
     except BaseException as error:
         verdict["errors"].append(repr(error))
     _helper_finish(verdict, output_fd)
