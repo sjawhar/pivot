@@ -759,18 +759,11 @@ def stage():
     assert "func:len" not in fp, "Builtins should not be tracked as globals"
 
 
-def test_nested_function_attribute_collision_over_invalidates(
+def test_nested_function_attribute_named_like_a_global_function_is_not_captured(
     module_dir: pathlib.Path,
 ) -> None:
-    """Attribute name matching a global is over-included (known benign behavior).
-
-    When a nested function does `text.upper()`, 'upper' appears in co_names.
-    If a module-level function also named 'upper' exists in __globals__,
-    it gets included in the fingerprint even though the nested function
-    only uses it as an attribute.  This is a known benign over-inclusion:
-    co_names is a superset of LOAD_GLOBAL names, and over-invalidation
-    is safe (under-invalidation is catastrophic).
-    """
+    """A nested function's attribute read `text.upper()` adds no edge to the module-level
+    function `upper`: only an instruction that reads a global by name names one."""
     mod_py = module_dir / "test_nested_attr_collision.py"
     mod_py.write_text(
         """def upper(x):
@@ -779,8 +772,6 @@ def test_nested_function_attribute_collision_over_invalidates(
 
 def compute(text):
     def nested():
-        # text.upper() puts 'upper' in co_names as attribute access,
-        # but module-level 'upper' also exists in __globals__
         return text.upper()
     return nested()
 
@@ -792,11 +783,9 @@ def stage():
     mod = _import_fresh("test_nested_attr_collision")
     fp = fingerprint.get_stage_fingerprint(mod.stage)
 
-    # 'upper' is over-included because co_names contains attribute access names
-    # and __globals__ has a function with the same name. This is benign:
-    # over-invalidation is safe, under-invalidation is catastrophic.
-    assert "func:test_nested_attr_collision.upper" in fp, (
-        "Attribute name colliding with global should be over-included (benign)"
+    assert "func:test_nested_attr_collision.compute" in fp, "The helper itself must be captured"
+    assert "func:test_nested_attr_collision.upper" not in fp, (
+        "An attribute read must not capture the global function of the same name"
     )
 
 
