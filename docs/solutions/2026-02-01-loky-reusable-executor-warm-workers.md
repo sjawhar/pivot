@@ -181,14 +181,34 @@ discovery's checked loader):
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
 - `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its
-  cleanup. If Python discards that exact `WorkerTerminated` instance at a weakref callback or
-  `__del__` finalizer boundary, Pivot's `sys.unraisablehook` confirms the discarded instance and
-  arms a one-shot `sys.monitoring` continuation under a free tool ID that redelivers the stop
-  signal on the caller's next instruction or, when the caller unwinds before running another
-  instruction, on that unwind, without silencing other unraisable reports or extending the 10 s
-  grace. A stage that replaces `sys.unraisablehook` itself, or occupies all six `sys.monitoring`
-  tool IDs, bypasses this recovery and falls back to the 10 s grace. A stage that catches
-  `WorkerTerminated` and returns has its result discarded before any output is written.
+  cleanup. At worker startup, Pivot reserves one `sys.monitoring` tool ID for the worker's
+  lifetime (`4`, else `3`, else `5`, leaving debugger `0`, coverage `1`, and profiler `2` free)
+  and registers its recovery callbacks once with zero event masks enabled while idle, so a later
+  `sys.monitoring.register_callback` audit hook does not block recovery. While a stop is in
+  flight, live delivery tracking on the interrupted stage frames distinguishes an unresumed
+  discard at a C boundary from a delivered stop replayed during cleanup. If Python discards that
+  exact `WorkerTerminated` instance in a weakref callback, `__del__` finalizer, or
+  `sys.monitoring`/`sys.settrace` callback finalizer, or if a stop arrives inside the chained
+  `sys.unraisablehook`, Pivot shields the hook chain and arms a bounded ancestor continuation
+  that redelivers the stop on the next non-`NOP` instruction or unwind of an enclosing stage frame
+  down to `execute_stage`, without extending the 10 s grace. Clearing local `INSTRUCTION` events
+  restores `f_trace_opcodes` on live and retained unwound frames without calling
+  `sys.monitoring.restart_events()`, preserving other monitoring tools' `DISABLE`d locations (a
+  function whose traced frames were already freed before recovery cleared its events can still
+  lose later `f_trace_opcodes` callbacks under CPython 3.13). Non-discard reports and any discard
+  report whose continuation cannot be armed are forwarded unchanged to the previous hook. A stage
+  tool requesting Pivot's reserved ID gets CPython's `ValueError`.
+  **Unresolved cleanup failure:** IDs 3, 4, and 5 already occupied before worker startup, or an
+  audit hook already refusing `sys.monitoring.register_callback` before worker startup, prevent
+  tool registration. A cooperating stage can miss cleanup in that environment; the 10 s grace
+  bounds exit, not successful cleanup. A failed reservation or registration emits a startup
+  warning. An unrecovered discard is forwarded unchanged and clears `interrupted` so a later
+  signal can still interrupt. A stop deferred from the hook chain produces no discard report.
+  Replacing `sys.unraisablehook`, rewriting `exc.__traceback__` (for example with
+  `with_traceback(None)`), clearing exceptions in native code without reporting, or catching and
+  swallowing the stop in an observer can bypass recovery, as swallowing `KeyboardInterrupt` can.
+  A stage that catches `WorkerTerminated` and returns has its result discarded before any output
+  is written.
 - Every exit first SIGKILLs the processes still descended from the worker (psutil). A process
   that detached from that tree is not reached.
 

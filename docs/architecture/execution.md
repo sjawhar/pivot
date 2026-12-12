@@ -1003,7 +1003,37 @@ Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInt
 - The worker exits once the stage has unwound and Pivot has let it go, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Pivot lets a worker go when it takes it out of loky's executor (`WorkerPool.hard_cancel`, before it signals each worker) or when Pivot dies. A `SIGTERM` to the whole process group (systemd, GNU `timeout`) can reach a worker first: the worker then waits, running no further stage, until Pivot takes it out or dies, because loky takes a listed worker that exits for a broken pool and kills every other worker, which would cut off their cleanup. Before exiting, the worker kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
 - Pivot itself (on `Ctrl+C`, a `SIGTERM` that it handles as `Ctrl+C`, or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
 
-If a stop signal lands inside a weakref callback or `__del__` finalizer where Python discards the raised `WorkerTerminated`, Pivot's `sys.unraisablehook` confirms that exact discarded instance and, through `sys.monitoring` under a free tool ID, redelivers the stop signal on the caller's next instruction or, when the caller unwinds before running another instruction, on that unwind. Other unraisable reports (including unrelated `WorkerTerminated` instances) go unchanged to the previous hook, and recovery does not extend the 10 s grace. A stage that replaces `sys.unraisablehook` itself, or occupies all six `sys.monitoring` tool IDs, bypasses this recovery and falls back to the 10 s grace.
+At worker startup, Pivot reserves one `sys.monitoring` tool ID for the worker's lifetime (ID `4`,
+else `3`, else `5`, leaving debugger `0`, coverage `1`, and profiler `2` free) and registers its
+recovery callbacks once with zero event masks enabled while idle, so a later
+`sys.monitoring.register_callback` audit hook does not block recovery. When a stop raises
+`WorkerTerminated`, Pivot tracks live delivery on the interrupted stage frames so it distinguishes
+an unresumed raise discarded at a C boundary from a delivered stop replayed during cleanup. If
+Python discards that exact `WorkerTerminated` instance inside a weakref callback, `__del__`
+finalizer, or a `sys.monitoring`/`sys.settrace` callback's finalizer, or if a stop arrives while
+Pivot's chained `sys.unraisablehook` is running, Pivot shields the hook chain and arms a bounded
+ancestor continuation that redelivers the stop on the next non-`NOP` instruction or unwind of an
+enclosing stage frame down to `execute_stage`. Clearing local `INSTRUCTION` events restores
+`f_trace_opcodes` on live and retained unwound frames without calling
+`sys.monitoring.restart_events()`, leaving other monitoring tools' `DISABLE`d locations intact (a
+function whose traced frames were already freed before recovery cleared its events can still lose
+later `f_trace_opcodes` callbacks under CPython 3.13). Recovery never extends the 10 s grace, and
+every non-discard unraisable report (as well as any discard report for which continuation cannot
+be armed) is forwarded unchanged to the previous hook. The reserved ID is unavailable to stage
+tools: requesting that ID raises CPython's `ValueError`.
+
+**Unresolved cleanup failure:** if IDs 3, 4, and 5 are all occupied before worker startup, or an
+audit hook already refuses `sys.monitoring.register_callback` before worker startup, recovery
+cannot register its tool. A cooperating stage can then miss its cleanup even though the worker
+still exits at the 10 s grace. The startup warning reports a failed reservation or registration.
+An unrecovered discard is forwarded unchanged and clears the interrupted flag so a later signal
+can still interrupt the stage. A stop deferred inside the hook chain produces no discard report.
+Bounded exit alone does not establish cleanup.
+
+A stage that replaces `sys.unraisablehook`, rewrites `exc.__traceback__` (for example with
+`with_traceback(None)`), clears exceptions in native code without reporting, or runs an observer
+that catches and swallows the stop itself can bypass recovery. Any report Pivot receives but
+cannot recover is forwarded unchanged; the 10 s grace still bounds a swallowed stop.
 
 A cleanup that must finish therefore has 10 s: remove a container with `docker rm --force`, which takes about a second, not `docker stop`, which waits 10 s for the container by default.
 
