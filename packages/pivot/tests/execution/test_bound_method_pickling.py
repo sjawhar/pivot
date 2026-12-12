@@ -24,7 +24,7 @@ from tests import helpers
 if TYPE_CHECKING:
     import pathlib
     import subprocess
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 _LOOKUP_READS = contextvars.ContextVar[list[str] | None]("bound_method_lookup_reads", default=None)
@@ -133,6 +133,37 @@ class _ExactBindingDescriptor:
         return types.MethodType(_helper_entry, receiver)
 
 
+class _CallableDescriptor:
+    __name__: ClassVar[str] = "_helper_entry"
+
+    def __init__(self) -> None:
+        self.__qualname__: str = "_CALLABLE_DESCRIPTOR"
+
+    def __call__(self, owner: object) -> str:
+        return "original"
+
+    def __get__(self, instance: object, owner: type | None = None) -> str:
+        _helper_record_lookup("_helper_entry")
+        return "wrong"
+
+
+# A Cython-looking name must not let a Python descriptor run during the binding proof.
+_CallableDescriptor.__name__ = "cython_function_or_method"
+_CALLABLE_DESCRIPTOR = _CallableDescriptor()
+
+
+class _CallableDescriptorReceiver:
+    _helper_entry: ClassVar[_CallableDescriptor] = _CALLABLE_DESCRIPTOR
+
+
+class _CallableDescriptorMeta(type):
+    _helper_entry: ClassVar[_CallableDescriptor] = _CALLABLE_DESCRIPTOR
+
+
+class _MetaclassCallableDescriptorReceiver(metaclass=_CallableDescriptorMeta):
+    pass
+
+
 class _NonDataReceiver:
     _helper_entry: ClassVar[_NonDataDescriptor] = _NonDataDescriptor()
 
@@ -203,6 +234,18 @@ class _DictionaryBase:
 
     def __setstate__(self, state: dict[str, object]) -> None:
         vars(_DictionaryBase)["__dict__"].__get__(self, type(self)).update(state)
+
+
+class _HidingDictionary(dict[str, object]):
+    @override
+    def __iter__(self) -> Iterator[str]:
+        _helper_record_lookup("__dict__.__iter__")
+        return iter(())
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        _helper_record_lookup("__dict__.__contains__")
+        return False
 
 
 class _HiddenDictionaryReceiver(_DictionaryBase):
@@ -352,6 +395,11 @@ class _CollidingDictNamespaceKey(_CollidingNamespaceKey):
     _target: ClassVar[str] = "__dict__"
 
 
+class _CollidingGetNamespaceKey(_CollidingNamespaceKey):
+    __slots__: tuple[str, ...] = ()
+    _target: ClassVar[str] = "__get__"
+
+
 def _helper_empty_getstate(self: object) -> dict[str, object]:
     return {}
 
@@ -410,6 +458,23 @@ _MetaclassNamespaceKeyReceiver: type[Any] = _MetaclassNamespaceKeyMeta(
         "_helper_entry": classmethod(_helper_entry),
     },
 )
+
+_DescriptorNamespaceKey: type[Any] = type(
+    "_DescriptorNamespaceKey",
+    (),
+    {
+        "__module__": __name__,
+        _CollidingGetNamespaceKey("other"): 1,
+    },
+)
+
+
+class _DescriptorNamespaceKeyMeta(type):
+    _helper_entry: ClassVar[Any] = _DescriptorNamespaceKey()
+
+
+class _DescriptorNamespaceKeyReceiver(metaclass=_DescriptorNamespaceKeyMeta):
+    _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
 
 
 class _RecordingTimestampMeta(type):
@@ -473,6 +538,15 @@ def _helper_hidden_dictionary_method() -> types.MethodType:
     owner = _HiddenDictionaryReceiver()
     state = vars(_DictionaryBase)["__dict__"].__get__(owner, type(owner))
     state["_helper_entry"] = "shadow"
+    return types.MethodType(_helper_entry, owner)
+
+
+def _helper_dictionary_subclass_method() -> types.MethodType:
+    owner = _PythonReceiver()
+    state = _HidingDictionary(_helper_entry="shadow")
+    owner.__dict__ = state
+    assert object.__getattribute__(owner, "__dict__") is state
+    assert dict.__contains__(state, "_helper_entry")
     return types.MethodType(_helper_entry, owner)
 
 
@@ -586,6 +660,22 @@ def _helper_check_fromordinal(method: types.MethodType) -> None:
     result = method(737791)
     assert isinstance(result, pandas.Timestamp)
     assert result.year == 2021
+
+
+def _helper_nat_floor_method() -> types.MethodType:
+    return cast("types.MethodType", pandas.NaT.floor)
+
+
+def _helper_business_hour_rollforward_method() -> types.MethodType:
+    return cast("types.MethodType", pandas.offsets.BusinessHour().rollforward)
+
+
+def _helper_check_nat_floor(method: types.MethodType) -> None:
+    assert method("D") is pandas.NaT
+
+
+def _helper_check_business_hour_rollforward(method: types.MethodType) -> None:
+    assert method(pandas.Timestamp("2021-01-02")) == pandas.Timestamp("2021-01-04 09:00:00")
 
 
 # Stable ids keep each decision-table boundary independently selectable, including preservation
@@ -947,6 +1037,10 @@ _LOOKUP_CASES = [
         id="B7-descriptor-would-return-exact-method",
     ),
     pytest.param(
+        functools.partial(_helper_on_instance, _CallableDescriptorReceiver, _CALLABLE_DESCRIPTOR),
+        id="B7-callable-instance-descriptor-is-function",
+    ),
+    pytest.param(
         functools.partial(_helper_on_class, _MetaclassDataReceiver),
         id="B8-metaclass-data-descriptor",
     ),
@@ -963,6 +1057,13 @@ _LOOKUP_CASES = [
     ),
     pytest.param(_helper_hidden_dictionary_method, id="B11-hidden-native-dictionary"),
     pytest.param(_helper_opaque_dictionary_method, id="B12-inaccessible-dictionary-storage"),
+    pytest.param(_helper_dictionary_subclass_method, id="B11-native-dictionary-subclass-shadow"),
+    pytest.param(
+        functools.partial(
+            _helper_on_class, _MetaclassCallableDescriptorReceiver, _CALLABLE_DESCRIPTOR
+        ),
+        id="B21-callable-metaclass-descriptor-is-function",
+    ),
     pytest.param(_helper_colliding_key_method, id="B23-colliding-key-equality-property"),
     pytest.param(
         functools.partial(_helper_on_instance, _ClassNamespaceKeyReceiver),
@@ -980,6 +1081,10 @@ _LOOKUP_CASES = [
         functools.partial(_helper_on_class, _MetaclassNamespaceKeyReceiver),
         id="B26-metaclass-namespace-colliding-key",
     ),
+    pytest.param(
+        functools.partial(_helper_on_class, _DescriptorNamespaceKeyReceiver),
+        id="B26-descriptor-type-namespace-colliding-key",
+    ),
 ]
 
 
@@ -988,25 +1093,7 @@ _LOOKUP_CASES = [
 def test_bound_method_selection_runs_no_receiver_lookup(
     make_method: Callable[[], types.MethodType],
 ) -> None:
-    method = make_method()
-    assert not executor_core._sent_by_value(_helper_receiver_class(method.__self__))
-    reads = list[str]()
-    token = _LOOKUP_READS.set(reads)
-    try:
-        _helper_assert_reduction(method, types.MethodType)
-        assert reads == [], "selection must not invoke candidate lookup or dictionary properties"
-
-        loaded_method, loaded_owner = pickle.loads(
-            loky_reduction.dumps((method, method.__self__), reducers=executor_core._JOB_REDUCERS)
-        )
-
-        assert type(loaded_method) is types.MethodType
-        assert loaded_method.__self__ is loaded_owner
-        assert loaded_method.__func__ is _helper_entry
-        assert loaded_method() == "original"
-        assert reads == [], "serialization and reconstruction must also bypass candidate getters"
-    finally:
-        _LOOKUP_READS.reset(token)
+    _helper_assert_uncertain_round_trip(make_method(), _helper_pair_payload, _helper_loaded_pair)
 
 
 def _helper_pair_payload(method: types.MethodType) -> object:
@@ -1023,6 +1110,34 @@ def _helper_loaded_pair(value: Any) -> tuple[types.MethodType, object]:
 
 def _helper_loaded_state_method(value: Any) -> tuple[types.MethodType, object]:
     return vars(value)["_helper_entry"], value
+
+
+def _helper_assert_uncertain_round_trip(
+    method: types.MethodType,
+    make_payload: Callable[[types.MethodType], object],
+    read_loaded: Callable[[object], tuple[types.MethodType, object]],
+) -> None:
+    assert not executor_core._sent_by_value(_helper_receiver_class(method.__self__)), (
+        "uncertain-binding receiver classes are referenced"
+    )
+    reads = list[str]()
+    token = _LOOKUP_READS.set(reads)
+    try:
+        _helper_assert_reduction(method, types.MethodType)
+        assert reads == [], "selection must not invoke candidate lookup or dictionary properties"
+
+        loaded = pickle.loads(
+            loky_reduction.dumps(make_payload(method), reducers=executor_core._JOB_REDUCERS)
+        )
+        loaded_method, loaded_owner = read_loaded(loaded)
+
+        assert type(loaded_method) is types.MethodType
+        assert loaded_method.__self__ is loaded_owner
+        assert loaded_method.__func__ is method.__func__
+        assert loaded_method() == "original"
+        assert reads == [], "serialization and reconstruction must also bypass candidate getters"
+    finally:
+        _LOOKUP_READS.reset(token)
 
 
 @pytest.mark.usefixtures("pivot_loky_pickler")
@@ -1072,29 +1187,7 @@ def test_uncertain_binding_keeps_the_original_function_and_receiver(
     make_payload: Callable[[types.MethodType], object],
     read_loaded: Callable[[object], tuple[types.MethodType, object]],
 ) -> None:
-    method = make_method()
-    owner_class = _helper_receiver_class(method.__self__)
-    assert not executor_core._sent_by_value(owner_class), (
-        "all six uncertain-binding receiver classes are referenced"
-    )
-    reads = list[str]()
-    token = _LOOKUP_READS.set(reads)
-    try:
-        _helper_assert_reduction(method, types.MethodType)
-        assert reads == [], "selection must not execute candidate-lookup code"
-
-        loaded = pickle.loads(
-            loky_reduction.dumps(make_payload(method), reducers=executor_core._JOB_REDUCERS)
-        )
-        loaded_method, loaded_owner = read_loaded(loaded)
-
-        assert type(loaded_method) is types.MethodType
-        assert loaded_method.__self__ is loaded_owner
-        assert loaded_method.__func__ is _helper_entry
-        assert loaded_method() == "original"
-        assert reads == []
-    finally:
-        _LOOKUP_READS.reset(token)
+    _helper_assert_uncertain_round_trip(make_method(), make_payload, read_loaded)
 
 
 @pytest.mark.usefixtures("pivot_loky_pickler")
@@ -1148,6 +1241,19 @@ def test_unprovable_cython_binding_is_refused_by_the_coordinator() -> None:
         assert reads == classifier_reads, "reduction may add no reads beyond _sent_by_value alone"
     finally:
         _TIMESTAMP_READS.reset(token)
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+def test_cython_function_bound_to_its_class_is_refused_by_the_coordinator() -> None:
+    owner = type(pandas.NaT)
+    method = types.MethodType(vars(owner)["floor"], owner)
+    assert type(method) is types.MethodType
+    assert not executor_core._sent_by_value(owner)
+    assert method("D") is pandas.NaT
+    _helper_assert_reduction(method, types.MethodType)
+
+    with pytest.raises(exceptions.UnsendableValueError):
+        loky_reduction.dumps((method, owner), reducers=executor_core._JOB_REDUCERS)
 
 
 _INNER_PROJECT = """\
@@ -1220,6 +1326,76 @@ def test_inner_job_pickler_preserves_a_held_bound_method(
     assert type(loaded_method) is types.MethodType
     assert loaded_method.__self__ is loaded_receiver
     assert loaded_method() == 11
+
+
+_INNER_CYTHON_PROJECT = """\
+import types
+from collections.abc import Callable
+
+
+def make(held: types.MethodType) -> Callable[[], tuple[types.MethodType, object]]:
+    receiver = held.__self__
+
+    def call() -> tuple[types.MethodType, object]:
+        return held, receiver
+
+    return call
+"""
+
+
+@pytest.mark.usefixtures("pivot_loky_pickler")
+@pytest.mark.parametrize(
+    ("make_method", "check"),
+    [
+        pytest.param(
+            _helper_nat_floor_method,
+            _helper_check_nat_floor,
+            id="B14-referenced-nat-floor",
+        ),
+        pytest.param(
+            _helper_business_hour_rollforward_method,
+            _helper_check_business_hour_rollforward,
+            id="B14-referenced-business-hour-rollforward",
+        ),
+    ],
+)
+def test_stock_cython_method_round_trips_through_coordinator_and_inner_picklers(
+    tmp_path: pathlib.Path,
+    make_method: Callable[[], types.MethodType],
+    check: Callable[[types.MethodType], None],
+) -> None:
+    method = make_method()
+    assert type(method) is types.MethodType
+    assert not executor_core._sent_by_value(_helper_receiver_class(method.__self__))
+    check(method)
+    _helper_assert_reduction(method, getattr)
+
+    loaded_method, loaded_owner = pickle.loads(
+        loky_reduction.dumps((method, method.__self__), reducers=executor_core._JOB_REDUCERS)
+    )
+
+    assert type(loaded_method) is types.MethodType
+    assert loaded_method.__self__ is loaded_owner
+    assert loaded_method.__func__ is method.__func__
+    check(loaded_method)
+
+    module = helpers.project_module(
+        tmp_path, _INNER_CYTHON_PROJECT, name="bound_method_cython_project"
+    )
+    payload = module.make(method)
+    assert executor_core._sent_by_value(payload)
+    sender = multiprocessing.reduction.ForkingPickler(io.BytesIO(), pickle.HIGHEST_PROTOCOL)
+
+    data = executor_core._dumps_by_value(payload, sender.dispatch_table, queue_first=False)
+    loaded = cast(
+        "Callable[[], tuple[types.MethodType, object]]", executor_core._load_by_value(data)
+    )
+    loaded_method, loaded_owner = loaded()
+
+    assert type(loaded_method) is types.MethodType
+    assert loaded_method.__self__ is loaded_owner
+    assert loaded_method.__func__ is method.__func__
+    check(loaded_method)
 
 
 # Keep default fingerprinting:
