@@ -194,6 +194,12 @@ Without `--tui`, on `Ctrl+C` at the terminal, and on a `SIGTERM` to the `pivot` 
 
 In watch TUI mode (`pivot repro --watch --tui`), quitting the TUI requests watch-engine cancellation, joins the event poller, and waits only for the CLI-owned `FilesystemSource` (`stop_and_wait()`) so its native watcher stops and closes before process finalization rather than being left to interpreter shutdown. It does not join the watch engine thread, unrelated shielded engine work, stage worker cleanup, or an uncooperative reload import thread, so quit stays prompt even if a reload import hangs or a coordinator operation waits on a lock (see [TUI Shutdown](./tui.md#shutdown)).
 
+RPC teardown is asynchronous relative to watch-TUI return. The RPC source owns its adopted
+socket claim until `AgentRpcSource.run()` finishes its real cleanup and releases it. Blocking
+`commit`, `diff_output` or `explain` query workers may retain that claim after the CLI returns;
+watch-TUI does not wait for them. The 2 s socket-wait backstop does not bound their work or the
+source's whole teardown.
+
 ## Performance
 
 | Operation | Latency |

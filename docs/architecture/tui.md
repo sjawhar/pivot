@@ -108,6 +108,12 @@ A TUI that exits for another reason does not stop the run. It ended on `TuiShutd
 
 In watch mode (`pivot repro --watch --tui`, `pivot repro --watch --serve --tui`), on every exit — whether `app.run()` returns normally or raises, or an exception occurs during startup or console-log release — `run_tui_with_engine()` sets `poller_stop` and `stop_engine` to request watch-engine cancellation, joins the poller thread if it started, and calls `FilesystemSource.stop_and_wait()` on the CLI-owned file watcher. Both waits repeat through any further `KeyboardInterrupt` so any active `watchfiles.awatch()` call returns and closes its native `RustNotify` context before process finalization rather than leaving it to interpreter shutdown; a source stopped during startup never opens a watcher later. Watch mode does not join the engine thread: unrelated shielded engine work (such as startup fingerprinting, artifact-lock waits, or worker-pool shutdown) and any abandoned reload import thread may still be running when the command returns.
 
+RPC teardown is asynchronous relative to watch-TUI return. `AgentRpcSource.run()` owns the
+adopted `SocketClaim` until its real cleanup finishes and releases it; the CLI wrapper's return
+does not release that claim. An in-progress `commit`, `diff_output` or `explain` query worker
+can keep the source and its claim alive beyond CLI return. The 2 s backstop bounds individual
+socket waits, not those workers or the source's whole teardown.
+
 Both engine and poller threads are daemon threads, killed on process exit as fallback.
 
 ## Message Types

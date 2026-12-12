@@ -34,7 +34,7 @@ from pivot.engine import types as engine_types
 from pivot_tui.testing import socket_waits
 from tests import helpers
 from tests.conftest import send_rpc
-from tests.integration import serve_test_support
+from tests.integration import native_watcher_probe, serve_test_support
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -1720,39 +1720,44 @@ with pipeline:
 """
 
 
-# Runs a pivot command (argv[5:]) in the project argv[1] and tries the lock of its socket,
-# `.pivot/locks/agent.sock.lock`, from a new open file description, as another server's claim
-# does (making `locks/` and the lock file where missing): when the command builds its engine
-# (after its check of the socket path), and, through the entry `click` (`cli.cli.main` with
-# `standalone_mode=False`, so that this script goes on after the command returns), where the TUI
-# would run, and after the command returned. Each outcome is written once to its file in the
-# directory argv[2], whole, so that a poll never reads it half written: "refused", "acquired",
-# "unanswered", or the name of the error that making, opening or locking the lock file raised.
-# In place of the TUI, the script waits until the socket answers `status` (at most 10 s) and
-# tries the lock; where the socket never answered, it writes "unanswered" in place of the try's
-# outcome, since the command's own claim refuses the try whether or not its server listens.
-# Then it writes the release file argv[3] of _BARRIER_PIPELINE. The entry `console` runs the
-# command as the console script does, so that serve takes SIGTERM. Only the lock file's contract
-# is used, so this runs on a pivot without the lock, where every try is acquired. The worker
-# processes import this file as `__mp_main__` (multiprocessing's spawn), so only the main
-# process runs the command.
+# Runs a pivot command (argv[5:]) in the project argv[1] and tries its socket's lock
+# from a new open file description before engine construction and while status answers.
+# One-shot TUI commands also try it at synchronous return; watch-TUI commands observe
+# AgentRpcSource.run's real cleanup before trying it again, then stay alive until released.
+# The held-worker entry takes native_watcher_probe.py before the CLI arguments and holds
+# commit_stages inside the real RPC worker until the parent releases its FIFO. All reports
+# and barriers live outside the watched project. Spawned stage workers only import this file.
 _CLAIM_PROBE = """\
+import contextlib
 import errno
 import fcntl
+import functools
+import json
 import os
 import pathlib
+import runpy
+import select
 import socket
 import sys
+import threading
 import time
+from unittest import mock
 
+import anyio
 import pivot_tui.run
+import watchfiles.main
 from pivot import cli
-from pivot.engine import engine
+from pivot.engine import agent_rpc, engine
+from pivot.executor import commit
 
 _LOCK = pathlib.Path(".pivot", "locks", "agent.sock.lock")
 _SOCKET = pathlib.Path(".pivot", "agent.sock")
 _build = engine.Engine.__init__
 _paths = dict[str, pathlib.Path]()
+_reports_lock = threading.Lock()
+_source_done = threading.Event()
+_worker_entered = threading.Event()
+_held_worker = False
 
 
 def _try_the_lock():
@@ -1773,11 +1778,58 @@ def _try_the_lock():
 
 
 def _report(name, outcome):
-    report = _paths["reports"] / name
-    if not report.exists():
+    with _reports_lock:
+        report = _paths["reports"] / name
+        if report.exists():
+            return
         partial = report.with_name(name + ".partial")
         partial.write_text(outcome)
         partial.replace(report)
+        with (_paths["reports"] / "claim-events.jsonl").open("a") as events:
+            events.write(json.dumps({
+                "event": name,
+                "outcome": outcome,
+                "pid": os.getpid(),
+                "thread": threading.current_thread().name,
+                "time": time.monotonic(),
+            }) + "\\n")
+
+
+def _wait_for_release(name, timeout=30):
+    descriptor = os.open(_paths["reports"] / name, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        readable, _, _ = select.select([descriptor], [], [], timeout)
+        assert readable and os.read(descriptor, 1) == b"x", (
+            f"the test did not release {name} within {timeout} s"
+        )
+    finally:
+        os.close(descriptor)
+
+
+class _ObservedSource(agent_rpc.AgentRpcSource):
+    async def run(self, send):
+        outcome = "returned"
+        try:
+            await super().run(send)
+        except anyio.get_cancelled_exc_class():
+            outcome = "cancelled"
+            raise
+        except BaseException as error:
+            outcome = f"error: {error!r}"
+            raise
+        finally:
+            # super().run has unwound its listener and released its adopted claim.
+            _report("source-completed", outcome)
+            _source_done.set()
+
+
+def _held_commit(_pipeline):
+    # This is commit_stages itself, called inside handle_query's shielded to_thread worker.
+    _report("worker-entered", "entered")
+    _worker_entered.set()
+    _wait_for_release("worker-release", 60)
+    _report("worker-released", "released")
+    return [], []
 
 
 def _build_after_a_try_of_the_lock(self, *args, **kwargs):
@@ -1804,12 +1856,25 @@ def _run_in_place_of_the_tui(_app):
         answered = _answers()
     _report("serving", _try_the_lock() if answered else "unanswered")
     _paths["release"].touch()
+    if _held_worker:
+        # The parent first proves entry inside the owned real native watch call.
+        _wait_for_release("query")
+        request = json.dumps({"jsonrpc": "2.0", "method": "commit", "id": "held"})
+        _report("request.json", request)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect(str(_SOCKET))
+            client.sendall(request.encode() + b"\\n")
+            assert _worker_entered.wait(10), "the socket request did not enter its worker"
+            _wait_for_release("quit")
+        _report("tui-return", "returned")
 
 
 if __name__ == "__main__":
     engine.Engine.__init__ = _build_after_a_try_of_the_lock
     _paths["reports"], _paths["release"] = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
     os.chdir(sys.argv[1])
+    _report("command.json", json.dumps({"argv": sys.argv, "cwd": os.getcwd()}))
     entry, args = sys.argv[4], sys.argv[5:]
     if entry == "console":
         # The console script reads its arguments from sys.argv
@@ -1817,10 +1882,42 @@ if __name__ == "__main__":
         cli._console_main()
     else:
         pivot_tui.run.PivotApp.run = _run_in_place_of_the_tui
-        try:
-            cli.cli.main(args, standalone_mode=False)
-        finally:
-            _report("after", _try_the_lock())
+        if "--watch" not in args:
+            try:
+                cli.cli.main(args, standalone_mode=False)
+            finally:
+                _report("after", _try_the_lock())
+        else:
+            with contextlib.ExitStack() as patches:
+                patches.enter_context(mock.patch.object(
+                    agent_rpc, "AgentRpcSource", _ObservedSource
+                ))
+                native = None
+                if entry == "held-worker":
+                    _held_worker = True
+                    native_namespace = runpy.run_path(args[0])
+                    args = args[1:]
+                    native = native_namespace["_Probe"](_paths["reports"])
+                    patches.enter_context(mock.patch.object(
+                        watchfiles.main,
+                        "RustNotify",
+                        functools.partial(native_namespace["_NativeWatch"], native),
+                    ))
+                    patches.enter_context(mock.patch.object(
+                        commit, "commit_stages", autospec=True, side_effect=_held_commit
+                    ))
+                try:
+                    cli.cli.main(args, standalone_mode=False)
+                    if native is not None:
+                        native.record("cli_return")
+                    _report("cli-return", "returned")
+                finally:
+                    assert _source_done.wait(30), "AgentRpcSource.run did not complete"
+                outcome = (_paths["reports"] / "source-completed").read_text()
+                assert outcome in ("returned", "cancelled"), outcome
+                _report("after-source", _try_the_lock())
+                # Keep the original process alive while the parent independently reclaims.
+                _wait_for_release("finish", 60)
 """
 
 
@@ -2237,12 +2334,94 @@ def _helper_drive_tui(command: subprocess.Popen[bytes], files: _ProbeFiles) -> d
     return {name: _helper_report(reports / name) for name in ("engine", "serving", "after")}
 
 
+def _helper_wait_probe(
+    command: subprocess.Popen[bytes], ready: Callable[[], bool], timeout: float = 15
+) -> bool:
+    """Wait for an explicit probe observation, never treating process exit as completion."""
+    deadline = time.monotonic() + timeout
+    while command.poll() is None and time.monotonic() < deadline:
+        if ready():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _helper_drive_watch_tui(
+    command: subprocess.Popen[bytes], files: _ProbeFiles
+) -> dict[str, object]:
+    """Reclaim after the real RPC source ends, while its original process remains alive."""
+    reports = files["reports"]
+    with (reports / "finish").open("r+b", buffering=0) as finish:
+        try:
+            assert _helper_wait_probe(command, (reports / "after-source").exists, 60), (
+                "watch-TUI did not observe AgentRpcSource.run completion in a live process"
+            )
+            source = _helper_report(reports / "source-completed")
+            assert source in ("returned", "cancelled"), source
+            assert _helper_report(reports / "cli-return") == "returned"
+            reclaimed = _helper_claim_outcome(serve_test_support.SOCKET)
+            alive = command.poll() is None
+            (reports / "live-reclaim.json").write_text(
+                json.dumps({"source": source, "claim": reclaimed, "alive": alive}) + "\n"
+            )
+            assert alive, "the claim was checked only after its original process died"
+            assert reclaimed == "claimed", reclaimed
+            seen: dict[str, object] = {
+                name: _helper_report(reports / name)
+                for name in ("engine", "serving", "after-source")
+            }
+        finally:
+            finish.write(b"x")
+            exit_code = command.wait(timeout=30)
+            (reports / "process-exit").write_text(str(exit_code))
+            shutil.copyfile(reports.parent / "command" / "stderr", reports / "stderr")
+    assert exit_code == 0, f"the claim probe exited {exit_code}"
+    return seen
+
+
+def _helper_native_trace(reports: pathlib.Path) -> list[dict[str, object]]:
+    """Read complete records from the reused real-native observer."""
+    path = reports / "native.jsonl"
+    if not path.exists():
+        return []
+    return [
+        cast("dict[str, object]", json.loads(line))
+        for line in path.read_text().splitlines(keepends=True)
+        if line.endswith("\n")
+    ]
+
+
+def _helper_native_event(reports: pathlib.Path, event: str) -> bool:
+    return any(record["event"] == event for record in _helper_native_trace(reports))
+
+
+def _helper_rpc_quit_snapshot(
+    command: subprocess.Popen[bytes], reports: pathlib.Path
+) -> dict[str, object]:
+    return {
+        "alive": command.poll() is None,
+        "claim": _helper_flock_outcome(_helper_lock_path(serve_test_support.SOCKET)),
+        "native": _helper_native_trace(reports),
+        **{
+            name: _helper_report(reports / name)
+            for name in (
+                "engine",
+                "serving",
+                "worker-entered",
+                "worker-released",
+                "cli-return",
+                "source-completed",
+                "after-source",
+            )
+        },
+    }
+
+
 # The lock held from the command's check through its engine and its serving, then free once the
 # command's server stopped, in the process that ran the command
 _HELD_THEN_FREE = {"engine": "refused", "serving": "refused", "after": "acquired"}
-# The lock held from the command's check through its engine and its serving, and still held once
-# the command returned: in watch mode the engine thread, and its listener, outlive the command
-_HELD_AFTER_RETURN = {"engine": "refused", "serving": "refused", "after": "refused"}
+# Watch-TUI returns independently; the source's real completion is its release boundary.
+_HELD_THEN_SOURCE_FREE = {"engine": "refused", "serving": "refused", "after-source": "acquired"}
 
 
 # CI: starts pivot commands in subprocesses, servers and TUI commands, and stops one with SIGTERM
@@ -2257,14 +2436,14 @@ _HELD_AFTER_RETURN = {"engine": "refused", "serving": "refused", "after": "refus
         ),
         pytest.param(
             ["click", "repro", "--watch", "--tui"],
-            _helper_drive_tui,
-            _HELD_AFTER_RETURN,
+            _helper_drive_watch_tui,
+            _HELD_THEN_SOURCE_FREE,
             id="repro-watch-tui",
         ),
         pytest.param(
             ["click", "repro", "--watch", "--serve", "--tui"],
-            _helper_drive_tui,
-            _HELD_AFTER_RETURN,
+            _helper_drive_watch_tui,
+            _HELD_THEN_SOURCE_FREE,
             id="repro-watch-serve-tui",
         ),
         pytest.param(
@@ -2292,6 +2471,7 @@ def test_every_serving_command_holds_its_claim_from_its_check_to_its_listener(
     project_root = tmp_path / "project"
     reports = tmp_path / "reports"
     reports.mkdir()
+    os.mkfifo(reports / "finish")
     release = tmp_path / "release"
     log = tmp_path / "runs.log"
     serve_test_support.create_project(
@@ -2315,6 +2495,127 @@ def test_every_serving_command_holds_its_claim_from_its_check_to_its_listener(
     stderr = (tmp_path / "command" / "stderr").read_text(errors="replace")
 
     assert seen == observed, f"{seen}\n{stderr}"
+
+
+# CI: a real native watcher and a socket request's shielded worker run in a subprocess.
+def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Watch quit waits for its watcher, but not an entered RPC worker or its adopted claim."""
+    project_root = tmp_path / "project"
+    serve_test_support.create_noop_project(project_root)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "arm").touch()
+    gate_names = ("query", "quit", "begin-quit", "final-release", "worker-release", "finish")
+    for name in gate_names:
+        os.mkfifo(reports / name)
+    launcher = tmp_path / "claim_probe.py"
+    launcher.write_text(_CLAIM_PROBE)
+    monkeypatch.chdir(project_root)
+
+    with contextlib.ExitStack() as barriers:
+        gates = {
+            name: barriers.enter_context((reports / name).open("r+b", buffering=0))
+            for name in gate_names
+        }
+        with _helper_process(
+            project_root,
+            tmp_path / "command",
+            sys.executable,
+            str(launcher),
+            str(project_root),
+            str(reports),
+            str(tmp_path / "release"),
+            "held-worker",
+            native_watcher_probe.__file__,
+            "repro",
+            "--watch",
+            "--tui",
+            "--debounce",
+            "50",
+        ) as command:
+            try:
+                assert _helper_wait_probe(
+                    command, functools.partial(_helper_native_event, reports, "native_entry")
+                ), "the owned real native watcher did not enter its armed callback"
+                gates["query"].write(b"x")
+                assert _helper_wait_probe(command, (reports / "worker-entered").exists), (
+                    "the actual socket request did not enter commit_stages in its query worker"
+                )
+                gates["quit"].write(b"x")
+                gates["begin-quit"].write(b"x")
+                assert _helper_wait_probe(
+                    command, functools.partial(_helper_native_event, reports, "stop_observed")
+                ), "watch quit did not set the real native watcher's stop event"
+                gates["final-release"].write(b"x")
+
+                # This test-owned bound fails M-join before finally can release the worker.
+                returned = _helper_wait_probe(command, (reports / "cli-return").exists)
+                before = _helper_rpc_quit_snapshot(command, reports)
+                (reports / "before-worker-release.json").write_text(json.dumps(before) + "\n")
+                assert returned, "watch-TUI waited for the RPC worker before returning"
+                assert before["alive"], "the original process died instead of returning the CLI"
+                assert before["engine"] == "refused", before
+                assert before["serving"] == "refused", before
+                assert before["worker-entered"] == "entered", before
+                assert before["worker-released"] == "missing", before
+                assert before["claim"] == "refused", before
+                assert before["source-completed"] == "missing", before
+                assert before["after-source"] == "missing", before
+
+                native = _helper_native_trace(reports)
+                entered = [
+                    record["context"]
+                    for record in native
+                    if record["event"] == "native_context_entered"
+                ]
+                closed = [
+                    record["context"]
+                    for record in native
+                    if record["event"] == "native_context_closed"
+                ]
+                assert entered and closed == entered, native
+                assert any(record["event"] == "native_return" for record in native), native
+                at_return = [record for record in native if record["event"] == "cli_return"]
+                assert len(at_return) == 1, native
+                assert at_return[0]["active_calls"] == [], native
+                assert at_return[0]["active_contexts"] == [], native
+
+                (reports / "worker-release-sent.json").write_text(
+                    json.dumps({"time": time.monotonic(), "cleanup": False}) + "\n"
+                )
+                gates["worker-release"].write(b"x")
+                assert _helper_wait_probe(command, (reports / "after-source").exists, 30), (
+                    "the released RPC worker did not permit real source completion"
+                )
+                after = _helper_rpc_quit_snapshot(command, reports)
+                after["public-claim"] = _helper_claim_outcome(serve_test_support.SOCKET)
+                after["alive"] = command.poll() is None
+                (reports / "after-source-completion.json").write_text(json.dumps(after) + "\n")
+                assert after["alive"], "process death substituted for source completion"
+                assert after["worker-released"] == "released", after
+                assert after["source-completed"] in ("returned", "cancelled"), after
+                assert after["after-source"] == "acquired", after
+                assert after["claim"] == "acquired", after
+                assert after["public-claim"] == "claimed", after
+            finally:
+                # Preserve pre-rescue observations before opening remaining test barriers.
+                if not (reports / "before-worker-release.json").exists():
+                    (reports / "before-worker-release.json").write_text(
+                        json.dumps(_helper_rpc_quit_snapshot(command, reports)) + "\n"
+                    )
+                if not (reports / "worker-release-sent.json").exists():
+                    (reports / "worker-release-sent.json").write_text(
+                        json.dumps({"time": time.monotonic(), "cleanup": True}) + "\n"
+                    )
+                for gate in gates.values():
+                    gate.write(b"x")
+                exit_code = command.wait(timeout=40)
+                (reports / "process-exit").write_text(str(exit_code))
+                shutil.copyfile(tmp_path / "command" / "stderr", reports / "stderr")
+    stderr = (tmp_path / "command" / "stderr").read_text(errors="replace")
+    assert exit_code == 0, f"the RPC-worker quit probe exited {exit_code}\n{stderr}"
 
 
 # CI: starts two pivot servers, ends the first with SIGTERM or SIGKILL, stops the second
