@@ -12,22 +12,27 @@ call becomes one record:
 - a synchronous call: its thread CPU (``time.thread_time_ns``) inclusive, and exclusive of the
   wrapped calls nested in it on the same thread, and its wall time;
 - a coroutine: the thread CPU of each synchronous step (each ``send``/``throw`` into it), summed,
-  exclusive of wrapped calls nested inside those steps, its number of steps and its elapsed
-  time; the CPU the event loop spends on other tasks between its steps is not its work;
+  exclusive of wrapped calls nested inside those steps, the wall time of those steps (their wall
+  minus their CPU is time off the CPU inside a step: the GIL, a blocking call), its number of
+  steps and its elapsed time; the CPU the event loop spends on other tasks between its steps is
+  not its work;
 - a thread hop (``anyio.to_thread.run_sync``): the callable's thread CPU on the worker thread,
   labelled with the phase and stage of the call that asked for the hop.
 
 Each record carries its call id, the id of the wrapped call on the thread's stack when it began
 (direct nesting) and of the wrapped call whose context it inherited (``contextvars``: a task
-spawned or a hop asked for inside it), the thread, the stage, the phase, an outcome read from
-the call, its status and begin and end sequence numbers. The collector's own bookkeeping CPU is
-kept per thread, apart from every record.
+spawned or a hop asked for inside it), the thread, the stage, the phase, a label read from the
+arguments before the call, an outcome read from the call, its status and begin and end sequence
+numbers. A call still open at the dump is listed in ``open_calls``. Every CPU read the collector
+makes for its own bookkeeping is kept per thread in ``self_ns`` and excluded from every record and
+from the caller's exclusive CPU.
 
 The thread ledger holds each thread's total CPU: at its end for a thread that ends
 (``threading.Thread._bootstrap_inner``), and from its CPU clock (``pthread_getcpuclockid``) for
-a thread alive at a snapshot. Snapshots are taken at the start and the end of each engine run
-(``Engine._orchestrate_execution``) and at exit. At exit (the first atexit handler registered,
-so the last to run) it writes ``<DIAG6_OUT>/<pid>.json``.
+a thread alive at a snapshot. Snapshots, with the collector's own CPU so far per thread, are
+taken at the start and the end of each engine run (``Engine._orchestrate_execution``) and at
+exit. At exit (the first atexit handler registered, so the last to run) it writes
+``<DIAG6_OUT>/<pid>.json``.
 
 ``install(force=True)`` and ``dump(path)`` are also used by the validation script.
 """
@@ -53,6 +58,7 @@ TARGETS: tuple[tuple[str, str, str, str | None, str], ...] = (
     ("pivot.engine.engine", "Engine._orchestrate_execution", "async", "run", "coarse"),
     ("pivot.engine.engine", "Engine._wait_for_progress", "async", "wait", "coarse"),
     ("pivot.engine.engine", "Engine._collect", "async", "collect", "coarse"),
+    ("pivot.engine.engine", "Engine._drain_output_queue", "async", "drain", "coarse"),
     # Readiness scanning
     ("pivot.engine.engine", "Engine._start_ready_stages", "async", "scan", "coarse"),
     ("pivot.engine.engine", "Engine._start_ready_pass", "async", "scan", "coarse"),
@@ -140,9 +146,25 @@ def _stage_of(qualname: str, args: tuple[object, ...], kwargs: dict[str, object]
     return None
 
 
+def _capacity(engine: object) -> int:
+    """The worker places a pass may still fill: the worker count less running and settling."""
+    settling = getattr(engine, "_settling", ())
+    return engine._effective_max_workers - len(engine._futures) - len(settling)  # pyright: ignore
+
+
 def _label_of(qualname: str, args: tuple[object, ...], kwargs: dict[str, object]) -> str | None:
-    """A phase label read from the arguments, for the calls whose phase depends on them."""
+    """A label read from the arguments and the engine's state before the call runs."""
     try:
+        if qualname == "Engine._start_ready_stages":
+            engine = args[0]
+            if engine._scheduler.stop_starting_new:  # pyright: ignore[reportAttributeAccessIssue]
+                return "stopped"
+            start_lock = getattr(engine, "_start_lock", None)
+            if start_lock is not None and start_lock.locked():
+                return "reentry"
+            return "full" if _capacity(engine) <= 0 else "open"
+        if qualname == "Engine._start_ready_pass":
+            return "full" if _capacity(args[0]) <= 0 else "open"
         if qualname == "_Settle._locked":
             mode = args[1] if len(args) > 1 else kwargs.get("outs_mode")
             return f"lock-{getattr(mode, 'name', mode)}"
@@ -176,7 +198,7 @@ def _outcome_of(qualname: str, result: object, args: tuple[object, ...]) -> obje
             return "carry" if result[1] is not None else "no-carry"  # pyright: ignore
         if qualname == "settle_stage":
             return f"{result.decision.outcome}:{'held' if result.held is not None else 'free'}"  # pyright: ignore
-        if qualname in ("_Settle._decide",):
+        if qualname == "_Settle._decide":
             return str(result.decision.outcome)  # pyright: ignore[reportAttributeAccessIssue]
         if qualname == "decide":
             return str(result.outcome)  # pyright: ignore[reportAttributeAccessIssue]
@@ -218,8 +240,10 @@ def install(*, force: bool = False) -> None:
     )
     records: list[tuple[object, ...]] = []
     self_ns: dict[int, int] = {}
+    open_calls: dict[int, tuple[str, int]] = {}
     exited: list[dict[str, object]] = []
     snapshots: list[dict[str, object]] = []
+    future_done: list[dict[str, object]] = []
     installed: list[str] = []
     patch_errors: list[str] = []
     usage = resource.getrusage(resource.RUSAGE_SELF)
@@ -227,8 +251,10 @@ def install(*, force: bool = False) -> None:
         level=level,
         records=records,
         self_ns=self_ns,
+        open_calls=open_calls,
         exited=exited,
         snapshots=snapshots,
+        future_done=future_done,
         installed=installed,
         patch_errors=patch_errors,
         hook_perf_ns=perf_ns(),
@@ -243,11 +269,11 @@ def install(*, force: bool = False) -> None:
             frames = tls.stack = []
         return frames
 
-    def add_self(tid: int, ns: int) -> None:
+    def charge(tid: int, ns: int, frames: list[list[int]]) -> None:
+        """Book ``ns`` of collector CPU to its thread, and keep it out of the caller's own CPU."""
         self_ns[tid] = self_ns.get(tid, 0) + ns
-
-    future_done: list[dict[str, object]] = []
-    _state["future_done"] = future_done
+        if frames:
+            frames[-1][1] += ns
 
     def future_done_at(call_id: int, stage: str | None, future: object) -> None:
         """A submitted stage's future completed: when, on which thread, and how it ended."""
@@ -262,7 +288,7 @@ def install(*, force: bool = False) -> None:
             }
         )
 
-    # A frame is [call id, child CPU ns]
+    # A frame is [call id, CPU ns of the wrapped calls and collector work nested in it]
     def record_sync(fn, qualname, phase, kind):  # noqa: ANN001, ANN202
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
@@ -275,12 +301,12 @@ def install(*, force: bool = False) -> None:
             label = _label_of(qualname, args, kwargs)
             eff_phase = phase or ctx_phase
             call_id = next(seq)
+            open_calls[call_id] = (qualname, tid)
             token = ctx.set((eff_phase, stage, call_id))
             frame = [call_id, 0]
             frames.append(frame)
             w0 = perf_ns()
             c0 = thread_ns()
-            add_self(tid, c0 - c_enter)
             status = "ok"
             result = None
             try:
@@ -299,16 +325,18 @@ def install(*, force: bool = False) -> None:
                 incl = c1 - c0
                 records.append(
                     (call_id, end, kind, qualname, eff_phase, label, stage, tid, parent,
-                     ctx_parent, incl, incl - frame[1], w1 - w0, w0, 1, outcome, status)
+                     ctx_parent, incl, incl - frame[1], w1 - w0, w1 - w0, w0, 1, outcome, status)
                 )
                 if qualname == "WorkerPool.submit" and status == "ok":
                     result.add_done_callback(  # pyright: ignore[reportOptionalMemberAccess]
                         functools.partial(future_done_at, call_id, stage)
                     )
+                del open_calls[call_id]
                 c_exit = thread_ns()
-                add_self(tid, c_exit - c1)
+                # The caller's frame also excludes this call's own CPU
+                charge(tid, (c0 - c_enter) + (c_exit - c1), frames)
                 if frames:
-                    frames[-1][1] += c_exit - c_enter
+                    frames[-1][1] += incl
 
         return wrapper
 
@@ -325,6 +353,7 @@ def install(*, force: bool = False) -> None:
             self.kwargs = kwargs
 
         def __await__(self):  # noqa: ANN204
+            c_pro = thread_ns()
             qualname = self.qualname
             args = self.args
             ctx_phase, ctx_stage, ctx_parent = ctx.get()
@@ -332,29 +361,29 @@ def install(*, force: bool = False) -> None:
             label = _label_of(qualname, args, self.kwargs)
             eff_phase = self.phase or ctx_phase
             call_id = next(seq)
-            first_parent = None
+            tid0 = threading.get_ident()
+            open_calls[call_id] = (qualname, tid0)
+            frames0 = stack()
+            first_parent = frames0[-1][0] if frames0 else None
             frame = [call_id, 0]
             cpu = 0
+            step_wall = 0
             steps = 0
-            w_first = None
+            w_first = perf_ns()
             send_value = None
             pending: BaseException | None = None
             status = "ok"
             result = None
-            tid0 = None
+            charge(tid0, thread_ns() - c_pro, frames0)
             try:
                 while True:
                     c_enter = thread_ns()
                     tid = threading.get_ident()
                     frames = stack()
-                    if w_first is None:
-                        first_parent = frames[-1][0] if frames else None
-                        w_first = perf_ns()
-                        tid0 = tid
                     frames.append(frame)
                     token = ctx.set((eff_phase, stage, call_id))
+                    w0 = perf_ns()
                     c0 = thread_ns()
-                    add_self(tid, c0 - c_enter)
                     try:
                         if pending is not None:
                             exc, pending = pending, None
@@ -369,14 +398,16 @@ def install(*, force: bool = False) -> None:
                         raise
                     finally:
                         c1 = thread_ns()
+                        w1 = perf_ns()
                         steps += 1
                         cpu += c1 - c0
+                        step_wall += w1 - w0
                         ctx.reset(token)
                         frames.pop()
                         c_exit = thread_ns()
-                        add_self(tid, c_exit - c1)
+                        charge(tid, (c0 - c_enter) + (c_exit - c1), frames)
                         if frames:
-                            frames[-1][1] += c_exit - c_enter
+                            frames[-1][1] += c1 - c0
                     try:
                         send_value = yield yielded
                     except GeneratorExit:
@@ -387,97 +418,17 @@ def install(*, force: bool = False) -> None:
                         pending = exc
                         send_value = None
             finally:
+                c_epi = thread_ns()
                 w_end = perf_ns()
                 end = next(seq)
                 outcome = _outcome_of(qualname, result, args) if status == "ok" else None
                 records.append(
                     (call_id, end, "async", qualname, eff_phase, label, stage, tid0, first_parent,
-                     ctx_parent, cpu, cpu - frame[1], w_end - (w_first or w_end), w_first or w_end,
-                     steps, outcome, status)
+                     ctx_parent, cpu, cpu - frame[1], w_end - w_first, step_wall, w_first, steps,
+                     outcome, status)
                 )
-
-    def record_async(fn, qualname, phase):  # noqa: ANN001, ANN202
-        @functools.wraps(fn)
-        async def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-            if qualname == "Engine._orchestrate_execution":
-                snapshot("run-start")
-                try:
-                    return await _Steps(fn(*args, **kwargs), qualname, phase, args, kwargs)
-                finally:
-                    snapshot("run-end")
-            return await _Steps(fn(*args, **kwargs), qualname, phase, args, kwargs)
-
-        return wrapper
-
-    def record_gen(fn, qualname, phase):  # noqa: ANN001, ANN202
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-            yields = 0
-            call_id = next(seq)
-            frames = stack()
-            parent = frames[-1][0] if frames else None
-            _, ctx_stage, ctx_parent = ctx.get()
-            w0 = perf_ns()
-            try:
-                for item in fn(*args, **kwargs):
-                    yields += 1
-                    yield item
-            finally:
-                records.append(
-                    (call_id, next(seq), "gen", qualname, phase, None, None,
-                     threading.get_ident(), parent, ctx_parent, 0, 0, perf_ns() - w0, w0, yields,
-                     yields, "ok")
-                )
-
-        return wrapper
-
-    def record_hop(fn):  # noqa: ANN001, ANN202
-        @functools.wraps(fn)
-        async def run_sync(func, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
-            ctx_phase, ctx_stage, ctx_parent = ctx.get()
-            target = func.func if isinstance(func, functools.partial) else func
-            hop_name = getattr(target, "__qualname__", repr(target))
-
-            def hopped(*inner_args):  # noqa: ANN002, ANN202
-                c_enter = thread_ns()
-                tid = threading.get_ident()
-                frames = stack()
-                call_id = next(seq)
-                token = ctx.set((ctx_phase, ctx_stage, call_id))
-                frame = [call_id, 0]
-                frames.append(frame)
-                w0 = perf_ns()
-                c0 = thread_ns()
-                add_self(tid, c0 - c_enter)
-                status = "ok"
-                try:
-                    return func(*inner_args)
-                except BaseException as exc:
-                    status = type(exc).__name__
-                    raise
-                finally:
-                    c1 = thread_ns()
-                    w1 = perf_ns()
-                    frames.pop()
-                    ctx.reset(token)
-                    records.append(
-                        (call_id, next(seq), "hop", "run_sync", ctx_phase, hop_name, ctx_stage,
-                         tid, None, ctx_parent, c1 - c0, c1 - c0 - frame[1], w1 - w0, w0, 1, None,
-                         status)
-                    )
-                    add_self(tid, thread_ns() - c1)
-
-            return await fn(hopped, *args, **kwargs)
-
-        return run_sync
-
-    def thread_cpu(thread: threading.Thread) -> int | None:
-        try:
-            if thread is threading.current_thread():
-                return thread_ns()
-            return time.clock_gettime_ns(time.pthread_getcpuclockid(thread.ident))  # pyright: ignore
-        except Exception:  # noqa: BLE001
-            return None
+                open_calls.pop(call_id, None)
+                charge(threading.get_ident(), thread_ns() - c_epi, stack())
 
     def snapshot(at: str) -> None:
         c0 = thread_ns()
@@ -499,9 +450,102 @@ def install(*, force: bool = False) -> None:
                 "process_cpu_s": usage.ru_utime + usage.ru_stime,
                 "threads": threads,
                 "exited": list(exited),
+                "self_ns": {str(tid): ns for tid, ns in self_ns.items()},
             }
         )
-        add_self(threading.get_ident(), thread_ns() - c0)
+        charge(threading.get_ident(), thread_ns() - c0, stack())
+
+    def record_async(fn, qualname, phase):  # noqa: ANN001, ANN202
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            if qualname == "Engine._orchestrate_execution":
+                snapshot("run-start")
+                try:
+                    return await _Steps(fn(*args, **kwargs), qualname, phase, args, kwargs)
+                finally:
+                    snapshot("run-end")
+            return await _Steps(fn(*args, **kwargs), qualname, phase, args, kwargs)
+
+        return wrapper
+
+    def record_gen(fn, qualname, phase):  # noqa: ANN001, ANN202
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            c_pro = thread_ns()
+            yields = 0
+            call_id = next(seq)
+            tid = threading.get_ident()
+            frames = stack()
+            parent = frames[-1][0] if frames else None
+            _, _, ctx_parent = ctx.get()
+            w0 = perf_ns()
+            charge(tid, thread_ns() - c_pro, frames)
+            try:
+                for item in fn(*args, **kwargs):
+                    yields += 1
+                    yield item
+            finally:
+                c_epi = thread_ns()
+                records.append(
+                    (call_id, next(seq), "gen", qualname, phase, None, None, tid, parent,
+                     ctx_parent, 0, 0, perf_ns() - w0, 0, w0, yields, yields, "ok")
+                )
+                charge(threading.get_ident(), thread_ns() - c_epi, stack())
+
+        return wrapper
+
+    def record_hop(fn):  # noqa: ANN001, ANN202
+        @functools.wraps(fn)
+        async def run_sync(func, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            c_pro = thread_ns()
+            ctx_phase, ctx_stage, ctx_parent = ctx.get()
+            target = func.func if isinstance(func, functools.partial) else func
+            hop_name = getattr(target, "__qualname__", repr(target))
+
+            def hopped(*inner_args):  # noqa: ANN002, ANN202
+                c_enter = thread_ns()
+                tid = threading.get_ident()
+                frames = stack()
+                call_id = next(seq)
+                open_calls[call_id] = ("run_sync", tid)
+                token = ctx.set((ctx_phase, ctx_stage, call_id))
+                frame = [call_id, 0]
+                frames.append(frame)
+                w0 = perf_ns()
+                c0 = thread_ns()
+                status = "ok"
+                try:
+                    return func(*inner_args)
+                except BaseException as exc:
+                    status = type(exc).__name__
+                    raise
+                finally:
+                    c1 = thread_ns()
+                    w1 = perf_ns()
+                    frames.pop()
+                    ctx.reset(token)
+                    records.append(
+                        (call_id, next(seq), "hop", "run_sync", ctx_phase, hop_name, ctx_stage,
+                         tid, frames[-1][0] if frames else None, ctx_parent, c1 - c0,
+                         c1 - c0 - frame[1], w1 - w0, w1 - w0, w0, 1, None, status)
+                    )
+                    del open_calls[call_id]
+                    charge(tid, (c0 - c_enter) + (thread_ns() - c1), frames)
+                    if frames:
+                        frames[-1][1] += c1 - c0
+
+            charge(threading.get_ident(), thread_ns() - c_pro, stack())
+            return await fn(hopped, *args, **kwargs)
+
+        return run_sync
+
+    def thread_cpu(thread: threading.Thread) -> int | None:
+        try:
+            if thread is threading.current_thread():
+                return thread_ns()
+            return time.clock_gettime_ns(time.pthread_getcpuclockid(thread.ident))  # pyright: ignore
+        except Exception:  # noqa: BLE001
+            return None
 
     _state["snapshot"] = snapshot
 
@@ -587,7 +631,7 @@ def install(*, force: bool = False) -> None:
 
 _FIELDS = (
     "id", "end", "kind", "fn", "phase", "label", "stage", "tid", "parent", "ctx_parent",
-    "cpu_incl_ns", "cpu_excl_ns", "wall_ns", "t0_ns", "steps", "outcome", "status",
+    "cpu_incl_ns", "cpu_excl_ns", "wall_ns", "step_wall_ns", "t0_ns", "steps", "outcome", "status",
 )
 
 
@@ -619,8 +663,13 @@ def dump(path: str) -> None:
         "installed": _state["installed"],
         "patch_errors": _state["patch_errors"],
         "self_ns": {str(tid): ns for tid, ns in dict(_state["self_ns"]).items()},  # pyright: ignore
+        "open_calls": [
+            [call_id, qualname, tid]
+            for call_id, (qualname, tid) in dict(_state["open_calls"]).items()  # pyright: ignore
+        ],
         "threads_at_exit": [
-            {"name": thread.name, "ident": thread.ident} for thread in threading.enumerate()
+            {"name": thread.name, "ident": thread.ident, "native_id": thread.native_id}
+            for thread in threading.enumerate()
         ],
         "snapshots": _state["snapshots"],
         "future_done": list(_state["future_done"]),  # pyright: ignore[reportArgumentType]

@@ -3,19 +3,32 @@
 Usage: python diag6_validate.py <out json>
 
 Each control wraps a function of known CPU and wait with the collector's own wrappers and checks
-what the collector recorded against the known values. The controls cover a synchronous call, a
-nested call (exclusive time), a coroutine that waits between two CPU segments while another task
-spins (only its own synchronous steps count), a thread hop labelled with its caller's phase, the
-thread ledger (a thread that ended, and one alive read through its CPU clock), a sleep (no CPU),
-an exception (status kept, stack balanced), a generator (its yields counted), and the collector's
-own per-call cost. Exit 0 when every pass/fail control passes, 1 otherwise; the JSON holds every
-measured value and its bound.
+what the collector recorded against the known values:
+
+- a synchronous call, and a nested one (exclusive time);
+- a coroutine that waits between two CPU segments while another task spins (only its own
+  synchronous steps count), and a wrapped coroutine that suspends while awaited inside another
+  wrapped coroutine (each keeps its own CPU);
+- a task spawned inside a wrapped coroutine (it inherits the phase and records its spawner);
+- a thread hop labelled with its caller's phase, with a wrapped call inside it;
+- the thread ledger (a thread that ended, and one alive read through its CPU clock);
+- a sleep (no CPU), an exception (status kept, stack balanced), a generator (yields counted);
+- the collector's own per-call cost, the CPU clock's step and the interpreter's version;
+- the activation path: a child process named ``pivot`` with ``DIAG6_OUT`` set writes one record
+  at exit through the ``.pth`` hook, and no call is left open.
+
+Exit 0 when every pass/fail control passes, 1 otherwise; the JSON holds every measured value and
+its bound.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import pathlib
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -25,6 +38,17 @@ import anyio.to_thread
 import diag6_hook
 
 MS = 1_000_000
+
+_CHILD = """
+import anyio, anyio.to_thread, time
+def spin():
+    end = time.thread_time_ns() + 20_000_000
+    while time.thread_time_ns() < end:
+        pass
+async def main():
+    await anyio.to_thread.run_sync(spin)
+anyio.run(main)
+"""
 
 
 def spin(ms: float) -> None:
@@ -40,7 +64,6 @@ def main(out_path: str) -> int:
     record_sync = state["record_sync"]
     record_async = state["record_async"]
     record_gen = state["record_gen"]
-    record_hop = state["record_hop"]
     thread_cpu = state["thread_cpu"]
     records: list[tuple[object, ...]] = state["records"]  # pyright: ignore[reportAssignmentType]
     fields = diag6_hook._FIELDS  # noqa: SLF001
@@ -54,8 +77,7 @@ def main(out_path: str) -> int:
                        "pass": low <= value <= high})
 
     # 1. A synchronous call of 50 ms CPU
-    spin50 = record_sync(lambda: spin(50), "c1_spin50", "P1", "sync")
-    spin50()
+    record_sync(lambda: spin(50), "c1_spin50", "P1", "sync")()
     (row,) = rows("c1_spin50")
     check("1 sync incl ms", row["cpu_incl_ns"] / MS, 45, 80)
     check("1 sync phase is P1", float(row["phase"] == "P1"), 1, 1)
@@ -67,8 +89,7 @@ def main(out_path: str) -> int:
         spin(10)
         inner()
 
-    outer = record_sync(outer_body, "c2_outer", "P2", "sync")
-    outer()
+    record_sync(outer_body, "c2_outer", "P2", "sync")()
     (inner_row,) = rows("c2_inner")
     (outer_row,) = rows("c2_outer")
     check("2 inner incl ms", inner_row["cpu_incl_ns"] / MS, 18, 32)
@@ -90,21 +111,59 @@ def main(out_path: str) -> int:
     waiting = record_async(waiting_body, "c3_waiting", "P3")
     other = record_async(other_body, "c3_other", "P3b")
 
-    # 4. A thread hop asked for inside a phase: 30 ms CPU on a worker thread, through the
-    # anyio.to_thread.run_sync that install() replaced, as pivot's own hops go
-    check("4 run_sync wrapped", float("anyio.to_thread:run_sync" in state["installed"]), 1, 1)  # pyright: ignore
-    run_sync = anyio.to_thread.run_sync
+    # 4. A suspending wrapped coroutine awaited inside another: outer 10 + 10 ms, inner
+    # 10 + 10 ms around a 50 ms wait while another task spins 30 ms
+    async def nested_inner_body() -> None:
+        spin(10)
+        await anyio.sleep(0.05)
+        spin(10)
+
+    nested_inner = record_async(nested_inner_body, "c4_inner", None)
+
+    async def nested_outer_body() -> None:
+        spin(10)
+        await nested_inner()
+        spin(10)
+
+    nested_outer = record_async(nested_outer_body, "c4_outer", "P4")
+
+    async def nested_other_body() -> None:
+        await anyio.sleep(0.02)
+        spin(30)
+
+    nested_other = record_async(nested_other_body, "c4_other", "P4b")
+
+    # 5. A task spawned inside a wrapped coroutine inherits its phase and records its spawner
+    async def spawned_body() -> None:
+        spin(5)
+
+    spawned = record_async(spawned_body, "c5_spawned", None)
+
+    async def spawner_body() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(spawned)
+
+    spawner = record_async(spawner_body, "c5_spawner", "P5")
+
+    # 6. A thread hop asked for inside a phase, through the anyio.to_thread.run_sync that
+    # install() replaced as pivot's own hops go, with a wrapped 20 ms call inside it
+    check("6 run_sync wrapped", float("anyio.to_thread:run_sync" in state["installed"]), 1, 1)  # pyright: ignore
+    in_hop = record_sync(lambda: spin(20), "c6_in_hop", None, "sync")
 
     async def hopping_body() -> None:
-        await run_sync(lambda: spin(30))
+        await anyio.to_thread.run_sync(in_hop)
         spin(2)
 
-    hopping = record_async(hopping_body, "c4_hopping", "P4")
+    hopping = record_async(hopping_body, "c6_hopping", "P6")
 
     async def scenario() -> None:
         async with anyio.create_task_group() as tg:
             tg.start_soon(waiting)
             tg.start_soon(other)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(nested_outer)
+            tg.start_soon(nested_other)
+        await spawner()
         await hopping()
 
     anyio.run(scenario)
@@ -114,20 +173,35 @@ def main(out_path: str) -> int:
     check("3 coroutine wall ms", waiting_row["wall_ns"] / MS, 115, 400)
     check("3 coroutine steps", waiting_row["steps"], 2, 4)
     check("3 concurrent task CPU ms", other_row["cpu_incl_ns"] / MS, 27, 45)
+    (n_inner,) = rows("c4_inner")
+    (n_outer,) = rows("c4_outer")
+    check("4 nested inner CPU ms", n_inner["cpu_incl_ns"] / MS, 18, 32)
+    check("4 nested outer excl ms", n_outer["cpu_excl_ns"] / MS, 18, 32)
+    check("4 nested inner parent is outer", float(n_inner["parent"] == n_outer["id"]), 1, 1)
+    check("4 nested inner inherits P4", float(n_inner["phase"] == "P4"), 1, 1)
+    (s_child,) = rows("c5_spawned")
+    (s_parent,) = rows("c5_spawner")
+    check("5 spawned inherits P5", float(s_child["phase"] == "P5"), 1, 1)
+    check("5 spawned ctx parent is spawner", float(s_child["ctx_parent"] == s_parent["id"]), 1, 1)
+    check("5 spawned has no stack parent", float(s_child["parent"] is None), 1, 1)
     (hop_row,) = rows("run_sync")
-    (hopping_row,) = rows("c4_hopping")
-    check("4 hop CPU ms", hop_row["cpu_incl_ns"] / MS, 27, 50)
-    check("4 hop phase is P4", float(hop_row["phase"] == "P4"), 1, 1)
-    check("4 hop on another thread", float(hop_row["tid"] != hopping_row["tid"]), 1, 1)
-    check("4 hop ctx parent is caller", float(hop_row["ctx_parent"] == hopping_row["id"]), 1, 1)
-    check("4 caller loop CPU ms", hopping_row["cpu_incl_ns"] / MS, 1.5, 12)
+    (hopping_row,) = rows("c6_hopping")
+    (in_hop_row,) = rows("c6_in_hop")
+    check("6 hop CPU ms", hop_row["cpu_incl_ns"] / MS, 18, 40)
+    check("6 hop phase is P6", float(hop_row["phase"] == "P6"), 1, 1)
+    check("6 hop on another thread", float(hop_row["tid"] != hopping_row["tid"]), 1, 1)
+    check("6 hop ctx parent is caller", float(hop_row["ctx_parent"] == hopping_row["id"]), 1, 1)
+    check("6 call in hop has hop as parent", float(in_hop_row["parent"] == hop_row["id"]), 1, 1)
+    check("6 call in hop inherits P6", float(in_hop_row["phase"] == "P6"), 1, 1)
+    check("6 hop excl ms", hop_row["cpu_excl_ns"] / MS, 0, 3)
+    check("6 caller loop CPU ms", hopping_row["cpu_incl_ns"] / MS, 1.5, 12)
 
-    # 5. The thread ledger: an ended thread and a live one read through its CPU clock
-    ended = threading.Thread(target=lambda: spin(40), name="c5-ended")
+    # 7. The thread ledger: an ended thread and a live one read through its CPU clock
+    ended = threading.Thread(target=lambda: spin(40), name="c7-ended")
     ended.start()
     ended.join()
-    exited = [entry for entry in state["exited"] if entry["name"] == "c5-ended"]  # pyright: ignore
-    check("5 ended thread ledger ms", exited[0]["cpu_ns"] / MS if exited else -1, 36, 70)
+    exited = [entry for entry in state["exited"] if entry["name"] == "c7-ended"]  # pyright: ignore
+    check("7 ended thread ledger ms", exited[0]["cpu_ns"] / MS if exited else -1, 36, 70)
     gate = threading.Event()
     spun = threading.Event()
 
@@ -136,48 +210,47 @@ def main(out_path: str) -> int:
         spun.set()
         gate.wait()
 
-    live = threading.Thread(target=live_body, name="c5-live")
+    live = threading.Thread(target=live_body, name="c7-live")
     live.start()
     spun.wait()
     live_cpu = thread_cpu(live)
     gate.set()
     live.join()
-    check("5 live thread clock ms", (live_cpu or -MS) / MS, 36, 70)
+    check("7 live thread clock ms", (live_cpu or -MS) / MS, 36, 70)
 
-    # 6. A sleep costs no CPU
-    sleeper = record_sync(lambda: time.sleep(0.2), "c6_sleep", "P6", "sync")
-    sleeper()
-    (sleep_row,) = rows("c6_sleep")
-    check("6 sleep CPU ms", sleep_row["cpu_incl_ns"] / MS, 0, 10)
-    check("6 sleep wall ms", sleep_row["wall_ns"] / MS, 190, 600)
+    # 8. A sleep costs no CPU
+    record_sync(lambda: time.sleep(0.2), "c8_sleep", "P8", "sync")()
+    (sleep_row,) = rows("c8_sleep")
+    check("8 sleep CPU ms", sleep_row["cpu_incl_ns"] / MS, 0, 10)
+    check("8 sleep wall ms", sleep_row["wall_ns"] / MS, 190, 600)
 
-    # 7. An exception keeps its status and leaves the stack balanced
+    # 9. An exception keeps its status and leaves the stack balanced
     def boom() -> None:
         raise ValueError("control")
 
-    raiser = record_sync(boom, "c7_raise", "P7", "sync")
     try:
-        raiser()
+        record_sync(boom, "c9_raise", "P9", "sync")()
     except ValueError:
         pass
-    (raise_row,) = rows("c7_raise")
-    check("7 status is ValueError", float(raise_row["status"] == "ValueError"), 1, 1)
-    check("7 stack balanced", float(not getattr(state["tls"], "stack", [])), 1, 1)
+    (raise_row,) = rows("c9_raise")
+    check("9 status is ValueError", float(raise_row["status"] == "ValueError"), 1, 1)
+    check("9 stack balanced", float(not getattr(state["tls"], "stack", [])), 1, 1)
 
-    # 8. A generator's yields are counted
-    gen = record_gen(lambda: iter(range(5)), "c8_gen", "P8")
+    # 10. A generator's yields are counted
+    gen = record_gen(lambda: iter(range(5)), "c10_gen", "P10")
     assert list(gen()) == [0, 1, 2, 3, 4]
-    (gen_row,) = rows("c8_gen")
-    check("8 generator yields", gen_row["steps"], 5, 5)
+    (gen_row,) = rows("c10_gen")
+    check("10 generator yields", gen_row["steps"], 5, 5)
 
-    # Every record has one begin and one end, and ids never repeat
+    # 11. Every record ends after it begins, ids never repeat, and no call is left open
     ids = [row[0] for row in records]
     ends = [row[1] for row in records]
-    check("records unique ids", float(len(set(ids)) == len(ids)), 1, 1)
-    check("records end after begin", float(all(e > b for b, e in zip(ids, ends, strict=True))), 1, 1)
+    check("11 records unique ids", float(len(set(ids)) == len(ids)), 1, 1)
+    check("11 records end after begin", float(all(e > b for b, e in zip(ids, ends, strict=True))), 1, 1)
+    check("11 no open call", float(not state["open_calls"]), 1, 1)
 
-    # 9. The collector's own cost per wrapped call (reported; bound only against gross cost)
-    noop = record_sync(lambda: None, "c9_noop", "P9", "sync")
+    # 12. The collector's own cost per wrapped call (reported; bound only against gross cost)
+    noop = record_sync(lambda: None, "c12_noop", "P12", "sync")
     tid = threading.get_ident()
     before = state["self_ns"].get(tid, 0)  # pyright: ignore[reportAttributeAccessIssue]
     c0 = time.thread_time_ns()
@@ -185,10 +258,10 @@ def main(out_path: str) -> int:
         noop()
     total_ns = time.thread_time_ns() - c0
     collector_ns = state["self_ns"].get(tid, 0) - before  # pyright: ignore[reportAttributeAccessIssue]
-    check("9 wrapped call total us", total_ns / 20_000 / 1000, 0, 200)
+    check("12 wrapped call total us", total_ns / 20_000 / 1000, 0, 200)
     per_call_self_us = collector_ns / 20_000 / 1000
 
-    # 10. The thread CPU clock resolves short segments: over 50 ms of wall time busy on this
+    # 13. The thread CPU clock resolves short segments: over 50 ms of wall time busy on this
     # thread, the smallest nonzero step of thread_time_ns is at most 0.1 ms. (Under gVisor it
     # steps by 10 ms, which makes every per-call CPU span a coarse sample.)
     steps_seen = []
@@ -199,10 +272,29 @@ def main(out_path: str) -> int:
         if now != last:
             steps_seen.append(now - last)
             last = now
-    check("10 thread CPU clock step ms", min(steps_seen) / MS if steps_seen else 1e9, 0, 0.1)
+    check("13 thread CPU clock step ms", min(steps_seen) / MS if steps_seen else 1e9, 0, 0.1)
 
-    # 11. The measured interpreter is CPython 3.13.18
-    check("11 CPython 3.13.18", float(sys.version_info[:3] == (3, 13, 18)), 1, 1)
+    # 14. The measured interpreter is CPython 3.13.18
+    check("14 CPython 3.13.18", float(sys.version_info[:3] == (3, 13, 18)), 1, 1)
+
+    # 15. Activation through the .pth hook: a child process named pivot writes one record at exit
+    with tempfile.TemporaryDirectory() as tmp:
+        script = pathlib.Path(tmp) / "pivot"
+        script.write_text(_CHILD)
+        out_dir = pathlib.Path(tmp) / "out"
+        out_dir.mkdir()
+        env = dict(os.environ, DIAG6_OUT=str(out_dir), DIAG6_LEVEL="coarse")
+        child = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+        written = sorted(out_dir.glob("*.json"))
+        check("15 child exit 0", float(child.returncode == 0), 1, 1)
+        check("15 one record written", float(len(written)), 1, 1)
+        if written:
+            document = json.loads(written[0].read_text())
+            hops = [r for r in document["records"] if r[3] == "run_sync"]
+            check("15 child hop recorded", float(len(hops)), 1, 1)
+            check("15 child no open call", float(not document["open_calls"]), 1, 1)
+            check("15 child snapshot at exit", float(any(s["at"] == "exit" for s in document["snapshots"])), 1, 1)
+        child_stderr = child.stderr[-2000:]
 
     passed = all(entry["pass"] for entry in checks)
     with open(out_path, "w") as handle:
@@ -214,6 +306,7 @@ def main(out_path: str) -> int:
                 "checks": checks,
                 "collector_self_us_per_call": per_call_self_us,
                 "wrapped_call_total_us": total_ns / 20_000 / 1000,
+                "child_stderr": child_stderr,
             },
             handle,
             indent=1,
