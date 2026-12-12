@@ -20,7 +20,7 @@ import ruamel.yaml.events
 import ruamel.yaml.nodes
 import ruamel.yaml.representer
 
-from pivot import config_files, display, exceptions, project
+from pivot import config_files, display, exceptions, gc_guard, project
 from pivot import state_dir as state_dir_mod
 from pivot.config import models, round_trip
 
@@ -198,7 +198,7 @@ def _written_text(path: pathlib.Path, data: dict[str, Any], header: str) -> str:
     ruamel's error text."""
     # Serializer, reader and comparator failures can expose config values. At this boundary,
     # every Exception becomes the same value-free refusal, before any file is written.
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception), gc_guard.pause_gc():
         for emitter in (ruamel.yaml.emitter.RoundTripEmitter, _ExplicitKeyEmitter):
             text = _yaml_text(data, header, emitter)
             try:
@@ -603,7 +603,8 @@ def _invalid_entries(field: str, mapping: dict[object, object]) -> list[_Refusal
     invalid = list[_Refusal]()
     for key, value in mapping.items():
         try:
-            models.PivotConfig.model_validate({field: {key: value}})
+            with gc_guard.pause_gc():
+                models.PivotConfig.model_validate({field: {key: value}})
         except pydantic.ValidationError as error:
             for detail in error.errors():
                 location = detail["loc"]
@@ -837,7 +838,8 @@ def merged_config(global_file: ConfigFile, project_file: ConfigFile) -> models.P
     project_path, project_data = project_file.path, project_file.data
     merged = deep_merge(merged, project_data, source=project_path)
     try:
-        return models.PivotConfig.model_validate(merged)
+        with gc_guard.pause_gc():
+            return models.PivotConfig.model_validate(merged)
     except pydantic.ValidationError as e:
         error = e
     # Worded and raised after the `try` statement, so pydantic's error, whose text holds every URL

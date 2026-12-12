@@ -49,6 +49,7 @@ from pivot import (
     ast_utils,
     display,
     exceptions,
+    gc_guard,
     import_origin,
     installed_distributions,
     loaded_source,
@@ -143,7 +144,11 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle writes where it is the
 # canonical list `copyreg._slotnames` computes, out of the class's identity and of the hash of a
 # class with no source, so such a class's hash changes once.
-_CACHE_SCHEMA_VERSION = 48
+# Version 49 takes as the globals of the code nested in a function only the names its instructions
+# read as globals (`_collect_nested_code_globals`), not every name its `co_names` holds, so a cached
+# manifest that recorded the same-named global of an attribute that code reads, or of a name it
+# only assigns or deletes, misses once.
+_CACHE_SCHEMA_VERSION = 49
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -823,9 +828,10 @@ _identity_active: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextV
 # type-hint classes (`_hint_parts`), user-class members (`_user_methods`), mark decisions
 # (`_mark_decision`), class identities (`_class_identity`), the parts of classes with no source
 # (`_sourceless_parts`), the library part of a loaded module (`_held_module`), and the parsed
-# source of a function's code object, a wrapper's code or any other object (`_source_tree`) and
-# a function's definition (`_function_ast`), each in a kind of its own; and by file name for
-# source file digests (`_source_digest`).
+# source of a function's code object, a wrapper's code or any other object (`_source_tree`),
+# a function's definition (`_function_ast`) and its nested code's global reads
+# (`_collect_nested_code_globals`), each in a kind of its own; and by file name for source file
+# digests (`_source_digest`).
 # Set only inside `fingerprint_pass()`; a reload, a mutated cell or an edit is seen by the next
 # pass.
 _pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], Any] | None] = (
@@ -2301,36 +2307,48 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
             metrics.end("fingerprint.get_stage_fingerprint_cached", _t)
 
 
-def _collect_nested_code_globals(code: types.CodeType) -> set[str]:
-    """Collect global names referenced by nested code objects in co_consts.
+# The instructions that read a global by its name: `LOAD_GLOBAL` in a function, a lambda or a
+# generator expression, `LOAD_NAME` in a class body, and `LOAD_FROM_DICT_OR_GLOBALS` in an
+# annotation scope inside a class body (a `type` alias, a generic method's annotations).
+_GLOBAL_READ_OPNAMES = frozenset(("LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"))
 
-    Recursively walks co_consts to find nested code objects (from nested
-    functions, lambdas, comprehensions, etc.) and returns the set of global
-    names they reference via co_names.
 
-    Notes:
-        co_names is a superset of actual LOAD_GLOBAL names — it also includes
-        attribute access names. The caller filters via func.__globals__ and
-        _process_closure_values, making false positives benign (over-invalidation
-        is safe; under-invalidation is catastrophic).
+def _collect_nested_code_globals(code: types.CodeType) -> frozenset[str]:
+    """The names that the code nested in `code` reads as globals: in each code object that
+    `code`'s constants hold (a nested function or class body, a lambda, a generator expression,
+    an annotation scope), and in each one those hold, the names of its instructions that read a
+    global by name (`_GLOBAL_READ_OPNAMES`), memoized per code object within `fingerprint_pass()`.
 
-        On Python 3.12+ (PEP 709), list/dict/set comprehensions are inlined and
-        no longer produce code objects in co_consts. Their globals appear in the
-        parent function's co_names and are handled by getclosurevars() instead.
-        Generator expressions still produce code objects and are walked here.
+    A name `co_names` holds for any other instruction is no global read: an attribute (`split` in
+    `w.split()` names no module-level `split`), a global the code only assigns or deletes, and a
+    module it imports, which the walk tracks from the function's source (`_process_body_imports`).
+    A class body's `LOAD_NAME` can name a variable of the class itself; the caller looks it up in
+    the module's namespace all the same.
+
+    List, dict and set comprehensions are inlined into the code that holds them (PEP 709), so
+    they have no code object of their own: their reads are that code's.
     """
+    return _memoized("nested-globals", code, lambda: _nested_code_global_reads(code))
+
+
+def _nested_code_global_reads(code: types.CodeType) -> frozenset[str]:
     nested_globals = set[str]()
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
-            nested_globals.update(const.co_names)
+            if const.co_names:
+                nested_globals.update(
+                    instruction.argval
+                    for instruction in dis.get_instructions(const)
+                    if instruction.opname in _GLOBAL_READ_OPNAMES
+                )
             nested_globals.update(_collect_nested_code_globals(const))
-    return nested_globals
+    return frozenset(nested_globals)
 
 
 def _nested_globals(
     code: types.CodeType, namespace: dict[str, Any], read: Collection[str]
 ) -> dict[str, Any]:
-    """The globals the code nested in `code` names (`_collect_nested_code_globals`), but the names
+    """The globals the code nested in `code` reads (`_collect_nested_code_globals`), but the names
     `read`, which the caller took from `code`'s own: each in sorted order, with the value the
     namespace `namespace` holds under it, or `_UNREAD` when it holds none. What the walk
     (`_expand_function`) and the scan of a `@no_fingerprint` stage (`submodule_entries`) read
@@ -5008,7 +5026,8 @@ def _literal_value(expression: ast.expr | None) -> object:
     if expression is None:
         return _NOT_A_LITERAL
     try:
-        return ast.literal_eval(expression)
+        with gc_guard.pause_gc():
+            return ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         return _NOT_A_LITERAL
 
@@ -5068,9 +5087,10 @@ def _equals_literal_set(value: set[object], literal: set[object]) -> bool:
     # which iteration scans whole, can be far larger than its size after removals.
     members = tuple(value)
     try:
-        if not all(any(equals_literal(member, item) for member in members) for item in literal):
-            return False
-        return all(any(equals_literal(member, item) for item in literal) for member in members)
+        with gc_guard.pause_gc():
+            if not all(any(equals_literal(member, item) for member in members) for item in literal):
+                return False
+            return all(any(equals_literal(member, item) for item in literal) for member in members)
     except RecursionError:
         return False
 
@@ -5115,7 +5135,8 @@ def _resolve_annotations_individually(func: Callable[..., Any]) -> dict[str, Any
             resolved[name] = annotation
         elif isinstance(annotation, str):
             try:
-                result = eval(annotation, globalns)
+                with gc_guard.pause_gc():
+                    result = eval(annotation, globalns)
             except Exception:
                 continue
             if isinstance(result, str):
@@ -5155,7 +5176,8 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
                     globalns = getattr(unwrap(func), "__globals__", {})
                 else:
                     globalns = None
-                hints = typing.get_type_hints(func, globalns=globalns)
+                with gc_guard.pause_gc():
+                    hints = typing.get_type_hints(func, globalns=globalns)
             except Exception:
                 hints = _resolve_annotations_individually(func)
         # Cache result if function is weakly referenceable
