@@ -161,7 +161,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     at pickle time prove nothing, since the stage can delete a global before the statement
     runs. Instructions that run code, and explicit raises, are points already, and in a
     statement that is not plain each name operation is one. Builtins added or removed at run
-    time, and a closure read of an unbound enclosing variable, are not modelled.
+    time, and a closure read of an unbound enclosing variable, add no point (excluded events,
+    below).
   - Body bindings remain the proof even with bases or keywords
     (`w12-binding-proven-in-a-class-with-a-base`). The analysis does not follow namespace
     changes by a custom mapping, a metaclass's `__prepare__` or `__new__`, `__set_name__` or
@@ -170,20 +171,20 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `_CLASS_BODY_READS` keeps these boundary controls:
     - `w10-binding-deleted-after-the-class`: the class binds `LIMIT = 3` and defines
       `type A = LIMIT`; deleting `Cap.LIMIT` after the statement, before forcing the alias,
-      keeps the loud `NameError`. For this non-builtin name, no module fallback, stale class
-      value or placeholder is substituted.
+      keeps the loud `NameError`, since no other read or point selects `LIMIT` and no builtin
+      holds it. No module fallback, stale class value or placeholder is substituted, and no
+      selected global is ever dropped to produce the error.
     - `w10b-binding-replaced-after-the-class`: rebinding that existing class name to
       `Cap.LIMIT = 9` before forcing the alias uses the live value `9`, without capturing the
       same-named module lock.
     - `w15-namespace-drops-a-body-binding`: a custom namespace that drops the body's `LIMIT`
-      binding keeps the loud `NameError`. The analysis does not follow what the namespace does
-      with a body binding.
+      binding keeps the loud `NameError` on the same terms. The analysis does not follow what
+      the namespace does with a body binding.
   - A module global whose name the `builtins` module holds when the stage is pickled is sent
     whenever a class scope reads that name, whatever the body binds. A lost class binding then
     reads the module value, never the builtin, including after the statement or when a
     namespace drops the binding (`w17-builtin-named-global-after-a-deleted-class-binding`,
-    `w17-builtin-named-global-after-a-dropped-class-binding`). Builtins added or removed at run
-    time are not modelled.
+    `w17-builtin-named-global-after-a-dropped-class-binding`).
   - The boundary has four accepted costs, each a contextual `UnsendableValueError` naming the
     module value, for a stage that plain Python runs. They permit no stale value, placeholder or
     broader refusal. `test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name` covers
@@ -208,12 +209,19 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
       inside a loop, and any instruction not known to be code-free counts as a point. Where that
       leaves a possible read or point without a proven class binding, the module value is sent,
       and an unsendable one is refused (`w18-binding-under-a-correlated-condition`,
-      `w18-binding-only-inside-a-loop`). Bind the name unconditionally before the read or the
-      lazy alias, or rename the class binding and its reads to a name no module global has, to
-      avoid the refusal.
-  - Finalizers and weakref callbacks, garbage collection, other threads, signal handlers,
-    trace/profile/monitoring hooks and a replaced `__build_class__` are not modelled as forcing
-    points.
+      `w18-binding-only-inside-a-loop`, and `w18-one-key-dict-display`, whose `BUILD_MAP` is
+      not shown code-free). Bind the name unconditionally before the read or the lazy alias, or
+      rename the class binding and its reads to a name no module global has, to avoid the
+      refusal.
+  - Excluded events add no point and select no name: builtins added or removed at run time, a
+    closure read of an unbound enclosing variable, finalizers and weakref callbacks, garbage
+    collection, other threads, signal handlers, trace/profile/monitoring hooks, a replaced
+    `__build_class__`, and a key whose comparison runs code put into the namespace through
+    `locals()` or `exec`. The function still carries one set of sent globals, the union of the
+    names every other read and point selected, so a lazy alias such an event forces looks a name
+    up as Python does (class namespace, sent globals, the worker's builtins): it finds a module
+    value another rule selected, or a builtin the stage added at run time, and otherwise raises
+    `NameError`.
   - The bytecode and annotation-scope patterns are CPython 3.13's, including the immediate call
     of a generic-parameter scope, `dis.Bytecode.exception_entries`, the code-free instructions
     of `core._class_scope_quiet` and the two build-call patterns in `core._plain_build_call`.

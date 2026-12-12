@@ -189,7 +189,7 @@ when the stage is pickled. That the function's globals hold the name when the st
 proves nothing, since the stage can delete the global before the class statement runs.
 `SETUP_ANNOTATIONS` binds `__annotations__`, so an annotated attribute's load of it is no such
 point. Builtins added or removed at run time, and a closure read of an unbound enclosing
-variable, are not modelled.
+variable, add no point; the rule for such excluded events follows below.
 
 Body bindings remain the proof in either kind of statement. Pivot does not follow namespace
 changes by mappings, metaclasses, hooks, `locals()` or `exec`, or changes after the statement.
@@ -238,11 +238,18 @@ supplied by cloudpickle is not sent twice.
 
 A class binding remains live: rebinding `Cap.LIMIT` to `9` before forcing the alias makes it
 read `9`. Deleting the binding, or a namespace dropping a body binding, keeps a loud `NameError`
-for a non-builtin name. If a module global shares the lost binding's name with a builtin held at
-pickling, the read uses the sent module value, never the builtin. Builtins added or removed at
-run time are not modelled.
-Neither are finalizers and weakref callbacks, garbage collection, other threads, signal handlers,
-trace/profile/monitoring hooks or a replaced `__build_class__`.
+where no other read or point selected that name and no builtin holds it; Pivot never drops a
+selected global to produce that error. If a module global shares the lost binding's name with a
+builtin held at pickling, the read uses the sent module value, never the builtin.
+
+Some events add no point and select no name: builtins added or removed at run time, a closure
+read of an unbound enclosing variable, finalizers and weakref callbacks, garbage collection,
+other threads, signal handlers, trace/profile/monitoring hooks and a replaced `__build_class__`.
+The function still carries one set of sent globals, the union of the names every other read and
+point selected. A lazy alias such an event forces looks a name up as Python does: in the class
+namespace, then in those sent globals, then in the worker's builtins. It finds a module value
+another rule selected, or a builtin the stage added at run time, and otherwise raises
+`NameError`.
 
 These are serialization rules, not broader acceptance of captured values by fingerprinting.
 The stage pickle is no part of a fingerprint or cache key.
