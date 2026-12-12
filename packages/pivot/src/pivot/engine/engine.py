@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import anyio
 import anyio.from_thread
@@ -88,7 +88,7 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncGenerator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Iterator, Mapping
 
     import networkx as nx
     from anyio.abc import ObjectSendStream, TaskGroup, TaskStatus
@@ -857,12 +857,16 @@ class Engine:
     # (Scheduler.resource_width). Zero once that submission is made.
     _first_submission_workers: int
     # The running run's settle tasks (``_settle_and_dispatch``): the stages still settling, an
-    # event a settle sets as it ends (the main loop renews it), the artifact locks each stage
-    # sent to a worker holds until it ends, and the decision that sent it there
+    # event a settle task sets once it has announced a stage it dispatched and once it ends
+    # (``_notify_progress``; the main loop renews it), the artifact locks each stage sent to a
+    # worker holds until it ends, and the decision that sent it there
     _settling: set[str]
     _settled: anyio.Event
     _held_artifact_locks: dict[str, artifact_lock.LockHandle]
     _decisions: dict[str, skip.Decision]
+    # The wake-up of the main loop's thread wait in progress (``_wait_for_progress``), which
+    # ``_notify_progress`` resolves on the event loop; None while no such wait runs
+    _wake: concurrent.futures.Future[None] | None
     # Held while the pool starts, so two settles that reach `run` together start one pool; the
     # run's first refusal of that start is kept here, and no start is tried again in the run
     _pool_lock: anyio.Lock
@@ -1023,6 +1027,7 @@ class Engine:
         self._settled = anyio.Event()
         self._held_artifact_locks = dict[str, artifact_lock.LockHandle]()
         self._decisions = dict[str, skip.Decision]()
+        self._wake = None
         self._pool_lock = anyio.Lock()
         self._pool_refusal = None
         self._start_lock = anyio.Lock(fast_acquire=True)
@@ -2549,11 +2554,13 @@ class Engine:
         self._run_remote_run_cache = remote_run_cache
         run_push = await self._start_pushes(push, cache_dir, no_commit=no_commit)
         self._run_push = run_push
-        # This run settles anew: no stage settles or holds artifact locks yet, no settle found
-        # the remote unreachable, and no start of the pool was refused
+        # This run settles anew: no stage settles or holds artifact locks yet, no wait of the
+        # main loop is in progress, no settle found the remote unreachable, and no start of the
+        # pool was refused
         self._settling.clear()
         self._held_artifact_locks.clear()
         self._decisions.clear()
+        self._wake = None
         self._start_again = False
         self._pool_refusal = None
         self._remote_unreachable = threading.Event()
@@ -2740,21 +2747,16 @@ class Engine:
         return results
 
     def _wait_for_futures_snapshot(
-        self, futures: list[concurrent.futures.Future[StageResult]], timeout: float
-    ) -> set[concurrent.futures.Future[StageResult]]:
-        """Wait for futures with timeout. Called from thread.
-
-        Takes a snapshot of futures to avoid race conditions with the main async
-        loop that may modify self._futures concurrently.
-        """
-        if not futures:
-            return set()
-        done, _ = concurrent.futures.wait(
+        self, futures: Iterable[concurrent.futures.Future[Any]], timeout: float
+    ) -> None:
+        """Wait, on a worker thread, until one of ``futures`` is done or ``timeout`` ends. They
+        are a copy of the stage futures, which the event loop changes meanwhile, and the wait's
+        wake-up (``_wake``), so their results differ in type (``Any``)."""
+        concurrent.futures.wait(
             futures,
             timeout=timeout,
             return_when=concurrent.futures.FIRST_COMPLETED,
         )
-        return done
 
     async def _apply_fail_fast(
         self, results: dict[str, executor_core.ExecutionSummary], run_id: str
@@ -3080,11 +3082,14 @@ class Engine:
         result takes (``_complete_stage``), and a stage that must run goes to a worker with its
         artifact locks held (``_dispatch``). A stage that finished meanwhile keeps its result.
 
-        An error of this task fails its stage alone, with ``Error: <message>``, and no sibling
-        is cancelled. Whatever happens, the stage stops counting as settling, a handle no worker
-        took is let go, the main loop is woken, and the next ready stages are started."""
+        An error of this task before a worker took the stage fails its stage alone, with
+        ``Error: <message>``, and no sibling is cancelled. Once a worker took it (the run's record
+        of its call, ``_submitted``), the handle is the call's, also when the stage's
+        announcement is cancelled or fails: an error then ends the run, whose cleanup stops the
+        workers before it lets their artifact locks go. Whatever happens, a handle no worker took
+        is let go, the stage stops counting as settling, and the main loop's wait is woken
+        (``_notify_progress``); unless the task ends the run, the next ready stages are started."""
         settled: settle.Settled | None = None
-        handed = False
         try:
             try:
                 settled = await anyio.to_thread.run_sync(
@@ -3105,7 +3110,7 @@ class Engine:
                 if stage_name in scope.results:
                     return
                 if settled.result is None:
-                    handed = await self._dispatch(stage_name, worker_info, settled, scope)
+                    await self._dispatch(stage_name, worker_info, settled, scope)
                     return
                 await self._complete_stage(
                     stage_name,
@@ -3120,13 +3125,21 @@ class Engine:
                     await self._apply_fail_fast(scope.results, scope.run_id)
             except Exception as exc:
                 await anyio.lowlevel.checkpoint_if_cancelled()
+                if self._submitted(stage_name):
+                    raise
                 await self._fail_stage(stage_name, exc, scope)
         finally:
-            if settled is not None and settled.held is not None and not handed:
+            if settled is not None and settled.held is not None and not self._submitted(stage_name):
                 settled.held.release()
             self._settling.discard(stage_name)
-            self._settled.set()
+            self._notify_progress()
         await self._start_ready_stages(scope)
+
+    def _submitted(self, stage_name: str) -> bool:
+        """Whether a worker took ``stage_name``'s call and its result is not collected yet: the
+        run's record of the call (``_futures``), which ``_dispatch`` makes before it announces
+        the stage."""
+        return any(pending.stage_name == stage_name for pending in self._futures.values())
 
     async def _fail_stage(self, stage_name: str, error: Exception, scope: _RunScope) -> None:
         """Fail ``stage_name``, which has no result yet, for an error of its settle or of its
@@ -3162,25 +3175,28 @@ class Engine:
         worker_info: worker.WorkerStageInfo,
         settled: settle.Settled,
         scope: _RunScope,
-    ) -> bool:
+    ) -> None:
         """Send a stage its settle sent to run to a worker, with the decision that sent it and
         its artifact locks held (``worker.WorkerStageInfo``), and announce it with the decision's
         explanation. A stored refusal of the pool's start, or one this start meets, takes the
         pool-refusal path (``_meet_pool_refusal``); a run that starts no more stages cancels it.
-        Returns whether a worker took the stage, whose completion lets its locks go."""
+        Once the pool takes the call, the run records it, the locks it holds and its decision
+        (``_futures``, ``_held_artifact_locks``, ``_decisions``) before the announcement: the
+        stage's completion, or the run's cleanup, lets the locks go. Once the stage is announced,
+        the main loop's wait is woken (``_notify_progress``)."""
         decision = settled.decision
         if self._pool_refusal is not None:
             await self._meet_pool_refusal(stage_name, decision, scope)
-            return False
+            return
         if await self._cancel_unsubmitted(stage_name, scope):
-            return False
+            return
         pool = await self._ensure_worker_pool()
         if pool is None:
             await self._meet_pool_refusal(stage_name, decision, scope)
-            return False
+            return
         # A cancel can arrive while the pool started; no stage goes to the pool after it
         if stage_name in scope.results or await self._cancel_unsubmitted(stage_name, scope):
-            return False
+            return
         executor_core.add_sent_submodules(
             worker_info, self._get_stage(stage_name), scope.pickle_trials
         )
@@ -3225,7 +3241,7 @@ class Engine:
                 explanation=decision.explanation,
             )
         )
-        return True
+        self._notify_progress()
 
     async def _meet_pool_refusal(
         self, stage_name: str, decision: skip.Decision, scope: _RunScope
@@ -3261,17 +3277,46 @@ class Engine:
         if scope.on_error == OnError.FAIL:
             await self._apply_fail_fast(scope.results, scope.run_id)
 
+    def _notify_progress(self) -> None:
+        """Wake the main loop's wait (``_wait_for_progress``): set ``_settled``, and resolve the
+        wake-up of the thread wait in progress (``_wake``). Called on the event loop only; a
+        second call before the next wait changes nothing."""
+        self._settled.set()
+        wake = self._wake
+        if wake is not None and not wake.done():
+            wake.set_result(None)
+
     async def _wait_for_progress(self) -> set[concurrent.futures.Future[StageResult]]:
-        """One pass's wait, at most 0.1 s: with stages running, for a worker's result (a settle
-        that ends meanwhile finishes and starts stages in its own task); with only settles in
-        flight, for a settle to end (``_settled``). Returns the futures done."""
+        """One pass's wait, at most 0.1 s. A stage's future is collected only once the stage has
+        stopped settling (``_settling``), so its start is announced before its result is taken.
+        With such futures, a worker thread waits on them and on this wait's own wake-up
+        (``_wake``), which a settle task resolves once it has announced a stage it dispatched and
+        once it ends (``_notify_progress``); the pass then reads the current futures, so a stage
+        dispatched meanwhile is collected now or waited on by the next pass. With none, it waits
+        on the event loop for that notification (``_settled``). Returns the collectible futures
+        done: none after a wake-up with no result ready."""
         if self._futures:
-            # Snapshot futures keys before passing to thread to avoid "dictionary changed size
-            # during iteration": the event loop can change _futures while the thread waits.
-            snapshot = list(self._futures)
-            return await anyio.to_thread.run_sync(
-                lambda: self._wait_for_futures_snapshot(snapshot, timeout=0.1)
-            )
+            wake = concurrent.futures.Future[None]()
+            self._wake = wake
+            try:
+                collectible = [
+                    future
+                    for future, pending in self._futures.items()
+                    if pending.stage_name not in self._settling
+                ]
+                if collectible:
+                    # The thread waits on a copy: the event loop changes _futures meanwhile
+                    await anyio.to_thread.run_sync(
+                        lambda: self._wait_for_futures_snapshot([*collectible, wake], timeout=0.1)
+                    )
+                    return {
+                        future
+                        for future, pending in self._futures.items()
+                        if future.done() and pending.stage_name not in self._settling
+                    }
+            finally:
+                if self._wake is wake:
+                    self._wake = None
         settled = self._settled
         with anyio.move_on_after(0.1):
             await settled.wait()

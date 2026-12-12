@@ -708,6 +708,21 @@ result that would start a worker after scheduling stops releases its locks.
 The worker pool starts only when a decision needs execution, under a pool-start
 lock so concurrent settles start one pool.
 
+The run's main loop collects worker results, and each pass waits at most
+0.1 s. A stage's result is collected only once its settle task has ended, so
+its start is announced first, even when its worker has already returned. With
+such a result in flight, a coordinator thread waits on those futures and on a
+wake-up of that wait's own. A settle task resolves it on the event loop once
+it has announced a stage it dispatched and once it ends. The pass then reads
+the current futures, so a stage dispatched during the wait is collected
+without waiting for an older stage or for the timeout. With none in flight,
+the pass waits on the event loop for a settle task's notification.
+
+Once the pool takes a stage, the run records the call, the artifact locks it
+holds and its decision before it announces the stage. A cancellation or an
+error during that announcement leaves the locks with the call: an error ends
+the run, and the run's cleanup stops the workers before it lets the locks go.
+
 ## Decision observations
 
 ### Dependency Hash Lookup
