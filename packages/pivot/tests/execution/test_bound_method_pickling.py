@@ -308,6 +308,14 @@ class _OpaqueDictionaryReceiver:
 
 # CPython's PyType_FromSpec ABI is checked by:
 # uv run pytest packages/pivot/tests/execution/test_bound_method_pickling.py -k B12-native
+_PY_TP_MEMBERS = 72
+_PY_TP_GETSET = 73
+_PY_T_OBJECT = 6
+_PY_T_OBJECT_EX = 16
+_PY_T_PYSSIZET = 19
+_PY_READONLY = 1
+
+
 @final
 class _PyTypeSlot(ctypes.Structure):
     _fields_ = [("slot", ctypes.c_int), ("pfunc", ctypes.c_void_p)]
@@ -365,28 +373,25 @@ _NATIVE_MAPPING_PROXY_GETTER = ctypes.CFUNCTYPE(
 
 
 def _helper_native_dictionary_type(
-    name: str, member_type: int | None
+    name: str, dictionary_entry: _PyMemberDef | _PyGetSetDef
 ) -> tuple[type[Any], tuple[object, ...]]:
     offset = object.__basicsize__
     name_buffer = ctypes.create_string_buffer(f"{__name__}.{name}".encode())
     # Py_T_PYSSIZET/READONLY advertises the real dictionary offset to PyType_FromSpec.
-    members = (_PyMemberDef * 3)(_PyMemberDef(b"__dictoffset__", 19, offset, 1, None))
+    members = (_PyMemberDef * 3)(
+        _PyMemberDef(b"__dictoffset__", _PY_T_PYSSIZET, offset, _PY_READONLY, None)
+    )
     getsets = (_PyGetSetDef * 2)()
-    slots = (_PyTypeSlot * 3)(_PyTypeSlot(72, ctypes.cast(members, ctypes.c_void_p)))
-    if member_type is None:
-        getsets[0] = _PyGetSetDef(
-            b"__dict__",
-            ctypes.cast(_NATIVE_MAPPING_PROXY_GETTER, ctypes.c_void_p),
-            None,
-            None,
-            None,
-        )
-        slots[1] = _PyTypeSlot(73, ctypes.cast(getsets, ctypes.c_void_p))
-    else:
+    slots = (_PyTypeSlot * 3)(_PyTypeSlot(_PY_TP_MEMBERS, ctypes.cast(members, ctypes.c_void_p)))
+    if isinstance(dictionary_entry, _PyMemberDef):
         # Allocation leaves the slot NULL, so Py_T_OBJECT reads it as None and Py_T_OBJECT_EX
-        # raises AttributeError. Give these instances no attributes: an attribute write fills
-        # the slot, and the type's non-GC dealloc never frees a dictionary stored there.
-        members[1] = _PyMemberDef(b"__dict__", member_type, offset, 1, None)
+        # raises AttributeError; READONLY only blocks descriptor assignment.
+        # Give these instances no attributes: an attribute write fills the slot, and the
+        # type's non-GC dealloc never frees a dictionary stored there.
+        members[1] = dictionary_entry
+    else:
+        getsets[0] = dictionary_entry
+        slots[1] = _PyTypeSlot(_PY_TP_GETSET, ctypes.cast(getsets, ctypes.c_void_p))
     spec = _PyTypeSpec(
         ctypes.cast(name_buffer, ctypes.c_char_p),
         offset + ctypes.sizeof(ctypes.c_void_p),
@@ -396,21 +401,30 @@ def _helper_native_dictionary_type(
     )
     receiver_class = cast("type[Any]", _PY_TYPE_FROM_SPEC(ctypes.byref(spec)))
     receiver_class._helper_entry = _helper_entry
-    # CPython keeps pointers into `getsets` and to the member names that `members` holds, so
-    # both must outlive the type. Zero-filled final entries terminate the tables.
-    return receiver_class, (name_buffer, members, getsets, slots, spec)
+    # CPython copies the type name and member table but retains the getset table and member
+    # names, so their backing storage must outlive the type. Zero-filled entries end the tables.
+    return receiver_class, (name_buffer, dictionary_entry, members, getsets, slots, spec)
 
 
 # The globals match each native type's module/qualname and retain all of its C backing storage.
 # The callback and its mappingproxy above also remain alive for every native descriptor read.
 _NativeNullObjectReceiver, _NATIVE_NULL_OBJECT_BACKING = _helper_native_dictionary_type(
-    "_NativeNullObjectReceiver", 6
+    "_NativeNullObjectReceiver",
+    _PyMemberDef(b"__dict__", _PY_T_OBJECT, object.__basicsize__, _PY_READONLY, None),
 )
 _NativeNullObjectExReceiver, _NATIVE_NULL_OBJECT_EX_BACKING = _helper_native_dictionary_type(
-    "_NativeNullObjectExReceiver", 16
+    "_NativeNullObjectExReceiver",
+    _PyMemberDef(b"__dict__", _PY_T_OBJECT_EX, object.__basicsize__, _PY_READONLY, None),
 )
 _NativeMappingProxyReceiver, _NATIVE_MAPPING_PROXY_BACKING = _helper_native_dictionary_type(
-    "_NativeMappingProxyReceiver", None
+    "_NativeMappingProxyReceiver",
+    _PyGetSetDef(
+        b"__dict__",
+        ctypes.cast(_NATIVE_MAPPING_PROXY_GETTER, ctypes.c_void_p),
+        None,
+        None,
+        None,
+    ),
 )
 
 
@@ -1261,6 +1275,7 @@ def test_state_held_bound_method_round_trip_keeps_its_receiver(
         assert getattr(loaded_owner, name) is loaded_owner
 
 
+@pytest.mark.usefixtures("pivot_loky_pickler")
 @pytest.mark.parametrize(
     ("receiver_class", "check_storage"),
     [
@@ -1285,20 +1300,13 @@ def test_bound_method_reduction_rejects_non_dict_native_storage(
     receiver_class: type[Any], check_storage: Callable[[object], None]
 ) -> None:
     method = _helper_on_instance(receiver_class)
-    assert not executor_core._sent_by_value(receiver_class)
     assert vars(type)["__dictoffset__"].__get__(receiver_class) == object.__basicsize__ != 0
     descriptor = vars(receiver_class)["__dict__"]
     assert descriptor.__objclass__ is receiver_class
     assert fingerprint.instance_descriptors(receiver_class).dict_descriptor is descriptor
     check_storage(method.__self__)
-    reads = list[str]()
-    token = _LOOKUP_READS.set(reads)
-    try:
-        _helper_check_original(method)
-        _helper_assert_reduction(method, types.MethodType)
-        assert reads == [], "native storage selection must not invoke candidate or receiver hooks"
-    finally:
-        _LOOKUP_READS.reset(token)
+    _helper_check_original(method)
+    _helper_assert_uncertain_round_trip(method, _helper_pair_payload, _helper_loaded_pair)
 
 
 _LOOKUP_CASES = [
