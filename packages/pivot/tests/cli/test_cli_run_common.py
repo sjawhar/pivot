@@ -21,7 +21,6 @@ import pytest
 
 if TYPE_CHECKING:
     import contextlib
-    import types
     from collections.abc import Callable
 
     from pytest_mock import MockerFixture
@@ -140,33 +139,6 @@ class _ReentrantConsoleHandler(logging.StreamHandler[cases.RecordingStream]):
         if record.name == "row.outer":
             logging.getLogger("row.side").warning("inner")
         super().emit(record)
-
-
-@final
-class _NoArgumentLock:
-    """A handler lock offering only what logging uses: acquire and release with no argument."""
-
-    _lock: threading.RLock
-
-    def __init__(self, lock: threading.RLock) -> None:
-        self._lock = lock
-
-    def acquire(self) -> bool:
-        return self._lock.acquire()
-
-    def release(self) -> None:
-        self._lock.release()
-
-    def __enter__(self) -> bool:
-        return self._lock.__enter__()
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: types.TracebackType | None,
-    ) -> None:
-        self._lock.__exit__(exc_type, exc_value, traceback)
 
 
 # =============================================================================
@@ -413,7 +385,7 @@ def test_defer_console_logging_takes_over_a_handler_lock_whose_acquire_takes_no_
     handlers = [logging.StreamHandler(stream) for stream in streams]
     for handler in handlers:
         handler.addFilter(logging.Filter())
-    monkeypatch.setattr(handlers[position], "lock", _NoArgumentLock(threading.RLock()))
+    monkeypatch.setattr(handlers[position], "lock", cases.ContextManagerOnlyLock(threading.RLock()))
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", handlers)
     monkeypatch.setattr(root, "level", logging.WARNING)

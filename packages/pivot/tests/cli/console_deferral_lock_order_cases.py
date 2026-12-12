@@ -9,14 +9,14 @@ import os
 import sys
 import threading
 import unittest.mock
-from typing import TYPE_CHECKING, TypedDict, final, override
+from typing import TYPE_CHECKING, Protocol, TypedDict, final, override
 
 from pivot import cli
 from pivot.cli import _run_common
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 
 DEADLINE = 30
@@ -145,9 +145,27 @@ class _ObservedLock:
         return getattr(self._lock, name)
 
 
+class _Lock(Protocol):
+    def acquire(self) -> bool: ...
+
+    def release(self) -> None: ...
+
+    def __enter__(self) -> object: ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: types.TracebackType | None,
+        /,
+    ) -> object: ...
+
+
 @final
-class _ContextManagerOnlyLock:
-    def __init__(self, lock: _ObservedLock) -> None:
+class ContextManagerOnlyLock:
+    """A handler lock offering only a with statement and a no-argument acquire and release."""
+
+    def __init__(self, lock: _Lock) -> None:
         self._lock = lock
 
     def acquire(self) -> bool:
@@ -156,7 +174,7 @@ class _ContextManagerOnlyLock:
     def release(self) -> None:
         self._lock.release()
 
-    def __enter__(self) -> _ContextManagerOnlyLock:
+    def __enter__(self) -> ContextManagerOnlyLock:
         self._lock.__enter__()
         return self
 
@@ -214,6 +232,47 @@ def _helper_finish(verdict: Verdict, output_fd: int) -> None:
     os._exit(0)
 
 
+def _helper_observe_handler_locks(
+    handlers: Mapping[str, logging.Handler],
+    verdict: Verdict,
+    watched: str,
+    engaged: threading.Event,
+    injector: _InterruptAtPoint | None = None,
+) -> dict[str, threading.Lock | threading.RLock]:
+    # Annotated, not constructed with dict[...](): threading.RLock is a function at run time.
+    locks: dict[str, threading.Lock | threading.RLock] = {}
+    for label, handler in handlers.items():
+        handler.setFormatter(logging.Formatter("%(name)s:%(message)s"))
+        handler.addFilter(logging.Filter())
+        lock = handler.lock
+        assert lock is not None, f"{label} has no handler lock"
+        locks[label] = lock
+        observed = _ObservedLock(lock, label, watched, engaged, verdict["trace"], injector)
+        # Handler.lock's stub does not include lock-compatible proxies.
+        handler.lock = (  # pyright: ignore[reportAttributeAccessIssue] - same context-manager API
+            ContextManagerOnlyLock(observed) if verdict["lock"] == "cm-only" else observed
+        )
+    return locks
+
+
+def _helper_observe_hold_locks(
+    streams: Mapping[str, RecordingStream],
+    verdict: Verdict,
+    watched: str,
+    engaged: threading.Event,
+    injector: _InterruptAtPoint | None = None,
+) -> dict[str, threading.RLock]:
+    locks = dict[str, threading.RLock]()
+    for label, stream in streams.items():
+        hold = stream.hold
+        assert isinstance(hold, _run_common._HoldWhileTuiRuns)
+        locks[f"{label}.hold"] = hold.filter_lock
+        hold._lock = _ObservedLock(  # pyright: ignore[reportAttributeAccessIssue] - same lock API
+            hold.filter_lock, f"{label}.hold", watched, engaged, verdict["trace"], injector
+        )
+    return locks
+
+
 def _helper_case(verdict: Verdict, output_fd: int) -> None:
     stderr = RecordingStream()
     stdout = RecordingStream()
@@ -227,16 +286,7 @@ def _helper_case(verdict: Verdict, output_fd: int) -> None:
     handler_a = logging.StreamHandler(stderr)
     handler_b = _ReentrantHandler(stdout, inside, engaged, verdict["errors"])
     handlers = {"A": handler_a, "B": handler_b}
-    for label, handler in handlers.items():
-        handler.setFormatter(logging.Formatter("%(name)s:%(message)s"))
-        handler.addFilter(logging.Filter())
-        lock = handler.lock
-        assert lock is not None, f"{label} has no handler lock"
-        # Handler.lock's stub does not include lock-compatible proxies.
-        observed = _ObservedLock(lock, label, watched, engaged, verdict["trace"])
-        handler.lock = (  # pyright: ignore[reportAttributeAccessIssue] - same context-manager API
-            _ContextManagerOnlyLock(observed) if verdict["lock"] == "cm-only" else observed
-        )
+    _helper_observe_handler_locks(handlers, verdict, watched, engaged)
     root = logging.getLogger()
     root.handlers = [handler_b, handler_a] if verdict["case"] == "row2" else [handler_a, handler_b]
     root.setLevel(logging.WARNING)
@@ -254,12 +304,7 @@ def _helper_case(verdict: Verdict, output_fd: int) -> None:
     console = manager.__enter__()
     stderr.watch_deferral(handler_a, list(before_filters["A"]))
     stdout.watch_deferral(handler_b, list(before_filters["B"]))
-    for label, stream in (("A", stderr), ("B", stdout)):
-        hold = stream.hold
-        assert isinstance(hold, _run_common._HoldWhileTuiRuns)
-        hold._lock = _ObservedLock(  # pyright: ignore[reportAttributeAccessIssue] - same lock API
-            hold.filter_lock, f"{label}.hold", watched, engaged, verdict["trace"]
-        )
+    _helper_observe_hold_locks({"A": stderr, "B": stdout}, verdict, watched, engaged)
     logging_thread = threading.Thread(
         name="logging",
         target=_helper_call,
@@ -340,18 +385,7 @@ def _helper_interrupt_case(verdict: Verdict) -> None:
         injector = _InterruptAtPoint(target)
         watched = threading.current_thread().name
         engaged = threading.Event()
-        # Annotated, not constructed with dict[...](): threading.RLock is a function at run time.
-        locks: dict[str, threading.Lock | threading.RLock] = {}
-        for label, handler in handlers.items():
-            handler.setFormatter(logging.Formatter("%(name)s:%(message)s"))
-            handler.addFilter(logging.Filter())
-            lock = handler.lock
-            assert lock is not None, f"{label} has no handler lock"
-            locks[label] = lock
-            observed = _ObservedLock(lock, label, watched, engaged, verdict["trace"], injector)
-            handler.lock = (  # pyright: ignore[reportAttributeAccessIssue] - same context-manager API
-                _ContextManagerOnlyLock(observed) if verdict["lock"] == "cm-only" else observed
-            )
+        locks = _helper_observe_handler_locks(handlers, verdict, watched, engaged, injector)
         root = logging.getLogger()
         root.handlers = list(handlers.values())
         root.setLevel(logging.WARNING)
@@ -361,13 +395,10 @@ def _helper_interrupt_case(verdict: Verdict) -> None:
         console = manager.__enter__()
         stderr.watch_deferral(handlers["A"], list(before_filters["A"]))
         stdout.watch_deferral(handlers["B"], list(before_filters["B"]))
-        for label, stream in (("A", stderr), ("B", stdout)):
-            hold = stream.hold
-            assert isinstance(hold, _run_common._HoldWhileTuiRuns)
-            locks[f"{label}.hold"] = hold.filter_lock
-            hold._lock = _ObservedLock(  # pyright: ignore[reportAttributeAccessIssue] - same lock API
-                hold.filter_lock, f"{label}.hold", watched, engaged, verdict["trace"], injector
-            )
+        holds = _helper_observe_hold_locks(
+            {"A": stderr, "B": stdout}, verdict, watched, engaged, injector
+        )
+        locks.update(holds)
         result = InterruptResult(
             point=target,
             interrupted=False,

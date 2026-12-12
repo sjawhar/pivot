@@ -105,10 +105,9 @@ def test_two_threads_logging_into_each_others_handlers_both_return(mode: str) ->
 @pytest.mark.parametrize(
     "mode", [pytest.param("plain", id="plain"), pytest.param("hooks", id="hooks")]
 )
-@pytest.mark.parametrize("lock", [pytest.param("rlock", id="rlock")])
-def test_an_interrupt_during_takeover_releases_every_lock(mode: str, lock: str) -> None:
+def test_an_interrupt_during_takeover_releases_every_lock(mode: str) -> None:
     """Rows 7 and 9: every takeover interruption releases locks and restores both handlers."""
-    verdict = _helper_run_case("row9", mode, lock)
+    verdict = _helper_run_case("row9", mode, "rlock")
     assert verdict["errors"] == [], verdict
     assert verdict["points"] >= 1, verdict
     assert [result["point"] for result in verdict["interrupts"]] == list(
