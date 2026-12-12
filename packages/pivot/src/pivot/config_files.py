@@ -502,13 +502,16 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
 @contextlib.contextmanager
 def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
     """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; None
-    if absent. An OSError checking for, opening or reading it in the block is a ConfigError
-    naming ``path``."""
+    only if opening it raises FileNotFoundError or NotADirectoryError. Any other OSError from
+    opening it, or any OSError in the block, is a ConfigError naming ``path``.
+    UnicodeDecodeError passes through."""
     try:
-        if not path.exists():
+        try:
+            f = path.open(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
             yield None
             return
-        with path.open(encoding="utf-8") as f:
+        with f:
             yield f
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied reading {path}") from None

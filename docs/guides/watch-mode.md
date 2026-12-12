@@ -157,8 +157,10 @@ If a stage reads an input file that does not exist yet, for example because you 
 
 If a reload's config read refuses a file, watch mode reports the file and refusal, logs `Pipeline invalid - waiting for fix`, keeps the last good config, runs nothing and keeps watching until an edit fixes the file.
 
-Missing optional config files keep their normal defaults, but a lookup that raises a permission
-or I/O error rejects the reload instead of indicating absence.
+Optional config files keep their normal defaults when opening them reports a missing file or
+a missing or non-directory parent. Other open failures, including permission denial, I/O errors
+and a symbolic-link loop, reject the reload instead of indicating absence. A read failure after
+a successful open also rejects the reload.
 
 ## Tips
 
