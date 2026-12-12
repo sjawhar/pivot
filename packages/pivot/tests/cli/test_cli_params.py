@@ -996,11 +996,14 @@ with Pipeline("p") as pipeline:
 
 
 def _helper_project_files(root: pathlib.Path) -> dict[str, bytes]:
+    """Every project file but runtime state and coverage's data files (`.coverage*`), which a run
+    under `--cov` writes into the project from each pivot process."""
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in root.rglob("*")
         if path.is_file()
         and not {".git", "__pycache__", "cache", "state.lmdb"} & set(path.relative_to(root).parts)
+        and not (path.name == ".coverage" or path.name.startswith(".coverage."))
     }
 
 
