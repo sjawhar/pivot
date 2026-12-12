@@ -3146,6 +3146,696 @@ def test_a_function_reduce_of_another_form_is_refused_with_the_supported_cloudpi
     assert f"cloudpickle {cloudpickle.__version__}" in str(raised.value), raised.value
 
 
+# Class bodies in code sent by value. cloudpickle sends with a function only the globals that its
+# code reads through `LOAD_GLOBAL`, `STORE_GLOBAL` or `DELETE_GLOBAL`, in its own code and in each
+# code object nested in it (its private `_extract_code_globals`). A class body nested in a stage
+# reads a global through `LOAD_NAME`, and an annotation scope inside the class (the value of a
+# `type` alias, the `<generic parameters of m>` scope of a generic method, a `TypeVar` bound)
+# through `LOAD_FROM_DICT_OR_GLOBALS`, so neither read reaches what cloudpickle sends. The rows W1
+# to W10c below decide what the coordinator sends for such reads, judged by what a fresh
+# interpreter, which holds none of the stage's code, makes of the stage.
+
+# Loads the pickle at `sys.argv[1]` as `obj` and prints the outcome of the expression `sys.argv[2]`
+# of it, each part on a line of its own: `ok` and the value's `repr`, or the name of the type and
+# the message of the exception that the load or the expression raised.
+_LOAD_AND_EVALUATE = """\
+import pathlib
+import pickle
+import sys
+
+try:
+    obj = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())
+    result = eval(sys.argv[2])
+except Exception as error:
+    print(type(error).__name__, str(error), sep="\\n")
+else:
+    print("ok", repr(result), sep="\\n")
+"""
+
+
+def _helper_loaded_in_a_fresh_interpreter(
+    tmp_path: pathlib.Path, obj: object, expression: str
+) -> tuple[tuple[str, str], str]:
+    """``obj`` pickled with ``executor_core.Pickler``, as the coordinator pickles a stage's call,
+    and loaded as ``obj`` in a fresh interpreter (``_LOAD_AND_EVALUATE``), as a worker that holds
+    none of its code loads it: the outcome of ``expression`` there, ``("ok", repr(value))`` or the
+    exception's type name and message, beside the interpreter's error output."""
+    buffer = io.BytesIO()
+    executor_core.Pickler(buffer).dump(obj)
+    payload = tmp_path / "sent.pickle"
+    payload.write_bytes(buffer.getvalue())
+    ran = subprocess.run(
+        [sys.executable, "-c", _LOAD_AND_EVALUATE, str(payload), expression],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    kind, _, text = ran.stdout.removesuffix("\n").partition("\n")
+    return (kind, text), ran.stderr
+
+
+def _helper_stage_sent_alone(_monkeypatch: pytest.MonkeyPatch, source: str, name: str) -> object:
+    """``stage`` of module ``name`` run from ``source``, which ``sys.modules`` does not hold, so
+    the stage goes by value without its module (``_helper_run_time_module``). ``source`` is
+    compiled without this file's ``from __future__ import annotations``, which ``exec`` of a
+    string inherits, so its annotations are evaluated, as in a stage's module without it."""
+    module = types.ModuleType(name)
+    code = compile(source, name, "exec", dont_inherit=True)
+    exec(code, vars(module))  # noqa: S102 - a module made in the test
+    return module.stage
+
+
+def _helper_call_of_held_copies(monkeypatch: pytest.MonkeyPatch, source: str, name: str) -> object:
+    """``call`` of a copy of module ``name`` run from ``source`` (``_helper_held_copies``), which
+    goes by value with the class ``Holder`` it reads and that class's methods."""
+    return _helper_held_copies(monkeypatch, source, name)["call"]
+
+
+# The module global a class body below reads: a value cloudpickle pickles, or a lock, which it
+# cannot, so a stage whose class binds the name before its read loads only where the lock is not
+# sent.
+_SCALAR_LIMIT = "LIMIT = 4\n\n\n"
+_LOCKED_LIMIT = "import threading\n\nLIMIT = threading.Lock()\n\n\n"
+
+# The decision table: what sends a stage, its module's source, the expression of the loaded stage
+# `obj` that a fresh interpreter evaluates, and the outcome there
+# (`_helper_loaded_in_a_fresh_interpreter`).
+_CLASS_BODY_READS = [
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        size = LIMIT
+
+    return Cap.size
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w1-class-attribute",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+
+        def m[T](self, x: LIMIT):
+            pass
+
+    return Cap.A.__value__, Cap.m.__annotations__["x"]
+""",
+        "obj()",
+        ("ok", "(4, 4)"),
+        id="w2-alias-and-generic-method",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        size = LIMIT
+
+    return Cap.size
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4-binding-before-the-read",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        type A = LIMIT
+
+        def m[T](self, x: LIMIT):
+            pass
+
+    return Cap.A.__value__, Cap.m.__annotations__["x"]
+""",
+        "obj()",
+        ("ok", "(3, 3)"),
+        id="w4b-binding-before-the-annotation-scopes",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage(flag):
+    class Cap:
+        if flag:
+            LIMIT = 3
+        else:
+            LIMIT = 5
+        size = LIMIT
+
+    return Cap.size
+""",
+        "(obj(True), obj(False))",
+        ("ok", "(3, 5)"),
+        id="w4c-binding-on-both-branches",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            size = LIMIT
+
+    return Cap.size
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4d-binding-before-the-protected-block",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4e-binding-after-a-lazy-alias",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage(flag):
+    class Cap:
+        if flag:
+            LIMIT = 3
+        size = LIMIT
+
+    return Cap.size
+""",
+        "(obj(True), obj(False))",
+        ("ok", "(3, 4)"),
+        id="w5-binding-on-one-branch",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        del LIMIT
+        size = LIMIT
+
+    return Cap.size
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w5b-binding-deleted",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        def m[T](self, x: LIMIT):
+            pass
+
+        LIMIT = 3
+
+    return Cap.m.__annotations__["x"]
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w5d-binding-after-a-generic-method",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        early = A.__value__
+        LIMIT = 3
+
+    return Cap.early
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w5e-alias-evaluated-before-the-binding",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        del LIMIT
+        type A = LIMIT
+        early = A.__value__
+        LIMIT = 5
+
+    return Cap.early
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w5f-alias",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        del LIMIT
+
+        def m[T](self, x: LIMIT):
+            pass
+
+        early = m.__annotations__["x"]
+        LIMIT = 5
+
+    return Cap.early
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w5f-generic-method",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        try:
+            1 / 0
+            LIMIT = 3
+        except ZeroDivisionError:
+            size = LIMIT
+
+    return Cap.size
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w5g-binding-inside-the-protected-block",
+    ),
+    pytest.param(
+        _helper_call_of_held_copies,
+        _SCALAR_LIMIT
+        + """\
+class Holder:
+    def use(self):
+        class Cap:
+            size = LIMIT
+
+        return Cap.size
+
+
+def call():
+    return Holder().use()
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w7b-method-of-a-class-sent-by-value",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        """\
+def stage():
+    class Cap:
+        size = MISSING
+
+    return Cap.size
+""",
+        "obj()",
+        ("NameError", "name 'MISSING' is not defined"),
+        id="w9-name-the-module-does-not-hold",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        type A = LIMIT
+
+    del Cap.LIMIT
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("NameError", "name 'LIMIT' is not defined"),
+        id="w10-binding-deleted-after-the-class",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        LIMIT = 3
+        type A = LIMIT
+
+    Cap.LIMIT = 9
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "9"),
+        id="w10b-binding-replaced-after-the-class",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+
+    Cap.LIMIT = 3
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w10c-binding-set-after-the-class",
+    ),
+]
+
+
+@pytest.mark.parametrize(("sent", "source", "expression", "expected"), _CLASS_BODY_READS)
+def test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    sent: Callable[[pytest.MonkeyPatch, str, str], object],
+    source: str,
+    expression: str,
+    expected: tuple[str, str],
+) -> None:
+    """A class body in code the coordinator sends by value, and each annotation scope in that
+    class, read in a fresh interpreter what they read where the stage was defined. A binding of
+    the class is honoured only where it definitely binds the name at the read, by definite
+    assignment over the control flow of the class body; an exception handler is entered with what
+    is bound at every instruction of its protected block that can raise. An annotation is read
+    where it is evaluated: a generic method's annotations as the method is defined, a lazy alias's
+    value at each later instruction of the class body that can run code and as the class
+    completes, against the class dictionary the class statement leaves, which code after the class
+    statement can still change (a ``del``, a new value). Everywhere else the module's value is
+    sent, so a binding on one branch only, a deleted binding, and a binding inside the protected
+    block or after the read leave the read the module's value, also in a method of a class sent
+    by value; where the class binds the name at the read, a lock the module holds is not sent and
+    the stage loads. A name the module's globals do not hold sends nothing: its read raises
+    ``NameError`` as it does where the stage was defined, and so does an alias whose class binding
+    code after the class statement deleted, with no value put in its place."""
+    found, stderr = _helper_loaded_in_a_fresh_interpreter(
+        tmp_path, sent(monkeypatch, source, "wp_class_body"), expression
+    )
+
+    assert found == expected, stderr
+
+
+def _helper_reduced_globals(reduced: tuple[object, ...]) -> list[tuple[str, object]]:
+    """The globals, in order, that a function's reduce (``_FunctionReduce``) sends with it: the
+    ``__globals__`` entry of the second half of its state."""
+    _, slot_state = cast("tuple[object, dict[str, dict[str, object]]]", reduced[2])
+    return list(slot_state["__globals__"].items())
+
+
+@pytest.mark.parametrize(
+    ("source", "globals_sent", "expected"),
+    [
+        pytest.param(
+            _SCALAR_LIMIT
+            + """\
+def stage():
+    def inner():
+        return LIMIT
+
+    return inner()
+""",
+            [("LIMIT", 4)],
+            "4",
+            id="w3-nested-function",
+        ),
+        pytest.param(
+            _SCALAR_LIMIT
+            + """\
+def stage():
+    class Cap:
+        x = 1
+
+    return Cap.x
+""",
+            [],
+            "1",
+            id="w3b-class-body-reading-only-its-prologue",
+        ),
+        pytest.param(
+            """\
+def stage():
+    class Cap:
+        size = len("abc")
+
+    return Cap.size
+""",
+            [],
+            "3",
+            id="w5c-builtin",
+        ),
+    ],
+)
+def test_the_pickler_sends_cloudpickles_globals_where_no_class_body_reads_another(
+    tmp_path: pathlib.Path, source: str, globals_sent: list[tuple[str, object]], expected: str
+) -> None:
+    """Where no class body of a function sent by value reads a global beyond those cloudpickle
+    sends (a nested function's read, a class body that reads only the ``__name__`` of its
+    prologue, a builtin the module's globals do not hold), the coordinator's pickler sends exactly
+    cloudpickle's globals, as an ordered list of names and values: unchanged names, values and
+    order mean unchanged pickle bytes. It adds no duplicate of the module's metadata
+    (``__name__`` is already in cloudpickle's ``base_globals``) and no builtin, and the function
+    loads and runs in a fresh interpreter."""
+    stage = _helper_run_time_module(source, "wp_cloudpickles_globals").stage
+
+    found = (
+        _helper_reduced_globals(
+            executor_core.Pickler(io.BytesIO())._dynamic_function_reduce(stage)
+        ),
+        _helper_reduced_globals(cloudpickle.Pickler(io.BytesIO())._dynamic_function_reduce(stage)),
+    )
+    loaded, stderr = _helper_loaded_in_a_fresh_interpreter(tmp_path, stage, "obj()")
+
+    assert found == (globals_sent, globals_sent), (
+        "Pivot's globals should be cloudpickle's, in order (Pivot, cloudpickle)"
+    )
+    assert loaded == ("ok", expected), stderr
+
+
+# A module whose stage reads a lock the module holds, which cloudpickle cannot pickle, from a class
+# body nested in it, and one whose stage reads it from a nested function.
+_LOCK_READ_BY_A_CLASS_BODY = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+def stage():
+    class Cap:
+        held = LOCK
+
+    return Cap.held.locked()
+"""
+_LOCK_READ_BY_A_NESTED_FUNCTION = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+def stage():
+    def inner():
+        return LOCK.locked()
+
+    return inner()
+"""
+
+
+def test_a_class_body_reading_a_lock_is_refused_as_a_nested_function_reading_it_is() -> None:
+    """A class body in a stage that reads a lock its module holds, with no binding of its own, is
+    refused as a nested function of the stage that reads it is: with
+    ``exceptions.UnsendableValueError`` naming the global, before anything reaches the worker,
+    rather than sent without the lock to raise ``NameError`` there."""
+    class_stage = _helper_run_time_module(_LOCK_READ_BY_A_CLASS_BODY, "wp_lock_class_body").stage
+    def_stage = _helper_run_time_module(_LOCK_READ_BY_A_NESTED_FUNCTION, "wp_lock_nested").stage
+    refused = (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"),
+    )
+
+    found = (_helper_dump_error(class_stage), _helper_dump_error(def_stage))
+
+    assert found == (refused, refused), "both should be refused alike (class body, nested function)"
+
+
+def _helper_module_sent_whole(_monkeypatch: pytest.MonkeyPatch, source: str, name: str) -> object:
+    """Module ``name`` run from ``source``, which ``sys.modules`` does not hold, so it goes by
+    value with each of its attributes (``_helper_run_time_module``)."""
+    return _helper_run_time_module(source, name)
+
+
+# A module whose function reads the lock the module holds above it, from a class body nested in
+# it or from a nested function, and a module whose class's method reads it in either way.
+_MODULE_WHOSE_CLASS_BODY_READS_A_LOCK = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+def compute():
+    class Cap:
+        held = LOCK
+
+    return Cap.held
+"""
+_MODULE_WHOSE_NESTED_FUNCTION_READS_A_LOCK = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+def compute():
+    def inner():
+        return LOCK
+
+    return inner()
+"""
+_METHOD_WHOSE_CLASS_BODY_READS_A_LOCK = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+class Holder:
+    def use(self):
+        class Cap:
+            held = LOCK
+
+        return Cap.held
+
+
+def call():
+    return Holder().use()
+"""
+_METHOD_WHOSE_NESTED_FUNCTION_READS_A_LOCK = """\
+import threading
+
+LOCK = threading.Lock()
+
+
+class Holder:
+    def use(self):
+        def inner():
+            return LOCK
+
+        return inner()
+
+
+def call():
+    return Holder().use()
+"""
+
+
+@pytest.mark.parametrize(
+    ("sent", "class_source", "def_source", "binding"),
+    [
+        pytest.param(
+            _helper_module_sent_whole,
+            _MODULE_WHOSE_CLASS_BODY_READS_A_LOCK,
+            _MODULE_WHOSE_NESTED_FUNCTION_READS_A_LOCK,
+            "'wp_locked.LOCK'",
+            id="w6b-module-sent-whole",
+        ),
+        pytest.param(
+            _helper_call_of_held_copies,
+            _METHOD_WHOSE_CLASS_BODY_READS_A_LOCK,
+            _METHOD_WHOSE_NESTED_FUNCTION_READS_A_LOCK,
+            "'LOCK'",
+            id="w6b-method-of-a-class-sent-by-value",
+        ),
+    ],
+)
+def test_a_class_body_reading_a_lock_is_refused_on_each_route_a_nested_function_is(
+    monkeypatch: pytest.MonkeyPatch,
+    sent: Callable[[pytest.MonkeyPatch, str, str], object],
+    class_source: str,
+    def_source: str,
+    binding: str,
+) -> None:
+    """A class body that reads a lock its module holds is refused, as a nested function that
+    reads it is, on each route by which its code reaches the pickle: in a module sent whole,
+    naming the attribute through the module, and in a method of a class sent by value, naming
+    the global."""
+    refused = (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding=binding, kind="_thread.lock"),
+    )
+
+    class_error = _helper_dump_error(sent(monkeypatch, class_source, "wp_locked"))
+    def_error = _helper_dump_error(sent(monkeypatch, def_source, "wp_locked"))
+
+    assert (class_error, def_error) == (refused, refused), (
+        "both should be refused alike (class body, nested function)"
+    )
+
+
+# A module whose function reads the module's global from a class body nested in it.
+_CLASS_BODY_READING_ITS_MODULE = """\
+LIMIT = 4
+
+
+def compute():
+    class Cap:
+        size = LIMIT
+
+    return Cap.size
+"""
+
+
+def test_a_module_and_its_function_whose_class_body_reads_a_global_share_one_dictionary(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A module made at run time and its function whose class body reads the module's global,
+    sent in one pickle, load in a fresh interpreter on one dictionary: the class body reads the
+    module's value, the function's globals are the module's dictionary, and a value set on the
+    module afterwards is the one the class body reads."""
+    module = _helper_run_time_module(_CLASS_BODY_READING_ITS_MODULE, "wp_class_body_module")
+
+    found, stderr = _helper_loaded_in_a_fresh_interpreter(
+        tmp_path,
+        (module, module.compute),
+        "(lambda m, f: (f(), f.__globals__ is vars(m), (setattr(m, 'LIMIT', 6), f())[1]))(*obj)",
+    )
+
+    assert found == ("ok", "(4, True, 6)"), stderr
+
+
 # A task whose globals hold a module and that module's function, as a stage's task holds a module
 # the stage made at run time; its code names the function first.
 _TASK_HOLDING_A_MODULE = """\
