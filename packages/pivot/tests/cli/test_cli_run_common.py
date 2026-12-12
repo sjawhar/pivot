@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import logging
 import pathlib
+import signal
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ import click
 import click.testing
 import networkx as nx
 import pytest
+import watchfiles
 
 if TYPE_CHECKING:
     import contextlib
@@ -32,8 +34,11 @@ from conftest import isolated_pivot_dir
 from pivot import cli, compose, exceptions
 from pivot.cli import _run_common
 from pivot.engine import engine as engine_mod
+from pivot.engine import sources
+from pivot.engine import types as engine_types
 from pivot.executor import core as executor_core
 from pivot_tui.testing import fake_server, socket_waits
+from tests import watch_source_support
 
 # =============================================================================
 # Module-level stage functions (required for pickling)
@@ -1641,3 +1646,383 @@ def test_run_tui_with_engine_stops_its_poller_without_a_cancelled_wait(
     assert not state.failures, state.failures
     assert state.waits is not None, "the detector was not installed on the poller's own loop"
     state.waits.assert_clean()
+
+
+class _WatchBarrierApp(_FakeApp):
+    def __init__(
+        self, entries: list[threading.Event], *, error: BaseException | None = None
+    ) -> None:
+        super().__init__()
+        self.entries = entries
+        self.error = error
+        self.returning = threading.Event()
+        self.engine_error_posted = threading.Event()
+        self.engine_error: str | None = None
+
+    @override
+    def run(self) -> None:
+        for entered in self.entries:
+            assert entered.wait(5), "the app's engine or watcher never reached its entry barrier"
+        self.ran = True
+        self.return_code = 0
+        self.returning.set()
+        if self.error is not None:
+            raise self.error
+
+    @override
+    def post_message(self, message: object) -> bool:
+        if isinstance(message, pivot_tui.run.TuiShutdown) and message.error is not None:
+            self.engine_error = message.error
+            self.engine_error_posted.set()
+        return super().post_message(message)
+
+
+class _WatchEngine:
+    def __init__(self, root: pathlib.Path, script: watch_source_support.WatchScript) -> None:
+        self.source = watch_source_support.RecordedSource(watch_paths=[root])
+        self.script = script
+        self.send, self.receive = anyio.create_memory_object_stream[engine_types.InputEvent](10)
+        self.worker_entered = threading.Event()
+        self.worker_release = threading.Event()
+        self.worker_returned = threading.Event()
+        self.cancellation_seen = threading.Event()
+        self.ended = threading.Event()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.scope: anyio.CancelScope | None = None
+        self.thread: threading.Thread | None = None
+
+    def _held_worker(self) -> None:
+        self.worker_entered.set()
+        self.worker_release.wait()
+        self.worker_returned.set()
+
+    async def _unrelated_work(self) -> None:
+        await anyio.to_thread.run_sync(self._held_worker)
+
+    async def engine_fn(self, ready: threading.Event) -> None:
+        self.thread = threading.current_thread()
+        self.loop = asyncio.get_running_loop()
+        try:
+            with anyio.CancelScope() as scope:
+                self.scope = scope
+                async with anyio.create_task_group() as group:
+                    group.start_soon(self.source.run, self.send)
+                    group.start_soon(self._unrelated_work)
+                    ready.set()
+                    try:
+                        await anyio.sleep_forever()
+                    finally:
+                        self.cancellation_seen.set()
+        finally:
+            self.ended.set()
+
+    async def startup_fn(self, ready: threading.Event) -> None:
+        self.thread = threading.current_thread()
+        self.loop = asyncio.get_running_loop()
+        try:
+            with anyio.CancelScope() as scope:
+                self.scope = scope
+                ready.set()
+                await anyio.to_thread.run_sync(self._held_worker)
+                await self.source.run(self.send)
+        finally:
+            self.ended.set()
+
+    async def teardown_fn(self, ready: threading.Event) -> None:
+        self.thread = threading.current_thread()
+        self.loop = asyncio.get_running_loop()
+        try:
+            with anyio.CancelScope() as scope:
+                self.scope = scope
+                ready.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    self.cancellation_seen.set()
+                    raise RuntimeError("cancellation teardown failed")
+        finally:
+            self.ended.set()
+
+    def close(self) -> None:
+        self.script.release_all()
+        self.worker_release.set()
+        if not self.ended.is_set() and self.loop is not None and self.scope is not None:
+            self.loop.call_soon_threadsafe(self.scope.cancel)
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+            assert not self.thread.is_alive(), "the test's engine thread did not finish"
+        self.send.close()
+        self.receive.close()
+
+
+def _helper_watch_cleanup_controller(
+    watched: _WatchEngine,
+    returned: threading.Event,
+    result: concurrent.futures.Future[None],
+    interrupt: bool,
+) -> None:
+    try:
+        call = watched.script.wait_for_call()
+        assert watched.cancellation_seen.wait(5), "watch quit never requested engine cancellation"
+        assert call.stop_observed.wait(5), "watch quit did not signal its watcher"
+        assert watched.source.stop_entered.wait(5), "the CLI never entered its watcher cleanup"
+        assert not watched.source.stop_returned.wait(0.1), (
+            "the watcher wait returned before the native-return barrier was released"
+        )
+        assert not returned.is_set(), "the command returned before the native watcher"
+        assert not call.closed.is_set(), "the native-return barrier did not hold"
+        if interrupt:
+            main_thread = threading.main_thread().ident
+            assert main_thread is not None
+            signal.pthread_kill(main_thread, signal.SIGINT)
+            assert not returned.wait(0.1), "a further interrupt skipped the pending watcher wait"
+        call.release.set()
+        assert returned.wait(5), "watch quit joined unrelated shielded work"
+        assert not watched.worker_returned.is_set(), "the unrelated operation was not held"
+    except BaseException as error:
+        result.set_exception(error)
+    else:
+        result.set_result(None)
+    finally:
+        watched.script.release_all()
+        watched.worker_release.set()
+
+
+def _helper_watch_cleanup_case(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    *,
+    app_error: BaseException | None = None,
+    interrupt: bool = False,
+) -> tuple[_WatchEngine, _WatchBarrierApp, BaseException | None]:
+    script = watch_source_support.WatchScript()
+    monkeypatch.setattr(watchfiles, "awatch", script.awatch)
+    watched = _WatchEngine(tmp_path, script)
+    # The app observes watcher entry directly, not a fabricated engine status.
+    app = _WatchBarrierApp([script.entered, watched.worker_entered], error=app_error)
+    returned = threading.Event()
+    result: concurrent.futures.Future[None] = concurrent.futures.Future()
+    controller = threading.Thread(
+        target=_helper_watch_cleanup_controller,
+        args=(watched, returned, result, interrupt),
+        daemon=True,
+    )
+    mocker.patch.object(pivot_tui.rpc_client_impl, "RpcPivotClient", _FakeRpcPivotClient)
+    mocker.patch.object(pivot_tui.event_poller, "EventPoller", _FakeEventPoller)
+    caught: BaseException | None = None
+    controller.start()
+    try:
+        _run_common.run_tui_with_engine(
+            app,
+            watched.engine_fn,
+            tmp_path / "pivot.sock",
+            oneshot=False,
+            watch_source=watched.source,
+        )
+    except BaseException as error:
+        caught = error
+    finally:
+        returned.set()
+        controller.join(timeout=10)
+        watched.close()
+    assert not controller.is_alive(), "the test's watcher controller did not finish"
+    result.result(timeout=1)
+    assert script.calls[0].closed.is_set(), "the command returned with its watcher open"
+    watched.source.stop_and_wait()
+    assert app.ran
+    return watched, app, caught
+
+
+def test_watch_tui_quit_waits_for_its_watcher_not_unrelated_engine_work(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    watched, _, error = _helper_watch_cleanup_case(tmp_path, monkeypatch, mocker)
+    assert error is None, repr(error)
+    assert watched.cancellation_seen.is_set(), "the watch engine was not cancelled"
+
+
+@pytest.mark.parametrize(
+    "error_type", [RuntimeError, KeyboardInterrupt], ids=["error", "interrupt"]
+)
+def test_watch_tui_failure_finishes_watcher_cleanup_before_raising(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    error_type: type[BaseException],
+) -> None:
+    original = error_type("the app failed")
+    watched, _, error = _helper_watch_cleanup_case(
+        tmp_path, monkeypatch, mocker, app_error=original
+    )
+    assert error is original, "watch cleanup replaced or suppressed the app's original exception"
+    assert watched.cancellation_seen.is_set()
+
+
+def test_watch_tui_interrupt_during_cleanup_still_waits_for_watcher(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    original = KeyboardInterrupt("first quit")
+    _, _, error = _helper_watch_cleanup_case(
+        tmp_path, monkeypatch, mocker, app_error=original, interrupt=True
+    )
+    assert error is original, "a further interrupt replaced the original quit"
+
+
+def _helper_startup_quit_controller(
+    app: _WatchBarrierApp,
+    watched: _WatchEngine,
+    returned: threading.Event,
+    result: concurrent.futures.Future[None],
+) -> None:
+    try:
+        assert app.returning.wait(5), "the app did not quit during startup"
+        assert returned.wait(5), "watch quit joined the shielded startup operation"
+        assert not watched.worker_returned.is_set(), "startup was not held through command return"
+    except BaseException as error:
+        result.set_exception(error)
+    else:
+        result.set_result(None)
+    finally:
+        watched.worker_release.set()
+
+
+def test_watch_tui_quit_before_source_start_prevents_late_watcher_start(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    script = watch_source_support.WatchScript()
+    monkeypatch.setattr(watchfiles, "awatch", script.awatch)
+    watched = _WatchEngine(tmp_path, script)
+    app = _WatchBarrierApp([watched.worker_entered])
+    returned = threading.Event()
+    result: concurrent.futures.Future[None] = concurrent.futures.Future()
+    controller = threading.Thread(
+        target=_helper_startup_quit_controller,
+        args=(app, watched, returned, result),
+        daemon=True,
+    )
+    later = watch_source_support.SourceRun(watched.source)
+    mocker.patch.object(pivot_tui.rpc_client_impl, "RpcPivotClient", _FakeRpcPivotClient)
+    mocker.patch.object(pivot_tui.event_poller, "EventPoller", _FakeEventPoller)
+    controller.start()
+    try:
+        _run_common.run_tui_with_engine(
+            app,
+            watched.startup_fn,
+            tmp_path / "pivot.sock",
+            oneshot=False,
+            watch_source=watched.source,
+        )
+        returned.set()
+        controller.join(timeout=10)
+        result.result(timeout=1)
+        assert watched.ended.wait(5), "released startup work did not finish"
+        later.start()
+        assert later.done.wait(5), "quit left source admission open for a delayed run"
+        assert later.error is None, repr(later.error)
+        assert script.calls == [], "the source opened a watcher after startup quit"
+    finally:
+        returned.set()
+        watched.close()
+        later.close(script)
+        controller.join(timeout=10)
+
+
+async def _helper_already_ended_engine(ready: threading.Event) -> str:
+    ready.set()
+    return "already ended"
+
+
+def test_watch_tui_quit_after_source_end_returns_normally(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    script = watch_source_support.WatchScript()
+    monkeypatch.setattr(watchfiles, "awatch", script.awatch)
+    source = sources.FilesystemSource(watch_paths=[tmp_path])
+    run = watch_source_support.SourceRun(source)
+    stop = watch_source_support.StopCall(source)
+    mocker.patch.object(pivot_tui.rpc_client_impl, "RpcPivotClient", _FakeRpcPivotClient)
+    mocker.patch.object(pivot_tui.event_poller, "EventPoller", _FakeEventPoller)
+    try:
+        run.start()
+        call = script.wait_for_call()
+        stop.start()
+        assert call.stop_observed.wait(5)
+        call.release.set()
+        stop.result()
+        assert run.done.wait(5)
+        app = _FakeApp()
+        _run_common.run_tui_with_engine(
+            app,
+            _helper_already_ended_engine,
+            tmp_path / "pivot.sock",
+            oneshot=False,
+            watch_source=source,
+        )
+        source.stop_and_wait()
+        assert app.return_code == 0
+        assert len(script.calls) == 1, "cleanup of an ended source reopened its watcher"
+        assert call.closed.is_set()
+    finally:
+        run.close(script)
+        if stop.thread.ident is not None:
+            stop.result()
+
+
+def _helper_teardown_error_controller(
+    app: _WatchBarrierApp,
+    script: watch_source_support.WatchScript,
+    cancelled: threading.Event,
+    result: concurrent.futures.Future[None],
+) -> None:
+    try:
+        call = script.wait_for_call()
+        assert cancelled.wait(5), "watch quit did not cancel engine_fn"
+        # TuiShutdown is posted after _run_engine_fn has recorded the teardown exception.
+        assert app.engine_error_posted.wait(5), "the engine never recorded its teardown error"
+        assert call.stop_observed.wait(5), "cleanup never reached the independent watcher"
+        assert not call.closed.is_set(), "the watcher completion barrier was not held"
+    except BaseException as error:
+        result.set_exception(error)
+    else:
+        result.set_result(None)
+    finally:
+        script.release_all()
+
+
+def test_watch_tui_quit_ignores_an_error_from_its_own_cancellation_teardown(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    script = watch_source_support.WatchScript()
+    monkeypatch.setattr(watchfiles, "awatch", script.awatch)
+    watched = _WatchEngine(tmp_path, script)
+    run = watch_source_support.SourceRun(watched.source)
+    app = _WatchBarrierApp([run.ready])
+    result: concurrent.futures.Future[None] = concurrent.futures.Future()
+    controller = threading.Thread(
+        target=_helper_teardown_error_controller,
+        args=(app, script, watched.cancellation_seen, result),
+        daemon=True,
+    )
+    mocker.patch.object(pivot_tui.rpc_client_impl, "RpcPivotClient", _FakeRpcPivotClient)
+    mocker.patch.object(pivot_tui.event_poller, "EventPoller", _FakeEventPoller)
+    try:
+        run.start()
+        controller.start()
+        _run_common.run_tui_with_engine(
+            app,
+            watched.teardown_fn,
+            tmp_path / "pivot.sock",
+            oneshot=False,
+            watch_source=watched.source,
+        )
+        assert app.engine_error == "RuntimeError: cancellation teardown failed"
+        assert script.calls[0].closed.is_set(), "quit returned before watcher cleanup"
+        controller.join(timeout=10)
+        result.result(timeout=1)
+    finally:
+        script.release_all()
+        run.close(script)
+        watched.close()
+        if controller.ident is not None:
+            controller.join(timeout=10)

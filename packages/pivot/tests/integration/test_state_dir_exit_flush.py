@@ -19,17 +19,26 @@ loaded after the edit uses the new one.
 
 from __future__ import annotations
 
+import dataclasses
+import json
+import os
 import signal
 import subprocess
 import sys
 import time
 import typing
 
+import anyio
+import pytest
+
+from pivot.engine import types as engine_types
 from pivot.storage import state
 from tests import helpers
+from tests.integration import native_watcher_probe, serve_test_support
 
 if typing.TYPE_CHECKING:
     import pathlib
+
 
 _ONE_STAGE_PIPELINE = """\
 from pivot import Pipeline, stage
@@ -346,6 +355,296 @@ def _wait_for(
         assert proc.poll() is None, f"pivot exited before {what}:\n{log.read_text()}"
         assert time.monotonic() < deadline, f"no {what} after 60 s:\n{log.read_text()}"
         time.sleep(0.05)
+
+
+@dataclasses.dataclass
+class _NativeTuiRun:
+    proc: subprocess.Popen[bytes]
+    log: pathlib.Path
+    directory: pathlib.Path
+    gates: dict[str, int]
+
+    def records(self) -> list[dict[str, object]]:
+        path = self.directory / "native.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def diagnostics(self) -> str:
+        return self.log.read_text(errors="replace") + "\n" + repr(self.records())
+
+    def release(self, name: str) -> None:
+        os.write(self.gates[name], b"x")
+
+    def close(self) -> None:
+        for name in self.gates:
+            self.release(name)
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(timeout=10)
+        for descriptor in self.gates.values():
+            os.close(descriptor)
+
+
+def _helper_start_native_tui(
+    tmp_path: pathlib.Path, home: pathlib.Path, root: pathlib.Path
+) -> _NativeTuiRun:
+    directory = tmp_path / "native-probe"
+    directory.mkdir()
+    gates = dict[str, int]()
+    for name in ("begin-quit", "final-release"):
+        path = directory / name
+        os.mkfifo(path)
+        gates[name] = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    log = tmp_path / "native-tui.log"
+    with log.open("wb") as output:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                native_watcher_probe.__file__,
+                str(directory),
+                helpers.PIVOT,
+            ],
+            cwd=root,
+            env=helpers.cli_env(home, TERM="xterm-256color", PYTHONFAULTHANDLER="1"),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    return _NativeTuiRun(proc, log, directory, gates)
+
+
+def _helper_wait_native(
+    run: _NativeTuiRun, event: str, *, call: object = None, deadline: float | None = None
+) -> dict[str, object]:
+    if deadline is None:
+        deadline = time.monotonic() + 30
+    while True:
+        for record in run.records():
+            if record["event"] == event and (call is None or record["call"] == call):
+                return record
+        assert run.proc.poll() is None, (
+            f"watch exited before {event} was acknowledged:\n{run.diagnostics()}"
+        )
+        assert time.monotonic() < deadline, f"no {event} within 30 s:\n{run.diagnostics()}"
+        time.sleep(0.01)
+
+
+def _helper_quit_inside_native_watch(run: _NativeTuiRun) -> list[dict[str, object]]:
+    (run.directory / "arm").touch()
+    entered = _helper_wait_native(run, "native_entry")
+    deadline = time.monotonic() + 30
+    run.proc.send_signal(signal.SIGINT)
+    run.release("begin-quit")
+    _helper_wait_native(run, "stop_observed", call=entered["call"], deadline=deadline)
+    assert run.proc.poll() is None, run.diagnostics()
+    assert not any(record["event"] == "final_atexit" for record in run.records()), (
+        "the command finalized while its native operation was still held:\n" + run.diagnostics()
+    )
+    run.release("final-release")
+    try:
+        run.proc.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            "watch did not exit after its native watcher was released:\n" + run.diagnostics()
+        )
+    assert run.proc.returncode == 0, run.diagnostics()
+    records = run.records()
+    _helper_assert_native_closed_before_finalization(records)
+    return records
+
+
+def _helper_assert_native_closed_before_finalization(records: list[dict[str, object]]) -> None:
+    final = [index for index, record in enumerate(records) if record["event"] == "final_atexit"]
+    assert len(final) == 1, records
+    final_index = final[0]
+    assert records[final_index]["active_calls"] == [], records
+    assert records[final_index]["active_contexts"] == [], records
+    entered = [record for record in records if record["event"] == "native_entry"]
+    assert len(entered) == 1, records
+    entry = entered[0]
+    entry_index = records.index(entry)
+    stopped = next(
+        index
+        for index, record in enumerate(records)
+        if record["event"] == "stop_observed" and record["call"] == entry["call"]
+    )
+    returned = next(
+        index
+        for index, record in enumerate(records)
+        if record["event"] == "native_return" and record["call"] == entry["call"]
+    )
+    closed = next(
+        index
+        for index, record in enumerate(records)
+        if record["event"] == "native_context_closed" and record["context"] == entry["context"]
+    )
+    assert entry_index < stopped < returned < closed < final_index, records
+    for record in records[:final_index]:
+        if record["event"] == "native_call":
+            assert any(
+                later["event"] == "native_return" and later["call"] == record["call"]
+                for later in records[:final_index]
+            ), records
+
+
+def test_quit_during_reload_preserves_active_native_resource(tmp_path: pathlib.Path) -> None:
+    # Job bet2680-quit-native-gnjqg, pinned diagnostic image: Python 3.13.5,
+    # watchfiles 1.1.1. RustNotify.watch was the faulting thread during finalization.
+    home, root = _project(tmp_path, "s1")
+    (root / "s1").mkdir()
+    (root / "state").symlink_to("s1")
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: state\n")
+    started = tmp_path / "reload_started"
+    run = _helper_start_native_tui(tmp_path, home, root)
+    try:
+        _wait_for(run.proc, run.log, (root / "data" / "test" / "process.txt").exists, "startup run")
+        helpers.publish_file(
+            root / "pipeline.py",
+            _reload_pipeline(_RELOAD_STAGES).replace(
+                "pathlib.Path('reload_started')", f"pathlib.Path({str(started)!r})"
+            ),
+            staging=tmp_path,
+        )
+        _wait_for(run.proc, run.log, started.exists, "reload import")
+        (root / "s2").mkdir()
+        relinked = root / "state.relinked"
+        relinked.symlink_to("s2")
+        relinked.replace(root / "state")
+        _helper_quit_inside_native_watch(run)
+        assert not any((root / "s2").iterdir()), run.diagnostics()
+        assert _cached_keys(root / "s1", b"sm:") > 0, run.diagnostics()
+        assert _cached_keys(root / "s1", b"fp:") > 0, run.diagnostics()
+    finally:
+        run.close()
+
+
+def test_idle_tui_quit_stops_the_native_watcher_before_exit(tmp_path: pathlib.Path) -> None:
+    home, root = _project(tmp_path, ".pivot")
+    # Exercise default resolution, not an explicit core.state_dir: .pivot value.
+    (root / ".pivot" / "config.yaml").unlink()
+    run = _helper_start_native_tui(tmp_path, home, root)
+    try:
+        output = root / "data" / "test" / "process.txt"
+        _wait_for(run.proc, run.log, output.exists, "startup run")
+        anyio.run(_helper_wait_for_engine_event, root, run, "engine_state_changed", "idle")
+        _helper_quit_inside_native_watch(run)
+        assert output.read_text() == "FIRST\n", run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"sm:") > 0, run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"fp:") > 0, run.diagnostics()
+    finally:
+        run.close()
+
+
+_ARTIFACT_WRITE_HOLDER = """\
+import pathlib
+import sys
+
+from pivot import config, discovery
+from pivot.storage import artifact_lock
+
+root, entered, release = map(pathlib.Path, sys.argv[1:])
+pipeline = discovery.discover_pipeline(root)
+assert pipeline is not None
+requests = artifact_lock.expand_lock_requests({}, pipeline.get_stage("test/process")["outs"], root)
+assert requests and all(request["mode"] is artifact_lock.LockMode.WRITE for request in requests)
+service = artifact_lock.LocalFlockLockService(config.get_state_dir() / "locks")
+with service.acquire_many(requests):
+    entered.write_text("WRITE held")
+    with release.open("rb") as gate:
+        assert gate.read(1) == b"x"
+"""
+
+
+async def _helper_wait_for_engine_event(
+    root: pathlib.Path, run: _NativeTuiRun, event_type: str, state_value: str | int
+) -> None:
+    version = 0
+    socket_path = root / ".pivot" / "agent.sock"
+    with anyio.fail_after(30):
+        async with await serve_test_support.Connection.open(socket_path) as connection:
+            while True:
+                await connection.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "events_since",
+                        "params": {"version": version},
+                        "id": "native-probe-events",
+                    }
+                )
+                reply = await connection.reply()
+                with (run.directory / "rpc-events.jsonl").open("a") as output:
+                    output.write(json.dumps(reply) + "\n")
+                result = typing.cast("dict[str, list[dict[str, object]]]", reply["result"])
+                for versioned in result["events"]:
+                    version = typing.cast("int", versioned["version"])
+                    event = typing.cast("dict[str, object]", versioned["event"])
+                    if event["type"] != event_type:
+                        continue
+                    if event["state"] != state_value:
+                        continue
+                    if event_type == "stage_state_changed":
+                        assert event["stage"] == "test/process", event
+                    return
+                assert run.proc.poll() is None, run.diagnostics()
+                await anyio.sleep(0.01)
+
+
+def test_tui_quit_stops_watcher_while_an_independent_writer_holds_the_artifact_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    home, root = _project(tmp_path, ".pivot")
+    cached = helpers.run_pivot(root, home, "repro")
+    assert cached.returncode == 0, cached.stdout + cached.stderr
+    output = root / "data" / "test" / "process.txt"
+    original_output = output.read_bytes()
+    entered = tmp_path / "writer-entered"
+    release = tmp_path / "writer-release"
+    os.mkfifo(release)
+    gate = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+    holder_log = tmp_path / "writer.log"
+    with holder_log.open("wb") as log:
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _ARTIFACT_WRITE_HOLDER, str(root), str(entered), str(release)],
+            cwd=root,
+            env=helpers.cli_env(home),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    run: _NativeTuiRun | None = None
+    try:
+        _wait_for(writer, holder_log, entered.exists, "independent output WRITE lock")
+        assert entered.read_text() == "WRITE held"
+        run = _helper_start_native_tui(tmp_path, home, root)
+        _wait_for(run.proc, run.log, (root / ".pivot" / "agent.sock").exists, "RPC socket")
+        anyio.run(
+            _helper_wait_for_engine_event,
+            root,
+            run,
+            "stage_state_changed",
+            engine_types.StageExecutionState.WAITING_ON_LOCK,
+        )
+        assert writer.poll() is None, holder_log.read_text()
+        _helper_quit_inside_native_watch(run)
+        assert writer.poll() is None, (
+            "watch quit depended on releasing the independent WRITE holder"
+        )
+        assert output.read_bytes() == original_output == b"FIRST\n", run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"sm:") > 0, run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"fp:") > 0, run.diagnostics()
+    finally:
+        # A mutant that joins the lock-blocked engine is killed/reaped before releasing its lock.
+        if run is not None:
+            run.close()
+        os.write(gate, b"x")
+        os.close(gate)
+        try:
+            writer.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            writer.kill()
+            writer.wait(timeout=10)
+    assert writer.returncode == 0, holder_log.read_text(errors="replace")
 
 
 def test_a_tui_quit_while_the_engine_fingerprints_writes_its_caches_to_its_own_state_dir(
