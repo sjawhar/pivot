@@ -143,6 +143,8 @@ within the pickle. The same reducer handles coordinator tasks, results and bound
 code that `core._JobPickler` sends by value to a stage's process pool (unless a joblib queue
 registers its own bound-method reducer). It does not change `ForkingPickler`'s top-level
 bound-method dispatch.
+The shared dictionary check and referenced binding proof require exact-string method names,
+callable type names and namespace keys before comparison.
 
 Every instance receiver must have no dictionary entry under the method's name. Pivot reads the
 real dictionary through a native descriptor, even when a property hides it. A present entry,

@@ -15,6 +15,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - loky's bound-method reducer uses `getattr(owner, name)`. The executor's `job_reducers`
   (`core._reduce_bound_method`), which loky also uses for results, and `core._JobPickler` keep
   that form only when the binding is safe to reconstruct before the receiver's state loads.
+  The shared dictionary check and referenced binding proof require exact-string method names,
+  callable type names and namespace keys before comparison.
   - For every instance receiver, a native dictionary read must find no entry under the method's
     name. Any present value, even false or the method itself, requires `MethodType(func, owner)`.
     A missing native descriptor proves absence only if the native `type.__dictoffset__` is zero.

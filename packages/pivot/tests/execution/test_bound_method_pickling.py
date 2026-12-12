@@ -59,6 +59,10 @@ class _PythonReceiver:
     _helper_entry: ClassVar[Any] = _helper_entry
 
 
+class _NonCythonNativeDescriptorReceiver:
+    upper: ClassVar[Any] = str.upper
+
+
 class _SlottedReceiver:
     __slots__: tuple[str, ...] = ()
     _helper_entry: ClassVar[Any] = _helper_entry
@@ -731,6 +735,12 @@ def _helper_check_identity(method: types.MethodType) -> None:
     assert method() is method.__self__
 
 
+def _helper_check_native_descriptor_type_error(method: types.MethodType) -> None:
+    assert method.__func__ is str.upper
+    with pytest.raises(TypeError):
+        method()
+
+
 def _helper_check_now(method: types.MethodType) -> None:
     result = method(tz="UTC")
     assert isinstance(result, pandas.Timestamp)
@@ -1022,6 +1032,13 @@ _BINDING_CASES = [
         _helper_check_original,
         False,
         id="B23-colliding-receiver-key",
+    ),
+    pytest.param(
+        functools.partial(_helper_on_instance, _NonCythonNativeDescriptorReceiver, str.upper),
+        types.MethodType,
+        _helper_check_native_descriptor_type_error,
+        False,
+        id="B7-non-cython-native-descriptor",
     ),
 ]
 

@@ -279,6 +279,8 @@ def _reduce_bound_method(
     receiver class, ``_referenced_method_binding`` proves the same function and receiver through
     Python/Cython native binding or an exact classmethod. Only a Cython callable type's own native
     ``__get__`` can run; no receiver hook, custom descriptor or class-namespace key equality runs.
+    The shared dictionary check and referenced binding proof require exact-string method names,
+    callable type names and namespace keys before comparison.
 
     A class sent by value loads empty, and gets its attributes only after its whole dictionary
     unpickles. A base sent by value whose dictionary reaches a subclass gets the attributes that
@@ -298,6 +300,8 @@ def _reduce_bound_method(
     owner_class: type = owner if _of_type(owner, type) else type(owner)
     name = method.__name__
     by_value = _sent_by_value(owner_class)
+    if type(name) is not str:
+        return _stdlib_types.MethodType, (method.__func__, owner)
     class_mro_checked = False
     if owner is not owner_class and _CLASS_DICTOFFSET(owner_class) != 0:
         # Check class-MRO keys before instance_descriptors queries "__dict__" and "__slots__".
