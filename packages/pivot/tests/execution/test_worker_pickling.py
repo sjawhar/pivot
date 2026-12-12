@@ -3151,9 +3151,9 @@ def test_a_function_reduce_of_another_form_is_refused_with_the_supported_cloudpi
 # code object nested in it (its private `_extract_code_globals`). A class body nested in a stage
 # reads a global through `LOAD_NAME`, and an annotation scope inside the class (the value of a
 # `type` alias, the `<generic parameters of m>` scope of a generic method, a `TypeVar` bound)
-# through `LOAD_FROM_DICT_OR_GLOBALS`, so neither read reaches what cloudpickle sends. The rows W1
-# to W10c below decide what the coordinator sends for such reads, judged by what a fresh
-# interpreter, which holds none of the stage's code, makes of the stage.
+# through `LOAD_FROM_DICT_OR_GLOBALS`, so neither read reaches what cloudpickle sends. The rows
+# below decide what the coordinator sends for such reads, judged by what a fresh interpreter,
+# which holds none of the stage's code, makes of the stage.
 
 # Loads the pickle at `sys.argv[1]` as `obj` and prints the outcome of the expression `sys.argv[2]`
 # of it, each part on a line of its own: `ok` and the value's `repr`, or the name of the type and
@@ -3784,8 +3784,7 @@ def test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fall
 
     The analysis does not see a binding added after the class statement, so it sends the module's
     lock and refuses it with context naming the value, just as for a nested function's read.
-    Before this change the stage ran and returned 3: the later class binding hid the missing
-    module value. Binding LIMIT inside the class statement avoids this refusal.
+    Binding LIMIT inside the class statement avoids this refusal.
     """
     class_stage = _helper_stage_sent_alone(
         monkeypatch,
@@ -3882,8 +3881,8 @@ def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
     monkeypatch: pytest.MonkeyPatch, source: str, binding: str
 ) -> None:
     """Refusing each of these stages is an accepted compatibility cost of the class-statement
-    analysis, not a corrected failure: plain Python runs it and returns 3, as did the pickler
-    before this change. The refusal names the module value, so no stale output is reused.
+    analysis, not a corrected failure: plain Python runs it and returns 3. The refusal names the
+    module value, so no stale output is reused.
 
     - W13: in a class statement with a base, a metaclass's namespace can run code at the alias's
       own store, before the body binds ``LIMIT``. Binding ``LIMIT`` before the alias avoids it.

@@ -183,12 +183,12 @@ def stage():
     return Cap.A.__value__
 ```
 
-Plain Python and the prior pickler return `3` here. Pivot still selects the module lock because
+Plain Python returns `3` here, but Pivot selects the module lock because
 the class statement never binds `LIMIT`. A name only `__prepare__` seeds likewise counts as a
 module read. Binding the name in the class body avoids both refusals; in this example, put
 `LIMIT = 3` before `type A = LIMIT`.
 
-Two other shapes can refuse a stage that previously ran:
+Two other shapes send the module value although the class body binds the name:
 
 - In a statement with bases or keywords, a lazy scope created before the body binds its name
   sends the module value. If that value is unsendable, bind the name before the lazy scope.
@@ -211,7 +211,7 @@ Neither are finalizers and weakref callbacks, garbage collection, other threads,
 trace/profile/monitoring hooks or a replaced `__build_class__`.
 
 These are serialization rules, not broader acceptance of captured values by fingerprinting.
-They change no fingerprint or cache schema: the stage pickle is not a cache key.
+The stage pickle is no part of a fingerprint or cache key.
 
 Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
 whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function

@@ -365,7 +365,7 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # (``_reduce_module``), and the names of the globals a code object reads
 # (``_extract_code_globals``). ``_globals_sent`` keeps those names first and adds class-body and
 # class-annotation reads, except the module attributes ``_BASE_GLOBAL_NAMES`` already carries in
-# cloudpickle's ``base_globals``: ``__package__``, ``__name__``, ``__path__`` and ``__file__``.
+# cloudpickle's ``base_globals``.
 # ``_Bindings.add_module`` takes these reads for each function of a module sent whole before any
 # attribute pickles, and ``_Bindings.add_class`` for each function a class sent by value carries
 # before any entry of its dictionary pickles. ``Pickler.dump`` defers the first own-reduction
@@ -979,9 +979,8 @@ def _cloudpickle_function_reduce(
     ``_FunctionReduce`` (``_is_function_reduce``): a reduce of another form raises
     ``pickle.PicklingError`` naming the installed cloudpickle and ``_SUPPORTED_CLOUDPICKLE``,
     so nothing of the function reaches the loading process. ``_globals_sent`` replaces its
-    ``__globals__`` state with cloudpickle's globals followed by class-scope reads, skipping
-    ``_BASE_GLOBAL_NAMES`` already in ``base_globals`` (``__package__``, ``__name__``, ``__path__``,
-    ``__file__``). ``bindings`` then keep those same globals and each other value the function's
+    ``__globals__`` state with cloudpickle's globals followed by class-scope reads. ``bindings``
+    then keep those same globals and each other value the function's
     code reads from outside its body (``_Bindings.add_function``), before pickle reaches any of
     them. ``Pickler``, ``_JobPickler`` and ``_SubclassProbe`` reduce a function sent by value here."""
     reduced = cloudpickle.Pickler._dynamic_function_reduce(pickler, func)
@@ -1032,9 +1031,8 @@ class _Bindings:
     """The bindings through which one pickle reaches what it sends, kept as it reaches the places
     that bind them, for the refusal, ``exceptions.UnsendableValueError``
     (``_reduce_other_object``), to name what holds the object it refuses (``binding``): each global
-    (``_globals_sent``: cloudpickle's extracted ``__globals__`` plus class-scope reads, without the
-    extra ``_BASE_GLOBAL_NAMES`` in ``base_globals``: ``__package__``, ``__name__``, ``__path__``,
-    ``__file__``), positional default, keyword-only default and closure variable of a function
+    (``_globals_sent``: cloudpickle's extracted ``__globals__`` plus class-scope reads), positional
+    default, keyword-only default and closure variable of a function
     sent by value, by its name (``add_function``), and each attribute of a
     module and each entry of the dictionary of a class sent by value, through the module's name or
     the class's qualified name (``add_namespace``, ``add_module``, ``add_class``). An object's
@@ -1147,9 +1145,7 @@ class _Bindings:
 
     def _add_carried(self, func: _stdlib_types.FunctionType) -> None:
         """Keep what ``func``, a function the pickle sends by value, reads directly
-        (``add_function``), with ``_globals_sent``'s cloudpickle and class-scope reads, excluding
-        extra ``_BASE_GLOBAL_NAMES`` already in ``base_globals``: ``__package__``, ``__name__``,
-        ``__path__`` and ``__file__``."""
+        (``add_function``), with the globals ``_globals_sent`` gives it."""
         self.add_function(func, _globals_sent(func))
 
 

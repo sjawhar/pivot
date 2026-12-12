@@ -132,9 +132,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     whenever a class scope reads that name, whatever the body binds. A lost class binding then
     reads the module value, never the builtin (W17), including after the statement or when a
     namespace drops the binding. Builtins added at run time are not modelled.
-  - The boundary has three accepted compatibility costs, each a contextual
-    `UnsendableValueError` naming the module value where the prior pickler ran, not a corrected
-    execution failure:
+  - The boundary has three accepted costs, each a contextual `UnsendableValueError` naming the
+    module value, for a stage that plain Python runs:
     - W10c and W16: a name only other code binds, after or during the statement, still sends the
       module value. W10c's sendable module value permits the alias to return the later class
       value `3`, but a module lock is refused. Binding the name in the class body avoids the
@@ -161,9 +160,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     W12–W17b controls and accepted costs, plus the base-globals and original-globals-order
     checks, carried-function refusal checks and shared-module-dictionary control against the
     proposed Python version.
-  This is a serialization rule, not broader acceptance of captured values. It changes no
-  fingerprint or cache schema: the stage pickle is not a cache key
-  (`run_history.compute_run_key`).
+  This is a serialization rule, not broader acceptance of captured values. The stage pickle is no
+  part of a fingerprint or cache key (`run_history.compute_run_key`).
 - `core.Pickler.reducer_override`, `core._SubclassProbe.reducer_override`, `core._JobPickler`
   and `core._ModuleTrialPickler` share one serialization policy: a change to one affects all.
   Read their docstrings and `docs/architecture/execution.md`, "Library wrappers and values Pivot
