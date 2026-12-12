@@ -1107,6 +1107,26 @@ def test_update_downloads_changed_content_and_restores_a_deleted_file(
     assert data_path.read_bytes() == b"version two"
 
 
+@pytest.mark.parametrize("target", ["old.pvt", "old.pvt.pvt"], ids=["data", "sidecar"])
+def test_update_refreshes_pvt_named_import(
+    runner: click.testing.CliRunner,
+    source: _Source,
+    bucket: _Bucket,
+    consumer: pathlib.Path,
+    target: str,
+) -> None:
+    _helper_publish(source, bucket, "smoke/total", b"path: [unclosed\n", "v1")
+    data_path = _helper_import(runner, source, "smoke/total", "old.pvt")
+    new_head = _helper_publish(source, bucket, "smoke/total", b"path: [version two\n", "v2")
+
+    result = runner.invoke(cli.cli, ["update", target])
+
+    assert result.exit_code == 0, result.output
+    assert data_path.read_bytes() == b"path: [version two\n"
+    assert _helper_rev_lock(data_path) == new_head
+    assert not (consumer / "old").exists()
+
+
 @pytest.mark.parametrize(
     "dry_run", [pytest.param(True, id="dry-run"), pytest.param(False, id="update")]
 )
