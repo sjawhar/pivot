@@ -10,7 +10,7 @@ import time
 from typing import TYPE_CHECKING
 
 from pivot import cli, config, project, types
-from pivot.cli import checkout as checkout_mod
+from pivot.cli import _checkout_restore
 from pivot.remote import storage as remote_storage
 from pivot.storage import cache, listing, ownership, state, track
 
@@ -265,12 +265,14 @@ def _helper_restore_only_missing(root: pathlib.Path, v2_hash: types.DirHash) -> 
     # in the spawned child that crashes mid-restore)
     project._project_root_cache = root
     ext = root / "data" / "ext"
-    outcome = checkout_mod._restore_path_sync(
+    outcome = _checkout_restore._restore_path_sync(
         ext,
-        checkout_mod.Expected(v2_hash, functools.partial(listing.read, None, v2_hash, cache_dir)),
+        _checkout_restore.Expected(
+            v2_hash, functools.partial(listing.read, None, v2_hash, cache_dir)
+        ),
         cache_dir,
         [cache.CheckoutMode.COPY],
-        checkout_mod.CheckoutBehavior.SKIP_EXISTING,
+        _checkout_restore.CheckoutBehavior.SKIP_EXISTING,
         root / ".pivot",
         target=ownership.ForcedRestore(
             replacement=ownership.tracked_restore(ext), restored=v2_hash, claims=None

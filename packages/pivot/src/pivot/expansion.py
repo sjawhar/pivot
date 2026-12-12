@@ -418,6 +418,7 @@ def expand_current(
     checks: InstanceChecks | None = None,
     pulled: Collection[str] = (),
     workspace: store_mod.WorkspaceStore | None = None,
+    listing_errors: dict[types.ArtifactIdentity, OSError] | None = None,
 ) -> Expansion:
     """Expand afresh each template of ``pipeline`` whose source's producer is current.
 
@@ -451,10 +452,13 @@ def expand_current(
     never reads the directory of a producer in ``pulled``, which the run replaces when it runs
     that producer again: a listing of such a producer that cannot be read leaves its templates
     unexpanded and not refused.
+    ``listing_errors``, which only checkout passes, receives the ``OSError`` of a source whose
+    listing lookup raises one, by source: its templates stay unexpanded and refused, and the
+    templates after them still expand. Without it, that ``OSError`` propagates.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
-    read_by_source = dict[types.ArtifactIdentity, _SourceKeys]()
+    read_by_source = dict[types.ArtifactIdentity, _SourceKeys | OSError]()
     for name in _mapped_order(pipeline):
         template = pipeline.get_template(name)
         source = template["source"]
@@ -474,18 +478,31 @@ def expand_current(
             continue
         read = read_by_source.get(source)
         if read is None:
-            read = _source_keys(
-                source,
-                pipeline.get_stage(producer),
-                locks[producer],
-                default_state_dir=default_state_dir,
-                cache_dir=cache_dir,
-                fetched=fetched,
-                resolved=resolved,
-                # The run runs a pulled producer again and reads the directory it rewrites
-                workspace=None if producer in pulled else workspace,
-            )
+            try:
+                read = _source_keys(
+                    source,
+                    pipeline.get_stage(producer),
+                    locks[producer],
+                    default_state_dir=default_state_dir,
+                    cache_dir=cache_dir,
+                    fetched=fetched,
+                    resolved=resolved,
+                    # The run runs a pulled producer again and reads the directory it rewrites
+                    workspace=None if producer in pulled else workspace,
+                )
+            except OSError as error:
+                if listing_errors is None:
+                    raise
+                read = listing_errors[source] = error
             read_by_source[source] = read
+        if isinstance(read, OSError):
+            result["not_expanded"][name] = display.compose(
+                "the listing of '{producer}' cannot be looked up: {why}",
+                producer=producer,
+                why=exceptions.describe_error(read),
+            )
+            result["refused"].add(name)
+            continue
         if read.missing is not None:
             result["listings"][name] = read.missing
         keys = read.keys

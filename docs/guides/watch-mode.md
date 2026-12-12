@@ -10,6 +10,8 @@ pivot repro --watch
 
 Pivot first runs the pipeline once with normal [skip detection](../concepts/caching.md), so stale stages run and cached ones are skipped (`--force` re-runs every stage on this first run). It then watches for changes. When you save a file, it re-runs only the stages affected by that change — the stage whose [dependency](../concepts/dependencies.md) changed, plus all downstream stages.
 
+Ctrl-C or SIGTERM (a service manager's stop, sent once or several times, to the process or its whole process group) stops `pivot repro --watch`: running stages are interrupted and their cleanup runs (see [Stopping mid-stage](../architecture/execution.md#stopping-mid-stage)), the workers stop, and it prints `Watch mode stopped.` (unless `--json` or `--quiet` is given) and exits 0. During startup discovery, before the watch loop or engine starts and before workers exist, SIGTERM keeps its default action and ends Pivot immediately. Run in-process through `pivot.cli.main()`, watch adds no stop-signal handling, so the caller decides what SIGTERM does. On the main thread, Python's `asyncio` runner temporarily handles default SIGINT and restores it afterward.
+
 ### With the Interactive TUI
 
 ```bash
@@ -127,9 +129,10 @@ pivot repro --watch --serve
 This creates `<state dir>/agent.sock` — a JSON-RPC 2.0 endpoint that the TUI or external tools
 can connect to for status queries and triggering runs. `core.state_dir` defaults to `.pivot`.
 Ctrl-C or SIGTERM (a service manager's stop, sent once or several times, to the server or its
-whole process group) shuts the `pivot` command's server down, removes the socket and exits 0.
-Run in-process through `pivot.cli.main()`, serve leaves the caller's signal handlers alone, so
-the caller decides what SIGTERM does.
+whole process group) shuts the `pivot` command's server down as it stops
+[watch mode](#start-watching), removes the socket and exits 0. Run in-process through
+`pivot.cli.main()`, serve leaves the caller's signal handlers alone, so the caller decides what
+SIGTERM does.
 
 A client can stay silent for any length of time; the server closes a connection only in the cases of the [connection rule](../architecture/agent-server.md#protocol).
 

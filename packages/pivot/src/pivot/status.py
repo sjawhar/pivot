@@ -931,6 +931,7 @@ def expand_current(
     checks: expansion.InstanceChecks | None = None,
     no_commit: bool = False,
     not_current: set[str] | None = None,
+    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
 ) -> tuple[expansion.Expansion, dict[str, StageExplanation]]:
     """Expand each mapped stage (``Pipeline.map``) of ``pipeline`` whose producer is current,
     as a run would before running its instances (``expansion.expand_current``, which takes a
@@ -951,6 +952,7 @@ def expand_current(
     it runs again (``expansion.expand_current``'s ``workspace``). ``not_current``, when given,
     receives each stage of the producers' execution order that is not current: a template whose
     producer it holds waits for that producer, or is mapped over the instances of one that does.
+    ``listing_errors``, which only checkout passes, is ``expansion.expand_current``'s.
 
     Returns the expansion and the explanations it computed, before their upstream is counted,
     for the caller to pass on as ``known`` (computed with ``force``, ``allow_missing`` and
@@ -966,6 +968,7 @@ def expand_current(
         checks=checks,
         no_commit=no_commit,
         not_current=not_current,
+        listing_errors=listing_errors,
     )
     return result, raw
 
@@ -1022,6 +1025,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
     not_current: set[str] | None,
     known: WalkResult | None = None,
     jobs: int = batch.DEFAULT_CONCURRENCY,
+    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
 ) -> tuple[expansion.Expansion, dict[str, StageExplanation], WalkResult]:
     """``expand_current``, its producers decided by the run-cache walk on ``remote`` when one is
     given (``expand_current_walked``, ``known`` and ``jobs`` as ``walk_run_cache`` takes them);
@@ -1106,6 +1110,7 @@ def _expand_current(  # noqa: PLR0913 - expand_current's options and the walk's 
                 checks=checks,
                 pulled=current - unchanged,
                 workspace=_make_workspace_store(pipeline) if no_commit else None,
+                listing_errors=listing_errors,
             )
             return result, raw, walked
     finally:

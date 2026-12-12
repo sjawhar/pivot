@@ -367,6 +367,9 @@ class WorkerPool:
         The workers are first taken out of loky's executor. Its manager thread takes a worker
         that exits without being asked to for a broken pool and SIGKILLs every worker the
         executor still lists, so the first worker to exit would cut the others' cleanup off.
+        Before its grace expires, a worker whose coordinator still lives waits for permission
+        to exit (``worker.permit_exit``), so a group SIGTERM cannot end its cleanup early merely
+        because an idle sibling received the signal first.
         """
         self._accepting = False
         self._in_run = False
@@ -392,20 +395,24 @@ class WorkerPool:
 
     @staticmethod
     def _stop_workers(executor: loky.ProcessPoolExecutor) -> None:
-        """Take ``executor``'s workers out of it, send each SIGTERM (``worker.terminate``),
-        and SIGKILL with its descendants any worker still alive after
-        ``worker.TERMINATION_GRACE_S``.
+        """Take ``executor``'s workers out of it, let each exit (``worker.permit_exit``) and send
+        it SIGTERM (``worker.terminate``), and SIGKILL with its descendants any worker still
+        alive after ``worker.TERMINATION_GRACE_S``.
 
         A send that fails is logged and the pass goes on, so one worker can never cost the
         others their signal, or the grace, the join and the SIGKILL that bound every stop."""
-        # loky exposes no public list of its worker processes. A watch reload may have
-        # replaced this executor already, which leaves it no lock and no workers.
+        # loky exposes no public list of its worker processes: read its private ``_processes``
+        # under ``_processes_management_lock``. A watch reload may have replaced this executor
+        # already, which leaves it no lock and no workers.
         with executor._processes_management_lock or contextlib.nullcontext():
             processes = list(executor._processes.values())
             executor._processes.clear()
         for process in processes:
             if process.pid is not None:
                 try:
+                    # The worker may exit on its own only now that the executor no longer lists
+                    # it; the SIGTERM also ends a worker that took a group SIGTERM and waits.
+                    worker.permit_exit(process)
                     worker.terminate(process.pid)
                 except ProcessLookupError:
                     pass

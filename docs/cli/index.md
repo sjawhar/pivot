@@ -721,6 +721,35 @@ destinations retain the metadata and parent-alias checks.
 Checkout summaries count restored, skipped, and missing **files**. Each file in a directory output
 counts separately.
 
+Checkout finishes independent targets even when a target differs from its recorded content or
+its directory listing cannot be looked up. It prints the complete restore summary, names each
+failed target and its error, and exits 1. A listing lookup failure is not a cache miss: checkout
+does not suggest pulling remote data for it. If a failed listing leaves a selected `.pvt`
+file's membership undecided, that sidecar is reported as failed, not as an unknown target,
+and remains unchanged. Without explicit targets, both the directory and its undecided
+sidecars are reported as failed; neither is restored. A mapped stage whose producer is current
+but whose producer's listing cannot be looked up stays unexpanded and is reported as not
+restored; other mapped stages can still expand and restore. When that producer's output is
+absent instead, the producer is not current, its mapped stages wait for it as usual, and its
+output is reported as failed.
+
+With explicit targets, listing failures affect only selected paths and stage outputs, sources
+of selected mapped stages, and undecided sidecars inside selected targets. Healthy selected
+targets still restore. Unselected listing failures produce no failure report and do not change
+the exit status. Selecting only a failed mapped stage does not restore unrelated targets.
+
+Missing ordinary tracked files and stage outputs keep the `pivot pull` hint. Missing imports
+instead show `pivot update -- <sidecar>`, using the project-relative, shell-quoted `.pvt` path,
+including when its `path:` names a different target. The `--` ends command options, so a
+sidecar path beginning with `-` is read as a target, not an option. Update downloads the version
+the import's recorded ref names **now**, not necessarily the recorded bytes: a branch or tag may
+have moved since the import. Imports restored successfully from the cache show no missing-data hint.
+
+Control-path refusals still stop checkout before any restore, also when the refused target's
+listing lookup failed. With `--force`, an ownership refusal also stops all selected replacements
+before any restore; a target whose listing lookup failed is excluded from those replacements,
+not allowed to bypass ownership checks.
+
 Before publishing a directory restored file by file, Pivot checks its staged filenames, content
 hashes, executable bits and directories against the recorded listing, including links restored
 from a legacy cache. A mismatch, including filenames collapsing on a case-insensitive filesystem,
@@ -1830,6 +1859,13 @@ The console command keeps this protection through process exit.
 Embedded calls restore the previous diagnostic hooks, handler registrations and logger levels,
 including on failure. File, queue, socket and in-memory handlers on other streams keep their
 own formats and raw text.
+
+The script registers completion for the name the command was run as, the file name of the
+invoked path, so a link such as `pivot-dev` or `pivot.dev` completes under its own name. Its
+requests reach that command through the environment variable Click derives from that name:
+`_PIVOT_COMPLETE` for `pivot`, with `-` and `.` made `_` (`_PIVOT_DEV_COMPLETE` for both
+`pivot-dev` and `pivot.dev`). `_PIVOT_DEV_COMPLETE=bash_source pivot.dev` writes the same script
+as `pivot.dev completion bash`.
 
 ---
 

@@ -13,7 +13,7 @@ import xxhash
 import yaml
 
 from pivot import exceptions, project, types
-from pivot.cli import checkout
+from pivot.cli import _checkout_restore
 from pivot.remote import sync as transfer
 from pivot.storage import cache, listing, lock, ownership, restore, state, track
 from pivot.types import DirHash, DirManifestEntry, FileHash, TransferResult
@@ -138,12 +138,12 @@ def _hold_checkout_restore(
 
     cache._checkout_with_fallback = _checkout_after_release
     try:
-        outcome = checkout._restore_path_sync(
+        outcome = _checkout_restore._restore_path_sync(
             path,
-            checkout.Expected(output_hash),
+            _checkout_restore.Expected(output_hash),
             cache_dir,
             [cache.CheckoutMode.COPY],
-            checkout.CheckoutBehavior.FORCE,
+            _checkout_restore.CheckoutBehavior.FORCE,
             state_dir,
             target=_own_restore(path, output_hash),
         )

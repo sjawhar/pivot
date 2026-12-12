@@ -1890,7 +1890,7 @@ def test_a_manifest_cached_under_schema_47_is_not_replayed(
     module = route.load(monkeypatch)
     pipeline = module.pipeline
     info = pipeline.get_stage("probe/result")
-    for version in (47, 48):
+    for version in (47, 48, 49):
         with monkeypatch.context() as legacy_version:
             legacy_version.setattr(fingerprint, "_CACHE_SCHEMA_VERSION", version)
             legacy = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
@@ -1921,6 +1921,6 @@ def test_a_manifest_cached_under_schema_47_is_not_replayed(
             }
         current = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
         assert "values:default:pipeline._helper.x" in current, (
-            f"The schema-{version} stale row must not replay under schema 49"
+            f"The schema-{version} stale row must not replay under schema 50"
         )
         _helper_retains_inner_keys(current)

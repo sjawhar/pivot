@@ -112,13 +112,15 @@ recording or replaying; neither raw addresses nor a process-global owner table a
 
 Unchanged shared-value rows still replay. Every value read requires its adjacent
 `holder`-prefixed companion. Missing companions and now-unneeded per-read owner labels miss
-through existing validation, including earlier schema-49 rows. Schema 49 and the legacy47/48
-controls stay unchanged. `_value_token`/`function_identity` describe content, not alias identity.
+through existing validation. `_value_token`/`function_identity` describe content, not alias identity.
 
 `_resolves_to` and `_should_skip_persistent_cache` keep unresolved objects out of persistent AST
 rows. Lambdas retain their line-and-column exemption, and builtin wrapper links preserve the
-existing eligibility of stage/cache inner functions. Schema 49 prevents replay of old AST and
-manifest rows, including schema-47 and schema-48 manifests missing `values:`.
+existing eligibility of stage/cache inner functions. Schema 50 keys persistent AST and manifest
+rows anew, including schema-47, schema-48 and both schema-49 lineages. Main's 49 records
+instruction-based nested globals but lacks shared-value observations; the shared-value branch's
+49 records shared-key values, replay holders and name-resolution eligibility but can retain false
+nested-global reads. The legacy-row regression covers 47, 48 and 49.
 
 Limit: one holder that writes two values under one key still gets no `values:` entry, so an
 earlier write can remain hidden. This is not a new code-multiplicity fix: repeated code bodies

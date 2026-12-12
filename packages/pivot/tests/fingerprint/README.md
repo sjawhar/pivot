@@ -11,6 +11,7 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_fingerprint.py`** - Unit tests for fingerprinting functions
 - **`test_integration.py`** - End-to-end tests with real Python files on disk
 - **`test_change_detection.py`** - Comprehensive change detection behavior tests
+- **`test_nested_code_globals.py`** - The globals of code nested in a stage (a generator expression, a lambda, a nested function or class body, an annotation scope) are only the names its instructions read as globals: an attribute named like a module-level stage or value adds no edge or refusal and no manifest change, walked, through the manifest cache and through `pivot status`; a name only assigned or deleted is not recorded; a genuine read is recorded by value, refused, or reaches the stage wrapper it names
 - **`test_deep_class_walk_cost.py`** - Shared ancestor/source reads, in-pass symlink changes,
   and class-origin classification for executable descriptors, builtin-container subclasses and
   member types whose bases change. The classifier has no negative per-type cache.
@@ -86,7 +87,8 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_source_free_origins.py`** - Source-free origin metadata: absent and unknown origins; one code object keeps each function's, method's and wrapper's actual globals context; live origin metadata invalidates registry and manifest replay without a source revision; registry recomputation when an unrelated holder keeps old code or same-byte reexecution changes a tracked global; a deleted recorded origin does not become source-free; raw globals dictionary reads, non-module `sys.modules` entries and closure reads under non-dict `__builtins__`. Notebook controls replace linecache text twice without replacing the function or changing its complete fingerprint.
 - **`test_owner_contributions.py`** - `owner:` lossless code contributions through facade collisions and manifest replay, natural staticmethod-lambda collisions beside ordinary owner-suffix keys, lossless owner module names, and nested loader owners with kind-named fields.
 - **`test_shared_key_values.py`** - Shared-key value changes, absence and equality transitions,
-  producer-scope coverage, warm AST rows, manifest replay, the name-resolution gate and schema 49.
+  producer-scope coverage, warm AST rows, manifest replay and the name-resolution gate.
+  The schema-50 cutover rejects stale rows stored under 47, 48 and 49.
   Includes nested values, loaders, dataclass fields, schema and compatibility controls. D32
   checks owner-indexed `lr:INDEX:REF` replay for a held loader's same-named MRO bases: unchanged
   states hit; adding or deleting a missing member misses; rebuilt replays match fresh walks.
@@ -282,6 +284,14 @@ This document exhaustively catalogs what code changes are and are not detected b
 | StageParams `ClassVar` change                        | ✅        | `test_change_detection.py::test_stageparams_class_variable_change_causes_miss`                                                     |
 | Nested function body change                          | ✅        | `test_fingerprint.py::test_nested_function_not_in_globals` (detected via parent AST hash)                                          |
 | Globals referenced only by nested functions          | ✅        | `test_change_detection.py::test_nested_function_global_reference_detected`, `test_change_detection.py::test_nested_function_global_change_causes_miss` |
+| Attribute read in nested code named like a module-level stage or value (`w.split()` beside the stage `split`, `params.LIMIT` beside `LIMIT = 3`), also in the stage's own body: no edge, no refusal, an edit to the unrelated value keeps the manifest and the manifest-cache hit | 🚫 | `test_nested_code_globals.py::test_an_attribute_read_in_nested_code_adds_no_edge_to_the_global_of_its_name` (`N1-generator`, `N2-lambda`, `N3-nested-def`), `::test_status_of_a_stage_whose_nested_code_reads_an_attribute_named_like_a_stage`, `::test_an_attribute_read_in_the_stages_own_body_adds_no_edge_to_the_global_of_its_name`, `::test_an_attribute_named_like_a_scalar_global_records_no_constant_and_no_change`, `::test_an_attribute_named_like_a_scalar_global_keeps_the_manifest_cache_hit`, `test_change_detection.py::test_nested_function_attribute_named_like_a_global_function_is_not_captured` |
+| Scalar global or helper read by nested code (generator expression, lambda, nested `def`): the scalar recorded by value, no builtin entry; a value edit misses the manifest cache | ✅ | `test_nested_code_globals.py::test_a_scalar_global_nested_code_reads_is_recorded_by_its_value` (`N5-generator`, `N5-lambda`, `N5-nested-def`), `::test_nested_code_reading_no_attribute_records_its_helper_and_constant` |
+| Mutable global (a dict) read by nested code | ✅ (error) | `test_nested_code_globals.py::test_a_mutable_global_nested_code_reads_is_refused` (`N6-generator`, `N6-lambda`, `N6-nested-def`) |
+| Global read by a nested class body or generic class body (`LOAD_NAME`), or by an annotation scope inside a class body (a `type` alias, a generic method's annotations: `LOAD_FROM_DICT_OR_GLOBALS`) | ✅ | `test_nested_code_globals.py::test_a_global_a_nested_class_body_or_annotation_scope_reads_is_recorded` (`N7-class-body`, `N7-generic-class-body`, `N7-type-alias-in-class-body`, `N7-generic-method-annotation`) |
+| Nested code calls a stage by name (`split(w)`): refused through the stage wrapper | ✅ (error) | `test_nested_code_globals.py::test_nested_code_that_calls_a_stage_by_name_is_refused_through_it` (`N9-generator`, `N9-lambda`, `N9-nested-def`) |
+| Global that nested code only assigns or deletes (`global MARK`, `MARK = ...`, `del MARK`) | 🚫 | `test_nested_code_globals.py::test_a_global_nested_code_only_assigns_or_deletes_is_not_recorded` (`N11-store`, `N11-store-and-delete`) |
+| Global that nested code reads before assigning (`MARK = MARK + len(w)`): recorded by value | ✅ | `test_nested_code_globals.py::test_a_global_nested_code_reads_before_assigning_is_recorded` |
+| Project module a nested function imports (`import ncg_scale`, `from ncg_scale import scale`) | ✅ | `test_nested_code_globals.py::test_a_project_module_a_nested_function_imports_stays_tracked` (`N12-from-import`, `N12-import`) |
 | Helper starting with `_` prefix                      | ✅        | `test_change_detection.py::test_underscore_helper_change_detected`                                                                 |
 | Stdlib callable via its module (e.g., `typing.cast`) | 🚫        | `test_fingerprint.py::test_stdlib_callable_in_closure_does_not_raise`                                                              |
 | Name rebound to another library function (`agg = np.mean` → `np.median`, from-import, partial) | ✅ | `test_manifest_cache_cli.py::test_rebinding_a_library_function_reruns_stage` |
@@ -325,7 +335,7 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | A stage-root alias splits into a separate equal-content default holder or merges back; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; root and incoming holder relationships retained) | `test_shared_key_binding_owner_replay.py::test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
 | Shared-key manifests remain equal on repeated walks, manifest replay and a second process with warm AST rows | ✅ | `test_shared_key_values.py::test_one_process_fingerprints_a_shared_key_stage_alike`, `::test_a_second_process_on_a_warm_state_gives_the_cold_manifest` |
 | Displaced functions/classes, property accessors, unresolved singledispatchmethod functions and decorator-replaced functions skip persistent AST rows; plain/class/static methods, stage/cache inner functions and line/column-keyed lambdas keep their existing eligibility | ✅ (gate decisions) | `test_shared_key_values.py::test_only_an_object_its_name_holds_uses_the_persistent_row` |
-| Stale manifests stored under schema 47 or schema 48 replay under their own version, but not under schema 49 | ✅ (recomputed) | `test_shared_key_values.py::test_a_manifest_cached_under_schema_47_is_not_replayed` |
+| Stale manifests stored under schema 47, 48 or 49 replay under their own version, but not under schema 50 | ✅ (recomputed) | `test_shared_key_values.py::test_a_manifest_cached_under_schema_47_is_not_replayed` |
 | `values:` is explained by status and retained through `--no-commit` then `commit`, without becoming a module, distribution or rerun mark; a single-object API reader refuses it | ✅ | `test_shared_key_values.py::test_status_explains_a_values_entry`, `::test_no_commit_then_commit_keeps_the_values_entry`, `::test_kind_readers_ignore_values_entries`, `../test_api.py::test_manifest_value_refuses_a_values_key` |
 | Equal scalars, all-absent literal defaults, a dataclass field read through class and receiver, a partialmethod read through `self`, or a model or configured loader reached through its own global | 🚫 (no `values:`; next run cached) | `test_shared_key_values.py::test_equal_or_absent_observations_add_no_values_entry` (`equal-scalars`, `both-literal-absent`, `dataclass-field-read-as-class-attribute`, `partialmethod-read-through-self`, `pydantic-model-through-its-own-global`, `configured-loader-through-its-own-global`) |
 | One class, module or loader base gains a missing name without sharing its value key | ✅ (ordinary manifest changes, no `values:`) | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`one-class-missing-attribute-to-equal`, `one-class-missing-instance-attribute-to-equal`, `one-module-missing-to-equal`, `one-loader-base-missing-to-equal`) |
@@ -350,9 +360,11 @@ whole-owner `:schema`/`:config` binding suffixes and explicit missing-name reads
 no reads are derived from binding-member paths to bypass the missing-name read gate.
 
 A missing companion or a now-unneeded owner label makes an old row miss through existing
-validation. Schema 49 and the legacy47/48 controls remain unchanged. Holder labels are portable
-observations of alias relationships, not raw addresses or `_value_token` content identity. They
-do not change ordinary entries, `values:` rendering, absence rules or refusal boundaries.
+validation. Schema 50 also rejects rows from both schema-49 lineages: main's rows lack
+shared-value observations, while the shared-value branch's rows can retain false nested-global
+reads. The legacy-row regression covers 47, 48 and 49. Holder labels are portable observations of
+alias relationships, not raw addresses or `_value_token` content identity. They do not change
+ordinary entries, `values:` rendering, absence rules or refusal boundaries.
 
 ---
 

@@ -27,7 +27,7 @@ import logging
 import os
 import pathlib
 import stat
-from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, final
 
 import lmdb
 
@@ -1134,19 +1134,57 @@ class LockedOutput(NamedTuple):
     """A reader of the directory's listing (committed beside the lock, else the cache's copy)."""
 
 
+@final
+class ListingLookupError(OSError):
+    """The ``OSError`` of looking up the listing that decides an output's ``*.pvt`` members,
+    raised only where checkout asks for it (``members_reader``'s ``attribute_listing_errors``),
+    so checkout can fail that output and the members it cannot decide. Its text is the error's.
+    """
+
+    def __init__(self, output_path: pathlib.Path, error: OSError) -> None:
+        super().__init__(*error.args)
+        self.filename = error.filename
+        self.filename2 = error.filename2
+        self.output_path = output_path
+        self.error = error
+
+
 def members_reader(
     project_root: pathlib.Path,
     locked: Callable[[pathlib.Path], LockedOutput],
     cache_dir: pathlib.Path,
+    *,
+    attribute_listing_errors: bool = False,
 ) -> Callable[[pathlib.Path], StageMembers]:
     """A reader of an output's own ``*.pvt`` members: ``stage_members`` of the claims that
     ``locked`` gives for the output (the hash its stage's lock records and that directory's
     listing) and the stage's ``nocommit:`` record, with ``cache_dir`` the cache object root.
-    Each output's claims are read once, when asked."""
+    Each output's claims are read once, when asked.
+
+    With ``attribute_listing_errors`` (checkout's), an ``OSError`` from looking up that listing
+    raises ``ListingLookupError`` naming the output, rather than leaving every ``*.pvt`` in it
+    to be decided without the listing. Every other caller reads as before."""
 
     @functools.cache
     def members_of(output_path: pathlib.Path) -> StageMembers:
         output = locked(output_path)
+        if (
+            attribute_listing_errors
+            and output.output_hash is not None
+            and types.is_dir_hash(output.output_hash)
+        ):
+            try:
+                members = (
+                    output.read_listing()
+                    if output.read_listing is not None
+                    else _cached_listing(output.output_hash, cache_dir)
+                )
+            except exceptions.PivotError:
+                members = None
+            except OSError as error:
+                raise ListingLookupError(output_path, error) from error
+            if members is not None:
+                output = output._replace(read_listing=lambda: members)
         claims = read_stage_claims(
             project_root,
             output.stage_name,

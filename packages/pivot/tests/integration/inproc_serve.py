@@ -36,48 +36,14 @@ from unittest import mock
 
 from pivot import cli
 from pivot.engine import agent_rpc
+from tests.integration import signal_state_probe
 
 _SOCKET = pathlib.Path(".pivot/agent.sock")
 
 
-def _handler_names() -> dict[str, str]:
-    return {
-        name: getattr(handler, "__name__", None) or str(handler)
-        for name, handler in (
-            ("SIGINT", signal.getsignal(signal.SIGINT)),
-            ("SIGTERM", signal.getsignal(signal.SIGTERM)),
-        )
-    }
-
-
 def _handlers() -> str:
-    names = _handler_names()
+    names = signal_state_probe.handler_names()
     return f"SIGINT={names['SIGINT']} SIGTERM={names['SIGTERM']}"
-
-
-def _kernel() -> dict[str, str]:
-    """Return, for SIGINT and SIGTERM, whether the kernel reports each blocked, ignored and
-    caught for this process (SigBlk, SigIgn and SigCgt in /proc/self/status)."""
-    masks = {
-        key: int(value, 16)
-        for key, _, value in (
-            line.partition(":")
-            for line in pathlib.Path("/proc/self/status").read_text().splitlines()
-        )
-        if key in ("SigBlk", "SigIgn", "SigCgt")
-    }
-    return {
-        f"{name}:{key}": "yes" if masks[key] & (1 << (signum - 1)) else "no"
-        for name, signum in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM))
-        for key in ("SigBlk", "SigIgn", "SigCgt")
-    }
-
-
-def _state() -> dict[str, object]:
-    """Return the signal state an application owns, read on the main thread."""
-    wakeup_fd = signal.set_wakeup_fd(-1)
-    signal.set_wakeup_fd(wakeup_fd)
-    return {"handlers": _handler_names(), "kernel": _kernel(), "wakeup_fd": wakeup_fd}
 
 
 def _status() -> str | None:
@@ -114,7 +80,7 @@ def _serve_with_own_signal_state(entry: str, handler: str, library: str | None) 
     wakeup_reader.setblocking(False)
     wakeup_writer.setblocking(False)
     signal.set_wakeup_fd(wakeup_writer.fileno())
-    report: dict[str, object] = {"before": _state()}
+    report: dict[str, object] = {"before": signal_state_probe.state()}
     handle_query = agent_rpc.AgentRpcHandler.handle_query
 
     async def _sample_query(
@@ -124,7 +90,10 @@ def _serve_with_own_signal_state(entry: str, handler: str, library: str | None) 
             # Sample on the serve thread, between runtime calls. A different thread can
             # catch the transient mask Linux uses while starting a process or thread.
             assert threading.current_thread() is threading.main_thread()
-            report["serving"] = {"handlers": _handler_names(), "kernel": _kernel()}
+            report["serving"] = {
+                "handlers": signal_state_probe.handler_names(),
+                "kernel": signal_state_probe.kernel(),
+            }
         return await handle_query(rpc, method, params)
 
     def _stop_once_serving() -> None:
@@ -140,7 +109,7 @@ def _serve_with_own_signal_state(entry: str, handler: str, library: str | None) 
     threading.Thread(target=_stop_once_serving, daemon=True).start()
     with mock.patch.object(agent_rpc.AgentRpcHandler, "handle_query", _sample_query):
         report["outcome"] = _serve(entry)
-    report["after"] = _state()
+    report["after"] = signal_state_probe.state()
     report["socket_left"] = _SOCKET.exists()
     report["python_handler_ran"] = caught
     try:
