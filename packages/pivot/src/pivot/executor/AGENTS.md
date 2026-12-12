@@ -122,7 +122,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     builds as `__build_class__(body, name)` and gets `type.__prepare__`'s exact-dict namespace.
     Its name operations run no code, also for a decorated class or one with a closure
     (`w4e-binding-after-a-lazy-alias`, `w14-decorated-plain-class-with-a-closure-read`). A bare
-    generic class `class Cap[T]:` is such a statement too (`w14b-bare-generic-class-is-plain`):
+    generic class `class Cap[T]:` is such a statement too (`w14b-bare-generic-class-is-plain`,
+    `w14b-bare-generic-class-nested-in-a-plain-class-is-plain`):
     its build call adds only the compiler's `.generic_base`, a `typing.Generic[...]` whose
     metaclass is `type`. Other statements (bases, keywords or `*`/`**` arguments, on a generic
     class too), and a body whose build call is unidentified, can take a metaclass's
@@ -227,10 +228,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     of `core._class_scope_quiet` and the two build-call patterns in `core._plain_build_call`.
     Both start with `MAKE_FUNCTION`, any `SET_FUNCTION_ATTRIBUTE` instructions and the name's
     `LOAD_CONST`. A class with no bases and no keywords then has `CALL 2`; a bare generic class
-    has `LOAD_DEREF` or `LOAD_FAST` of `.type_params`, `CALL_INTRINSIC_1`
-    `INTRINSIC_SUBSCRIPT_GENERIC`, `STORE_FAST_LOAD_FAST` of `.generic_base` (or `STORE_FAST`
-    then `LOAD_FAST` of it), then `CALL 3`. Before a change that widens `requires-python` in
-    `packages/pivot/pyproject.toml` lands, run these tests of `test_worker_pickling.py` with
+    has `LOAD_DEREF` or `LOAD_FAST` of `.type_params`, or `LOAD_DEREF __classdict__` then
+    `LOAD_FROM_DICT_OR_DEREF .type_params` when the generic class is nested in a class body.
+    These are followed by `CALL_INTRINSIC_1 INTRINSIC_SUBSCRIPT_GENERIC`,
+    `STORE_FAST_LOAD_FAST` of `.generic_base` (or `STORE_FAST` then `LOAD_FAST` of it), then
+    `CALL 3`. Before a change that widens `requires-python` in `packages/pivot/pyproject.toml`
+    lands, run these tests of `test_worker_pickling.py` with
     that change, under the proposed Python version. Their names hold `class_body`,
     `class_namespace`, `class_scope` or `base_global`, and no other test's name there does:
     ```bash
@@ -238,8 +241,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
       -k 'class_body or class_namespace or class_scope or base_global'
     ```
     - `test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpreter`: every
-      row of `_CLASS_BODY_READS`, the bare generic class (`w14b-bare-generic-class-is-plain`)
-      among them.
+      row of `_CLASS_BODY_READS`, the bare generic classes (`w14b-bare-generic-class-is-plain`,
+      `w14b-bare-generic-class-nested-in-a-plain-class-is-plain`) among them.
     - `test_a_class_namespace_operation_can_force_an_alias_before_a_later_binding`: ids
       `store-name`, `load-name` and `delete-name`.
     - `test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name`, the generic class

@@ -591,10 +591,12 @@ def _plain_build_call(instructions: Sequence[dis.Instruction], start: int) -> bo
     """Whether CPython 3.13's build call of a class statement with no bases and no keywords follows
     the class body's code constant at ``start``: ``MAKE_FUNCTION``, a ``SET_FUNCTION_ATTRIBUTE``
     for each attribute such as its closure, the name's ``LOAD_CONST`` and ``CALL 2``. A bare
-    generic class's build call instead subscripts ``typing.Generic`` with ``.type_params``
-    (``INTRINSIC_SUBSCRIPT_GENERIC``) and passes that ``.generic_base`` as its only base with
-    ``CALL 3``: its metaclass is ``type``. A generic class with another base or a keyword passes
-    more arguments, so it is not plain."""
+    generic class loads ``.type_params`` with ``LOAD_DEREF`` or ``LOAD_FAST``, or with
+    ``LOAD_DEREF __classdict__`` then ``LOAD_FROM_DICT_OR_DEREF .type_params`` when its generic
+    scope can see an enclosing class. Its build call subscripts ``typing.Generic`` with those
+    parameters (``INTRINSIC_SUBSCRIPT_GENERIC``) and passes that ``.generic_base`` as its only base
+    with ``CALL 3``: its metaclass is ``type``. A generic class with another base or a keyword
+    passes more arguments, so it is not plain."""
     following = (
         instructions[index]
         for index in range(start + 1, len(instructions))
@@ -611,12 +613,16 @@ def _plain_build_call(instructions: Sequence[dis.Instruction], start: int) -> bo
     step = next(following, None)
     if step is not None and step.opname == "CALL":
         return step.arg == 2
-    # Dotted names are the compiler's own, so no user base or keyword can match them.
-    if (
-        step is None
-        or step.opname not in ("LOAD_DEREF", "LOAD_FAST")
-        or step.argval != ".type_params"
-    ):
+    # Dotted names are the compiler's own, so neither load form can match a user base or keyword:
+    # LOAD_DEREF/LOAD_FAST of .type_params, or LOAD_DEREF __classdict__ then
+    # LOAD_FROM_DICT_OR_DEREF of .type_params when the generic scope can see an enclosing class.
+    if step is not None and step.opname == "LOAD_DEREF" and step.argval == "__classdict__":
+        step = next(following, None)
+        if step is None or step.opname != "LOAD_FROM_DICT_OR_DEREF":
+            return False
+    elif step is None or step.opname not in ("LOAD_DEREF", "LOAD_FAST"):
+        return False
+    if step.argval != ".type_params":
         return False
     step = next(following, None)
     if (

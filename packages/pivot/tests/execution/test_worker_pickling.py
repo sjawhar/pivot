@@ -4144,6 +4144,24 @@ def stage():
         pytest.param(
             _LOCKED_LIMIT
             + """\
+class Base:
+    pass
+
+
+def stage():
+    class Outer:
+        class Cap[T](Base):
+            type A = LIMIT
+            LIMIT = 3
+
+    return Outer.Cap.A.__value__
+""",
+            "'LIMIT'",
+            id="w13-alias-before-the-binding-in-a-nested-generic-class-with-a-base",
+        ),
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
 def stage():
     class Meta(type):
         @classmethod
