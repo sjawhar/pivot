@@ -150,6 +150,42 @@ their globals, and a global that one of those functions sets is the one the modu
 The worker loads them again with each stage, so a value one stage sets on them reaches no later
 stage.
 
+A function sent by value carries cloudpickle's selected globals plus module values read by
+class bodies and annotation scopes nested in it (`core._globals_sent`). A class-local binding
+avoids sending the same-named module value only when it is definitely bound when the read can
+occur. Generic method annotations read when the method is defined; lazy type aliases read when
+forced. Pivot finds these reads from code without executing user code.
+
+For an alias forced after the class statement, Pivot judges the need for a module value against
+the namespace the statement leaves. It does not track bindings added to the class afterward.
+With unsafe fingerprinting enabled so the captured lock reaches serialization, this stage is
+refused with `exceptions.UnsendableValueError` naming `LIMIT`:
+
+```python
+import threading
+
+LIMIT = threading.Lock()
+
+
+def stage():
+    class Cap:
+        type A = LIMIT
+
+    Cap.LIMIT = 3
+    return Cap.A.__value__
+```
+
+Plain Python and the prior pickler return `3` here. Pivot still selects the module lock because
+the class statement never binds `LIMIT`. This refusal is an accepted compatibility cost of the
+class-statement boundary, not a corrected execution failure. Put `LIMIT = 3` inside `Cap`'s
+body, before `type A = LIMIT`, to avoid sending the unrelated module lock.
+
+A binding made inside the class statement remains live: rebinding `Cap.LIMIT` to `9` before
+forcing the alias makes it read `9`. Deleting that class binding before forcing the alias keeps
+a loud `NameError`; Pivot substitutes no saved class value, module value or placeholder.
+These are serialization rules, not broader acceptance of captured values by fingerprinting.
+They change no fingerprint or cache schema: the stage pickle is not a cache key.
+
 Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
 whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function
 sent by value loads into it and a module object sent by value loads as its module, so a pool's
@@ -297,6 +333,9 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   another value (a lock in a list global, in a module sent whole that nothing in it reads, or in a
   class sent by value that no function it sends by value captures), keeps pickle's own error, which
   loky gives as `Could not pickle the task to send it to the workers.`
+
+The direct global reads above include those of nested class bodies and annotation scopes
+selected by `core._globals_sent`, under the class-statement boundary described above.
 
 The pickle can reach an unsendable value before a helper whose code reads it directly. If the
 value's own reduction or one of its checks fails before a direct read is known, Pivot retains

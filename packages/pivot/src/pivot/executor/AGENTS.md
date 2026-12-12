@@ -74,9 +74,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
   `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them, for the internals of a
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
-  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for the names of
-  the globals it sends with a function by value (`core._CODE_GLOBALS`); keep
-  `core._SUPPORTED_CLOUDPICKLE` in step, and check each before widening it.
+  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for its original
+  global-name extractor (`core._CODE_GLOBALS`, cloudpickle's `_extract_code_globals`), which
+  `core._globals_sent` extends. Keep `core._SUPPORTED_CLOUDPICKLE` in step, and check each before
+  widening it. Also check the metadata cloudpickle's `_function_getnewargs` already supplies in
+  `base_globals`: `__package__`, `__name__`, `__path__` and `__file__`. The selector must not add
+  these again for a class body's prologue (`core._BASE_GLOBAL_NAMES`);
+  `test_the_skipped_base_global_names_are_those_cloudpickle_carries` checks this contract.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
   function's reduce or whether a module of the four kinds that
   `test_pivot_sends_a_module_by_value_where_cloudpickle_does` lists goes by value, and its control
@@ -84,6 +88,46 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
+- `core._globals_sent` selects the globals a function sent by value carries.
+  `core._cloudpickle_function_reduce` replaces the function state's `__globals__` before
+  `core._Bindings.add_function` inventories it; `core._Bindings._add_carried` uses the same
+  selector for functions carried by a module or class. It preserves cloudpickle's original
+  names, values and order, then adds module globals read through nested class-body `LOAD_NAME`
+  and class annotation-scope `LOAD_FROM_DICT_OR_GLOBALS`. Only names present in the function's
+  globals add values; absent names and ordinary builtins add nothing.
+  - `core._class_body_states` tracks names definitely bound before each instruction. A local
+    shadow suppresses capture only where it is definitely bound at the read: branch joins
+    intersect bindings, and deletion removes one. Exception-table edges carry the state before
+    each protected instruction, so a handler keeps only what is bound at every instruction that
+    can raise. Neither an empty handler-entry state nor the final try-block state is correct.
+  - `core._class_body_global_reads`, `core._eager_class_annotation_reads` and
+    `core._lazy_class_annotation_reads` distinguish evaluation points. Generic method
+    annotations read when the method is defined; lazy aliases are judged at later instructions
+    that may run code and force them, and at class completion. This analysis reads code only,
+    never executing user code. `core._CLASS_SCOPE_GLOBALS` caches names by code, not values.
+  - The analysis covers the class statement, not later changes to the resulting class.
+    `test_worker_pickling.py`'s `_CLASS_BODY_READS` keeps these boundary controls:
+    - W10: the class binds `LIMIT = 3` and defines `type A = LIMIT`; deleting `Cap.LIMIT` after
+      the statement, before forcing the alias, keeps the loud `NameError`. No module fallback,
+      stale class value or placeholder is substituted.
+    - W10b: rebinding that existing class name to `Cap.LIMIT = 9` before forcing the alias uses
+      the live value `9`, without capturing the same-named module lock.
+    - W10c: where the class statement never binds `LIMIT`, adding `Cap.LIMIT = 3` afterward does
+      not stop the selector sending the module value. A sendable module value still permits the
+      alias to return `3`. A module lock instead causes a contextual `UnsendableValueError`
+      naming `LIMIT`, where the prior pickler returned `3`
+      (`test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fallback`).
+      This refusal is an accepted compatibility cost of the chosen boundary, not a corrected
+      failure or a claim that more precise tracking is impossible. Binding the name inside the
+      class statement avoids it.
+  - The bytecode and annotation-scope patterns are CPython 3.13's, including the immediate call
+    of a generic-parameter scope and `dis.Bytecode.exception_entries`. Before widening
+    `requires-python` in `packages/pivot/pyproject.toml`, run `test_worker_pickling.py`'s
+    W1–W10c cases, base-globals and original-globals-order checks, carried-function refusal
+    checks and shared-module-dictionary control against the proposed Python version.
+  This is a serialization rule, not broader acceptance of captured values. It changes no
+  fingerprint or cache schema: the stage pickle is not a cache key
+  (`run_history.compute_run_key`).
 - `core.Pickler.reducer_override`, `core._SubclassProbe.reducer_override`, `core._JobPickler`
   and `core._ModuleTrialPickler` share one serialization policy: a change to one affects all.
   Read their docstrings and `docs/architecture/execution.md`, "Library wrappers and values Pivot
