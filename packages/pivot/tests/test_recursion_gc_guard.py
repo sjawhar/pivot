@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import enum
 import functools
 import gc
 import io
@@ -14,8 +15,8 @@ import threading
 import time
 import types
 import typing
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypedDict, cast, final
+from collections.abc import Callable, Generator
+from typing import TYPE_CHECKING, Any, TypedDict, cast, final, override
 
 import anyio
 import click.testing
@@ -1181,11 +1182,157 @@ def test_gc_guard_nested_scopes_restore_state(enabled: bool) -> None:
         _helper_set_gc_enabled(before_enabled)
 
 
+class _EntryFault(enum.Enum):
+    BEFORE_DISABLE = enum.auto()
+    AFTER_DISABLE = enum.auto()
+    BEFORE_REGISTER = enum.auto()
+    AFTER_REGISTER = enum.auto()
+
+
+class _EntryInterruption(BaseException):
+    pass
+
+
+@final
+class _FailDisableGc:
+    def __init__(self, error: BaseException, *, after: bool) -> None:
+        self.error = error
+        self.after = after
+        self.armed = True
+        self.disable = gc.disable
+
+    def __call__(self) -> None:
+        if not self.armed:
+            self.disable()
+            return
+        self.armed = False
+        if self.after:
+            self.disable()
+        raise self.error
+
+
+class _FailThreadRegistration(dict[int, int]):
+    error: BaseException
+    after: bool
+    armed: bool
+
+    def __init__(self, depths: dict[int, int], error: BaseException, *, after: bool) -> None:
+        super().__init__(depths)
+        self.error = error
+        self.after = after
+        self.armed = True
+
+    @override
+    def __setitem__(self, ident: int, depth: int) -> None:
+        if not self.armed:
+            super().__setitem__(ident, depth)
+            return
+        self.armed = False
+        if self.after:
+            super().__setitem__(ident, depth)
+        raise self.error
+
+
+@pytest.fixture
+def isolated_gc_guard_entry(monkeypatch: pytest.MonkeyPatch) -> Generator[pytest.MonkeyPatch]:
+    before_enabled, before_thresholds = gc.isenabled(), gc.get_threshold()
+    try:
+        with monkeypatch.context() as isolated:
+            # A red assertion must not leave the old guard's leaked counts in the test process.
+            isolated.setattr(gc_guard, "_depth", 0)
+            isolated.setattr(gc_guard, "_was_enabled", False)
+            isolated.setattr(gc_guard, "_thread_depths", dict[int, int]())
+            yield isolated
+    finally:
+        gc.set_threshold(*before_thresholds)
+        _helper_set_gc_enabled(before_enabled)
+
+
+def _helper_failed_gc_entry(
+    monkeypatch: pytest.MonkeyPatch, fault: _EntryFault, error_type: type[BaseException]
+) -> None:
+    error = error_type("GC guard entry injection")
+    match fault:
+        case _EntryFault.BEFORE_DISABLE | _EntryFault.AFTER_DISABLE:
+            monkeypatch.setattr(
+                gc, "disable", _FailDisableGc(error, after=fault is _EntryFault.AFTER_DISABLE)
+            )
+        case _EntryFault.BEFORE_REGISTER | _EntryFault.AFTER_REGISTER:
+            monkeypatch.setattr(
+                gc_guard,
+                "_thread_depths",
+                _FailThreadRegistration(
+                    gc_guard._thread_depths, error, after=fault is _EntryFault.AFTER_REGISTER
+                ),
+            )
+    with pytest.raises(error_type) as caught, gc_guard.pause_gc():
+        pytest.fail("The injected entry failure was swallowed")
+    assert caught.value is error, "Failed entry must re-raise the original exception object"
+
+
+def _helper_later_balanced_gc_pause() -> None:
+    thresholds = gc.get_threshold()
+    # Starting enabled exposes stale counts even when the failed entry started disabled.
+    gc.enable()
+    with gc_guard.pause_gc():
+        assert not gc.isenabled(), "A later balanced pause must disable automatic GC"
+        assert gc.get_threshold() == thresholds, "A later pause changed thresholds on entry"
+    assert gc.isenabled(), "A later balanced pause must restore enabled automatic GC"
+    assert gc.get_threshold() == thresholds, "A later pause changed thresholds on exit"
+
+
+_ENTRY_ERROR_TYPES = [
+    pytest.param(MemoryError, id="memory-error"),
+    pytest.param(_EntryInterruption, id="base-exception"),
+]
+_REGISTRATION_FAULTS = [
+    pytest.param(_EntryFault.BEFORE_REGISTER, id="before-registration"),
+    pytest.param(_EntryFault.AFTER_REGISTER, id="after-registration"),
+]
+
+
+@pytest.mark.parametrize("error_type", _ENTRY_ERROR_TYPES)
+@pytest.mark.parametrize(
+    ("enabled", "fault"),
+    [
+        pytest.param(True, _EntryFault.BEFORE_DISABLE, id="enabled-before-disable"),
+        pytest.param(True, _EntryFault.AFTER_DISABLE, id="enabled-after-disable"),
+        pytest.param(True, _EntryFault.BEFORE_REGISTER, id="enabled-before-registration"),
+        pytest.param(True, _EntryFault.AFTER_REGISTER, id="enabled-after-registration"),
+        pytest.param(False, _EntryFault.BEFORE_REGISTER, id="disabled-before-registration"),
+        pytest.param(False, _EntryFault.AFTER_REGISTER, id="disabled-after-registration"),
+    ],
+)
+def test_gc_guard_failed_entry_restores_state(
+    isolated_gc_guard_entry: pytest.MonkeyPatch,
+    enabled: bool,
+    fault: _EntryFault,
+    error_type: type[BaseException],
+) -> None:
+    gc.set_threshold(711, 11, 11)
+    _helper_set_gc_enabled(enabled)
+    _helper_failed_gc_entry(isolated_gc_guard_entry, fault, error_type)
+    assert gc.isenabled() is enabled, "Failed entry must restore the collector's prior state"
+    assert gc.get_threshold() == (711, 11, 11), "Failed entry changed thresholds"
+    _helper_later_balanced_gc_pause()
+
+
+@contextlib.contextmanager
+def _helper_guard_pauses(count: int) -> Generator[None]:
+    with contextlib.ExitStack() as scopes:
+        for _ in range(count):
+            scopes.enter_context(gc_guard.pause_gc())
+        yield
+
+
 def _helper_guard_thread(
-    entered: threading.Event, leave: threading.Event, errors: list[BaseException]
+    entered: threading.Event,
+    leave: threading.Event,
+    errors: list[BaseException],
+    pauses: int = 1,
 ) -> None:
     try:
-        with gc_guard.pause_gc():
+        with _helper_guard_pauses(pauses):
             entered.set()
             assert leave.wait(timeout=_HANG_SECONDS), "The controller never released the pause"
     except BaseException as error:
@@ -1199,6 +1346,64 @@ def _helper_guard_entered(entered: threading.Event, errors: list[BaseException])
     assert entered.wait(timeout=_HANG_SECONDS), "The worker never entered its pause"
     if errors:
         raise BaseExceptionGroup("GC guard worker failed", errors)
+
+
+@contextlib.contextmanager
+def _helper_guard_pauses_elsewhere(count: int) -> Generator[None]:
+    if count == 0:
+        yield
+        return
+    entered, leave = threading.Event(), threading.Event()
+    errors = list[BaseException]()
+    thread = threading.Thread(target=_helper_guard_thread, args=(entered, leave, errors, count))
+    started = False
+    try:
+        thread.start()
+        started = True
+        _helper_guard_entered(entered, errors)
+        yield
+    finally:
+        leave.set()
+        if started:
+            thread.join()
+    if errors:
+        raise BaseExceptionGroup("GC guard worker failed", errors)
+
+
+@pytest.mark.parametrize("error_type", _ENTRY_ERROR_TYPES)
+@pytest.mark.parametrize("fault", _REGISTRATION_FAULTS)
+@pytest.mark.parametrize(
+    "enabled", [pytest.param(True, id="enabled-before"), pytest.param(False, id="disabled-before")]
+)
+@pytest.mark.parametrize(
+    "scope",
+    [
+        pytest.param(_helper_guard_pauses, id="this-thread"),
+        pytest.param(_helper_guard_pauses_elsewhere, id="another-thread"),
+    ],
+)
+@pytest.mark.parametrize(
+    "count", [pytest.param(1, id="one-pause"), pytest.param(2, id="two-pauses")]
+)
+def test_gc_guard_failed_entry_preserves_active_pause(
+    isolated_gc_guard_entry: pytest.MonkeyPatch,
+    scope: Callable[[int], contextlib.AbstractContextManager[None]],
+    count: int,
+    enabled: bool,
+    fault: _EntryFault,
+    error_type: type[BaseException],
+) -> None:
+    gc.set_threshold(711, 11, 11)
+    _helper_set_gc_enabled(enabled)
+    with scope(count):
+        assert not gc.isenabled(), "Existing pauses must disable automatic GC"
+        assert gc.get_threshold() == (711, 11, 11), "Existing pauses changed thresholds"
+        _helper_failed_gc_entry(isolated_gc_guard_entry, fault, error_type)
+        assert not gc.isenabled(), "Failed entry must not end existing pauses"
+        assert gc.get_threshold() == (711, 11, 11), "Failed entry changed thresholds"
+    assert gc.isenabled() is enabled, "The last existing pause must restore the original GC state"
+    assert gc.get_threshold() == (711, 11, 11), "The last existing exit changed thresholds"
+    _helper_later_balanced_gc_pause()
 
 
 @pytest.mark.parametrize(
@@ -1247,7 +1452,11 @@ def test_gc_guard_thread_overlap_keeps_gc_disabled_until_last_thread_exits(enabl
 
 
 def _helper_fork_gc_guard(
-    scope: Callable[[], contextlib.AbstractContextManager[None]], read_fd: int, write_fd: int
+    scope: Callable[[], contextlib.AbstractContextManager[None]],
+    read_fd: int,
+    write_fd: int,
+    *,
+    enable_fresh_probe: bool = False,
 ) -> int:
     child: int | None = None
     observations = dict[str, object]()
@@ -1269,6 +1478,8 @@ def _helper_fork_gc_guard(
     try:
         observations["after_inherited"] = gc.isenabled()
         observations["thresholds_after_inherited"] = list(gc.get_threshold())
+        if enable_fresh_probe:
+            gc.enable()
         with gc_guard.pause_gc():
             observations["fresh_inside"] = gc.isenabled()
             observations["thresholds_fresh_inside"] = list(gc.get_threshold())
@@ -1369,6 +1580,89 @@ def test_gc_guard_fork_child_restores_state(
             thread.join()
         gc.set_threshold(*before_thresholds)
         _helper_set_gc_enabled(before_enabled)
+
+
+@contextlib.contextmanager
+def _helper_failed_entry_fork_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    surviving: int,
+    fault: _EntryFault,
+    error_type: type[BaseException],
+) -> Generator[None]:
+    with _helper_guard_pauses(surviving):
+        _helper_failed_gc_entry(monkeypatch, fault, error_type)
+        yield
+
+
+@pytest.mark.parametrize("error_type", _ENTRY_ERROR_TYPES)
+@pytest.mark.parametrize("fault", _REGISTRATION_FAULTS)
+@pytest.mark.parametrize(
+    "enabled", [pytest.param(True, id="enabled-before"), pytest.param(False, id="disabled-before")]
+)
+@pytest.mark.parametrize(
+    "surviving",
+    [
+        pytest.param(0, id="no-surviving-pauses"),
+        pytest.param(1, id="one-surviving-pause"),
+        pytest.param(2, id="two-surviving-pauses"),
+    ],
+)
+@pytest.mark.parametrize(
+    "other_pauses",
+    [pytest.param(0, id="no-other-thread"), pytest.param(1, id="other-thread-paused")],
+)
+def test_gc_guard_failed_entry_fork_keeps_only_surviving_pauses(
+    isolated_gc_guard_entry: pytest.MonkeyPatch,
+    surviving: int,
+    other_pauses: int,
+    enabled: bool,
+    fault: _EntryFault,
+    error_type: type[BaseException],
+) -> None:
+    # Job/CI only: forking or reaping in the shared issue pod can end other agents' work.
+    gc.set_threshold(711, 11, 11)
+    _helper_set_gc_enabled(enabled)
+    with _helper_guard_pauses_elsewhere(other_pauses):
+        read_fd, write_fd = os.pipe()
+        try:
+            try:
+                child = _helper_fork_gc_guard(
+                    functools.partial(
+                        _helper_failed_entry_fork_scope,
+                        isolated_gc_guard_entry,
+                        surviving,
+                        fault,
+                        error_type,
+                    ),
+                    read_fd,
+                    write_fd,
+                    enable_fresh_probe=True,
+                )
+            finally:
+                os.close(write_fd)
+            parent_enabled = gc.isenabled()
+            status = _helper_wait_gc_guard_child(child)
+            observations = json.loads(os.read(read_fd, 65536))
+        finally:
+            os.close(read_fd)
+        assert os.waitstatus_to_exitcode(status) == 0, f"The child failed: {observations}"
+        assert observations == {
+            "at_fork": enabled and surviving == 0,
+            "thresholds_at_fork": [711, 11, 11],
+            "after_inherited": enabled,
+            "thresholds_after_inherited": [711, 11, 11],
+            "fresh_inside": False,
+            "thresholds_fresh_inside": [711, 11, 11],
+            "fresh_after": True,
+            "thresholds_fresh_after": [711, 11, 11],
+        }, "Failed entry must leave no phantom surviving pause in the child"
+        assert parent_enabled is (enabled and other_pauses == 0), (
+            "Forking must preserve only the parent's remaining real pauses"
+        )
+        assert gc.get_threshold() == (711, 11, 11), "Forking changed the parent's thresholds"
+    assert gc.isenabled() is enabled, "The parent's last real pause must restore its original state"
+    assert gc.get_threshold() == (711, 11, 11), "The parent's last exit changed thresholds"
+    _helper_later_balanced_gc_pause()
 
 
 def test_gc_guard_fork_callback_registered_first_can_pause() -> None:
