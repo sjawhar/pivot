@@ -158,11 +158,38 @@ defined; lazy type aliases read when forced.
 
 A class statement with no bases and no keywords builds as `__build_class__(body, name)`. Its
 namespace is an exact dict, whose name operations run no code, also with a decorator or closure.
-Other statements (bases, keywords, `*`/`**` arguments or generic classes), and an unidentified
-build call, may use a metaclass's `__prepare__` namespace. Pivot then counts `LOAD_NAME`,
+A bare generic class `class Cap[T]:` is such a statement too: its build call adds only the
+compiler's `.generic_base`, a `typing.Generic[...]` whose metaclass is `type`. Other statements
+(bases, keywords or `*`/`**` arguments, on a generic class too), and an unidentified build call,
+may use a metaclass's `__prepare__` namespace. Pivot then counts `LOAD_NAME`,
 `STORE_NAME`, `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF` as points where
 other code can force a lazy alias, using the bindings before each instruction. Pivot reads only
 code to decide this; it never evaluates bases or metaclasses.
+
+In a plain statement, one with no bases and no keywords or a bare generic class, these
+class-body shapes run no code either, so they are no points where a lazy alias can be forced:
+list displays (`BUILD_LIST`, `LIST_APPEND`, and `LIST_EXTEND` only of the compiler's constant
+tuple with no jump to it), dict displays with constant keys (`BUILD_CONST_KEY_MAP`), the join of
+an f-string (`BUILD_STRING`; formatting each field calls its `__format__` and is a point),
+keyword-only defaults, and the store of an annotated attribute into the body's own
+`__annotations__` (`STORE_SUBSCR`). That store stays code-free only while the compiler alone
+touches that dict: the body never binds or deletes `__annotations__`, loads it only for
+annotation stores with a constant string key, and no annotation scope of the body names it
+(`core._compiler_owned_annotations`). Any other use, such as `__annotations__[key] = 0` or
+`type B = __annotations__`, makes every annotation store a point, since a key the body put there
+can compare by user code. A one-key dict display such as `{"k": 1}` compiles to `BUILD_MAP`,
+which hashes its keys, and stays a point, as does every instruction Pivot does not know to be
+code-free.
+
+A class statement can also end by an exception it does not handle, and the stage can then force
+a lazy alias that escaped, such as one the body appended to a list, against the namespace as the
+raise left it. So in a plain statement Pivot also counts as such points a `del` of a name not
+definitely bound, and a read of a name not definitely bound that the `builtins` module lacks
+when the stage is pickled. That the function's globals hold the name when the stage is pickled
+proves nothing, since the stage can delete the global before the class statement runs.
+`SETUP_ANNOTATIONS` binds `__annotations__`, so an annotated attribute's load of it is no such
+point. Builtins added or removed at run time, and a closure read of an unbound enclosing
+variable, are not modelled.
 
 Body bindings remain the proof in either kind of statement. Pivot does not follow namespace
 changes by mappings, metaclasses, hooks, `locals()` or `exec`, or changes after the statement.
@@ -188,13 +215,20 @@ the class statement never binds `LIMIT`. A name only `__prepare__` seeds likewis
 module read. Binding the name in the class body avoids both refusals; in this example, put
 `LIMIT = 3` before `type A = LIMIT`.
 
-Two other shapes send the module value although the class body binds the name:
+Three other shapes send the module value although the class body binds the name:
 
-- In a statement with bases or keywords, a lazy scope created before the body binds its name
-  sends the module value. If that value is unsendable, bind the name before the lazy scope.
+- In a statement with bases or keywords, generic or not, a lazy scope created before the body
+  binds its name sends the module value. If that value is unsendable, bind the name before the
+  lazy scope.
 - A module global whose name the `builtins` module holds when the stage is pickled is sent
   whenever a class scope reads it, whatever the body binds. If it is unsendable, rename the module
   global, or the class binding and its reads, to a non-colliding name.
+- Pivot proves a binding by definite assignment, which follows no correlation between conditions
+  (`if flag: LIMIT = 3`, then `if flag: size = LIMIT`) and no binding made only inside a loop,
+  and it counts every instruction it does not know to be code-free as a point where a lazy alias
+  can be forced. A possible read or point without a proven class binding sends the module value.
+  If that value is unsendable, bind the name unconditionally before the read or the lazy alias,
+  or rename the class binding and its reads to a name no module global has.
 
 All these refusals are contextual `UnsendableValueError`s naming the module value: accepted
 compatibility costs, not corrected failures. They permit no stale value, placeholder or broader
@@ -205,8 +239,8 @@ supplied by cloudpickle is not sent twice.
 A class binding remains live: rebinding `Cap.LIMIT` to `9` before forcing the alias makes it
 read `9`. Deleting the binding, or a namespace dropping a body binding, keeps a loud `NameError`
 for a non-builtin name. If a module global shares the lost binding's name with a builtin held at
-pickling, the read uses the sent module value, never the builtin. Builtins added at run time are
-not modelled.
+pickling, the read uses the sent module value, never the builtin. Builtins added or removed at
+run time are not modelled.
 Neither are finalizers and weakref callbacks, garbage collection, other threads, signal handlers,
 trace/profile/monitoring hooks or a replaced `__build_class__`.
 
@@ -361,8 +395,9 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   class sent by value that no function it sends by value captures), keeps pickle's own error, which
   loky gives as `Could not pickle the task to send it to the workers.`
 
-The direct global reads above include those of nested class bodies and annotation scopes
-selected by `core._globals_sent`, under the class-statement and pickle-time builtin-name rules above.
+The direct global reads above include those of nested class bodies and annotation scopes that
+`core._globals_sent` selects under the class-statement rules above, which read builtin names
+when the stage is pickled.
 
 The pickle can reach an unsendable value before a helper whose code reads it directly. If the
 value's own reduction or one of its checks fails before a direct read is known, Pivot retains
