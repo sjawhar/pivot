@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 import anyio
 
 from pivot import discovery, fingerprint, metrics, state_dir
+from pivot.config import io as config_io
 from pivot.engine import engine
 from pivot.engine import types as engine_types
 from pivot.storage import state
@@ -71,6 +72,7 @@ class ReloadEvidence(TypedDict):
     after_flush: Candidate | None
     import_returned: bool
     reloads: list[engine_types.PipelineReloaded]
+    started: list[str]
     completions: list[StageCompletion]
 
 
@@ -129,20 +131,29 @@ def _helper_completed_candidate(
 class _ReloadSource:
     root: pathlib.Path
     pipeline_source: str
+    config_source: str | None
 
-    def __init__(self, root: pathlib.Path, pipeline_source: str) -> None:
+    def __init__(
+        self, root: pathlib.Path, pipeline_source: str, config_source: str | None = None
+    ) -> None:
         self.root = root
         self.pipeline_source = pipeline_source
+        self.config_source = config_source
 
     async def run(self, send: MemoryObjectSendStream[engine_types.InputEvent]) -> None:
         # There is no OS watcher in this driver: one public source delivers one complete edit.
         # Discovery, candidate production, reload rejection and stage execution remain real.
         (self.root / "stage_helpers.py").write_text(_REPLACEMENT_HELPER)
         (self.root / "pipeline.py").write_text(self.pipeline_source)
+        paths = [str(self.root / "pipeline.py"), str(self.root / "stage_helpers.py")]
+        if self.config_source is not None:
+            config_path = self.root / ".pivot" / "config.yaml"
+            config_path.write_text(self.config_source)
+            paths.append(str(config_path))
         await send.send(
             engine_types.CodeOrConfigChanged(
                 type="code_or_config_changed",
-                paths=[str(self.root / "pipeline.py"), str(self.root / "stage_helpers.py")],
+                paths=paths,
                 data_paths=[],
             )
         )
@@ -151,12 +162,14 @@ class _ReloadSource:
 
 class _ReloadEvents:
     reloads: list[engine_types.PipelineReloaded]
+    started: list[str]
     completions: list[StageCompletion]
     reloaded: anyio.Event
     finished: anyio.Event
 
     def __init__(self) -> None:
         self.reloads = list[engine_types.PipelineReloaded]()
+        self.started = list[str]()
         self.completions = list[StageCompletion]()
         self.reloaded = anyio.Event()
         self.finished = anyio.Event()
@@ -166,6 +179,8 @@ class _ReloadEvents:
             case "pipeline_reloaded":
                 self.reloads.append(event)
                 self.reloaded.set()
+            case "stage_started":
+                self.started.append(event["stage"])
             case "stage_completed":
                 self.completions.append(
                     StageCompletion(stage=event["stage"], status=event["status"])
@@ -186,6 +201,7 @@ async def _helper_reload(
     events = _ReloadEvents()
     targets: list[str] | None = None
     entered_read: int | None = None
+    config_source: str | None = None
     match mode:
         case "cancelled" | "rejected":
             entered_read, entered_write = os.pipe()
@@ -205,6 +221,9 @@ async def _helper_reload(
             # Only the helper's body changes. The stage's function identity, hence its cache
             # key, stays the same while its manifest and execution result must change.
             replacement = _PIPELINE
+        case "config-refused":
+            config_source = "core:\n  state_dir: s2\n  max_workers: [\n"
+            replacement = "import pathlib\n\npathlib.Path('import_started').touch()\n" + _PIPELINE
         case "pin":
             preamble = {"config": _CONFIG_EDIT, "symlink": _RELINK}[change]
             replacement = preamble + "\n" + _PIPELINE.replace("process", "fresh")
@@ -216,8 +235,10 @@ async def _helper_reload(
 
     # This is the Engine/add_source/add_sink lifetime used by serve_test_support, without
     # an RPC listener: the test needs one code-change event, not a second transport to drive it.
+    last_good_config = config_io.get_merged_config() if mode == "config-refused" else None
+    last_good_resolution = state_dir.resolution_for(root) if mode == "config-refused" else None
     async with engine.Engine(pipeline=pipeline, targets=targets, max_workers=1) as eng:
-        eng.add_source(_ReloadSource(root, replacement))
+        eng.add_source(_ReloadSource(root, replacement, config_source))
         eng.add_sink(events)
         with anyio.fail_after(60):
             async with anyio.create_task_group() as tasks:
@@ -229,12 +250,17 @@ async def _helper_reload(
                         assert os.read(entered_read, 1) == b"1"
                         assert eng.is_reloading, "quit must overlap the blocked real import"
                         assert not events.reloads, "no replacement reload may finish before quit"
-                    case "rejected" | "pin":
+                    case "rejected" | "pin" | "config-refused":
                         await events.reloaded.wait()
                         await eng.wait_for_fingerprints()
                     case "successful":
                         await events.finished.wait()
                         await eng.wait_for_fingerprints()
+                if mode == "config-refused":
+                    assert config_io.get_merged_config() is last_good_config
+                    assert state_dir.resolution_for(root) is last_good_resolution
+                    # The config refusal must leave the Engine's actual loaded object alone.
+                    assert eng._pipeline is pipeline
                 tasks.cancel_scope.cancel()
     if entered_read is not None and mode == "rejected":
         assert os.read(entered_read, 1) == b"1"
@@ -263,6 +289,7 @@ async def _helper_main(root: pathlib.Path, mode: str, storage: str, change: str)
             after_flush=after_flush,
             import_returned=(root / "import_returned").exists(),
             reloads=events.reloads,
+            started=events.started,
             completions=events.completions,
         )
         (root.parent / "manifest-evidence.json").write_text(json.dumps(evidence))

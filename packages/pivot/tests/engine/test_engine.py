@@ -14,7 +14,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, cast, final, override
+from typing import TYPE_CHECKING, NamedTuple, cast, final, override
 from unittest.mock import MagicMock
 
 import anyio
@@ -23,13 +23,13 @@ import loky.process_executor
 import networkx as nx
 import pytest
 
-from pivot import exceptions, loaders, parameters, project, types
+from pivot import config, exceptions, loaders, parameters, project, types
 from pivot.compose import Pipeline, stage
 from pivot.engine import engine as engine_mod
 from pivot.engine import graph as engine_graph
 from pivot.engine.engine import Engine
 from pivot.engine.sinks import ResultCollectorSink
-from pivot.engine.sources import OneShotSource
+from pivot.engine.sources import FilesystemSource, OneShotSource
 from pivot.engine.types import (
     CancelRequested,
     CodeOrConfigChanged,
@@ -67,14 +67,6 @@ def _helper_watch_scale(raw: dict[str, int]) -> dict[str, int]:
 @stage
 def _helper_watch_total(scaled: dict[str, int]) -> dict[str, int]:
     return {"total": sum(scaled.values())}
-
-
-@stage
-def _helper_watch_merge(
-    first: dict[str, int],
-    second: dict[str, int],
-) -> dict[str, int]:
-    return {**first, **second}
 
 
 @stage
@@ -903,52 +895,6 @@ async def test_engine_should_filter_path_returns_false_for_input_artifacts(
 
         # Input artifact should not be filtered (no producer)
         assert engine._should_filter_path(input_path) is False
-
-
-@pytest.mark.anyio
-async def test_engine_get_affected_stages_for_paths_returns_empty_without_graph() -> None:
-    """_get_affected_stages_for_paths() returns empty list when graph is None."""
-    async with Engine() as engine:
-        assert engine._graph is None
-        assert engine._get_affected_stages_for_paths([pathlib.Path("any/path.csv")]) == []
-
-
-@pytest.mark.anyio
-async def test_engine_get_affected_stages_for_paths_deduplicates(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Multiple changed inputs affecting one stage are returned once."""
-    (tmp_path / ".pivot").mkdir()
-    (tmp_path / ".git").mkdir()
-    raw_dir = tmp_path / "data" / "raw"
-    raw_dir.mkdir(parents=True)
-    (raw_dir / "first.json").write_text('{"first": 1}')
-    (raw_dir / "second.json").write_text('{"second": 2}')
-    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
-
-    with Pipeline("watch", root=tmp_path) as pipeline:
-        first = pipeline.input(
-            "first.json",
-            path="data/raw/first.json",
-            t=cast("type[dict[str, int]]", dict),
-        )
-        second = pipeline.input(
-            "second.json",
-            path="data/raw/second.json",
-            t=cast("type[dict[str, int]]", dict),
-        )
-        _helper_watch_merge(first, second)
-
-    async with Engine(pipeline=pipeline) as engine:
-        affected = engine._get_affected_stages_for_paths(
-            [
-                raw_dir / "first.json",
-                raw_dir / "second.json",
-            ]
-        )
-
-    assert affected == ["watch/_helper_watch_merge"]
 
 
 @pytest.mark.anyio
@@ -2666,3 +2612,278 @@ async def test_compute_explanation_saves_the_file_hashes_it_read(
     assert write_back.call_args.kwargs["timeout"] == 0
     assert write_back.call_args.kwargs["create"] is False
     assert saved == cache.hash_file(raw)[0]
+
+
+# Stage count/s reads data/a.txt, data/b.txt and the directory data/dir; count/t reads
+# data/a.txt; count/u reads count/s's output. .pivotignore names data/dir/ignored.txt
+_COUNT_PIPELINE = """\
+import pathlib
+
+from pivot import Pipeline, stage
+
+
+@stage
+def s(a: str, b: str, folder: pathlib.Path) -> str:
+    return a + b
+
+
+@stage
+def t(a: str) -> str:
+    return a
+
+
+@stage
+def u(value: str) -> str:
+    return value
+
+
+with Pipeline("count") as pipeline:
+    a = pipeline.input("a", path="data/a.txt", t=str)
+    b = pipeline.input("b", path="data/b.txt", t=str)
+    folder = pipeline.input("folder", path="data/dir", t=pathlib.Path)
+    u(s(a, b, folder))
+    t(a)
+"""
+
+
+_COUNT_FILES = {
+    "data/a.txt": "a",
+    "data/b.txt": "b",
+    "data/dir/x.txt": "x",
+    "data/dir/y.txt": "y",
+    "data/dir/ignored.txt": "ignored",
+    ".pivotignore": "/data/dir/ignored.txt\n",
+    "watch.log": "watch output",
+}
+
+
+def _helper_count_running(engine: Engine, root: pathlib.Path) -> None:
+    """count/s runs, so a change of its output waits for its end."""
+    engine._scheduler.set_state("count/s", StageExecutionState.RUNNING)
+
+
+def _helper_count_completed(engine: Engine, root: pathlib.Path) -> None:
+    """count/s completed and wrote its output, as the engine records it."""
+    engine._record_watch_output_stats("count/s")
+
+
+def _helper_count_deleted(engine: Engine, root: pathlib.Path) -> None:
+    """data/b.txt was deleted."""
+    (root / "data" / "b.txt").unlink()
+
+
+def _helper_count_unchanged(engine: Engine, root: pathlib.Path) -> None:
+    """Nothing runs and no input is gone."""
+
+
+class _CountCase(NamedTuple):
+    """A batch of changed paths (each relative to the root, ``$output`` for count/s's output),
+    the state ``prepare`` leaves, the ``Data changed`` lines the batch logs, the stages it runs,
+    and the events it defers for count/s."""
+
+    paths: list[str]
+    prepare: Callable[[Engine, pathlib.Path], None]
+    lines: list[str]
+    stages: list[list[str]]
+    deferred: list[str]
+
+
+_S_AND_U = ["count/s", "count/u"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _CountCase(
+                ["data/b.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="one-input",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/b.txt", "data/b.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="added-and-modified",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/b.txt", "watch.log"],
+                _helper_count_unchanged,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="log-in-project",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/a.txt", "data/b.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 2 file(s) affect 3 stage(s)"],
+                [["count/s", "count/t", "count/u"]],
+                [],
+            ),
+            id="two-inputs",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/dir/x.txt", "data/dir/y.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 2 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="two-in-directory",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/dir/ignored.txt", "data/b.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="ignored-and-input",
+        ),
+        pytest.param(_CountCase(["watch.log"], _helper_count_unchanged, [], [], []), id="only-log"),
+        pytest.param(
+            _CountCase(["data/dir/ignored.txt"], _helper_count_unchanged, [], [], []),
+            id="only-ignored",
+        ),
+        pytest.param(
+            _CountCase(
+                ["$output", "data/b.txt"],
+                _helper_count_running,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                ["$output"],
+            ),
+            id="executing-output-and-input",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/b.txt", "data/./b.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="two-spellings",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/b.txt"],
+                _helper_count_deleted,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="deleted-input",
+        ),
+        pytest.param(
+            _CountCase(
+                ["data/dir", "data/dir/x.txt"],
+                _helper_count_unchanged,
+                ["Data changed: 2 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="directory-and-member",
+        ),
+        pytest.param(
+            _CountCase(
+                ["$output", "data/b.txt"],
+                _helper_count_completed,
+                ["Data changed: 1 file(s) affect 2 stage(s)"],
+                [_S_AND_U],
+                [],
+            ),
+            id="own-output-write",
+        ),
+    ],
+)
+async def test_data_changed_line_counts_each_path_that_affects_a_stage_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: _CountCase,
+) -> None:
+    """The ``Data changed`` line counts each distinct changed path that affects a stage once,
+    and the stages it runs are the batch's affected stages."""
+    pipeline = helpers.discover_project(
+        tmp_path.resolve(), monkeypatch, _COUNT_FILES, _COUNT_PIPELINE
+    )
+    root = project.get_project_root()
+    output = store_mod.WorkspaceStore(
+        project_root=root, pipeline_name=pipeline.name, input_bindings=pipeline.input_bindings
+    ).resolve_display_path(pipeline.get_stage("count/s")["outs"][0])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("ab")
+    spelled = {"$output": str(output)}
+    executed = list[list[str]]()
+
+    async def _capture_execution(stages: list[str]) -> None:
+        executed.append(sorted(stages))
+
+    caplog.set_level(logging.INFO, logger=engine_mod.__name__)
+    async with Engine(pipeline=pipeline, parallel=False) as engine:
+        engine.add_source(FilesystemSource(watch_paths=[root]))
+        monkeypatch.setattr(engine, "_execute_affected_stages", _capture_execution)
+        case.prepare(engine, root)
+        await engine._handle_data_artifact_changed(
+            DataArtifactChanged(
+                type="data_artifact_changed",
+                paths=[spelled.get(path, f"{root}/{path}") for path in case.paths],
+            )
+        )
+        deferred = list(engine._deferred_events["count/s"])
+
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == engine_mod.__name__ and record.getMessage().startswith("Data changed")
+    ] == case.lines
+    assert executed == case.stages
+    assert deferred == [
+        DataArtifactChanged(type="data_artifact_changed", paths=[spelled[path]])
+        for path in case.deferred
+    ]
+
+
+_CONFIG_LOADER_FAILURE = RuntimeError("unexpected config loader failure")
+
+
+def _helper_failed_config_read(root: pathlib.Path) -> object:
+    raise _CONFIG_LOADER_FAILURE
+
+
+@pytest.mark.anyio
+async def test_reload_propagates_unexpected_config_loader_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error of the config read that is no config refusal ends the reload with that error:
+    it is not turned into a rejected reload, and the last good config and pipeline stay."""
+    pipeline = helpers.discover_project(
+        tmp_path.resolve(), monkeypatch, _COUNT_FILES, _COUNT_PIPELINE
+    )
+    previous_config = config.get_merged_config()
+    monkeypatch.setattr("pivot.config.io._load_merged_config", _helper_failed_config_read)
+
+    async with Engine(pipeline=pipeline, parallel=False) as engine:
+        with pytest.raises(RuntimeError) as caught:
+            await engine._reload_registry()
+
+        assert caught.value is _CONFIG_LOADER_FAILURE, f"the reload raised {caught.value!r}"
+        assert engine._require_pipeline() is pipeline, "the reload replaced the pipeline"
+        assert engine.pipeline_error is None, "the reload was rejected"
+    assert config.get_merged_config() is previous_config, "the merged config changed"

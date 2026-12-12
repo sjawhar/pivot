@@ -845,7 +845,8 @@ def test_a_pipeline_loaded_after_an_edit_reads_and_fills_the_new_state_dir_s_cac
 # uv run pytest -p no:xdist -p no:cacheprovider -vv --tb=long \
 #   "$case_file::test_aborted_reload_preserves_completed_manifest_candidates" \
 #   "$case_file::test_successful_reload_keeps_its_replacement_manifest_candidate" \
-#   "$case_file::test_reload_pins_manifest_state_before_import"
+#   "$case_file::test_reload_pins_manifest_state_before_import" \
+#   "$case_file::test_refused_config_reload_preserves_completed_manifest_candidates"
 
 
 def _helper_run_manifest_reload(
@@ -897,6 +898,37 @@ def test_aborted_reload_preserves_completed_manifest_candidates(
     assert original["producing_directory"] == str(root / "s1")
     assert evidence["after_flush"] == original, evidence
     with state.StateDB(root / "s1", readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(original["value"])
+    assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())
+
+
+@pytest.mark.parametrize(
+    "storage",
+    [
+        pytest.param("buffered", id="buffered"),
+        pytest.param("persisted", id="persisted"),
+    ],
+)
+def test_refused_config_reload_preserves_completed_manifest_candidates(
+    tmp_path: pathlib.Path, storage: str
+) -> None:
+    home, root = _project(tmp_path, "libstate")
+    (root / "s2").mkdir()
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, ["config-refused", storage, ""])
+
+    assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    error = evidence["reloads"][0]["error"]
+    assert error is not None, evidence["reloads"]
+    assert str(root / ".pivot" / "config.yaml") in error, error
+    assert not (root / "import_started").exists(), "a config refusal must precede user import"
+    assert not evidence["started"], evidence["started"]
+    assert not evidence["completions"], evidence["completions"]
+    assert not (root / "data" / "test" / "process.txt").exists()
+    original = evidence["original"]
+    assert original["producing_directory"] == str(root / "libstate")
+    assert evidence["after_flush"] == original, evidence
+    with state.StateDB(root / "libstate", readonly=True) as db:
         assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(original["value"])
     assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())
 
