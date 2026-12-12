@@ -21,7 +21,9 @@ command is plain. An instrumented command runs with ``DIAG6_OUT`` naming a direc
 which must then hold exactly one record.
 
 ``control`` runs the real-code control on a separate ``chain-10`` project: cold (plain), warm
-(fine), touch (fine) and warm again (coarse), the variants in turn.
+(fine), touch (fine) and warm again (coarse), the variants in turn. ``control-fan`` runs a fan-10
+cold (plain) then edit (coarse), so the single-submit path anchors of the fan analysis are tried
+on real code before the measured run.
 """
 
 from __future__ import annotations
@@ -66,6 +68,11 @@ def plan() -> tuple[str, list[tuple[run.Kind, int, str]]]:
             (run.Kind.WARM, 0, "fine"),
             (run.Kind.TOUCH, 1, "fine"),
             (run.Kind.WARM, 2, "coarse"),
+        ]
+    if mode == "control-fan":
+        return "fan-10", [
+            (run.Kind.COLD, 0, "plain"),
+            (run.Kind.EDIT, 0, "coarse"),
         ]
     raise SystemExit(f"unknown mode {mode!r}")
 

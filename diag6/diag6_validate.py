@@ -208,7 +208,7 @@ def main(out_path: str) -> int:
     # 7. The thread ledger: an ended thread and a live one read through its CPU clock
     ended = threading.Thread(target=lambda: spin(40), name="c7-ended")
     ended.start()
-    ended.join()
+    ended.join(5)
     exited = [entry for entry in state["exited"] if entry["name"] == "c7-ended"]  # pyright: ignore
     check("7 ended thread ledger ms", exited[0]["cpu_ns"] / MS if exited else -1, 36, 70)
     gate = threading.Event()
@@ -217,14 +217,14 @@ def main(out_path: str) -> int:
     def live_body() -> None:
         spin(40)
         spun.set()
-        gate.wait()
+        gate.wait(10)
 
     live = threading.Thread(target=live_body, name="c7-live")
     live.start()
-    spun.wait()
+    check("7 live control reached its wait", float(spun.wait(5)), 1, 1)
     live_cpu = thread_cpu(live)
     gate.set()
-    live.join()
+    live.join(5)
     check("7 live thread clock ms", (live_cpu or -MS) / MS, 36, 70)
 
     # Thread._delete removes a thread from enumerate() before the outer bootstrap publishes its
@@ -241,13 +241,13 @@ def main(out_path: str) -> int:
     transition.start()
     with state["clock_lifetime"]:
         finish_target.set()
-        delete_reached.wait()
+        check("19 thread reached deregistration", float(delete_reached.wait(5)), 1, 1)
         state["snapshot"]("control-transition")
         transition_snap = state["snapshots"][-1]
         present = [t for t in transition_snap["threads"] if t["native_id"] == transition.native_id]
         check("19 deregistered thread stays live until exit publication",
               float(len(present) == 1 and present[0]["cpu_ns"] is not None), 1, 1)
-    transition.join()
+    transition.join(5)
     check("19 exited thread leaves live registry", float(id(transition) not in state["live_threads"]), 1, 1)
     check("19 exited thread publishes once",
           float(sum(e["native_id"] == transition.native_id for e in state["exited"])), 1, 1)
@@ -418,10 +418,10 @@ def main(out_path: str) -> int:
     def unguarded_body() -> None:
         threading.current_thread()
         unguarded_ready.set()
-        unguarded_release.wait()
+        unguarded_release.wait(10)
 
     _thread.start_new_thread(unguarded_body, ())
-    unguarded_ready.wait()
+    check("18 unguarded thread started", float(unguarded_ready.wait(5)), 1, 1)
     dummies = [t for t in threading.enumerate() if isinstance(t, threading._DummyThread)]  # noqa: SLF001
     check("18 unguarded thread clock refused", float(bool(dummies) and all(thread_cpu(t) is None for t in dummies)), 1, 1)
     unguarded_release.set()

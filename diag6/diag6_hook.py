@@ -481,7 +481,7 @@ def install(*, force: bool = False) -> None:
                     "process_cpu_s": usage.ru_utime + usage.ru_stime,
                     "threads": threads,
                     "exited": list(exited),
-                    "self_ns": {str(tid): ns for tid, ns in self_ns.items()},
+                    "self_ns": {str(tid): ns for tid, ns in dict(self_ns).items()},
                 }
             )
         charge(threading.get_ident(), thread_ns() - c0, stack())
