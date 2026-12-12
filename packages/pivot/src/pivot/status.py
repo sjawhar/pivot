@@ -74,7 +74,7 @@ from pivot.executor import worker
 from pivot.remote import batch, protocol, run_cache
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import listing, lock, member_skip, track
+from pivot.storage import listing, lock, member_skip, path_forms, track
 from pivot.storage import state as state_mod
 from pivot.storage import store as store_mod
 from pivot.types import (
@@ -1185,7 +1185,8 @@ def _restore_reads(
     identity, that the restore of ``restorable`` changes and its explanation reads from the disk:
     one that is, holds or lies inside a restorable path, by its path or resolved path
     (``engine.graph.tracked_overlap``, which names that path), and takes no hash from a ``.pvt``
-    (``explain.find_tracked_hash``, with the explanation's store, cache and tracked trie)."""
+    by either form (``explain.find_tracked_hash``, with the explanation's store, cache and
+    tracked trie, as ``explain.dependency_hashes`` looks it up)."""
     store = _make_workspace_store(pipeline)
     tracked_trie = _tracked_trie(restorable)
     overlap = engine_graph.tracked_overlap(restorable)
@@ -1195,7 +1196,10 @@ def _restore_reads(
         tracked = overlap(path)
         if tracked is None:
             continue
-        if explain.find_tracked_hash(path, restorable, tracked_trie, store.cache_dir) is not None:
+        if any(
+            explain.find_tracked_hash(form, restorable, tracked_trie, store.cache_dir) is not None
+            for form in path_forms.forms(path)
+        ):
             # The explanation takes its hash from the .pvt, the hash the restore brings back
             continue
         reads.setdefault(stage_name, {})[dep.identity] = RestoreLimit(stage_name, path, tracked)

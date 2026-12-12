@@ -499,7 +499,7 @@ def _helper_stale_committed_listing(runner: CliRunner, cwd: pathlib.Path) -> Non
 def _helper_subdirectory_removed(runner: CliRunner, cwd: pathlib.Path) -> None:
     """p/plan reads data/raw/images/sub/, a subdirectory of the tracked directory
     data/raw/images/. After the first run images is removed; the cache keeps its listing and
-    objects. So the path the notice takes at the lock's hash is missing from the disk."""
+    objects. So p/plan's input is missing from the disk, and images' listing records it."""
     helpers.write_pipeline(cwd, "p", _MAPPED_OVER_A_SUBDIRECTORY_CODE)
     helpers.write_pipeline(cwd, "alpha", helpers.one_stage_pipeline_code("alpha", "stage_a"))
     images = cwd / "data" / "raw" / "images"
@@ -738,16 +738,14 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
         pytest.param(
             _Row(
                 _helper_subdirectory_removed,
-                {
-                    "alpha/stage_a": _UNCHANGED,
-                    **_helper_waiting("Missing deps: images/sub", outcome="cannot_run"),
-                },
-                reader="p/plan",
+                # The dry run takes images/sub's hash from images' listing, as the restore brings
+                # it back, so it finds p/plan current and expands p/cut, as the run does
+                {"alpha/stage_a": _UNCHANGED, "p/plan": _UNCHANGED, "p/cut@a": _UNCHANGED},
+                reader=None,
                 plan="cached",
                 expanded=True,
-                read=("data/raw/images/sub", "data/raw/images"),
             ),
-            id="restored-input-missing-from-the-disk",
+            id="restored-subdirectory-missing-from-the-disk",
         ),
         pytest.param(
             _Row(
@@ -771,7 +769,7 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notice_agrees_with_the_ru
     """On each row's tree --checkout-missing restores a missing tracked file whose object the
     cache holds. The dry run with it exits 0 with the row's document and prints the row's
     notice, or none. The run with it on the same tree then finds p/plan cached and expands p/cut
-    exactly where the dry run printed the notice."""
+    exactly where the dry run printed the notice: where the dry run shows p/cut not expanded."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         row.setup(runner, cwd)
 
@@ -800,7 +798,10 @@ def test_repro_all_dry_run_keep_going_checkout_missing_notice_agrees_with_the_ru
         )
         plan = helpers.completed_stages(ran.stdout)["p/plan"]["status"]
         assert (plan, expanded) == (row.plan, row.expanded), ran.output
-        assert bool(notices) == (plan == "cached" and expanded), "the dry run and the run agree"
+        shown_waiting = "p/cut" in json.loads(dry_run.stdout)["stages"]
+        assert bool(notices) == (plan == "cached" and expanded and shown_waiting), (
+            "the dry run and the run agree"
+        )
 
 
 # =============================================================================

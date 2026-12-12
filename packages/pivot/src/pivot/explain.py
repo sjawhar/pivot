@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from pivot import exceptions, parameters, project, reads, registry, skip, types
 from pivot.executor import worker
-from pivot.storage import listing, lock, state, track
+from pivot.storage import listing, lock, path_forms, state, track
 from pivot.storage import store as store_mod
 from pivot.types import (
     ArtifactIdentity,
@@ -259,11 +259,11 @@ def find_tracked_hash(
 ) -> HashInfo | None:
     """Find hash for dep from tracked files data.
 
-    Returns HashInfo if dep is tracked (exact match or inside tracked directory, found in its
-    listing), None otherwise. ``tracked_trie`` keys each path of ``tracked_files`` by its
-    ``Path.parts``. A missing dependency's explanation takes its hash from here
-    (``WorkspaceObserver``), and the dry run's notice of a restore it cannot follow asks the
-    same, with the same store and cache (``status.restore_limits``).
+    Returns HashInfo if dep is tracked (exact match, or a file or directory inside a tracked
+    directory, found in its listing), None otherwise. ``tracked_trie`` keys each path of
+    ``tracked_files`` by its ``Path.parts``. A missing dependency's explanation takes its hash
+    from here (``WorkspaceObserver``), and the dry run's notice of a restore it cannot follow
+    asks the same, with the same store and cache (``status.restore_limits``).
     """
     tracked_path = _find_tracked_ancestor(dep, tracked_trie)
     if not tracked_path:
@@ -283,12 +283,52 @@ def find_tracked_hash(
     except exceptions.ListingMissingError:
         return None
 
-    relpath = str(dep.relative_to(tracked_path))
+    relpath = dep.relative_to(tracked_path).as_posix()
     for entry in members["files"]:
         if entry["relpath"] == relpath:
             return types.FileHash(hash=entry["hash"], isexec=entry["isexec"])
 
-    return None  # Path not found in the listing
+    directory = _sub_listing(members, relpath)
+    if directory is None:
+        return None  # Path not found in the listing
+    return listing.record_of(directory, listing.encode(directory))
+
+
+def _sub_listing(members: listing.DirListing, relpath: str) -> listing.DirListing | None:
+    """The listing of the directory ``relpath`` inside the directory that ``members`` lists, as
+    hashing it on disk once restored lists it; None when ``members`` holds no such directory."""
+    prefix = f"{relpath}/"
+    files = list[types.DirManifestEntry]()
+    for entry in members["files"]:
+        if entry["relpath"].startswith(prefix):
+            member = entry.copy()
+            member["relpath"] = entry["relpath"].removeprefix(prefix)
+            files.append(member)
+    empty_dirs = [
+        path.removeprefix(prefix) for path in members["empty_dirs"] if path.startswith(prefix)
+    ]
+    if not files and not empty_dirs and relpath not in members["empty_dirs"]:
+        return None
+    return listing.DirListing(files=files, empty_dirs=empty_dirs)
+
+
+def tracked_directory_listing(
+    dep: Path,
+    tracked_files: Mapping[str, track.PvtData],
+    tracked_trie: pygtrie.Trie[str],
+    cache_dir: pathlib.Path | None,
+) -> listing.DirListing:
+    """The listing of directory ``dep``, a tracked directory or one inside it, which
+    ``find_tracked_hash`` gave a directory hash. Raises ``ListingMissingError`` or
+    ``CorruptListingError`` when the tracked directory's listing cannot be read."""
+    tracked_path = _find_tracked_ancestor(dep, tracked_trie)
+    assert tracked_path is not None, "find_tracked_hash found the tracked directory"
+    members = track.tracked_members(tracked_path, tracked_files[str(tracked_path)], cache_dir)
+    if dep == tracked_path:
+        return members
+    directory = _sub_listing(members, dep.relative_to(tracked_path).as_posix())
+    assert directory is not None, "find_tracked_hash found the directory in the listing"
+    return directory
 
 
 class DependencyHashes(NamedTuple):
@@ -340,16 +380,20 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
             ref = next(ref for ref in deps.values() if types.identity_key(ref.identity) == dep_key)
             tracked_hash = None
             if tracked_files is not None and tracked_trie is not None:
+                # By its path, else through the symlinks on it, as the restore that brings the
+                # tracked file back is found (``engine.graph.tracked_overlap``)
                 dep_path = project.normalize_path(store.checkout(ref))
-                tracked_hash = find_tracked_hash(
-                    dep_path, tracked_files, tracked_trie, store.cache_dir
-                )
+                for form in path_forms.forms(dep_path):
+                    tracked_hash = find_tracked_hash(
+                        form, tracked_files, tracked_trie, store.cache_dir
+                    )
+                    if tracked_hash is not None:
+                        dep_path = form
+                        break
                 if tracked_hash is not None and types.is_dir_hash(tracked_hash):
-                    # Only the tracked directory itself gives a directory hash, so its .pvt
-                    # is the one at this path. A .pvt keeps every file; the dependency hash
-                    # leaves out what .pivotignore names, as hashing the restored input
-                    # would, and the filtered hash comes from the whole listing.
-                    pvt_data = tracked_files[str(dep_path)]
+                    # A .pvt keeps every file; the dependency hash leaves out what
+                    # .pivotignore names, as hashing the restored input would, and the filtered
+                    # hash comes from the directory's whole listing.
                     with contextlib.suppress(
                         exceptions.ListingMissingError, exceptions.CorruptListingError
                     ):
@@ -360,7 +404,11 @@ def dependency_hashes(  # noqa: PLR0913 - one value per source a dependency's ha
                             ref,
                             tracked_hash,
                             functools.partial(
-                                track.tracked_members, dep_path, pvt_data, store.cache_dir
+                                tracked_directory_listing,
+                                dep_path,
+                                tracked_files,
+                                tracked_trie,
+                                store.cache_dir,
                             ),
                         )
             if tracked_hash is None and allow_missing and recorded is not None:

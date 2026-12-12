@@ -921,16 +921,16 @@ def _helper_restore_read(
 def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_misses_the_restore(
     mock_discovery: Pipeline, runner: click.testing.CliRunner
 ) -> None:
-    """A dry run with --checkout-missing takes a dependency's hash from a .pvt only for a
-    restorable path itself and for a file of a restorable directory's listing; it reads any
-    other dependency from the disk. So these stages read a path the restore changes: dir reads
-    an existing directory that holds the restorable file dir/f.txt, link a symlink to that
-    directory, sub a subdirectory of the restorable directory images, alias a path that reaches
-    the restorable file inputs/x.txt through a symlink, and pair both dir and sub, each named.
-    file, images and png read a restorable path or a file of its listing, and input reads the
-    directory input, which holds none: path parts decide, so inputs/x.txt is not inside input,
-    though its path starts with input's. The dependencies are those the dry run's
-    get_runnable_stages finds present."""
+    """A dry run with --checkout-missing takes a dependency's hash from a .pvt for a restorable
+    path itself, a file or a subdirectory of a restorable directory's listing, and a path that
+    reaches one of these through a symlink; it reads any other dependency from the disk. So
+    these stages read a path the restore changes: dir reads an existing directory that holds the
+    restorable file dir/f.txt, link a symlink to that directory, and pair dir besides the
+    subdirectory sub of the restorable directory images, which it names alone. file, images, sub
+    and png read a restorable path or a member of its listing, alias reaches the restorable file
+    inputs/x.txt through a symlink, and input reads the directory input, which holds none: path
+    parts decide, so inputs/x.txt is not inside input, though its path starts with input's. The
+    dependencies are those the dry run's get_runnable_stages finds present."""
     raw = mock_discovery.root / "data" / "raw"
     (raw / "dir").mkdir(parents=True)
     (raw / "dir" / "present.txt").write_text("present")
@@ -984,18 +984,11 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
 
     reads = status._restore_reads(mock_discovery, runnable.present, found.restorable)
 
-    held, images, x = raw / "dir" / "f.txt", raw / "images", raw / "inputs" / "x.txt"
+    held = raw / "dir" / "f.txt"
     assert reads == {
         "test/dir": _helper_restore_read(mock_discovery, "dir", "path", raw / "dir", held),
         "test/link": _helper_restore_read(mock_discovery, "link", "path", raw / "link", held),
-        "test/sub": _helper_restore_read(mock_discovery, "sub", "path", images / "sub", images),
-        "test/alias": _helper_restore_read(
-            mock_discovery, "alias", "path", raw / "alias" / "x.txt", x
-        ),
-        "test/pair": {
-            **_helper_restore_read(mock_discovery, "pair", "first", raw / "dir", held),
-            **_helper_restore_read(mock_discovery, "pair", "second", images / "sub", images),
-        },
+        "test/pair": _helper_restore_read(mock_discovery, "pair", "first", raw / "dir", held),
     }
     assert (
         status.restore_limits(
