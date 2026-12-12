@@ -94,6 +94,10 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   states hit; adding or deleting a missing member misses; rebuilt replays match fresh walks.
   The `configured-loader-through-its-own-global` control keeps loader config separate from
   the global binding of its class and adds no `values:` entry.
+- **`test_shared_key_rank_ties.py`** - Same-named inherited loaders keep their ordinary suffixed
+  member keys. Set and frozenset swaps preserve joint holder observations despite equal tags;
+  distinct-tag tuples retain their first ordinary value. Complete manifests agree across
+  separate processes and creation orders; equal singleton observations still add no value entry.
 - **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
   after a true unchanged stored hit: defining-holder changes cannot replay a stale `values:` digest.
 - **`test_shared_key_partial_owner_replay.py`** - A repeated partial argument that aliases one
@@ -319,6 +323,11 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | A same-named helper's scalar default is reassigned or edited in source; either helper's body changes | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row1-add-default`, `row2-edit-default`, `row4-first-default`, `row4-second-default`, `row3-first-body`, `row3-second-body`) |
 | A changed literal list or immutable tuple default changes again | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row17-default-changed-literal`, `row17-default-immutable-text`) |
 | Three holders repeat values, change their value set or swap the non-first values; factory methods share a definition line | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row5-duplicate-value`, `row5-set-values`, `row5-swap-values`, `factory-same-line-swap`) |
+| Three same-code functions in a set or frozenset swap non-first values under equal reach tags, in either direction | Yes (joint observations retain the pairing) | `test_shared_key_rank_ties.py::test_unordered_holder_swaps_change_the_manifest` |
+| The same unordered holder graph is created in separate processes in all six creation orders | No change (complete manifest bytes agree despite different native first holders) | `test_shared_key_rank_ties.py::test_tied_holder_manifests_are_process_deterministic` |
+| Distinct-tag tuple holders swap non-first values while their first ordinary value is not the minimum | Yes (ordinary first value retained) | `test_shared_key_rank_ties.py::test_tuple_holder_swaps_change_the_manifest` |
+| Equal VALUE observations share tied tags beside differing LABEL observations | No VALUE aggregate (eligibility remains per key) | `test_shared_key_rank_ties.py::test_tied_holder_equal_observations_add_no_value_entry` |
+| A factory-local loader subclass inherits a member from a base with the same qualified name, held in a partial | No key change (ordinary member keeps the loader node's identity suffix) | `test_shared_key_rank_ties.py::test_same_named_held_loader_inheritance_keeps_ordinary_keys` |
 | Class or receiver scalar/enum constants, an external callable, or a closure cell under a shared key changes | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`const-within-node`, `row17-self-scalar-const`, `row17-self-enum-const`, `row17-class-read-enum-const`, `row17-class-attr-ext`, `row17-class-attr-closure-cell-first`) |
 | Partial args, keywords, nested `.func` targets or partialmethod members change | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`partial-args-within-node`, `partial-keywords-within-node`, `round6-partial-func-second`, `round6-partialmethod-member-first`) |
 | Cache settings, a wrapper-held instance or external wrapper target changes | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row17-lru-cache-parameters-second`, `row17-wrapped-instance-selfref`, `round6-wrapped-ext-first`) |

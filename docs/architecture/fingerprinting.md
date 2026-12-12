@@ -89,7 +89,8 @@ retargeted during the pass is followed.
 Distinct reached objects can share an ordinary manifest key, for example when a module defines
 the same function or class name twice. `fingerprint._project` adds `values:<key>` only when that
 value key has at least two distinct holders and the union of their observations has at least two
-distinct members. The ordinary entries keep their existing values and keys.
+distinct members. Ordinary keys do not change. Ordinary values keep first-reached selection
+except for an eligible key whose holder tags tie, as described below.
 
 A holder is the runtime object that holds a binding: a function, class, module namespace or
 loader instance. `_binding_scope` records each considered binding. `_project` groups those
@@ -114,6 +115,16 @@ family includes the key, using walk steps such as `g:_FIRST`, `m:method` and `ca
 loader-member tag also includes `mro:<i>`, the defining class's index on the queried loader
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
 before hashing makes the digest independent of object addresses and process identity.
+
+Equal-form members of a set or frozenset can share one tag. Sorting per-key observations alone
+would lose which values occur together on each holder. Each tied holder therefore adds a digest
+of its complete, sorted cross-key observations to its per-key record. That joint record is hashed
+once per holder and its digest reused, rather than copying it into every key's payload.
+
+Only an eligible key with tied tags chooses its ordinary value deterministically: the least
+final `node.entries[key]` value among contributing nodes, never an overwritten historical write.
+Distinct tags, one holder, a singleton observation union and all-absent observations keep
+first-reached ordinary selection. This exception cannot add a rerun to stages without `values:`.
 
 Manifest-cache replay preserves that holder partition as well as each read's value token. The
 recording projection compiles a validation-only graph from the renderer's own binding members
@@ -659,8 +670,8 @@ file name gives a function the same code as the file's:
 - The bounds and constraints of such a function's type parameters are read from the file's text,
   not from the function.
 - Such a function and the file's own function of the same qualified name take the same manifest
-  key. Ordinary entries keep their first-reached value, but each holder's value observations,
-  including absence, also count through `values:` under the [shared-value rule](#shared-value-keys).
+  key. Each holder's value observations, including absence, count through `values:` under the
+  [shared-value rule](#shared-value-keys), which also defines ordinary selection when tags tie.
 
 An ordinary edit of an annotation or a bound changes the file's bytes, so the stages that use the
 file rerun. Even for such a function, other annotations, bounds or constraints change behavior

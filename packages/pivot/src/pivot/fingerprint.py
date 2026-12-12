@@ -2314,16 +2314,39 @@ def _compile_holder_program(
     return programs
 
 
+def _tied_holder_digests(
+    holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]], tied_owners: set[int]
+) -> dict[int, str]:
+    """Preserve cross-key pairing for tied tags without repeating complete owner records."""
+    if not tied_owners:
+        return {}
+    records = {identity: list[tuple[str, list[str | None]]]() for identity in tied_owners}
+    for key in sorted(holders):
+        for identity, (_, values) in holders[key].items():
+            if identity not in records:
+                continue
+            observations = cast("set[str | None]", values) if values else {None}
+            records[identity].append(
+                (key, sorted(observations, key=lambda value: json.dumps(value)))
+            )
+    return {
+        identity: xxhash.xxh64(json.dumps(record, separators=(",", ":")).encode()).hexdigest()
+        for identity, record in records.items()
+    }
+
+
 def _project(
     root: _Node, manifest: dict[str, str], *, recording: bool = False
 ) -> list[tuple[tuple[str, ...], str]]:
     """Project each reachable node once, breadth-first with edges ordered by their paths.
 
-    Ordinary entries keep their first-reached value. Binding members retain every write and
-    absence across producer sites, grouped by binding and owner identity. Only a key with at
-    least two holders and at least two distinct observations gains `values:<key>`, hashed with
-    stable first-reach tags, never owner addresses. Code contributions stay separate. Refusals
-    and, with `recording`, reads use each node's first-reach path as before.
+    Ordinary entries keep their first-reached value unless an eligible key's holder tags tie;
+    that key uses the least final node value. Binding members retain every write and absence
+    across producer sites, grouped by binding and owner identity. Only a key with at least two
+    holders and at least two distinct observations gains `values:<key>`, hashed with stable
+    first-reach tags and cross-key observation digests for tied tags, never owner addresses.
+    Code contributions stay separate. Refusals and, with `recording`, reads use each node's
+    first-reach path as before.
 
     The recording projection also compiles the renderer's eligible members and all incoming
     occurrences into a shared holder program. Object programs retain separate node views;
@@ -2378,6 +2401,7 @@ def _project(
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
     holders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]()
+    representatives = dict[str, str]()
     families = {
         binding: {key for member, _, _ in members for key, _ in member.written}
         for binding, members in bindings.items()
@@ -2405,6 +2429,10 @@ def _project(
             for key, value in member.written:
                 written.setdefault(key, set[str]()).add(value)
             for key in family:
+                if (value := node.entries.get(key)) is not None:
+                    previous_value = representatives.get(key)
+                    if previous_value is None or value < previous_value:
+                        representatives[key] = value
                 by_owner = holders.setdefault(key, {})
                 identity = id(member.owner)
                 previous = by_owner.get(identity)
@@ -2415,6 +2443,8 @@ def _project(
                     values.update(written.get(key, ()))
                     if tag < previous_tag:
                         by_owner[identity] = (tag, values)
+    eligible = dict[str, set[tuple[str, ...]]]()
+    tied_owners = set[int]()
     for key, by_owner in holders.items():
         if len(by_owner) < 2:
             continue
@@ -2424,13 +2454,27 @@ def _project(
         ]
         if len({value for _, values in observations for value in values}) < 2:
             continue
-        records = [
-            json.dumps(
-                [tag, sorted(values, key=lambda value: json.dumps(value))],
-                separators=(",", ":"),
+        tag_counts = collections.Counter(tag for tag, _ in observations)
+        tied_tags = {tag for tag, count in tag_counts.items() if count > 1}
+        eligible[key] = tied_tags
+        if tied_tags:
+            tied_owners.update(
+                identity for identity, (tag, _) in by_owner.items() if tag in tied_tags
             )
-            for tag, values in observations
-        ]
+    holder_digests = _tied_holder_digests(holders, tied_owners)
+    for key, tied_tags in eligible.items():
+        records = list[str]()
+        for identity, (tag, values) in holders[key].items():
+            observed_values = cast("set[str | None]", values) if values else {None}
+            record: list[object] = [
+                tag,
+                sorted(observed_values, key=lambda value: json.dumps(value)),
+            ]
+            if tag in tied_tags:
+                record.append(holder_digests[identity])
+            records.append(json.dumps(record, separators=(",", ":")))
+        if tied_tags:
+            manifest[key] = representatives[key]
         manifest[f"values:{key}"] = xxhash.xxh64(
             json.dumps(sorted(records), separators=(",", ":")).encode()
         ).hexdigest()
@@ -4109,7 +4153,7 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                 _add_callable(method, f"{key}.{method_name}")
     for owner, ref, member in _owned_loader_members(loader_type):
         step = f"lr:{_mro_index(mro, owner)}:{ref}"
-        binding = f"{key}.{ref.removeprefix(own)}" if owner is loader_type else ref
+        binding = f"{key}.{ref.removeprefix(own)}" if ref.startswith(own) else ref
         _record_read(loader_type, step)
         with _binding_scope("loader-member", binding, step, owner), _walking(step):
             if member is not _UNREAD:
