@@ -141,6 +141,13 @@ Each guarded walk also has cases for a caller that disabled collection, a non-re
 and overlapping threads. The fork cases use real `os.fork()` and reap their children. Select the
 other test functions by name when the test environment must not fork.
 
+Guard-entry cases inject one-shot failures before and after disabling GC or registering the
+calling thread. Failed `__enter__` gets no `__exit__`: entry must undo its collector and
+bookkeeping changes, preserve existing pauses, and re-raise the same exception object without
+changing thresholds. The cases check a later balanced pause and a fork after failed registration;
+only real pauses on the surviving thread may remain in the child. Cleanup assumes no second
+interruption.
+
 ## Coverage
 
 - Minimum: 90%

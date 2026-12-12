@@ -23,14 +23,29 @@ class _PauseGc:
         global _depth, _was_enabled
         ident = threading.get_ident()
         with _lock:
-            if _depth == 0:
-                enabled = gc.isenabled()
+            depth = _depth
+            was_enabled = _was_enabled
+            held = _thread_depths.get(ident, 0)
+            enabled = depth == 0 and gc.isenabled()
+            try:
+                if depth == 0:
+                    if enabled:
+                        gc.disable()
+                    _was_enabled = enabled
+                _depth = depth + 1
+                _thread_depths[ident] = held + 1
+            except BaseException:
+                # Failed entry gets no __exit__; registration may already have taken effect.
+                if held:
+                    _thread_depths[ident] = held
+                else:
+                    _thread_depths.pop(ident, None)
+                _depth = depth
+                _was_enabled = was_enabled
+                # Restore bookkeeping before automatic GC can run finalizers again.
                 if enabled:
-                    gc.disable()
-                _was_enabled = enabled
-            # Counted only once the collector is off, so an enter that fails leaves no count.
-            _depth += 1
-            _thread_depths[ident] = _thread_depths.get(ident, 0) + 1
+                    gc.enable()
+                raise
 
     def __exit__(
         self,
