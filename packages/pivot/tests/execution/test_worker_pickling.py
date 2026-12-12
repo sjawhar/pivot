@@ -3879,6 +3879,22 @@ def stage():
     ),
     pytest.param(
         _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Outer:
+        class Cap[T]:
+            type A = LIMIT
+            LIMIT = 3
+
+    return Outer.Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w14b-bare-generic-class-nested-in-a-plain-class-is-plain",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
         _SCALAR_LIMIT
         + """\
 def stage():
