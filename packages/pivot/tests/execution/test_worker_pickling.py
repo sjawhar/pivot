@@ -3573,6 +3573,88 @@ def test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpr
     assert found == expected, stderr
 
 
+@pytest.mark.parametrize(
+    ("namespace_method", "class_body"),
+    [
+        pytest.param(
+            """\
+        def __setitem__(self, key, value):
+            if key == "LIMIT":
+                self["early"] = self["A"].__value__
+            super().__setitem__(key, value)
+""",
+            """\
+        type A = LIMIT
+        LIMIT = 3
+""",
+            id="store-name",
+        ),
+        pytest.param(
+            """\
+        def __getitem__(self, key):
+            if key == "trigger":
+                self["early"] = self["A"].__value__
+            return super().__getitem__(key)
+""",
+            """\
+        trigger = 0
+        type A = LIMIT
+        read = trigger
+        LIMIT = 3
+""",
+            id="load-name",
+        ),
+        pytest.param(
+            """\
+        def __delitem__(self, key):
+            if key == "trigger":
+                self["early"] = self["A"].__value__
+            super().__delitem__(key)
+""",
+            """\
+        trigger = 0
+        type A = LIMIT
+        del trigger
+        LIMIT = 3
+""",
+            id="delete-name",
+        ),
+    ],
+)
+def test_a_class_namespace_operation_can_force_an_alias_before_a_later_binding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    namespace_method: str,
+    class_body: str,
+) -> None:
+    """A custom class namespace can force an alias during a read, store or deletion."""
+    source = (
+        _SCALAR_LIMIT
+        + f"""\
+def stage():
+    class Namespace(dict):
+{namespace_method}
+    class Meta(type):
+        @classmethod
+        def __prepare__(mcls, name, bases):
+            return Namespace()
+
+    class Cap(metaclass=Meta):
+{class_body}
+    return Cap.early
+"""
+    )
+    stage = cast(
+        "Callable[[], int]",
+        _helper_stage_sent_alone(monkeypatch, source, "wp_namespace_forces_alias"),
+    )
+    assert stage() == 4, "the namespace forces the alias before LIMIT becomes class-local"
+
+    found, stderr = _helper_loaded_in_a_fresh_interpreter(tmp_path, stage, "obj()")
+
+    assert found == ("ok", "4"), stderr
+
+
 def test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
