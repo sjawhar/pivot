@@ -70,6 +70,18 @@ with Pipeline("probe") as pipeline:
     result()
 """
 
+_MINIMUM_TAG_CONFIG_SOURCE = (
+    _CONFIG_SOURCE
+    + b"""
+
+FIRST = first
+
+
+def via():
+    return FIRST()
+"""
+)
+
 
 def _helper_namespaces(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -224,3 +236,66 @@ def test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuild
     fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert replayed == fresh == cold, "The declined candidate must produce the fully fresh manifest"
     assert info["func"]() == "1:2:1"
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"),
+    [
+        pytest.param(0, 1, id="split-two-holders-into-three"),
+        pytest.param(1, 0, id="merge-three-holders-into-two"),
+    ],
+)
+def test_an_alias_change_that_moves_a_holder_tag_preserves_replay(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial: int,
+    replacement: int,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "cfg", "project")
+    config_route.write(_MINIMUM_TAG_CONFIG_SOURCE)
+    generations = [config_route.load(monkeypatch) for _ in range(2)]
+    monkeypatch.setattr(generations[1], "X", 2)
+    original = generations[0].first
+    separate = types.FunctionType(original.__code__, original.__globals__, original.__name__)
+    helpers = (original, separate)
+    monkeypatch.setattr(generations[0], "FIRST", helpers[initial])
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_PIPELINE_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "A", generations[0].via)
+    monkeypatch.setattr(module, "B", generations[1].first)
+    monkeypatch.setattr(module, "C", original)
+    first_holder = original.__globals__
+    second_holder = generations[1].first.__globals__
+    assert first_holder is not second_holder
+    info = module.pipeline.get_stage("probe/result")
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    correspondence = mocker.spy(fingerprint, "_holder_receiver_matches")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+    assert info["func"]() == "1:2:1"
+
+    # The split adds (g:A, g:FIRST, g:X), smaller than the direct C path's (g:C, g:X).
+    monkeypatch.setattr(generations[0], "FIRST", helpers[replacement])
+    assert module.A.__globals__["FIRST"].__globals__ is first_holder
+    assert module.B.__globals__ is second_holder
+    assert module.C.__globals__ is first_holder, "Terminal holders must stay identical"
+    assert config_route.path.read_bytes() == _MINIMUM_TAG_CONFIG_SOURCE
+    assert route.path.read_bytes() == _PIPELINE_SOURCE
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:2:1"
+    assert cold[values_key] != fresh[values_key], "The holder's minimum render tag must change"
+    assert {key: value for key, value in cold.items() if key != values_key} == {
+        key: value for key, value in fresh.items() if key != values_key
+    }, "This changes no other value, ordinary entry or code hash"
+    assert replayed == fresh, "Moving a holder's render tag must preserve replay parity"
+    assert lookup.spy_return is None, "The alias change must decline the stored candidate"
+    assert correspondence.spy_return is False, "The decline must be the structural guard"
