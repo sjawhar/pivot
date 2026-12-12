@@ -1206,6 +1206,33 @@ def test_repro_deep_param_refuses_sending_naming_stage(
         assert _helper_project_files(cwd) == before
 
 
+def test_repro_deep_param_verbose_keeps_named_line_and_engine_traceback(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`--verbose` keeps the engine's traceback of a stage failure beside W37's named line."""
+    root = tmp_path / "project"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    assert helpers.run_pivot(root, home, "init").returncode == 0
+    (root / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(10005)"))
+    before = _helper_project_files(root)
+
+    result = helpers.run_pivot(root, home, "--verbose", "repro")
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert (
+        "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
+        + "it is nested too deep to pickle"
+    ) in output
+    assert "Traceback (most recent call last)" in output, output
+    assert "Unexpected PicklingError" not in output, output
+    assert "private-leaf" not in output
+    assert _helper_project_files(root) == before
+
+
 def test_params_yaml_value_nested_too_deep_refuses_naming_key(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
