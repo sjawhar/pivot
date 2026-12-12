@@ -477,6 +477,62 @@ class _DescriptorNamespaceKeyReceiver(metaclass=_DescriptorNamespaceKeyMeta):
     _helper_entry: ClassVar[Any] = classmethod(_helper_entry)
 
 
+_FunctionNamespaceKeyCallable: type[_CallableDescriptor] = type(
+    "_FunctionNamespaceKeyCallable",
+    (_CallableDescriptor,),
+    {
+        "__module__": __name__,
+        _CollidingGetNamespaceKey("other"): 1,
+    },
+)
+_FunctionNamespaceKeyCallable.__name__ = "cython_function_or_method"
+_FUNCTION_NAMESPACE_KEY_CALLABLE = _FunctionNamespaceKeyCallable()
+_FUNCTION_NAMESPACE_KEY_CALLABLE.__qualname__ = "_FUNCTION_NAMESPACE_KEY_CALLABLE"
+
+
+class _FunctionNamespaceKeyReceiver:
+    _helper_entry: ClassVar[_CallableDescriptor] = _FUNCTION_NAMESPACE_KEY_CALLABLE
+
+
+class _RecordingCallableTypeName(str):
+    __slots__: tuple[str, ...] = ()
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        _helper_record_lookup("__eq__:callable-type-name")
+        return str.__eq__(self, other)
+
+
+class _SubclassedTypeNameCallable(_CallableDescriptor):
+    pass
+
+
+_SubclassedTypeNameCallable.__name__ = _RecordingCallableTypeName("cython_function_or_method")
+_SUBCLASSED_TYPE_NAME_CALLABLE = _SubclassedTypeNameCallable()
+_SUBCLASSED_TYPE_NAME_CALLABLE.__qualname__ = "_SUBCLASSED_TYPE_NAME_CALLABLE"
+
+
+class _SubclassedTypeNameReceiver:
+    _helper_entry: ClassVar[_CallableDescriptor] = _SUBCLASSED_TYPE_NAME_CALLABLE
+
+
+_BorrowedNativeSlotCallable: type[_CallableDescriptor] = type(
+    "_BorrowedNativeSlotCallable",
+    (_CallableDescriptor,),
+    {
+        "__module__": __name__,
+        "__get__": vars(type(cast("types.MethodType", pandas.NaT.floor).__func__))["__get__"],
+    },
+)
+_BorrowedNativeSlotCallable.__name__ = "cython_function_or_method"
+_BORROWED_NATIVE_SLOT_CALLABLE = _BorrowedNativeSlotCallable()
+_BORROWED_NATIVE_SLOT_CALLABLE.__qualname__ = "_BORROWED_NATIVE_SLOT_CALLABLE"
+
+
+class _BorrowedNativeSlotReceiver:
+    _helper_entry: ClassVar[_CallableDescriptor] = _BORROWED_NATIVE_SLOT_CALLABLE
+
+
 class _RecordingTimestampMeta(type):
     @override
     def __getattribute__(cls, name: str) -> Any:
@@ -1041,6 +1097,12 @@ _LOOKUP_CASES = [
         id="B7-callable-instance-descriptor-is-function",
     ),
     pytest.param(
+        functools.partial(
+            _helper_on_instance, _BorrowedNativeSlotReceiver, _BORROWED_NATIVE_SLOT_CALLABLE
+        ),
+        id="B7-callable-borrowed-native-get-slot",
+    ),
+    pytest.param(
         functools.partial(_helper_on_class, _MetaclassDataReceiver),
         id="B8-metaclass-data-descriptor",
     ),
@@ -1084,6 +1146,18 @@ _LOOKUP_CASES = [
     pytest.param(
         functools.partial(_helper_on_class, _DescriptorNamespaceKeyReceiver),
         id="B26-descriptor-type-namespace-colliding-key",
+    ),
+    pytest.param(
+        functools.partial(
+            _helper_on_instance, _FunctionNamespaceKeyReceiver, _FUNCTION_NAMESPACE_KEY_CALLABLE
+        ),
+        id="B26-callable-type-namespace-colliding-key",
+    ),
+    pytest.param(
+        functools.partial(
+            _helper_on_instance, _SubclassedTypeNameReceiver, _SUBCLASSED_TYPE_NAME_CALLABLE
+        ),
+        id="B26-callable-type-name-str-subclass",
     ),
 ]
 
@@ -1250,10 +1324,11 @@ def test_cython_function_bound_to_its_class_is_refused_by_the_coordinator() -> N
     assert type(method) is types.MethodType
     assert not executor_core._sent_by_value(owner)
     assert method("D") is pandas.NaT
-    _helper_assert_reduction(method, types.MethodType)
 
     with pytest.raises(exceptions.UnsendableValueError):
         loky_reduction.dumps((method, owner), reducers=executor_core._JOB_REDUCERS)
+
+    _helper_assert_reduction(method, types.MethodType)
 
 
 _INNER_PROJECT = """\
