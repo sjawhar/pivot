@@ -360,9 +360,11 @@ def decide(
         try:
             outputs = observer.outputs(stage, lock_data)
         except exceptions.UnreadableLinkError as error:
+            # Whether the outputs match the lock is unknown, and a run or a restore would replace
+            # the link: the stage cannot run until the link is readable or removed
             return _decision(
                 stage,
-                "run",
+                "cannot_run",
                 str(error),
                 force=force,
                 run_key=run_key,

@@ -1628,15 +1628,22 @@ def test_decide_remote_miss_suffix_and_no_row(
     assert (decision.row, decision.miss) == (None, miss)
 
 
-def test_decide_unreadable_link_is_run() -> None:
+def test_decide_unreadable_link_cannot_run() -> None:
     """Step 9: the lock matches, and an output holds a link the check cannot read. The stage
-    runs, the error's message its reason, with its run key, and no run-cache row is read."""
+    cannot run, since a run or a restore would replace the link: the error's message is its
+    reason, with its run key, and no run-cache row is read."""
     stage = _helper_stage()
     observer = _Observer(_HASHES, link_error=_LINK_ERROR, local=_helper_local_row())
 
     decision = skip.decide(stage, _helper_last_lock(), observer, force=False)
 
-    assert _helper_decided(decision) == ("run", str(_LINK_ERROR), None, _helper_run_key(stage), [])
+    assert _helper_decided(decision) == (
+        "cannot_run",
+        str(_LINK_ERROR),
+        None,
+        _helper_run_key(stage),
+        [],
+    )
     assert _helper_rows_read(observer) == []
 
 

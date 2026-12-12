@@ -453,7 +453,7 @@ Workers do not make another skip decision.
 | `restore` | The lock matches, but missing or edited outputs must be restored from the local cache. |
 | `run_cache` | A local or requested remote run-cache row can restore the stage without executing it. |
 | `run` | Execute the stage function. |
-| `cannot_run` | Invalid params, missing or unreadable inputs, or a refusal prevent execution. |
+| `cannot_run` | Invalid params, missing or unreadable inputs, an output link the check cannot read, or a refusal prevent execution. |
 | `waits` | A prediction needs direct input producers to finish before it can decide the stage's inputs. |
 
 Each decision carries a `reason`, a `run_key` and `waits_on`. The run key is
@@ -477,9 +477,10 @@ stale ancestor. It is empty for other outcomes.
 4. Check outputs for a matching lock, or when missing read objects alone made
    the comparison recoverable. With a matching lock, available outputs give
    `skip` or `restore`; edited outputs are restored, not accepted as new results.
-   Missing cache objects or unrecorded empty directories can require `run`.
-   An eligible local row may still restore them, but a matching lock never
-   falls back to a remote row.
+   An output holding a link the check cannot read gives `cannot_run` naming the
+   link: a run or a restore would replace it. Missing cache objects or
+   unrecorded empty directories can require `run`. An eligible local row may
+   still restore them, but a matching lock never falls back to a remote row.
 5. Otherwise, try an eligible local run-cache row. Only when no local row is
    filed at that key, and no lock matches, try the remote row when opted in.
    A filed local row that cannot restore the stage (`skip.LocalRow.UNUSABLE`)
