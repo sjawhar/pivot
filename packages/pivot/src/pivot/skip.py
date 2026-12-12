@@ -5,8 +5,6 @@ import enum
 import json
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-import pydantic
-
 from pivot import exceptions, types
 from pivot.types import (
     ArtifactIdentity,
@@ -25,6 +23,8 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+
+    import pydantic
 
     from pivot import explain, parameters, run_history
     from pivot.executor import worker
@@ -229,7 +229,10 @@ def decide(
 ) -> Decision:
     """Decide one stage: validate inputs, compare its lock, then try local and remote rows."""
     # These modules reach skip through their own imports; loading them here also keeps the
-    # CLI's import of the lock comparison independent of the executor and remote clients.
+    # CLI's import of the lock comparison independent of the executor and remote clients, and
+    # keeps pydantic out of each process that imports the fingerprint, which imports this module.
+    import pydantic
+
     from pivot import display, parameters, run_history
 
     try:
