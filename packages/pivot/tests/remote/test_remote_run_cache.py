@@ -1971,16 +1971,20 @@ def test_no_stage_started_after_the_remote_is_found_unreachable_reads_it(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A27: `pivot repro --remote-run-cache` with two workers, on an S3 remote whose every
-    connection is reset (``_resetting_server``) and ``remote.retries`` 0. p/slow reads its row,
-    finds the remote unreachable, and runs until p/after has run, so its result comes last.
-    p/scored reads no row (a metric output); it ends 2 s after p/slow's function started, and
-    p/slow's worker put its finding on the output queue before that function started, so the
-    coordinator has had the finding for 2 s when p/scored's end starts p/after. p/after is sent
-    no remote: the remote is asked for p/slow's row alone, every stage runs, and the remote is
-    named once on stderr, with p/slow's read."""
+    connection is reset (``_resetting_server``) and ``remote.retries`` 0. p/slow's settle reads
+    its row and finds the remote unreachable, and p/slow runs until p/after has run, so its
+    result comes last. p/scored reads no row (a metric output); it ends 2 s after p/slow's
+    function started, and p/slow's settle had the finding before p/slow was dispatched, so the
+    coordinator has had it for 2 s when p/scored's end starts p/after. p/after's settle reads no
+    row: the remote is asked for p/slow's row alone, every stage runs, and the remote is named
+    once on stderr, with p/slow's read."""
     url = "s3://unreachable-bucket/cache"
     marks = tmp_path / "marks"
     marks.mkdir()
+    # The settles read rows in this process, whose S3 client settings an earlier test may have
+    # built (``storage._get_s3_config`` keeps them for the process): this run builds its own from
+    # the project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
 
     with (
         _resetting_server() as (endpoint, requests),
@@ -2052,7 +2056,7 @@ def _stop_lock_probe(key: str, _mode: artifact_lock.LockMode, _elapsed: float) -
 def _wait_for_held_lock(
     service: artifact_lock.LocalFlockLockService, key: str, observed: threading.Event
 ) -> None:
-    """Wait for the second worker to hold its first output lock."""
+    """Wait for the second stage's settle to hold its first output lock."""
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         try:
@@ -2068,7 +2072,8 @@ def _wait_for_held_lock(
 
 
 def _release_after_mark(held: artifact_lock.LockHandle, mark: pathlib.Path) -> bool:
-    """Release the second worker after the first stage starts, even if the test must time out."""
+    """Release the second stage's settle after the first stage starts, even if the test must time
+    out."""
     deadline = time.monotonic() + 30
     try:
         while time.monotonic() < deadline:
@@ -2083,18 +2088,22 @@ def _release_after_mark(held: artifact_lock.LockHandle, mark: pathlib.Path) -> b
 def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A29: The first row read is in flight while the second worker waits for its output lock.
-    The second worker gets the lock only after the first read found the remote unreachable.
+    """A29: The first row read is in flight while the second stage's settle waits for its output
+    lock. The second settle gets the lock only after the first read found the remote unreachable.
     Only the first stage reads a row; both stages run and stderr names the remote once."""
     url = "s3://unreachable-bucket/cache"
     marks = tmp_path / "marks"
     marks.mkdir()
     second_dispatched = threading.Event()
 
+    # The settles read rows in this process, whose S3 client settings an earlier test may have
+    # built (``storage._get_s3_config`` keeps them for the process): this run builds its own from
+    # the project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
     with conftest.isolated_pivot_dir(runner, tmp_path) as root:
         service = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks")
-        # The worker acquires its two output locks in key order. It can hold "ready" only
-        # after dispatch, and cannot get "waiting" and read a row until the first stage runs.
+        # The second settle acquires its two output locks in key order: it holds "ready" and
+        # waits for "waiting", so it reads no row until the first stage runs.
         wait_for_second = functools.partial(
             _wait_for_held_lock, service, "p/second:ready", second_dispatched
         )
@@ -2127,7 +2136,7 @@ def test_a_dispatched_stage_waiting_for_a_lock_reads_no_row_after_the_finding(
             assert released.result(), (result.output, requests)
         first_row = keys.run_cache_key("cache/", "p/first", helpers.lock_run_key(root, "p/first"))
 
-    assert second_dispatched.is_set(), "the second worker did not take its first output lock"
+    assert second_dispatched.is_set(), "the second settle did not take its first output lock"
     assert sorted(mark.name for mark in marks.iterdir()) == ["first", "second"], "both stages ran"
     assert set(requests) == {f"GET /unreachable-bucket/{first_row} HTTP/1.1"}, requests
     named = [line for line in result.stderr.splitlines() if "cannot be reached" in line]
@@ -2174,6 +2183,10 @@ async def test_a_second_run_of_one_engine_reads_the_remote_again(
     """A failed read in one run does not prevent a different stage from reading in the next."""
     url = "s3://unreachable-bucket/cache"
     log = tmp_path / "stage-runs.log"
+    # The settles read rows in this process, whose S3 client settings an earlier test may have
+    # built (``storage._get_s3_config`` keeps them for the process): these runs build their own
+    # from the project's `remote.retries: 0`, as a `pivot repro` process does
+    monkeypatch.setattr(storage, "_cached_s3_config", None)
     with (
         _resetting_server() as (endpoint, requests),
         conftest.isolated_pivot_dir(runner, tmp_path) as root,
