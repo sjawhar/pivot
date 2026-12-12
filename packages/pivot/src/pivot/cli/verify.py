@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 import click
 
 from pivot import config, display, exceptions, project, registry, types
+from pivot import skip as skip_mod
 from pivot import status as status_mod
 from pivot.cli import completion
 from pivot.cli import decorators as cli_decorators
@@ -388,12 +389,15 @@ def _status_from_explanations(
             and explanation["recovery"] in (types.Recovery.PULL_OUTPUTS, types.Recovery.PULL_READS)
         )
         if explanation["outcome"] == "run_cache":
-            reason = f"Lock does not match: {reason}"
+            # A row restores the stage and replaces its lock: say what the lock does not match
+            reason = skip_mod.lock_change_reason(explanation) or reason
         if reason == "Input dependencies changed" and explanation["dep_changes"]:
             changed = ", ".join(
                 types.identity_key(change["identity"]) for change in explanation["dep_changes"]
             )
             reason = f"{reason}: {changed}"
+        if explanation["outcome"] == "run_cache":
+            reason = f"Lock does not match: {reason}"
         statuses.append(
             PipelineStatusInfo(
                 name=explanation["stage_name"],

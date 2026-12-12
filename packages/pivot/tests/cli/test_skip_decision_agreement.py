@@ -1247,7 +1247,7 @@ def test_verify_passes_only_skip_and_restore(tmp_path: pathlib.Path) -> None:
             (row["name"], row["status"], row["reason"]) for row in json.loads(proc.stdout)["stages"]
         ] == [(target, "passed", "")]
     for target, reason in (
-        ("test/value@row", "Lock does not match: local run cache"),
+        ("test/value@row", "Lock does not match: Params changed"),
         ("test/value@run", "Params changed"),
     ):
         proc = _cli(root, "verify", target, "--json")

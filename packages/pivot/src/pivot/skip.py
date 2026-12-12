@@ -697,6 +697,19 @@ def _first_reason(
     return ""
 
 
+def lock_change_reason(explanation: types.StageExplanation) -> str:
+    """Why ``explanation``'s lock does not match, from the differences it carries: the reason the
+    lock comparison gives first for them (``check_stage``), or "" when it carries none, as when
+    the stage has no lock or only its output paths, read objects or executable bits differ."""
+    return _first_reason(
+        explanation["code_changes"],
+        explanation["param_changes"],
+        explanation["dep_changes"],
+        out_changed=False,
+        force=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Diff helpers
 # ---------------------------------------------------------------------------

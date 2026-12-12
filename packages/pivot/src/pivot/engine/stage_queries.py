@@ -24,7 +24,6 @@ import anyio.to_thread
 
 from pivot import exceptions
 from pivot import registry as registry_mod
-from pivot import status as status_mod
 from pivot.remote import run_cache
 from pivot.types import StageExplanation
 
@@ -99,6 +98,8 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
         upstream = next(exp for exp in predictions if exp["stage_name"] == producer)
         assert "outcome" in upstream, "the prediction walk decided the producer"
         if upstream["outcome"] in ("run", "waits", "cannot_run"):
+            from pivot import status as status_mod
+
             explanation["reason"] = (
                 f"{status_mod.NOT_EXPANDED_REASON_PREFIX}: waits for '{producer}': "
                 + upstream["reason"]
@@ -119,6 +120,10 @@ async def explain(engine: Engine, pipeline: PipelineLike, stage: str) -> StageEx
 
 
 def _walk_explanations(pipeline: PipelineLike, stages: list[str]) -> list[StageExplanation]:
+    # The walk's module imports the remote clients, which the engine's own import never needs:
+    # a project module that shadows one of their imports fails only the command that reads one
+    from pivot import status as status_mod
+
     return status_mod.get_pipeline_explanations(
         stages,
         single_stage=False,
