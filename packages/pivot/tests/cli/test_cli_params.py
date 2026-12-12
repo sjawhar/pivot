@@ -1162,7 +1162,44 @@ def test_deep_secret_repro_refuses_without_leaking_secret(
         result = runner.invoke(cli.cli, ["--quiet", "repro"])
         assert result.exit_code == 1, result.output
         deep_input_support.assert_no_generic_report(result.output)
-        assert "Secret parameter for stage 'p/s' is nested too deep to hash" in result.output
+        assert (
+            "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
+            "it is nested too deep to pickle"
+        ) in result.output
+        assert "private-leaf" not in result.output
+        assert _helper_project_files(cwd) == before
+
+
+@pytest.mark.parametrize("force", [[], ["--force"]], ids=["normal", "force"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["repro"], id="plain"),
+        pytest.param(["--quiet", "repro", "--json"], id="json"),
+    ],
+)
+def test_repro_deep_param_refuses_sending_naming_stage(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str], force: list[str]
+) -> None:
+    refusal = (
+        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        # 10,005 exceeds the measured base send-pickle boundary (4,989/4,990 under pytest).
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(10005)"))
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, [*args, *force])
+        assert result.exit_code == 1, result.output
+        deep_input_support.assert_no_generic_report(result.output)
+        if "--json" in args:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == refusal
+        else:
+            assert f"Stage p/s failed: {refusal}" in result.output
         assert "private-leaf" not in result.output
         assert _helper_project_files(cwd) == before
 

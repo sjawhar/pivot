@@ -310,8 +310,11 @@ error with cloudpickle's outward contract: a `RecursionError` becomes
 `PicklingError("Could not pickle object as excessively deep recursion required.")`, chained to
 the original error; every other error stays unchanged. A failure while pickle saves what a
 reduction holds (a part, an items iterator, the state) belongs to that part, never to the object
-whose reduction holds it, and keeps its own error. Pivot never starts a second serialization for
-diagnosis: neither successful nor failed reducers are replayed.
+whose reduction holds it. With no retained failure, excessive recursion while sending a stage
+task raises `UnsendableValueError`: `Pivot cannot send a value the stage carries to the worker:
+it is nested too deep to pickle`. Automatic GC is paused for that task's dump. Other pickles
+and errors keep their outcomes. Pivot never starts a second serialization for diagnosis:
+neither successful nor failed reducers are replayed.
 
 `core.Pickler.__init__` interprets an explicit protocol once with `operator.index`, as the C
 constructor does, before passing it to cloudpickle. The C constructor still validates it and

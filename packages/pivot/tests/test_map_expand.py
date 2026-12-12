@@ -292,11 +292,15 @@ with Pipeline("p") as pipeline:
 
 
 def _helper_project_files(root: pathlib.Path) -> dict[str, bytes]:
+    """Every project file but runtime state: the cache, `state.lmdb` and the empty flock files
+    the engine's artifact locks create under `.pivot/locks/`."""
+    skipped = {".git", "__pycache__", "cache", "state.lmdb"}
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in root.rglob("*")
         if path.is_file()
-        and not {".git", "__pycache__", "cache", "state.lmdb"} & set(path.relative_to(root).parts)
+        and not skipped & set(path.relative_to(root).parts)
+        and not path.relative_to(root).is_relative_to(".pivot/locks")
     }
 
 

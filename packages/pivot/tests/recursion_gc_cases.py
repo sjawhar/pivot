@@ -17,6 +17,7 @@ import anyio
 import dulwich.objects
 import dulwich.refs
 import dulwich.repo
+import loky.process_executor
 import pydantic
 import pytest
 import ruamel.yaml.error
@@ -50,7 +51,7 @@ from pivot.config import io as config_io
 from pivot.config import models
 from pivot.engine import rpc_wire
 from pivot.engine import types as engine_types
-from pivot.executor import worker
+from pivot.executor import core, worker
 from pivot.remote import run_cache
 from pivot.show import common as show_common
 from pivot.show import data, metrics
@@ -67,6 +68,7 @@ from pivot.types import (
     StageExplanation,
     StorageLockData,
 )
+from tests import deep_input_support
 from tests import recursion_gc_support as support
 from tests.cli import test_config_mapping_keys as mapping_keys
 from tests.integration import serve_test_support
@@ -2017,6 +2019,32 @@ def _helper_error_w35b(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCas
     )
 
 
+def _helper_send_stage_task(value: object) -> None:
+    item = loky.process_executor._CallItem(0, core.StageCall(), ("p/s", value, None, None), {})
+    core.Pickler(io.BytesIO()).dump(item)
+
+
+def _helper_prepare_w37(_path: pathlib.Path) -> _Call:
+    return functools.partial(_helper_send_stage_task, _helper_deep_list(10005, "private-leaf"))
+
+
+def _helper_check_w37(outcome: _Outcome) -> None:
+    expected = (
+        exceptions.UnsendableValueError,
+        None,
+        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle",
+    )
+    assert outcome == expected, f"Deep stage task must keep its sending refusal: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_error_w37(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(_helper_send_stage_task, threading.Lock()),
+        (TypeError, None, "cannot pickle '_thread.lock' object"),
+    )
+
+
 _PLACES = [
     _helper_place("P01-checkout-mode-item", _helper_prepare_p01, _helper_error_p01),
     _helper_place("P02-compose-document", _helper_prepare_p02, _helper_error_p02),
@@ -2281,6 +2309,13 @@ _PLACES = [
         fingerprint_case=True,
         prearm=True,
         check=_helper_check_w35b,
+    ),
+    _helper_place(
+        "W37-send-stage-task",
+        _helper_prepare_w37,
+        _helper_error_w37,
+        prearm=True,
+        check=_helper_check_w37,
     ),
 ]
 

@@ -195,10 +195,17 @@ def test_repro_jsonl_includes_failed_stages(
 # =============================================================================
 
 
-@pytest.mark.parametrize(
-    ("as_json", "flag"),
-    [pytest.param(False, [], id="plain"), pytest.param(True, ["--json"], id="json")],
+# `--quiet` prints no stage line in plain mode, so only the JSON run is quiet.
+_REPRO_ARGV = (
+    ("as_json", "argv"),
+    [
+        pytest.param(False, ["repro", "--keep-going"], id="plain"),
+        pytest.param(True, ["--quiet", "repro", "--keep-going", "--json"], id="json"),
+    ],
 )
+
+
+@pytest.mark.parametrize(*_REPRO_ARGV)
 @pytest.mark.parametrize(
     ("filename", "content", "loader", "stage_func", "stage_name", "format_name"),
     [
@@ -226,7 +233,7 @@ def test_repro_deep_yaml_and_headerless_jsonl_inputs_refuse_without_traceback(
     mock_discovery: compose.Pipeline,
     runner: CliRunner,
     as_json: bool,
-    flag: list[str],
+    argv: list[str],
     filename: str,
     content: str,
     loader: loaders.Loader[object, object],
@@ -245,7 +252,7 @@ def test_repro_deep_yaml_and_headerless_jsonl_inputs_refuse_without_traceback(
         stage_func(mock_discovery.input(filename, format=loader))
         succeeding(mock_discovery.input("input.txt", t=str))
 
-    result = runner.invoke(cli.cli, ["--quiet", "repro", "--keep-going", *flag])
+    result = runner.invoke(cli.cli, argv)
 
     expected_reason = f"{format_name} file {raw_path} is nested too deep to load"
     assert result.exit_code == 1, result.output
@@ -266,10 +273,7 @@ def test_repro_deep_yaml_and_headerless_jsonl_inputs_refuse_without_traceback(
     assert (root / "data" / "test" / "succeeding.txt").read_text() == "success"
 
 
-@pytest.mark.parametrize(
-    ("as_json", "flag"),
-    [pytest.param(False, [], id="plain"), pytest.param(True, ["--json"], id="json")],
-)
+@pytest.mark.parametrize(*_REPRO_ARGV)
 @pytest.mark.parametrize(
     ("stage_func", "stage_name", "loader_name", "ext"),
     [
@@ -291,7 +295,7 @@ def test_repro_deep_stage_outputs_refuse_without_traceback(
     mock_discovery: compose.Pipeline,
     runner: CliRunner,
     as_json: bool,
-    flag: list[str],
+    argv: list[str],
     stage_func: object,
     stage_name: str,
     loader_name: str,
@@ -305,7 +309,7 @@ def test_repro_deep_stage_outputs_refuse_without_traceback(
         stage_func()
         succeeding(mock_discovery.input("input.txt", t=str))
 
-    result = runner.invoke(cli.cli, ["--quiet", "repro", "--keep-going", *flag])
+    result = runner.invoke(cli.cli, argv)
 
     output_path = root / "data" / f"{stage_name}.{ext}"
     expected_reason = (
