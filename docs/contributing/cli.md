@@ -349,12 +349,11 @@ from it propagates, even when the call raised. An error from `emit` or `handle` 
 propagates; when the final write or flush also failed with another `Exception`, the call's
 error is the one that propagates, and any `Exception` from `handleError` is suppressed.
 
-Apart from the TUI's console deferral, below, Pivot takes a handler's lock only where logging
-does: inside `logging.Handler.handle`, around `emit`. It holds no lock of the handler's across a
-subclass's own `handle`, so an own `handle` can hand its record to another thread that logs
-through the same handler and wait for it, and an own `emit` under `Handler.handle` can wait for
-another thread that logs through the same handler.
-A route call reads the handler's stream, through a `stream` property where it has one,
+Pivot takes a handler's lock only where logging does: inside `logging.Handler.handle`, around
+`emit`. It holds no lock of the handler's across a subclass's own `handle`, so an own `handle`
+can hand its record to another thread that logs through the same handler and wait for it, and an
+own `emit` under `Handler.handle` can wait for another thread that logs through the same
+handler. A route call reads the handler's stream, through a `stream` property where it has one,
 and asks `isatty` with no lock; on a stream that is not a terminal it runs the `handle`
 unchanged, as plain logging does. On a terminal, Pivot puts the collector in place, and later
 puts the stand-in back, under a lock of its own held only for that bookkeeping. Once the call has
@@ -372,7 +371,7 @@ there runs inside the call only once it has joined, and otherwise opens a collec
 own. Once the call has ended, that context's writes queue behind the call's final write without
 waiting, and an active copied-context producer takes over draining so the ending thread is not
 stalled by a continuous producer. The TUI's console deferral, below, takes the handler's lock
-only around logging's own `handle` and, briefly, at takeover.
+only around logging's own `handle`.
 
 If draining meets an interrupt such as `KeyboardInterrupt` or `SystemExit`, it finishes or hands
 over the queued writes before propagating that same interrupt object. Ordinary write failures
@@ -439,18 +438,16 @@ The first replay error stops all remaining held-record replay and propagates unc
 then, every attached handler loses the temporary filter, write listener and wrapper registration
 and gets its saved `handle` back, so new records pass normally after release.
 
-Before Textual takes the terminal, `start_holding()` takes every attached handler's lock at once,
-never waiting on one while it holds another, because a handler's `emit` can log through another
-handler while it holds its own lock: it blocks on one lock, tries each other without blocking,
-and on a miss lets every lock go and blocks first on the one it missed. It tries a lock with
-`acquire(False)`, which the `threading.RLock` that `Handler.createLock` makes accepts. Then it
-takes all deferral locks, so a passing native write and its flush finish first. A whole-handle
-collecting call or a wrapped own `handle` holds no lock across its call, so takeover then marks
-the TUI started, under the same lock that every such call takes to start, and notes the calls of
-its handlers already running; it lets every lock go and waits for those calls alone to end. A
-call that starts later sees the TUI started, and its filter holds its record, so later logging
-can neither delay takeover nor wait on it. A collected write and its flush therefore finish
-before takeover too, since the count of the collecting call lasts until that write and flush end.
+Before Textual takes the terminal, `start_holding()` takes every attached handler's deferral
+lock at once, never waiting on one while it holds another, so a passing native write and its
+flush, which run under their handler's deferral lock, finish first. It takes no handler lock, so
+a handler's lock needs only the `with` statement that logging uses. A whole-handle collecting
+call or a wrapped own `handle` holds no lock across its call, so takeover then marks the TUI
+started, under the same lock that every such call takes to start, and notes the calls of its
+handlers already running; it lets every lock go and waits for those calls alone to end. A call
+that starts later sees the TUI started, and its filter holds its record, so later logging can
+neither delay takeover nor wait on it. A collected write and its flush therefore finish before
+takeover too, since the count of the collecting call lasts until that write and flush end.
 
 For a `stream` data descriptor, such as a property or slot, Pivot creates no handler class.
 It installs a call-scoped data-descriptor wrapper on the defining class through
