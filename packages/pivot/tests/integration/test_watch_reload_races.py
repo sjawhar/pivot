@@ -612,11 +612,13 @@ async def test_a_run_taken_at_a_later_hold_point_waits_for_the_re_run(
 
 class _EmptiedCase(NamedTuple):
     """Where the reload waits (``hold``) when the engine takes a request of p/gone alone;
-    whether its client waits for an id; what the answer gives (``answer`` checks it and returns
+    how it takes the request (``take``); what the answer gives (``answer`` checks it and returns
     the id it names, if any); and the events that carry that id."""
 
     hold: Callable[[pytest.MonkeyPatch], _Hold]
-    wants_id: bool
+    take: Callable[
+        [engine.Engine, engine_types.RunRequested], Awaitable[engine_types.RunReply | None]
+    ]
     answer: Callable[[engine_types.RunReply | None], str | None]
     named_events: list[tuple[str, str]]
 
@@ -634,14 +636,15 @@ _ACTIVE_THEN_IDLE = [("engine_state_changed", "active"), ("engine_state_changed"
     "case",
     [
         pytest.param(
-            _EmptiedCase(_helper_hold_import, True, _helper_named, _ACTIVE_THEN_IDLE),
+            _EmptiedCase(_helper_hold_import, _helper_take, _helper_named, _ACTIVE_THEN_IDLE),
             id="during-import",
         ),
         pytest.param(
-            _EmptiedCase(_helper_hold_reload_event, True, _helper_removed, []), id="after-swap"
+            _EmptiedCase(_helper_hold_reload_event, _helper_take, _helper_removed, []),
+            id="after-swap",
         ),
         pytest.param(
-            _EmptiedCase(_helper_hold_import, False, _helper_unanswered, []),
+            _EmptiedCase(_helper_hold_import, _helper_take_unanswered, _helper_unanswered, []),
             id="no-return-run-id",
         ),
     ],
@@ -663,10 +666,7 @@ async def test_an_emptied_request_ends_by_when_the_engine_took_it(
         try:
             start = await _helper_reached(hold, deferred.events)
             request = _helper_request(deferred.eng, ["p/gone"])
-            if case.wants_id:
-                reply = await _helper_take(deferred.eng, request)
-            else:
-                reply = await _helper_take_unanswered(deferred.eng, request)
+            reply = await case.take(deferred.eng, request)
             named = case.answer(reply)
             await _helper_assert_held(deferred.eng, deferred.events, start)
             hold.release.set()
