@@ -115,6 +115,16 @@ def _helper_cancel_late() -> str:
     return "late"
 
 
+@stage(resources={"gpu": 1})
+def _helper_gpu_first() -> str:
+    return "gpu first"
+
+
+@stage(resources={"gpu": 1})
+def _helper_gpu_second() -> str:
+    return "gpu second"
+
+
 async def _helper_pool(pool: WorkerPool) -> WorkerPool:
     """`Engine._ensure_worker_pool` for a test that hands the engine its own pool."""
     return pool
@@ -2484,6 +2494,8 @@ _HELPER_SECOND = "settle/_helper_cancel_second"
 _HELPER_THIRD = "settle/_helper_cancel_third"
 _HELPER_OTHER = "settle/_helper_cancel_other"
 _HELPER_LATE = "settle/_helper_cancel_late"
+_HELPER_GPU_FIRST = "settle/_helper_gpu_first"
+_HELPER_GPU_SECOND = "settle/_helper_gpu_second"
 _HELPER_HIDDEN = "A project module hides a module Pivot's child processes import"
 
 
@@ -2513,6 +2525,34 @@ def _helper_settle_pipeline(
         if late:
             _helper_cancel_late()
     return pipeline
+
+
+def _helper_gpu_pipeline(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Pipeline:
+    """Pipeline ``settle`` in a project at ``tmp_path``, in this order: gpu_first, which asks for
+    a gpu; first, which asks for none; gpu_second, which asks for a gpu; late, which asks for
+    none. No stage reads another's output."""
+    (tmp_path / ".pivot").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(project, "_project_root_cache", tmp_path)
+    with Pipeline("settle", root=tmp_path) as pipeline:
+        _helper_gpu_first()
+        _helper_cancel_first()
+        _helper_gpu_second()
+        _helper_cancel_late()
+    return pipeline
+
+
+def _helper_output_path(
+    tmp_path: pathlib.Path, pipeline: Pipeline, stage_name: str
+) -> pathlib.Path:
+    """Where ``stage_name``'s one output is in the project at ``tmp_path``."""
+    store = store_mod.WorkspaceStore(
+        project_root=tmp_path,
+        pipeline_name=pipeline.name,
+        input_bindings=pipeline.input_bindings,
+    )
+    (out,) = pipeline.get_stage(stage_name)["outs"]
+    return store.resolve_display_path(out)
 
 
 def _helper_current_lock(tmp_path: pathlib.Path, pipeline: Pipeline, stage_name: str) -> None:
@@ -2723,6 +2763,62 @@ class _HelperSettles:
         with self._lock:
             self.calls.append(stage_name)
         return self.settles[stage_name]()
+
+
+@final
+class _HelperHeldSettle:
+    """Stands for ``settle.settle_stage``: ``held``'s settle sets ``entered`` and waits for
+    ``release``; then every stage settles as ``real`` settles it."""
+
+    def __init__(
+        self,
+        real: Callable[..., settle.Settled],
+        held: str,
+        entered: threading.Event,
+        release: threading.Event,
+    ) -> None:
+        self.real = real
+        self.held = held
+        self.entered = entered
+        self.release = release
+
+    def __call__(
+        self,
+        stage_name: str,
+        stage_info: worker.WorkerStageInfo,
+        cache_dir: pathlib.Path,
+        *,
+        remote: run_cache.RemoteRef | None,
+        remote_unreachable: threading.Event,
+        on_lock_status: artifact_lock.StatusCallback | None = None,
+        read_dbs: settle.ReadStateDBs | None = None,
+    ) -> settle.Settled:
+        if stage_name == self.held:
+            self.entered.set()
+            assert self.release.wait(10), "the test let the settle go on"
+        return self.real(
+            stage_name,
+            stage_info,
+            cache_dir,
+            remote=remote,
+            remote_unreachable=remote_unreachable,
+            on_lock_status=on_lock_status,
+            read_dbs=read_dbs,
+        )
+
+
+@final
+class _HelperUnpolledAnyio:
+    """Stands for ``anyio`` in ``pivot.engine.engine``: the main loop's 0.1 s poll for settle
+    progress (``Engine._wait_for_progress`` with no future in flight) has no deadline, so only a
+    settle task's notification (``Engine._notify_progress``) ends that wait. Every other name is
+    anyio's own."""
+
+    def move_on_after(self, delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
+        return anyio.move_on_after(None if delay == 0.1 else delay, shield=shield)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(anyio, name)
 
 
 @final
@@ -3095,6 +3191,118 @@ async def test_settling_and_running_stages_share_the_worker_cap(
         _HELPER_FIRST: StageStatus.RAN,
         _HELPER_OTHER: StageStatus.RAN,
     }
+
+
+@pytest.mark.anyio
+async def test_cached_settles_carry_the_run_with_their_notifications_alone(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker, and a chain whose every lock matches. first's settle is held until the start
+    passes that admitted it have returned, the last of them with the worker count full. The main
+    loop's wait for settle progress has no deadline, so only a settle task's notification moves
+    the run on: every stage is cached once, each output keeps its bytes, no worker pool is made,
+    and the run ends."""
+    pipeline = _helper_settle_pipeline(tmp_path, monkeypatch, chain=True)
+    names = [_HELPER_FIRST, _HELPER_OTHER, _HELPER_SECOND, _HELPER_THIRD]
+    for stage_name in names:
+        _helper_current_lock(tmp_path, pipeline, stage_name)
+    first_entered, release_first = threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperHeldSettle(settle.settle_stage, _HELPER_FIRST, first_entered, release_first),
+    )
+    monkeypatch.setattr(engine_mod, "anyio", _HelperUnpolledAnyio())
+    observed = list[tuple[set[str], StageExecutionState]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _release_once_the_passes_returned() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(first_entered.wait, 10)
+                while engine._start_lock.locked():
+                    await anyio.lowlevel.checkpoint()
+                observed.append((set(engine._settling), engine._get_stage_state(_HELPER_OTHER)))
+            finally:
+                release_first.set()
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_release_once_the_passes_returned)
+                results = await _helper_orchestrate(
+                    engine, tmp_path, on_error=OnError.FAIL, max_workers=1
+                )
+                await events.close()
+        pool = engine._worker_pool
+
+    assert observed == [({_HELPER_FIRST}, StageExecutionState.READY)]
+    assert _helper_statuses(results) == dict.fromkeys(names, (StageStatus.CACHED, "unchanged"))
+    assert sorted(events.completed()) == sorted((name, StageStatus.CACHED) for name in names)
+    assert {name: _helper_output_path(tmp_path, pipeline, name).read_text() for name in names} == {
+        name: f"{name} output" for name in names
+    }
+    assert pool is None, "a cached chain made a worker pool"
+
+
+@pytest.mark.anyio
+async def test_a_freed_worker_starts_a_later_stage_past_one_waiting_for_its_resource(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers and one gpu. gpu_first and first run and fill both workers. first's worker
+    returns while gpu_first still runs: gpu_second, ahead in the schedule, still waits for the
+    gpu, and late, behind it, takes the freed worker and runs before gpu_first returns.
+    gpu_second runs once gpu_first has returned."""
+    pipeline = _helper_gpu_pipeline(tmp_path, monkeypatch)
+    names = [_HELPER_GPU_FIRST, _HELPER_FIRST, _HELPER_GPU_SECOND, _HELPER_LATE]
+    monkeypatch.setattr(
+        settle,
+        "settle_stage",
+        _HelperSettles({name: functools.partial(_helper_settled_run, name) for name in names}),
+    )
+    gpu_future = concurrent.futures.Future[types.StageResult]()
+    first_future = concurrent.futures.Future[types.StageResult]()
+    pool = _HelperRunPool(futures={_HELPER_GPU_FIRST: gpu_future, _HELPER_FIRST: first_future})
+    monkeypatch.setattr(worker_pool_mod, "WorkerPool", lambda: pool)
+    observed = list[tuple[object, ...]]()
+
+    async with Engine(pipeline=pipeline) as engine:
+        events = _HelperEvents(engine)
+
+        async def _step() -> None:
+            try:
+                await events.wait_for(
+                    lambda: events.started(_HELPER_GPU_FIRST) and events.started(_HELPER_FIRST)
+                )
+                observed.append((list(pool.submitted), engine._get_stage_state(_HELPER_LATE)))
+                first_future.set_result(_helper_ran())
+                await events.wait_for(lambda: (_HELPER_LATE, StageStatus.RAN) in events.completed())
+                observed.append((gpu_future.done(), events.started(_HELPER_GPU_SECOND)))
+            finally:
+                for future in (first_future, gpu_future):
+                    if not future.done():
+                        future.set_result(_helper_ran())
+
+        results = dict[str, executor_core.ExecutionSummary]()
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events.capture)
+                tg.start_soon(_step)
+                results = await _helper_orchestrate(
+                    engine, tmp_path, max_workers=2, resource_capacity={"gpu": 1, "cpu": 4}
+                )
+                await events.close()
+
+    assert observed == [
+        ([_HELPER_GPU_FIRST, _HELPER_FIRST], StageExecutionState.READY),
+        (False, False),
+    ], "late waited for gpu_first, or gpu_second took the gpu while gpu_first held it"
+    assert pool.submitted == [_HELPER_GPU_FIRST, _HELPER_FIRST, _HELPER_LATE, _HELPER_GPU_SECOND]
+    assert {name: result["status"] for name, result in results.items()} == dict.fromkeys(
+        names, StageStatus.RAN
+    )
 
 
 @pytest.mark.anyio
