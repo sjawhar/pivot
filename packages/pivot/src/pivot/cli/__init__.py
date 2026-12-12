@@ -516,6 +516,13 @@ def _plain_logs() -> Generator[None]:
                 handler.close()
 
 
+def completion_variable(prog_name: str) -> str:
+    """Return Click's default environment-variable name for shell completion."""
+    # Every invocation reads this before parsing argv; completion.py imports pydantic config.
+    complete_name = prog_name.replace("-", "_").replace(".", "_")
+    return f"_{complete_name}_COMPLETE".upper()
+
+
 class _DisplayContext(click.Context):
     """Keep invocation identity raw; escape the root name in Click's display-only command path."""
 
@@ -535,7 +542,7 @@ class PivotGroup(click.Group):
     or running a command is shown through ``display.terminal_message`` (``_ShownError``), and a
     Python warning a command emits through ``_format_warning``. A shell's completion request is
     answered with each candidate's exact bytes, leaving out a candidate the shell's script cannot
-    read as one (``_main_shell_completion``).
+    read as one (``completion.answer_instruction``).
     """
 
     context_class: type[click.Context] = _DisplayContext
@@ -575,44 +582,24 @@ class PivotGroup(click.Group):
     ) -> None:
         """Answer a shell's completion request as Click does, then exit; with no request, return.
 
-        A candidate is argument data the shell inserts, not a line of display: one the shell's
-        script cannot read as one candidate is left out (``completion.allow_completion_value``),
-        custom and built-in completions alike, and every other is written as its exact UTF-8
-        bytes, since Click 8.3's text writer strips ANSI sequences from text sent to a pipe.
-        Diagnostic protection belongs to ``main`` for embedders and to ``_console_main`` for
-        the console process. Completion keeps the same handlers, thresholds and filters as
-        an ordinary command.
+        Diagnostic protection belongs to ``main`` for embedders and to ``_console_main`` for the
+        console process. Completion keeps the same handlers, thresholds and filters as an
+        ordinary command.
         """
         if complete_var is None:
-            complete_name = prog_name.replace("-", "_").replace(".", "_")
-            complete_var = f"_{complete_name}_COMPLETE".upper()
+            complete_var = completion_variable(prog_name)
         request = os.environ.get(complete_var)
         if not request:
             return
 
-        from click import shell_completion
-
         from pivot.cli import completion
 
         shell, _, instruction = request.partition("_")
-        comp_cls = shell_completion.get_completion_class(shell)
-        if comp_cls is None:
-            sys.exit(1)
-        comp = comp_cls(self, ctx_args, prog_name, complete_var)
-        if instruction == "source":
-            click.echo(comp.source().encode(), nl=False)
-            sys.exit(0)
-        if instruction != "complete":
-            sys.exit(1)
-        with completion.completing_for(shell):
-            args, incomplete = comp.get_completion_args()
-            out = [
-                comp.format_completion(item)
-                for item in comp.get_completions(args, incomplete)
-                if completion.allow_completion_value(str(item.value), shell)
-            ]
-        click.echo("\n".join(out).encode())
-        sys.exit(0)
+        sys.exit(
+            completion.answer_instruction(
+                self, ctx_args, prog_name, complete_var, shell, instruction
+            )
+        )
 
     @override
     def list_commands(self, ctx: click.Context) -> list[str]:
@@ -781,13 +768,15 @@ def _flush_fingerprint_caches() -> None:
 
 
 def main() -> None:
-    """Public CLI entry point for embedders. Serve mode changes no signal state here: the
-    caller's handlers decide what SIGTERM and Ctrl-C do, and the caller owns shutdown."""
+    """Public CLI entry point for embedders. Pivot adds no stop-signal handling for plain watch
+    or serve here. The caller owns shutdown and decides what SIGTERM does. On the main thread,
+    asyncio's runner temporarily handles default SIGINT and restores it afterward."""
     cli()
 
 
 def _console_main() -> None:
-    """Own the console process's diagnostics and serve-mode signals through process shutdown."""
+    """Own the console process's diagnostics, and the stop signals of plain watch and serve mode,
+    through process shutdown."""
     token = _standalone_invocation.set(True)
     console = _console_call.set(True)
     warnings.formatwarning = _format_warning
@@ -800,8 +789,8 @@ def _console_main() -> None:
 
 
 if __name__ == "__main__":
-    # Run as a script, this file is a second copy of the module. Serve reads the flag of the
-    # package, pivot.cli, so the script runs that copy's console entry point.
+    # Run as a script, this file is a second copy of the module. Watch and serve read the flag of
+    # the package, pivot.cli, so the script runs that copy's console entry point.
     import pivot.cli
 
     pivot.cli._console_main()  # pyright: ignore[reportPrivateUsage] - the same module, imported as the package

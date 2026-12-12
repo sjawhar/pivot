@@ -137,7 +137,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 
 - Stop a worker with `worker.terminate`, which sends SIGTERM to its main thread (tgkill), not
   with `os.kill`: the kernel can give a process signal to another thread, such as a NumPy
-  OpenBLAS thread, and the stage then never stops.
+  OpenBLAS thread, and the stage then never stops. Call `worker.permit_exit` first, and only
+  once the worker is out of the executor's `_processes`.
+- Workers start with SIGTERM and SIGINT blocked until their handlers are installed
+  (`core._WorkerProcess`, `worker.unwind_when_stopped`).
 - Ask loky for an executor only through `core.py` (`create_executor`, `create_fresh_executor`),
   and replace a pool's executor only through `WorkerPool._replace_executor`, which stops the held
   executor first. loky 3.7 keeps one reusable executor per thread, and a watch reload restarts
@@ -149,12 +152,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
 - Keep `reuse=False if kill_workers else "auto"`. loky replaces a live pool whose creation
   arguments differ; `core._init_worker`'s arguments carry the digests of the loaded user code,
   so a worker never runs an edited module's old code.
-- `core.py` reads loky internals (`_executor` on 3.5.6 and 3.6, `_executor_storage` on 3.7,
-  `_max_workers`, `_flags`, `queue_size`, and `_pending_work_items` with each record's `fn`,
-  by which `core.submit` leaves `core.keepalive_ping` records out of the pending stage count).
-  Check them against a new loky release before widening `loky>=3.5.6,<3.8` in
-  `packages/pivot/pyproject.toml`.
-  Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
+- Before widening `loky>=3.5.6,<3.8` in `packages/pivot/pyproject.toml`, run
+  `packages/pivot/tests/integration/test_watch_stop_signals.py`. The loky internals Pivot reads
+  are named in comments beside the code that reads them.
+- Read `joblib.pool.CustomizablePicklingQueue._make_methods` before changing joblib versions.
 
 ## Nested parallelism
 

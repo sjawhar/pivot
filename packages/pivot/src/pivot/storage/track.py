@@ -650,11 +650,18 @@ def refuse_unreadable_pvt_files(
     unreadable: list[tuple[pathlib.Path, str]],
     tracked: Mapping[str, PvtData],
     cache_dir: pathlib.Path,
+    *,
+    listing_errors: dict[pathlib.Path, OSError] | None = None,
 ) -> None:
     """Refuse damaged current-format sidecars, not foreign formats or directory payloads.
 
     Checkout calls this after ownership preflight; ordinary discovery remains permissive so
     ownership checks and recovery can classify unreadable files before replacing anything.
+
+    ``listing_errors``, which only checkout passes, holds the tracked directories whose listing
+    lookup failed with an ``OSError``. A damaged sidecar whose membership in such a directory
+    would decide it is added there with that error, neither refused nor accepted, and a lookup
+    that fails here is added for the directory too. Without it, that ``OSError`` propagates.
     """
     member_names = dict[str, set[str]]()
     for path, reason in unreadable:
@@ -679,8 +686,17 @@ def refuse_unreadable_pvt_files(
             directory = pathlib.Path(data_path)
             if "nfiles" not in data or not path.is_relative_to(directory):
                 continue
+            if listing_errors is not None and directory in listing_errors:
+                listing_errors[path] = listing_errors[directory]
+                break
             if data_path not in member_names:
-                members = tracked_members(directory, data, cache_dir)
+                try:
+                    members = tracked_members(directory, data, cache_dir)
+                except OSError as error:
+                    if listing_errors is None:
+                        raise
+                    listing_errors[directory] = listing_errors[path] = error
+                    break
                 member_names[data_path] = {entry["relpath"] for entry in members["files"]}
             if path.relative_to(directory).as_posix() in member_names[data_path]:
                 break

@@ -10,7 +10,7 @@ import lmdb
 import pytest
 import xxhash
 
-from pivot.cli import checkout as checkout_mod
+from pivot.cli import _checkout_restore
 from pivot.storage import cache, ownership
 from pivot.storage import state as state_mod
 from pivot.types import FileHash
@@ -204,12 +204,12 @@ def test_a_write_just_after_a_copy_restore_is_not_recorded_as_the_cached_content
     monkeypatch.setattr(pathlib.Path, "replace", replace_then_write)
 
     batch = state_mod.FileHashBatch()
-    outcome = checkout_mod._restore_path_sync(
+    outcome = _checkout_restore._restore_path_sync(
         target,
-        checkout_mod.Expected(FileHash(hash=file_hash, isexec=False)),
+        _checkout_restore.Expected(FileHash(hash=file_hash, isexec=False)),
         cache_dir,
         [cache.CheckoutMode.COPY],
-        checkout_mod.CheckoutBehavior.ERROR,
+        _checkout_restore.CheckoutBehavior.ERROR,
         tmp_path / ".pivot",
         target=ownership.ForcedRestore(
             replacement=ownership.tracked_restore(target),

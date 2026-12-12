@@ -13,6 +13,7 @@ import yaml
 
 from conftest import isolated_pivot_dir
 from pivot import cli, discovery, types
+from pivot.cli import _checkout_restore
 from pivot.cli import checkout as checkout_mod
 from pivot.storage import cache, lock, store, track
 from tests import helpers
@@ -1273,13 +1274,13 @@ def test_checkout_refuses_stage_output_with_tracked_child(
                     targets,
                     {},
                     {
-                        str(output_path): checkout_mod.Expected(
+                        str(output_path): _checkout_restore.Expected(
                             types.DirHash(hash="abc1230000000000", size=0, nfiles=0)
                         )
                     },
                     root / ".pivot" / "cache" / "files",
                     [cache.CheckoutMode.COPY],
-                    checkout_mod.CheckoutBehavior.FORCE,
+                    _checkout_restore.CheckoutBehavior.FORCE,
                     state_dir=root / ".pivot",
                 )
             )
