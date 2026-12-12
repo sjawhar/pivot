@@ -177,7 +177,9 @@ uv run pytest \
 ```
 
 The fork cases use real `os.fork()` and reap their children; one starts a subprocess that
-forks. Run the complete guard file only in remote CI or a Job, never in the shared issue pod.
+forks. Each fork callback writes its short marker and newline together with one `os.write`,
+so parent and child cannot interleave parts of a record in the shared capture pipe.
+Run the complete guard file only in remote CI or a Job, never in the shared issue pod.
 In that remote environment, run all three test files together:
 
 ```bash

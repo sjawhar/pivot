@@ -567,7 +567,7 @@ def _helper_pause(marker: str) -> None:
     with importlib.import_module("pivot.gc_guard").pause_gc():
         assert not gc.isenabled(), "The fork callback must pause GC"
     assert (gc.isenabled(), gc.get_threshold()) == before, "The callback changed GC state"
-    print(marker, flush=True)
+    os.write(1, (marker + "\\n").encode("ascii"))
 
 os.register_at_fork(
     before=functools.partial(_helper_pause, "before"),
