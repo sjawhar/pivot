@@ -21,7 +21,7 @@ import yaml
 import pivot
 from pivot import api, compose, discovery, parameters, run_history, skip, stage_def, types
 from pivot.engine import agent_rpc, engine
-from pivot.remote import keys
+from pivot.remote import keys, storage
 from pivot.storage import cache, lock, state
 from tests import helpers
 from tests.cli import test_shared_run_cache as shared
@@ -295,7 +295,11 @@ def _prediction(
     force = "--force" in extra
     rpc = dict[str, dict[str, Any]]()
     if not allow_missing:
-        with _loaded(root) as pipeline:
+        # pivot.api and the RPC query read remote rows in this process, whose S3 client settings
+        # an earlier test may have built (``storage._get_s3_config`` keeps them for the process):
+        # they build their own from the project's config, as a `pivot status` process does
+        with _loaded(root) as pipeline, pytest.MonkeyPatch.context() as patch:
+            patch.setattr(storage, "_cached_s3_config", None)
             decide = cast("Callable[..., list[dict[str, Any]]]", api.stage_decisions)
             predicted.api_rows = decide(
                 pipeline, list(targets) or None, single_stage=run_mode, force=force
