@@ -3660,6 +3660,22 @@ def stage():
             id="w3-nested-function",
         ),
         pytest.param(
+            """\
+ALPHA = 1
+ZED = 26
+
+
+def stage():
+    def inner():
+        return ZED, ALPHA
+
+    return inner()
+""",
+            [("ZED", 26), ("ALPHA", 1)],
+            "(26, 1)",
+            id="w3-ordered-nested-globals",
+        ),
+        pytest.param(
             _SCALAR_LIMIT
             + """\
 def stage():
