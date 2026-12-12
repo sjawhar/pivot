@@ -3219,6 +3219,22 @@ def _helper_call_of_held_copies(monkeypatch: pytest.MonkeyPatch, source: str, na
 _SCALAR_LIMIT = "LIMIT = 4\n\n\n"
 _LOCKED_LIMIT = "import threading\n\nLIMIT = threading.Lock()\n\n\n"
 
+# A module iterable whose iterator forces alias ``A`` of the class body that iterates it: the
+# body's frame holds the class namespace, so the alias is read before a later binding of the body.
+_ALIAS_FORCER = """\
+import sys
+
+
+class Forcer:
+    def __iter__(self):
+        return iter([sys._getframe(1).f_locals["A"].__value__])
+
+
+forcer = Forcer()
+
+
+"""
+
 # The decision table: what sends a stage, its module's source, the expression of the loaded stage
 # `obj` that a fresh interpreter evaluates, and the outcome there
 # (`_helper_loaded_in_a_fresh_interpreter`).
@@ -3340,6 +3356,73 @@ def stage():
     ),
     pytest.param(
         _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        table = {"a": 1, "b": 2}
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4e-binding-after-a-lazy-alias-and-a-constant-key-dict",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        fields = ["a", "b"]
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4e-binding-after-a-lazy-alias-and-a-short-list",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        fields = ["a", "b", "c"]
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4e-binding-after-a-lazy-alias-and-a-constant-list",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+
+        def method(self, *, k=1):
+            return k
+
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w4e-binding-after-a-lazy-alias-and-a-keyword-only-default",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
         _SCALAR_LIMIT
         + """\
 def stage(flag):
@@ -3402,6 +3485,41 @@ def stage():
         "obj()",
         ("ok", "4"),
         id="w5e-alias-evaluated-before-the-binding",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + _ALIAS_FORCER
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+        seen = [*forcer]
+        LIMIT = 3
+
+    return Cap.seen[0], Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "(4, 4)"),
+        id="w5e-alias-forced-by-unpacking-into-a-list",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + _ALIAS_FORCER
+        + """\
+def stage(flag):
+    class Cap:
+        type A = LIMIT
+        # The LIST_EXTEND after the constant tuple is also the jump target that brings forcer.
+        seen = [*(forcer if flag is None else (1, 2, 3))]
+        LIMIT = 3
+
+    return Cap.seen[0], Cap.A.__value__
+""",
+        "obj(None)",
+        ("ok", "(4, 4)"),
+        id="w5e-alias-forced-by-unpacking-a-conditional-into-a-list",
     ),
     pytest.param(
         _helper_stage_sent_alone,
