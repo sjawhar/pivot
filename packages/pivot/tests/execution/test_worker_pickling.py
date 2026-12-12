@@ -3573,6 +3573,69 @@ def test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpr
     assert found == expected, stderr
 
 
+def test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refusing this alias is the accepted compatibility cost of the class-statement boundary.
+
+    The analysis does not see a binding added after the class statement, so it sends the module's
+    lock and refuses it with context naming the value, just as for a nested function's read.
+    Before this change the stage ran and returned 3: the later class binding hid the missing
+    module value. Binding LIMIT inside the class statement avoids this refusal.
+    """
+    class_stage = _helper_stage_sent_alone(
+        monkeypatch,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        type A = LIMIT
+
+    Cap.LIMIT = 3
+    return Cap.A.__value__
+""",
+        "wp_class_later_binding",
+    )
+    def_stage = _helper_stage_sent_alone(
+        monkeypatch,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    def inner():
+        return LIMIT
+
+    return inner()
+""",
+        "wp_nested_lock_read",
+    )
+    refused = (
+        exceptions.UnsendableValueError,
+        _REFUSAL.format(binding="'LIMIT'", kind="_thread.lock"),
+    )
+
+    assert (_helper_dump_error(class_stage), _helper_dump_error(def_stage)) == (refused, refused), (
+        "the class-statement boundary should refuse the module lock by name, as a nested def does"
+    )
+
+
+def test_the_skipped_base_global_names_are_those_cloudpickle_carries() -> None:
+    """A cloudpickle release that changes its base globals must fail this compatibility check."""
+    code = _helper_run_time_module(
+        "def stage():\n    return OTHER\n", "wp_base_globals"
+    ).stage.__code__
+    function = types.FunctionType(
+        code,
+        {"__package__": "p", "__name__": "n", "__path__": [], "__file__": "f", "OTHER": 1},
+    )
+
+    reduced = cloudpickle.Pickler(io.BytesIO())._dynamic_function_reduce(function)
+    base_globals = cast("dict[str, object]", _tuple_items(reduced[1])[1])
+
+    assert base_globals.keys() == executor_core._BASE_GLOBAL_NAMES, (
+        "Pivot should skip only the module attributes cloudpickle's base_globals already carry"
+    )
+
+
 def _helper_reduced_globals(reduced: tuple[object, ...]) -> list[tuple[str, object]]:
     """The globals, in order, that a function's reduce (``_FunctionReduce``) sends with it: the
     ``__globals__`` entry of the second half of its state."""
