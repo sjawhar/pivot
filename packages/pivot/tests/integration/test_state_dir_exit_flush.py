@@ -34,7 +34,7 @@ import pytest
 from pivot.engine import types as engine_types
 from pivot.storage import state
 from tests import helpers
-from tests.integration import native_watcher_probe, serve_test_support
+from tests.integration import manifest_reload_probe, native_watcher_probe, serve_test_support
 
 if typing.TYPE_CHECKING:
     import pathlib
@@ -833,3 +833,137 @@ def test_a_pipeline_loaded_after_an_edit_reads_and_fills_the_new_state_dir_s_cac
     for state_dir in ("libstate", "otherstate"):
         assert _cached_keys(root / state_dir, b"sm:") == 2, (state_dir, ran.stderr)
         assert _cached_keys(root / state_dir, b"fp:") == 4, (state_dir, ran.stderr)
+
+
+# C1/C2/C4 run only in CI or plan v10's pinned builds-bet c-quit Job, never in the issue pod.
+# Record the runtime surface with these commands alongside the pytest/JUnit output:
+# readlink -f /usr/bin/python3.13
+# /usr/bin/python3.13 -VV
+# uv run python -c 'import importlib.metadata as m; print(m.version("lmdb"))'
+# uv run python -c 'import importlib.metadata as m; print(m.version("watchfiles"))'
+# uv run python -c 'import lmdb, watchfiles; print(lmdb.__file__, watchfiles.__file__)'
+# case_file=packages/pivot/tests/integration/test_state_dir_exit_flush.py
+# uv run pytest -p no:xdist -p no:cacheprovider -vv --tb=long \
+#   "$case_file::test_aborted_reload_preserves_completed_manifest_candidates" \
+#   "$case_file::test_successful_reload_keeps_its_replacement_manifest_candidate" \
+#   "$case_file::test_reload_pins_manifest_state_before_import"
+# These commands document the required surface; they do not record an unrun result.
+
+
+def _helper_run_manifest_reload(
+    tmp_path: pathlib.Path, home: pathlib.Path, root: pathlib.Path, arguments: list[str]
+) -> manifest_reload_probe.ReloadEvidence:
+    # Isolate the intentionally abandoned import, including its import hooks, from pytest.
+    # All cases share the existing library-caller launcher rather than a second process harness.
+    source = (
+        "import runpy\n"
+        "import sys\n\n"
+        f"sys.argv.extend({arguments!r})\n"
+        f"runpy.run_path({manifest_reload_probe.__file__!r}, run_name='__main__')\n"
+    )
+    ran = _run_library_caller(tmp_path, home, root, source)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    return typing.cast(
+        "manifest_reload_probe.ReloadEvidence",
+        json.loads((tmp_path / "manifest-evidence.json").read_text()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("storage", "outcome", "buffered", "reload_count"),
+    [
+        pytest.param("buffered", "cancelled", True, 0, id="buffered-cancelled"),
+        pytest.param("buffered", "rejected", True, 1, id="buffered-rejected"),
+        pytest.param("persisted", "cancelled", False, 0, id="persisted-cancelled"),
+        pytest.param("persisted", "rejected", False, 1, id="persisted-rejected"),
+    ],
+)
+def test_aborted_reload_preserves_completed_manifest_candidates(
+    tmp_path: pathlib.Path, storage: str, outcome: str, buffered: bool, reload_count: int
+) -> None:
+    home, root = _project(tmp_path, "state")
+    (root / "s1").mkdir()
+    (root / "s2").mkdir()
+    (root / "state").symlink_to("s1")
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, [outcome, storage, ""])
+
+    original = evidence["original"]
+    assert evidence["buffered_before_reload"] is buffered
+    assert evidence["import_entered"], evidence
+    assert not evidence["import_returned"], "the blocked import must not be released for quit"
+    assert not evidence["completions"], "an aborted import cannot produce a replacement run"
+    assert len(evidence["reloads"]) == reload_count, evidence["reloads"]
+    assert all(
+        event["error"] is not None and "rejected before replacement" in event["error"]
+        for event in evidence["reloads"]
+    ), evidence["reloads"]
+    assert original["producing_directory"] == str(root / "s1")
+    assert evidence["after_flush"] == original, evidence
+    with state.StateDB(root / "s1", readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(original["value"])
+    assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())
+
+
+def test_successful_reload_keeps_its_replacement_manifest_candidate(
+    tmp_path: pathlib.Path,
+) -> None:
+    home, root = _project(tmp_path, "libstate")
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, ["successful", "persisted", ""])
+
+    original = evidence["original"]
+    replacement = evidence["before_flush"]
+    assert replacement is not None, "ordinary reload must flush its newly computed candidate"
+    assert replacement["key"] == original["key"], "the helper edit must replace the same key"
+    assert replacement["value"] != original["value"]
+    assert replacement["manifest"] != original["manifest"]
+    assert replacement["sources"]["stage_helpers.py"] != original["sources"]["stage_helpers.py"]
+    assert replacement["producing_directory"] == str(root / "libstate")
+    assert evidence["after_flush"] == replacement, evidence
+    assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    assert evidence["reloads"][0]["error"] is None, evidence["reloads"]
+    assert evidence["reloads"][0]["stages_modified"] == ["test/process"]
+    assert [(event["stage"], event["status"]) for event in evidence["completions"]] == [
+        ("test/process", "ran")
+    ], evidence["completions"]
+    assert (root / "data" / "test" / "process.txt").read_text() == "replacement:FIRST\n"
+    with state.StateDB(root / "libstate", readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(replacement["value"])
+
+
+@pytest.mark.parametrize(
+    ("initial_config", "producing_directory", "change"),
+    [
+        pytest.param("{}\n", ".pivot", "config", id="default-config-edit"),
+        pytest.param("core:\n  state_dir: s1\n", "s1", "config", id="configured-config-edit"),
+        pytest.param("core:\n  state_dir: state\n", "s1", "symlink", id="configured-symlink-move"),
+    ],
+)
+def test_reload_pins_manifest_state_before_import(
+    tmp_path: pathlib.Path, initial_config: str, producing_directory: str, change: str
+) -> None:
+    home, root = _project(tmp_path, ".pivot")
+    (root / ".pivot" / "config.yaml").write_text(initial_config)
+    (root / "s1").mkdir()
+    (root / "s2").mkdir()
+    (root / "state").symlink_to("s1")
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, ["pin", "persisted", change])
+
+    original = evidence["original"]
+    fresh = evidence["before_flush"]
+    assert fresh is not None, "the post-change stage must produce a candidate in the pinned dir"
+    assert fresh["key"] != original["key"], "an old retained candidate cannot prove pinning"
+    assert bytes.fromhex(fresh["key"]).startswith(b"sm:test/fresh\0")
+    assert fresh["sources"]["pipeline.py"] != original["sources"]["pipeline.py"]
+    assert fresh["producing_directory"] == str(root / producing_directory)
+    assert evidence["after_flush"] == fresh, evidence
+    assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    assert evidence["reloads"][0]["error"] is None, evidence["reloads"]
+    assert evidence["reloads"][0]["stages_added"] == ["test/fresh"]
+    assert evidence["reloads"][0]["stages_removed"] == ["test/process"]
+    assert not evidence["completions"], "the old target must disappear without starting a run"
+    with state.StateDB(root / producing_directory, readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(fresh["key"])) == bytes.fromhex(fresh["value"])
+    assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())
