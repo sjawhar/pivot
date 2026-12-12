@@ -9,7 +9,9 @@ from pivot import api, fingerprint
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
+    import pydantic
     import pytest_mock
 
 _MODULE_SOURCE = """import types
@@ -34,6 +36,104 @@ def result() -> str:
 with Pipeline("probe") as pipeline:
     result()
 """
+
+_MODEL_CONFIG_SOURCE = """import pydantic
+
+from pivot import Pipeline, stage
+
+
+class C(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(title="1")
+
+    def show(self) -> str:
+        return str(self.model_config.get("title"))
+
+
+_FIRST = C
+
+
+class C(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(title="2")
+
+    def show(self) -> str:
+        return str(self.model_config.get("title"))
+
+
+_SECOND = C
+
+
+class C(_FIRST):
+    def show(self) -> str:
+        return str(self.model_config.get("title"))
+
+
+{initial_config}
+
+
+@stage
+def result() -> str:
+    return _FIRST().show() + ":" + _SECOND().show() + ":" + C().show()
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+_HELD_LOADER_SOURCE = b"""import functools
+import pathlib
+
+from pivot import Pipeline, loaders, stage
+
+
+class Base(loaders.Reader[str]):
+    X = 1
+
+    def load(self, path: pathlib.Path) -> str:
+        try:
+            second = str(super().X)
+        except AttributeError:
+            second = "missing"
+        return str(self.X) + ":" + second
+
+
+_FIRST_BASE = Base
+
+
+class Base(loaders.Reader[str]):
+    X = 1
+
+
+class Reads(_FIRST_BASE, Base):
+    pass
+
+
+def _helper_read(reader: loaders.Reader[str]) -> str:
+    return reader.load(pathlib.Path("unused"))
+
+
+_BOUND = functools.partial(_helper_read, Reads())
+
+
+@stage
+def result() -> str:
+    return _BOUND()
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+def _helper_add_own_model_config(
+    cls: type[pydantic.BaseModel], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cls, "model_config", cls.model_config)
+
+
+def _helper_remove_own_model_config(
+    cls: type[pydantic.BaseModel], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(cls, "model_config")
 
 
 @pytest.mark.parametrize(
@@ -79,3 +179,89 @@ def test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sh
     fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert info["func"]() == "1:2:1"
     assert replayed == fresh, "Equal module values do not preserve namespace-holder sharing"
+
+
+@pytest.mark.parametrize(
+    ("initial_config", "change_config_owner", "starts_own"),
+    [
+        pytest.param("del C.model_config", _helper_add_own_model_config, False, id="add-own"),
+        pytest.param("", _helper_remove_own_model_config, True, id="remove-own"),
+    ],
+)
+def test_equal_model_config_owner_change_keeps_replay_equal_to_a_fresh_walk(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial_config: str,
+    change_config_owner: Callable[[type[pydantic.BaseModel], pytest.MonkeyPatch], None],
+    starts_own: bool,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    source = _MODEL_CONFIG_SOURCE.format(initial_config=initial_config).encode()
+    route.write(source)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    config_before = dict(module.C.model_config)
+    assert module.C.model_config == module._FIRST.model_config
+    assert ("model_config" in vars(module.C)) is starts_own
+    assert info["func"]() == "1:2:1"
+
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert "default:pipeline.C.model_config" in cold, "Receiver reads must reach model config"
+    assert "values:default:pipeline.C.model_config" in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+
+    change_config_owner(module.C, monkeypatch)
+    assert ("model_config" in vars(module.C)) is (not starts_own)
+    assert module.C.model_config == config_before
+    assert module._FIRST.model_config == config_before
+    assert route.path.read_bytes() == source, "Only the live defining config class may change"
+    assert info["func"]() == "1:2:1"
+
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert "default:pipeline.C.model_config" in fresh
+    assert info["func"]() == "1:2:1"
+    assert replayed == fresh, "Equal model-config forms do not preserve the defining class"
+
+
+def test_deleting_an_equal_held_loader_base_value_invalidates_a_row_without_values(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_HELD_LOADER_SOURCE)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    assert module._FIRST_BASE is not module.Base
+    assert vars(module._FIRST_BASE)["X"] == vars(module.Base)["X"] == 1
+    assert info["func"]() == "1:1"
+
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert cold["const:pipeline.Base.X"] == "1"
+    assert not any(key.startswith("values:") for key in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The equal-value control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.delattr(module.Base, "X")
+    assert route.path.read_bytes() == _HELD_LOADER_SOURCE
+    assert info["func"]() == "1:missing"
+    lookup.reset_mock()
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    lookup.assert_called()
+    assert lookup.spy_return is None, "The deleted second MRO owner's value must invalidate the row"
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:missing"
+    assert replayed == fresh, "A row without values must detect a newly absent MRO owner"
+    assert replayed["const:pipeline.Base.X"] == "1"
+    assert "values:const:pipeline.Base.X" in replayed
