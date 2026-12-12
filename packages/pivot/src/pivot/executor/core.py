@@ -390,11 +390,16 @@ except AttributeError as error:
 # ``base_globals``, so adding them again for a class body's prologue would change every pickle.
 _BASE_GLOBAL_NAMES: Final = frozenset({"__package__", "__name__", "__path__", "__file__"})
 
-# Each class-scope read of a code object, in code order, with whether the class statement can leave
-# it to the module (``_class_scope_reads``). As cloudpickle caches ``_extract_code_globals``, keep
-# facts of the code only: never a function's changing values, nor the names the ``builtins`` module
-# holds, which ``_globals_sent`` reads at each pickle.
-type _ClassScopeReads = tuple[tuple[str, bool], ...]
+# Each class-scope read of a code object, in code order (``_class_scope_reads``): its name, whether
+# the class statement can leave it to the module, and its triggers, the names of the ``LOAD_NAME``
+# instructions that leave it to the module only where the ``builtins`` module lacks their names.
+# Such a load raises ``NameError`` and ends the class statement, after which the stage can force a
+# lazy scope that escaped, against the namespace as the raise left it. As cloudpickle caches
+# ``_extract_code_globals``, keep facts of the code only: never a function's changing values, nor
+# the names the ``builtins`` module holds, which ``_globals_sent`` reads at each pickle.
+type _ClassScopeReads = tuple[tuple[str, bool, frozenset[str]], ...]
+# The same facts by name while they are collected, in the order of each name's first read.
+type _ClassScopeNames = dict[str, tuple[bool, frozenset[str]]]
 _CLASS_SCOPE_READS: Final = weakref.WeakKeyDictionary[_stdlib_types.CodeType, _ClassScopeReads]()
 _CLASS_SCOPE_RETURNS: Final = frozenset({dis.opmap["RETURN_VALUE"], dis.opmap["RETURN_CONST"]})
 _CLASS_SCOPE_TERMINALS: Final = _CLASS_SCOPE_RETURNS | {
@@ -407,8 +412,9 @@ _CLASS_SCOPE_UNCONDITIONAL_JUMPS: Final = frozenset(
 # These instructions cannot force a lazy class annotation to read its class dictionary: none calls
 # a method of a value. ``BUILD_CONST_KEY_MAP`` hashes only the compiler's tuple of constant keys,
 # and ``UNARY_NOT`` negates the bool that ``TO_BOOL`` made. ``BUILD_MAP``, ``BUILD_SET``,
-# ``TO_BOOL``, ``CONTAINS_OP``, comparisons, ``FOR_ITER`` and ``FORMAT_*`` call one, and
-# ``LIST_EXTEND`` iterates its operand (``_class_scope_quiet``).
+# ``TO_BOOL``, ``CONTAINS_OP``, comparisons, ``FOR_ITER`` and ``FORMAT_*`` call one,
+# ``LIST_EXTEND`` iterates its operand and ``STORE_SUBSCR`` compares its key with the keys of a
+# dict (``_class_scope_quiet``).
 _CLASS_SCOPE_QUIET_OPS: Final = frozenset(
     dis.opmap[name]
     for name in (
@@ -492,19 +498,26 @@ _GENERIC_BASE_CALLS: Final = (
 # An edge's flag selects the state before its source instruction, for an exception handler.
 type _ClassScopeSuccessors = list[list[tuple[int, bool]]]
 type _ClassScopeStates = tuple[list[dis.Instruction], _ClassScopeSuccessors, list[frozenset[str]]]
+# A point where other code can force a lazy annotation scope (``_class_annotation_points``): the
+# names definitely bound there, and the name of a ``LOAD_NAME`` that is a point only where the
+# ``builtins`` module lacks that name, or None for a point that always is one.
+type _ClassScopePoint = tuple[frozenset[str], str | None]
 
 
 def _globals_sent(func: _stdlib_types.FunctionType) -> dict[str, object]:
     """The globals sent with ``func`` by value: cloudpickle's first, then each class-scope read
     that the class statement can leave to the module, and each class-scope read of a name that the
     ``builtins`` module holds now, whatever the class binds, so a class binding that other code
-    removes reads the module's value, never the builtin."""
+    removes reads the module's value, never the builtin. A read also falls back where the
+    ``builtins`` module lacks one of its triggers now: that ``LOAD_NAME`` can then raise and end
+    the class statement while the read's name is unbound, whatever the function's globals hold
+    now, since the stage's own code can delete such a global before the statement runs."""
     namespace = func.__globals__
     sent = {name: namespace[name] for name in _CODE_GLOBALS(func.__code__) if name in namespace}
     builtin = _MODULE_DICT(builtins)
-    for name, falls_back in _class_scope_reads(func.__code__):
+    for name, falls_back, triggers in _class_scope_reads(func.__code__):
         if (
-            (falls_back or name in builtin)
+            (falls_back or name in builtin or any(trigger not in builtin for trigger in triggers))
             and name not in sent
             and name not in _BASE_GLOBAL_NAMES
             and name in namespace
@@ -515,20 +528,20 @@ def _globals_sent(func: _stdlib_types.FunctionType) -> dict[str, object]:
 
 def _class_scope_reads(code: _stdlib_types.CodeType) -> _ClassScopeReads:
     """Ordered reads of nested class bodies and their annotation scopes, each with whether the
-    class statement can leave it to the module, from code only."""
+    class statement can leave it to the module and its triggers, from code only."""
     cached = _CLASS_SCOPE_READS.get(code)
     if cached is not None:
         return cached
-    names = dict[str, bool]()
+    names = dict[str, tuple[bool, frozenset[str]]]()
     # A function's own code has no build call to read, so a class body as its code is not plain.
     _collect_class_scope_reads(code, (), names)
-    result = tuple(names.items())
+    result = tuple((name, falls_back, triggers) for name, (falls_back, triggers) in names.items())
     _CLASS_SCOPE_READS[code] = result
     return result
 
 
 def _collect_class_scope_reads(
-    code: _stdlib_types.CodeType, enclosing: Sequence[dis.Instruction], names: dict[str, bool]
+    code: _stdlib_types.CodeType, enclosing: Sequence[dis.Instruction], names: _ClassScopeNames
 ) -> None:
     """Keep class-scope reads in code order, walking ordinary nested code independently. A class
     body takes the shape of its class statement from ``enclosing``, the code that builds it. Only a
@@ -547,9 +560,13 @@ def _collect_class_scope_reads(
         _collect_class_scope_reads(child, instructions, names)
 
 
-def _keep_class_scope_read(names: dict[str, bool], name: str, falls_back: bool) -> None:
-    """Keep a read at its name's first place; a name any of whose reads can fall back does."""
-    names[name] = names.get(name, False) or falls_back
+def _keep_class_scope_read(
+    names: _ClassScopeNames, name: str, falls_back: bool, triggers: frozenset[str]
+) -> None:
+    """Keep a read at its name's first place; a name any of whose reads can fall back does, and
+    it keeps the triggers of all its reads."""
+    kept_falls_back, kept_triggers = names.get(name, (False, frozenset[str]()))
+    names[name] = (kept_falls_back or falls_back, kept_triggers | triggers)
 
 
 def _plain_class_statement(
@@ -647,6 +664,8 @@ def _class_body_states(code: _stdlib_types.CodeType) -> _ClassScopeStates:
         if instruction.opname == "STORE_NAME":
             after = before | {cast("str", instruction.argval)}
         elif instruction.opname == "SETUP_ANNOTATIONS":
+            # It leaves ``__annotations__`` bound in any namespace, so a later load of it, as each
+            # annotated attribute's store makes, cannot raise and end the class statement.
             after = before | {"__annotations__"}
         elif instruction.opname == "DELETE_NAME":
             after = before - {cast("str", instruction.argval)}
@@ -664,11 +683,17 @@ def _class_body_states(code: _stdlib_types.CodeType) -> _ClassScopeStates:
     )
 
 
-def _class_scope_quiet(instructions: Sequence[dis.Instruction], index: int, plain: bool) -> bool:
+def _class_scope_quiet(
+    instructions: Sequence[dis.Instruction], index: int, plain: bool, compiler_annotations: bool
+) -> bool:
     """Whether the instruction at ``index`` cannot run code that evaluates a lazy annotation scope:
     a namespace item operation runs none only in a class statement with no bases and no keywords
     (``plain``). ``LIST_EXTEND`` runs none only on the constant tuple with which the compiler
-    builds a list display: it iterates any other operand, whose iterator can be user code."""
+    builds a list display: it iterates any other operand, whose iterator can be user code. The
+    ``STORE_SUBSCR`` that stores an annotated attribute into the class body's own
+    ``__annotations__`` runs none only while the compiler alone touches that dict
+    (``compiler_annotations``, ``_compiler_owned_annotations``): its constant string key then
+    meets only the compiler's string keys, whose comparison runs no user code."""
     instruction = instructions[index]
     if instruction.opcode in _CLASS_NAMESPACE_OPS:
         return plain
@@ -683,10 +708,59 @@ def _class_scope_quiet(instructions: Sequence[dis.Instruction], index: int, plai
             and previous.opname == "LOAD_CONST"
             and isinstance(previous.argval, tuple)
         )
+    if instruction.opname == "STORE_SUBSCR":
+        # As for ``LIST_EXTEND``, a jump to the store or to its key brings another dict or key.
+        if not compiler_annotations or index < 2 or instruction.is_jump_target:
+            return False
+        owner, key = instructions[index - 2], instructions[index - 1]
+        return (
+            owner.opname == "LOAD_NAME"
+            and owner.argval == "__annotations__"
+            and key.opname == "LOAD_CONST"
+            and isinstance(key.argval, str)
+            and not key.is_jump_target
+        )
     return (
         instruction.opname in ("CALL_INTRINSIC_1", "CALL_INTRINSIC_2")
         and instruction.argrepr in _CLASS_SCOPE_QUIET_INTRINSICS
     )
+
+
+def _compiler_owned_annotations(
+    code: _stdlib_types.CodeType, instructions: Sequence[dis.Instruction]
+) -> bool:
+    """Whether the compiler alone touches the ``__annotations__`` dict that ``SETUP_ANNOTATIONS``
+    makes for class body ``code``, whose ``instructions`` these are: the body never binds or
+    deletes that name, loads it only as ``LOAD_NAME`` followed by a constant string key and
+    ``STORE_SUBSCR``, an annotated attribute's store, and no annotation scope of the body names it.
+    Any other load can put a key there whose comparison runs user code when a later annotation
+    store meets it, and that code can force a lazy scope."""
+    if not any(instruction.opname == "SETUP_ANNOTATIONS" for instruction in instructions):
+        return False
+    for index, instruction in enumerate(instructions):
+        if (
+            instruction.opcode not in _CLASS_NAMESPACE_OPS
+            or instruction.argval != "__annotations__"
+        ):
+            continue
+        following = instructions[index + 1 : index + 3]
+        if (
+            instruction.opname != "LOAD_NAME"
+            or [each.opname for each in following] != ["LOAD_CONST", "STORE_SUBSCR"]
+            or not isinstance(following[0].argval, str)
+        ):
+            return False
+    scopes = [child for child in code.co_consts if isinstance(child, _stdlib_types.CodeType)]
+    while scopes:
+        scope = scopes.pop()
+        if not _class_annotation_scope(scope):
+            continue
+        if "__annotations__" in scope.co_names or "__annotations__" in scope.co_freevars:
+            return False
+        scopes.extend(
+            child for child in scope.co_consts if isinstance(child, _stdlib_types.CodeType)
+        )
+    return True
 
 
 def _class_annotation_scope(code: _stdlib_types.CodeType) -> bool:
@@ -695,21 +769,31 @@ def _class_annotation_scope(code: _stdlib_types.CodeType) -> bool:
 
 
 def _class_annotation_points(
-    flow: _ClassScopeStates, starts: Sequence[int], plain: bool
-) -> list[frozenset[str]]:
+    flow: _ClassScopeStates, starts: Sequence[int], plain: bool, compiler_annotations: bool
+) -> list[_ClassScopePoint]:
     """Bound names before every reachable instruction that can run other code, each namespace
-    item operation of a class statement that is not ``plain`` included, and at class completion."""
+    item operation of a class statement that is not ``plain`` included, and at class completion.
+    An instruction that raises ``NameError`` can end the class statement, after which the stage
+    can force a lazy scope that escaped, against the namespace as the raise left it. Such a
+    namespace item operation of a ``plain`` statement is a point too: a ``DELETE_NAME`` of a name
+    not definitely bound, and a ``LOAD_NAME`` of one where the ``builtins`` module lacks that name
+    when the stage is pickled, so that point carries the name for ``_globals_sent`` to judge."""
     instructions, successors, incoming = flow
     seen = set(starts)
     work = list(starts)
-    points = list[frozenset[str]]()
+    points = list[_ClassScopePoint]()
     while work:
         index = work.pop()
         instruction = instructions[index]
+        bound = incoming[index]
         if instruction.opcode in _CLASS_SCOPE_RETURNS or not _class_scope_quiet(
-            instructions, index, plain
+            instructions, index, plain, compiler_annotations
         ):
-            points.append(incoming[index])
+            points.append((bound, None))
+        elif instruction.opname in ("DELETE_NAME", "LOAD_NAME") and instruction.argval not in bound:
+            # The deletion always raises; the load raises only where no builtin has the name.
+            trigger = cast("str", instruction.argval) if instruction.opname == "LOAD_NAME" else None
+            points.append((bound, trigger))
         for target, _ in successors[index]:
             if target not in seen:
                 seen.add(target)
@@ -718,18 +802,20 @@ def _class_annotation_points(
 
 
 def _class_body_global_reads(
-    code: _stdlib_types.CodeType, plain: bool, names: dict[str, bool]
+    code: _stdlib_types.CodeType, plain: bool, names: _ClassScopeNames
 ) -> None:
     """Keep each class read, falling back to the module where the body has not definitely bound
     it, and judge annotation reads where their code may run. The body's own bindings are the
     proof also where a namespace that is not ``plain`` runs code: what that code does to the
-    namespace is not followed."""
+    namespace is not followed. Whether the compiler alone touches the body's ``__annotations__``
+    is a fact of the whole body, found once."""
     flow = _class_body_states(code)
     instructions, successors, incoming = flow
+    compiler_annotations = plain and _compiler_owned_annotations(code, instructions)
     for index, instruction in enumerate(instructions):
         if instruction.opname == "LOAD_NAME":
             name = cast("str", instruction.argval)
-            _keep_class_scope_read(names, name, name not in incoming[index])
+            _keep_class_scope_read(names, name, name not in incoming[index], frozenset[str]())
     for index, instruction in enumerate(instructions):
         if instruction.opname != "LOAD_CONST" or not isinstance(
             instruction.argval, _stdlib_types.CodeType
@@ -740,7 +826,7 @@ def _class_body_global_reads(
             _collect_class_scope_reads(child, instructions, names)
             continue
         if not child.co_name.startswith("<generic parameters of "):
-            points = _class_annotation_points(flow, [index], plain)
+            points = _class_annotation_points(flow, [index], plain, compiler_annotations)
             _lazy_class_annotation_reads(child, points, names)
             continue
         # CPython calls a generic-parameter scope immediately after making its function.
@@ -753,37 +839,45 @@ def _class_body_global_reads(
             None,
         )
         if call is None:
-            points = _class_annotation_points(flow, [index], plain)
+            points = _class_annotation_points(flow, [index], plain, compiler_annotations)
             _lazy_class_annotation_reads(child, points, names)
             continue
-        later = _class_annotation_points(flow, [target for target, _ in successors[call]], plain)
+        later = _class_annotation_points(
+            flow, [target for target, _ in successors[call]], plain, compiler_annotations
+        )
         _eager_class_annotation_reads(child, incoming[call], later, plain, names)
 
 
 def _judge_class_annotation_reads(
-    code: _stdlib_types.CodeType, points: list[frozenset[str]], names: dict[str, bool]
+    code: _stdlib_types.CodeType, points: list[_ClassScopePoint], names: _ClassScopeNames
 ) -> None:
     """Keep each read of an annotation scope, falling back to the module unless every possible
-    evaluation point binds the name."""
+    evaluation point binds the name; a point that is one only where the ``builtins`` module lacks
+    its ``LOAD_NAME``'s name and does not bind the read's name gives the read that trigger."""
     # No evaluation point means the lazy scope cannot read the name.
     if not points:
         return
     for instruction in dis.get_instructions(code):
         if instruction.opname == "LOAD_FROM_DICT_OR_GLOBALS":
             name = cast("str", instruction.argval)
-            _keep_class_scope_read(names, name, any(name not in bound for bound in points))
+            falls_back = any(name not in bound for bound, trigger in points if trigger is None)
+            triggers = frozenset(
+                trigger for bound, trigger in points if trigger is not None and name not in bound
+            )
+            _keep_class_scope_read(names, name, falls_back, triggers)
 
 
 def _eager_class_annotation_reads(
     scope: _stdlib_types.CodeType,
     here: frozenset[str],
-    later: list[frozenset[str]],
+    later: list[_ClassScopePoint],
     plain: bool,
-    names: dict[str, bool],
+    names: _ClassScopeNames,
 ) -> None:
     """Read generic parameters at their call, with lazy children also able to run later. The
-    scope reads its class's namespace, so ``plain`` is the class statement's."""
-    _judge_class_annotation_reads(scope, [here], names)
+    scope reads its class's namespace, so ``plain`` is the class statement's; it is no class body,
+    so no store of it is an annotated attribute's."""
+    _judge_class_annotation_reads(scope, [(here, None)], names)
     instructions = list(dis.get_instructions(scope))
     for index, instruction in enumerate(instructions):
         if instruction.opname != "LOAD_CONST" or not isinstance(
@@ -795,15 +889,15 @@ def _eager_class_annotation_reads(
             _collect_class_scope_reads(child, instructions, names)
             continue
         runs_code = any(
-            not _class_scope_quiet(instructions, following, plain)
+            not _class_scope_quiet(instructions, following, plain, False)
             for following in range(index + 1, len(instructions))
         )
-        points = [*later, here] if runs_code else later
+        points = [*later, (here, None)] if runs_code else later
         _lazy_class_annotation_reads(child, points, names)
 
 
 def _lazy_class_annotation_reads(
-    scope: _stdlib_types.CodeType, points: list[frozenset[str]], names: dict[str, bool]
+    scope: _stdlib_types.CodeType, points: list[_ClassScopePoint], names: _ClassScopeNames
 ) -> None:
     """Read lazy scopes against the class statement, not later changes to the resulting class."""
     _judge_class_annotation_reads(scope, points, names)
