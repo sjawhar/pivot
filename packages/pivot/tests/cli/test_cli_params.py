@@ -1185,7 +1185,9 @@ def test_repro_deep_param_refuses_sending_naming_stage(
         "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
     )
     with isolated_pivot_dir(runner, tmp_path) as cwd:
-        # 10,005 exceeds the measured base send-pickle boundary (4,989/4,990 under pytest).
+        # 10,005 exceeds the base send-pickle boundary (4,989/4,990 under pytest): the base fails
+        # in the send, `Unexpected PicklingError: Could not pickle the task to send it to the
+        # workers.`, before W08's parameter serialization.
         (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(10005)"))
         before = _helper_project_files(cwd)
         result = runner.invoke(cli.cli, [*args, *force])
