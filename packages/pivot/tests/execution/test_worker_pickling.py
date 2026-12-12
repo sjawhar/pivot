@@ -3539,6 +3539,127 @@ def stage():
         ("ok", "3"),
         id="w10c-binding-set-after-the-class",
     ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+class Base:
+    pass
+
+
+def stage():
+    class Cap(Base):
+        LIMIT = 3
+        size = LIMIT
+        type A = LIMIT
+
+    return Cap.size, Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "(3, 3)"),
+        id="w12-binding-proven-in-a-class-with-a-base",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def deco(cls):
+    return cls
+
+
+def stage():
+    local = 7
+
+    @deco
+    class Cap:
+        type A = LIMIT
+        seen = local
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w14-decorated-plain-class-with-a-closure-read",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+def stage():
+    class Namespace(dict):
+        def __setitem__(self, key, value):
+            if key == "LIMIT":
+                return
+            super().__setitem__(key, value)
+
+    class Meta(type):
+        @classmethod
+        def __prepare__(mcls, name, bases):
+            return Namespace()
+
+    class Cap(metaclass=Meta):
+        LIMIT = 3
+        size = LIMIT
+
+    return Cap.size
+""",
+        "obj()",
+        ("NameError", "name 'LIMIT' is not defined"),
+        id="w15-namespace-drops-a-body-binding",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        """\
+def sum(values):
+    return 4
+
+
+def stage():
+    class Cap:
+        def sum(values):
+            return 5
+
+        type A = sum([1, 2])
+
+    del Cap.sum
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w17-builtin-named-global-after-a-deleted-class-binding",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        """\
+def sum(values):
+    return 4
+
+
+def stage():
+    class Namespace(dict):
+        def __setitem__(self, key, value):
+            if key == "sum":
+                return
+            super().__setitem__(key, value)
+
+    class Meta(type):
+        @classmethod
+        def __prepare__(mcls, name, bases):
+            return Namespace()
+
+    class Cap(metaclass=Meta):
+        def sum(values):
+            return 5
+
+        size = sum([1, 2])
+
+    return Cap.size
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w17-builtin-named-global-after-a-dropped-class-binding",
+    ),
 ]
 
 
@@ -3552,9 +3673,10 @@ def test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpr
     expected: tuple[str, str],
 ) -> None:
     """A class body in code the coordinator sends by value, and each annotation scope in that
-    class, read in a fresh interpreter what they read where the stage was defined. A binding of
-    the class is honoured only where it definitely binds the name at the read, by definite
-    assignment over the control flow of the class body; an exception handler is entered with what
+    class, read in a fresh interpreter what they read where the stage was defined, except when a
+    custom namespace drops a statically definite class binding. A binding of the class is honoured
+    only where it definitely binds the name at the read, by definite assignment over the control
+    flow of the class body; an exception handler is entered with what
     is bound at every instruction of its protected block that can raise. An annotation is read
     where it is evaluated: a generic method's annotations as the method is defined, a lazy alias's
     value at each later instruction of the class body that can run code and as the class
@@ -3564,8 +3686,8 @@ def test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpr
     block or after the read leave the read the module's value, also in a method of a class sent
     by value; where the class binds the name at the read, a lock the module holds is not sent and
     the stage loads. A name the module's globals do not hold sends nothing: its read raises
-    ``NameError`` as it does where the stage was defined, and so does an alias whose class binding
-    code after the class statement deleted, with no value put in its place."""
+    ``NameError`` as it does where the stage was defined, and so does the alias whose ``LIMIT``
+    binding code after the class statement deleted, with no value put in its place."""
     found, stderr = _helper_loaded_in_a_fresh_interpreter(
         tmp_path, sent(monkeypatch, source, "wp_class_body"), expression
     )
