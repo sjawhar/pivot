@@ -65,6 +65,7 @@ from pivot import (
     config,
     exceptions,
     fingerprint,
+    gc_guard,
     loaded_source,
     loaders,
     metrics,
@@ -1814,6 +1815,7 @@ def _execute_stage(
             exceptions.InvalidPathError,
             exceptions.OutputOwnershipError,
             exceptions.MemberRecordError,
+            exceptions.LoaderError,
         ) as exc:
             return _make_result(
                 StageStatus.FAILED, exc.format_user_message(), ring_buffer, input_hash=input_hash
@@ -2800,16 +2802,41 @@ def _join_unowned(child: BaseProcess) -> bool:
     return True
 
 
+_PANDAS_DEPTH_LIMIT_MESSAGE = "Reached object decoding depth limit"
+
+
+def _deep_load_error(loader: Any, path: pathlib.Path) -> exceptions.LoaderError:
+    """The refusal of ``path``, which ``loader`` found nested too deep to load."""
+    return exceptions.LoaderError(f"{type(loader).__name__} file {path} is nested too deep to load")
+
+
 def _load_dep_from_path(ref: types.ArtifactRef, path: pathlib.Path) -> Any:
-    """Load an artifact after the caller has resolved its workspace/cache path."""
+    """Load an artifact after the caller has resolved its workspace path."""
     loader = cast("Any", ref.format)
     if ref.tag is types.ArtifactTag.DIRECTORY and ref.directory is None:
         values = dict[str, Any]()
-        for file_path in sorted(p for p in path.rglob("*") if p.is_file()):
-            rel_key = file_path.relative_to(path).as_posix()
-            values[rel_key] = loader.load(file_path)
+        members = sorted(p for p in path.rglob("*") if p.is_file())
+        member = path
+        try:
+            with gc_guard.pause_gc():
+                for member in members:
+                    values[member.relative_to(path).as_posix()] = loader.load(member)
+        except RecursionError:
+            raise _deep_load_error(loader, member) from None
+        except ValueError as exc:
+            if _PANDAS_DEPTH_LIMIT_MESSAGE in str(exc):
+                raise _deep_load_error(loader, member) from None
+            raise
         return values
-    return loader.load(path)
+    try:
+        with gc_guard.pause_gc():
+            return loader.load(path)
+    except RecursionError:
+        raise _deep_load_error(loader, path) from None
+    except ValueError as exc:
+        if _PANDAS_DEPTH_LIMIT_MESSAGE in str(exc):
+            raise _deep_load_error(loader, path) from None
+        raise
 
 
 def _resolve_output_values(
@@ -3139,7 +3166,14 @@ def _write_staged(
         ):
             warnings.simplefilter("always", loaders.LossyOutputWarning)
             try:
-                writer.save(output_value, destination)
+                with gc_guard.pause_gc():
+                    writer.save(output_value, destination)
+            except RecursionError:
+                reported = output_path / destination.relative_to(staged_path)
+                raise exceptions.LoaderError(
+                    f"Stage '{ref.identity.producer}' cannot write {output_label} "
+                    + f"({reported}): output is nested too deep to save"
+                ) from None
             except TypeError as e:
                 if isinstance(writer, loaders.YAML):
                     raise TypeError(

@@ -12,6 +12,7 @@ import queue
 import re
 import shutil
 import stat
+import sys
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,7 +22,7 @@ import xxhash
 from pivot import exceptions, project
 from pivot.storage import cache, listing, ownership, regular_file, state, track
 from pivot.types import DirHash, FileHash, HashInfo, is_dir_hash
-from tests import helpers
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -5074,3 +5075,28 @@ def test_symlink_restore_succeeds_when_layout_marker_cannot_be_written(
         shard.chmod(0o755)
 
     assert (output / "keep.txt").read_text() == "keep"
+
+
+def test_walk_artifact_members_deep_directory_refuses_by_name(tmp_path: pathlib.Path) -> None:
+    root = tmp_path / "d"
+    with recursion_gc_cases._helper_storage_directory(root, 1200) as leaf:
+        with pytest.raises(exceptions.CacheError) as error:
+            cache.walk_artifact_members(str(root), "", None, [], [], [])
+        assert str(error.value) == f"Directory '{root}' is nested too deep to scan"
+        deep_input_support.assert_no_generic_report(str(error.value))
+        assert leaf.read_bytes() == b"keep"
+        assert not (tmp_path / "d.pvt").exists()
+        assert not (tmp_path / "d.pvt.listing").exists()
+
+
+def test_walk_artifact_members_stack_allowed_directory_keeps_members(
+    tmp_path: pathlib.Path,
+) -> None:
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 60
+    root = tmp_path / "d"
+    with recursion_gc_cases._helper_storage_directory(root, depth):
+        files = list[tuple[str, os.DirEntry[str]]]()
+        dirs = list[str]()
+        cache.walk_artifact_members(str(root), "", None, files, dirs, [])
+        assert [name for name, _ in files] == ["a/" * depth + "leaf.txt"]
+        assert len(dirs) == depth

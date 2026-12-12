@@ -8,6 +8,8 @@ import fcntl
 import json
 import os
 import shutil
+import socket
+import sys
 import threading
 import time
 from typing import TYPE_CHECKING, cast
@@ -15,8 +17,9 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import yaml
 
-from pivot import exceptions, project, run_history, types
+from pivot import display, exceptions, project, run_history, types, yaml_config
 from pivot.storage import cache, gc, lock, naming, state, track
+from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -1696,3 +1699,193 @@ def test_gc_keeps_a_tree_recreated_with_a_reused_inode(tmp_path: pathlib.Path) -
         os.close(prefix_fd)
 
     assert planted.exists(), "gc removed a tree recreated with the doomed tree's inode"
+
+
+def _helper_deep_gc_assert(
+    result: click.testing.Result,
+    workspace: gc_project.Workspace,
+    before: dict[str, bytes],
+    reason: str,
+    *,
+    registered_entry: str | None = None,
+) -> None:
+    scope = gc.ProjectScope(
+        root=workspace["root"],
+        state_dir=workspace["state_dir"],
+        host=socket.gethostname(),
+        last_write="now",
+    )
+    label = gc.scope_label(scope) if registered_entry is None else registered_entry
+    remedy = gc.REMEDY_RECORD if registered_entry is None else gc.REMEDY_REGISTER
+    expected = gc.refusal_unreadable(workspace["cache_dir"], 1, [(label, reason)], remedy)
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert result.stderr == f"Error: {display.terminal_message(expected)}\n"
+    deep_input_support.assert_no_generic_report(result.output)
+    assert recursion_gc_cases._helper_storage_snapshot(workspace["root"]) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+def test_gc_deep_nocommit_json_preserves_fallback(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner, flags: tuple[str, ...]
+) -> None:
+    key = gc_project.publish(workspace, "keep")
+    with state.StateDB(workspace["state_dir"]) as db, db._write_transaction() as transaction:
+        transaction.put(state._NOCOMMIT_PREFIX + b"p/s", b"[" * 15000 + b"]" * 15000)
+    before = recursion_gc_cases._helper_storage_snapshot(workspace["root"])
+    result = gc_project.run(runner, "--dry-run", *flags)
+    assert result.exit_code == 0, result.output
+    deep_input_support.assert_no_generic_report(result.output)
+    assert gc_project.keys(workspace) == {key}
+    assert recursion_gc_cases._helper_storage_snapshot(workspace["root"]) == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+def test_gc_deep_mount_record_refuses_by_name(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner, flags: tuple[str, ...]
+) -> None:
+    key = gc_project.publish(workspace, "keep")
+    path = workspace["cache_dir"] / naming.CACHE_MOUNTS_DIR / "deep.json"
+    path.parent.mkdir()
+    payload = b"[" * 15000 + b"]" * 15000
+    path.write_bytes(payload)
+    before = recursion_gc_cases._helper_storage_snapshot(workspace["root"])
+    result = gc_project.run(runner, "--dry-run", *flags)
+    _helper_deep_gc_assert(
+        result,
+        workspace,
+        before,
+        "the cache's mount record cannot be read",
+        registered_entry=str(path),
+    )
+    assert path.read_bytes() == payload
+    assert gc_project.keys(workspace) == {key}
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+def test_gc_deep_register_entry_refuses_by_name(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner, flags: tuple[str, ...]
+) -> None:
+    key = gc_project.publish(workspace, "keep")
+    path = workspace["cache_dir"] / naming.REGISTER_DIR / "deep.json"
+    path.parent.mkdir()
+    payload = b"[" * 15000 + b"]" * 15000
+    path.write_bytes(payload)
+    before = recursion_gc_cases._helper_storage_snapshot(workspace["root"])
+    result = gc_project.run(runner, "--dry-run", *flags)
+    _helper_deep_gc_assert(
+        result,
+        workspace,
+        before,
+        "JSON is nested too deep to parse",
+        registered_entry=str(path),
+    )
+    assert path.read_bytes() == payload
+    assert gc_project.keys(workspace) == {key}
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+def test_gc_deep_run_cache_row_refuses_by_name(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner, flags: tuple[str, ...]
+) -> None:
+    key = gc_project.publish(workspace, "keep")
+    with state.StateDB(workspace["state_dir"]) as db, db._write_transaction() as transaction:
+        transaction.put(state._RUNCACHE_PREFIX + b"p/s:hash", b"[" * 15000 + b"]" * 15000)
+    before = recursion_gc_cases._helper_storage_snapshot(workspace["root"])
+    source = f"{workspace['state_dir'] / 'state.lmdb'} p/s:hash"
+    result = gc_project.run(runner, "--dry-run", *flags)
+    _helper_deep_gc_assert(
+        result,
+        workspace,
+        before,
+        f"cannot fully read the run-cache row {source}: it is nested too deep to parse as JSON",
+    )
+    assert gc_project.keys(workspace) == {key}
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+@pytest.mark.parametrize("record", ["lock", "pvt"])
+def test_gc_deep_stage_lock_and_pvt_yaml_under_safeloader_refuse_by_name(
+    workspace: gc_project.Workspace,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+    record: str,
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    key = gc_project.publish(workspace, "keep")
+    paths = {"lock": workspace["stages_dir"] / "p/s.lock", "pvt": workspace["root"] / "bad.txt.pvt"}
+    path = paths[record]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = recursion_gc_cases._helper_storage_yaml(550).encode()
+    path.write_bytes(content)
+    before = recursion_gc_cases._helper_storage_snapshot(workspace["root"])
+    kind = {"lock": "stage lock", "pvt": "tracked-file record"}[record]
+    result = gc_project.run(runner, "--dry-run", *flags)
+    _helper_deep_gc_assert(
+        result,
+        workspace,
+        before,
+        f"cannot fully read the {kind} {path}: it is nested too deep to parse as YAML",
+    )
+    assert path.read_bytes() == content
+    assert gc_project.keys(workspace) == {key}
+
+
+def _helper_deep_stage_member(_path: pathlib.Path, _data: track.PvtData | None) -> bool:
+    return True
+
+
+def test_gc_deep_stage_member_pvt_yaml_is_ignored(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    path = tmp_path / "member.pvt"
+    path.write_text(recursion_gc_cases._helper_storage_yaml(550))
+    assert gc._pvt_keys(path, tmp_path, _helper_deep_stage_member) == set()
+
+
+def test_gc_stack_allowed_json_readers_parse_nested_object(tmp_path: pathlib.Path) -> None:
+    # CPython 3.13 C_RECURSION_LIMIT is 10000; measured base ceiling under pytest (32 frames) is
+    # 9982 for {"x":[...]}. Subtract current stack plus 20-frame margin.
+    depth = 10000 - recursion_gc_support._helper_stack_depth() - 20
+    path = tmp_path / "record.json"
+    path.write_bytes(b'{"x":' + b"[" * depth + b"]" * depth + b"}")
+    entry = naming.entry_from_file(path)
+    assert entry is not None and list(entry) == ["x"], f"Depth {depth} object must parse"
+    with pytest.raises(ValueError, match="^no project root recorded$"):
+        gc._project_from_entry(path)
+
+
+def test_gc_stack_allowed_run_cache_json_keeps_row(workspace: gc_project.Workspace) -> None:
+    # CPython 3.13 C_RECURSION_LIMIT is 10000; measured base ceiling under pytest (32 frames) is
+    # 9982 for {"x":[...]}. Subtract current stack plus 20-frame margin.
+    depth = 10000 - recursion_gc_support._helper_stack_depth() - 20
+    payload = b'{"run_id":"r","output_hashes":[],"x":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+    with state.StateDB(workspace["state_dir"]) as db, db._write_transaction() as transaction:
+        transaction.put(state._RUNCACHE_PREFIX + b"p/s:hash", payload)
+    with pytest.raises(gc._UninterpretableRecordError) as error:
+        gc._run_cache_keys(workspace["state_dir"], gc._Listings(workspace["object_root"]))
+    source = f"{workspace['state_dir'] / 'state.lmdb'} p/s:hash"
+    assert str(error.value) == (
+        f"cannot fully read the run-cache row {source}: "
+        + "its keys are output_hashes, run_id, x, not output_hashes and run_id "
+        + "(and optionally reads)"
+    )
+
+
+def test_gc_stack_allowed_yaml_keeps_named_malformed_outcome(
+    workspace: gc_project.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    depth = (sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40) // 2
+    path = workspace["root"] / "bad.txt.pvt"
+    path.write_text(recursion_gc_cases._helper_storage_yaml(depth))
+    with pytest.raises(gc._UninterpretableRecordError) as error:
+        gc._pvt_keys(path, workspace["object_root"], recursion_gc_cases._helper_not_stage_member)
+    assert str(error.value) == (
+        f"cannot fully read the tracked-file record {path}: no .pvt this pivot reads (its keys: x)"
+    )
+    with pytest.raises(gc._UninterpretableRecordError) as error:
+        gc._lock_keys(path, gc._Listings(workspace["object_root"]))
+    assert "nested too deep" not in str(error.value)

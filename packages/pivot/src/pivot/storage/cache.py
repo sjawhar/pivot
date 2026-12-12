@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NewType, TypedDict
 import lmdb
 import xxhash
 
-from pivot import config, exceptions, ignore, metrics
+from pivot import config, exceptions, gc_guard, ignore, metrics
 from pivot import state_dir as state_dir_mod
 from pivot.config import CheckoutMode as CheckoutMode
 from pivot.storage import listing, regular_file
@@ -500,6 +500,22 @@ def walk_artifact_members(
         ignored: Names the entries to leave out, by relpath and whether each is a directory (a
             symlink is not); None leaves out nothing
     """
+    try:
+        with gc_guard.pause_gc():
+            _walk_artifact_members(directory, prefix, cache_root, files, dirs, left_out, ignored)
+    except RecursionError:
+        raise exceptions.CacheError(f"Directory '{directory}' is nested too deep to scan") from None
+
+
+def _walk_artifact_members(
+    directory: str,
+    prefix: str,
+    cache_root: CacheRoot | None,
+    files: list[tuple[str, os.DirEntry[str]]],
+    dirs: list[str],
+    left_out: list[pathlib.Path],
+    ignored: ignore.MemberFilter | None,
+) -> None:
     with os.scandir(directory) as entries:
         for entry in entries:
             relpath = prefix + entry.name
@@ -518,7 +534,7 @@ def walk_artifact_members(
                 if ignored is not None and ignored(relpath, True):
                     continue
                 dirs.append(relpath)
-                walk_artifact_members(
+                _walk_artifact_members(
                     entry.path, relpath + "/", cache_root, files, dirs, left_out, ignored
                 )
 
@@ -3218,7 +3234,11 @@ def _scan_entries(path: pathlib.Path) -> tuple[list[str], list[str]]:
                 else:
                     files.append(relpath)
 
-    _walk(path)
+    try:
+        with gc_guard.pause_gc():
+            _walk(path)
+    except RecursionError:
+        raise exceptions.CacheError(f"Directory '{path}' is nested too deep to scan") from None
     return files, dirs
 
 
