@@ -2327,21 +2327,24 @@ def _collect_nested_code_globals(code: types.CodeType) -> frozenset[str]:
     List, dict and set comprehensions are inlined into the code that holds them (PEP 709), so
     they have no code object of their own: their reads are that code's.
     """
+    return _memoized("nested-globals", code, lambda: _nested_code_global_reads(code))
 
-    def collect() -> frozenset[str]:
-        nested_globals = set[str]()
-        for const in code.co_consts:
-            if isinstance(const, types.CodeType):
-                if const.co_names:
-                    nested_globals.update(
-                        instruction.argval
-                        for instruction in dis.get_instructions(const)
-                        if instruction.opname in _GLOBAL_READ_OPNAMES
-                    )
-                nested_globals.update(_collect_nested_code_globals(const))
-        return frozenset(nested_globals)
 
-    return _memoized("nested-globals", code, collect)
+def _nested_code_global_reads(code: types.CodeType) -> frozenset[str]:
+    """The scan `_collect_nested_code_globals` memoizes: the global reads of each code object that
+    `code`'s constants hold, and those of its own nested code through
+    `_collect_nested_code_globals`."""
+    nested_globals = set[str]()
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            if const.co_names:
+                nested_globals.update(
+                    instruction.argval
+                    for instruction in dis.get_instructions(const)
+                    if instruction.opname in _GLOBAL_READ_OPNAMES
+                )
+            nested_globals.update(_collect_nested_code_globals(const))
+    return frozenset(nested_globals)
 
 
 def _nested_globals(
