@@ -731,10 +731,14 @@ def test_stop_workers_bounds_the_stop_when_one_send_fails(
     class _Process:
         pid: int
         exitcode: int | None
+        _worker_exit_lock: threading.BoundedSemaphore
 
         def __init__(self, pid: int, exitcode: int | None) -> None:
             self.pid = pid
             self.exitcode = exitcode
+            # Acquired, as loky gives it to each worker it starts (`_adjust_process_count`).
+            self._worker_exit_lock = threading.BoundedSemaphore(1)
+            self._worker_exit_lock.acquire()
 
         def join(self, _timeout: float | None = None) -> None:
             joined.append(self.pid)

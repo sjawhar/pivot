@@ -47,10 +47,12 @@ from typing import (
     NamedTuple,
     NoReturn,
     NotRequired,
+    Protocol,
     TypedDict,
     cast,
     overload,
     override,
+    runtime_checkable,
 )
 
 import loky.backend.process
@@ -624,6 +626,15 @@ def _untrusted_modules(
 # How long a stopped worker's running stage may take to unwind before the worker exits.
 TERMINATION_GRACE_S = 10.0
 
+# How often a stopped worker that waits for Pivot to let it exit checks that Pivot still lives
+# (``_exit_when_permitted``).
+_EXIT_PERMIT_POLL_S = 1.0
+
+# The signals that stop a worker (``_stop_worker``, ``_interrupt_stage``). Each worker starts with
+# them blocked (``core._WorkerProcess``) and unblocks them once its handlers are installed
+# (``unwind_when_stopped``), so a stop sent while it starts waits for those handlers.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
 
 class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as KeyboardInterrupt does
     """Raised in a worker's running stage when its run is cancelled or its Pivot process dies.
@@ -632,6 +643,24 @@ class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as K
     does not stop it, and its ``except KeyboardInterrupt`` cleanup, ``finally`` blocks and
     context managers run. A stage that catches it and carries on has its result discarded.
     """
+
+
+@runtime_checkable
+class _ExitLock(Protocol):
+    """The semaphore loky's executor gives each worker it starts, already acquired, as the
+    process object's ``_worker_exit_lock``; the worker holds the same semaphore
+    (``ProcessPoolExecutor._adjust_process_count`` in loky's ``process_executor.py``). loky
+    releases it when accepting a clean worker exit (``process_result_item``) or shutting down the
+    executor (``shutdown_workers``). Pivot releases it only after detaching the worker: an
+    unannounced exit while loky still lists it would make loky SIGKILL the other workers and cut
+    off their cleanup. In
+    ``tests/integration/test_watch_stop_signals.py``,
+    ``test_plain_watch_group_sigterm_preserves_running_stage_cleanup_with_an_idle_worker`` fails
+    when a loky release breaks that."""
+
+    def acquire(self, block: bool = True, timeout: float | None = None) -> bool: ...
+
+    def release(self) -> None: ...
 
 
 @dataclasses.dataclass(slots=True)
@@ -646,10 +675,17 @@ class _StopState:
     stop_requested: bool = False
     # WorkerTerminated was raised into the running stage; never raise it again mid-cleanup.
     interrupted: bool = False
-    # The worker exits once the running stage has unwound (SIGTERM or parent death).
+    # The worker exits once the running stage has unwound and it may exit (``_exit_permitted``),
+    # after SIGTERM or parent death; it runs no stage meanwhile.
     exit_requested: bool = False
     exit_timer_started: bool = False
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    # Read once by ``unwind_when_stopped``: the Pivot process that started this worker, the
+    # semaphore loky gave it (None in a process multiprocessing did not start), and whether it
+    # inherited SIGTERM as ignored.
+    parent_pid: int | None = None
+    exit_lock: _ExitLock | None = None
+    sigterm_ignored: bool = False
 
 
 _stop = _StopState()
@@ -768,7 +804,57 @@ def _exit_worker(code: int) -> NoReturn:
 
 
 def _exit_after_grace() -> None:
+    # Unconditional, whether Pivot has let the worker exit or not: it bounds every stop, also
+    # one Pivot never follows with its own (a SIGTERM to the worker alone) or a stage blocked in
+    # C. An attached worker's exit then breaks the pool, which the next run replaces.
     threading.Event().wait(TERMINATION_GRACE_S)
+    _exit_worker(1)
+
+
+def _exit_lock_of(process: object) -> _ExitLock:
+    """The semaphore loky gave worker ``process`` (``_ExitLock``). Every supported loky gives
+    each worker one; Pivot refuses any other layout rather than let a worker exit unasked."""
+    lock: object = getattr(process, "_worker_exit_lock", None)
+    if not isinstance(lock, _ExitLock):
+        version = getattr(loky, "__version__", "unknown")
+        raise RuntimeError(
+            f"Unsupported loky {version}: its worker process has no _worker_exit_lock"
+        )
+    return lock
+
+
+def permit_exit(process: BaseProcess) -> None:
+    """Let worker ``process`` exit on its own, as loky does for a worker it has taken out of its
+    table of workers: release its semaphore (``_ExitLock``), which its stop waits for
+    (``_exit_permitted``). Call it only once the executor no longer lists the worker."""
+    _exit_lock_of(process).release()
+
+
+def _exit_permitted(*, keep: bool) -> bool:
+    """Whether the executor has authorized this worker's exit by releasing its semaphore
+    (``permit_exit`` for Pivot's stop), Pivot's process died, or this process holds no semaphore
+    (``unwind_when_stopped``). An unannounced exit before authorization would make loky take
+    the pool for broken and SIGKILL the other workers, cutting their cleanup off.
+
+    With ``keep``, a True answer keeps the semaphore: pass it only right before exiting. Without
+    it the check gives the semaphore back, so a later check answers the same."""
+    lock = _stop.exit_lock
+    if lock is None or os.getppid() != _stop.parent_pid:
+        return True
+    if not lock.acquire(block=False):
+        return False
+    if not keep:
+        lock.release()
+    return True
+
+
+def _exit_when_permitted() -> NoReturn:
+    """Exit this worker once it may (``_exit_permitted``). The grace timer that every stop
+    starts (``_start_exit_timer``) still bounds the wait."""
+    lock = _stop.exit_lock
+    while lock is not None and os.getppid() == _stop.parent_pid:
+        if lock.acquire(timeout=_EXIT_PERMIT_POLL_S):
+            break
     _exit_worker(1)
 
 
@@ -796,13 +882,28 @@ def _interrupt_stage(_signum: int, _frame: object) -> None:
 
 
 def _stop_worker(_signum: int, _frame: object) -> None:
-    """SIGTERM handler of a worker: interrupt the running stage once, exit once it has unwound,
-    and exit regardless after ``TERMINATION_GRACE_S``. An idle worker exits at once."""
+    """SIGTERM handler of a worker: interrupt the running stage once, exit once it has unwound
+    and it may exit (``_exit_permitted``), and exit regardless after ``TERMINATION_GRACE_S``. An
+    idle worker that may exit exits at once.
+
+    A SIGTERM to Pivot's whole process group (systemd, GNU ``timeout``) reaches the worker while
+    loky's executor still lists it, also one sent while the worker was still starting: the worker
+    starts with SIGTERM blocked, and ``unwind_when_stopped`` unblocks it only once this handler is
+    installed. The worker then waits to exit until Pivot takes it out and sends its own SIGTERM
+    (``WorkerPool._stop_workers``), or dies, and runs no stage meanwhile (``execute_stage``). A
+    worker that inherited SIGTERM as ignored, from a Pivot process that ignores it, ignores such a
+    SIGTERM entirely, as ``unwind_when_stopped`` keeps an inherited ignored SIGINT ignored: that
+    Pivot keeps running and needs its workers. Pivot's own stop and its death still stop the
+    worker."""
+    if _stop.sigterm_ignored and not _exit_permitted(keep=False):
+        return
     _stop.stop_requested = True
     _stop.exit_requested = True
     _start_exit_timer()
     if not _stop.stage_running:
-        _exit_worker(0)
+        if _exit_permitted(keep=True):
+            _exit_worker(0)
+        return
     if _stop.interrupted:
         return
     _stop.interrupted = True
@@ -810,8 +911,9 @@ def _stop_worker(_signum: int, _frame: object) -> None:
 
 
 def _raise_if_stopped() -> None:
-    """Refuse to commit the result of a stage whose run was cancelled, which can only be here
-    because the stage caught ``WorkerTerminated`` and carried on."""
+    """Refuse to start, or to commit the result of, a stage whose run was cancelled: one that
+    caught ``WorkerTerminated`` and carried on, or one a stopped worker took while it waits to
+    exit (``_stop_worker``)."""
     if _stop.stop_requested:
         raise WorkerTerminated
 
@@ -821,16 +923,37 @@ def unwind_when_stopped(parent_pid: int) -> None:
 
     SIGTERM (``WorkerPool.hard_cancel``, sent at the main thread by ``terminate``) or SIGINT
     (Ctrl-C at a terminal) raises ``WorkerTerminated`` in the running stage, so its cleanup runs
-    (stopping the processes or containers it started); after SIGTERM the worker then exits.
-    When the Pivot process that started the worker dies, as when it is SIGKILLed, a watchdog
-    thread sends this worker's main thread SIGTERM (a signal to that thread interrupts a
-    blocking call there) and exits the worker after ``TERMINATION_GRACE_S`` itself, in case the
-    stage replaced the SIGTERM handler or is blocked where no signal reaches it. Every exit
-    first kills the processes still descended from the worker.
+    (stopping the processes or containers it started); after SIGTERM the worker then exits, once
+    Pivot has taken it out of loky's executor (``_stop_worker``). When the Pivot process that
+    started the worker dies, as when it is SIGKILLed, a watchdog thread sends this worker's main
+    thread SIGTERM (a signal to that thread interrupts a blocking call there) and exits the
+    worker after ``TERMINATION_GRACE_S`` itself, in case the stage replaced the SIGTERM handler
+    or is blocked where no signal reaches it. Every exit first kills the processes still
+    descended from the worker.
 
     A SIGINT the worker inherited as ignored (pivot run as a background job of a
-    non-interactive shell) stays ignored, as it does for pivot itself.
+    non-interactive shell) stays ignored, as it does for pivot itself. A SIGTERM inherited as
+    ignored (a launcher's ``trap '' TERM``, which pivot keeps) is ignored too until Pivot takes
+    the worker out of loky's executor or dies, so a SIGTERM to the whole process group leaves
+    watch working; Pivot's own stop still reaches the worker (``_stop_worker``).
+
+    The worker starts with SIGTERM and SIGINT (``STOP_SIGNALS``) blocked (``core._WorkerProcess``),
+    since loky lists it before this runs: a stop sent to the whole process group in between would
+    kill it, and loky would take the pool for broken and SIGKILL every other worker it lists,
+    cutting a running stage's cleanup off. Such a stop stays pending until this unblocks both
+    signals, once their handlers are installed, and then reaches them as it would reach an idle
+    worker. The watchdog thread starts before that and keeps both blocked, so a stop sent to the
+    process reaches the main thread.
     """
+    _stop.parent_pid = parent_pid
+    # Read before ``_stop_worker`` replaces it: exec keeps an ignored signal ignored, so the
+    # worker of a Pivot process that ignores SIGTERM starts with it ignored. Starting with it
+    # blocked changes no disposition.
+    _stop.sigterm_ignored = signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    # A process that multiprocessing did not start, which runs this initializer directly, is no
+    # loky worker and holds no semaphore.
+    if multiprocessing.parent_process() is not None:
+        _stop.exit_lock = _exit_lock_of(multiprocessing.current_process())
     signal.signal(signal.SIGTERM, _stop_worker)
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signal.signal(signal.SIGINT, _interrupt_stage)
@@ -849,6 +972,9 @@ def unwind_when_stopped(parent_pid: int) -> None:
     _start_pivot_thread(
         threading.Thread(target=_watch_parent, daemon=True, name="pivot-parent-watch")
     )
+    # Only now, with both handlers installed and the watchdog started with both still blocked: a
+    # stop sent while the worker started is delivered here, to those handlers.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
 
 
 class _QueueLoggingHandler(logging.Handler):
@@ -1536,8 +1662,9 @@ def execute_stage(
 
     A stage interrupted by a stop signal (``unwind_when_stopped``) fails without committing
     anything. After SIGTERM or the death of its Pivot process, the worker exits once the stage
-    has unwound instead of returning. The engine runs it in a worker as a job of that worker
-    (``core.execute_stage_as_job``).
+    has unwound instead of returning, waiting first, while loky's executor still lists it, until
+    Pivot takes it out or dies (``_stop_worker``); a stage it takes meanwhile does not run. The
+    engine runs it in a worker as a job of that worker (``core.execute_stage_as_job``).
     """
     invocation = state_dir_mod.begin_invocation(
         report=False,
@@ -1545,6 +1672,8 @@ def execute_stage(
     )
     try:
         _begin_stage()
+        # A stopped worker that waits to exit runs no more stages.
+        _raise_if_stopped()
         result = _execute_stage(stage_name, stage_info, cache_dir, output_queue)
     except WorkerTerminated:
         # Raised outside the stage's own error handling, as while its logging is set up.
@@ -1558,7 +1687,7 @@ def execute_stage(
         stage_io.clear()
         state_dir_mod.end_invocation(invocation)
     if _stop.exit_requested:
-        _exit_worker(1)
+        _exit_when_permitted()
     if "outcome" not in result:
         result["outcome"] = "run"
         result["run_key"] = stage_info["decided"]["run_key"] if "decided" in stage_info else None
