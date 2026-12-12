@@ -104,6 +104,37 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     slow()
 """
 
+# The tester's logging-handler churn loop, with the running-stage row's child and cleanup markers.
+_CALLBACK_PIPELINE = """\
+import io
+import logging
+import pathlib
+import subprocess
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def churn() -> str:
+    child = subprocess.Popen(["sleep", "600"])
+    pathlib.Path({child_pid!r}).write_text(str(child.pid))
+    try:
+        pathlib.Path({gate!r}, "started").write_text("started")
+        while True:
+            handler = logging.StreamHandler(io.StringIO())
+            del handler
+    except KeyboardInterrupt:
+        pathlib.Path({gate!r}, "cleanup-started").write_text("cleanup started")
+        time.sleep(1)
+        pathlib.Path({gate!r}, "cleanup-complete").write_text("cleanup complete")
+        raise
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    churn()
+"""
+
 # Two independent stages occupy separate workers before fast returns and leaves its worker idle.
 _IDLE_WORKER_PIPELINE = """\
 import pathlib
@@ -324,6 +355,87 @@ if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
     loky.backend.synchronize.SemLock._cleanup = staticmethod(cleanup_held_on_the_feeder_thread)
     # Registered after multiprocessing's exit function (loky imports it), so it runs first.
     atexit.register(exit_once_a_feeder_cleans_up)
+"""
+
+# A worker-only sitecustomize gate holds the first callback reached by the running churn stage.
+# The temporary signal observers record a real OS-delivered stop and pass it, with its original
+# frame, to the installed handlers. They neither manufacture an exception nor retry a stop.
+# The gate then finishes, including when a handler raises: a fix can interrupt the stage after
+# Python leaves the callback boundary where it would otherwise discard that exception.
+_CALLBACK_STOP_GATE = """\
+import collections
+import logging
+import pathlib
+import signal
+import sys
+import threading
+import time
+
+gate = pathlib.Path({gate!r})
+callback_held = False
+stop_delivered = False
+stop_handlers = dict()
+
+
+def _helper_observe_stop(signum: int, frame: object) -> None:
+    global stop_delivered
+    if not stop_delivered:
+        stop_delivered = True
+        (gate / "stop-delivered").write_text(signal.Signals(signum).name)
+    stop_handlers[signum](signum, frame)
+
+
+def _helper_hold_callback() -> None:
+    global callback_held
+    if (
+        callback_held
+        or not (gate / "started").exists()
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        return
+    callback_held = True
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        handler = signal.getsignal(signum)
+        assert callable(handler), "the worker must have installed its stop handlers"
+        stop_handlers[signum] = handler
+        signal.signal(signum, _helper_observe_stop)
+    try:
+        (gate / "callback-held").write_text({callback_kind!r})
+        while not stop_delivered:
+            time.sleep(0.01)
+    finally:
+        for signum, handler in stop_handlers.items():
+            signal.signal(signum, handler)
+        (gate / "callback-complete").write_text("complete")
+
+
+if "loky.backend.popen_loky_posix" in sys.orig_argv:
+{callback_hook}
+"""
+
+# Keep logging's original list as the UserList's backing list: shutdown's default argument
+# still holds it. Holding remove() keeps the real logging._removeHandlerRef on the callback stack.
+_WEAKREF_CALLBACK_HOOK = """\
+    class _HeldHandlerList(collections.UserList):
+        def remove(self, handler_ref: object) -> None:
+            super().remove(handler_ref)
+            if sys._getframe(1).f_code is logging._removeHandlerRef.__code__:
+                _helper_hold_callback()
+
+    handlers = _HeldHandlerList()
+    handlers.data = logging._handlerList
+    logging._handlerList = handlers
+"""
+
+# The loop still constructs and drops a StreamHandler; this variant also closes it in a real
+# __del__, whose exception-discarding boundary is distinct from the logging weakref callback.
+_FINALIZER_CALLBACK_HOOK = """\
+    class _FinalizingStreamHandler(logging.StreamHandler):
+        def __del__(self) -> None:
+            self.close()
+            _helper_hold_callback()
+
+    logging.StreamHandler = _FinalizingStreamHandler
 """
 
 
@@ -741,6 +853,104 @@ def test_plain_watch_sigterm_stops_a_running_stage(
         )
         locks = sorted(str(path) for path in (project / ".pivot").rglob("slow.lock"))
         assert not locks, f"the interrupted stage's lock {locks} was committed after {stops}"
+    finally:
+        _helper_kill_session(proc)
+
+
+@pytest.mark.parametrize(
+    ("callback_kind", "callback_hook", "stops"),
+    [
+        pytest.param(
+            "logging._removeHandlerRef",
+            _WEAKREF_CALLBACK_HOOK,
+            [(False, signal.SIGTERM, 0.0)],
+            id="weakref-sigterm",
+        ),
+        pytest.param(
+            "logging._removeHandlerRef",
+            _WEAKREF_CALLBACK_HOOK,
+            [(True, signal.SIGINT, 0.0)],
+            id="weakref-group-sigint",
+        ),
+        pytest.param(
+            "__del__",
+            _FINALIZER_CALLBACK_HOOK,
+            [(False, signal.SIGTERM, 0.0)],
+            id="finalizer-sigterm",
+        ),
+        pytest.param(
+            "__del__",
+            _FINALIZER_CALLBACK_HOOK,
+            [(True, signal.SIGINT, 0.0)],
+            id="finalizer-group-sigint",
+        ),
+    ],
+)
+def test_plain_watch_stop_during_a_callback_preserves_running_stage_cleanup(
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    callback_kind: str,
+    callback_hook: str,
+    stops: list[tuple[bool, int, float]],
+) -> None:
+    """A stop delivered inside a weakref callback or finalizer still reaches the stage's
+    KeyboardInterrupt cleanup after the callback ends, commits nothing and stops watch cleanly."""
+    project = tmp_path / "project"
+    child_pid = tmp_path / "child.pid"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    _helper_create_project(
+        project, _CALLBACK_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+    )
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(
+        _CALLBACK_STOP_GATE.format(
+            gate=str(gate), callback_kind=callback_kind, callback_hook=callback_hook
+        )
+    )
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    described = f"{_helper_describe(stops)} while test/churn ran {callback_kind}"
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    try:
+        _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
+        assert (gate / "callback-held").read_text() == callback_kind, (
+            f"the gate did not hold {callback_kind}; this test proves nothing\n"
+            + _helper_logs(tmp_path)
+        )
+        child = int(child_pid.read_text())
+        signalled = time.monotonic()
+        _helper_send_stops(proc, stops)
+        exit_code = _helper_wait_for_exit(proc, 30, described, tmp_path)
+        took = time.monotonic() - signalled
+        assert (gate / "stop-delivered").exists(), (
+            f"no real stop reached the held {callback_kind}\n{_helper_logs(tmp_path)}"
+        )
+        assert (gate / "callback-complete").exists(), (
+            f"{callback_kind} did not finish after the stop\n{_helper_logs(tmp_path)}"
+        )
+        assert (gate / "cleanup-started").exists(), (
+            f"the stage's KeyboardInterrupt cleanup did not start after {described}\n"
+            + _helper_logs(tmp_path)
+        )
+        assert (gate / "cleanup-complete").exists(), (
+            f"the stage's KeyboardInterrupt cleanup did not finish after {described}\n"
+            + _helper_logs(tmp_path)
+        )
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, described, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert took <= 20, (
+            f"pivot took {took:.1f} s to stop after {described}\n{_helper_logs(tmp_path)}"
+        )
+        assert not _helper_is_live(child), f"the stage's child {child} outlived {described}"
+        assert not (project / "data" / "test" / "churn.txt").exists(), (
+            f"the interrupted stage's output was committed after {described}"
+        )
+        locks = sorted(str(path) for path in (project / ".pivot").rglob("churn.lock"))
+        assert not locks, f"the interrupted stage's lock {locks} was committed after {described}"
     finally:
         _helper_kill_session(proc)
 
