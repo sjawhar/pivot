@@ -960,3 +960,61 @@ def test_check_stage_reason_for_a_lock_without_bits(
     assert (decision["changed"], decision["reason"], decision.get("recovery")) == row.expected
     changed = {change["identity"] for change in decision.get("dep_changes", [])}
     assert not changed & row.same_bytes, decision
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "change_type", "old_hash", "new_hash"),
+    [
+        pytest.param(
+            {},
+            {"values:default:pipeline._helper.x": "new"},
+            ChangeType.ADDED,
+            None,
+            "new",
+            id="added",
+        ),
+        pytest.param(
+            {"values:default:pipeline._helper.x": "old"},
+            {"values:default:pipeline._helper.x": "new"},
+            ChangeType.MODIFIED,
+            "old",
+            "new",
+            id="modified",
+        ),
+        pytest.param(
+            {"values:default:pipeline._helper.x": "old"},
+            {},
+            ChangeType.REMOVED,
+            "old",
+            None,
+            id="removed",
+        ),
+    ],
+)
+def test_diff_code_manifests_reports_values_entries(
+    old: dict[str, str],
+    new: dict[str, str],
+    change_type: ChangeType,
+    old_hash: str | None,
+    new_hash: str | None,
+) -> None:
+    changes = skip.diff_code_manifests(old, new)
+
+    assert changes == [
+        {
+            "key": "values:default:pipeline._helper.x",
+            "old_hash": old_hash,
+            "new_hash": new_hash,
+            "change_type": change_type,
+        }
+    ]
+
+
+def test_rerun_marks_keep_values_entries() -> None:
+    key = "values:default:pipeline._helper.x"
+    previous = {"const:pipeline.SCALE": "1", key: "old", _UNREADABLE_MARK: ""}
+    current = {"const:pipeline.SCALE": "1", key: "new"}
+
+    assert skip.strip_rerun_marks(previous) == {"const:pipeline.SCALE": "1", key: "old"}
+    assert skip.carry_rerun_marks(previous, current) == current
+    assert skip.carry_rerun_marks(previous, skip.strip_rerun_marks(previous)) == previous

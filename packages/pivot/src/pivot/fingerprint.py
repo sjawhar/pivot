@@ -144,11 +144,16 @@ _PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 # `cls.__annotations__`, and the `__slotnames__` list a copy or a pickle writes where it is the
 # canonical list `copyreg._slotnames` computes, out of the class's identity and of the hash of a
 # class with no source, so such a class's hash changes once.
-# Version 49 takes as the globals of the code nested in a function only the names its instructions
-# read as globals (`_collect_nested_code_globals`), not every name its `co_names` holds, so a cached
-# manifest that recorded the same-named global of an attribute that code reads, or of a name it
-# only assigns or deletes, misses once.
-_CACHE_SCHEMA_VERSION = 49
+# Version 49 on main takes as the globals of the code nested in a function only the names its
+# instructions read as globals (`_collect_nested_code_globals`), not every name its `co_names`
+# holds, so a cached manifest that recorded the same-named global of an attribute that code reads,
+# or of a name it only assigns or deletes, misses once.
+# Version 49 on the shared-value branch records shared-key values and their replay holders; only
+# name-resolving objects use persistent AST rows.
+# Version 50 combines both changes and invalidates rows from either version-49 lineage: main's
+# manifests lack shared-value observations, and shared-value branch rows can retain false nested
+# globals. It also keys persistent AST rows anew.
+_CACHE_SCHEMA_VERSION = 50
 
 _SCALAR_TYPES = (bool, int, float, str, bytes, type(None))
 # The ids of those exact types: a memo compares a default of one by its value (`_expect_default`),
@@ -747,20 +752,46 @@ class _Refusal:
 
 
 @dataclasses.dataclass(slots=True, eq=False)
+class _BindingMember:
+    """One considered binding: its strong owner, its relative path (the render tag), the lens
+    that locates the owner on replay, and every ordered value write. The lens is `holder` when
+    the path's last step selects its owner (`_read_step` with `binding_owner`), and
+    `value-holder` when the owner is the object the path reaches."""
+
+    kind: str
+    binding_ref: str
+    owner: object
+    path: tuple[str, ...]
+    lens: str
+    written: list[tuple[str, str]] = dataclasses.field(default_factory=list[tuple[str, str]])
+
+
+_active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.ContextVar(
+    "_active_binding", default=None
+)
+
+
+@dataclasses.dataclass(slots=True, eq=False)
 class _Node:
     """One code object of a `_Walk` and what its own edges found. Paths are relative to the node:
-    `reads` holds each read's path, the object it reads from and its step (its token is taken only
-    when a projection records reads), `children` each edge to another node, `refusals` what its
-    edges refused, and `sources` the source files of the code its edges hashed."""
+    `reads` holds each read's path, owner and step (tokenized only by a recording projection),
+    `children` each edge, `refusals` what its edges refused, and `sources` the files it hashed.
+    `members` keeps each considered binding's owner by identity, render tag, owner lens and
+    ordered writes, including empty observations. `reaches` keeps every form-report path to a
+    child view, including occurrences `_admit` did not expand again."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
     key: str  # the reference its entries and its children's bindings are keyed by
     entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    members: list[_BindingMember] = dataclasses.field(default_factory=list[_BindingMember])
     reads: list[tuple[tuple[str, ...], Any, str]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], Any, str]]
     )
     children: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
+        default_factory=list[tuple[tuple[str, ...], "_Node"]]
+    )
+    reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], "_Node"]]
     )
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
@@ -1204,9 +1235,9 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
 def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
     """Try to load a cached manifest; returns None on miss.
 
-    A hit needs every recorded source file unchanged, every live value the walk read to
-    give the same token again (`_recorded_reads_hold`), and every module the manifest names by
-    name to resolve where it did (`_by_name_origins`). Values computed at import from the
+    A hit needs every recorded source file unchanged, every live value and binding-holder
+    partition the walk read unchanged (`_recorded_reads_hold`), and every module the manifest names
+    by name to resolve where it did (`_by_name_origins`). Values computed at import from the
     environment or a data file change without touching any source file, and a project file can
     take over a name a library held (vendoring `helpers.py` where `helpers` was installed)
     without changing any file the walk read.
@@ -1474,10 +1505,10 @@ def _type_of(value: Any) -> type[Any]:
 # (`_statement_bases`), `fd:NAME` a dataclass field default, `bi:MODULE` a loaded module a function
 # body imports, `lc` the native settings of a C cache wrapper, `hc:INDEX` a class in type hints,
 # `fc:INDEX` a class in a model's field annotations, `lm:NAME` a loader class's `load`, `save` or
-# `empty`, `lr:REF` a member those reach, `cfg:NAME` a loader's config field, `sd:NAME` a model's
-# field default, and `ns:NAME` an entry of the namespace of a class with no source. `hints`,
-# `schema` and `ds`, a function's exact `str` default names and the count of all its defaults
-# (`_default_names_token`), read the visited object itself.
+# `empty`, `lr:INDEX:REF` a member those reach, indexed by its owner on the loader's MRO,
+# `cfg:NAME` a loader's config field, `sd:NAME` a model's field default, and `ns:NAME` an entry of
+# the namespace of a class with no source. `hints`, `schema` and `ds`, a function's exact `str`
+# default names and the count of all its defaults (`_default_names_token`), read the object itself.
 #
 # Value steps, from a value to an object inside it (`_form`): `pf`, `pa:INDEX` and `pk:KEY` a
 # partial's parts, `i:INDEX` a list's, tuple's or deque's item, `s:RANK` a set's member by its
@@ -1504,17 +1535,36 @@ _READ_ERRORS = (
 )
 
 
-def _read_step(owner: Any, step: str) -> Any:
-    """Return the value `step` reaches from `owner`, or `_UNREAD` when nothing is there."""
+def _read_step(
+    owner: Any, step: str, *, binding_owner: bool = False, unambiguous: bool = False
+) -> Any:
+    """Return the value `step` reaches from `owner`, or `_UNREAD` when nothing is there.
+
+    With `binding_owner`, return the holder of the binding `step` reads instead, also where its
+    value is absent: a function's raw globals for `g`, the function whose cells
+    `_process_closure_values` reads for `c`, the nearest raw-MRO class defining a `ca`
+    attribute or `mc` configuration (the queried class where none does), the class at the MRO
+    index of `lr`, and `owner` itself for any other step (`_holder_token` normalizes each)."""
     kind, _, arg = step.partition(":")
     try:
         match kind:
+            case "g" if binding_owner:
+                return cast("types.FunctionType", _method_function(owner)).__globals__
+            case "c" if binding_owner:
+                return _method_function(owner)
+            case "ca" | "mc" if binding_owner:
+                resolved = _class_attribute_item(owner, arg if kind == "ca" else "model_config")
+                return owner if resolved is None else resolved[0]
+            case "lr" if binding_owner:
+                return _class_mro(owner)[int(arg.partition(":")[0])]
+            case _ if binding_owner:
+                return owner
             case "g":
                 return _dict_get(owner.__globals__, arg, _UNREAD)
             case "c":
                 return owner.__closure__[owner.__code__.co_freevars.index(arg)].cell_contents
             case "d":
-                return dict(_function_defaults(owner))[arg]
+                return _read_default_step(owner, arg)
             case "a" | "cfg":
                 return getattr(owner, arg)
             case "sub":
@@ -1553,18 +1603,19 @@ def _read_step(owner: Any, step: str) -> Any:
                 method = _user_defined_method(owner, arg)
                 return _UNREAD if method is None else method
             case "lr":
-                return dict(_reachable_loader_members(owner)).get(arg, _UNREAD)
+                index_text, _, ref = arg.partition(":")
+                return _owned_loader_member_lookup(owner).get((int(index_text), ref), _UNREAD)
             case "u":
                 return unwrap(owner, stop=_stop_at_mark)
             case "cls":
                 return cast("type[Any]", type(owner))
             case _:
-                return _value_part(owner, kind, arg)
+                return _value_part(owner, kind, arg, unambiguous=unambiguous)
     except _READ_ERRORS:
         return _UNREAD
 
 
-def _value_part(owner: Any, kind: str, arg: str) -> Any:
+def _value_part(owner: Any, kind: str, arg: str, *, unambiguous: bool = False) -> Any:
     """What a value step (`_read_step`) reaches inside a value, read with the accessor `_form`
     reads it with."""
     match kind:
@@ -1580,11 +1631,14 @@ def _value_part(owner: Any, kind: str, arg: str) -> Any:
             members = owner.items if type(owner) is _Contents else list(owner)
             order, ranks = _ranked([_form(member).text for member in members])
             rank = int(arg)
+            if unambiguous and ranks.count(rank) > 1:
+                return _UNREAD
             return next(members[index] for index in order if ranks[index] == rank)
         case "k" | "kk":
-            key, item = next(
-                (key, item) for key, item in _mapping_items(owner) if _form(key).text == arg
-            )
+            matches = ((key, item) for key, item in _mapping_items(owner) if _form(key).text == arg)
+            key, item = next(matches)
+            if unambiguous and next(matches, _UNREAD) is not _UNREAD:
+                return _UNREAD
             return item if kind == "k" else key
         case "at":
             return cast("dict[str, Any]", _instance_dict(_type_of(owner), owner))[arg]
@@ -1673,6 +1727,8 @@ def _read_token(owner: Any, step: str) -> str:
         return "absent"
     if step in ("mc", "lc"):
         return f"config:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
+    if step.startswith("ns:"):
+        return f"namespace:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     if step == "wr" and _is_user_class_instance(value):
         return f"wrapped:{xxhash.xxh64(_form(value).text.encode()).hexdigest()}"
     if step.startswith("d:"):
@@ -1680,6 +1736,54 @@ def _read_token(owner: Any, step: str) -> str:
     if step.startswith("ca:") and _is_user_enum_member(value):
         return f"enum:{_enum_member_text(value)}"
     return _value_token(value)
+
+
+def _binding_owner(owner: object) -> object:
+    """Normalize a rendering holder without giving a temporary bound method its own identity."""
+    if type(owner) is types.MethodType:
+        return owner.__func__
+    if issubclass(type(owner), types.ModuleType):
+        return _module_namespace(cast("types.ModuleType", owner))
+    return owner
+
+
+type _HolderObserve = tuple[str, tuple[str, ...], str]
+type _HolderFollow = tuple[tuple[str, ...], int, int]
+
+
+class _HolderView(TypedDict):
+    observe: list[_HolderObserve]
+    follow: list[_HolderFollow]
+
+
+type _HolderProgram = list[list[_HolderView]]
+
+
+class _HolderPath(TypedDict):
+    value: Any
+    steps: dict[str, "_HolderPath"]
+
+
+def _holder_path(path: tuple[str, ...], cache: _HolderPath) -> Any:
+    """Resolve receiver-relative selectors in a trie, without copying growing path prefixes."""
+    for step in path:
+        child = cache["steps"].get(step)
+        if child is None:
+            owner = cache["value"]
+            value = owner if owner is _UNREAD else _read_step(owner, step, unambiguous=True)
+            child = _HolderPath(value=value, steps={})
+            cache["steps"][step] = child
+        cache = child
+    return cache["value"]
+
+
+def _holder_token(holder: object, holders: dict[int, tuple[object, int]]) -> str:
+    """Label a holder in the order the trace observes it, retaining it for this traversal."""
+    holder = _binding_owner(holder)
+    identity = id(holder)
+    if identity not in holders:
+        holders[identity] = (holder, len(holders))
+    return str(holders[identity][1])
 
 
 def _record_read(owner: Any, step: str) -> None:
@@ -1700,13 +1804,45 @@ def _walking(*steps: str) -> Generator[None]:
         _walk_path.reset(token)
 
 
-def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
-    """Return whether every read recorded from `func` gives its recorded token again.
+@contextlib.contextmanager
+def _binding_scope(
+    kind: str,
+    binding_ref: str,
+    step: str | None,
+    owner: object,
+    *,
+    member: _BindingMember | None = None,
+) -> Generator[_BindingMember]:
+    """Record one binding's observations, or reactivate its member without appending it twice."""
+    node = _current_node()
+    fresh = member is None
+    if member is None:
+        path = _walk_path.get() if step is None else (*_walk_path.get(), step)
+        lens = "value-holder" if step is None else "holder"
+        member = _BindingMember(kind, binding_ref, _binding_owner(owner), path, lens)
+    token = _active_binding.set(member)
+    try:
+        yield member
+    finally:
+        _active_binding.reset(token)
+        if fresh:
+            node.members.append(member)
 
-    A replay reads values and takes tokens only: it expands no node, so nothing it meets can
-    record a refusal or an entry (`_record_refusal` outside an expansion would report one)."""
+
+def _put_value(key: str, value: str) -> None:
+    """Keep the ordinary value write and its innermost binding observation."""
+    member = _active_binding.get()
+    if member is None:
+        raise RuntimeError(f"Value write outside a binding scope: {key}")
+    _current_node().entries[key] = value
+    member.written.append((key, value))
+
+
+def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
+    """Validate ordinary read tokens and the shared holder program without expanding code."""
     assert _expanding.get() is None, "a cache hit is checked inside a node's expansion"
     owners: dict[tuple[str, ...], Any] = {(): func}
+    program_seen = False
     for entry in reads:
         if not isinstance(entry, list) or len(cast("list[object]", entry)) != 2:
             return False
@@ -1717,9 +1853,149 @@ def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
         if not all(isinstance(step, str) for step in steps):
             return False
         names = cast("list[str]", steps)
+        if names == ["holder-program"]:
+            if program_seen or not _holder_program_holds(func, token):
+                return False
+            program_seen = True
+            continue
         owner = _walk_to(tuple(names[:-1]), owners)
         if owner is _UNREAD or _read_token(owner, names[-1]) != token:
             return False
+    return program_seen
+
+
+def _decoded_holder_path(raw: object) -> tuple[str, ...] | None:
+    if not isinstance(raw, list):
+        return None
+    steps = cast("list[object]", raw)
+    if not all(isinstance(step, str) for step in steps):
+        return None
+    return tuple(cast("list[str]", steps))
+
+
+def _decoded_holder_program(text: str) -> _HolderProgram | None:
+    """Decode the cache boundary once, including all reference bounds, in O(S)."""
+    try:
+        raw: object = json.loads(text)
+    except (ValueError, RecursionError):
+        # The integer digit limit raises plain ValueError, not JSONDecodeError.
+        return None
+    if not isinstance(raw, list):
+        return None
+    programs = list[list[_HolderView]]()
+    for raw_program in cast("list[object]", raw):
+        if not isinstance(raw_program, list) or not raw_program:
+            return None
+        views = list[_HolderView]()
+        for raw_view in cast("list[object]", raw_program):
+            if not isinstance(raw_view, dict):
+                return None
+            fields = cast("dict[str, object]", raw_view)
+            raw_observe, raw_follow = fields.get("observe"), fields.get("follow")
+            if not isinstance(raw_observe, list) or not isinstance(raw_follow, list):
+                return None
+            observe = list[_HolderObserve]()
+            follow = list[_HolderFollow]()
+            for instruction in cast("list[object]", raw_observe):
+                if not isinstance(instruction, list) or len(cast("list[object]", instruction)) != 3:
+                    return None
+                lens, steps, label = cast("list[object]", instruction)
+                path = _decoded_holder_path(steps)
+                if (
+                    lens not in ("holder", "value-holder")
+                    or path is None
+                    or (lens == "holder" and not path)
+                    or not isinstance(label, str)
+                ):
+                    return None
+                observe.append((cast("str", lens), path, label))
+            for instruction in cast("list[object]", raw_follow):
+                if not isinstance(instruction, list) or len(cast("list[object]", instruction)) != 3:
+                    return None
+                steps, target, view = cast("list[object]", instruction)
+                path = _decoded_holder_path(steps)
+                if path is None or type(target) is not int or type(view) is not int:
+                    return None
+                if target < 0 or view < 0:
+                    return None
+                follow.append((path, target, view))
+            views.append(_HolderView(observe=observe, follow=follow))
+        programs.append(views)
+    for views in programs:
+        for block in views:
+            for _, target, view in block["follow"]:
+                if target >= len(programs) or view >= len(programs[target]):
+                    return None
+    return programs
+
+
+def _holder_receiver_matches(
+    program: int,
+    receiver: object,
+    receivers: dict[int, object],
+    programs: dict[int, int],
+) -> bool:
+    """Claim an exact receiver before following cycles; False is a structural cache decline."""
+    if program in receivers and receivers[program] is not receiver:
+        return False
+    previous = programs.get(id(receiver))
+    if previous is not None and previous != program:
+        return False
+    receivers[program] = receiver
+    programs[id(receiver)] = program
+    return True
+
+
+def _holder_program_holds(func: Callable[..., Any], text: str) -> bool:
+    """Check the retained graph once per view, with separate receiver and holder bijections."""
+    programs = _decoded_holder_program(text)
+    if programs is None:
+        return False
+    if not programs:
+        return True
+    receivers = dict[int, object]()
+    receiver_programs = dict[int, int]()
+    holders = dict[str, object]()
+    holder_labels = dict[int, str]()
+    paths = dict[int, _HolderPath]()
+    visited = set[tuple[int, int]]()
+    pending = collections.deque([(0, 0, cast("object", func))])
+    while pending:
+        program, view, receiver = pending.popleft()
+        if receiver is _UNREAD or not _holder_receiver_matches(
+            program, receiver, receivers, receiver_programs
+        ):
+            return False
+        if (program, view) in visited:
+            continue
+        visited.add((program, view))
+        owners = paths.get(program)
+        if owners is None:
+            owners = _HolderPath(value=receiver, steps={})
+            paths[program] = owners
+        block = programs[program][view]
+        for lens, path, label in block["observe"]:
+            if lens == "holder":
+                owner = _holder_path(path[:-1], owners)
+                if owner is _UNREAD:
+                    return False
+                holder = _read_step(owner, path[-1], binding_owner=True)
+            else:
+                holder = _holder_path(path, owners)
+            if holder is _UNREAD:
+                return False
+            holder = _binding_owner(holder)
+            if label in holders:
+                if holders[label] is not holder:
+                    return False
+            elif id(holder) in holder_labels:
+                return False
+            else:
+                holders[label] = holder
+                holder_labels[id(holder)] = label
+        for path, target, target_view in block["follow"]:
+            reached = _holder_path(path, owners)
+            pending.append((target, target_view, reached))
     return True
 
 
@@ -1907,6 +2183,10 @@ def get_stage_fingerprint(func: Callable[..., Any]) -> dict[str, str]:
     - 'class:<module>.<qualname>': Referenced class definitions (hash, transitive)
     - 'const:<module>.<name>': Primitive constants, read as globals or as `module.NAME`
     - 'ext:<module>.<name>': Library functions and classes, named by definition
+    - 'default:<binding>': Live defaults not covered by their source literal
+    - 'partial:<binding>.args/kwargs': Bound argument forms (hash)
+    - 'schema:<class>': Pydantic schema and default forms (hash)
+    - 'values:<key>': Distinct holders with differing value observations (hash)
 
     The stage function's walk is a node table of its own (`_stage_manifest`; its loaders share
     another, `_loaders_walk`), and the manifest is the projection of `func`'s node (`_project`).
@@ -1984,19 +2264,84 @@ def _expand(node: _Node, walk: _Walk) -> None:
         _active_source_map.reset(sources_token)
 
 
+def _compile_holder_program(
+    nodes: list[_Node],
+    edges: dict[_Node, list[tuple[tuple[str, ...], _Node]]],
+    observations: dict[_Node, list[_HolderObserve]],
+    labels: dict[int, tuple[object, int]],
+) -> _HolderProgram:
+    """Share root-reachable views by exact object; reverse-prune in O(C), store O(S).
+
+    C includes all nodes, local instructions, occurrence edges and selector steps before
+    pruning. S counts the retained instructions and selectors. Back-references, not copied
+    transitive sets, represent cycles and shared descendants. Each replay program admits only
+    one receiver and each view executes once, so replay bookkeeping is O(S), not a product of
+    cold programs and live receivers. Accessor/token work is separate.
+    """
+    parents = dict[_Node, list[_Node]]()
+    for node in nodes:
+        identity = id(_binding_owner(node.obj))
+        if node is not nodes[0] and identity in labels:
+            observations.setdefault(node, []).insert(
+                0, ("value-holder", (), str(labels[identity][1]))
+            )
+    for node in nodes:
+        for _, child in edges[node]:
+            parents.setdefault(child, []).append(node)
+    retained = set(observations)
+    pending = collections.deque(retained)
+    while pending:
+        for parent in parents.get(pending.popleft(), ()):
+            if parent not in retained:
+                retained.add(parent)
+                pending.append(parent)
+    programs = list[list[_HolderView]]()
+    objects = dict[int, int]()
+    addresses = dict[_Node, tuple[int, int]]()
+    for node in nodes:
+        if node not in retained:
+            continue
+        identity = id(node.obj)
+        if identity not in objects:
+            objects[identity] = len(programs)
+            programs.append([])
+        program = objects[identity]
+        addresses[node] = (program, len(programs[program]))
+        programs[program].append(_HolderView(observe=observations.get(node, []), follow=[]))
+    for node, (program, view) in addresses.items():
+        programs[program][view]["follow"].extend(
+            (path, *addresses[child]) for path, child in edges[node] if child in retained
+        )
+    return programs
+
+
 def _project(
     root: _Node, manifest: dict[str, str], *, recording: bool = False
 ) -> list[tuple[tuple[str, ...], str]]:
-    """Add to `manifest` the entries of every node `root` reaches, breadth-first, each node's
-    edges taken in the order of their paths, and report each node's refusals with the path that
-    first reaches it (`_with_reach`). Node keys name what each entry records, never where it is
-    reached, so the union does not depend on the order. With `recording`, return each node's
-    reads under that first path, with the token each gives now (`_read_token`)."""
+    """Project each reachable node once, breadth-first with edges ordered by their paths.
+
+    Ordinary entries keep their first-reached value. Binding members retain every write and
+    absence across producer sites, grouped by binding and owner identity. Only a key with at
+    least two holders and at least two distinct observations gains `values:<key>`, hashed with
+    stable first-reach tags, never owner addresses. Code contributions stay separate. Refusals
+    and, with `recording`, reads use each node's first-reach path as before.
+
+    The recording projection also compiles the renderer's eligible members and all incoming
+    occurrences into a shared holder program. Object programs retain separate node views;
+    Follow instructions compose their relative lenses beneath repeated receivers without
+    copying descendant sets. Structural replay declines are cache misses, never holder labels
+    or a separate stage-skip decision.
+    """
     reads = list[tuple[tuple[str, ...], str]]()
     queue = collections.deque([(root, tuple[str, ...]())])
     seen = {id(root)}
+    bindings = dict[str, list[tuple[_BindingMember, _Node, tuple[str, ...]]]]()
+    nodes = list[_Node]()
+    edges = dict[_Node, list[tuple[tuple[str, ...], _Node]]]()
     while queue:
         node, path = queue.popleft()
+        if recording:
+            nodes.append(node)
         has_witness = node.kind is _NodeKind.FUNCTION or (
             node.kind is _NodeKind.CLASS and not _has_no_source(node.obj)
         )
@@ -2004,6 +2349,12 @@ def _project(
             _note_source(node.obj)
         for key, value in node.entries.items():
             manifest.setdefault(key, value)
+        for member in node.members:
+            tag = (*path, *member.path)
+            if member.kind == "loader-member":
+                index = _mro_index(_class_mro(node.obj), cast("type", member.owner))
+                tag = (*tag, f"mro:{index}")
+            bindings.setdefault(member.binding_ref, []).append((member, node, tag))
         if (evidence := _active_evidence.get()) is not None:
             _merge_contributions(evidence.contributions, node.contributions)
         if (active_sources := _active_source_map.get()) is not None:
@@ -2012,19 +2363,81 @@ def _project(
         if recording:
             if has_witness:
                 reads.append(((*path, "source"), _read_token(node.obj, "source")))
-            reads.extend(
-                ((*path, *steps), _read_token(owner, step)) for steps, owner, step in node.reads
-            )
+            for steps, owner, step in node.reads:
+                reads.append(((*path, *steps), _read_token(owner, step)))
         for refusal in node.refusals:
             _report_refusal(
                 refusal.message,
                 downgradable=refusal.downgradable,
                 path=(*path, *refusal.path),
             )
-        for steps, child in sorted(node.children, key=lambda edge: edge[0]):
+        children = sorted(node.children, key=lambda edge: edge[0])
+        if recording:
+            edges[node] = [*children, *node.reaches]
+        for steps, child in children:
             if id(child) not in seen:
                 seen.add(id(child))
                 queue.append((child, (*path, *steps)))
+    holders = dict[str, dict[int, tuple[tuple[str, ...], set[str]]]]()
+    families = {
+        binding: {key for member, _, _ in members for key, _ in member.written}
+        for binding, members in bindings.items()
+    }
+    labels = dict[int, tuple[object, int]]()
+    holder_observations = dict[_Node, list[_HolderObserve]]()
+    root_holder = _binding_owner(root.obj)
+    if recording and any(
+        member.owner is root_holder
+        for binding, members in bindings.items()
+        if families[binding]
+        for member, _, _ in members
+    ):
+        holder_observations[root] = [("value-holder", (), _holder_token(root.obj, labels))]
+    for binding, members in bindings.items():
+        family = families[binding]
+        if not family:
+            continue
+        for member, node, tag in members:
+            if recording:
+                holder_observations.setdefault(node, []).append(
+                    (member.lens, member.path, _holder_token(member.owner, labels))
+                )
+            written = dict[str, set[str]]()
+            for key, value in member.written:
+                written.setdefault(key, set[str]()).add(value)
+            for key in family:
+                by_owner = holders.setdefault(key, {})
+                identity = id(member.owner)
+                previous = by_owner.get(identity)
+                if previous is None:
+                    by_owner[identity] = (tag, written.get(key, set[str]()))
+                else:
+                    previous_tag, values = previous
+                    values.update(written.get(key, ()))
+                    if tag < previous_tag:
+                        by_owner[identity] = (tag, values)
+    for key, by_owner in holders.items():
+        if len(by_owner) < 2:
+            continue
+        observations = [
+            (tag, cast("set[str | None]", values) if values else {None})
+            for tag, values in by_owner.values()
+        ]
+        if len({value for _, values in observations for value in values}) < 2:
+            continue
+        records = [
+            json.dumps(
+                [tag, sorted(values, key=lambda value: json.dumps(value))],
+                separators=(",", ":"),
+            )
+            for tag, values in observations
+        ]
+        manifest[f"values:{key}"] = xxhash.xxh64(
+            json.dumps(sorted(records), separators=(",", ":")).encode()
+        ).hexdigest()
+    if recording:
+        program = _compile_holder_program(nodes, edges, holder_observations, labels)
+        reads.append((("holder-program",), json.dumps(program, separators=(",", ":"))))
     return reads
 
 
@@ -2095,6 +2508,8 @@ def _with_reach(message: str, paths: list[tuple[str, ...]]) -> str:
         words = list[str]()
         for step in path:
             kind, _, arg = step.partition(":")
+            if kind == "lr":
+                _, _, arg = arg.partition(":")
             phrase = _STEP_WORDS.get(kind, step)
             words.append(phrase.format(arg) if "{}" in phrase else phrase)
         line = f"Reached through: {' -> '.join(words)}."
@@ -2531,8 +2946,19 @@ def _check_dynamic_access(obj: Any, tree: ast.Module) -> None:
         _record_refusal(display.text_of(error), downgradable=False)
 
 
+def _function_builtins(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Read the builtins namespace with the same raw access as a function's globals."""
+    found = _dict_get(namespace, "__builtins__", vars(builtins))
+    if issubclass(type(found), types.ModuleType):
+        found = _module_namespace(cast("types.ModuleType", found))
+    elif type(found) is types.MappingProxyType:
+        found = _proxied_mapping(found)
+    return cast("dict[str, Any]", found) if issubclass(type(found), dict) else {}
+
+
 def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
-    """Read a Python function's dependencies without dispatching to globals-dict overrides."""
+    """Read dependencies without globals-dict overrides, retaining missing LOAD_GLOBAL names
+    in both `globals` (as `_UNREAD`) and `unbound`, separate from LOAD_ATTR's unbound names."""
     if type(func) is types.MethodType:
         func = cast("types.MethodType", func).__func__
     if type(func) is not types.FunctionType:
@@ -2543,13 +2969,7 @@ def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
         for name, cell in zip(code.co_freevars, func.__closure__ or (), strict=True)
     }
     namespace = func.__globals__
-    builtin_namespace = _dict_get(namespace, "__builtins__", vars(builtins))
-    if issubclass(type(builtin_namespace), types.ModuleType):
-        builtin_namespace = _module_namespace(cast("types.ModuleType", builtin_namespace))
-    elif type(builtin_namespace) is types.MappingProxyType:
-        builtin_namespace = _proxied_mapping(builtin_namespace)
-    if not issubclass(type(builtin_namespace), dict):
-        builtin_namespace = {}
+    builtin_namespace = _function_builtins(namespace)
     globals_found = dict[str, Any]()
     builtins_found = dict[str, Any]()
     unbound = set[str]()
@@ -2566,6 +2986,7 @@ def _closure_vars(func: Callable[..., Any]) -> inspect.ClosureVars:
         elif (value := _dict_get(builtin_namespace, name, _UNREAD)) is not _UNREAD:
             builtins_found[name] = value
         else:
+            globals_found[name] = _UNREAD
             unbound.add(name)
     return inspect.ClosureVars(nonlocals, globals_found, builtins_found, unbound)
 
@@ -2591,23 +3012,28 @@ def _expand_function(func: Callable[..., Any]) -> None:
             _record_refusal(display.text_of(error), downgradable=False)
             return
         if type(func) is _LRU_CACHE_TYPE:
-            _record_read(func, "lc")
-            settings = _read_step(func, "lc")
             binding = _current_node().key
-            if settings is _UNREAD:
-                _admit(_form(func), binding, _bound_opaque_message(binding))
-                return
-            _entries()[f"default:{binding}.cache_parameters"] = xxhash.xxh64(
-                _form(settings).text.encode()
-            ).hexdigest()
+            with _binding_scope("cache-parameters", f"{binding}.cache_parameters", "lc", func):
+                _record_read(func, "lc")
+                settings = _read_step(func, "lc")
+                if settings is _UNREAD:
+                    _admit(_form(func), binding, _bound_opaque_message(binding))
+                    return
+                _put_value(
+                    f"default:{binding}.cache_parameters",
+                    xxhash.xxh64(_form(settings).text.encode()).hexdigest(),
+                )
         if wrapped is not _UNREAD:
             _record_read(func, "wr")
             binding = f"{_current_node().key}.__wrapped__"
             stage_name = _current_stage_name.get() or "<unknown>"
-            with _walking("wr"):
+            with (
+                _binding_scope("wrapper-target", binding, "wr", func),
+                _walking("wr"),
+            ):
                 if _is_user_class_instance(wrapped) and _mark_decision(wrapped) is None:
                     form = _form(wrapped)
-                    _entries()[f"default:{binding}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                    _put_value(f"default:{binding}", xxhash.xxh64(form.text.encode()).hexdigest())
                     _admit(form, binding, _bound_opaque_message(binding))
                 else:
                     _process_captured_value(
@@ -2657,8 +3083,9 @@ def _expand_function(func: Callable[..., Any]) -> None:
     func_globals = getattr(func, "__globals__", None)
     if code_obj is not None and func_globals is not None:
         nested_globals_dict = dict[str, Any]()
+        builtin_namespace = _function_builtins(func_globals)
         for name, value in _nested_globals(code_obj, func_globals, closure_vars.globals).items():
-            if value is not _UNREAD:
+            if value is not _UNREAD or _dict_get(builtin_namespace, name, _UNREAD) is _UNREAD:
                 nested_globals_dict[name] = value
             elif not name.startswith("__"):
                 _record_read(func, f"g:{name}")
@@ -2745,8 +3172,8 @@ def _process_user_methods(cls: type) -> None:
     for label, member in _user_methods(cls):
         step = f"m:{label}"
         _record_read(cls, step)
-        with _walking(step):
-            binding_ref = f"{class_ref}.{label}"
+        binding_ref = f"{class_ref}.{label}"
+        with _binding_scope("class-member", binding_ref, step, cls), _walking(step):
             _process_captured_value(binding_ref, binding_ref, member, cls, stage_name, chain=None)
 
 
@@ -2805,10 +3232,10 @@ def _process_dataclass_defaults(cls: type) -> None:
         step = f"fd:{name}"
         _record_read(cls, step)
         binding_ref = f"{class_ref}.{name}"
-        with _walking(step):
+        with _binding_scope("dataclass-field", binding_ref, step, cls), _walking(step):
             if field.default is not dataclasses.MISSING:
                 form = _form(field.default)
-                _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                _put_value(f"default:{binding_ref}", xxhash.xxh64(form.text.encode()).hexdigest())
                 message = _field_opaque_message(f"{_definition_ref(cls)}.{name}")
                 _admit(form, binding_ref, message)
             elif field.default_factory is not dataclasses.MISSING:
@@ -3420,8 +3847,8 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
             with _walking(imported):
                 step = f"a:{attribute}"
                 _record_read(module, step)
-                with _walking(step):
-                    binding_ref = f"{module.__name__}.{attribute}"
+                binding_ref = f"{module.__name__}.{attribute}"
+                with _binding_scope("body-import", binding_ref, step, module), _walking(step):
                     _process_captured_value(
                         body_import.bound,
                         binding_ref,
@@ -3442,10 +3869,11 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
         step = f"bi:{body_import.target}"
         if step != imported:
             _record_read(func, step)
-        with _walking(step):
+        binding_ref = f"{owner}.{body_import.bound}"
+        with _binding_scope("body-import", binding_ref, step, func), _walking(step):
             _process_captured_value(
                 body_import.bound,
-                f"{owner}.{body_import.bound}",
+                binding_ref,
                 target,
                 func,
                 stage_name,
@@ -3649,28 +4077,30 @@ def _expand_loader(loader: Any, key: str) -> None:
         return
     with _walking("cls"):
         _add_loader_class(_type_of(loader), key)
-    texts = list[str]()
-    for name, form in _loader_config_forms(loader):
-        texts.append(f"{name}={form.text}")
-        if not form.reports:
-            continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
-        binding = f"{key}.{name}"
-        with _walking(f"cfg:{name}"):
-            _admit(form, binding, _bound_opaque_message(binding))
-    if texts:
-        _entries()[f"loader:{key}:config"] = xxhash.xxh64(",".join(texts).encode()).hexdigest()
+    with _binding_scope("loader-config", f"{key}:config", None, loader):
+        texts = list[str]()
+        for name, form in _loader_config_forms(loader):
+            texts.append(f"{name}={form.text}")
+            if not form.reports:
+                continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
+            binding = f"{key}.{name}"
+            with _walking(f"cfg:{name}"):
+                _admit(form, binding, _bound_opaque_message(binding))
+        if texts:
+            _put_value(f"loader:{key}:config", xxhash.xxh64(",".join(texts).encode()).hexdigest())
 
 
 def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     """The edges of a loader-class node (`_Walk`): the walks of its user-defined `load`, `save`
-    and `empty` (`lm:NAME`) and of the members they reach (`lr:REF`,
-    `_reachable_loader_members`), and the hashes of its `load`, `save` and overridden `empty`
-    (`loader:<key>:load`, `:save`, `:empty`). A member the class itself defines is keyed under
-    the node's key. The module of each library class on its MRO, a library loader class's own
-    included, is recorded by name (`_reached_library_module`): the code those classes' methods
-    call is not walked."""
+    and `empty` (`lm:NAME`) and of the members they reach (`lr:INDEX:REF`, indexed by the owner's
+    MRO position, `_owned_loader_members`), and the hashes of its `load`, `save` and overridden
+    `empty` (`loader:<key>:load`, `:save`, `:empty`). A member the class itself defines is keyed
+    under the node's key. The module of each library class on its MRO, a library loader class's
+    own included, is recorded by name (`_reached_library_module`): the code those classes'
+    methods call is not walked."""
     stage_name = _current_stage_name.get() or _class_qualname(loader_type)
     own = f"{_definition_ref(loader_type)}."
+    mro = _class_mro(loader_type)
     for method_name in _LOADER_METHODS:
         method = _user_defined_method(loader_type, method_name)
         if method is not None:
@@ -3678,15 +4108,18 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             _record_read(loader_type, step)
             with _walking(step):
                 _add_callable(method, f"{key}.{method_name}")
-    for ref, member in _reachable_loader_members(loader_type):
-        step = f"lr:{ref}"
-        binding = f"{key}.{ref.removeprefix(own)}" if ref.startswith(own) else ref
+    for owner, ref, member in _owned_loader_members(loader_type):
+        step = f"lr:{_mro_index(mro, owner)}:{ref}"
+        binding = f"{key}.{ref.removeprefix(own)}" if owner is loader_type else ref
         _record_read(loader_type, step)
-        with _walking(step):
-            _process_captured_value(binding, binding, member, loader_type, stage_name, chain=None)
+        with _binding_scope("loader-member", binding, step, owner), _walking(step):
+            if member is not _UNREAD:
+                _process_captured_value(
+                    binding, binding, member, loader_type, stage_name, chain=None
+                )
 
     entries = _entries()
-    for klass in _class_mro(loader_type):
+    for klass in mro:
         # A class whose plain metadata (a `str` label naming a loaded plain module whose
         # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
         # (the standard library, pivot's own packages) gets no entry whatever classifying it
@@ -3859,9 +4292,33 @@ def _user_defined_method(cls: type, name: str) -> Callable[..., Any] | None:
 _LOADER_METHODS = ("load", "save", "empty")
 
 
-def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
+def _reachable_loader_members(  # pyright: ignore[reportUnusedFunction] - Used by loader tests.
+    loader_type: type,
+) -> list[tuple[str, Any]]:
+    """The present-member pair view of the shared owner-aware loader traversal."""
+    return [
+        (reference, value)
+        for _, reference, value in _owned_loader_members(loader_type)
+        if value is not _UNREAD
+    ]
+
+
+def _owned_loader_member_lookup(loader_type: type) -> dict[tuple[int, str], Any]:
+    """Index each reached loader member by its owner's MRO position and manifest reference."""
+
+    def collect() -> dict[tuple[int, str], Any]:
+        mro = _class_mro(loader_type)
+        return {
+            (_mro_index(mro, owner), reference): value
+            for owner, reference, value in _owned_loader_members(loader_type)
+        }
+
+    return _memoized("loader-member-lookup", loader_type, collect)
+
+
+def _owned_loader_members(loader_type: type) -> list[tuple[type, str, Any]]:
     """The user members of a loader class that its user-defined `load`, `save` and `empty`
-    reach, each with its manifest reference (`<module>.<defining class>.<label>`).
+    reach, each with its defining owner and manifest reference, or `_UNREAD` for a missing name.
 
     Code reaches a member through the method's first parameter (`self`, or `cls`) in each
     static form (`_member_reads`): `self.<name>`, `getattr(self, "<name>")`,
@@ -3882,11 +4339,11 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
     A `__wrapped__` chain that loops is refused by its function node before code expansion.
     """
 
-    def collect() -> list[tuple[str, Any]]:
+    def collect() -> list[tuple[type, str, Any]]:
         mro = _class_mro(loader_type)
         fields = _dataclass_field_names(loader_type)
         user_classes = dict[int, bool]()
-        found = list[tuple[str, Any]]()
+        found = list[tuple[type, str, Any]]()
         seen = set[tuple[int, str]]()
         work = list[tuple[Any, type, bool]]()  # a function, its class, whether it takes self
         for name in _LOADER_METHODS:
@@ -3910,6 +4367,15 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
                 start = _mro_index(mro, defined_in) + 1 if via_super else 0
                 resolved = _loader_member(mro, name, start, fields, user_classes)
                 if resolved is None:
+                    if name not in fields and not any(
+                        name in _class_namespace(klass) for klass in mro[start:]
+                    ):
+                        for klass in mro[start:]:
+                            identity = (id(klass), name)
+                            if identity in seen or not _is_user_loader_class(klass, user_classes):
+                                continue
+                            seen.add(identity)
+                            found.append((klass, f"{_definition_ref(klass)}.{name}", _UNREAD))
                     continue
                 owner, raw = resolved
                 if (id(owner), name) in seen:
@@ -3917,7 +4383,7 @@ def _reachable_loader_members(loader_type: type) -> list[tuple[str, Any]]:
                 seen.add((id(owner), name))
                 owner_ref = _definition_ref(owner)
                 for label, value in _member_values(name, raw):
-                    found.append((f"{owner_ref}.{label}", value))
+                    found.append((owner, f"{owner_ref}.{label}", value))
                     if inspect.isfunction(value):
                         work.extend(_member_functions(value, owner, raw))
         return found
@@ -3989,19 +4455,21 @@ def _is_user_loader_class(klass: type, user_classes: dict[int, bool]) -> bool:
 
 def _all_loader_members(
     loader_type: type, fields: set[str], user_classes: dict[int, bool]
-) -> list[tuple[str, Any]]:
+) -> list[tuple[type, str, Any]]:
     """Every user member of a loader class but `load`, `save` and `empty` (which the loader's
     walk hashes itself) and its dataclass fields: each callable part user code owns and each
     plain value (`_member_values`) that a user class on the MRO defines and no earlier class
     overrides, under its defining class. Dunder values (`__module__`, `__dataclass_fields__`)
     and the ABC machinery's cache (`_abc_impl`) are the class machinery's, not members;
     user-defined dunder methods are members."""
-    found = list[tuple[str, Any]]()
+    found = list[tuple[type, str, Any]]()
     seen = set[str]()
-    for klass in loader_type.__mro__:
+    for klass in _class_mro(loader_type):
         # A snapshot, as in `_user_methods`, so each name keeps the value read with it: another
         # thread can add or delete an entry meanwhile.
-        members = [(name, raw) for name, raw in tuple(vars(klass).items()) if name not in seen]
+        members = [
+            (name, raw) for name, raw in tuple(_class_namespace(klass).items()) if name not in seen
+        ]
         seen.update(name for name, _ in members)
         if not _is_user_loader_class(klass, user_classes):
             continue
@@ -4012,7 +4480,7 @@ def _all_loader_members(
             for label, value in _member_values(name, raw):
                 if name.startswith("__") and name.endswith("__") and not callable(value):
                     continue
-                found.append((f"{owner_ref}.{label}", value))
+                found.append((klass, f"{owner_ref}.{label}", value))
     return found
 
 
@@ -4029,10 +4497,9 @@ def _loader_member(
     if name in fields:
         return None
     for klass in mro[start:]:
-        if name in vars(klass):
-            return (
-                (klass, vars(klass)[name]) if _is_user_loader_class(klass, user_classes) else None
-            )
+        namespace = _class_namespace(klass)
+        if name in namespace:
+            return (klass, namespace[name]) if _is_user_loader_class(klass, user_classes) else None
     return None
 
 
@@ -4201,26 +4668,31 @@ def _process_instance_class_attributes(cls: type) -> None:
             if dynamic:
                 continue
             for _via_super, name in reads:
-                if (
-                    name in seen
-                    or name.startswith("__")
-                    or name in fields
-                    or not _is_user_class_attribute(cls, name)
-                ):
+                if name in seen or name.startswith("__") or name in fields:
+                    continue
+                binding_ref = f"{class_ref}.{name}"
+                step = f"ca:{name}"
+                if not _is_user_class_attribute(cls, name):
+                    if _class_attribute_item(cls, name) is None and is_user_code(cls):
+                        seen.add(name)
+                        _record_read(cls, step)
+                        with _binding_scope("instance-attribute", binding_ref, step, cls):
+                            pass
                     continue
                 seen.add(name)
-                binding_ref = f"{class_ref}.{name}"
                 if name == "model_config" and _is_pydantic_model(cls):
                     _process_model_config(cls, binding_ref)
                     continue
-                step = f"ca:{name}"
-                value = _read_step(cls, step)
+                resolved = _class_attribute_item(cls, name)
+                if resolved is None:
+                    continue
+                owner, value = resolved
                 if value is _UNREAD:
                     continue
                 _record_read(cls, step)
-                with _walking(step):
+                with _binding_scope("instance-attribute", binding_ref, step, owner), _walking(step):
                     if _is_user_enum_member(value):
-                        _entries()[f"const:{binding_ref}"] = _enum_member_text(value)
+                        _put_value(f"const:{binding_ref}", _enum_member_text(value))
                     else:
                         _process_captured_value(
                             binding_ref, binding_ref, value, body, stage_name, chain=None
@@ -4241,13 +4713,14 @@ def _process_model_config(cls: type[Any], binding_ref: str) -> None:
     class's whole configuration there, and the schema hash leaves parts of it out (`title`). The
     code it holds (an alias generator, a `json_schema_extra` function) is walked, and a value no
     form reads refuses the stage (`_admit`)."""
-    value = _class_attribute(cls, "model_config")
-    if value is _UNREAD:
+    resolved = _class_attribute_item(cls, "model_config")
+    if resolved is None or resolved[1] is _UNREAD:
         return
+    owner, value = resolved
     _record_read(cls, "mc")
-    with _walking("mc"):
+    with _binding_scope("model-config", binding_ref, "mc", owner), _walking("mc"):
         form = _form(value)
-        _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+        _put_value(f"default:{binding_ref}", xxhash.xxh64(form.text.encode()).hexdigest())
         _admit(form, binding_ref, _bound_opaque_message(binding_ref))
 
 
@@ -4257,11 +4730,17 @@ def _class_attribute(cls: type[Any], name: str) -> Any:
     `__getattribute__` nor a descriptor's `__get__` runs; for what the walk tracks as a class
     attribute (`_is_user_class_attribute`) that is what `getattr(cls, name)` gives, but for a
     user descriptor, which stays itself: the walk refuses it as an instance."""
+    resolved = _class_attribute_item(cls, name)
+    return _UNREAD if resolved is None else resolved[1]
+
+
+def _class_attribute_item(cls: type[Any], name: str) -> tuple[type, Any] | None:
+    """The nearest raw-MRO owner and value, preserving missing versus unreadable values."""
     for klass in _class_mro(cls):
         namespace = _class_namespace(klass)
         if name in namespace:
-            return namespace[name]
-    return _UNREAD
+            return klass, namespace[name]
+    return None
 
 
 def _is_unsafe_fingerprinting_enabled() -> bool:
@@ -4585,6 +5064,9 @@ def _process_closure_values(
     """
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     owner = _current_node().key
+    function = cast("types.FunctionType", _method_function(func))
+    holder = function.__globals__ if prefix == "g" else function
+    kind = "global" if prefix == "g" else "cell"
     for name in sorted(values):
         if prefix == "g" and name.startswith("__"):
             continue
@@ -4593,9 +5075,14 @@ def _process_closure_values(
         value = _read_step(func, step)
         _record_read(func, step)
         if value is _UNREAD:
-            continue
-        with _walking(step):
-            _process_captured_value(name, binding_ref, value, func, stage_name, chain=name)
+            if prefix != "g":
+                continue
+            builtin_namespace = _function_builtins(function.__globals__)
+            if _dict_get(builtin_namespace, name, _UNREAD) is not _UNREAD:
+                continue
+        with _binding_scope(kind, binding_ref, step, holder), _walking(step):
+            if value is not _UNREAD:
+                _process_captured_value(name, binding_ref, value, func, stage_name, chain=name)
 
 
 def _process_captured_value(
@@ -4648,7 +5135,7 @@ def _process_captured_value(
         case _ValueKind.SCALAR:
             text = _immutable_value_text(value)
             assert text is not None
-            entries[f"const:{binding_ref}"] = text
+            _put_value(f"const:{binding_ref}", text)
         case _ValueKind.REFUSED:
             _check_non_scalar_capture(name, value, stage_name, parameter=parameter)
         case _ValueKind.CLASS_ABOVE_MARK:
@@ -4656,7 +5143,7 @@ def _process_captured_value(
         case _ValueKind.EXTERNAL:
             # A library function or class is named by where it is defined; its code is not
             # hashed, but rebinding the name to another one must change the manifest.
-            entries[f"ext:{binding_ref}"] = _library_name(value)
+            _put_value(f"ext:{binding_ref}", _library_name(value))
             module_name = getattr(value, "__module__", None)
             accepted = module_name if isinstance(module_name, str) else None
             _mark_by_name(_library_callable_module(value, accepted), entries)
@@ -4705,24 +5192,29 @@ def _process_class_reads(chain: str, cls: type, func: Callable[..., Any], stage_
         return
     class_ref = _definition_ref(cls)
     for attribute in _attributes_read(func, chain):
-        if attribute.startswith("__") or not _is_user_class_attribute(cls, attribute):
+        if attribute.startswith("__"):
             continue
         step = f"ca:{attribute}"
+        binding_ref = f"{class_ref}.{attribute}"
+        if not _is_user_class_attribute(cls, attribute):
+            if _class_attribute_item(cls, attribute) is None and is_user_code(cls):
+                _record_read(cls, step)
+                with _binding_scope("class-read", binding_ref, step, cls):
+                    pass
+            continue
         _record_read(cls, step)
-        value = _class_attribute(cls, attribute)
+        resolved = _class_attribute_item(cls, attribute)
+        if resolved is None:
+            continue
+        owner, value = resolved
         if value is _UNREAD:
             continue
-        with _walking(step):
+        with _binding_scope("class-read", binding_ref, step, owner), _walking(step):
             if _is_user_enum_member(value):
-                _entries()[f"const:{class_ref}.{attribute}"] = _enum_member_text(value)
+                _put_value(f"const:{binding_ref}", _enum_member_text(value))
             else:
                 _process_captured_value(
-                    f"{class_ref}.{attribute}",
-                    f"{class_ref}.{attribute}",
-                    value,
-                    func,
-                    stage_name,
-                    chain=None,
+                    binding_ref, binding_ref, value, func, stage_name, chain=None
                 )
 
 
@@ -4791,44 +5283,56 @@ def _process_default_values(func: Callable[..., Any]) -> None:
     defaults = _function_defaults(func)
     _expect_default_names(func, defaults)
     _record_read(func, "ds")
-    if not defaults:
-        return
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     func_ref = _current_node().key
-    entries = _entries()
     expressions = functools.cache(functools.partial(_default_expressions, func))
+    members = dict[str, _BindingMember]()
     for parameter, value in defaults:
         binding_ref = f"{func_ref}.{parameter}"
         step = f"d:{parameter}"
-        _record_read(func, step)
-        scalar = issubclass(type(value), _SCALAR_TYPES)
-        if scalar:
-            entries[f"default:{binding_ref}"] = repr(value)
-        kind, expression = _classify_default(func, parameter, value, expressions, record=True)
-        if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
-            form = _form(value)
-            if not scalar:
-                entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+        with _binding_scope(
+            "parameter", binding_ref, step, func, member=members.get(binding_ref)
+        ) as member:
+            members[binding_ref] = member
+            _record_read(func, step)
+            scalar = issubclass(type(value), _SCALAR_TYPES)
+            if scalar:
+                _put_value(f"default:{binding_ref}", repr(value))
+            kind, expression = _classify_default(func, parameter, value, expressions, record=True)
+            if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
+                form = _form(value)
+                if not scalar:
+                    _put_value(
+                        f"default:{binding_ref}", xxhash.xxh64(form.text.encode()).hexdigest()
+                    )
+                with _walking(step):
+                    _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+                continue
+            if kind is not _DefaultKind.OTHER:
+                continue
+            text = _immutable_value_text(value)
+            if text is not None:
+                _put_value(f"default:{binding_ref}", text)
+                continue
+            source = ast.unparse(expression) if expression is not None else parameter
             with _walking(step):
-                _admit(form, binding_ref, _bound_opaque_message(binding_ref))
-            continue
-        if kind is not _DefaultKind.OTHER:
-            continue
-        text = _immutable_value_text(value)
-        if text is not None:
-            entries[f"default:{binding_ref}"] = text
-            continue
-        source = ast.unparse(expression) if expression is not None else parameter
-        with _walking(step):
-            _process_captured_value(
-                source,
-                binding_ref,
-                value,
-                func,
-                stage_name,
-                chain=parameter,
-                parameter=parameter,
-            )
+                _process_captured_value(
+                    source,
+                    binding_ref,
+                    value,
+                    func,
+                    stage_name,
+                    chain=parameter,
+                    parameter=parameter,
+                )
+    code = getattr(func, "__code__", None)
+    if isinstance(code, types.CodeType):
+        for parameter in code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]:
+            binding_ref = f"{func_ref}.{parameter}"
+            if binding_ref not in members:
+                step = f"d:{parameter}"
+                with _binding_scope("parameter", binding_ref, step, func):
+                    _record_read(func, step)
 
 
 class _DefaultKind(enum.Enum):
@@ -4892,6 +5396,34 @@ def _is_artifact_handles(value: object, handle_type: type) -> bool:
         items = cast("list[object] | tuple[object, ...]", value)
         return bool(items) and all(issubclass(type(item), handle_type) for item in items)
     return False
+
+
+def _read_default_step(func: Any, name: str) -> Any:
+    """Read one default without materializing every default for an absent parameter."""
+    # Other callables may expose defaults through hooks; preserve their original reads.
+    if type(func) is not types.FunctionType:
+        return dict(_function_defaults(func))[name]
+    code = func.__code__
+    positional = func.__defaults__
+    keyword = func.__kwdefaults__
+    if (
+        type(code) is not types.CodeType
+        or (positional is not None and type(positional) is not tuple)
+        or (keyword is not None and type(keyword) is not dict)
+        or (keyword is not None and any(type(key) is not str for key in keyword))
+        or (positional is not None and len(positional) > code.co_argcount)
+    ):
+        return dict(_function_defaults(func))[name]
+    if keyword is not None and name in keyword:
+        return keyword[name]
+    if positional is not None:
+        count = len(positional)
+        argcount = code.co_argcount
+        # A hand-built code object can repeat a name; dict(_function_defaults(...)) keeps the last.
+        for offset in range(count - 1, -1, -1):
+            if code.co_varnames[argcount - count + offset] == name:
+                return positional[offset]
+    return _UNREAD
 
 
 def _function_defaults(func: Callable[..., Any]) -> list[tuple[str, Any]]:
@@ -5105,9 +5637,8 @@ def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     if _read_step(partial_obj, "wr") is not _UNREAD:
         _add_child(partial_obj, _NodeKind.FUNCTION, f"{binding_ref}.<wrapper>")
     args_form, kwargs_form = _partial_forms(partial_obj)
-    entries = _entries()
-    entries[f"partial:{binding_ref}.args"] = xxhash.xxh64(args_form.text.encode()).hexdigest()
-    entries[f"partial:{binding_ref}.kwargs"] = xxhash.xxh64(kwargs_form.text.encode()).hexdigest()
+    _put_value(f"partial:{binding_ref}.args", xxhash.xxh64(args_form.text.encode()).hexdigest())
+    _put_value(f"partial:{binding_ref}.kwargs", xxhash.xxh64(kwargs_form.text.encode()).hexdigest())
     message = _bound_opaque_message(binding_ref)
     _admit(args_form, binding_ref, message)
     _admit(kwargs_form, binding_ref, message)
@@ -5303,12 +5834,15 @@ def _process_model_schema(model: type) -> None:
     for index, field_class in enumerate(_model_field_classes(model)):
         with _walking(f"fc:{index}"):
             _add_callable(field_class)
-    schema_hash, defaults = _schema_parts(cast("type[_PydanticModelProtocol]", model))
-    _entries()[f"schema:{key}"] = schema_hash
-    for name, form in defaults:
-        binding = f"{key}.{name}"
-        with _walking(f"sd:{name}"):
-            _admit(form, binding, _field_opaque_message(f"{_definition_ref(model)}.{name}"))
+    # `<key>` alone is also the binding of the global, module attribute or import that names the
+    # model, whose holder (a module) records nothing for it; that holder must not hold the schema.
+    with _binding_scope("schema", f"{key}:schema", "schema", model):
+        schema_hash, defaults = _schema_parts(cast("type[_PydanticModelProtocol]", model))
+        _put_value(f"schema:{key}", schema_hash)
+        for name, form in defaults:
+            binding = f"{key}.{name}"
+            with _walking(f"sd:{name}"):
+                _admit(form, binding, _field_opaque_message(f"{_definition_ref(model)}.{name}"))
 
 
 def _schema_hash(model: type[_PydanticModelProtocol]) -> str:
@@ -6983,7 +7517,11 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     does a callable pivot loader, as a non-scalar capture; and a user class instance above a
     by-name mark refuses it as main refused it. Each object is acted on once, at the first of its
     paths in sorted order, so many instances of one class add one edge, and the edges and
-    messages follow no visit order."""
+    messages follow no visit order. Each report also retains its child view at every raw path,
+    before per-object admission removes repeated occurrences from the ordinary graph."""
+    node = _current_node()
+    prefix = _walk_path.get()
+    targets = dict[tuple[_ReportKind, object], _Node]()
     first = dict[tuple[_ReportKind, object], _Report]()
     for report in form.reports:
         path, kind, obj = report
@@ -6992,6 +7530,7 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
         if found is None or path < found[0]:
             first[key] = report
     for path, kind, obj in sorted(first.values(), key=lambda report: report[0]):
+        start = len(node.children)
         with _walking(*path):
             match kind:
                 case _ReportKind.FUNCTION:
@@ -7020,6 +7559,14 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                     _record_refusal(message, downgradable=True)
                 case _ReportKind.HOOKED:
                     _record_refusal(_hooked_class_message(obj), downgradable=True)
+        for index in range(start, len(node.children)):
+            steps, child = node.children[index]
+            if child.obj is obj and steps == (*prefix, *path):
+                targets[(kind, obj if type(obj) is str else id(obj))] = child
+    for path, kind, obj in form.reports:
+        child = targets.get((kind, obj if type(obj) is str else id(obj)))
+        if child is not None:
+            node.reaches.append(((*prefix, *path), child))
 
 
 def _binding_text(binding: str, path: tuple[str, ...]) -> str:
@@ -7197,6 +7744,53 @@ def _resolves_by_name(cls: type[Any]) -> bool:
             return False
         namespace = _class_namespace(found)
     return found is cls
+
+
+def _resolves_to(obj: object) -> bool:
+    """Whether `obj`'s qualified name holds it, directly or through builtin wrapper links,
+    without running descriptors or attribute hooks of user objects."""
+    if issubclass(type(obj), type):
+        module_name = _class_module(cast("type", obj))
+        qualname: object = _class_qualname(cast("type", obj))
+    elif type(obj) is types.FunctionType:
+        module_name = types.FunctionType.__dict__["__module__"].__get__(obj)
+        qualname = types.FunctionType.__dict__["__qualname__"].__get__(obj)
+    elif type(obj) is _LRU_CACHE_TYPE:
+        attributes = cast("dict[str, Any]", _LRU_CACHE_TYPE.__dict__["__dict__"].__get__(obj))
+        module_name = _dict_get(attributes, "__module__")
+        qualname = _dict_get(attributes, "__qualname__")
+    else:
+        return False
+    if type(module_name) is not str or type(qualname) is not str:
+        return False
+    module = sys.modules.get(module_name)
+    if not issubclass(type(module), types.ModuleType):
+        return False
+    found: Any = module
+    for part in qualname.split("."):
+        if issubclass(type(found), types.ModuleType):
+            found = _module_namespace(found).get(part)
+        elif issubclass(type(found), type):
+            found = _class_namespace(found).get(part)
+        else:
+            return False
+
+    seen = set[int]()
+    while found is not obj:
+        if id(found) in seen:
+            return False
+        seen.add(id(found))
+        found_type = cast("type[Any]", type(found))
+        if found_type is types.FunctionType or found_type is _LRU_CACHE_TYPE:
+            attributes = cast(
+                "dict[str, Any]", _class_namespace(found_type)["__dict__"].__get__(found)
+            )
+            found = _dict_get(attributes, "__wrapped__")
+        elif found_type is classmethod or found_type is staticmethod:
+            found = _class_namespace(found_type)["__func__"].__get__(found)
+        else:
+            return False
+    return True
 
 
 # Namespace entries a class's identity leaves out (`_class_identity`): the noise every class has,
@@ -7397,20 +7991,21 @@ def _process_module_dependency(
     for attribute in _attributes_read(func, chain):
         step = f"a:{attribute}"
         _record_read(module, step)
-        try:
-            value = getattr(module, attribute)
-        except AttributeError:
-            continue
         binding_ref = f"{module.__name__}.{attribute}"
-        with _walking(step):
-            _process_captured_value(
-                binding_ref,
-                binding_ref,
-                value,
-                func,
-                stage_name,
-                chain=f"{chain}.{attribute}",
-            )
+        with _binding_scope("module-attribute", binding_ref, step, module):
+            try:
+                value = getattr(module, attribute)
+            except AttributeError:
+                continue
+            with _walking(step):
+                _process_captured_value(
+                    binding_ref,
+                    binding_ref,
+                    value,
+                    func,
+                    stage_name,
+                    chain=f"{chain}.{attribute}",
+                )
 
 
 def _process_user_submodules(
@@ -7618,13 +8213,17 @@ def _should_skip_persistent_cache(func: Callable[..., Any]) -> bool:
     - Wrapped functions: has `__wrapped__` → source file mismatch risk
     - A class with no source of its own (`_has_no_source`): its hash reads values that may
       come from other files, and two such classes can share a module and a name
+    - An object its qualified name no longer resolves to: two objects of one name would share
+      a row. Lambdas keep their rows because their cache names include line and column.
     """
     qualname = getattr(func, "__qualname__", "")
     if "<locals>" in qualname:
         return True
     if _has_no_source(func):
         return True
-    return hasattr(func, "__wrapped__")
+    if hasattr(func, "__wrapped__"):
+        return True
+    return "<lambda>" not in qualname and not _resolves_to(func)
 
 
 def _has_no_source(obj: Any) -> bool:
@@ -7951,8 +8550,8 @@ def _process_sourceless_namespace(cls: type) -> None:
     naming the class and the entry. Its functions are its members (`_process_user_methods`) or
     code the class's hash records (`_sourceless_function_form`: what `namedtuple` and
     `make_dataclass` generate), and a pydantic model's generated entries are its schema's
-    (`_process_model_schema`), so none of them is a value root. A cache hit reads the class's hash
-    again where it reads the class."""
+    (`_process_model_schema`), so none of them is a value root. A cache hit reads each included
+    namespace entry by its form and canonical class holder, as well as the incoming class hash."""
     key = _current_node().key
     namespace = _class_namespace(cls)
     pydantic = "__pydantic_fields__" in namespace
@@ -7966,9 +8565,12 @@ def _process_sourceless_namespace(cls: type) -> None:
             or any(type(value) is wrapper for wrapper in _FUNCTION_WRAPPERS)
         ):
             continue
-        with _walking(f"ns:{name}"):
+        binding = f"{key}.{name}"
+        step = f"ns:{name}"
+        _record_read(cls, step)
+        with _binding_scope("sourceless-namespace", binding, step, cls), _walking(step):
             message = _sourceless_opaque_message(_definition_ref(cls), name)
-            _admit(_form(value), f"{key}.{name}", message)
+            _admit(_form(value), binding, message)
 
 
 # The class members that hold a function for the class (`_class_member_parts`).

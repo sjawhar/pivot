@@ -169,9 +169,9 @@ def manifest_value(key: str, obj: Any) -> str | None:
     ``LookupError`` for a ``default:`` key whose function has no default of that name or whose
     dataclass has no field of that name, and ``ValueError`` for a key this function does not
     compute: ``self:``, ``wire:``, ``dist:``, ``module:``, ``byname:``, ``partial:``, ``owner:``,
-    ``file:``, a loader's keys other than its methods' (its ``config`` among them), an output's
-    ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a wrapper's
-    ``__wrapped__`` and a pydantic model's ``model_config``.
+    ``values:``, ``file:``, a loader's keys other than its methods' (its ``config`` among them),
+    an output's ``tag``, and the ``default:`` keys of an lru_cache's ``cache_parameters``, a
+    wrapper's ``__wrapped__`` and a pydantic model's ``model_config``.
 
     The ``const:`` and ``default:`` texts of tuples, frozensets and regexes may change when Pivot
     narrows module constants and defaults to scalars (a ``feat!`` to this module).

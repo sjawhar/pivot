@@ -86,6 +86,36 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
 - **`test_reload_cli_repro.py`** - Reuse across `pivot repro` runs: a new-only stage after a complete reload is cached by the next repro; identical native unreadable fingerprints run on every repro; a pipeline that reloads a declared module reruns its `@no_fingerprint` stage on every repro; a declared file imported once is cached by the second CLI run.
 - **`test_source_free_origins.py`** - Source-free origin metadata: absent and unknown origins; one code object keeps each function's, method's and wrapper's actual globals context; live origin metadata invalidates registry and manifest replay without a source revision; registry recomputation when an unrelated holder keeps old code or same-byte reexecution changes a tracked global; a deleted recorded origin does not become source-free; raw globals dictionary reads, non-module `sys.modules` entries and closure reads under non-dict `__builtins__`. Notebook controls replace linecache text twice without replacing the function or changing its complete fingerprint.
 - **`test_owner_contributions.py`** - `owner:` lossless code contributions through facade collisions and manifest replay, natural staticmethod-lambda collisions beside ordinary owner-suffix keys, lossless owner module names, and nested loader owners with kind-named fields.
+- **`test_shared_key_values.py`** - Shared-key value changes, absence and equality transitions,
+  producer-scope coverage, warm AST rows, manifest replay and the name-resolution gate.
+  The schema-50 cutover rejects stale rows stored under 47, 48 and 49.
+  Includes nested values, loaders, dataclass fields, schema and compatibility controls. D32
+  checks owner-indexed `lr:INDEX:REF` replay for a held loader's same-named MRO bases: unchanged
+  states hit; adding or deleting a missing member misses; rebuilt replays match fresh walks.
+  The `configured-loader-through-its-own-global` control keeps loader config separate from
+  the global binding of its class and adds no `values:` entry.
+- **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
+  after a true unchanged stored hit: defining-holder changes cannot replay a stale `values:` digest.
+- **`test_shared_key_partial_owner_replay.py`** - A repeated partial argument that aliases one
+  equal-content default holder splits into a third holder or merges back after a real stored hit.
+  Runtime stays `1:2:1`, only `values:` changes, and replay matches a fresh walk.
+- **`test_shared_key_reach_owner_replay.py`** - Repeated no-default function paths retain their
+  globals holders through namespace splits and merges. An intermediate alias split with the
+  same terminal holders must structurally decline, match fresh bytes and then genuinely hit its
+  rebuilt row. A holder-bearing cycle and both views of one loader class also genuinely replay.
+  A persisted holder program containing an oversized JSON integer must miss and rebuild the
+  fully fresh manifest instead of returning its corrupted cached entries.
+- **`test_shared_key_binding_owner_replay.py`** - Same-named module namespace alias merge/split,
+  equal-content function default-holder alias merge/split and equal-valued own/inherited
+  `model_config` changes after real stored hits. Separate split/merge cases cover distinct
+  functions sharing actual freshly loaded globals namespaces, loader classes sharing equal
+  same-definition MRO bases, and aliases to the stage root's default holder. Each checks unchanged
+  runtime `1:2:1`, changed `values:`, unchanged ordinary entries and replay/fresh equality.
+  The held-loader boundary starts with equal values and no `values:` entry; deleting one base's
+  value must miss and match a fresh walk.
+- **`test_shared_key_corpus.py`** - Complete project/stage inventory and equal cold, warm,
+  replayed and repeated in-process manifests without `values:` additions, preserving expected
+  `owner:` code contributions.
 - **`test_source_classification.py`** - User code a library label or filename cannot hide (callables, class members, descriptor bodies, recorded classes, poisoned class markers); a library class method replaced with user code is reclassified; library wraps-decorators and frozen library classes; verified initial source and repeated sessions, including contextmanager, wrapper-held and dict-held functions, callable defaults and complete verified-initial declarations on either side of unrelated data; proxies that declaration capture and file-hash stages never read.
 - **`test_declared_file_one_run.py`** - The `@no_fingerprint` one-run rule for a declared file through the project and zip routes: a second run of a declared file's module object, whether the stage calls a function the first run defined and the second kept or the second run redefines every function the stage reaches beside an unrelated holder of first-run code, and a first run that Pivot neither recorded nor verified each give the declared file the native unreadable path, as does a first run whose body deleted `__builtins__`, also after the module object retires, or erased every name it bound; Pivot's loader counts an earlier run of a module object no Pivot loader created for the import, one run of an object a Pivot loader created, and an earlier run on a reload of a module whose first import, before Pivot's recorder, erased its names; in an object a Pivot loader created, a namespace key that is no exact string (a `str` subclass included) shows an earlier run, and the rule runs none of its code; a body run in such an object before Pivot's first execution that deleted `__builtins__` still shows its run through the names it bound, and Pivot's loader counts it; creation keys added while the rule reads a namespace do not hide the earlier run it shows; the namespace the import system and each loader Pivot trusts give a fresh module or package before its body runs shows no earlier run, and a fresh import counts one execution; one run keeps its recorded digest, the one a fresh interpreter computes; a fresh module object after prune does not clear a repeated file's refusal in the same interpreter; a captured native view rebound in a loop (`value = value.T`) fingerprints in bounded time; an unreadable helper the stage does not declare adds no mark.
 - **`test_source_evidence_attempts.py`** - Source evidence across fingerprint attempts: pickled included stages and templates drop process-local evidence without mutating live caches; a reentrant source publication during a package scan invalidates the old mapping; real source publication during final evidence checks; concurrent growth of a derived linecache pin; ABA retries for a stale child loader, in-scope function code and raw origin metadata.
@@ -278,6 +308,80 @@ This document exhaustively catalogs what code changes are and are not detected b
 | Library function in loader config stays cached | 🚫 | `test_manifest_cache_cli.py::test_library_function_in_loader_config_stays_cached` |
 | `logging.Logger` in closure                          | 🚫        | Loggers are functionally irrelevant for cache invalidation                                                                          |
 | Helper starting with `__` dunder                     | ❌        | `test_fingerprint.py::test_fingerprint_with_underscore_globals`                                                                     |
+
+### Shared manifest keys
+
+These rows cover distinct holders of a shared value key. Ordinary entries remain in the manifest;
+`values:` records the holders' observations only when their union has at least two members.
+
+| Change Type | Detected? | Test Reference |
+|-------------|-----------|----------------|
+| A same-named helper's scalar default is reassigned or edited in source; either helper's body changes | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row1-add-default`, `row2-edit-default`, `row4-first-default`, `row4-second-default`, `row3-first-body`, `row3-second-body`) |
+| A changed literal list or immutable tuple default changes again | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row17-default-changed-literal`, `row17-default-immutable-text`) |
+| Three holders repeat values, change their value set or swap the non-first values; factory methods share a definition line | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row5-duplicate-value`, `row5-set-values`, `row5-swap-values`, `factory-same-line-swap`) |
+| Class or receiver scalar/enum constants, an external callable, or a closure cell under a shared key changes | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`const-within-node`, `row17-self-scalar-const`, `row17-self-enum-const`, `row17-class-read-enum-const`, `row17-class-attr-ext`, `row17-class-attr-closure-cell-first`) |
+| Partial args, keywords, nested `.func` targets or partialmethod members change | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`partial-args-within-node`, `partial-keywords-within-node`, `round6-partial-func-second`, `round6-partialmethod-member-first`) |
+| Cache settings, a wrapper-held instance or external wrapper target changes | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row17-lru-cache-parameters-second`, `row17-wrapped-instance-selfref`, `round6-wrapped-ext-first`) |
+| Factory dataclass field defaults, nested bound receivers, model schemas or model configuration change | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`row16-factory-dataclass`, `receiver-module-second`, `schema`, `row17-model-config`) |
+| Values become equal or stop being equal, including empty strings and value beside an unrecorded literal default | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`different-to-equal`, `equal-to-different`, `empty-string`, `absent-to-equal-present`, `row15-present-to-absent`) |
+| A positional or keyword-only default is removed or restored; a dataclass factory switches between missing and `int` or a partial | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`round5-default-removed`, `round5-default-restored`, `round5-kwdefault-removed`, `round5-kwdefault-restored`, `round5-factory-missing-to-int`, `round5-factory-int-to-missing`, `round5-factory-missing-to-partial`, `round5-factory-partial-to-missing`) |
+| A logger, user function or library module writes no value beside a scalar; class and receiver producers reach different holders of one binding | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`absence-class-attr-logger`, `absence-class-attr-user-function`, `absence-class-attr-library-module`, `cross-kind-instance-first`, `cross-kind-first-absent-to-equal`, `cross-kind-second-absent-to-equal`) |
+| Two holders each observe the same two-value set; a value hidden by a later write changes on both | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage[two-owner-hidden-wrapped-change]` |
+| A missing direct class, receiver or same-named module attribute becomes equal to another holder's value, or becomes missing again | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`missing-attribute-to-equal`, `equal-attribute-to-missing`, `missing-instance-attribute-to-equal`, `equal-instance-attribute-to-missing`, `module-missing-to-equal`, `module-equal-to-missing`) |
+| Same-named module values or inherited loader members change; a loader base's missing member becomes equal or is deleted | ✅ | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`round8-module-objects-first`, `round8-inherited-loader-member-second`, `loader-base-missing-to-equal`, `loader-base-equal-to-missing`) |
+| A loader-reached helper's shared default changes, for an AST stage or a `@no_fingerprint` stage | ✅ | `test_shared_key_values.py::test_a_shared_key_value_in_a_loader_reruns_the_stage` (`fingerprinted`, `no-fingerprint`) |
+| Every value writer uses its producer scope; missing parameters, fields, globals, class/receiver/module reads and loader-MRO candidates retain absence members | ✅ (coverage and absence checks) | `test_shared_key_values.py::test_every_value_producer_has_a_shared_key_case`, `::test_every_value_write_is_in_a_scope`, `::test_missing_name_scope_records_absence` |
+| Missing globals and class/receiver/module attributes are added and deleted in one process; unchanged states replay their cached manifest | ✅ | `test_shared_key_values.py::test_missing_name_invalidates_manifest_cache` |
+| A live loader base gains and loses a missing member, across repeated fresh loader fingerprints | ✅ (full manifest changes; not a stage-cache replay assertion) | `test_shared_key_values.py::test_live_loader_missing_name_changes_manifest` |
+| D32: a held loader's same-named MRO owners observe value beside absence; adding an equal member removes `values:`, deleting it restores `values:`; owner-indexed `lr:INDEX:REF` reads invalidate each change and replay unchanged states | ✅ (cold, invalidated, fresh and rebuilt-row replay manifests agree) | `test_shared_key_values.py::test_held_loader_same_named_mro_owners_invalidate_manifest_cache` |
+| Adding or removing an equal-valued own class attribute changes only its defining holder after a true unchanged stored hit | ✅ (replayed and fresh manifests agree) | `test_shared_key_owner_replay.py::test_equal_class_attribute_owner_change_keeps_replay_equal_to_a_fresh_walk` (`add-own`, `remove-own`) |
+| Same-named module namespaces merge from three holders into two or split back to three while output stays `1:2:1` | ✅ (real stored-hit control; replayed and fresh manifests agree) | `test_shared_key_binding_owner_replay.py::test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sharing_changes` |
+| An alias to a function owning a default becomes a separate function with the same code, globals and defaults, or merges back; only `values:` changes | ✅ (real stored-hit control; replayed and fresh manifests agree) | `test_shared_key_binding_owner_replay.py::test_same_definition_function_value_holders_preserve_replay` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| An equal-valued own `model_config` is added or removed after a real stored hit | ✅ (defining holder checked beside the configuration form) | `test_shared_key_binding_owner_replay.py::test_equal_model_config_owner_change_keeps_replay_equal_to_a_fresh_walk` (`add-own`, `remove-own`) |
+| A held loader starts with equal same-named base values and no `values:` entry, then loses one base's value | ✅ (indexed `lr` value/absence control; not independent evidence for the new holder labels) | `test_shared_key_binding_owner_replay.py::test_deleting_an_equal_held_loader_base_value_invalidates_a_row_without_values` |
+| Distinct functions split or merge equal same-named globals namespaces loaded from identical recorded bytes; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; independent globals-owner boundary) | `test_shared_key_binding_owner_replay.py::test_equal_global_namespaces_keep_replay_equal_to_a_fresh_walk_when_sharing_changes` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| Distinct loader classes split or merge equal same-definition MRO bases; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; indexed position alone does not preserve cross-loader base sharing) | `test_shared_key_binding_owner_replay.py::test_equal_loader_mro_holders_keep_replay_equal_to_a_fresh_walk_when_sharing_changes` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| A stage-root alias splits into a separate equal-content default holder or merges back; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; root and incoming holder relationships retained) | `test_shared_key_binding_owner_replay.py::test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| A repeated partial argument aliasing one default holder becomes a third equal-content holder, or merges back; only `values:` changes, with runtime `1:2:1` | ✅ (real stored-hit control; each report occurrence is traced before `_admit` acts on each object once) | `test_shared_key_partial_owner_replay.py::test_a_partial_function_holder_alias_keeps_replay_equal_to_a_fresh_walk` (`split-two-holders-into-three`, `merge-three-holders-into-two`) |
+| A repeated no-default function alias splits or merges while its raw globals namespace holds a shared value key | ✅ (real stored-hit controls; runtime and ordinary entries unchanged; replay equals fresh in both directions) | `test_shared_key_reach_owner_replay.py::test_repeated_function_paths_preserve_their_globals_holder_partition` |
+| An intermediate function alias splits while its terminal globals holders remain the same | ✅ (structural miss; byte-identical fresh result; rebuilt row genuinely hits) | `test_shared_key_reach_owner_replay.py::test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds` |
+| A holder-bearing function cycle and CLASS/LOADER_CLASS views of one exact class remain unchanged | ✅ (real stored hit, equal cold/replayed/fresh manifests) | `test_shared_key_reach_owner_replay.py::test_holder_cycles_and_both_views_of_one_loader_class_replay_a_stored_row` |
+| A persisted holder program contains an oversized JSON integer | ✅ (real stored-hit control; malformed candidate misses and rebuilds the fully fresh manifest) | `test_shared_key_reach_owner_replay.py::test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuilds` |
+| Shared-key manifests remain equal on repeated walks, manifest replay and a second process with warm AST rows | ✅ | `test_shared_key_values.py::test_one_process_fingerprints_a_shared_key_stage_alike`, `::test_a_second_process_on_a_warm_state_gives_the_cold_manifest` |
+| Displaced functions/classes, property accessors, unresolved singledispatchmethod functions and decorator-replaced functions skip persistent AST rows; plain/class/static methods, stage/cache inner functions and line/column-keyed lambdas keep their existing eligibility | ✅ (gate decisions) | `test_shared_key_values.py::test_only_an_object_its_name_holds_uses_the_persistent_row` |
+| Stale manifests stored under schema 47, 48 or 49 replay under their own version, but not under schema 50 | ✅ (recomputed) | `test_shared_key_values.py::test_a_manifest_cached_under_schema_47_is_not_replayed` |
+| `values:` is explained by status and retained through `--no-commit` then `commit`, without becoming a module, distribution or rerun mark; a single-object API reader refuses it | ✅ | `test_shared_key_values.py::test_status_explains_a_values_entry`, `::test_no_commit_then_commit_keeps_the_values_entry`, `::test_kind_readers_ignore_values_entries`, `../test_api.py::test_manifest_value_refuses_a_values_key` |
+| Equal scalars, all-absent literal defaults, a dataclass field read through class and receiver, a partialmethod read through `self`, or a model or configured loader reached through its own global | 🚫 (no `values:`; next run cached) | `test_shared_key_values.py::test_equal_or_absent_observations_add_no_values_entry` (`equal-scalars`, `both-literal-absent`, `dataclass-field-read-as-class-attribute`, `partialmethod-read-through-self`, `pydantic-model-through-its-own-global`, `configured-loader-through-its-own-global`) |
+| One class, module or loader base gains a missing name without sharing its value key | ✅ (ordinary manifest changes, no `values:`) | `test_shared_key_values.py::test_a_value_change_under_a_shared_key_reruns_the_stage` (`one-class-missing-attribute-to-equal`, `one-class-missing-instance-attribute-to-equal`, `one-module-missing-to-equal`, `one-loader-base-missing-to-equal`) |
+| One wrapper object writes two values under one key through its parameter and wrapper target | ❌ (one-holder limit; test pins no `values:` entry) | `test_shared_key_values.py::test_equal_or_absent_observations_add_no_values_entry[wrapper-parameter-named-wrapped]` |
+| An unreadable default under a shared key | ✅ (refused, no lock) | `test_shared_key_values.py::test_an_unreadable_default_under_a_shared_key_is_refused` |
+| Compatibility projects, including closures, properties, singledispatchmethod, cached helpers, extra keyword defaults and one owner read through two sites | 🚫 (no `values:`; cold, warm and replayed manifests agree, with expected `owner:` contributions) | `test_shared_key_corpus.py::test_the_corpus_holds_every_project_and_stage`, `::test_corpus_manifests_agree_cold_warm_and_replayed` |
+
+Manifest-cache recording compiles a shared holder program from the renderer's eligible binding
+members and every child/report occurrence. Each exact object has separate root-reachable view
+blocks. Local Observe instructions carry a value-or-owner lens, relative path and expected
+holder label; Follow instructions reference another program and view without copying descendant
+sets. Labels are assigned in renderer member-consumption order with the distinguished root
+seed. All owners in a family containing a written key remain eligible, including absence-only
+owners. An intermediate with no value of its own has no holder label, but its Follow references
+still reach eligible holders. `_read_step(..., binding_owner=True)` selects raw namespaces and
+defining/indexed MRO owners using the same dispatcher as ordinary value reads.
+
+Reverse reachability prunes only blocks with no eligible holder beneath them. Replay installs
+an exact bidirectional cold-program/live-receiver correspondence before following cycles and
+checks each view once. It separately checks expected holder labels against normalized live
+holders by bijection. Splits and merges may conservatively miss even when terminal holders stay
+the same; a fresh manifest still decides the stage skip. Paths retain occurrence multiplicity;
+ambiguous rank/key navigation declines rather than conflating occurrences. Receiver-relative
+selector tries retain no global state. Compilation/pruning is O(C) for the complete pre-prune
+input; storage/replay bookkeeping is O(S) for retained instructions, references and selector
+steps, plus accessor/token work.
+
+Ordinary entries, read tokens, `values:` rendering, missing-name reads, refusal boundaries,
+form-safe `ns` reads and whole-owner `:schema`/`:config` binding suffixes are unchanged. The
+program occupies a `holder-program` read record; older draft rows without it miss. Schema 50
+and its 47/48/49 legacy controls stay unchanged. A values-only replay/fresh difference is a
+holder-replay defect; ordinary-entry and code-hash differences concern code-node replay.
 
 ---
 

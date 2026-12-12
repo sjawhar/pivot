@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import json
+import types
+from typing import TYPE_CHECKING, cast
+
+import pytest
+from tests.fingerprint import source_races
+
+from pivot import api, fingerprint
+from pivot.storage import state
+
+if TYPE_CHECKING:
+    import pathlib
+
+    import pytest_mock
+
+_CONFIG_SOURCE = b"""X = 1
+
+
+def first():
+    return X
+"""
+
+_PIPELINE_SOURCE = b"""from pivot import Pipeline, stage
+
+A = None
+B = None
+C = None
+
+
+@stage
+def result() -> str:
+    return str(A()) + ":" + str(B()) + ":" + str(C())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+_CYCLIC_VIEWS_SOURCE = b"""import functools
+import pathlib
+from pivot import Pipeline, loaders, stage
+
+
+class Reader(loaders.Reader[str]):
+    X = 1
+
+    def load(self, path: pathlib.Path) -> str:
+        return str(self.X)
+
+
+def _read(reader):
+    return reader.load(pathlib.Path("unused"))
+
+
+def _cycle(n=1):
+    return _cycle(n - 1) if n else 1
+
+
+_BOUND = functools.partial(_read, Reader())
+
+
+@stage
+def result() -> str:
+    return str(Reader.X) + ":" + _BOUND() + ":" + str(_cycle())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+def _helper_namespaces(
+    root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[source_races.Route, source_races.Route, list[types.ModuleType], types.ModuleType]:
+    config_route = source_races.Route(root, "cfg", "project")
+    config_route.write(_CONFIG_SOURCE)
+    generations = [config_route.load(monkeypatch) for _ in range(3)]
+    monkeypatch.setattr(generations[1], "X", 2)
+    route = source_races.Route(root, "pipeline", "project")
+    route.write(_PIPELINE_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "A", generations[0].first)
+    monkeypatch.setattr(module, "B", generations[1].first)
+    monkeypatch.setattr(module, "C", generations[0].first)
+    return config_route, route, generations, module
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement"),
+    [
+        pytest.param(0, 2, id="split-two-holders-into-three"),
+        pytest.param(2, 0, id="merge-three-holders-into-two"),
+    ],
+)
+def test_repeated_function_paths_preserve_their_globals_holder_partition(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+    initial: int,
+    replacement: int,
+) -> None:
+    config_route, route, generations, module = _helper_namespaces(same_stat_project, monkeypatch)
+    monkeypatch.setattr(module, "C", generations[initial].first)
+    info = module.pipeline.get_stage("probe/result")
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key in cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+    assert info["func"]() == "1:2:1"
+
+    monkeypatch.setattr(module, "C", generations[replacement].first)
+    assert config_route.path.read_bytes() == _CONFIG_SOURCE
+    assert route.path.read_bytes() == _PIPELINE_SOURCE
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:2:1"
+    assert cold[values_key] != fresh[values_key], "The namespace-holder partition must change"
+    assert {key: value for key, value in cold.items() if not key.startswith("values:")} == {
+        key: value for key, value in fresh.items() if not key.startswith("values:")
+    }, "This changes no ordinary entry or code hash"
+    assert replayed == fresh, "Every repeated function path must observe its globals holder"
+
+
+def test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route, route, generations, module = _helper_namespaces(same_stat_project, monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    correspondence = mocker.spy(fingerprint, "_holder_receiver_matches")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+
+    original = generations[0].first
+    separate = types.FunctionType(original.__code__, original.__globals__, original.__name__)
+    monkeypatch.setattr(module, "C", separate)
+    assert module.A is not module.C
+    assert module.A.__globals__ is module.C.__globals__, "Terminal holders must stay identical"
+    assert config_route.path.read_bytes() == _CONFIG_SOURCE
+    assert route.path.read_bytes() == _PIPELINE_SOURCE
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is None, "The receiver split must decline the stored candidate"
+    assert correspondence.spy_return is False, "The decline must be the structural guard"
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert info["func"]() == "1:2:1"
+    assert fresh == cold, "Only the intermediate alias changed, not a rendered observation"
+    assert (
+        json.dumps(replayed, sort_keys=True).encode() == json.dumps(fresh, sort_keys=True).encode()
+    )
+
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    rebuilt = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The rebuilt unchanged row must be a real hit"
+    assert rebuilt == fresh
+
+
+def test_holder_cycles_and_both_views_of_one_loader_class_replay_a_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_CYCLIC_VIEWS_SOURCE)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert cold["const:pipeline.Reader.X"] == "1"
+    assert cold["default:pipeline._cycle.n"] == "1"
+    assert info["func"]() == "1:1:1"
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "Both views and the holder-bearing cycle must really hit"
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert unchanged == cold == fresh
+
+
+def test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuilds(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    _, _, _, module = _helper_namespaces(same_stat_project, monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert unchanged == cold
+
+    fingerprint._close_state_db()
+    key = fingerprint._make_manifest_cache_key("probe/result", info["func"])
+    with state.StateDB(same_stat_project / ".pivot") as db:
+        stored = db.get_raw(key)
+        assert stored is not None, "The malformed candidate must come from a real persisted row"
+        row = cast("dict[str, object]", json.loads(stored))
+        reads = cast("list[list[object]]", row["r"])
+        programs = [entry for entry in reads if entry[0] == ["holder-program"]]
+        assert len(programs) == 1, "The persisted row must contain its holder program"
+        programs[0][1] = "[" + "9" * 5000 + "]"
+        stored_manifest = cast("dict[str, str]", row["m"])
+        stored_manifest["const:cfg.X"] = "corrupted"
+        db.put_raw(key, json.dumps(row, separators=(",", ":")).encode())
+
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is None, "An invalid holder program must decline the cached manifest"
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert replayed == fresh == cold, "The declined candidate must produce the fully fresh manifest"
+    assert info["func"]() == "1:2:1"

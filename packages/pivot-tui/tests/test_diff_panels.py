@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+import textual.app
+import textual.content
+import textual.widgets
 
 from pivot.types import (
     ArtifactIdentity,
@@ -18,7 +21,7 @@ from pivot.types import (
     StageStatus,
     identity_key,
 )
-from pivot_tui import diff_panels
+from pivot_tui import diff_panels, rpc_client_impl
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -511,3 +514,39 @@ def test_output_panel_set_from_snapshot(mocker: MockerFixture) -> None:
     assert panel._stage_name == "test_stage"
     assert identity_key(identity) in panel._output_by_path
     mock_update.assert_called_once()
+
+
+async def test_input_panel_renders_a_values_key() -> None:
+    key = "values:default:pipeline._helper.x"
+    snapshot = rpc_client_impl.decode_stage_explanation(
+        {
+            "stage_name": "probe/result",
+            "will_run": True,
+            "is_forced": False,
+            "reason": "Code changed",
+            "code_changes": [
+                {
+                    "key": key,
+                    "change_type": "modified",
+                    "old_hash": "1111aaaa",
+                    "new_hash": "2222bbbb",
+                }
+            ],
+            "dep_changes": [],
+            "param_changes": [],
+            "upstream_stale": [],
+        }
+    )
+    app = textual.app.App[None]()
+    async with app.run_test(size=(120, 40)) as pilot:
+        panel = diff_panels.InputDiffPanel()
+        await app.mount(panel)
+        await pilot.pause()
+        panel.set_from_snapshot(snapshot)
+        await pilot.pause()
+        visual = panel.query_one("#item-list", textual.widgets.Static).visual
+        assert isinstance(visual, textual.content.Content)
+        shown = "".join(text for text, _style in visual.render(end=""))
+        assert key in shown
+        assert "1111aaaa" in shown
+        assert "2222bbbb" in shown
