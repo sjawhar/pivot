@@ -665,10 +665,10 @@ def test_consumer_of_one_typed_dict_directory_file_receives_its_value(
     assert yaml.safe_load(helpers.get_output_path("read").read_text()) == {"value": 2, "run": 1}
 
 
-def test_one_file_consumer_skips_on_a_rerun_by_generation(
+def test_one_file_consumer_skips_on_a_rerun(
     mock_discovery: Pipeline, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With nothing changed, the one-file consumer skips on its producer's output generation."""
+    """An unchanged one-file consumer stays cached when its producer is unchanged."""
     _prepare_project(mock_discovery, monkeypatch)
     produced = helpers.register_test_stage(_stage_produces_abc_with_marker, name="produce")
     helpers.register_test_stage(
@@ -679,7 +679,7 @@ def test_one_file_consumer_skips_on_a_rerun_by_generation(
     results = executor.run(pipeline=mock_discovery)
 
     assert results["test/read"]["status"] == "cached", results
-    assert results["test/read"]["reason"] == "unchanged (generation)", results
+    assert results["test/read"]["reason"] == "unchanged", results
 
 
 def test_consumer_of_a_file_the_producer_did_not_write_fails_naming_both(
@@ -730,7 +730,7 @@ def test_consumer_of_a_subdirectory_of_a_directory_output_fails_naming_the_produ
     assert results["test/nest"]["status"] == "ran", results
     assert results["test/read"]["status"] == "failed", results
     reason = results["test/read"]["reason"]
-    assert reason == "unreadable deps: test/nest:x.d (a directory, not a file)", reason
+    assert reason == "Unreadable deps: test/nest:x.d (a directory, not a file)", reason
     assert "Traceback" not in reason, reason
 
 

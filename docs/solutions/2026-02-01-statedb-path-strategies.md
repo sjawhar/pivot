@@ -2,40 +2,35 @@
 tags: [python, paths, database, caching]
 category: design
 module: storage
-symptoms: ["duplicate cache entries", "generation lookup misses", "symlink path confusion", "slow warm hash lookups"]
+symptoms: ["duplicate cache entries", "symlink path confusion", "slow warm hash lookups"]
 ---
 
-# StateDB Key Strategies: the Absolute Path for Hashes, the Artifact Identity for Generations
+# StateDB Key Strategies: Lexical Paths and File Identities
+
+## Correction — 2026-12-11
+
+Output and dependency generation state has been removed. Its artifact-identity
+keys are no longer a StateDB pattern to implement. Skip decisions now use
+`pivot.skip.decide`: lock comparison, an eligible local row, then a requested
+remote row only when no local row is filed. The file-hash path and inode-index
+lessons below still apply.
 
 ## Problem
 
-Pivot's StateDB stores two kinds of keyed data with different requirements:
-
-1. **File hash cache** - maps a file to its content hash, so an unchanged file is not read again
-2. **Generation counters** - count how many times each output has been produced
-
-A generation key must not move when an output's bytes move. After a symlink checkout,
-`output.csv` points into `.pivot/cache/...`; a key built from `resolve()` would change with
-every new content hash, and each run would look like a new output.
-
-A file-hash key must be cheap, because every warm lookup builds one. It must also be
-correct when a path is a symlink that is later pointed elsewhere.
+Pivot's file-hash cache maps a file to its content hash so an unchanged file is
+not read again. A key must be cheap because every warm lookup builds one. It
+must also remain correct when a symlink is later pointed elsewhere.
 
 ## Solution
 
 ```python
 def _make_key_file_hash(path: pathlib.Path) -> bytes:
     return _HASH_PREFIX + os.fsencode(os.path.abspath(path))
-
-
-def _make_key_output_generation(identity: str) -> bytes:
-    return _GEN_PREFIX + identity.encode()
 ```
 
 | Key | Built from | Why |
 |-----|------------|-----|
 | `hash:` | `os.fsencode(os.path.abspath(path))` | Cheap, and keeps names that are not UTF-8 |
-| `gen:` | the artifact identity | Stays the same whatever the output's path points to |
 
 The hash key does not follow symlinks. Correctness rests on the entry's value, not the key:
 it holds the `(mtime_ns, size, device, inode)` of `path.stat()`, which follows symlinks. A

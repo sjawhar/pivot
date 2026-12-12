@@ -8882,7 +8882,6 @@ def _helper_submission_info(
             input_bindings=pipeline.input_bindings,
             checkout_modes=[],
         ),
-        pickle_trials={},
     )
 
 

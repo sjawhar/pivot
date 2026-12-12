@@ -265,7 +265,7 @@ _gate = os.environ.get("GC_TEST_ROW_GATE")
 if _gate:
     from pivot.executor import worker as _worker
 
-    _original = _worker._run_cache_row
+    _original = _worker.run_cache_row
 
     def _held(*args, **kwargs):
         row = _original(*args, **kwargs)
@@ -277,7 +277,7 @@ if _gate:
                 time.sleep(0.02)
         return row
 
-    _worker._run_cache_row = _held
+    _worker.run_cache_row = _held
 """
 
 
@@ -701,7 +701,6 @@ def test_pivot_gc_keeps_an_object_a_run_cache_row_written_before_its_lock_names(
             )
             db.apply_deferred_writes(
                 "late/stage",
-                [],
                 types.DeferredWrites(
                     run_cache_input_hash="0123456789abcdef",
                     run_cache_entry=run_history.RunCacheEntry(

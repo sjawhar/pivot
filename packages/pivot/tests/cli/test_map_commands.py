@@ -574,8 +574,10 @@ def test_a_clone_expands_from_the_committed_listing_and_pull_restores_the_instan
     )["stages"]
     pulled_target = _ok(helpers.run_pivot(clone, home, "pull", "p/build", extra_env=env))
 
-    # The clone holds no output and no cache: the keys come from the committed listing
-    assert {row["name"]: row["reason"] for row in rows}["p/cut@a"] == "Outputs missing from cache"
+    # The clone holds no output and no cache: the keys come from the committed listing. Each
+    # instance waits for p/plan, and a pull restores both its outputs and p/plan's
+    cut = {row["name"]: row for row in rows}["p/cut@a"]
+    assert (cut["reason"], cut["recovery"]) == ("Upstream stale (p/plan)", "pull_outputs"), cut
     assert _read(clone, "build@a") == {"built": 1002}, pulled_target
     assert _read(clone, "build@b") == {"built": 1004}, pulled_target
     _ok(helpers.run_pivot(clone, home, "pull", extra_env=env))

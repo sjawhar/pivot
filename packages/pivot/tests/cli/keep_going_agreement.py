@@ -41,14 +41,20 @@ _BLOCKED = re.compile(r"upstream '[^']+' would fail")
 
 def _row(entry: dict[str, Any]) -> _Row:
     reason: str = entry["reason"]
-    if entry["would_run"]:
-        if reason.startswith(status.NOT_EXPANDED_REASON_PREFIX):
-            return _Row("not expanded", reason)
-        if reason.startswith(status.UPSTREAM_STALE_REASON_PREFIX):
-            return _Row("after upstream", reason)
-        return _Row("would run", reason)
-    if reason == "unchanged":
-        return _Row("unchanged", reason)
+    if reason.startswith(status.NOT_EXPANDED_REASON_PREFIX):
+        return _Row("not expanded", reason)
+    if "outcome" in entry:
+        match entry["outcome"]:
+            case "waits":
+                return _Row("after upstream", reason)
+            case "skip" | "restore" | "run_cache":
+                return _Row("unchanged", reason)
+            case "cannot_run":
+                return _Row("would fail", reason)
+            case "run":
+                return _Row("would run", reason)
+            case _:
+                raise AssertionError(entry)
     if _BLOCKED.fullmatch(reason):
         return _Row("blocked", reason)
     return _Row("would fail", reason)
@@ -64,12 +70,14 @@ class _Outcome(NamedTuple):
 
     stage: str
     status: str
-    """"ran" (a run-cache hit counts), "skipped", "failed", "blocked", or the status it gave."""
+    """"ran", "skipped" (including restores), "failed", "blocked", or its other status."""
     reason: str
 
 
 def _outcome(event: Mapping[str, Any]) -> _Outcome:
-    if event["status"] == "ran" or event["reason"] == "unchanged (run cache)":
+    if "outcome" in event and event["outcome"] in ("skip", "restore", "run_cache"):
+        did = "skipped"
+    elif event["status"] == "ran":
         did = "ran"
     elif event["status"] == "cached":
         did = "skipped"

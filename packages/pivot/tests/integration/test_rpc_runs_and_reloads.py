@@ -584,7 +584,10 @@ async def test_status_leaves_out_each_completed_stage(
     ``status`` lists none of them.
 
     demo/stopped is cancelled while its check waits on the lock the test holds on its output:
-    the cancel comes first, so once the lock is free the run starts it no more.
+    the cancel comes first, so once the lock is free the run starts it no more. Each ready stage
+    settles beside the others (``executor.settle``), so demo/stopped can wait on its lock before
+    another stage has started: the cancel waits until demo/held has started and every other
+    stage has completed, so it reaches demo/stopped alone.
     """
     hold = tmp_path / "hold"
     pipeline = _helper_project(
@@ -610,6 +613,13 @@ async def test_status_leaves_out_each_completed_stage(
         with _helper_holding(hold):
             with _helper_lock_service().acquire_many(_helper_stage_lock(pipeline, "demo/stopped")):
                 await _helper_call(client, "run", {"stages": None})
+                await events.wait_for(
+                    _helper_is("stage_started", stage="demo/held"), start=first_end + 1
+                )
+                for stage in completed[:-1]:
+                    await events.wait_for(
+                        _helper_is("stage_completed", stage=stage), start=first_end + 1
+                    )
                 await events.wait_for(
                     _helper_is(
                         "stage_state_changed",

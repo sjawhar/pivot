@@ -96,6 +96,7 @@ def expand_mapped_stages(
     checks: InstanceChecks | None = None,
     no_commit: bool = False,
     not_current: set[str] | None = None,
+    pull_current: bool = False,
     listing_errors: dict[ArtifactIdentity, OSError] | None = None,
 ) -> tuple[Expansion, dict[str, StageExplanation]]:
     """Expand each mapped stage of the Pipeline in context whose producer is current, as a run
@@ -119,12 +120,13 @@ def expand_mapped_stages(
         checks=checks,
         no_commit=no_commit,
         not_current=not_current,
+        pull_current=pull_current,
         listing_errors=listing_errors,
     )
 
 
 def expand_mapped_stages_walked(
-    remote: RemoteRef,
+    remote: RemoteRef | None,
     *,
     force: bool = False,
     allow_missing: bool = False,
@@ -135,6 +137,7 @@ def expand_mapped_stages_walked(
     not_current: set[str] | None = None,
     known: WalkResult | None = None,
     jobs: int | None = None,
+    pull_current: bool = False,
 ) -> tuple[Expansion, WalkResult]:
     """``expand_mapped_stages`` under ``--remote-run-cache``: the run-cache walk on ``remote``
     decides whether each producer is current (``status.expand_current_walked``, ``jobs``
@@ -158,6 +161,7 @@ def expand_mapped_stages_walked(
         not_current=not_current,
         known=known,
         jobs=batch.DEFAULT_CONCURRENCY if jobs is None else jobs,
+        pull_current=pull_current,
     )
 
 
@@ -675,24 +679,14 @@ def _remote_ref(
     and no ``default_remote``, no remote of that name, the backend's library not installed) is
     refused, exit 1, naming what asked for it (and, for ``key``, how to turn it off), then the
     cause, which names the setting to fix."""
-    from pivot.remote import run_cache, sync
+    from pivot.remote import run_cache
 
-    if flag is None:
-        if not configured():
-            return None
-        asked_by = (
-            f"{key} is true and needs a usable remote (turn it off with "
-            + f"--no-{option.removeprefix('--')} or 'pivot config set {key} false')"
-        )
-    elif flag:
-        asked_by = f"{option} needs a usable remote"
-    else:
-        return None
     try:
-        remote, name = sync.create_remote_from_name(remote_name)
-    except exceptions.RemoteError as e:
-        raise click.ClickException(f"{asked_by}: {e.format_user_message()}") from e
-    return run_cache.RemoteRef(name, remote.url)
+        return run_cache.configured_remote(
+            flag, remote_name=remote_name, option=option, key=key, configured=configured
+        )
+    except exceptions.RemoteError as error:
+        raise click.ClickException(error.format_user_message()) from error
 
 
 # A --watch, --serve or --tui session takes neither remote option: the refusal of either one

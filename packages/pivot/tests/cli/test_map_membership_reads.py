@@ -248,6 +248,7 @@ def test_a_skip_takes_no_thread_hop_for_membership(
     assert {name: membership for name, (_, membership) in hops.items()} == dict.fromkeys(hops, 0)
 
 
-_WARM_RUN_HOPS = {"plain-2": 17, "plain-8": 65, "mapped-2": 24, "mapped-8": 60}
-"""Thread hops of these warm runs: one more per skipped stage is what a membership write handed
-to a thread of its own costs (19, 73, 27 and 69)."""
+_WARM_RUN_HOPS = {"plain-2": 5, "plain-8": 17, "mapped-2": 10, "mapped-8": 22}
+"""Thread hops of these warm runs, where the coordinator settles each stage in one thread call
+(``executor.settle``): one more per skipped stage is what a membership write handed to a thread
+of its own costs (7, 25, 13 and 31)."""

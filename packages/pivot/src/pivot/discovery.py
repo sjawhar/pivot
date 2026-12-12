@@ -37,7 +37,7 @@ from pivot.storage import ownership
 from pivot.storage import store as store_mod
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from importlib.abc import PathEntryFinder
 
     from pivot import source_types
@@ -820,6 +820,19 @@ def require_current_source_files(
         )
 
 
+def require_source_files_on_disk(
+    pipeline: PipelineLike,
+    files: Iterable[tuple[str, str]],
+    remedy: str = _RELOAD_THE_PIPELINE,
+) -> None:
+    """Refuse decisions whose loaded code no longer matches its source files on disk."""
+    if changed := loaded_source.changed_on_disk(files):
+        raise exceptions.PipelineConfigError(
+            f"Pipeline '{pipeline.name}' holds code from an older load of {', '.join(changed)}. "
+            + f"Deciding its stages would use a fingerprint of different code. {remedy}"
+        )
+
+
 def find_config_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
     """Find the pipeline config file in a directory.
 
@@ -1015,6 +1028,7 @@ def _load_pipeline_from_module(
                 pipeline_obj.remember_source_files(
                     loaded_source.snapshot_files(session.owned_modules)
                 )
+                pipeline_obj.remember_user_sources(loaded_source.user_sources())
             return pipeline_obj
 
         for name, value in module_dict.items():

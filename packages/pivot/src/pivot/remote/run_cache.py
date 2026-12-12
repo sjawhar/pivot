@@ -29,7 +29,7 @@ from pivot.remote import config as remote_config
 from pivot.storage import cache, listing, lock, state
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     from pivot.remote import protocol
 
@@ -44,6 +44,36 @@ class RemoteRef(NamedTuple):
 
     name: str
     url: str
+
+
+def configured_remote(
+    flag: bool | None,
+    *,
+    remote_name: str | None = None,
+    option: str = "--remote-run-cache",
+    key: str = "remote.run_cache",
+    configured: Callable[[], bool] | None = None,
+) -> RemoteRef | None:
+    """Resolve an opted-in remote, naming the flag or configuration that requires it."""
+    from pivot import config
+    from pivot.remote import sync
+
+    if flag is None:
+        if not (config.get_remote_run_cache if configured is None else configured)():
+            return None
+        asked_by = (
+            f"{key} is true and needs a usable remote (turn it off with "
+            + f"--no-{option.removeprefix('--')} or 'pivot config set {key} false')"
+        )
+    elif flag:
+        asked_by = f"{option} needs a usable remote"
+    else:
+        return None
+    try:
+        remote, name = sync.create_remote_from_name(remote_name)
+    except exceptions.RemoteError as error:
+        raise exceptions.RemoteError(f"{asked_by}: {error.format_user_message()}") from error
+    return RemoteRef(name, remote.url)
 
 
 class RowHit(NamedTuple):

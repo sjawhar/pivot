@@ -266,15 +266,35 @@ def compute_run_key(
     The remote names a run-cache row by the whole key; the local run cache by its first 16
     characters (``local_run_cache_key``).
     """
+    return _run_key(
+        code_manifest,
+        params,
+        [
+            (d["producer"], d["key"], d["hash"], d["isexec"] if "isexec" in d else None)
+            for d in deps
+        ],
+        out_specs,
+    )
+
+
+# One dependency of a run key: its producer, its key, its hash and its executable bit (None for
+# a directory, and for a file recorded before Pivot recorded the bit)
+type _DepRecord = tuple[str, str | None, str, bool | None]
+
+
+def _run_key(
+    code_manifest: dict[str, str],
+    params: dict[str, object],
+    deps: list[_DepRecord],
+    out_specs: list[tuple[str, bool]],
+) -> str:
+    """The one encoder ``compute_run_key`` and ``stage_run_key`` share, so their keys of the same
+    inputs agree. ``deps`` is the caller's fresh list, which this sorts in place."""
+    deps.sort()
     data: dict[str, object] = {
         "code_manifest": code_manifest,
         "params": params,
-        "deps": sorted(
-            [
-                (d["producer"], d["key"], d["hash"], d["isexec"] if "isexec" in d else None)
-                for d in deps
-            ]
-        ),
+        "deps": deps,
         "out_specs": sorted(out_specs),
         "directories": _DIRECTORY_RECORD,
         "files": _FILE_RECORD,
@@ -307,15 +327,14 @@ def stage_run_key(
     One entry per distinct dependency artifact, so a stage that reads one artifact through
     several parameters gets the same key from every caller (worker, coordinator, commit).
     """
-    dep_entries = list[DepEntry]()
+    dep_records = list[_DepRecord]()
     for identity in {ref.identity for ref in deps}:
         hash_info = dep_hashes[identity]
-        entry = DepEntry(producer=identity.producer, key=identity.key, hash=hash_info["hash"])
-        if (bit := recorded_bit(hash_info)) is not None:
-            entry["isexec"] = bit
-        dep_entries.append(entry)
+        dep_records.append(
+            (identity.producer, identity.key, hash_info["hash"], recorded_bit(hash_info))
+        )
     out_specs = [(identity_key(ref.identity), ref.tag is not ArtifactTag.METRIC) for ref in outs]
-    return compute_run_key(code_manifest, params, dep_entries, out_specs)
+    return _run_key(code_manifest, params, dep_records, out_specs)
 
 
 def stage_input_hash(

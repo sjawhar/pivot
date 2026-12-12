@@ -22,16 +22,13 @@ only by the maintainer's decision, and the pull request that changes a rule says
   records the outputs on disk as current without running the stage. Today it records them
   against the inputs on disk now, also when a `--no-commit` run wrote those outputs from other
   inputs; no rule here approves that.
-- One skip decision: the code that runs stages and the commands that report whether a stage
-  would run (`pivot status`, `--explain`, `--dry-run`) use one skip-decision implementation. It
-  checks generations, then the lock file, then the run cache
-  ([Three-Tier Skip Algorithm](../concepts/caching.md#three-tier-skip-algorithm)). Pivot does
-  not follow this in full yet: the reporting commands share the lock-file comparison, but they
-  take the run-cache lookup only under `--remote-run-cache` (or `remote.run_cache: true`). There
-  they look for the local run cache's row, then the remote's, through the one function the
-  worker's run-cache tier calls (`executor.worker.take_run_cache_row`). Without it they do not,
-  so after params change and change back, `pivot status` reports a stage as stale that
-  `pivot repro` restores from the run cache without running it.
+- One skip decision: `pivot.skip.decide` chooses the outcome for execution and for
+  `pivot status`, `--explain`, `--dry-run` and `pivot.api.stage_decisions`. It validates params
+  and inputs, compares the lock, then considers the local run-cache row and, when requested,
+  the remote row ([The skip decision](../concepts/caching.md#the-skip-decision)).
+  Predictions always consider local rows. Only a key with no local row filed may read the
+  remote; an unusable local row leaves the stage to run. The coordinator decides under
+  artifact locks and applies restores; workers run only stages already decided to run.
 - An output edited by hand is restored: the next `pivot repro` replaces it with the version its
   lock file records, from the cache. A metric output, which Pivot does not cache, or an output
   the cache has lost, is rebuilt by running the stage.

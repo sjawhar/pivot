@@ -232,12 +232,20 @@ A target that is not a stage, stage output or tracked path fails, naming it. A p
 ## Sharing Run-Cache Rows
 
 A pull restores a stage's outputs only where a committed lock file names them. A stage's
-[run-cache](../concepts/caching.md#three-tier-skip-algorithm) row names the outputs one run of the
+[run-cache](../concepts/caching.md#the-skip-decision) row names the outputs one run of the
 stage wrote, filed under the stage's run key: a hash of its code fingerprint, params, input hashes
 (each single file's with its executable bit) and output specs. With `--remote-run-cache`, the
 remote holds these rows beside the cache objects, so in a clone at any path, a stage that no lock
 file matches is restored with no run when its code, params and inputs are the ones a run on
 another machine had.
+
+Local rows are always considered when eligible, for execution and predictions.
+`--remote-run-cache` or `remote.run_cache: true` adds remote rows; it does not
+enable local caching. A matching lock is checked first. Only when no local row
+is filed at the key may the remote be read. A filed but unusable local row
+makes the stage run with the lock comparison's reason, without probing the
+remote. `pivot run` and `pivot.api.stage_decisions(single_stage=True)` read no
+remote row, whatever the setting.
 
 On the machine that ran the pipeline, push each stage's objects, then its row:
 
@@ -277,16 +285,21 @@ Pipeline Status
   ⇣ 2 stages in the remote run cache: p/first, p/second
 ```
 
-`pivot status --remote-run-cache --json` gives such a stage `"reason": "remote run cache"` and
-`"source": "remote"`, and `pivot repro --dry-run --remote-run-cache` prints
-`would skip (remote run cache)` for it. `pivot pull --remote-run-cache` fetches the row of each
+`pivot status --remote-run-cache --json` gives such a stage
+`"outcome": "run_cache"`, the full `"run_key"`, `"reason": "remote run cache"`
+and a final `"source": "remote"`. `pivot repro --dry-run --remote-run-cache`
+prints `would restore (remote run cache)`; explain text says
+`RESTORE (remote run cache)`. A local row gives `run_cache` too, with reason
+`local run cache`, and is considered even without the remote option.
+`pivot pull --remote-run-cache` fetches the row of each
 stage pulled that has no lock, with the objects it names, and files it in the local run cache;
 it writes no lock and checks out nothing for that stage, and the next `pivot repro` restores it
 with no run. Its row step keeps to the pull's limit on requests at once, `--jobs`, else
 `remote.jobs`: the walk that reads each row asks whether its objects exist and reads its
 directory listings within it, and so do the walk that expands a mapped stage and the downloads
-of each row's objects. `pivot repro --remote-run-cache` keeps to neither: each worker restores
-its stage from the remote's row with the backends' default of 20 requests at once. A stage the
+of each row's objects. `pivot repro --remote-run-cache` keeps to neither:
+each coordinator settle fetches its stage's row with the backend's default of
+20 requests at once, then restores it under artifact locks. A stage the
 pull fetches no row for is named with why (the stale stage above it, or its own reason), with
 each URL's credentials shown as `***`. The pull's row line counts the stages whose rows it
 fetched, those with no row it can fetch, and those whose row it found but whose objects it could

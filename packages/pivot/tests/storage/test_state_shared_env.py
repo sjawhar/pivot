@@ -79,9 +79,9 @@ def test_fingerprint_and_explain_share_state_db_in_one_process(tmp_path: pathlib
 import pathlib
 import sys
 
-from pivot import explain, fingerprint, project
+from pivot import explain, fingerprint, project, skip
 from pivot.config import io
-from pivot.storage import lock, store
+from pivot.storage import lock, state, store
 from pivot.types import LockData
 
 root = pathlib.Path(sys.argv[1])
@@ -100,22 +100,33 @@ lock.StageLock('stage', lock.get_stages_dir(state_dir)).write(
     )
 )
 assert fingerprint._get_state_db() is not None
-explanation = explain.get_stage_explanation(
-    stage_name='stage',
-    fingerprint={'self:stage': 'fingerprint'},
-    deps={},
-    outs=[],
-    params_instance=None,
-    overrides=None,
-    state_dir=state_dir,
-    store=store.WorkspaceStore(
-        project_root=root,
-        pipeline_name='test',
-        input_bindings={},
-        cache_dir=state_dir / 'cache',
-    ),
-    lock_data=lock.StageLock('stage', lock.get_stages_dir(state_dir)).read(),
-)
+with state.StateDB(state_dir, readonly=True) as db:
+    explanation = skip.decide(
+        skip.DecisionStage(
+            name='stage',
+            fingerprint={'self:stage': 'fingerprint'},
+            deps={},
+            outs=[],
+            params_instance=None,
+            overrides=None,
+            incremental=False,
+            unsafe_fingerprint=False,
+            instance_of=None,
+        ),
+        lock.StageLock('stage', lock.get_stages_dir(state_dir)).read(),
+        explain.WorkspaceObserver(
+            store.WorkspaceStore(
+                project_root=root,
+                pipeline_name='test',
+                input_bindings={},
+                cache_dir=state_dir / 'cache',
+            ),
+            db,
+            state_dir=state_dir,
+            project_root=root,
+        ),
+        force=False,
+    ).explanation
 assert explanation['will_run'] is False
 """
 

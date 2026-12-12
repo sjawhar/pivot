@@ -255,7 +255,8 @@ def _helper_acquire_then_remove_stage_lock(
     stage_lock: pathlib.Path,
 ) -> artifact_lock.LockHandle:
     handle = original(service, requests, on_status)
-    stage_lock.unlink()
+    # The settle takes its locks again (WRITE on outputs) before the run: the lock is gone then
+    stage_lock.unlink(missing_ok=True)
     return handle
 
 
@@ -274,8 +275,9 @@ def _helper_lock_vanished(monkeypatch: pytest.MonkeyPatch, stage_lock: pathlib.P
 def _helper_raise_on_acquire(
     _service: artifact_lock.LocalFlockLockService,
     _requests: list[artifact_lock.LockRequest],
-    _on_status: artifact_lock.StatusCallback | None = None,
+    on_status: artifact_lock.StatusCallback | None = None,
 ) -> artifact_lock.LockHandle:
+    del on_status
     raise OSError("deliberate lock failure")
 
 
@@ -291,19 +293,23 @@ def _helper_prepared_refusal(_monkeypatch: pytest.MonkeyPatch, stage_lock: pathl
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "prepare_refusal",
+    ("prepare_refusal", "reason"),
     [
-        pytest.param(_helper_lock_vanished, id="lock-vanished"),
-        pytest.param(_helper_skip_check_raises, id="skip-check-raises"),
-        pytest.param(_helper_prepared_refusal, id="prepared-refusal"),
+        pytest.param(_helper_lock_vanished, "probe deliberate failure", id="lock-vanished"),
+        pytest.param(_helper_skip_check_raises, "deliberate lock failure", id="skip-check-raises"),
+        pytest.param(_helper_prepared_refusal, "probe deliberate failure", id="prepared-refusal"),
     ],
 )
 async def test_a_persistent_child_refusal_completes_an_admitted_stage(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     prepare_refusal: Callable[[pytest.MonkeyPatch, pathlib.Path], None],
+    reason: str,
 ) -> None:
-    """A vanished lock or a raising skip check must complete a refused stage, as PREPARING does."""
+    """With no run-cache row to restore it, a stage whose lock vanished or was removed needs a
+    worker, and the pool's refusal completes it, as PREPARING does; a settle whose lock
+    acquisition raises completes it with that error. Either way the stage completes once, failed,
+    with its run history, and the next run recovers."""
     root = tmp_path.resolve() / "project"
     pipeline = warm._helper_project(root, monkeypatch, _PIPELINE)
     default_state_dir = config.get_state_dir()
@@ -322,6 +328,9 @@ async def test_a_persistent_child_refusal_completes_an_admitted_stage(
             ran = await recorder.wait_for(_helper_stage_ran)
             await recorder.wait_for(warm._helper_engine_state(EngineState.IDLE), start=ran)
             assert stage_lock.is_file(), "the first run must leave a lock for the skip check"
+            # No run-cache row restores the stage in the coordinator, so it needs a worker
+            with state_mod.StateDB(stage_state_dir) as state_db:
+                assert state_db.prune_run_cache(frozenset()) > 0
 
             suspect = root / _HARMLESS_SUSPECT
             suspect.write_text("VALUE = 1\n")
@@ -344,7 +353,7 @@ async def test_a_persistent_child_refusal_completes_an_admitted_stage(
             completion = completions[0]
             assert completion["type"] == "stage_completed"
             assert completion["status"] == StageStatus.FAILED, completion
-            assert "probe deliberate failure" in completion["reason"], completion
+            assert reason in completion["reason"], completion
             states = [
                 event["state"]
                 for event in recorder.events[active:idle]
@@ -359,7 +368,7 @@ async def test_a_persistent_child_refusal_completes_an_admitted_stage(
             assert _STAGE in manifest["stages"], manifest
             history = manifest["stages"][_STAGE]
             assert history["status"] == StageStatus.FAILED, history
-            assert "probe deliberate failure" in history["reason"], history
+            assert reason in history["reason"], history
 
             suspect.unlink()
             monkeypatch.setattr(admission, "_probe_children", original_probe)

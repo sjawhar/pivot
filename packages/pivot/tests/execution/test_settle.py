@@ -1,0 +1,453 @@
+"""The coordinator's settle of a ready stage (``settle.settle_stage``) against a real project on
+disk: a real lock, StateDB and cache, and the real artifact lock service.
+
+The settle decides the stage (``skip.decide``) and does what the decision says: a skip, a
+restore or a run-cache restore is cached there, a stage that cannot run fails there, and a stage
+that must run comes back with its artifact locks held for the worker that runs it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import os
+import threading
+from typing import TYPE_CHECKING, NamedTuple
+
+import pytest
+
+from pivot import config, exceptions, run_history
+from pivot.executor import settle, worker
+from pivot.remote import run_cache
+from pivot.storage import artifact_lock, naming, state
+from pivot.types import OutputMessage, StageResult, StageStatus
+from tests import helpers
+
+if TYPE_CHECKING:
+    import multiprocessing as mp
+    import pathlib
+    from collections.abc import Callable, Iterator
+
+    from pytest_mock import MockerFixture
+
+# A local port nothing listens on: a connection to it is refused at once
+_REFUSED = "http://127.0.0.1:9"
+_UNREACHABLE_URL = "s3://unreachable-bucket/cache"
+
+
+@pytest.fixture
+def project(worker_env: pathlib.Path, tmp_path: pathlib.Path) -> pathlib.Path:
+    (tmp_path / "raw.txt").write_text("hello")
+    return tmp_path
+
+
+def _helper_info(project: pathlib.Path, worker_env: pathlib.Path) -> worker.WorkerStageInfo:
+    """WORKER_STAGE, which upper-cases raw.txt into its one text output, and commits."""
+    return helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
+
+
+def _helper_ran(
+    info: worker.WorkerStageInfo,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+) -> None:
+    """Run the stage in a worker and apply what it hands back, as a run does."""
+    result = helpers.run_and_apply(info, worker_env, output_queue)
+    assert result["status"] == StageStatus.RAN, result["reason"]
+
+
+def _helper_settle(
+    info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    *,
+    remote: run_cache.RemoteRef | None = None,
+    unreachable: threading.Event | None = None,
+) -> settle.Settled:
+    return settle.settle_stage(
+        helpers.WORKER_STAGE,
+        info,
+        cache_dir,
+        remote=remote,
+        remote_unreachable=threading.Event() if unreachable is None else unreachable,
+    )
+
+
+def _helper_settle_into(
+    settled: list[settle.Settled], info: worker.WorkerStageInfo, cache_dir: pathlib.Path
+) -> None:
+    settled.append(_helper_settle(info, cache_dir))
+
+
+def _helper_decided(result: StageResult) -> tuple[str, str | None]:
+    """The outcome and run key a settled stage's result carries."""
+    assert "outcome" in result, result
+    assert "run_key" in result, result
+    return result["outcome"], result["run_key"]
+
+
+def _helper_take_write(root: pathlib.Path, taken: threading.Event) -> None:
+    """Take WRITE on WORKER_STAGE's output, as another process's run of a stage that writes it
+    does, say so, and give it back."""
+    service = artifact_lock.LocalFlockLockService(root / ".pivot" / "locks")
+    request = artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.WRITE)
+    with service.acquire_many([request]):
+        taken.set()
+
+
+def _helper_output_free(root: pathlib.Path) -> bool:
+    """Whether another process gets WRITE on WORKER_STAGE's output within 10 s: no artifact lock
+    on it is held."""
+    taken = threading.Event()
+    threading.Thread(target=functools.partial(_helper_take_write, root, taken), daemon=True).start()
+    return taken.wait(timeout=10)
+
+
+def test_settle_skips_without_a_worker_and_hands_back_the_file_hashes_it_read(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """A stage whose lock and outputs match is cached by the settle itself: no worker runs it,
+    and no artifact lock stays held. Its dependency's stat changed and its bytes did not, so the
+    decision read the file again and the stage is still skipped; the result hands that file's
+    hash entry back, for the coordinator to save."""
+    info = _helper_info(project, worker_env)
+    _helper_ran(info, worker_env, output_queue)
+    raw = project / "raw.txt"
+    before = raw.stat()
+    os.utime(raw, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    after = raw.stat()
+    executions = mocker.spy(worker, "execute_stage")
+
+    settled = _helper_settle(info, worker_env)
+
+    assert settled.result is not None, settled
+    assert (
+        settled.decision.outcome,
+        settled.result["status"],
+        settled.result["reason"],
+        settled.held,
+    ) == ("skip", StageStatus.CACHED, "unchanged", None)
+    key = helpers.lock_run_key(project, helpers.WORKER_STAGE)
+    assert _helper_decided(settled.result) == ("skip", key)
+    assert settled.result["input_hash"] == run_history.local_run_cache_key(key)
+    assert "deferred_writes" in settled.result, settled.result
+    assert "file_hash_entries" in settled.result["deferred_writes"], settled.result
+    entries = settled.result["deferred_writes"]["file_hash_entries"]
+    read = [entry for entry in entries if entry[3:5] == (after.st_dev, after.st_ino)]
+    assert [entry[1:3] for entry in read] == [(after.st_mtime_ns, after.st_size)], entries
+    executions.assert_not_called()
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def test_settle_restores_a_hand_edited_output_under_write_locks(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+) -> None:
+    """An output edited by hand is restored from the cache, under WRITE on it, never under the
+    READ the decision takes: while another process reads the output, the restore waits and the
+    edit stays. Once that reader lets go, the output is restored, the stage is cached, and
+    nothing stays held."""
+    info = _helper_info(project, worker_env)
+    _helper_ran(info, worker_env, output_queue)
+    output = helpers.worker_output_path(project)
+    output.unlink()  # the output links to a read-only cache object
+    output.write_text("EDITED")
+    reader = artifact_lock.LocalFlockLockService(project / ".pivot" / "locks").acquire_many(
+        [artifact_lock.LockRequest(key=helpers.WORKER_STAGE, mode=artifact_lock.LockMode.READ)]
+    )
+    settled = list[settle.Settled]()
+    settling = threading.Thread(
+        target=functools.partial(_helper_settle_into, settled, info, worker_env), daemon=True
+    )
+
+    with reader:
+        settling.start()
+        settling.join(timeout=1)
+        assert (settling.is_alive(), output.read_text()) == (True, "EDITED"), settled
+    settling.join(timeout=30)
+
+    assert not settling.is_alive(), "the restore never took WRITE on the output"
+    (only,) = settled
+    assert only.result is not None, only
+    assert (only.decision.outcome, only.result["status"], only.result["reason"], only.held) == (
+        "restore",
+        StageStatus.CACHED,
+        "restore outputs from cache",
+        None,
+    )
+    assert _helper_decided(only.result) == (
+        "restore",
+        helpers.lock_run_key(project, helpers.WORKER_STAGE),
+    )
+    assert output.read_text() == "HELLO"
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+class _Seen(NamedTuple):
+    """WORKER_STAGE's output (None while there is none) and the run key its lock records."""
+
+    output: str | None
+    run_key: str
+
+
+def _helper_seen(root: pathlib.Path) -> _Seen:
+    output = helpers.worker_output_path(root)
+    return _Seen(
+        output.read_text() if output.exists() else None,
+        helpers.lock_run_key(root, helpers.WORKER_STAGE),
+    )
+
+
+@contextlib.contextmanager
+def _helper_watched_unit(
+    units: list[tuple[_Seen, _Seen]],
+    root: pathlib.Path,
+    real: Callable[..., contextlib.AbstractContextManager[None]],
+    cache_dir: pathlib.Path,
+    *,
+    project: tuple[pathlib.Path, pathlib.Path] | None,
+) -> Iterator[None]:
+    """``naming.naming_unit`` (``real``), noting what WORKER_STAGE's output and lock hold as the
+    unit opens and as it closes."""
+    with real(cache_dir, project=project):
+        opened = _helper_seen(root)
+        yield
+        units.append((opened, _helper_seen(root)))
+
+
+def _helper_revisited(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+) -> tuple[str, str]:
+    """Run the stage over raw.txt "v1", then "v2", then put "v1" back: the lock records the run
+    over "v2", and the local run cache holds a row of each. The run keys of the two runs."""
+    info = _helper_info(project, worker_env)
+    raw = project / "raw.txt"
+    keys = list[str]()
+    for text in ("v1", "v2"):
+        raw.write_text(text)
+        _helper_ran(info, worker_env, output_queue)
+        keys.append(helpers.lock_run_key(project, helpers.WORKER_STAGE))
+    raw.write_text("v1")
+    return keys[0], keys[1]
+
+
+def test_settle_restores_a_local_row_inside_the_naming_unit(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """raw.txt holds bytes an earlier run read again: no lock matches, and the stage's local
+    run-cache row restores it, with no worker. Its output and its lock are rewritten inside one
+    naming unit, where no collection can delete the objects they name."""
+    restored_key, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    units = list[tuple[_Seen, _Seen]]()
+    mocker.patch.object(
+        naming,
+        "naming_unit",
+        functools.partial(_helper_watched_unit, units, project, naming.naming_unit),
+    )
+
+    settled = _helper_settle(_helper_info(project, worker_env), worker_env)
+
+    assert settled.result is not None, settled
+    assert (
+        settled.decision.outcome,
+        settled.result["status"],
+        settled.result["reason"],
+        settled.held,
+    ) == ("run_cache", StageStatus.CACHED, "local run cache", None)
+    assert _helper_decided(settled.result) == ("run_cache", restored_key)
+    assert (_Seen("V2", replaced_key), _Seen("V1", restored_key)) in units, units
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+@contextlib.contextmanager
+def _helper_pruning_unit(
+    pruned: list[int],
+    state_dir: pathlib.Path,
+    real: Callable[..., contextlib.AbstractContextManager[None]],
+    cache_dir: pathlib.Path,
+    *,
+    project: tuple[pathlib.Path, pathlib.Path] | None,
+) -> Iterator[None]:
+    """``naming.naming_unit`` (``real``), opened after a prune of run history that keeps no run
+    dropped the run-cache rows, as another process's `pivot gc` can between a stage's decision
+    and its restore."""
+    with state.StateDB(state_dir) as db:
+        pruned.append(db.prune_run_cache(frozenset[str]()))
+    with real(cache_dir, project=project):
+        yield
+
+
+def test_settle_sends_a_row_a_prune_removed_to_run(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """The local row the decision found is gone when the restore reads it again inside the
+    naming unit: a prune removed it. Nothing is restored, and the stage is sent to run, its
+    artifact locks held for it."""
+    _, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    pruned = list[int]()
+    mocker.patch.object(
+        naming,
+        "naming_unit",
+        functools.partial(_helper_pruning_unit, pruned, project / ".pivot", naming.naming_unit),
+    )
+
+    settled = _helper_settle(_helper_info(project, worker_env), worker_env)
+
+    assert settled.held is not None, settled
+    with settled.held:
+        assert settled.result is None, settled
+        assert pruned[:1] == [2], "the prune dropped the row of each run"
+        assert helpers.worker_output_path(project).read_text() == "V2"
+        assert helpers.lock_run_key(project, helpers.WORKER_STAGE) == replaced_key
+
+
+def _helper_restore_nothing(
+    restores: list[run_history.RunCacheEntry],
+    real: Callable[..., worker.RunCacheSkipResult | None],
+    entry: run_history.RunCacheEntry,
+    *args: object,
+    restore: bool = True,
+    **kwargs: object,
+) -> worker.RunCacheSkipResult | None:
+    """``worker.try_skip_via_run_cache`` (``real``), whose check (``restore`` False) passes as
+    the real one does and whose restore finds nothing to restore, each time, noting the row of
+    each restore."""
+    if not restore:
+        return real(entry, *args, restore=False, **kwargs)
+    restores.append(entry)
+    return None
+
+
+def test_settle_fails_a_stage_whose_restore_finds_nothing_twice(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[OutputMessage],
+    mocker: MockerFixture,
+) -> None:
+    """The local row passes the decision's check each time, and its restore finds nothing to
+    restore each time. The settle decides once more after the first restore, then raises an
+    error that names the stage and the outcome. The output and the lock stay as they were, and
+    no artifact lock stays held."""
+    _, replaced_key = _helper_revisited(project, worker_env, output_queue)
+    restores = list[run_history.RunCacheEntry]()
+    mocker.patch.object(
+        worker,
+        "try_skip_via_run_cache",
+        functools.partial(_helper_restore_nothing, restores, worker.try_skip_via_run_cache),
+    )
+
+    with pytest.raises(exceptions.CacheRestoreError) as raised:
+        _helper_settle(_helper_info(project, worker_env), worker_env)
+
+    assert str(raised.value) == (
+        f"Stage '{helpers.WORKER_STAGE}': its run_cache decision failed to apply twice; what it "
+        + "found to restore was gone each time the restore read it again"
+    )
+    assert (len(restores), restores[0] == restores[-1]) == (2, True), restores
+    assert _helper_seen(project) == _Seen("V2", replaced_key)
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def test_settle_holds_the_artifact_locks_of_a_stage_it_sends_to_run(
+    project: pathlib.Path, worker_env: pathlib.Path
+) -> None:
+    """A stage that must run (no previous run, no row) comes back with no result and its
+    artifact locks held: until the stage ends, another process's WRITE on its output gets
+    nothing, and it gets it once the handle is released."""
+    settled = _helper_settle(_helper_info(project, worker_env), worker_env)
+
+    assert settled.held is not None, settled
+    taken = threading.Event()
+    writer = threading.Thread(
+        target=functools.partial(_helper_take_write, project, taken), daemon=True
+    )
+    with settled.held:
+        assert (settled.decision.outcome, settled.decision.reason, settled.result) == (
+            "run",
+            "No previous run",
+            None,
+        )
+        writer.start()
+        assert not taken.wait(timeout=1), "another WRITE on the output got it while it was held"
+    assert taken.wait(timeout=10), "the WRITE on the output got nothing after the release"
+    writer.join(timeout=10)
+
+
+def test_settle_fails_cannot_run_without_a_worker(
+    project: pathlib.Path, worker_env: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """A stage whose dependency is missing fails in the settle, with the decision's reason and
+    no run key: no worker runs it, and no artifact lock stays held."""
+    (project / "raw.txt").unlink()
+    executions = mocker.spy(worker, "execute_stage")
+
+    settled = _helper_settle(_helper_info(project, worker_env), worker_env)
+
+    assert settled.result is not None, settled
+    assert (
+        settled.decision.outcome,
+        settled.result["status"],
+        settled.result["reason"],
+        settled.held,
+    ) == ("cannot_run", StageStatus.FAILED, "Missing deps: raw", None)
+    assert _helper_decided(settled.result) == ("cannot_run", None)
+    executions.assert_not_called()
+    assert _helper_output_free(project), "the settle left an artifact lock held"
+
+
+def test_settle_names_an_unreachable_remote_once(
+    project: pathlib.Path,
+    worker_env: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """The run's remote refuses every connection. The first settle reads the stage's row there,
+    finds the remote unreachable, names it and sets the run's flag, and the stage runs. A later
+    settle of the run reads the remote no more and names nothing, and its stage runs."""
+    for name, value in {
+        "AWS_ENDPOINT_URL": _REFUSED,
+        "AWS_ACCESS_KEY_ID": "x",
+        "AWS_SECRET_ACCESS_KEY": "x",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    mocker.patch.object(config, "get_remote_retries", return_value=0)
+    row_reads = mocker.spy(run_cache, "fetch_row")
+    remote = run_cache.RemoteRef("origin", _UNREACHABLE_URL)
+    unreachable = threading.Event()
+    info = _helper_info(project, worker_env)
+
+    first = _helper_settle(info, worker_env, remote=remote, unreachable=unreachable)
+    assert first.held is not None, first
+    first.held.release()
+    second = _helper_settle(info, worker_env, remote=remote, unreachable=unreachable)
+    assert second.held is not None, second
+    second.held.release()
+
+    assert (first.decision.outcome, first.result, first.remote_unreachable) == ("run", None, True)
+    assert unreachable.is_set(), "the first settle set the run's flag"
+    assert first.decision.miss is not None, first.decision
+    assert first.decision.miss.kind == "unreachable"
+    assert first.remote_miss is not None, first
+    assert first.remote_miss.startswith(
+        f"Remote 'origin' ({_UNREACHABLE_URL}) cannot be reached: "
+    ), first.remote_miss
+    assert (
+        second.decision.outcome,
+        second.result,
+        second.remote_miss,
+        second.remote_unreachable,
+        second.decision.miss,
+    ) == ("run", None, None, False, None)
+    assert row_reads.call_count == 1, "the remote was read again once it was unreachable"

@@ -461,10 +461,11 @@ def test_invalid_params_yaml_override_fails_the_stage(
     info["params_arg_name"] = "params"
     info["overrides"] = {helpers.WORKER_STAGE: {"factor": "many"}}
 
-    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
+    result, _ = helpers.settle_and_execute(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert result["status"] == StageStatus.FAILED
-    assert "params.yaml" in result["reason"], "the reason must point at the file to fix"
+    assert result["reason"].startswith("Invalid params.yaml:"), result["reason"]
+    assert "outcome" in result and result["outcome"] == "cannot_run"
 
 
 def _reports_project_root(data: str) -> str:
@@ -511,17 +512,16 @@ def _evict_output(project: pathlib.Path, worker_env: pathlib.Path) -> None:
     cache.get_cache_path(worker_env / "files", output_hash["hash"]).unlink()
 
 
-def test_generation_skip_reports_the_run_cache_key(
+def test_lock_skip_reports_the_run_cache_key(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
     info = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     first = helpers.run_and_apply(info, worker_env, output_queue)
-    helpers.record_dep_generation(project)
 
     second = helpers.run_and_apply(info, worker_env, output_queue)
 
     assert first["status"] == StageStatus.RAN, first["reason"]
-    assert (second["status"], second["reason"]) == (StageStatus.CACHED, "unchanged (generation)")
+    assert (second["status"], second["reason"]) == (StageStatus.CACHED, "unchanged")
     assert second["input_hash"] is not None
     assert second["input_hash"] == first["input_hash"]
 
@@ -535,7 +535,7 @@ def test_forced_run_of_unchanged_stage_reports_forced(
         output_queue,
     )
 
-    forced = worker.execute_stage(
+    forced, _ = helpers.settle_and_execute(
         helpers.WORKER_STAGE,
         helpers.worker_stage_info(helpers.upper, project, worker_env, force=True),
         worker_env,
@@ -562,35 +562,24 @@ def _strip_lock_instance_of(
 
 
 @pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
-@pytest.mark.parametrize(
-    ("generation", "reason"),
-    [(True, "unchanged (generation)"), (False, "unchanged")],
-    ids=["generation-tier", "lock-tier"],
-)
 def test_a_skipped_instance_whose_lock_lacks_instance_of_gets_it(
     project: pathlib.Path,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
-    generation: bool,
-    reason: str,
     no_commit: bool,
 ) -> None:
-    """The worker's run writes an instance's `instance_of`. Either skip tier adds it to a lock
-    that lacks it, in the lock file alone (the result defers nothing but file hashes); a
-    `--no-commit` run writes no lock, so it adds none."""
+    """A skip backfills an instance's membership in a legacy lock unless no_commit is set."""
     info = helpers.worker_stage_info(
         helpers.upper, project, worker_env, no_commit=False, outs=[helpers.artifact_ref(_INSTANCE)]
     )
     info["instance_of"] = "skip/template"
     helpers.run_and_apply(info, worker_env, output_queue, _INSTANCE)
-    if generation:
-        helpers.record_dep_generation(project, _INSTANCE)
     path, stripped = _strip_lock_instance_of(project, _INSTANCE)
     info["no_commit"] = no_commit
 
-    result = worker.execute_stage(_INSTANCE, info, worker_env, output_queue)
+    result, _ = helpers.settle_and_execute(_INSTANCE, info, worker_env, output_queue)
 
-    assert (result["status"], result["reason"]) == (StageStatus.CACHED, reason)
+    assert (result["status"], result["reason"]) == (StageStatus.CACHED, "unchanged")
     deferred = result["deferred_writes"] if "deferred_writes" in result else DeferredWrites()
     assert set(deferred) <= {"file_hash_entries"}, result
     if no_commit:
@@ -601,30 +590,21 @@ def test_a_skipped_instance_whose_lock_lacks_instance_of_gets_it(
 
 
 @pytest.mark.parametrize("no_commit", [False, True], ids=["commit", "no-commit"])
-@pytest.mark.parametrize(
-    ("generation", "reason"),
-    [(True, "unchanged (generation)"), (False, "unchanged")],
-    ids=["generation-tier", "lock-tier"],
-)
 def test_a_skipped_stage_that_is_no_instance_clears_instance_of_from_lock_and_record(
     project: pathlib.Path,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
-    generation: bool,
-    reason: str,
     no_commit: bool,
 ) -> None:
     """The stage ran as an instance, so its lock names `skip/template`, and a `nocommit:`
     record an earlier run left names it too. Now it is no instance (a variant of the same
-    name): either skip tier clears `instance_of` from the lock and from the record, and changes
-    no other key of the record; a `--no-commit` run changes neither."""
+    name): settling clears `instance_of` from the lock and record without changing other keys;
+    a `--no-commit` run changes neither."""
     info = helpers.worker_stage_info(
         helpers.upper, project, worker_env, no_commit=False, outs=[helpers.artifact_ref(_INSTANCE)]
     )
     info["instance_of"] = "skip/template"
     helpers.run_and_apply(info, worker_env, output_queue, _INSTANCE)
-    if generation:
-        helpers.record_dep_generation(project, _INSTANCE)
     path = lock.StageLock(_INSTANCE, lock.get_stages_dir(project / ".pivot")).path
     locked = path.read_bytes()
     stored = {"code_manifest": {"self:upper": "0123456789abcdef"}, "other": [1]}
@@ -636,9 +616,9 @@ def test_a_skipped_stage_that_is_no_instance_clears_instance_of_from_lock_and_re
     del info["instance_of"]
     info["no_commit"] = no_commit
 
-    result = worker.execute_stage(_INSTANCE, info, worker_env, output_queue)
+    result, _ = helpers.settle_and_execute(_INSTANCE, info, worker_env, output_queue)
 
-    assert (result["status"], result["reason"]) == (StageStatus.CACHED, reason)
+    assert (result["status"], result["reason"]) == (StageStatus.CACHED, "unchanged")
     with state.StateDB(project / ".pivot", readonly=True) as db:
         raw = db.get_raw(f"nocommit:{_INSTANCE}".encode())
     assert raw is not None
@@ -663,12 +643,12 @@ def test_run_cache_restores_an_earlier_input_version(
     committed = helpers.run_and_apply(commit, worker_env, output_queue)
     assert (committed["status"], committed["reason"]) == (
         StageStatus.CACHED,
-        "unchanged (run cache)",
+        "local run cache",
     )
     assert helpers.worker_output_path(project).read_text() == "V1"
 
     raw.write_text("v2")
-    uncommitted = worker.execute_stage(
+    uncommitted, _ = helpers.settle_and_execute(
         helpers.WORKER_STAGE,
         helpers.worker_stage_info(helpers.upper, project, worker_env),
         worker_env,
@@ -676,7 +656,7 @@ def test_run_cache_restores_an_earlier_input_version(
     )
     assert (uncommitted["status"], uncommitted["reason"]) == (
         StageStatus.CACHED,
-        "unchanged (run cache)",
+        "local run cache",
     )
     assert helpers.worker_output_path(project).read_text() == "V2"
 
@@ -687,11 +667,8 @@ def test_a_skipped_stage_restoring_its_output_registers_in_the_cache_it_restores
     output_queue: mp.Queue[OutputMessage],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`execute_stage` is exported, so a caller without the engine's pre-run registration (a
-    library, a test) can restore a skipped stage's missing output. The restore links an object
-    of the store's cache outside a publishing unit, so the project must be in that cache's
-    register before it, or a peer's `pivot gc` never reads the lock that names the object. A
-    hook at the restore checks the order, not only the register afterwards."""
+    """A restore registers the project in the cache before linking its object into the
+    workspace, so a peer's garbage collection sees the lock that names it."""
     commit = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     assert helpers.run_and_apply(commit, worker_env, output_queue)["status"] == StageStatus.RAN
     register = worker_env / naming.REGISTER_DIR
@@ -712,7 +689,7 @@ def test_a_skipped_stage_restoring_its_output_registers_in_the_cache_it_restores
 
     monkeypatch.setattr(store_mod.WorkspaceStore, "restore_from_cache", watched)
 
-    result = worker.execute_stage(helpers.WORKER_STAGE, commit, worker_env, output_queue)
+    result, _ = helpers.settle_and_execute(helpers.WORKER_STAGE, commit, worker_env, output_queue)
 
     assert result["status"] == StageStatus.CACHED, result["reason"]
     assert helpers.worker_output_path(project).read_text() == "HELLO"
@@ -727,9 +704,10 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
 ) -> None:
     """Under `--no-commit` a run-cache restore commits nothing. It hands the coordinator the
     `nocommit:` record of the outputs it restored and the inputs that chose them, which `pivot
-    commit` records while those inputs are current, and the hashes of the dependency it read and
-    the output it restored, to save: a hash entry is a cache its stat check validates, not part of
-    the commit."""
+    commit` records while those inputs are current, and the hash of the output it restored, to
+    save: a hash entry is a cache its stat check validates, not part of the commit. The hash of
+    the dependency it read is saved by the settle itself, after its first decision, so the
+    decision under WRITE finds it there."""
     raw = project / "raw.txt"
     commit = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     for content in ("v1", "v2"):
@@ -738,9 +716,9 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
 
     raw.write_text("v1")
     info = helpers.worker_stage_info(helpers.upper, project, worker_env)
-    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
+    result, _ = helpers.settle_and_execute(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
-    assert (result["status"], result["reason"]) == (StageStatus.CACHED, "unchanged (run cache)")
+    assert (result["status"], result["reason"]) == (StageStatus.CACHED, "local run cache")
     assert "deferred_writes" in result
     deferred = result["deferred_writes"]
     assert set(deferred) == {"file_hash_entries", "no_commit_record"}, (
@@ -749,7 +727,9 @@ def test_uncommitted_run_cache_restore_hands_back_its_record_and_file_hashes(
     assert "file_hash_entries" in deferred
     output = helpers.worker_output_path(project)
     hashed = {pathlib.Path(entry[0]).name: entry[5] for entry in deferred["file_hash_entries"]}
-    assert hashed == {raw.name: cache.hash_file(raw)[0], output.name: cache.hash_file(output)[0]}
+    assert hashed == {output.name: cache.hash_file(output)[0]}
+    with state.StateDB(info["state_dir"], readonly=True) as db:
+        assert db.get(raw, raw.stat()) == cache.hash_file(raw)[0], "raw.txt's hash is recorded"
     assert "no_commit_record" in deferred
     assert deferred["no_commit_record"] == NoCommitRun(
         code_manifest=info["fingerprint"],
@@ -1206,28 +1186,18 @@ def test_pivot_owned_worker_threads_start_through_the_bypass_helper() -> None:
             assert "_start_pivot_thread(" in body, f"{path}:{name} bypasses the helper"
 
 
-@pytest.mark.parametrize(
-    "generations",
-    [
-        pytest.param(True, id="generation-tier-passes"),
-        pytest.param(False, id="lock-comparison-passes"),
-    ],
-)
 def test_unchanged_stage_with_unrestorable_output_reruns(
     project: pathlib.Path,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
-    generations: bool,
 ) -> None:
     info = helpers.worker_stage_info(helpers.upper, project, worker_env, no_commit=False)
     helpers.run_and_apply(info, worker_env, output_queue)
-    if generations:
-        helpers.record_dep_generation(project)
     _evict_output(project, worker_env)
 
-    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
+    result, _ = helpers.settle_and_execute(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
-    assert (result["status"], result["reason"]) == (StageStatus.RAN, "outputs missing from cache")
+    assert (result["status"], result["reason"]) == (StageStatus.RAN, "Outputs missing from cache")
     assert helpers.worker_output_path(project).read_text() == "HELLO"
 
 
@@ -1241,7 +1211,7 @@ def test_missing_and_unreadable_dependencies_are_named(
     bindings = {"raw": "raw.txt", "other": "other.txt"}
     (project / "raw.txt").unlink()
 
-    missing = worker.execute_stage(
+    missing, _ = helpers.settle_and_execute(
         helpers.WORKER_STAGE,
         helpers.worker_stage_info(helpers.upper, project, worker_env, deps=deps, bindings=bindings),
         worker_env,
@@ -1253,7 +1223,7 @@ def test_missing_and_unreadable_dependencies_are_named(
     for name in ("raw.txt", "other.txt"):
         (project / name).chmod(0)
     try:
-        unreadable = worker.execute_stage(
+        unreadable, _ = helpers.settle_and_execute(
             helpers.WORKER_STAGE,
             helpers.worker_stage_info(
                 helpers.upper, project, worker_env, deps=deps, bindings=bindings
@@ -1267,11 +1237,11 @@ def test_missing_and_unreadable_dependencies_are_named(
 
     assert (missing["status"], missing["reason"]) == (
         StageStatus.FAILED,
-        "missing deps: raw, other",
+        "Missing deps: raw, other",
     )
     assert (unreadable["status"], unreadable["reason"]) == (
         StageStatus.FAILED,
-        "unreadable deps: raw, other",
+        "Unreadable deps: raw, other",
     )
 
 

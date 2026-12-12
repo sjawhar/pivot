@@ -1,22 +1,11 @@
-"""Worker skip primitives against a real WorkspaceStore, StateDB and cache on disk.
-
-Covers the decisions the worker makes before it runs a stage: the generation tier
-(``can_skip_via_generation``), verifying and restoring recorded outputs
-(``restore_outputs_to_hashes``), dependency hashing, the run-cache key, and the generation bump
-a completed run asks the coordinator to apply.
-"""
-
 from __future__ import annotations
 
-import contextlib
-import os
 import typing
 from typing import TYPE_CHECKING
 
 import pytest
-import yaml
 
-from pivot import run_history, skip, types
+from pivot import explain, run_history, skip, types
 from pivot.executor import worker
 from pivot.storage import cache, listing, lock, ownership, state
 from pivot.storage import store as store_mod
@@ -25,6 +14,7 @@ from tests import helpers
 
 if TYPE_CHECKING:
     import multiprocessing as mp
+    import os
     import pathlib
     from collections.abc import Generator
 
@@ -41,195 +31,6 @@ def project(tmp_path: pathlib.Path) -> pathlib.Path:
 def state_db(project: pathlib.Path) -> Generator[state.StateDB]:
     with state.StateDB(project / ".pivot") as db:
         yield db
-
-
-# =============================================================================
-# Generation tier
-# =============================================================================
-
-
-@pytest.fixture
-def generation_case(project: pathlib.Path, state_db: state.StateDB) -> helpers.GenerationCase:
-    return helpers.GenerationCase(project, state_db)
-
-
-def test_generation_tier_skips_unchanged_stage(generation_case: helpers.GenerationCase) -> None:
-    assert generation_case.can_skip() is True
-
-
-def test_generation_tier_skips_unchanged_stage_without_dependencies(
-    generation_case: helpers.GenerationCase,
-) -> None:
-    generation_case.lock_data["dep_hashes"] = {}
-    assert generation_case.can_skip(deps={}) is True
-
-
-def test_generation_tier_catches_rewrite_the_stat_cache_cannot_see(
-    generation_case: helpers.GenerationCase,
-) -> None:
-    """Same size, inode and mtime: only the bumped generation shows the producer rewrote it."""
-    before = generation_case.raw.stat()
-    generation_case.raw.write_text("input-v2")
-    os.utime(generation_case.raw, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert generation_case.raw.stat().st_ino == before.st_ino
-    generation_case.state_db.increment_generation("raw")
-
-    assert generation_case.can_skip() is False
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "code",
-        "params",
-        "outputs",
-        "dep-missing-from-lock",
-        "dep-locked-as-directory",
-        "dep-deleted",
-        "dep-content",
-        "no-recorded-generations",
-    ],
-)
-def test_generation_tier_defers_to_full_check_when_anything_changed(
-    generation_case: helpers.GenerationCase, change: str
-) -> None:
-    case = generation_case
-    match change:
-        case "code":
-            assert case.can_skip(fingerprint={"self:consume": "changedchangedch"}) is False
-        case "params":
-            assert case.can_skip(params={"rate": 0.1}) is False
-        case "outputs":
-            assert (
-                case.can_skip(outs=[helpers.WORKER_STAGE, f"{helpers.WORKER_STAGE}:extra"]) is False
-            )
-        case "dep-missing-from-lock":
-            case.lock_data["dep_hashes"] = {}
-            assert case.can_skip() is False
-        case "dep-locked-as-directory":
-            case.lock_data["dep_hashes"] = {
-                case.dep.identity: DirHash(hash="0123456789abcdef", size=0, nfiles=0)
-            }
-            assert case.can_skip() is False
-        case "dep-deleted":
-            case.raw.unlink()
-            assert case.can_skip() is False
-        case "dep-content":
-            case.raw.write_text("input-v2 with a different size")
-            assert case.can_skip() is False
-        case "no-recorded-generations":
-            assert (
-                worker.can_skip_via_generation(
-                    "skip/never-ran",
-                    helpers.WORKER_FINGERPRINT,
-                    {"data": case.dep},
-                    [helpers.WORKER_STAGE],
-                    {},
-                    case.lock_data,
-                    case.state_db,
-                    case.store,
-                )
-                is False
-            )
-        case _:
-            raise AssertionError(change)
-
-
-@pytest.mark.parametrize(
-    ("output_entry", "skips"),
-    [
-        pytest.param({"key": None, "hash": "feedfacefeedface"}, False, id="without-bits"),
-        pytest.param(
-            {"key": None, "hash": "feedfacefeedface", "isexec": False}, True, id="with-bits"
-        ),
-    ],
-)
-def test_generation_tier_declines_a_lock_without_executable_bits(
-    project: pathlib.Path,
-    state_db: state.StateDB,
-    output_entry: dict[str, object],
-    skips: bool,
-) -> None:
-    """A lock Pivot 0.14.0 wrote records the stage's single-file output by its hash alone. The
-    generation tier never skips such a stage, not even one with no dependency, which it
-    otherwise skips once its code, params and outputs match: the lock comparison decides it,
-    and names why. The same lock with the output's bit is skipped."""
-    stage_lock = lock.StageLock(helpers.WORKER_STAGE, project / ".pivot" / "stages")
-    stage_lock.path.parent.mkdir(parents=True)
-    stage_lock.path.write_text(
-        yaml.safe_dump(
-            {
-                "schema_version": 3,
-                "code_manifest": dict(helpers.WORKER_FINGERPRINT),
-                "params": {},
-                "deps": [],
-                "outs": [output_entry],
-            }
-        )
-    )
-    lock_data = stage_lock.read()
-    assert lock_data is not None
-
-    skipped = worker.can_skip_via_generation(
-        helpers.WORKER_STAGE,
-        dict(helpers.WORKER_FINGERPRINT),
-        {},
-        [helpers.WORKER_STAGE],
-        {},
-        lock_data,
-        state_db,
-        helpers.workspace_store(project, {}),
-    )
-
-    assert skipped is skips
-
-
-@pytest.mark.parametrize(
-    ("mode", "skips"),
-    [pytest.param(0o744, False, id="owner-bit"), pytest.param(0o654, True, id="group-bit")],
-)
-def test_generation_tier_declines_an_owner_bit_change_of_a_dependency(
-    project: pathlib.Path, state_db: state.StateDB, mode: int, skips: bool
-) -> None:
-    """A `chmod` of another stage's output that this stage read keeps the output's generation
-    and its hash-cache entry: its bytes and its mtime are the same. Its owner execute bit is part
-    of its identity, so the generation tier declines the stage when that bit changed, from the
-    stat it already takes; a group bit is not, and the stage is skipped."""
-    store = helpers.workspace_store(project, {})
-    produced = helpers.artifact_ref("skip/produce")
-    path = store.resolve_display_path(produced)
-    path.parent.mkdir(parents=True)
-    path.write_text("produced")
-    path.chmod(0o644)
-    dep_hash = store.hash_artifact(produced, state_db)
-    generation_key = types.identity_key(produced.identity)
-    generation = state_db.increment_generation(generation_key)
-    state_db.record_dep_generations(helpers.WORKER_STAGE, {generation_key: generation})
-    lock_data = LockData(
-        code_manifest=dict(helpers.WORKER_FINGERPRINT),
-        params={},
-        dep_hashes={produced.identity: dep_hash},
-        output_hashes={
-            helpers.artifact_ref(helpers.WORKER_STAGE).identity: FileHash(
-                hash="feedfacefeedface", isexec=False
-            )
-        },
-    )
-
-    path.chmod(mode)
-
-    assert state_db.get(path, path.stat()) == dep_hash["hash"], "the hash-cache entry matches"
-    skipped = worker.can_skip_via_generation(
-        helpers.WORKER_STAGE,
-        dict(helpers.WORKER_FINGERPRINT),
-        {"data": produced},
-        [helpers.WORKER_STAGE],
-        {},
-        lock_data,
-        state_db,
-        store,
-    )
-    assert skipped is skips
 
 
 # =============================================================================
@@ -685,14 +486,14 @@ def test_hash_dependencies_records_stat_write_backs_for_each_file_it_read(
 
 
 # =============================================================================
-# Run-cache key and generation bump
+# Run-cache key and row eligibility
 # =============================================================================
 
 
 def test_run_cache_key_marks_metric_outputs_uncacheable(
     project: pathlib.Path, worker_env: pathlib.Path
 ) -> None:
-    """The worker's key equals the one the coordinator (engine.py:1614) and commit build."""
+    """The coordinator's run key marks metric outputs as not cache-restorable."""
     data_out = helpers.artifact_ref(helpers.WORKER_STAGE, "table")
     metric_out = helpers.artifact_ref(helpers.WORKER_STAGE, "score", tag=types.ArtifactTag.METRIC)
     info = helpers.worker_stage_info(
@@ -703,11 +504,30 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
         outs=[data_out, metric_out],
         no_commit=True,
     )
-    dep_hashes: dict[str, HashInfo] = {"raw": FileHash(hash="0123456789abcdef", isexec=False)}
-
-    _, _, input_hash = worker._check_skip_or_run(
-        info, None, dict(helpers.WORKER_FINGERPRINT), {}, dep_hashes
+    decision = skip.decide(
+        skip.DecisionStage(
+            name=helpers.WORKER_STAGE,
+            fingerprint=dict(helpers.WORKER_FINGERPRINT),
+            params_instance=None,
+            overrides=None,
+            deps=info["deps"],
+            outs=info["outs"],
+            incremental=False,
+            unsafe_fingerprint=False,
+            instance_of=None,
+        ),
+        None,
+        explain.WorkspaceObserver(
+            helpers.workspace_store(project, {"raw": "raw.txt"}),
+            None,
+            state_dir=project / ".pivot",
+            project_root=project,
+            known={info["deps"]["data"].identity: FileHash(hash="0123456789abcdef", isexec=False)},
+        ),
+        force=False,
     )
+    assert decision.run_key is not None
+    input_hash = run_history.local_run_cache_key(decision.run_key)
 
     assert input_hash == run_history.local_run_cache_key(
         run_history.compute_run_key(
@@ -723,10 +543,7 @@ def test_run_cache_key_marks_metric_outputs_uncacheable(
 def test_a_marked_lock_never_restores_from_the_run_cache(
     project: pathlib.Path, state_db: state.StateDB, marked: bool
 ) -> None:
-    """The run-cache tier's rule (``take_run_cache_row``): a local row at the stage's key whose
-    output the cache holds restores a stage whose lock no longer matches (its code changed), and
-    never one whose lock carries a rerun mark (its run executed code its fingerprint does not
-    describe, so a row at its key was filed by a run the check never saw)."""
+    """A row restores changed code, but a lock with a rerun mark forbids row reuse."""
     store = helpers.workspace_store(project, {"raw": "raw.txt"})
     dep = helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)
     out = helpers.artifact_ref(helpers.WORKER_STAGE)
@@ -734,13 +551,13 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
     path.write_text("OUT")
     output_hash = helpers.commit_output(store, out, path)
     path.unlink()
-    dep_hash = FileHash(hash="0123456789abcdef", isexec=False)
+    (project / "raw.txt").write_text("input")
+    dep_hash = store.hash_artifact(dep, state_db)
     key = run_history.stage_input_hash(
         dict(helpers.WORKER_FINGERPRINT), {}, [dep], {dep.identity: dep_hash}, [out]
     )
     state_db.apply_deferred_writes(
         helpers.WORKER_STAGE,
-        [],
         types.DeferredWrites(
             run_cache_input_hash=key,
             run_cache_entry=run_history.RunCacheEntry(
@@ -762,83 +579,45 @@ def test_a_marked_lock_never_restores_from_the_run_cache(
         dep_hashes={dep.identity: dep_hash},
         output_hashes={out.identity: output_hash},
     )
-    committed = list[worker.RowRestore]()
-
-    def commit(restored: worker.RowRestore) -> worker.RowRestore:
-        committed.append(restored)
-        return restored
-
-    taken = worker.take_run_cache_row(
-        worker.RunCacheStage(
+    decision = skip.decide(
+        skip.DecisionStage(
             name=helpers.WORKER_STAGE,
+            fingerprint=dict(helpers.WORKER_FINGERPRINT),
+            params_instance=None,
+            overrides=None,
             deps={"data": dep},
             outs=[out],
             incremental=False,
             unsafe_fingerprint=False,
-            force=False,
-            code_manifest=dict(helpers.WORKER_FINGERPRINT),
-            params={},
-            dep_hashes={"raw": dep_hash},
-            lock_data=lock_data,
             instance_of=None,
         ),
-        store,
-        state_db,
-        state_dir=project / ".pivot",
-        project_root=project,
-        read_remote=None,
-        restore=True,
-        unit=contextlib.nullcontext,
-        commit=commit,
+        lock_data,
+        explain.WorkspaceObserver(
+            store, state_db, state_dir=project / ".pivot", project_root=project
+        ),
+        force=False,
     )
 
-    if marked:
-        assert (taken, committed) == (None, [])
-        assert not path.exists(), "nothing is restored for a marked lock"
-    else:
-        assert isinstance(taken, worker.RowRestore)
-        assert committed == [taken]
-        assert (taken.source, taken.output_hashes) == (
+    assert decision.outcome == ("run" if marked else "run_cache")
+    assert not path.exists(), "a decision observes without restoring workspace bytes"
+    if not marked:
+        assert decision.row is not None
+        assert (decision.row.source, decision.row.output_hashes) == (
             "local",
             {types.identity_key(out.identity): output_hash},
         )
-        assert path.read_text() == "OUT"
-
-
-def test_completed_run_asks_coordinator_to_bump_output_generations(
-    project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
-) -> None:
-    """Downstream generation checks depend on every committed run bumping its outputs."""
-    (project / "raw.txt").write_text("hello")
-    info = helpers.worker_stage_info(
-        helpers.upper,
-        project,
-        worker_env,
-        deps={"data": helpers.artifact_ref("raw", tag=types.ArtifactTag.INPUT)},
-        outs=[helpers.artifact_ref(helpers.WORKER_STAGE)],
-        no_commit=False,
-    )
-
-    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
-
-    assert result["status"] == types.StageStatus.RAN, result["reason"]
-    assert "deferred_writes" in result
-    deferred = result["deferred_writes"]
-    assert "increment_outputs" in deferred and deferred["increment_outputs"] is True
 
 
 # =============================================================================
-# File-hash write-backs from the checks the worker makes
+# File-hash write-backs from coordinator decisions
 # =============================================================================
 
 
-def test_worker_skipping_by_lock_hands_back_what_it_read_to_decide(
+def test_settling_by_lock_hands_back_what_it_read_to_decide(
     project: pathlib.Path, worker_env: pathlib.Path, output_queue: mp.Queue[OutputMessage]
 ) -> None:
-    """A stage whose lock matches is cached without running. The worker read the dependency
-    and the output to decide; both entries go back to the coordinator, so the next check reads
-    neither. Here the first run's deferred writes are not applied, so the second run finds no
-    generations and no entries, as after a concurrent run or a coordinator that handed off."""
+    """The coordinator returns the dependency and output hashes it read while skipping.
+    The first run's deferred writes are not applied, so neither entry is cached yet."""
     raw = project.resolve() / "raw.txt"
     raw.write_text("hello")
     info = helpers.worker_stage_info(
@@ -852,7 +631,7 @@ def test_worker_skipping_by_lock_hands_back_what_it_read_to_decide(
     first = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
     assert first["status"] == types.StageStatus.RAN, first["reason"]
 
-    second = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
+    second, _ = helpers.settle_and_execute(helpers.WORKER_STAGE, info, worker_env, output_queue)
 
     assert (second["status"], second["reason"]) == (types.StageStatus.CACHED, "unchanged")
     assert "deferred_writes" in second

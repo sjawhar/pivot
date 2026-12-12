@@ -75,7 +75,7 @@ class RegistryStageInfo(TypedDict):
             sends each with the stage, by name where cloudpickle pickles it by reference and as
             the module where it pickles it by value and Pivot's own pickler pickles it alone or
             refuses a value it holds (`executor.core._pickles_alone`), for its worker to bind on
-            the package (`executor.core.prepare_worker_info`). Absent while the fingerprint is
+            the package (`executor.core.add_sent_submodules`). Absent while the fingerprint is
             not computed.
         source_evidence: Source checks and default expectations used before `ensure_fingerprint`
             returns the fingerprint again (`fingerprint.SourceEvidence.reusable`). Identity

@@ -607,7 +607,7 @@ def test_an_output_read_then_restored_in_one_batch_leaves_one_index_entry(
 ) -> None:
     """A repro that restores an edited output from the run cache reads the edited file,
     restores the output as a new inode, and the worker hands both entries to the coordinator
-    in one batch (`worker._try_skip_via_run_cache_with_store`). The edited inode keeps no index
+    in one batch (`worker.try_skip_via_run_cache`). The edited inode keeps no index
     entry: the index holds one entry, for the restored file, and does not grow with each edit
     and restore."""
     state_dir = tmp_path / ".pivot"
@@ -622,7 +622,7 @@ def test_an_output_read_then_restored_in_one_batch_leaves_one_index_entry(
     )
 
     with state.StateDB(state_dir) as state_db:
-        state_db.apply_deferred_writes("syn/make", [], DeferredWrites(file_hash_entries=batch))
+        state_db.apply_deferred_writes("syn/make", DeferredWrites(file_hash_entries=batch))
 
     with state.StateDB(state_dir, readonly=True) as state_db:
         index = dict(state_db.iter_prefix(b"inode:"))
@@ -649,7 +649,7 @@ def test_a_batch_that_moves_one_link_to_a_new_inode_keeps_the_other_links_hint(
         [(q, linked, content_hash), (p, linked, content_hash), (p, p.stat(), content_hash)]
     )
     with state.StateDB(state_dir) as state_db:
-        state_db.apply_deferred_writes("syn/make", [], DeferredWrites(file_hash_entries=batch))
+        state_db.apply_deferred_writes("syn/make", DeferredWrites(file_hash_entries=batch))
     another = tmp_path / "another" / "f.txt"
     another.parent.mkdir()
     os.link(q, another)

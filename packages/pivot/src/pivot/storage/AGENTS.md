@@ -15,7 +15,6 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
   fails. A committed skip writes the stage's membership (`instance_of`) into its `nocommit:`
   records under the artifact locks it holds (`worker.record_membership`); if that fails, it is
   logged and the stage stays skipped.
-- Dependency generations live only in StateDB (`dep:`), never in lock files.
 - Writes go through `StateDB._write_transaction`: its flock on `pivot-write.lock` only adds a
   timeout (`PivotDBWriteTimeoutError`); LMDB serializes the writers.
 - `hash:` keys are absolute paths and `inode:` keys are device and inode numbers (both describe one machine's

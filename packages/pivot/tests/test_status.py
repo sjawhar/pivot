@@ -4,15 +4,14 @@ import shutil
 from typing import TYPE_CHECKING
 
 import lmdb
-import networkx as nx
 import pytest
 
-from pivot import cli, config, exceptions, executor, explain, registry, status
+from pivot import cli, config, exceptions, executor, explain, registry, skip, status
 from pivot.engine import graph as engine_graph
 from pivot.executor import core as executor_core
 from pivot.remote import config as remote_config
 from pivot.remote import sync as transfer
-from pivot.storage import cache, listing, track
+from pivot.storage import cache, listing, lock, track
 from pivot.storage import state as state_mod
 from pivot.types import (
     OnError,
@@ -98,7 +97,7 @@ def test_pipeline_status_all_cached(
     assert len(results) == 1
     assert results[0]["name"] == "test/stage_a"
     assert results[0]["status"] == "cached"
-    assert results[0]["reason"] == ""
+    assert results[0]["reason"] == "unchanged"
 
 
 def test_pipeline_status_some_stale(
@@ -153,41 +152,30 @@ def test_pipeline_status_upstream_stale(
     assert "test/stage_a" in stage_b["upstream_stale"]
 
 
-def _helper_explanation(
-    name: str, *, will_run: bool, recovery: Recovery | None = None
-) -> StageExplanation:
-    explanation = StageExplanation(
-        stage_name=name,
-        will_run=will_run,
-        is_forced=False,
-        reason=explain.OUTPUTS_MISSING_REASON if will_run else "",
-        code_changes=[],
-        param_changes=[],
-        dep_changes=[],
-        upstream_stale=[],
+def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_upstream(
+    mock_discovery: Pipeline,
+) -> None:
+    """A lost producer output keeps its recovery; its waiting consumer can recover upstream."""
+    root = mock_discovery.root
+    (root / "input.txt").write_text("data")
+    made = helpers.register_test_stage(
+        _helper_stage_a, name="make", deps={"input_file": "input.txt"}
     )
-    if recovery is not None:
-        explanation["recovery"] = recovery
-    return explanation
+    helpers.register_test_stage(_helper_stage_b, name="use", deps={"a_file": made})
+    helpers.register_test_stage(_helper_stage_a, name="alone", deps={"input_file": "input.txt"})
+    executor.run(pipeline=mock_discovery)
+    stage_lock = lock.StageLock("test/make", lock.get_stages_dir(root / ".pivot"))
+    locked = stage_lock.read()
+    assert locked is not None
+    helpers.get_output_path("make").unlink()
+    for record in locked["output_hashes"].values():
+        cache.get_cache_path(config.get_cache_dir() / "files", record["hash"]).unlink()
 
-
-def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_upstream() -> None:
-    """`pivot status` chooses its `pivot pull` suggestion from these fields, never from reasons:
-    a stale stage keeps its own, one current on its own but downstream of a stale stage is
-    `upstream`, and one with nothing stale has none."""
-    graph: nx.DiGraph[str] = nx.DiGraph()
-    graph.add_edge("p/use", "p/make")  # consumer -> producer
-    graph.add_node("p/alone")
-    explanations = [
-        _helper_explanation("p/make", will_run=True, recovery=Recovery.PULL_OUTPUTS),
-        _helper_explanation("p/use", will_run=False),
-        _helper_explanation("p/alone", will_run=False),
-    ]
-
-    enriched = status._compute_explanations_with_upstream(explanations, graph)
+    enriched = status.get_pipeline_explanations(
+        None, False, mock_discovery.snapshot(), mock_discovery
+    )
     rows = status._explanations_to_status(enriched)
-
-    expected = {"p/make": Recovery.PULL_OUTPUTS, "p/use": Recovery.UPSTREAM}
+    expected = {"test/make": Recovery.PULL_OUTPUTS, "test/use": Recovery.UPSTREAM}
     for entries in (
         {e["stage_name"]: e["recovery"] for e in enriched if "recovery" in e},
         {row["name"]: row["recovery"] for row in rows if "recovery" in row},
@@ -195,24 +183,32 @@ def test_status_carries_each_stages_recovery_and_marks_one_stale_only_for_its_up
         assert entries == expected
 
 
-def test_a_stage_downstream_of_one_that_must_run_has_no_recovery() -> None:
-    """`p/run` must run, so whatever it writes reaches the stages downstream of it: pulling cannot
-    bring them up to date, whatever their own state, so neither has a recovery."""
-    graph: nx.DiGraph[str] = nx.DiGraph()
-    graph.add_edge("p/fetch", "p/run")  # consumer -> producer
-    graph.add_edge("p/below", "p/run")
-    explanations = [
-        _helper_explanation("p/run", will_run=True),
-        _helper_explanation("p/fetch", will_run=True, recovery=Recovery.PULL_READS),
-        _helper_explanation("p/below", will_run=False),
-    ]
+def test_a_stage_downstream_of_one_that_must_run_has_no_recovery(
+    mock_discovery: Pipeline,
+) -> None:
+    """A changed producer makes each direct consumer wait without its own recovery."""
+    root = mock_discovery.root
+    (root / "input.txt").write_text("data")
+    made = helpers.register_test_stage(
+        _helper_stage_a, name="run", deps={"input_file": "input.txt"}
+    )
+    helpers.register_test_stage(_helper_stage_b, name="fetch", deps={"a_file": made})
+    helpers.register_test_stage(_helper_stage_b, name="below", deps={"a_file": made})
+    executor.run(pipeline=mock_discovery)
+    stage_lock = lock.StageLock("test/fetch", lock.get_stages_dir(root / ".pivot"))
+    locked = stage_lock.read()
+    assert locked is not None
+    locked["reads"] = ["0123456789abcdef"]
+    stage_lock.write(locked)
+    (root / "input.txt").write_text("changed")
 
-    enriched = status._compute_explanations_with_upstream(explanations, graph)
-
+    enriched = status.get_pipeline_explanations(
+        None, False, mock_discovery.snapshot(), mock_discovery
+    )
     assert {e["stage_name"]: e["upstream_stale"] for e in enriched} == {
-        "p/run": [],
-        "p/fetch": ["p/run"],
-        "p/below": ["p/run"],
+        "test/run": [],
+        "test/fetch": ["test/run"],
+        "test/below": ["test/run"],
     }
     assert [e["stage_name"] for e in enriched if "recovery" in e] == []
 
@@ -255,22 +251,21 @@ def test_pipeline_status_uses_per_stage_state_dir(
     custom_state_dir = set_project_root / "custom" / ".pivot"
     all_stages["test/stage_a"]["state_dir"] = custom_state_dir
 
-    # Mock get_stage_explanation and capture calls via autospec (binds positional
-    # args to parameter names, so the assertion doesn't break if the signature
-    # is reordered or extended)
     mock_explain = mocker.patch.object(
-        explain,
-        "get_stage_explanation",
+        skip,
+        "decide",
         autospec=True,
-        return_value=StageExplanation(
-            stage_name="test/stage_a",
-            will_run=True,
-            is_forced=False,
-            reason="mocked",
-            code_changes=[],
-            param_changes=[],
-            dep_changes=[],
-            upstream_stale=[],
+        return_value=helpers.decision_of(
+            StageExplanation(
+                stage_name="test/stage_a",
+                will_run=True,
+                is_forced=False,
+                reason="mocked",
+                code_changes=[],
+                param_changes=[],
+                dep_changes=[],
+                upstream_stale=[],
+            )
         ),
     )
 
@@ -282,29 +277,34 @@ def test_pipeline_status_uses_per_stage_state_dir(
     )
 
     mock_explain.assert_called_once()
-    call_kwargs = mock_explain.call_args
-    # With autospec, positional args are bound to parameter names
-    assert call_kwargs.kwargs.get("state_dir") == custom_state_dir or (
-        # Fallback: state_dir passed positionally (7th arg, index 6)
-        len(call_kwargs.args) > 6 and call_kwargs.args[6] == custom_state_dir
-    ), f"state_dir not set to custom path; call_args={call_kwargs}"
+    observer = mock_explain.call_args.args[2]
+    assert observer.state_dir == custom_state_dir
 
 
-def _helper_explain_reading_one_file(*args: object, **kwargs: object) -> StageExplanation:
-    """A stand-in explanation that reports one file read, named after the stage."""
-    stage_name = str(args[0])
-    entries = kwargs["file_hash_entries"]
-    assert isinstance(entries, list)
-    entries.append((f"/read-by/{stage_name}", 1, 2, 3, 4, "0" * 16))
-    return StageExplanation(
-        stage_name=stage_name,
-        will_run=False,
-        is_forced=False,
-        reason="",
-        code_changes=[],
-        param_changes=[],
-        dep_changes=[],
-        upstream_stale=[],
+def _helper_explain_reading_one_file(
+    stage: skip.DecisionStage,
+    _locked: object,
+    observer: explain.WorkspaceObserver,
+    **_kwargs: object,
+) -> skip.Decision:
+    """A stand-in decision that reports one file read, named after the stage."""
+    entries = observer.file_hash_entries
+    assert entries is not None
+    entries.append((f"/read-by/{stage.name}", 1, 2, 3, 4, "0" * 16))
+    return helpers.decision_of(
+        StageExplanation(
+            stage_name=stage.name,
+            will_run=False,
+            is_forced=False,
+            reason="unchanged",
+            code_changes=[],
+            param_changes=[],
+            dep_changes=[],
+            upstream_stale=[],
+            outcome="skip",
+            run_key=None,
+            waits_on=[],
+        )
     )
 
 
@@ -321,9 +321,7 @@ def test_pipeline_status_saves_each_stages_reads_in_its_own_state_dir(
     all_stages = test_pipeline.snapshot()
     custom_state_dir = set_project_root / "custom" / ".pivot"
     all_stages["test/stage_b"]["state_dir"] = custom_state_dir
-    mocker.patch.object(
-        explain, "get_stage_explanation", side_effect=_helper_explain_reading_one_file
-    )
+    mocker.patch.object(skip, "decide", autospec=True, side_effect=_helper_explain_reading_one_file)
     write_back = mocker.patch.object(state_mod, "save_file_hashes")
 
     status.get_pipeline_status(
@@ -351,9 +349,7 @@ def test_pipeline_status_saves_stages_sharing_a_state_dir_in_one_write(
     (set_project_root / "input.txt").write_text("data")
     _helper_register_two_stages()
     all_stages = test_pipeline.snapshot()
-    mocker.patch.object(
-        explain, "get_stage_explanation", side_effect=_helper_explain_reading_one_file
-    )
+    mocker.patch.object(skip, "decide", autospec=True, side_effect=_helper_explain_reading_one_file)
     write_back = mocker.patch.object(state_mod, "save_file_hashes")
 
     status.get_pipeline_status(
@@ -925,16 +921,16 @@ def _helper_restore_read(
 def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_misses_the_restore(
     mock_discovery: Pipeline, runner: click.testing.CliRunner
 ) -> None:
-    """A dry run with --checkout-missing takes a dependency's hash from a .pvt only for a
-    restorable path itself and for a file of a restorable directory's listing; it reads any
-    other dependency from the disk. So these stages read a path the restore changes: dir reads
-    an existing directory that holds the restorable file dir/f.txt, link a symlink to that
-    directory, sub a subdirectory of the restorable directory images, alias a path that reaches
-    the restorable file inputs/x.txt through a symlink, and pair both dir and sub, each named.
-    file, images and png read a restorable path or a file of its listing, and input reads the
-    directory input, which holds none: path parts decide, so inputs/x.txt is not inside input,
-    though its path starts with input's. The dependencies are those the dry run's
-    get_runnable_stages finds present."""
+    """A dry run with --checkout-missing takes a dependency's hash from a .pvt for a restorable
+    path itself, a file or a subdirectory of a restorable directory's listing, and a path that
+    reaches one of these through a symlink; it reads any other dependency from the disk. So
+    these stages read a path the restore changes: dir reads an existing directory that holds the
+    restorable file dir/f.txt, link a symlink to that directory, and pair dir besides the
+    subdirectory sub of the restorable directory images, which it names alone. file, images, sub
+    and png read a restorable path or a member of its listing, alias reaches the restorable file
+    inputs/x.txt through a symlink, and input reads the directory input, which holds none: path
+    parts decide, so inputs/x.txt is not inside input, though its path starts with input's. The
+    dependencies are those the dry run's get_runnable_stages finds present."""
     raw = mock_discovery.root / "data" / "raw"
     (raw / "dir").mkdir(parents=True)
     (raw / "dir" / "present.txt").write_text("present")
@@ -988,18 +984,11 @@ def test_dry_run_keep_going_restore_reads_name_each_stage_whose_explanation_miss
 
     reads = status._restore_reads(mock_discovery, runnable.present, found.restorable)
 
-    held, images, x = raw / "dir" / "f.txt", raw / "images", raw / "inputs" / "x.txt"
+    held = raw / "dir" / "f.txt"
     assert reads == {
         "test/dir": _helper_restore_read(mock_discovery, "dir", "path", raw / "dir", held),
         "test/link": _helper_restore_read(mock_discovery, "link", "path", raw / "link", held),
-        "test/sub": _helper_restore_read(mock_discovery, "sub", "path", images / "sub", images),
-        "test/alias": _helper_restore_read(
-            mock_discovery, "alias", "path", raw / "alias" / "x.txt", x
-        ),
-        "test/pair": {
-            **_helper_restore_read(mock_discovery, "pair", "first", raw / "dir", held),
-            **_helper_restore_read(mock_discovery, "pair", "second", images / "sub", images),
-        },
+        "test/pair": _helper_restore_read(mock_discovery, "pair", "first", raw / "dir", held),
     }
     assert (
         status.restore_limits(

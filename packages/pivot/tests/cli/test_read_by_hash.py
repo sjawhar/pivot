@@ -168,7 +168,7 @@ def test_repro_hands_the_stage_the_object_and_records_its_hash_in_the_lock(
     assert _helper_lock_reads(root) == [snapshot], "the lock should name the object read"
     second = _pivot(root, "repro", "--json")
     assert _helper_completed(second)["p/plan"][0] == "cached", second.stdout + second.stderr
-    assert _helper_status(root) == ("cached", "")
+    assert _helper_status(root) == ("cached", "unchanged")
 
 
 def test_a_changed_pin_reruns_the_stage_and_the_lock_names_the_new_object(
@@ -394,7 +394,7 @@ def test_a_read_fetches_the_object_from_the_remote_when_the_cache_lacks_it(
     _ok(_pivot(root, "push", env=env))
     _helper_remove_object(root, snapshot)
 
-    assert _helper_status(root, env) == ("cached", ""), "the remote holds the object"
+    assert _helper_status(root, env) == ("cached", "unchanged"), "the remote holds the object"
     proc = _pivot(root, "repro", "--force", "--json", env=env)
 
     assert _helper_completed(proc)["p/plan"][0] == "ran", proc.stdout + proc.stderr
@@ -512,7 +512,7 @@ def test_an_untargeted_pull_fetches_an_object_only_a_lock_reads(
 
     assert "2 transferred, 0 skipped, 0 failed" in pulled, pulled
     assert _helper_cache_object(clone, snapshot).is_file(), pulled
-    assert _helper_status(clone, env) == ("cached", "")
+    assert _helper_status(clone, env) == ("cached", "unchanged")
 
 
 # =============================================================================
@@ -541,7 +541,7 @@ def test_targeted_push_supplies_every_object_targeted_pull_needs(
     assert pulled.returncode == 0, pulled.stdout + pulled.stderr
     assert _helper_rows(clone) == ["taken: lemma_a"]
     assert _helper_cache_object(clone, snapshot).is_file(), "the read object should be pulled"
-    assert _helper_status(clone, env) == ("cached", "")
+    assert _helper_status(clone, env) == ("cached", "unchanged")
     rerun = _pivot(clone, "repro", "--force", "--json", "p/plan", env=env)
     assert _helper_completed(rerun)["p/plan"][0] == "ran", rerun.stdout + rerun.stderr
     assert _helper_rows(clone) == ["taken: lemma_a"]
@@ -703,7 +703,7 @@ def test_a_run_cache_restore_records_what_the_restored_run_read(tmp_path: pathli
 
     proc = _pivot(root, "repro", "--json")
 
-    assert _helper_completed(proc)["p/plan"] == ("cached", "unchanged (run cache)"), proc.stdout
+    assert _helper_completed(proc)["p/plan"] == ("cached", "local run cache"), proc.stdout
     assert _helper_lock_reads(root) == [first]
     assert _helper_rows(root) == ["taken: lemma_a"]
 
@@ -737,7 +737,7 @@ def test_commit_after_a_no_commit_run_records_what_that_run_read(tmp_path: pathl
     _ok(_pivot(root, "commit"))
 
     assert _helper_lock_reads(root) == [snapshot]
-    assert _helper_status(root) == ("cached", "")
+    assert _helper_status(root) == ("cached", "unchanged")
 
 
 def test_commit_after_a_no_commit_run_the_run_cache_served_records_what_that_run_read(
@@ -754,12 +754,12 @@ def test_commit_after_a_no_commit_run_the_run_cache_served_records_what_that_run
     _ok(_pivot(root, "repro"))
     _helper_pin(root, first)
     proc = _pivot(root, "repro", "--no-commit", "--json")
-    assert _helper_completed(proc)["p/plan"] == ("cached", "unchanged (run cache)"), proc.stdout
+    assert _helper_completed(proc)["p/plan"] == ("cached", "local run cache"), proc.stdout
 
     _ok(_pivot(root, "commit", "p/plan"))
 
     assert _helper_lock_reads(root) == [first]
-    assert _helper_status(root) == ("cached", "")
+    assert _helper_status(root) == ("cached", "unchanged")
 
 
 def test_committing_a_stage_whose_outputs_are_unchanged_keeps_what_its_run_read(
@@ -782,7 +782,7 @@ def test_committing_a_stage_whose_outputs_are_unchanged_keeps_what_its_run_read(
     _ok(_pivot(root, "repro"))
     _helper_pin(root, first)
     proc = _pivot(root, "repro", "--json")
-    assert _helper_completed(proc)["p/plan"] == ("cached", "unchanged (run cache)"), proc.stdout
+    assert _helper_completed(proc)["p/plan"] == ("cached", "local run cache"), proc.stdout
     assert _helper_lock_reads(root) == [first], "the entry the commit filed keeps the reads"
 
 
@@ -854,7 +854,7 @@ def test_an_object_a_no_commit_run_fetched_counts_as_on_the_remote(
     _helper_remove_object(root, snapshot)
 
     assert _helper_lock_reads(root) == [snapshot]
-    assert _helper_status(root, env) == ("cached", "")
+    assert _helper_status(root, env) == ("cached", "unchanged")
 
 
 # =============================================================================
@@ -924,7 +924,7 @@ def test_this_pivot_runs_a_lock_pivot_0_6_3_wrote_once_then_caches_it(
     ), first.stdout + first.stderr
     assert {entry["hash"]: entry.get("isexec") for entry in deps} == {pin_hash: False}, deps
     assert _helper_completed(second)["p/plan"][0] == "cached", second.stdout + second.stderr
-    assert _helper_status(root) == ("cached", "")
+    assert _helper_status(root) == ("cached", "unchanged")
 
 
 # `plan` imports a module its fingerprint does not cover only when its pin names two objects.

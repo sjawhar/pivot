@@ -258,7 +258,7 @@ cannot be used is the one exception, as its warning replaces the global notice.
   <state dir>/
     cache/files/       # Content-addressable cache (shared across pipelines)
     stages/<pipeline>/ # Per-stage lock files (commit these)
-    state.lmdb/        # LMDB database (hashes, generations, run cache)
+    state.lmdb/        # LMDB database (hashes, run cache)
     locks/             # Artifact locks, and the agent socket's lock (agent.sock.lock)
   data/raw/            # Inputs you provide
   data/<pipeline>/     # Stage outputs

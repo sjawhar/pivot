@@ -602,6 +602,7 @@ class Pipeline:
     # The resolutions the included pipelines brought, with the name of the first to bring each.
     _included_state_dirs: dict[pathlib.Path, tuple[str, state_dir_mod.StateDirResolution]]
     _source_files: frozenset[tuple[str, str]]
+    _user_sources: dict[str, tuple[str, str]] | None
 
     def __init__(self, name: str, *, root: pathlib.Path | None = None) -> None:
         reason = lock.stage_name_error(name)
@@ -623,6 +624,7 @@ class Pipeline:
         self._loaded_pipelines = {name}
         self._resolved_state_dirs = dict[pathlib.Path, state_dir_mod.StateDirResolution]()
         self._source_files = frozenset()
+        self._user_sources = None
         self._included_state_dirs = dict[
             pathlib.Path, tuple[str, state_dir_mod.StateDirResolution]
         ]()
@@ -657,6 +659,17 @@ class Pipeline:
     @property
     def source_files(self) -> frozenset[tuple[str, str]]:
         return self._source_files
+
+    def remember_user_sources(self, sources: Mapping[str, tuple[str, str]]) -> None:
+        """Retain the user modules' load records, including helpers outside the project."""
+        if self._user_sources is None:
+            self._user_sources = dict(sources)
+        else:
+            self._user_sources.update(sources)
+
+    @property
+    def user_sources(self) -> Mapping[str, tuple[str, str]] | None:
+        return self._user_sources
 
     @property
     def name(self) -> str:
@@ -816,6 +829,8 @@ class Pipeline:
             raise
         if isinstance(other, Pipeline):
             self.remember_source_files(other.source_files)
+            if other.user_sources is not None:
+                self.remember_user_sources(other.user_sources)
 
     def _include(self, other: registry.PipelineLike) -> None:
         """``include``'s checks and changes, on the copies it made."""

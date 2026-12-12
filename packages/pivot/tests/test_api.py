@@ -15,7 +15,7 @@ import pathlib
 import sys
 import textwrap
 import types
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -27,6 +27,7 @@ from pivot import (
     discovery,
     fingerprint,
     installed_distributions,
+    loaded_source,
     loaders,
     project,
     registry,
@@ -1100,3 +1101,289 @@ def test_manifest_value_reads_loader_methods_under_kind_named_dependencies_and_o
         "out:keyed/make:schema:func:pipeline.decorate",
         "out:keyed/make:default:const:pipeline.SHOUT",
     } <= set(refused), refused
+
+
+def _helper_decision_value() -> str:
+    return "old"
+
+
+def _helper_decision_read(raw: str) -> str:
+    return raw.upper()
+
+
+def _decision_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    root, home = helpers.git_project(tmp_path)
+    helpers.create_pipeline_py(
+        [_helper_decision_value, _helper_decision_read],
+        path=root,
+        names={"_helper_decision_value": "value", "_helper_decision_read": "read"},
+        args={"read": {"raw": "value_out"}},
+    )
+    return root, home
+
+
+def _decisions(
+    pipeline: api.PipelineLike, targets: list[str] | None = None, **options: Any
+) -> list[dict[str, Any]]:
+    decide = cast("collections.abc.Callable[..., list[dict[str, Any]]]", api.stage_decisions)
+    return decide(pipeline, targets, **options)
+
+
+def _load_decision_pipeline(root: pathlib.Path) -> api.PipelineLike:
+    pipeline = discovery.discover_pipeline(project_root=root)
+    assert pipeline is not None
+    return pipeline
+
+
+@pytest.mark.parametrize("source", ["local_stage", "external_stage", "external_helper"])
+def test_a_pipeline_held_across_a_source_edit_is_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    root, home = helpers.git_project(tmp_path)
+    external = tmp_path / "external"
+    external.mkdir()
+    module_name = f"held_{source}"
+    module_root = root if source == "local_stage" else external
+    changed = module_root / f"{module_name}.py"
+    body = (
+        "from pivot import stage\n\n@stage\ndef value() -> str:\n    return 'old'\n"
+        if source != "external_helper"
+        else "def helper() -> str:\n    return 'old'\n"
+    )
+    changed.write_text(body)
+    monkeypatch.syspath_prepend(str(module_root))
+    monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.delitem(sys.modules, module_name)
+    with helpers.project_imports(module_root):
+        importlib.import_module(module_name)
+    assert loaded_source.digest(str(changed)) is not None
+    pipeline_body = (
+        f"from {module_name} import value\n"
+        if source != "external_helper"
+        else (
+            f"import {module_name}\nfrom pivot import stage\n\n"
+            f"@stage\ndef value() -> str:\n    return {module_name}.helper()\n"
+        )
+    )
+    (root / "pipeline.py").write_text(
+        f"from pivot import Pipeline\n{pipeline_body}\n"
+        + 'with Pipeline("held") as pipeline:\n    value()\n'
+    )
+    env = {"PYTHONPATH": str(module_root)}
+    helpers.ok(helpers.run_pivot(root, home, "repro", extra_env=env))
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        first = _decisions(pipeline)
+        assert [(row["stage"], row["outcome"]) for row in first] == [("held/value", "skip")]
+        changed.write_text(body.replace("return 'old'", "return 'new body'"))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+        assert str(refused.value) == (
+            f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
+            "Deciding its stages would use a fingerprint of different code. "
+            "Load the pipeline again (discover_pipeline(), or import pipeline.py again) and run that"
+        )
+    fresh = helpers.run_pivot(root, home, "status", "--json", extra_env=env)
+    helpers.ok(fresh)
+    (row,) = json.loads(fresh.stdout)["stages"]
+    assert (row["name"], row["status"], row["reason"]) == ("held/value", "stale", "Code changed")
+
+
+@pytest.mark.parametrize("damage", ["removed", "unreadable", "fifo"])
+def test_a_pipeline_held_across_a_removed_or_unreadable_source_is_refused(
+    tmp_path: pathlib.Path, damage: str
+) -> None:
+    root, home = _decision_project(tmp_path)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        assert [row["outcome"] for row in _decisions(pipeline)] == ["skip", "skip"]
+        changed = root / "pipeline.py"
+        assert loaded_source.digest(str(changed)) is not None
+        changed.unlink()
+        if damage == "unreadable":
+            changed.mkdir()
+        if damage == "fifo":
+            os.mkfifo(changed)
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            helpers.call_without_waiting(
+                lambda: _decisions(pipeline), lambda: helpers.free_fifo(changed), timeout=10
+            )
+        assert str(refused.value) == (
+            f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
+            "Deciding its stages would use a fingerprint of different code. "
+            "Load the pipeline again (discover_pipeline(), or import pipeline.py again) and run that"
+        )
+
+
+def test_a_source_edited_between_load_and_the_first_call_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+        changed = root / "pipeline.py"
+        assert loaded_source.digest(str(changed)) is not None
+        changed.write_text(changed.read_text().replace('return "old"', 'return "new body"'))
+        with pytest.raises(pivot_exceptions.PipelineConfigError) as refused:
+            _decisions(pipeline)
+        assert str(refused.value) == (
+            f"Pipeline '{pipeline.name}' holds code from an older load of {changed}. "
+            "Deciding its stages would use a fingerprint of different code. "
+            "Load the pipeline again (discover_pipeline(), or import pipeline.py again) and run that"
+        )
+
+
+def test_stage_decisions_names_a_current_stage_skip(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
+    assert row == {
+        "stage": "test/value",
+        "outcome": "skip",
+        "source": "local",
+        "reason": "unchanged",
+        "run_key": helpers.lock_run_key(root, "test/value"),
+        "waits_on": [],
+    }
+
+
+def test_stage_decisions_names_a_hand_edited_output_restore(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    output = root / "data/test/value.txt"
+    output.unlink()
+    output.write_text("hand edited")
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
+    assert row == {
+        "stage": "test/value",
+        "outcome": "restore",
+        "source": "local",
+        "reason": "restore outputs from cache",
+        "run_key": helpers.lock_run_key(root, "test/value"),
+        "waits_on": [],
+    }
+    assert output.read_text() == "hand edited", "a prediction must not restore the output"
+
+
+def test_stage_decisions_names_a_row_hit_run_cache(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    raw = root / "data/raw/input.txt"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("a")
+    helpers.create_pipeline_py(
+        [_helper_decision_read],
+        path=root,
+        names={"_helper_decision_read": "read"},
+        args={"read": {"raw": "pipeline.input('input.txt')"}},
+    )
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    key = helpers.lock_run_key(root, "test/read")
+    raw.write_text("b")
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    raw.write_text("a")
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root))
+    assert row == {
+        "stage": "test/read",
+        "outcome": "run_cache",
+        "source": "local",
+        "reason": "local run cache",
+        "run_key": key,
+        "waits_on": [],
+    }
+
+
+def test_stage_decisions_names_a_changed_stage_run(tmp_path: pathlib.Path) -> None:
+    root, home = _decision_project(tmp_path)
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    path = root / "pipeline.py"
+    path.write_text(path.read_text().replace('return "old"', 'return "new body"'))
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root), ["test/value"])
+    assert (row["stage"], row["outcome"], row["source"], row["reason"], row["waits_on"]) == (
+        "test/value",
+        "run",
+        None,
+        "Code changed",
+        [],
+    )
+    helpers.ok(helpers.run_pivot(root, home, "repro"))
+    assert row["run_key"] == helpers.lock_run_key(root, "test/value")
+
+
+def test_stage_decisions_names_a_missing_dependency_cannot_run(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    helpers.create_pipeline_py(
+        [_helper_decision_read],
+        path=root,
+        names={"_helper_decision_read": "read"},
+        args={"read": {"raw": "pipeline.input('data/raw/absent.txt', path='data/raw/absent.txt')"}},
+    )
+    with api.project_scope(root):
+        (row,) = _decisions(_load_decision_pipeline(root))
+    assert row == {
+        "stage": "test/read",
+        "outcome": "cannot_run",
+        "source": None,
+        "reason": "Missing deps: data/raw/absent.txt",
+        "run_key": None,
+        "waits_on": [],
+    }
+
+
+def test_stage_decisions_names_a_stage_below_a_change_waits(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        rows = _decisions(_load_decision_pipeline(root))
+    assert [(row["stage"], row["outcome"], row["waits_on"]) for row in rows] == [
+        ("test/value", "run", []),
+        ("test/read", "waits", ["test/value"]),
+    ]
+    assert rows[1]["run_key"] is None
+    assert rows[1]["reason"] == "Upstream stale (test/value)"
+
+
+def test_stage_decisions_lists_the_execution_order_with_a_mapped_stage_in_place(
+    tmp_path: pathlib.Path,
+) -> None:
+    root, _home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(helpers.MAPPED_FILE_PIPELINE)
+    with api.project_scope(root):
+        rows = _decisions(_load_decision_pipeline(root))
+    assert [(row["stage"], row["outcome"], row["waits_on"]) for row in rows] == [
+        ("p/plan", "run", []),
+        ("p/cut", "waits", ["p/plan"]),
+    ]
+    assert rows[1]["run_key"] is None
+
+
+def test_stage_decisions_refuses_the_remote_with_single_stage(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root), pytest.raises(ValueError) as refused:
+        _decisions(_load_decision_pipeline(root), single_stage=True, remote_run_cache=True)
+    assert str(refused.value) == (
+        "pivot run reads no remote run-cache row: "
+        "remote_run_cache=True cannot be given with single_stage=True"
+    )
+
+
+def test_stage_decisions_refuses_a_moved_state_dir(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        pipeline = _load_decision_pipeline(root)
+    (root / ".pivot/config.yaml").write_text("core:\n  state_dir: moved\n")
+    with pytest.raises(pivot_exceptions.PipelineConfigError, match="Load the pipeline again"):
+        _decisions(pipeline)
+
+
+def test_every_stage_decision_holds_the_six_keys(tmp_path: pathlib.Path) -> None:
+    root, _home = _decision_project(tmp_path)
+    with api.project_scope(root):
+        rows = _decisions(_load_decision_pipeline(root))
+    assert [set(row) for row in rows] == [
+        {"stage", "outcome", "source", "reason", "run_key", "waits_on"},
+        {"stage", "outcome", "source", "reason", "run_key", "waits_on"},
+    ]

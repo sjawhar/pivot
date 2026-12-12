@@ -13,7 +13,7 @@ holds a line feed or whose conversion raises, a YAML alias chain that doubles at
 characters that reorder or break a line, a module imported before Pivot's import recorder is
 installed, venvs that CI-only tests install with uv, a stage's registry entry with one JSON
 dependency, what the coordinator sends a worker to run a stage on raw.txt and that run with its
-deferred writes applied, a stage that ran once for the worker's generation tier, and an edit a
+deferred writes applied, and an edit a
 file watcher sees as one change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
@@ -48,22 +48,48 @@ from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 import anyio
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, loaders, project, registry, stage_def, types
+from pivot import (
+    api,
+    cli,
+    compose,
+    discovery,
+    exceptions,
+    explain,
+    loaders,
+    parameters,
+    project,
+    registry,
+    run_history,
+    skip,
+    stage_def,
+    types,
+)
 from pivot import names as stage_names
-from pivot.executor import worker
-from pivot.storage import cache, listing, naming, state, store, track
+from pivot.executor import settle, worker
+from pivot.storage import cache, listing, lock, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
 if TYPE_CHECKING:
     import multiprocessing as mp
     import types as stdlib_types
-    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Collection,
+        Generator,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from multiprocessing.synchronize import Event
 
     import click.testing
+    import pydantic
+    import pygtrie
 
     from pivot.registry import PipelineLike
+    from pivot.remote import run_cache
     from pivot.storage import ownership
     from pivot.storage.store import WorkspaceStore
 
@@ -240,8 +266,25 @@ OVERLAP_STOPS = (
 # `pivot repro --all --keep-going --dry-run --jsonl`: its one JSON document on stdout
 DRY_RUN_KEEP_GOING = ["repro", "--all", "--keep-going", "--dry-run", "--jsonl"]
 
-# A row of a DRY_RUN_KEEP_GOING document: a stage the run would skip as unchanged
-UNCHANGED_ROW = {"would_run": False, "reason": "unchanged"}
+
+def unchanged_row(run_key: str) -> dict[str, object]:
+    """The dry-run row for a stage whose workspace outputs match its lock."""
+    return {
+        "would_run": False,
+        "reason": "unchanged",
+        "outcome": "skip",
+        "run_key": run_key,
+    }
+
+
+def run_row(root: pathlib.Path, stage: str, reason: str = "No previous run") -> dict[str, object]:
+    """The dry-run row of a stage whose following run wrote its expected key into its lock."""
+    return {
+        "would_run": True,
+        "reason": reason,
+        "outcome": "run",
+        "run_key": lock_run_key(root, stage),
+    }
 
 
 def ok(proc: subprocess.CompletedProcess[str]) -> str:
@@ -847,6 +890,106 @@ def completed_stages(stdout: str) -> dict[str, dict[str, object]]:
     return {event["stage"]: event for event in events if event["type"] == "stage_complete"}
 
 
+def lock_run_key(root: pathlib.Path, stage: str) -> str:
+    """The 64-hex run key recorded by the lock of ``stage`` in ``root``."""
+    locked = lock.StageLock(stage, lock.get_stages_dir(root / ".pivot")).read()
+    assert locked is not None, f"{stage} has no lock in {root}"
+    deps, outs = [
+        [
+            types.ArtifactRef(
+                identity=identity,
+                format=loaders.Text(),
+                python_type=str,
+                tag=types.ArtifactTag.DATA,
+            )
+            for identity in identities
+        ]
+        for identities in (locked["dep_hashes"], locked["output_hashes"])
+    ]
+    return run_history.stage_run_key(
+        locked["code_manifest"], locked["params"], deps, locked["dep_hashes"], outs
+    )
+
+
+def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its test callers
+    stage_name: str,
+    fingerprint: dict[str, str],
+    deps: dict[str, types.ArtifactRef],
+    outs: list[types.ArtifactRef],
+    params_instance: pydantic.BaseModel | None,
+    overrides: parameters.ParamsOverrides | None,
+    state_dir: pathlib.Path,
+    store: WorkspaceStore,
+    *,
+    lock_data: types.LockData | None,
+    force: bool = False,
+    allow_missing: bool = False,
+    tracked_files: dict[str, track.PvtData] | None = None,
+    tracked_trie: pygtrie.Trie[str] | None = None,
+    producer_hashes: dict[types.ArtifactIdentity, types.HashInfo] | None = None,
+    file_hash_entries: list[types.FileHashEntry] | None = None,
+    unreadable_listings: Mapping[types.ArtifactIdentity, str] | None = None,
+    assume_restored: Collection[types.ArtifactIdentity] = (),
+) -> types.StageExplanation:
+    """Explain a stage through the shared decision with the test's workspace observations."""
+    stage = skip.DecisionStage(
+        name=stage_name,
+        fingerprint=fingerprint,
+        params_instance=params_instance,
+        overrides=overrides,
+        deps=deps,
+        outs=outs,
+        incremental=any(ref.tag is types.ArtifactTag.INCREMENTAL for ref in outs),
+        unsafe_fingerprint=False,
+        instance_of=None,
+    )
+    with state.open_readonly(state_dir, create=False) as state_db:
+        observer = explain.WorkspaceObserver(
+            store,
+            state_db,
+            state_dir=state_dir,
+            project_root=store._project_root,
+            known=producer_hashes,
+            allow_missing=allow_missing,
+            tracked_files=tracked_files,
+            tracked_trie=tracked_trie,
+            file_hash_entries=file_hash_entries,
+            unreadable_listings=unreadable_listings,
+            assume_restored=assume_restored,
+        )
+        return skip.decide(stage, lock_data, observer, force=force).explanation
+
+
+def decision_of(explanation: types.StageExplanation) -> skip.Decision:
+    """Wrap an explanation for tests that replace the shared decision boundary. As
+    ``skip.decide`` does, the explanation carries the decision's ``outcome``, ``run_key`` and
+    ``waits_on`` (those it already names stay)."""
+    outcome = (
+        explanation["outcome"]
+        if "outcome" in explanation
+        else ("run" if explanation["will_run"] else "skip")
+    )
+    run_key = explanation["run_key"] if "run_key" in explanation else None
+    waits_on = explanation["waits_on"] if "waits_on" in explanation else []
+    decided = explanation.copy()
+    decided["outcome"] = outcome
+    decided["run_key"] = run_key
+    decided["waits_on"] = waits_on
+    return skip.Decision(
+        outcome=outcome,
+        reason=explanation["reason"],
+        source=explanation["source"] if "source" in explanation else None,
+        run_key=run_key,
+        waits_on=waits_on,
+        explanation=decided,
+        params={},
+        dep_hashes={},
+        to_restore=[],
+        row=None,
+        miss=None,
+    )
+
+
 def cli_env(home: pathlib.Path, **extra: str | None) -> dict[str, str]:
     """The environment an installed-CLI test starts a command in.
 
@@ -1439,8 +1582,6 @@ def hold_write_lock(state_dir: str, held: Event, release: Event) -> None:
 WORKER_STAGE = "skip/consume"
 # The code manifest WORKER_STAGE runs with
 WORKER_FINGERPRINT = {"self:consume": "0123456789abcdef"}
-# The output hash the lock of a `GenerationCase` records
-WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface", isexec=False)
 
 
 def registry_stage_info(func: object) -> registry.RegistryStageInfo:
@@ -1544,7 +1685,6 @@ def worker_stage_info(
         no_fingerprint=False,
         declared_code_files=(),
         loaded_sources_token="",
-        remote_run_cache=None,
     )
 
 
@@ -1558,28 +1698,46 @@ def upper(data: str) -> str:
     return data.upper()
 
 
+def settle_and_execute(
+    stage_name: str,
+    info: worker.WorkerStageInfo,
+    cache_dir: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+    *,
+    remote: run_cache.RemoteRef | None = None,
+) -> tuple[types.StageResult, settle.Settled]:
+    """Settle the stage as the coordinator does (``settle.settle_stage``), then, when it must
+    run, run it in the worker under the artifact locks the settle holds for it, with the
+    decision that sent it, and let the locks go. The stage's result, the settle's or the
+    worker's, and the settle."""
+    settled = settle.settle_stage(
+        stage_name, info, cache_dir, remote=remote, remote_unreachable=threading.Event()
+    )
+    if settled.result is not None:
+        return settled.result, settled
+    assert settled.held is not None, "a stage the settle sends to run has its locks held"
+    run_info = info.copy()
+    run_info["artifact_locks_held"] = True
+    run_info["decided"] = worker.DecidedRun(
+        reason=settled.decision.reason, run_key=settled.decision.run_key
+    )
+    with settled.held:
+        return worker.execute_stage(stage_name, run_info, cache_dir, output_queue), settled
+
+
 def run_and_apply(
     info: worker.WorkerStageInfo,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[types.OutputMessage],
     stage: str = WORKER_STAGE,
 ) -> types.StageResult:
-    """Run the stage and apply its deferred writes, as the coordinator does."""
-    result = worker.execute_stage(stage, info, worker_env, output_queue)
+    """Settle and run the stage (``settle_and_execute``) and apply its deferred writes, as the
+    coordinator does."""
+    result, _ = settle_and_execute(stage, info, worker_env, output_queue)
     if "deferred_writes" in result:
         with state.StateDB(info["state_dir"]) as db:
-            db.apply_deferred_writes(
-                stage,
-                [types.identity_key(out.identity) for out in info["outs"]],
-                result["deferred_writes"],
-            )
+            db.apply_deferred_writes(stage, result["deferred_writes"])
     return result
-
-
-def record_dep_generation(root: pathlib.Path, stage: str = WORKER_STAGE) -> None:
-    """Record a generation for the dependency, as the coordinator does for a produced artifact."""
-    with state.StateDB(root / ".pivot") as db:
-        db.record_dep_generations(stage, {"raw": db.increment_generation("raw")})
 
 
 def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.WorkspaceStore:
@@ -1593,49 +1751,29 @@ def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.Works
     )
 
 
-class GenerationCase:
-    """A stage that ran once on ``raw.txt``: lock written, generations recorded, stat cached."""
-
-    # In the class body the name `store` is this attribute, not the module
-    store: WorkspaceStore
-    state_db: state.StateDB
-    raw: pathlib.Path
-    dep: types.ArtifactRef
-    out: types.ArtifactRef
-    lock_data: types.LockData
-
-    def __init__(self, root: pathlib.Path, state_db: state.StateDB) -> None:
-        self.store = workspace_store(root, {"raw": "raw.txt"})
-        self.state_db = state_db
-        self.raw = root / "raw.txt"
-        self.raw.write_text("input-v1")
-        self.dep = artifact_ref("raw", tag=types.ArtifactTag.INPUT)
-        self.out = artifact_ref(WORKER_STAGE)
-        dep_hash = cache.hash_file_record(self.raw, state_db)
-        generation = state_db.increment_generation("raw")
-        state_db.record_dep_generations(WORKER_STAGE, {"raw": generation})
-        self.lock_data = types.LockData(
-            code_manifest=dict(WORKER_FINGERPRINT),
-            params={},
-            dep_hashes={self.dep.identity: dep_hash},
-            output_hashes={self.out.identity: WORKER_OUTPUT_HASH},
+def workspace_run_key(
+    root: pathlib.Path,
+    stage: str,
+    *,
+    dep_hashes: dict[types.ArtifactIdentity, types.HashInfo] | None = None,
+) -> str:
+    """Compute a stage's current key directly from its registered inputs, without deciding it."""
+    with api.project_scope(root):
+        pipeline = discovery.discover_pipeline(root, all_pipelines=True)
+        assert pipeline is not None, root
+        info = pipeline.get_stage(stage)
+        workspace = store.WorkspaceStore(root, pipeline.name, pipeline.input_bindings)
+        hashes = (
+            dep_hashes
+            if dep_hashes is not None
+            else {ref.identity: workspace.hash_artifact(ref, None) for ref in info["deps"].values()}
         )
-
-    def can_skip(
-        self,
-        *,
-        fingerprint: dict[str, str] = WORKER_FINGERPRINT,
-        params: dict[str, object] | None = None,
-        outs: list[str] | None = None,
-        deps: dict[str, types.ArtifactRef] | None = None,
-    ) -> bool:
-        return worker.can_skip_via_generation(
-            WORKER_STAGE,
-            fingerprint,
-            {"data": self.dep} if deps is None else deps,
-            [WORKER_STAGE] if outs is None else outs,
-            {} if params is None else params,
-            self.lock_data,
-            self.state_db,
-            self.store,
+        return run_history.stage_run_key(
+            skip.strip_rerun_marks(pipeline.ensure_fingerprint(stage)),
+            parameters.get_effective_params(
+                info["params"], stage, parameters.load_params_yaml(pipeline)
+            ),
+            info["deps"].values(),
+            hashes,
+            info["outs"],
         )

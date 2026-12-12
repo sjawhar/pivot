@@ -2,71 +2,68 @@
 tags: [python, caching, skip-detection, statedb, fingerprinting]
 category: architecture
 module: executor, storage
-symptoms: ["stage re-runs unexpectedly", "stage skips when it shouldn't", "generation check falls through to hashing"]
+symptoms: ["stage re-runs unexpectedly", "stage skips when it shouldn't", "predictions disagree with execution"]
 ---
 
 # Skip Detection Invariants
 
-## Overview
+## Correction — 2026-12-11
 
-Skip detection decides whether a stage needs to re-execute. It uses a three-tier algorithm with increasing cost, short-circuiting at the first conclusive tier.
+The former generation-based fast path and its StateDB state have been removed.
+The durable lesson is that a skip needs evidence of the same code, params,
+inputs and reusable outputs, not merely a previous successful run. One function,
+`pivot.skip.decide`, now supplies that decision for execution and predictions.
+The cache-key format did not change; an old lock's `dep_generations` key is
+ignored without migration.
 
-## Three-Tier Algorithm
+## One decision, six outcomes
 
-### Tier 1: O(1) Generation Check
+`skip` leaves current outputs alone; `restore` repairs workspace outputs from
+the cache under a matching lock; `run_cache` restores a matching local or
+requested remote row. `run` executes code, `cannot_run` records a refusal and
+`waits` names direct producers that must finish first. Unknown inputs give no
+run key. See [The skip decision](../concepts/caching.md#the-skip-decision).
 
-`worker.can_skip_via_generation()` runs **before** any dependency hashing. It compares monotonic generation counters stored in StateDB.
+### Lock comparison before rows
 
-Every time a stage's outputs are committed, the coordinator increments a generation counter for each output path. When a downstream stage checks whether to skip, it compares the current generation of each dependency against the generations recorded when the stage last ran.
+After validating effective params and hashing available dependencies, the
+decision compares the code manifest, serialized params, dependency hashes and
+output identities against the lock. Params compare by canonical JSON text, so
+different serialized types invalidate a stage even when Python equates them.
+The dependency records include each single file's executable bit.
 
-**Preconditions for generation skip:**
-- Lock file exists with matching code manifest (`fingerprint`) and params
-- Output paths in lock file match current output paths
-- All dependency paths have generation counters in StateDB
-- All dependency generations match the recorded values from last run
-- File metadata in StateDB matches on-disk stat (catches external modifications)
+An eligible local run-cache row can restore a previous configuration after
+params or inputs change back. Predictions always consider local rows. Only
+when none is filed at the key may the requested remote row be read; a filed
+but unusable local row leaves the stage to run. Output cache flags remain part
+of the run key.
 
-If **any** of these fail, the generation check returns `False` and execution falls through to Tier 2.
+### Coordinator settles; worker runs
 
-### Tier 2: O(n) Lock File Comparison
+The coordinator reads the stage lock after acquiring artifact locks. It first
+takes READ on dependencies and outputs. A restore or execution releases those
+locks, takes READ on dependencies and WRITE on outputs, and decides again.
+The coordinator applies restores; a row restore rechecks the row and records
+its result within a naming unit. For execution it retains the artifact locks
+through worker completion. Workers make no skip decision.
 
-`StageLock.is_changed_with_lock_data()` compares the full lock file state:
-- Code manifest (fingerprint of stage function + helper functions)
-- Parameters (effective params after overrides)
-- Parameters compare by canonical JSON encoding, so values with different serialized types invalidate
-  a stage even when Python considers them equal.
-- Dependency hashes (content hashes of all input files/directories)
-- Output path list (detect added/removed outputs)
+### External inputs use the same rule
 
-This requires hashing all dependency files, hence O(n) in the number/size of dependencies.
-The coordinator reads the stage lock only after holding the stage's artifact locks, so a waiting
-run evaluates the state committed by the writer ahead of it. It takes READ on the outputs to
-decide, and WRITE (released READ first, then decided again) only to restore one from the cache;
-see `docs/architecture/execution.md` ("Artifact Locks").
+Both Pivot-produced artifacts and external files use content hashes, with
+stat-validated cached hashes for unchanged files. No producer-only state
+permits a skip without the shared decision. A metadata-preserving external
+rewrite can still evade the stat cache until metadata changes; removing the
+old generation path does not change that limit.
 
-### Tier 3: Run Cache Lookup
+### Missing objects are not waived
 
-If Tier 2 determines the stage must run (e.g., a dependency changed), the run cache is checked before actual execution. The run cache maps `(fingerprint + params + dep_hashes + out_specs) → output_hashes`, so if the same configuration was previously executed (even in a different pipeline run), outputs can be restored from cache without re-executing.
+`--allow-missing` supplies recorded dependency hashes, not permission to ignore
+output or read-object availability. An indexed read object absent locally can
+remain current for the default remote's current URL, without a remote request.
+An unindexed missing read requires execution, with `pull_reads` recovery only
+when the outputs can also be recovered. `verify --allow-missing` performs its
+own batched remote-object check.
 
-The run cache key (`input_hash`) includes output cache flags, so toggling `cache=True/False` on an output produces a different key.
-
-## Pivot-Produced Artifact Boundary
-
-Generation skip only works when **all** dependencies have generation counters in StateDB. Counters are created by the coordinator when a stage's outputs are committed — meaning only **Pivot-produced artifacts** have them.
-
-External files (user-created data, config files, files not produced by any Pivot stage) lack generation counters. When a stage depends on external files:
-
-1. `can_skip_via_generation()` finds `current_gen is None` for the external dep
-2. Returns `False`, falling through to hash-based comparison (Tier 2)
-3. Tier 2 hashes the file and compares against the lock file
-
-This is by design: external files can change at any time without Pivot's knowledge, so the only reliable check is content hashing.
-
-## dep_generations: StateDB Only
-
-Dependency generations (`{dep_path: generation}`) are stored **only in StateDB**, not in lock files. The `LockData` TypedDict contains `code_manifest`, `params`, `dep_hashes`, and `output_hashes` — no `dep_generations` field.
-
-Workers compute dependency generations via `compute_dep_generation_map()` and return them in `DeferredWrites`. The coordinator applies these to StateDB via `apply_deferred_writes()`. Old lock files that may have contained `dep_generations` are handled gracefully — the field is simply ignored during lock file reading since `LockData` doesn't declare it.
 
 ## File-Hash Write-Back
 
@@ -88,7 +85,6 @@ Lock files and StateDB use different path semantics:
 
 - **StateDB file hash cache** keys an entry by the absolute path as given (`os.fsencode(os.path.abspath(path))`), with no symlink followed. The entry holds the `(mtime_ns, size, device, inode)` of a `stat()` that follows symlinks, so two links to one file hold two entries, and a link re-pointed at another file, on this filesystem or another, no longer matches.
 
-- **StateDB generation counters** are keyed by the artifact identity (`stage` or `stage:key`), not a path, so a key never moves when an output becomes a symlink into the cache.
 
 ## Manifest Cache
 
@@ -113,4 +109,4 @@ By default, such captures raise `StageDefinitionError` with a message that names
 - Config: `core.unsafe_fingerprinting: true` in `.pivot/config.yaml` (`pivot config set core.unsafe_fingerprinting true`)
 - Environment: `PIVOT_UNSAFE_FINGERPRINTING=1`
 
-When enabled, these captures produce a warning instead of an error. This is unsafe because it can lead to silent wrong outputs: the captured value may change without triggering re-execution. A stage whose fingerprint needed the downgrade (`RegistryStageInfo.unsafe_fingerprint`, copied to `WorkerStageInfo`) is kept out of the run cache: the worker neither looks it up nor files the result, and `pivot commit` does not file it either.
+When enabled, these captures produce a warning instead of an error. This is unsafe because it can lead to silent wrong outputs: the captured value may change without triggering re-execution. A stage whose fingerprint needed the downgrade (`RegistryStageInfo.unsafe_fingerprint`, copied to `WorkerStageInfo`) is kept out of the run cache: `skip.decide` takes no row, the worker files no result, and `pivot commit` files none either.

@@ -195,12 +195,21 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     assert _helper_outputs(root) == _V0_11_3_OUTPUTS
     assert status.returncode == 0, status.stdout + status.stderr
     assert json.loads(status.stdout)["stages"] == [
-        {"name": "fmt/plan", "status": "cached", "reason": "", "upstream_stale": []},
+        {
+            "name": "fmt/plan",
+            "status": "cached",
+            "reason": "unchanged",
+            "upstream_stale": [],
+            "outcome": "skip",
+            "run_key": helpers.lock_run_key(root, "fmt/plan"),
+        },
         {
             "name": "fmt/count",
             "status": "stale",
             "reason": "Lock written before Pivot recorded executable bits",
             "upstream_stale": [],
+            "outcome": "run",
+            "run_key": helpers.lock_run_key(root, "fmt/count"),
         },
     ]
 
@@ -222,7 +231,6 @@ def test_a_v0_11_3_run_cache_row_never_restores(tmp_path: pathlib.Path) -> None:
             stage_name, input_hash = key.rsplit(":", 1)
             state_db.apply_deferred_writes(
                 stage_name,
-                [],
                 types.DeferredWrites(
                     run_cache_input_hash=input_hash,
                     run_cache_entry=run_history.deserialize_run_cache_entry(body.encode()),
@@ -424,7 +432,7 @@ def _place_rows(
         with state.StateDB(root / ".pivot", readonly=True) as db:
             local = dict(db.list_run_cache_rows())
         for stage in shared._CHAIN:
-            run_key = shared._run_key(root, stage)
+            run_key = helpers.lock_run_key(root, stage)
             placed[keys.run_cache_key(shared._PREFIX, stage, run_key)] = local[
                 f"{stage}:{run_key[:16]}"
             ]
@@ -515,7 +523,7 @@ def _run_form(
 
 
 @pytest.mark.parametrize(("before", "argv"), _OPTION_OFF_FORMS)
-def test_without_the_option_no_command_touches_a_row(
+def test_without_the_option_no_command_touches_a_remote_row(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     bucket: shared._Bucket,
@@ -542,6 +550,12 @@ def test_without_the_option_no_command_touches_a_row(
             "status": "cached",
             "reason": "remote run cache",
             "upstream_stale": [],
+            "outcome": "run_cache",
+            "run_key": next(
+                name.rsplit("/", 1)[-1].removesuffix(".json")
+                for name in placed
+                if f"/ac/{stage}/" in name
+            ),
             "source": "remote",
         }
         for stage in shared._CHAIN

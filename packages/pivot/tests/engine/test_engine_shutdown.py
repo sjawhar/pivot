@@ -13,13 +13,13 @@ import pytest
 
 from pivot.engine import engine as engine_mod
 from pivot.engine import sinks, sources
+from pivot.executor import settle
 from pivot.remote import run_cache
 from pivot.types import (
     LogMessage,
     OutputMessage,
     OutputMessageKind,
-    RemoteUnreachable,
-    StageResult,
+    StageExplanation,
     StageStatus,
 )
 from tests import helpers
@@ -287,65 +287,41 @@ async def test_engine_cancel_during_active_drain(minimal_pipeline: Pipeline) -> 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("run_ended", "messages", "results"),
-    [
-        pytest.param(False, 2, 0, id="messages-while-the-run-sends-stages"),
-        pytest.param(False, 0, 2, id="results-alone"),
-        pytest.param(False, 2, 2, id="messages-then-results"),
-        pytest.param(True, 2, 0, id="messages-after-the-run-sent-every-stage"),
-    ],
-)
 async def test_an_unreachable_remote_is_named_once_while_the_run_sends_stages(
     minimal_pipeline: Pipeline,
     caplog: pytest.LogCaptureFixture,
-    run_ended: bool,
-    messages: int,
-    results: int,
 ) -> None:
-    """Two stages' row reads found the run's remote unreachable. A worker reports it on the
-    output queue as the read returns, and again in its stage's result. While the run sends
-    stages, the first report the coordinator reads, message or result, names the remote at
-    WARNING, and the run sends its later stages no remote (``_run_remote_run_cache``); every
-    later report names nothing. Once the run's shutdown event is set the run sends no more
-    stages, and messages, as a drain thread the run abandoned delivers them while the next run
-    goes on, change nothing: that run keeps its remote, and nothing is logged."""
+    """Repeated settle reports name an unreachable remote once and stop later remote reads."""
     remote = run_cache.RemoteRef("origin", "s3://bucket/cache")
     line = (
         "Remote 'origin' (s3://bucket/cache) cannot be reached: refused. Pivot reads no more "
         + "run-cache rows from it in this run; each stage runs."
     )
-    result = StageResult(
-        status=StageStatus.RAN,
-        reason="No previous run",
-        input_hash=None,
-        output_lines=[],
+    settled = settle.Settled(
+        decision=helpers.decision_of(
+            StageExplanation(
+                stage_name="test/stage",
+                will_run=True,
+                is_forced=False,
+                reason="No previous run",
+                code_changes=[],
+                param_changes=[],
+                dep_changes=[],
+                upstream_stale=[],
+            )
+        ),
+        result=None,
+        held=None,
         remote_miss=line,
         remote_unreachable=True,
     )
-    shutdown_event = threading.Event()
-    if run_ended:
-        shutdown_event.set()
-    spawn_ctx = mp.get_context("spawn")
+    async with engine_mod.Engine(pipeline=minimal_pipeline) as eng:
+        eng._run_remote_run_cache = remote
+        with caplog.at_level(logging.WARNING, logger="pivot.engine.engine"):
+            eng._report_remote_read(settled)
+            eng._report_remote_read(settled)
+        kept = eng._run_remote_run_cache
 
-    with spawn_ctx.Manager() as manager:
-        output_queue: mp.Queue[OutputMessage] = cast("Any", manager.Queue())
-        async with engine_mod.Engine(pipeline=minimal_pipeline) as eng:
-            eng._run_remote_run_cache = remote
-            for _ in range(messages):
-                output_queue.put(
-                    RemoteUnreachable(kind=OutputMessageKind.REMOTE_UNREACHABLE, line=line)
-                )
-            output_queue.put(None)
-            with (
-                caplog.at_level(logging.WARNING, logger="pivot.engine.engine"),
-                anyio.fail_after(7.0),
-            ):
-                await eng._drain_output_queue(output_queue, shutdown_event)
-                for _ in range(results):
-                    eng._report_remote_read(result)
-            kept = eng._run_remote_run_cache
-
-    assert kept == (remote if run_ended else None)
+    assert kept is None
     warned = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert warned == ([] if run_ended else [line])
+    assert warned == [line]

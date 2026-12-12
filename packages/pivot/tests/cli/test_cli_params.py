@@ -594,11 +594,7 @@ def test_misspelled_params_key_is_refused_with_close_matches(
     assert not (cwd / "data" / "smoke").exists(), "No stage may run with a refused params.yaml"
 
 
-@pytest.mark.parametrize(
-    "args",
-    [["repro"], ["status"], ["params", "show"], ["commit"]],
-    ids=["repro", "status", "params-show", "commit"],
-)
+@pytest.mark.parametrize("args", [["params", "show"], ["commit"]], ids=["params-show", "commit"])
 def test_bad_params_value_is_refused_before_any_stage_runs(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str]
 ) -> None:
@@ -615,6 +611,29 @@ def test_bad_params_value_is_refused_before_any_stage_runs(
         + "ScaleParams: Input should be a valid integer, unable to parse string as an integer"
     ) in result.output, result.output
     assert not (cwd / "data" / "smoke").exists(), "No stage may run with a refused params.yaml"
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code"), [(["repro"], 1), (["status"], 0)], ids=["repro", "status"]
+)
+def test_bad_params_value_makes_its_stages_cannot_run(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, args: list[str], exit_code: int
+) -> None:
+    """A value its StageParams field rejects makes each stage that reads it cannot_run, with the
+    rejection as its reason: `pivot status` lists them stale, `pivot repro` fails them, and no
+    stage runs."""
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        _write_scale_project(cwd, "smoke/scale:\n  factor: not-an-int\n", "smoke")
+
+        result = runner.invoke(cli.cli, args)
+
+    assert result.exit_code == exit_code, result.output
+    assert "Invalid params.yaml:" in result.output, result.output
+    assert (
+        "field 'factor' value 'not-an-int' is invalid for ScaleParams: Input should be a valid "
+        + "integer, unable to parse string as an integer"
+    ) in result.output, result.output
+    assert not (cwd / "data" / "smoke").exists(), "No stage may run with an invalid params value"
 
 
 @pytest.mark.parametrize(
