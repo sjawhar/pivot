@@ -3584,6 +3584,21 @@ def stage():
     ),
     pytest.param(
         _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap[T]:
+        type A = LIMIT
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w14b-bare-generic-class-is-plain",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
         _SCALAR_LIMIT
         + """\
 def stage():
@@ -3844,6 +3859,23 @@ def stage():
         pytest.param(
             _LOCKED_LIMIT
             + """\
+class Base:
+    pass
+
+
+def stage():
+    class Cap[T](Base):
+        type A = LIMIT
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+            "'LIMIT'",
+            id="w13-alias-before-the-binding-in-a-generic-class-with-a-base",
+        ),
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
 def stage():
     class Meta(type):
         @classmethod
@@ -3884,8 +3916,9 @@ def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
     analysis, not a corrected failure: plain Python runs it and returns 3. The refusal names the
     module value, so no stale output is reused.
 
-    - W13: in a class statement with a base, a metaclass's namespace can run code at the alias's
-      own store, before the body binds ``LIMIT``. Binding ``LIMIT`` before the alias avoids it.
+    - W13: in a class statement with a base, generic or not, a metaclass's namespace can run code
+      at the alias's own store, before the body binds ``LIMIT``. Binding ``LIMIT`` before the
+      alias avoids it. A bare generic class, whose only base is the compiler's, is plain (W14b).
     - W16: only the metaclass's ``__prepare__`` binds ``LIMIT``, which the analysis does not
       follow, so the body's read is a module read. Binding ``LIMIT`` in the body avoids it.
     - W17b: a module global that shares its name with a builtin is sent wherever a class scope

@@ -12,6 +12,7 @@ import functools
 import importlib
 import inspect
 import io
+import itertools
 import logging
 import multiprocessing as mp
 import multiprocessing.context
@@ -468,6 +469,13 @@ _CLASS_SCOPE_QUIET_INTRINSICS: Final = frozenset(
         "INTRINSIC_SET_FUNCTION_TYPE_PARAMS",
     }
 )
+# The rest of a bare generic class's build call after its one base is made: the compiler's
+# ``.generic_base`` is stored and loaded by one ``STORE_FAST_LOAD_FAST``, or by ``STORE_FAST``
+# and ``LOAD_FAST`` where the local's index is 16 or more, past that instruction's 4-bit fields.
+_GENERIC_BASE_CALLS: Final = (
+    (("STORE_FAST_LOAD_FAST", (".generic_base", ".generic_base")), ("CALL", 3)),
+    (("STORE_FAST", ".generic_base"), ("LOAD_FAST", ".generic_base"), ("CALL", 3)),
+)
 
 # An edge's flag selects the state before its source instruction, for an exception handler.
 type _ClassScopeSuccessors = list[list[tuple[int, bool]]]
@@ -548,10 +556,12 @@ def _plain_class_statement(
     enclosing: Sequence[dis.Instruction], body: _stdlib_types.CodeType
 ) -> bool:
     """Whether ``enclosing`` builds class body ``body`` only as ``__build_class__(body, name)``: a
-    class statement with no bases, keywords, ``*`` or ``**`` arguments, and no ``.generic_base`` of
-    a generic class, whose namespace is the exact dict of ``type.__prepare__``. Any other build
-    call, or one not found, can take a metaclass's namespace. Reads code only, never the bases or
-    the metaclass, which the statement computes when it runs."""
+    class statement with no bases, keywords, ``*`` or ``**`` arguments, whose namespace is the
+    exact dict of ``type.__prepare__``. A bare generic class is such a statement too: its only base
+    is the compiler's ``.generic_base``, a ``typing.Generic[...]`` whose metaclass is ``type``,
+    while a generic class with another base or a keyword is not. Any other build call, or one not
+    found, can take a metaclass's namespace. Reads code only, never the bases or the metaclass,
+    which the statement computes when it runs."""
     sites = [
         index
         for index, instruction in enumerate(enclosing)
@@ -563,7 +573,11 @@ def _plain_class_statement(
 def _plain_build_call(instructions: Sequence[dis.Instruction], start: int) -> bool:
     """Whether CPython 3.13's build call of a class statement with no bases and no keywords follows
     the class body's code constant at ``start``: ``MAKE_FUNCTION``, a ``SET_FUNCTION_ATTRIBUTE``
-    for each attribute such as its closure, the name's ``LOAD_CONST`` and ``CALL 2``."""
+    for each attribute such as its closure, the name's ``LOAD_CONST`` and ``CALL 2``. A bare
+    generic class's build call instead subscripts ``typing.Generic`` with ``.type_params``
+    (``INTRINSIC_SUBSCRIPT_GENERIC``) and passes that ``.generic_base`` as its only base with
+    ``CALL 3``: its metaclass is ``type``. A generic class with another base or a keyword passes
+    more arguments, so it is not plain."""
     following = (
         instructions[index]
         for index in range(start + 1, len(instructions))
@@ -578,7 +592,24 @@ def _plain_build_call(instructions: Sequence[dis.Instruction], start: int) -> bo
     if step is None or step.opname != "LOAD_CONST" or not isinstance(step.argval, str):
         return False
     step = next(following, None)
-    return step is not None and step.opname == "CALL" and step.arg == 2
+    if step is not None and step.opname == "CALL":
+        return step.arg == 2
+    # Dotted names are the compiler's own, so no user base or keyword can match them.
+    if (
+        step is None
+        or step.opname not in ("LOAD_DEREF", "LOAD_FAST")
+        or step.argval != ".type_params"
+    ):
+        return False
+    step = next(following, None)
+    if (
+        step is None
+        or step.opname != "CALL_INTRINSIC_1"
+        or step.argrepr != "INTRINSIC_SUBSCRIPT_GENERIC"
+    ):
+        return False
+    rest = tuple((each.opname, each.argval) for each in itertools.islice(following, 3))
+    return any(rest[: len(tail)] == tail for tail in _GENERIC_BASE_CALLS)
 
 
 def _class_body_states(code: _stdlib_types.CodeType) -> _ClassScopeStates:
