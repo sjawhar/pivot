@@ -835,8 +835,6 @@ def test_a_pipeline_loaded_after_an_edit_reads_and_fills_the_new_state_dir_s_cac
         assert _cached_keys(root / state_dir, b"fp:") == 4, (state_dir, ran.stderr)
 
 
-# These tests abandon daemon imports: run them only in isolated CI/build jobs, never in the
-# issue pod.
 # Record the runtime surface with these commands alongside the pytest/JUnit output:
 # readlink -f /usr/bin/python3.13
 # /usr/bin/python3.13 -VV
@@ -848,7 +846,6 @@ def test_a_pipeline_loaded_after_an_edit_reads_and_fills_the_new_state_dir_s_cac
 #   "$case_file::test_aborted_reload_preserves_completed_manifest_candidates" \
 #   "$case_file::test_successful_reload_keeps_its_replacement_manifest_candidate" \
 #   "$case_file::test_reload_pins_manifest_state_before_import"
-# These commands document the required surface; they do not record an unrun result.
 
 
 def _helper_run_manifest_reload(

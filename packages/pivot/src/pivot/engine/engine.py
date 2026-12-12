@@ -4482,7 +4482,6 @@ class Engine:
         # Emit reload event
         await self._emit_reload_event(old_stages)
 
-        # Persist completed manifest candidates after a successful reload.
         fingerprint.flush_manifest_cache()
 
         # The reloaded pipeline holds no expansion: each template (Pipeline.map) is a stage of

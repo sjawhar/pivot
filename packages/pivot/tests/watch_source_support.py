@@ -48,7 +48,8 @@ class WatchScript:
         self.calls = list[WatchCall]()
         self.released = threading.Event()
         self.entered = threading.Event()
-        # S-send must not pass because the async-generator finalizer happened to run.
+        # Kept referenced, so only an explicit close, never the async-generator finalizer, can
+        # close a scripted watch.
         self.generators = list[collections.abc.AsyncGenerator[set[tuple[watchfiles.Change, str]]]]()
         self.changed = threading.Condition()
 
