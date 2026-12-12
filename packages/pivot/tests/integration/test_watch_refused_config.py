@@ -10,7 +10,7 @@ import re
 import signal
 import stat
 import subprocess
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, cast
 
 import anyio
 import anyio.to_thread
@@ -527,33 +527,29 @@ def _helper_global_config_directory_target(session: _Session) -> pathlib.Path:
     return session.global_config
 
 
-class _UnsearchableDirectoryCase(NamedTuple):
-    prepare: Callable[[_Session], pathlib.Path]
-
-
 @pytest.mark.anyio
 @_NOT_ROOT
 @pytest.mark.parametrize(
-    "case",
+    "prepare",
     [
         pytest.param(
-            _UnsearchableDirectoryCase(_helper_project_config_directory_target),
+            _helper_project_config_directory_target,
             id="project-dir-unsearchable",
         ),
         pytest.param(
-            _UnsearchableDirectoryCase(_helper_global_config_directory_target),
+            _helper_global_config_directory_target,
             id="global-dir-unsearchable",
         ),
     ],
 )
 async def test_unsearchable_config_directory_rejects_reload_and_recovers(
-    tmp_path: pathlib.Path, case: _UnsearchableDirectoryCase
+    tmp_path: pathlib.Path, prepare: Callable[[_Session], pathlib.Path]
 ) -> None:
     """An unsearchable config directory refuses reloads until its permissions are restored."""
     async with _helper_session(tmp_path, state="state") as session:
         lock = session.root / "state" / "stages" / "p" / "first.lock"
         locked_before = lock.read_text()
-        target = case.prepare(session)
+        target = prepare(session)
         parent = target.parent
         orig_mode = stat.S_IMODE(parent.stat().st_mode)
         try:
@@ -594,6 +590,110 @@ async def test_unsearchable_config_directory_rejects_reload_and_recovers(
 
         assert session.proc.poll() is None, session.stderr.read_text()
         assert lock.read_text() != locked_before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        pytest.param(_helper_project_config_directory_target, id="project-symlink-loop"),
+        pytest.param(_helper_global_config_directory_target, id="global-symlink-loop"),
+    ],
+)
+async def test_symlink_loop_config_rejects_reload_and_recovers(
+    tmp_path: pathlib.Path, prepare: Callable[[_Session], pathlib.Path]
+) -> None:
+    """A real config symlink loop rejects reloads without losing the last good state or cache."""
+    async with _helper_session(tmp_path, state="state") as session:
+        lock = session.root / "state" / "stages" / "p" / "first.lock"
+        locked_before = lock.read_text()
+        cache = session.root / "state" / "cache" / "files"
+        cached_before = {
+            path.relative_to(cache): path.read_bytes()
+            for path in cache.rglob("*")
+            if path.is_file()
+        }
+        assert cached_before, "the startup run wrote no cache objects"
+        target = prepare(session)
+        await session.watching()
+        await session.events.poll()
+        start = len(session.events.events)
+        staged = session.scratch / "config.loop"
+        staged.symlink_to(target.name)
+        os.replace(staged, target)
+        helpers.publish_file(
+            session.root / "pipeline.py", session.source("v1-"), staging=session.scratch
+        )
+        refused = await session.events.wait_for(
+            rpc_tests._helper_is("pipeline_reloaded", run_id=""), start=start
+        )
+        error = session.events.events[refused]["error"]
+        expected = f"Error reading {target}: "
+
+        assert isinstance(error, str), session.events.events[refused]
+        assert re.fullmatch(re.escape(expected) + _STARTS, error, re.DOTALL), error
+
+        await session.rejected(expected, _STARTS, start)
+        run_reply = await rpc_tests._helper_call(session.client, "run", {"return_run_id": True})
+
+        assert run_reply == {
+            "jsonrpc": "2.0",
+            "error": {"code": -32003, "message": f"Pipeline invalid - waiting for fix: {error}"},
+            "id": "run",
+        }, run_reply
+
+        explain_reply = await rpc_tests._helper_call(
+            session.client, "explain", {"stage": "p/first"}
+        )
+
+        assert "error" not in explain_reply, explain_reply
+        result = cast("dict[str, object]", explain_reply["result"])
+        assert (result["stage_name"], result["will_run"]) == ("p/first", False), result
+        assert rpc_tests._helper_started(session.events.events[start:]) == []
+        assert lock.read_text() == locked_before
+        assert {
+            path.relative_to(cache): path.read_bytes()
+            for path in cache.rglob("*")
+            if path.is_file()
+        } == cached_before
+        assert not (session.root / ".pivot" / "cache").exists()
+        assert not (session.root / ".pivot" / "stages").exists()
+        assert "Pivot uses the default .pivot." not in session.stderr.read_text()
+
+        await session.watching()
+        await session.events.poll()
+        recovery_start = len(session.events.events)
+        delivery_start = len(session.deliveries())
+        helpers.publish_file(
+            target,
+            "core:\n  max_workers: 1\n  state_dir: state\nwatch:\n  debounce: 50\n",
+            staging=session.scratch,
+        )
+        pipeline = session.root / "pipeline.py"
+        helpers.publish_file(pipeline, session.source("recovered-"), staging=session.scratch)
+        await session.wait(
+            lambda: any(str(pipeline) in paths for paths in session.deliveries()[delivery_start:])
+        )
+        accepted = await session.events.wait_for(
+            lambda event: event["type"] == "pipeline_reloaded"
+            and event["run_id"] == ""
+            and event["error"] is None
+            and "p/first" in cast("list[str]", event["stages_modified"]),
+            start=recovery_start,
+        )
+        active, ended = await session.events.wait_for_run(start=accepted)
+
+        assert rpc_tests._helper_started(session.events.events[active : ended + 1]) == [
+            "p/first",
+            "p/second",
+            "p/after",
+        ]
+        assert session.proc.poll() is None, session.stderr.read_text()
+        assert await rpc_tests._helper_status(session.client) == serve_test_support.IDLE_STATUS
+        assert lock.read_text() != locked_before
+        assert cache.is_dir()
+        assert not (session.root / ".pivot" / "cache").exists()
+        assert not (session.root / ".pivot" / "stages").exists()
 
 
 # =============================================================================
