@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import signal
 import sys
 import time
 
@@ -137,4 +138,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # run.py installs its stop-signal handling only when it is the entry point. Without it, the
+    # Job's timeout would end this process and leave the measured pivot alive in its own session;
+    # with it, the signal raises inside run.measure, whose cleanup stops that session first.
+    run._stop_signal_read_fd, run._stop_signal_write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)  # noqa: SLF001
+    signal.set_wakeup_fd(run._stop_signal_write_fd)  # noqa: SLF001
+    signal.signal(signal.SIGINT, run._stop_on_signal)  # noqa: SLF001
+    signal.signal(signal.SIGTERM, run._stop_on_signal)  # noqa: SLF001
     sys.exit(main())

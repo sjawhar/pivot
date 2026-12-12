@@ -15,14 +15,20 @@ what the collector recorded against the known values:
 - a sleep (no CPU), an exception (status kept, stack balanced), a generator (yields counted);
 - the collector's own per-call cost, the CPU clock's step and the interpreter's version;
 - the activation path: a child process named ``pivot`` with ``DIAG6_OUT`` set writes one record
-  at exit through the ``.pth`` hook, and no call is left open.
+  at exit through the ``.pth`` hook, and no call is left open;
+- negative controls: a generator left open is listed as an open call and its close is recorded,
+  and a thread with no lifetime guard has its clock refused, not read;
+- the residual each wrapped call leaves in its caller's exclusive CPU (sync, coroutine, and per
+  generator item), reported for the analysis to bound the leakage with.
 
 Exit 0 when every pass/fail control passes, 1 otherwise; the JSON holds every measured value and
-its bound.
+its bound. The collector's records of these controls and the activation child's record are kept
+in ``<out json stem>-traces/``.
 """
 
 from __future__ import annotations
 
+import _thread
 import json
 import os
 import pathlib
@@ -38,6 +44,11 @@ import anyio.to_thread
 import diag6_hook
 
 MS = 1_000_000
+# Each residual is about the CPU of one Python call or object construction (2 µs sync, 4 µs
+# coroutine, under 0.5 µs per generator item, read at the issue pod's 10 ms clock step). A value
+# outside its bound means the collector moves more of its own work into product phases than the
+# record allows for, so the Job stops; inside it, the analysis bounds the leakage with the value.
+LEAK_BOUNDS_US = {"sync": (-1.0, 10.0), "async": (-2.0, 30.0), "gen_item": (-1.0, 5.0)}
 
 _CHILD = """
 import anyio, anyio.to_thread, time
@@ -249,6 +260,16 @@ def main(out_path: str) -> int:
     check("11 records end after begin", float(all(e > b for b, e in zip(ids, ends, strict=True))), 1, 1)
     check("11 no open call", float(not state["open_calls"]), 1, 1)
 
+    # 16. A generator left open is listed as an open call; its close is recorded with its status
+    open_gen = record_gen(lambda: iter(range(3)), "c16_open_gen", "P16")()
+    next(open_gen)
+    open_names = [qualname for qualname, _ in state["open_calls"].values()]  # pyright: ignore
+    check("16 open generator listed", float(open_names.count("c16_open_gen")), 1, 1)
+    open_gen.close()
+    (closed_row,) = rows("c16_open_gen")
+    check("16 closed generator status", float(closed_row["status"] == "GeneratorExit"), 1, 1)
+    check("16 open call cleared", float(not state["open_calls"]), 1, 1)
+
     # 12. The collector's own cost per wrapped call (reported; bound only against gross cost)
     noop = record_sync(lambda: None, "c12_noop", "P12", "sync")
     tid = threading.get_ident()
@@ -260,6 +281,73 @@ def main(out_path: str) -> int:
     collector_ns = state["self_ns"].get(tid, 0) - before  # pyright: ignore[reportAttributeAccessIssue]
     check("12 wrapped call total us", total_ns / 20_000 / 1000, 0, 200)
     per_call_self_us = collector_ns / 20_000 / 1000
+
+    # 17. The residual a wrapped call leaves in its caller: the caller's exclusive CPU around N
+    # wrapped calls, less the same around N plain calls, per call
+    def noop() -> None:
+        return None
+
+    def call_n(call, n: int) -> None:  # noqa: ANN001
+        for _ in range(n):
+            call()
+
+    n_sync = 20_000
+    wrapped_noop = record_sync(noop, "c17_noop", None, "sync")
+    record_sync(lambda: call_n(wrapped_noop, n_sync), "c17_sync_wrapped", "P17", "sync")()
+    record_sync(lambda: call_n(noop, n_sync), "c17_sync_plain", "P17", "sync")()
+    (sync_w,) = rows("c17_sync_wrapped")
+    (sync_p,) = rows("c17_sync_plain")
+    leak_sync_us = (sync_w["cpu_excl_ns"] - sync_p["cpu_excl_ns"]) / n_sync / 1000
+
+    async def anoop() -> None:
+        return None
+
+    n_async = 5_000
+    wrapped_anoop = record_async(anoop, "c17_anoop", None)
+
+    async def await_n(call) -> None:  # noqa: ANN001
+        for _ in range(n_async):
+            await call()
+
+    async def leak_scenario() -> None:
+        await record_async(lambda: await_n(wrapped_anoop), "c17_async_wrapped", "P17")()
+        await record_async(lambda: await_n(anoop), "c17_async_plain", "P17")()
+
+    anyio.run(leak_scenario)
+    (async_w,) = rows("c17_async_wrapped")
+    (async_p,) = rows("c17_async_plain")
+    leak_async_us = (async_w["cpu_excl_ns"] - async_p["cpu_excl_ns"]) / n_async / 1000
+
+    n_items = 20_000
+    wrapped_items = record_gen(lambda: iter(range(n_items)), "c17_gen", None)
+
+    def consume(make) -> None:  # noqa: ANN001
+        for _ in make():
+            pass
+
+    record_sync(lambda: consume(wrapped_items), "c17_gen_wrapped", "P17", "sync")()
+    record_sync(lambda: consume(lambda: iter(range(n_items))), "c17_gen_plain", "P17", "sync")()
+    (gen_w,) = rows("c17_gen_wrapped")
+    (gen_p,) = rows("c17_gen_plain")
+    leak_gen_item_us = (gen_w["cpu_excl_ns"] - gen_p["cpu_excl_ns"]) / n_items / 1000
+    check("17 sync leak us per call", leak_sync_us, LEAK_BOUNDS_US["sync"][0], LEAK_BOUNDS_US["sync"][1])
+    check("17 coroutine leak us per call", leak_async_us, LEAK_BOUNDS_US["async"][0], LEAK_BOUNDS_US["async"][1])
+    check("17 generator leak us per item", leak_gen_item_us, LEAK_BOUNDS_US["gen_item"][0], LEAK_BOUNDS_US["gen_item"][1])
+
+    # 18. A thread with no lifetime guard (started outside threading.Thread) has its clock refused
+    unguarded_ready = threading.Event()
+    unguarded_release = threading.Event()
+
+    def unguarded_body() -> None:
+        threading.current_thread()
+        unguarded_ready.set()
+        unguarded_release.wait()
+
+    _thread.start_new_thread(unguarded_body, ())
+    unguarded_ready.wait()
+    dummies = [t for t in threading.enumerate() if isinstance(t, threading._DummyThread)]  # noqa: SLF001
+    check("18 unguarded thread clock refused", float(bool(dummies) and all(thread_cpu(t) is None for t in dummies)), 1, 1)
+    unguarded_release.set()
 
     # 13. The thread CPU clock resolves short segments: over 50 ms of wall time busy on this
     # thread, the smallest nonzero step of thread_time_ns is at most 0.1 ms. (Under gVisor it
@@ -278,23 +366,25 @@ def main(out_path: str) -> int:
     check("14 CPython 3.13.18", float(sys.version_info[:3] == (3, 13, 18)), 1, 1)
 
     # 15. Activation through the .pth hook: a child process named pivot writes one record at exit
+    traces = pathlib.Path(out_path).with_name(pathlib.Path(out_path).stem + "-traces")
+    activation = traces / "activation"
+    activation.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         script = pathlib.Path(tmp) / "pivot"
         script.write_text(_CHILD)
-        out_dir = pathlib.Path(tmp) / "out"
-        out_dir.mkdir()
-        env = dict(os.environ, DIAG6_OUT=str(out_dir), DIAG6_LEVEL="coarse")
+        env = dict(os.environ, DIAG6_OUT=str(activation), DIAG6_LEVEL="coarse")
         child = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
-        written = sorted(out_dir.glob("*.json"))
-        check("15 child exit 0", float(child.returncode == 0), 1, 1)
-        check("15 one record written", float(len(written)), 1, 1)
-        if written:
-            document = json.loads(written[0].read_text())
-            hops = [r for r in document["records"] if r[3] == "run_sync"]
-            check("15 child hop recorded", float(len(hops)), 1, 1)
-            check("15 child no open call", float(not document["open_calls"]), 1, 1)
-            check("15 child snapshot at exit", float(any(s["at"] == "exit" for s in document["snapshots"])), 1, 1)
-        child_stderr = child.stderr[-2000:]
+    written = sorted(activation.glob("*.json"))
+    check("15 child exit 0", float(child.returncode == 0), 1, 1)
+    check("15 one record written", float(len(written)), 1, 1)
+    if written:
+        document = json.loads(written[0].read_text())
+        hops = [r for r in document["records"] if r[3] == "run_sync"]
+        check("15 child hop recorded", float(len(hops)), 1, 1)
+        check("15 child no open call", float(not document["open_calls"]), 1, 1)
+        check("15 child snapshot at exit", float(any(s["at"] == "exit" for s in document["snapshots"])), 1, 1)
+    child_stderr = child.stderr[-2000:]
+    diag6_hook.dump(str(traces / "validate.json"))
 
     passed = all(entry["pass"] for entry in checks)
     with open(out_path, "w") as handle:
@@ -306,6 +396,7 @@ def main(out_path: str) -> int:
                 "checks": checks,
                 "collector_self_us_per_call": per_call_self_us,
                 "wrapped_call_total_us": total_ns / 20_000 / 1000,
+                "leak_us": {"sync": leak_sync_us, "async": leak_async_us, "gen_item": leak_gen_item_us},
                 "child_stderr": child_stderr,
             },
             handle,

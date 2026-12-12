@@ -23,15 +23,19 @@ Each record carries its call id, the id of the wrapped call on the thread's stac
 (direct nesting) and of the wrapped call whose context it inherited (``contextvars``: a task
 spawned or a hop asked for inside it), the thread, the stage, the phase, a label read from the
 arguments before the call, an outcome read from the call, its status and begin and end sequence
-numbers. A call still open at the dump is listed in ``open_calls``. Every CPU read the collector
-makes for its own bookkeeping is kept per thread in ``self_ns`` and excluded from every record and
-from the caller's exclusive CPU.
+numbers. A call still open at the dump, a generator included, is listed in ``open_calls``. The
+collector's bookkeeping CPU between its clock reads is kept per thread in ``self_ns`` and excluded
+from every record and from the caller's exclusive CPU. What it spends outside those reads (the
+wrapper's own call, coroutine and generator construction, the last ``charge``) lands in the
+caller; ``diag6_validate.py`` measures that residual per wrapped call.
 
 The thread ledger holds each thread's total CPU: at its end for a thread that ends
 (``threading.Thread._bootstrap_inner``), and from its CPU clock (``pthread_getcpuclockid``) for
-a thread alive at a snapshot. Snapshots, with the collector's own CPU so far per thread, are
-taken at the start and the end of each engine run (``Engine._orchestrate_execution``) and at
-exit. At exit (the first atexit handler registered, so the last to run) it writes
+a thread alive at a snapshot. A snapshot reads a thread's clock only for the main thread or a
+thread started through the patched ``_bootstrap_inner``, whose exit waits on the same lock;
+any other thread's clock is unreadable. Snapshots, with the collector's own CPU so far per
+thread, are taken at the start and the end of each engine run (``Engine._orchestrate_execution``)
+and at exit. At exit (the first atexit handler registered, so the last to run) it writes
 ``<DIAG6_OUT>/<pid>.json``.
 
 ``install(force=True)`` and ``dump(path)`` are also used by the validation script.
@@ -84,6 +88,9 @@ TARGETS: tuple[tuple[str, str, str, str | None, str], ...] = (
     ("pivot.executor.worker", "can_skip_via_generation", "sync", None, "fine"),
     ("pivot.executor.worker", "hash_dependencies", "sync", None, "fine"),
     ("pivot.skip", "check_stage", "sync", None, "fine"),
+    # The role of a file hash: the head's dependency observation (its outputs go through
+    # restore_outputs_to_hashes, as the base's do; the base's dependencies through hash_dependencies)
+    ("pivot.explain", "WorkspaceObserver.dependency_hashes", "sync", None, "fine"),
     # Shared by both deciders
     ("pivot.storage.artifact_lock", "LocalFlockLockService.acquire_many", "sync", None, "coarse"),
     ("pivot.storage.lock", "StageLock.read", "sync", None, "fine"),
@@ -227,6 +234,7 @@ def install(*, force: bool = False) -> None:
     import resource
     import threading
     import time
+    import weakref
 
     if _state:
         return
@@ -235,6 +243,7 @@ def install(*, force: bool = False) -> None:
     perf_ns = time.perf_counter_ns
     seq = itertools.count()
     tls = threading.local()
+    clock_lifetime = threading.RLock()
     ctx: contextvars.ContextVar[tuple[str | None, str | None, int | None]] = (
         contextvars.ContextVar("diag6_ctx", default=(None, None, None))
     )
@@ -332,11 +341,12 @@ def install(*, force: bool = False) -> None:
                         functools.partial(future_done_at, call_id, stage)
                     )
                 del open_calls[call_id]
-                c_exit = thread_ns()
-                # The caller's frame also excludes this call's own CPU
-                charge(tid, (c0 - c_enter) + (c_exit - c1), frames)
                 if frames:
                     frames[-1][1] += incl
+                c_exit = thread_ns()
+                # The caller's frame also excludes this call's own CPU. What runs after c_exit
+                # (this charge) is the residual the leak controls measure.
+                charge(tid, (c0 - c_enter) + (c_exit - c1), frames)
 
         return wrapper
 
@@ -404,10 +414,10 @@ def install(*, force: bool = False) -> None:
                         step_wall += w1 - w0
                         ctx.reset(token)
                         frames.pop()
-                        c_exit = thread_ns()
-                        charge(tid, (c0 - c_enter) + (c_exit - c1), frames)
                         if frames:
                             frames[-1][1] += c1 - c0
+                        c_exit = thread_ns()
+                        charge(tid, (c0 - c_enter) + (c_exit - c1), frames)
                     try:
                         send_value = yield yielded
                     except GeneratorExit:
@@ -432,27 +442,30 @@ def install(*, force: bool = False) -> None:
 
     def snapshot(at: str) -> None:
         c0 = thread_ns()
-        threads = [
-            {
-                "name": thread.name,
-                "ident": thread.ident,
-                "native_id": thread.native_id,
-                "cpu_ns": thread_cpu(thread),
-            }
-            for thread in threading.enumerate()
-        ]
-        usage = resource.getrusage(resource.RUSAGE_SELF)
-        snapshots.append(
-            {
-                "at": at,
-                "perf_ns": perf_ns(),
-                "seq": next(seq),
-                "process_cpu_s": usage.ru_utime + usage.ru_stime,
-                "threads": threads,
-                "exited": list(exited),
-                "self_ns": {str(tid): ns for tid, ns in self_ns.items()},
-            }
-        )
+        # A thread leaving _bootstrap_inner must not invalidate its pthread clock between
+        # enumeration and clock_gettime. Its exit record takes the same lock below.
+        with clock_lifetime:
+            threads = [
+                {
+                    "name": thread.name,
+                    "ident": thread.ident,
+                    "native_id": thread.native_id,
+                    "cpu_ns": thread_cpu(thread),
+                }
+                for thread in threading.enumerate()
+            ]
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            snapshots.append(
+                {
+                    "at": at,
+                    "perf_ns": perf_ns(),
+                    "seq": next(seq),
+                    "process_cpu_s": usage.ru_utime + usage.ru_stime,
+                    "threads": threads,
+                    "exited": list(exited),
+                    "self_ns": {str(tid): ns for tid, ns in self_ns.items()},
+                }
+            )
         charge(threading.get_ident(), thread_ns() - c0, stack())
 
     def record_async(fn, qualname, phase):  # noqa: ANN001, ANN202
@@ -475,21 +488,27 @@ def install(*, force: bool = False) -> None:
             yields = 0
             call_id = next(seq)
             tid = threading.get_ident()
+            open_calls[call_id] = (qualname, tid)
             frames = stack()
             parent = frames[-1][0] if frames else None
             _, _, ctx_parent = ctx.get()
             w0 = perf_ns()
+            status = "ok"
             charge(tid, thread_ns() - c_pro, frames)
             try:
                 for item in fn(*args, **kwargs):
                     yields += 1
                     yield item
+            except BaseException as exc:
+                status = type(exc).__name__
+                raise
             finally:
                 c_epi = thread_ns()
                 records.append(
                     (call_id, next(seq), "gen", qualname, phase, None, None, tid, parent,
-                     ctx_parent, 0, 0, perf_ns() - w0, 0, w0, yields, yields, "ok")
+                     ctx_parent, 0, 0, perf_ns() - w0, 0, w0, yields, yields, status)
                 )
+                open_calls.pop(call_id, None)
                 charge(threading.get_ident(), thread_ns() - c_epi, stack())
 
         return wrapper
@@ -530,19 +549,27 @@ def install(*, force: bool = False) -> None:
                          c1 - c0 - frame[1], w1 - w0, w1 - w0, w0, 1, None, status)
                     )
                     del open_calls[call_id]
-                    charge(tid, (c0 - c_enter) + (thread_ns() - c1), frames)
                     if frames:
                         frames[-1][1] += c1 - c0
+                    charge(tid, (c0 - c_enter) + (thread_ns() - c1), frames)
 
             charge(threading.get_ident(), thread_ns() - c_pro, stack())
             return await fn(hopped, *args, **kwargs)
 
         return run_sync
 
+    # A clock is read only for the main thread, the calling thread, or a thread whose exit takes
+    # clock_lifetime (it started through the patched _bootstrap_inner). Any other thread could end,
+    # and its pthread id be reused, between enumeration and clock_gettime: its clock is unreadable.
+    guarded: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
+    main_thread = threading.main_thread()
+
     def thread_cpu(thread: threading.Thread) -> int | None:
         try:
             if thread is threading.current_thread():
                 return thread_ns()
+            if thread is not main_thread and thread not in guarded:
+                return None
             return time.clock_gettime_ns(time.pthread_getcpuclockid(thread.ident))  # pyright: ignore
         except Exception:  # noqa: BLE001
             return None
@@ -552,18 +579,20 @@ def install(*, force: bool = False) -> None:
     original_bootstrap = threading.Thread._bootstrap_inner  # pyright: ignore[reportAttributeAccessIssue]
 
     def bootstrap_inner(self):  # noqa: ANN001, ANN202
+        guarded.add(self)
         try:
             original_bootstrap(self)
         finally:
-            exited.append(
-                {
-                    "name": self.name,
-                    "ident": self.ident,
-                    "native_id": self.native_id,
-                    "cpu_ns": thread_ns(),
-                    "perf_ns": perf_ns(),
-                }
-            )
+            with clock_lifetime:
+                exited.append(
+                    {
+                        "name": self.name,
+                        "ident": self.ident,
+                        "native_id": self.native_id,
+                        "cpu_ns": thread_ns(),
+                        "perf_ns": perf_ns(),
+                    }
+                )
 
     threading.Thread._bootstrap_inner = bootstrap_inner  # pyright: ignore[reportAttributeAccessIssue]
 
