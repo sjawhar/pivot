@@ -500,10 +500,14 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
 
 
 @contextlib.contextmanager
-def _opened(path: pathlib.Path) -> Generator[TextIO]:
-    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; an
-    OSError opening it or reading it in the block is a ConfigError naming ``path``."""
+def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
+    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; None
+    if absent. An OSError checking for, opening or reading it in the block is a ConfigError
+    naming ``path``."""
     try:
+        if not path.exists():
+            yield None
+            return
         with path.open(encoding="utf-8") as f:
             yield f
     except PermissionError:
@@ -514,10 +518,9 @@ def _opened(path: pathlib.Path) -> Generator[TextIO]:
 
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
     """Load YAML config with error handling."""
-    if not path.exists():
-        return {} if as_dict else None
-
     with _opened(path) as f:
+        if f is None:
+            return {} if as_dict else None
         return parse_yaml(f, path, as_dict=as_dict)
 
 
@@ -574,10 +577,9 @@ def comment_lines(path: pathlib.Path) -> str:
     A byte order mark (U+FEFF) at the very start of the file is dropped before its first line is
     judged.
     """
-    if not path.exists():
-        return ""
-
     with _opened(path) as f:
+        if f is None:
+            return ""
         lines = itertools.chain((f.readline().removeprefix("\ufeff"),), f)
         kept = "".join(line for line in lines if not line.strip() or line.lstrip().startswith("#"))
     return kept if not kept or kept.endswith("\n") else kept + "\n"

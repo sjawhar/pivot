@@ -157,6 +157,9 @@ If a stage reads an input file that does not exist yet, for example because you 
 
 If a reload's config read refuses a file, watch mode reports the file and refusal, logs `Pipeline invalid - waiting for fix`, keeps the last good config, runs nothing and keeps watching until an edit fixes the file.
 
+Missing optional config files keep their normal defaults, but a lookup that raises a permission
+or I/O error rejects the reload instead of indicating absence.
+
 ## Tips
 
 - **Keep stages small.** Smaller stages mean faster feedback loops — only the changed part re-runs.

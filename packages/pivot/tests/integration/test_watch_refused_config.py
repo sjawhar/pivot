@@ -8,8 +8,9 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import anyio
 import anyio.to_thread
@@ -512,6 +513,85 @@ async def test_a_refused_config_rejects_the_reload_and_the_server_keeps_answerin
     falls back to .pivot (a 0.5.2 directory, or an empty value) reloads and warns once."""
     async with _helper_session(tmp_path) as session:
         await case(session)
+
+
+def _helper_project_config_directory_target(session: _Session) -> pathlib.Path:
+    return session.config
+
+
+def _helper_global_config_directory_target(session: _Session) -> pathlib.Path:
+    session.global_config.parent.mkdir(parents=True)
+    session.global_config.write_text("core:\n  max_workers: 1\n")
+    return session.global_config
+
+
+class _UnsearchableDirectoryCase(NamedTuple):
+    prepare: Callable[[_Session], pathlib.Path]
+
+
+@pytest.mark.anyio
+@_NOT_ROOT
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _UnsearchableDirectoryCase(_helper_project_config_directory_target),
+            id="project-dir-unsearchable",
+        ),
+        pytest.param(
+            _UnsearchableDirectoryCase(_helper_global_config_directory_target),
+            id="global-dir-unsearchable",
+        ),
+    ],
+)
+async def test_unsearchable_config_directory_rejects_reload_and_recovers(
+    tmp_path: pathlib.Path, case: _UnsearchableDirectoryCase
+) -> None:
+    """An unsearchable config directory refuses reloads until its permissions are restored."""
+    async with _helper_session(tmp_path, state="state") as session:
+        lock = session.root / "state" / "stages" / "p" / "first.lock"
+        locked_before = lock.read_text()
+        target = case.prepare(session)
+        parent = target.parent
+        orig_mode = stat.S_IMODE(parent.stat().st_mode)
+        try:
+            parent.chmod(0)
+            await session.events.poll()
+            start = len(session.events.events)
+            await session.publish(session.root / "pipeline.py", session.source("v1-").encode())
+            expected = f"Permission denied reading {target}"
+            refused = await session.rejected(expected, _WHOLE, start)
+            run_reply = await rpc_tests._helper_call(session.client, "run", {"return_run_id": True})
+
+            assert run_reply == {
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32003,
+                    "message": f"Pipeline invalid - waiting for fix: {expected}",
+                },
+                "id": "run",
+            }, run_reply
+
+            explain_reply = await rpc_tests._helper_call(
+                session.client, "explain", {"stage": "p/first"}
+            )
+
+            assert "error" not in explain_reply, explain_reply
+            result = cast("dict[str, object]", explain_reply["result"])
+            assert (result["stage_name"], result["will_run"]) == ("p/first", False), result
+            assert "Pivot uses the default .pivot." not in session.stderr.read_text()
+            assert lock.read_text() == locked_before
+        finally:
+            parent.chmod(orig_mode)
+
+        await session.publish(session.root / "pipeline.py", session.source("recovered-").encode())
+        accepted = await session.events.wait_for(
+            rpc_tests._helper_is("pipeline_reloaded", run_id="", error=None), start=refused + 1
+        )
+        await session.events.wait_for_run(start=accepted)
+
+        assert session.proc.poll() is None, session.stderr.read_text()
+        assert lock.read_text() != locked_before
 
 
 # =============================================================================
