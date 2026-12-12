@@ -7,6 +7,7 @@ import typing
 from typing import TYPE_CHECKING
 
 from pivot import cli, config, loaders, project, types
+from pivot.cli import _checkout_restore
 from pivot.cli import checkout as checkout_mod
 from pivot.cli import helpers as cli_helpers
 from pivot.registry import PipelineLike, RegistryStageInfo
@@ -145,7 +146,7 @@ def test_get_stage_output_info_uses_store_paths(mock_discovery: PipelineLike) ->
     hashes, state_dirs = checkout_mod._get_stage_output_info(config.get_cache_dir() / "files")
     expected_path = str(store_instance.resolve_display_path(ref))
 
-    assert hashes == {expected_path: checkout_mod.Expected(output_hash)}
+    assert hashes == {expected_path: _checkout_restore.Expected(output_hash)}
     assert state_dirs == {expected_path: mock_discovery.state_dir}, (
         "Each output's file hashes live in its stage's state directory"
     )
