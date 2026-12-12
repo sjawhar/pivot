@@ -3910,19 +3910,12 @@ def stage():
     assert found == ("ok", "4"), stderr
 
 
-def test_a_class_binding_added_after_the_statement_refuses_the_alias_module_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Refusing this alias is the accepted compatibility cost of the class-statement boundary.
-
-    The analysis does not see a binding added after the class statement, so it sends the module's
-    lock and refuses it with context naming the value, just as for a nested function's read.
-    Binding LIMIT inside the class statement avoids this refusal.
-    """
-    class_stage = _helper_stage_sent_alone(
-        monkeypatch,
-        _LOCKED_LIMIT
-        + """\
+@pytest.mark.parametrize(
+    ("source", "binding"),
+    [
+        pytest.param(
+            _LOCKED_LIMIT
+            + """\
 def stage():
     class Cap:
         type A = LIMIT
@@ -3930,33 +3923,9 @@ def stage():
     Cap.LIMIT = 3
     return Cap.A.__value__
 """,
-        "wp_class_later_binding",
-    )
-    def_stage = _helper_stage_sent_alone(
-        monkeypatch,
-        _LOCKED_LIMIT
-        + """\
-def stage():
-    def inner():
-        return LIMIT
-
-    return inner()
-""",
-        "wp_nested_lock_read",
-    )
-    refused = (
-        exceptions.UnsendableValueError,
-        _REFUSAL.format(binding="'LIMIT'", kind="_thread.lock"),
-    )
-
-    assert (_helper_dump_error(class_stage), _helper_dump_error(def_stage)) == (refused, refused), (
-        "the class-statement boundary should refuse the module lock by name, as a nested def does"
-    )
-
-
-@pytest.mark.parametrize(
-    ("source", "binding"),
-    [
+            "'LIMIT'",
+            id="w10c-binding-added-after-the-class-statement",
+        ),
         pytest.param(
             _LOCKED_LIMIT
             + """\
@@ -4034,6 +4003,8 @@ def test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name(
     analysis, not a corrected failure: plain Python runs it and returns 3. The refusal names the
     module value, so no stale output is reused.
 
+    - W10c: the analysis does not see a binding added after the class statement, so it sends the
+      module value. Binding ``LIMIT`` inside the class statement avoids it.
     - W13: in a class statement with a base, generic or not, a metaclass's namespace can run code
       at the alias's own store, before the body binds ``LIMIT``. Binding ``LIMIT`` before the
       alias avoids it. A bare generic class, whose only base is the compiler's, is plain (W14b).
@@ -4164,66 +4135,22 @@ def test_the_pickler_sends_cloudpickles_globals_where_no_class_body_reads_anothe
     assert loaded == ("ok", expected), stderr
 
 
-# A module whose stage reads a lock the module holds, which cloudpickle cannot pickle, from a class
-# body nested in it, and one whose stage reads it from a nested function.
-_LOCK_READ_BY_A_CLASS_BODY = """\
-import threading
-
-LOCK = threading.Lock()
-
-
-def stage():
-    class Cap:
-        held = LOCK
-
-    return Cap.held.locked()
-"""
-_LOCK_READ_BY_A_NESTED_FUNCTION = """\
-import threading
-
-LOCK = threading.Lock()
-
-
-def stage():
-    def inner():
-        return LOCK.locked()
-
-    return inner()
-"""
-
-
-def test_a_class_body_reading_a_lock_is_refused_as_a_nested_function_reading_it_is() -> None:
-    """A class body in a stage that reads a lock its module holds, with no binding of its own, is
-    refused as a nested function of the stage that reads it is: with
-    ``exceptions.UnsendableValueError`` naming the global, before anything reaches the worker,
-    rather than sent without the lock to raise ``NameError`` there."""
-    class_stage = _helper_run_time_module(_LOCK_READ_BY_A_CLASS_BODY, "wp_lock_class_body").stage
-    def_stage = _helper_run_time_module(_LOCK_READ_BY_A_NESTED_FUNCTION, "wp_lock_nested").stage
-    refused = (
-        exceptions.UnsendableValueError,
-        _REFUSAL.format(binding="'LOCK'", kind="_thread.lock"),
-    )
-
-    found = (_helper_dump_error(class_stage), _helper_dump_error(def_stage))
-
-    assert found == (refused, refused), "both should be refused alike (class body, nested function)"
-
-
 def _helper_module_sent_whole(_monkeypatch: pytest.MonkeyPatch, source: str, name: str) -> object:
     """Module ``name`` run from ``source``, which ``sys.modules`` does not hold, so it goes by
     value with each of its attributes (``_helper_run_time_module``)."""
     return _helper_run_time_module(source, name)
 
 
-# A module whose function reads the lock the module holds above it, from a class body nested in
-# it or from a nested function, and a module whose class's method reads it in either way.
+# A module whose stage reads the lock the module holds above it, which cloudpickle cannot pickle,
+# from a class body nested in it or from a nested function, and a module whose class's method
+# reads it in either way.
 _MODULE_WHOSE_CLASS_BODY_READS_A_LOCK = """\
 import threading
 
 LOCK = threading.Lock()
 
 
-def compute():
+def stage():
     class Cap:
         held = LOCK
 
@@ -4235,7 +4162,7 @@ import threading
 LOCK = threading.Lock()
 
 
-def compute():
+def stage():
     def inner():
         return LOCK
 
@@ -4281,6 +4208,13 @@ def call():
     ("sent", "class_source", "def_source", "binding"),
     [
         pytest.param(
+            _helper_stage_sent_alone,
+            _MODULE_WHOSE_CLASS_BODY_READS_A_LOCK,
+            _MODULE_WHOSE_NESTED_FUNCTION_READS_A_LOCK,
+            "'LOCK'",
+            id="w6-stage-sent-alone",
+        ),
+        pytest.param(
             _helper_module_sent_whole,
             _MODULE_WHOSE_CLASS_BODY_READS_A_LOCK,
             _MODULE_WHOSE_NESTED_FUNCTION_READS_A_LOCK,
@@ -4304,9 +4238,10 @@ def test_a_class_body_reading_a_lock_is_refused_on_each_route_a_nested_function_
     binding: str,
 ) -> None:
     """A class body that reads a lock its module holds is refused, as a nested function that
-    reads it is, on each route by which its code reaches the pickle: in a module sent whole,
-    naming the attribute through the module, and in a method of a class sent by value, naming
-    the global."""
+    reads it is, on each route by which its code reaches the pickle: in a stage sent alone,
+    naming the global, in a module sent whole, naming the attribute through the module, and in a
+    method of a class sent by value, naming the global. It is refused before anything reaches
+    the worker, rather than sent without the lock to raise ``NameError`` there."""
     refused = (
         exceptions.UnsendableValueError,
         _REFUSAL.format(binding=binding, kind="_thread.lock"),
