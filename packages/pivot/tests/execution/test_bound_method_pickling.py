@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import contextvars
+import ctypes
 import datetime
 import functools
 import io
@@ -11,7 +12,7 @@ import os
 import pickle
 import sys
 import types
-from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+from typing import TYPE_CHECKING, Any, ClassVar, cast, final, override
 
 import loky.backend.reduction as loky_reduction
 import pandas
@@ -168,6 +169,29 @@ class _MetaclassCallableDescriptorReceiver(metaclass=_CallableDescriptorMeta):
     pass
 
 
+class _CallableObjectGetter:
+    __objclass__: ClassVar[type]
+
+    def __call__(self, function: object, instance: object, owner: type) -> str:
+        _helper_record_lookup("__get__:callable-object")
+        return "wrong"
+
+
+_CallableGetterObjectCallable: type[_CallableDescriptor] = type(
+    "_CallableGetterObjectCallable",
+    (_CallableDescriptor,),
+    {"__module__": __name__, "__get__": _CallableObjectGetter()},
+)
+_CallableGetterObjectCallable.__name__ = "cython_function_or_method"
+_CallableObjectGetter.__objclass__ = _CallableGetterObjectCallable
+_CALLABLE_GETTER_OBJECT_CALLABLE = _CallableGetterObjectCallable()
+_CALLABLE_GETTER_OBJECT_CALLABLE.__qualname__ = "_CALLABLE_GETTER_OBJECT_CALLABLE"
+
+
+class _CallableGetterObjectReceiver:
+    _helper_entry: ClassVar[_CallableDescriptor] = _CALLABLE_GETTER_OBJECT_CALLABLE
+
+
 class _NonDataReceiver:
     _helper_entry: ClassVar[_NonDataDescriptor] = _NonDataDescriptor()
 
@@ -280,6 +304,111 @@ class _OpaqueDictionaryReceiver:
     def __setstate__(self, state: dict[str, object]) -> None:
         for name, value in state.items():
             object.__setattr__(self, name, value)
+
+
+# CPython's PyType_FromSpec ABI is checked by:
+# uv run pytest packages/pivot/tests/execution/test_bound_method_pickling.py -k B12-native
+@final
+class _PyTypeSlot(ctypes.Structure):
+    _fields_ = [("slot", ctypes.c_int), ("pfunc", ctypes.c_void_p)]
+
+
+@final
+class _PyTypeSpec(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("basicsize", ctypes.c_int),
+        ("itemsize", ctypes.c_int),
+        ("flags", ctypes.c_uint),
+        ("slots", ctypes.POINTER(_PyTypeSlot)),
+    ]
+
+
+@final
+class _PyMemberDef(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("type", ctypes.c_int),
+        ("offset", ctypes.c_ssize_t),
+        ("flags", ctypes.c_int),
+        ("doc", ctypes.c_char_p),
+    ]
+
+
+@final
+class _PyGetSetDef(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("get", ctypes.c_void_p),
+        ("set", ctypes.c_void_p),
+        ("doc", ctypes.c_char_p),
+        ("closure", ctypes.c_void_p),
+    ]
+
+
+# Index lookup gives this module private wrappers instead of changing cached API signatures.
+_PY_TYPE_FROM_SPEC = ctypes.pythonapi["PyType_FromSpec"]
+_PY_TYPE_FROM_SPEC.argtypes = [ctypes.POINTER(_PyTypeSpec)]
+_PY_TYPE_FROM_SPEC.restype = ctypes.py_object
+_NATIVE_MAPPING_PROXY = types.MappingProxyType(dict[str, object]())
+
+
+def _helper_native_mappingproxy_getter(owner: object, closure: int | None) -> object:
+    # CPython's _ctypes/cfield.c:O_set uses Py_NewRef; callbacks.c transfers that reference.
+    # A separate Py_IncRef would leak instead of satisfying the getter's new-reference contract.
+    return _NATIVE_MAPPING_PROXY
+
+
+_NATIVE_MAPPING_PROXY_GETTER = ctypes.CFUNCTYPE(
+    ctypes.py_object, ctypes.py_object, ctypes.c_void_p
+)(_helper_native_mappingproxy_getter)
+
+
+def _helper_native_dictionary_type(
+    name: str, member_type: int | None
+) -> tuple[type[Any], tuple[object, ...]]:
+    offset = object.__basicsize__
+    name_buffer = ctypes.create_string_buffer(f"{__name__}.{name}".encode())
+    # Py_T_PYSSIZET/READONLY advertises the real dictionary offset to PyType_FromSpec.
+    members = (_PyMemberDef * 3)(_PyMemberDef(b"__dictoffset__", 19, offset, 1, None))
+    getsets = (_PyGetSetDef * 2)()
+    slots = (_PyTypeSlot * 3)(_PyTypeSlot(72, ctypes.cast(members, ctypes.c_void_p)))
+    if member_type is None:
+        getsets[0] = _PyGetSetDef(
+            b"__dict__",
+            ctypes.cast(_NATIVE_MAPPING_PROXY_GETTER, ctypes.c_void_p),
+            None,
+            None,
+            None,
+        )
+        slots[1] = _PyTypeSlot(73, ctypes.cast(getsets, ctypes.c_void_p))
+    else:
+        # READONLY keeps the Py_T_OBJECT/Py_T_OBJECT_EX storage NULL after allocation.
+        members[1] = _PyMemberDef(b"__dict__", member_type, offset, 1, None)
+    spec = _PyTypeSpec(
+        ctypes.cast(name_buffer, ctypes.c_char_p),
+        offset + ctypes.sizeof(ctypes.c_void_p),
+        0,
+        0,
+        slots,
+    )
+    receiver_class = cast("type[Any]", _PY_TYPE_FROM_SPEC(ctypes.byref(spec)))
+    receiver_class._helper_entry = _helper_entry
+    # CPython retains pointers into these arrays; their zero-filled final entries terminate them.
+    return receiver_class, (name_buffer, members, getsets, slots, spec)
+
+
+# The globals match each native type's module/qualname and retain all of its C backing storage.
+# The callback and its mappingproxy above also remain alive for every native descriptor read.
+_NativeNullObjectReceiver, _NATIVE_NULL_OBJECT_BACKING = _helper_native_dictionary_type(
+    "_NativeNullObjectReceiver", 6
+)
+_NativeNullObjectExReceiver, _NATIVE_NULL_OBJECT_EX_BACKING = _helper_native_dictionary_type(
+    "_NativeNullObjectExReceiver", 16
+)
+_NativeMappingProxyReceiver, _NATIVE_MAPPING_PROXY_BACKING = _helper_native_dictionary_type(
+    "_NativeMappingProxyReceiver", None
+)
 
 
 class _RawMethodReceiver:
@@ -731,6 +860,25 @@ def _helper_check_original(method: types.MethodType) -> None:
     assert method() == "original"
 
 
+def _helper_check_native_null_object_storage(owner: object) -> None:
+    descriptor = vars(type(owner))["__dict__"]
+    assert type(descriptor) is types.MemberDescriptorType
+    assert descriptor.__get__(owner, type(owner)) is None
+
+
+def _helper_check_native_null_object_ex_storage(owner: object) -> None:
+    descriptor = vars(type(owner))["__dict__"]
+    assert type(descriptor) is types.MemberDescriptorType
+    with pytest.raises(AttributeError):
+        descriptor.__get__(owner, type(owner))
+
+
+def _helper_check_native_mappingproxy_storage(owner: object) -> None:
+    descriptor = vars(type(owner))["__dict__"]
+    assert type(descriptor) is types.GetSetDescriptorType
+    assert descriptor.__get__(owner, type(owner)) is _NATIVE_MAPPING_PROXY
+
+
 def _helper_check_identity(method: types.MethodType) -> None:
     assert method() is method.__self__
 
@@ -1110,6 +1258,46 @@ def test_state_held_bound_method_round_trip_keeps_its_receiver(
         assert getattr(loaded_owner, name) is loaded_owner
 
 
+@pytest.mark.parametrize(
+    ("receiver_class", "check_storage"),
+    [
+        pytest.param(
+            _NativeNullObjectReceiver,
+            _helper_check_native_null_object_storage,
+            id="B12-native-null-object",
+        ),
+        pytest.param(
+            _NativeNullObjectExReceiver,
+            _helper_check_native_null_object_ex_storage,
+            id="B12-native-null-object-ex",
+        ),
+        pytest.param(
+            _NativeMappingProxyReceiver,
+            _helper_check_native_mappingproxy_storage,
+            id="B12-native-mappingproxy",
+        ),
+    ],
+)
+def test_bound_method_reduction_rejects_non_dict_native_storage(
+    receiver_class: type[Any], check_storage: Callable[[object], None]
+) -> None:
+    method = _helper_on_instance(receiver_class)
+    assert not executor_core._sent_by_value(receiver_class)
+    assert vars(type)["__dictoffset__"].__get__(receiver_class) == object.__basicsize__ != 0
+    descriptor = vars(receiver_class)["__dict__"]
+    assert descriptor.__objclass__ is receiver_class
+    assert fingerprint.instance_descriptors(receiver_class).dict_descriptor is descriptor
+    check_storage(method.__self__)
+    reads = list[str]()
+    token = _LOOKUP_READS.set(reads)
+    try:
+        _helper_check_original(method)
+        _helper_assert_reduction(method, types.MethodType)
+        assert reads == [], "native storage selection must not invoke candidate or receiver hooks"
+    finally:
+        _LOOKUP_READS.reset(token)
+
+
 _LOOKUP_CASES = [
     pytest.param(
         functools.partial(_helper_on_instance, _PropertyReceiver), id="B6-property-raises"
@@ -1137,6 +1325,12 @@ _LOOKUP_CASES = [
     pytest.param(
         functools.partial(_helper_on_instance, _CallableDescriptorReceiver, _CALLABLE_DESCRIPTOR),
         id="B7-callable-instance-descriptor-is-function",
+    ),
+    pytest.param(
+        functools.partial(
+            _helper_on_instance, _CallableGetterObjectReceiver, _CALLABLE_GETTER_OBJECT_CALLABLE
+        ),
+        id="B7-callable-getter-object",
     ),
     pytest.param(
         functools.partial(
