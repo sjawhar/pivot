@@ -3461,6 +3461,25 @@ def stage():
     ),
     pytest.param(
         _helper_stage_sent_alone,
+        _LOCKED_LIMIT
+        + """\
+def stage():
+    class Cap:
+        class Inner[T]:
+            pass
+
+        type A = LIMIT
+        x: int = 1
+        LIMIT = 3
+
+    return Cap.A.__value__
+""",
+        "obj()",
+        ("ok", "3"),
+        id="w19-annotated-attribute-beside-a-nested-generic-class",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
         _SCALAR_LIMIT
         + """\
 def stage(flag):
@@ -3818,6 +3837,120 @@ def stage():
         "obj()",
         ("ok", "4"),
         id="w21-annotation-store-after-an-alias-escapes-the-annotations",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+box = []
+
+
+class Key:
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        box[0].__value__
+        return False
+
+
+key = Key()
+
+
+def stage():
+    class Cap:
+        LIMIT = 3
+        type B = __classdict__
+        B.__value__["__annotations__"][key] = 0
+        type A = LIMIT
+        box.append(A)
+        del LIMIT
+        x: int = 1
+        LIMIT = 5
+
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w21b-annotation-store-after-an-alias-reaches-the-class-namespace",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+box = []
+
+
+class Key:
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        box[0].__value__
+        return False
+
+
+key = Key()
+
+
+def stage():
+    class Cap:
+        LIMIT = 3
+
+        def escape():
+            return __classdict__
+
+        escape()["__annotations__"][key] = 0
+        type A = LIMIT
+        box.append(A)
+        del LIMIT
+        x: int = 1
+        LIMIT = 5
+
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w21b-annotation-store-after-a-method-reaches-the-class-namespace",
+    ),
+    pytest.param(
+        _helper_stage_sent_alone,
+        _SCALAR_LIMIT
+        + """\
+box = []
+
+
+class Key:
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        box[0].__value__
+        return False
+
+
+key = Key()
+
+
+def stage():
+    class Cap:
+        LIMIT = 3
+
+        class Inner:
+            namespace = __classdict__
+
+        Inner.namespace["__annotations__"][key] = 0
+        type A = LIMIT
+        box.append(A)
+        del LIMIT
+        x: int = 1
+        LIMIT = 5
+
+    return box[0].__value__
+""",
+        "obj()",
+        ("ok", "4"),
+        id="w21b-annotation-store-after-a-nested-class-reaches-the-class-namespace",
     ),
     pytest.param(
         _helper_stage_sent_alone,
