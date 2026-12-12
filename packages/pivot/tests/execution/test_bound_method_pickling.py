@@ -516,6 +516,31 @@ class _SubclassedTypeNameReceiver:
     _helper_entry: ClassVar[_CallableDescriptor] = _SUBCLASSED_TYPE_NAME_CALLABLE
 
 
+class _RecordingMethodName(str):
+    __slots__: tuple[str, ...] = ()
+
+    @override
+    def __hash__(self) -> int:
+        _helper_record_lookup("__hash__:method-name")
+        return str.__hash__(self)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        _helper_record_lookup("__eq__:method-name")
+        return str.__eq__(self, other)
+
+
+def _helper_subclassed_name_entry(owner: object) -> str:
+    return "original"
+
+
+_helper_subclassed_name_entry.__name__ = _RecordingMethodName("_helper_subclassed_name_entry")
+
+
+class _SubclassedMethodNameReceiver:
+    _helper_subclassed_name_entry: ClassVar[Any] = _helper_subclassed_name_entry
+
+
 _BorrowedNativeSlotCallable: type[_CallableDescriptor] = type(
     "_BorrowedNativeSlotCallable",
     (_CallableDescriptor,),
@@ -1158,6 +1183,12 @@ _LOOKUP_CASES = [
             _helper_on_instance, _SubclassedTypeNameReceiver, _SUBCLASSED_TYPE_NAME_CALLABLE
         ),
         id="B26-callable-type-name-str-subclass",
+    ),
+    pytest.param(
+        functools.partial(
+            _helper_on_instance, _SubclassedMethodNameReceiver, _helper_subclassed_name_entry
+        ),
+        id="B26-method-name-str-subclass",
     ),
 ]
 
