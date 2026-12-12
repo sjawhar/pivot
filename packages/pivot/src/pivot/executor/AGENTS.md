@@ -141,13 +141,20 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     (`core._CLASS_SCOPE_QUIET_INTRINSICS`); `LIST_EXTEND` only of the compiler's constant tuple
     with no jump to it (`w5e-alias-forced-by-unpacking-a-conditional-into-a-list` jumps there
     with another operand); and, in a plain statement, the `STORE_SUBSCR` of an annotated
-    attribute into the body's own `__annotations__`. That store stays code-free only while the
-    compiler alone touches that dict (`core._compiler_owned_annotations`): the body never binds
-    or deletes `__annotations__`, loads it only for annotation stores with a constant string
-    key, and no annotation scope of the body names it. Any other use makes every annotation
-    store a point, since a key the body put there can compare by user code
-    (`w21-annotation-store-after-the-body-stores-its-own-key`,
-    `w21-annotation-store-after-an-alias-escapes-the-annotations`). So in a plain statement a
+    attribute into the body's own `__annotations__`. That store stays code-free only while three
+    conditions hold (`core._compiler_owned_annotations`): the body never binds or deletes
+    `__annotations__`; it loads it only for annotation stores with a constant string key; and no
+    annotation scope of the body names it, nor does any scope of the body (an annotation scope, a
+    function, a nested class body or the body itself) read `__classdict__`, which holds the class
+    namespace, other than as the compiler does (`core._compiler_owned_classdict`): to build a
+    closure, to store `__classdictcell__`, to set the cell up, and to look up one name other than
+    `__classdict__` and `__annotations__` for an annotation scope. Any other use makes every
+    annotation store a point, since a key put into `__annotations__` that way can compare by user
+    code (`w21-annotation-store-after-the-body-stores-its-own-key`,
+    `w21-annotation-store-after-an-alias-escapes-the-annotations`,
+    `w21b-annotation-store-after-an-alias-reaches-the-class-namespace`,
+    `w21b-annotation-store-after-a-nested-class-reaches-the-class-namespace`,
+    `w21b-annotation-store-after-a-method-reaches-the-class-namespace`). So in a plain statement a
     list display, a dict display with constant keys, a keyword-only default and an annotated
     attribute are no forcing points of their own (`w19-common-class-body-shapes` and the other
     `w19-…` ids). A one-key dict display compiles to `BUILD_MAP`, which hashes its keys, and
@@ -216,9 +223,12 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
       refusal.
   - Excluded events add no point and select no name: builtins added or removed at run time, a
     closure read of an unbound enclosing variable, finalizers and weakref callbacks, garbage
-    collection, other threads, signal handlers, trace/profile/monitoring hooks, a replaced
-    `__build_class__`, and a key whose comparison runs code put into the namespace through
-    `locals()` or `exec`. The function still carries one set of sent globals, the union of the
+    collection, other threads, signal handlers, trace/profile/monitoring hooks, namespace
+    changes that other code makes through `__classdict__`, `locals()` or `exec` (such as a key
+    whose comparison runs code put into the namespace), and code that replaces the interpreter's
+    class-building machinery at run time: a replaced `__build_class__`, or a replaced `typing`
+    object that `INTRINSIC_SUBSCRIPT_GENERIC` or another type-parameter intrinsic calls (such as
+    `typing._GenericAlias`). The function still carries one set of sent globals, the union of the
     names every other read and point selected, so a lazy alias such an event forces looks a name
     up as Python does (class namespace, sent globals, the worker's builtins): it finds a module
     value another rule selected, or a builtin the stage added at run time, and otherwise raises

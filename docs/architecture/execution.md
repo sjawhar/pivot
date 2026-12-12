@@ -172,14 +172,18 @@ list displays (`BUILD_LIST`, `LIST_APPEND`, and `LIST_EXTEND` only of the compil
 tuple with no jump to it), dict displays with constant keys (`BUILD_CONST_KEY_MAP`), the join of
 an f-string (`BUILD_STRING`; formatting each field calls its `__format__` and is a point),
 keyword-only defaults, and the store of an annotated attribute into the body's own
-`__annotations__` (`STORE_SUBSCR`). That store stays code-free only while the compiler alone
-touches that dict: the body never binds or deletes `__annotations__`, loads it only for
-annotation stores with a constant string key, and no annotation scope of the body names it
-(`core._compiler_owned_annotations`). Any other use, such as `__annotations__[key] = 0` or
-`type B = __annotations__`, makes every annotation store a point, since a key the body put there
-can compare by user code. A one-key dict display such as `{"k": 1}` compiles to `BUILD_MAP`,
-which hashes its keys, and stays a point, as does every instruction Pivot does not know to be
-code-free.
+`__annotations__` (`STORE_SUBSCR`). That store stays code-free only while three conditions hold
+(`core._compiler_owned_annotations`): the body never binds or deletes `__annotations__`; it loads
+it only for annotation stores with a constant string key; and no annotation scope of the body
+names it, nor does any scope of the body (an annotation scope, a function, a nested class body or
+the body itself) read `__classdict__`, which holds the class namespace, other than as the
+compiler does: to build a closure, to store `__classdictcell__`, to set the cell up, and to look
+up one name other than `__classdict__` and `__annotations__` for an annotation scope. Any other
+use, such as `__annotations__[key] = 0`, `type B = __annotations__`, `type B = __classdict__` or a
+method that returns `__classdict__`, makes every annotation store a point, since a key put into
+`__annotations__` that way can compare by user code. A one-key dict display such as `{"k": 1}`
+compiles to `BUILD_MAP`, which hashes its keys, and stays a point, as does every instruction Pivot
+does not know to be code-free.
 
 A class statement can also end by an exception it does not handle, and the stage can then force
 a lazy alias that escaped, such as one the body appended to a list, against the namespace as the
@@ -244,7 +248,11 @@ builtin held at pickling, the read uses the sent module value, never the builtin
 
 Some events add no point and select no name: builtins added or removed at run time, a closure
 read of an unbound enclosing variable, finalizers and weakref callbacks, garbage collection,
-other threads, signal handlers, trace/profile/monitoring hooks and a replaced `__build_class__`.
+other threads, signal handlers, trace/profile/monitoring hooks, namespace changes that other code
+makes through `__classdict__`, as through `locals()` or `exec`, and code that replaces the
+interpreter's class-building machinery at run time: a replaced `__build_class__`, or a replaced
+`typing` object that `INTRINSIC_SUBSCRIPT_GENERIC` or another type-parameter intrinsic calls
+(such as `typing._GenericAlias`).
 The function still carries one set of sent globals, the union of the names every other read and
 point selected. A lazy alias such an event forces looks a name up as Python does: in the class
 namespace, then in those sent globals, then in the worker's builtins. It finds a module value

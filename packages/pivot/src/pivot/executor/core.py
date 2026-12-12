@@ -697,7 +697,7 @@ def _class_scope_quiet(
     (``plain``). ``LIST_EXTEND`` runs none only on the constant tuple with which the compiler
     builds a list display: it iterates any other operand, whose iterator can be user code. The
     ``STORE_SUBSCR`` that stores an annotated attribute into the class body's own
-    ``__annotations__`` runs none only while the compiler alone touches that dict
+    ``__annotations__`` runs none only while no other code reaches that dict
     (``compiler_annotations``, ``_compiler_owned_annotations``): its constant string key then
     meets only the compiler's string keys, whose comparison runs no user code."""
     instruction = instructions[index]
@@ -735,12 +735,15 @@ def _class_scope_quiet(
 def _compiler_owned_annotations(
     code: _stdlib_types.CodeType, instructions: Sequence[dis.Instruction]
 ) -> bool:
-    """Whether the compiler alone touches the ``__annotations__`` dict that ``SETUP_ANNOTATIONS``
-    makes for class body ``code``, whose ``instructions`` these are: the body never binds or
-    deletes that name, loads it only as ``LOAD_NAME`` followed by a constant string key and
-    ``STORE_SUBSCR``, an annotated attribute's store, and no annotation scope of the body names it.
-    Any other load can put a key there whose comparison runs user code when a later annotation
-    store meets it, and that code can force a lazy scope."""
+    """Whether only the compiler's annotated-attribute stores reach the ``__annotations__`` dict
+    that ``SETUP_ANNOTATIONS`` makes for class body ``code``, whose ``instructions`` these are.
+    Three conditions make it so: the body never binds or deletes that name; it loads it only as
+    ``LOAD_NAME`` followed by a constant string key and ``STORE_SUBSCR``, an annotated attribute's
+    store; and no annotation scope of the body names it, nor does any scope of the body read
+    ``__classdict__`` other than as the compiler does (``_compiler_owned_classdict``). Any other
+    route to the dict, the class namespace that ``__classdict__`` holds included, can put a key
+    there whose comparison runs user code when a later annotation store meets it, and that code
+    can force a lazy scope."""
     if not any(instruction.opname == "SETUP_ANNOTATIONS" for instruction in instructions):
         return False
     for index, instruction in enumerate(instructions):
@@ -766,6 +769,60 @@ def _compiler_owned_annotations(
         scopes.extend(
             child for child in scope.co_consts if isinstance(child, _stdlib_types.CodeType)
         )
+    return _compiler_owned_classdict(code, instructions)
+
+
+def _compiler_owned_classdict(
+    code: _stdlib_types.CodeType, instructions: Sequence[dis.Instruction]
+) -> bool:
+    """Whether class body ``code``, whose ``instructions`` these are, and every scope under it at
+    any depth (annotation scopes, functions, nested class bodies) use ``__classdict__`` only as the
+    compiler does. ``LOAD_FAST`` or ``LOAD_CLOSURE`` of its cell builds a closure or stores
+    ``__classdictcell__``; ``MAKE_CELL``, and ``LOAD_LOCALS`` then ``STORE_DEREF``, set a class
+    body's cell up; ``LOAD_DEREF`` immediately followed by ``LOAD_FROM_DICT_OR_GLOBALS`` or
+    ``LOAD_FROM_DICT_OR_DEREF`` is an annotation scope's lookup of one name in the class namespace,
+    which hands no code the namespace unless that name is ``__classdict__`` or
+    ``__annotations__``. Any other use, such as an alias ``type B = __classdict__``, a method that
+    returns it or a nested class body that names it, hands user code the class namespace."""
+    if not _compiler_classdict_scope(instructions):
+        return False
+    scopes = [child for child in code.co_consts if isinstance(child, _stdlib_types.CodeType)]
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(
+            child for child in scope.co_consts if isinstance(child, _stdlib_types.CodeType)
+        )
+        # An instruction that names ``__classdict__`` takes the name from one of these tuples.
+        named = (*scope.co_names, *scope.co_varnames, *scope.co_cellvars, *scope.co_freevars)
+        if "__classdict__" in named and not _compiler_classdict_scope(
+            list(dis.get_instructions(scope))
+        ):
+            return False
+    return True
+
+
+def _compiler_classdict_scope(instructions: Sequence[dis.Instruction]) -> bool:
+    """Whether each of one scope's ``instructions`` that names ``__classdict__`` is a use of the
+    compiler's (``_compiler_owned_classdict``)."""
+    steps = [each for each in instructions if each.opname != "EXTENDED_ARG"]
+    for index, step in enumerate(steps):
+        argval = cast("object", step.argval)
+        # A superinstruction such as ``LOAD_FAST_LOAD_FAST`` names a tuple of locals.
+        names = cast("tuple[object, ...]", argval) if isinstance(argval, tuple) else (argval,)
+        if step.opcode in dis.hasconst or "__classdict__" not in names:
+            continue
+        if step.opname in ("LOAD_FAST", "LOAD_CLOSURE", "MAKE_CELL"):
+            continue
+        if step.opname == "STORE_DEREF" and index and steps[index - 1].opname == "LOAD_LOCALS":
+            continue
+        lookup = steps[index + 1] if index + 1 < len(steps) else None
+        if (
+            step.opname != "LOAD_DEREF"
+            or lookup is None
+            or lookup.opname not in ("LOAD_FROM_DICT_OR_GLOBALS", "LOAD_FROM_DICT_OR_DEREF")
+            or lookup.argval in ("__classdict__", "__annotations__")
+        ):
+            return False
     return True
 
 
@@ -813,8 +870,8 @@ def _class_body_global_reads(
     """Keep each class read, falling back to the module where the body has not definitely bound
     it, and judge annotation reads where their code may run. The body's own bindings are the
     proof also where a namespace that is not ``plain`` runs code: what that code does to the
-    namespace is not followed. Whether the compiler alone touches the body's ``__annotations__``
-    is a fact of the whole body, found once."""
+    namespace is not followed. Whether only the compiler's annotation stores reach the body's
+    ``__annotations__`` is a fact of the whole body, found once."""
     flow = _class_body_states(code)
     instructions, successors, incoming = flow
     compiler_annotations = plain and _compiler_owned_annotations(code, instructions)
