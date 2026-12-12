@@ -202,9 +202,12 @@ def _report(result: subprocess.CompletedProcess[str]) -> list[str]:
     return [line.lstrip() for line in result.stdout.splitlines()]
 
 
-def _stage_warnings(result: subprocess.CompletedProcess[str]) -> list[str]:
-    """Each distinct ``WARNING:`` line of ``_report``, however often a stage's log repeats it."""
-    return list(dict.fromkeys(line for line in _report(result) if line.startswith("WARNING: ")))
+def _settle_warnings(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each distinct line `pivot repro` printed on stderr, however often a decision repeats it.
+    The coordinator decides and restores each stage (``executor.settle``), so a warning of a
+    stage's decision or restore is printed there, beside the run's own lines, and not in the
+    stage's report."""
+    return list(dict.fromkeys(result.stderr.splitlines()))
 
 
 def _remedy(messages: list[str], refusal: str) -> str:
@@ -384,12 +387,13 @@ _REMEDY_WORDS = (
 )
 
 
-def _stage_warnings_and_denials(result: subprocess.CompletedProcess[str]) -> list[str]:
-    """``_stage_warnings``, then each ``Permission denied:`` line of ``_report``: the error of a
-    stage an ``OSError`` ended, as the CLI describes one (``<strerror>: <path>``)."""
+def _unreadable_warnings_and_denials(result: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each ``_settle_warnings`` line that names an entry that cannot be read, then each
+    ``Permission denied:`` line of ``_report``: the error of a stage an ``OSError`` ended, as the
+    CLI describes one (``<strerror>: <path>``)."""
     denied = f"{os.strerror(errno.EACCES)}: "
     return [
-        *_stage_warnings(result),
+        *(line for line in _settle_warnings(result) if ": cannot be read (" in line),
         *(line for line in _report(result) if line.startswith(denied)),
     ]
 
@@ -420,8 +424,8 @@ def _stage_warnings_and_denials(result: subprocess.CompletedProcess[str]) -> lis
         # object it cannot read (`listing.store_object` reads the object already there).
         pytest.param(
             _unreadable_stage_for_repro,
-            _stage_warnings_and_denials,
-            (f"WARNING: {_UNREADABLE}", "{denied}: {object}"),
+            _unreadable_warnings_and_denials,
+            (_UNREADABLE, "{denied}: {object}"),
             id="repro",
         ),
         pytest.param(
@@ -942,7 +946,8 @@ class _Refused(NamedTuple):
     args: tuple[str, ...]
     returncode: int
     read: Callable[[subprocess.CompletedProcess[str]], list[str]]
-    """The diagnostics that hold the refusal: a stage's warnings, or `pivot checkout`'s."""
+    """The diagnostics that hold the refusal: the warnings of a stage's settle, or `pivot
+    checkout`'s."""
     refusal: str
     """The start of the one diagnostic ``read`` gives that bears the remedy, up to the remedy."""
     remedy: Callable[[str], bool]
@@ -982,8 +987,8 @@ _HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. "
                 setup=_row_over_a_forged_object,
                 args=("repro",),
                 returncode=1,
-                read=_stage_warnings,
-                refusal=f"WARNING: {_HASH_BY_ROW}",
+                read=_settle_warnings,
+                refusal=_HASH_BY_ROW,
                 remedy=_removes_the_cache_copy,
                 end_state=_assert_forged_copy_kept,
                 failures=(_STORE_REFUSAL,),
@@ -995,9 +1000,9 @@ _HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. "
                 setup=_row_that_overcounts,
                 args=("repro",),
                 returncode=0,
-                read=_stage_warnings,
+                read=_settle_warnings,
                 refusal=(
-                    "WARNING: cache object {record}: lists 1 files of 5 bytes, but "
+                    "cache object {record}: lists 1 files of 5 bytes, but "
                     + f"{_RUN_CACHE_ROW_RECORDS} 2 files of 5 bytes. "
                 ),
                 remedy=_restores_the_record,
@@ -1010,9 +1015,9 @@ _HASH_BY_LOCK = f"{_HASH_REFUSAL} {_LOCK_OR_PVT_RECORDS}. "
                 setup=_row_of_another_size,
                 args=("repro",),
                 returncode=0,
-                read=_stage_warnings,
+                read=_settle_warnings,
                 refusal=(
-                    "WARNING: cache object {record}: lists 1 files of 5 bytes, but "
+                    "cache object {record}: lists 1 files of 5 bytes, but "
                     + f"{_RUN_CACHE_ROW_RECORDS} 1 files of 6 bytes. "
                 ),
                 remedy=_restores_the_record,
@@ -1045,8 +1050,8 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_lock_over_a_forged_object,
                 args=("repro",),
                 returncode=1,
-                read=_stage_warnings,
-                refusal=f"WARNING: {_HASH_BY_LOCK}",
+                read=_settle_warnings,
+                refusal=_HASH_BY_LOCK,
                 remedy=_removes_the_cache_copy,
                 end_state=_assert_forged_copy_kept,
                 failures=(_STORE_REFUSAL,),
@@ -1058,9 +1063,9 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_lock_that_overcounts,
                 args=("repro",),
                 returncode=0,
-                read=_stage_warnings,
+                read=_settle_warnings,
                 refusal=(
-                    f"WARNING: {{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
+                    f"{{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
                     + f"{_LOCK_OR_PVT_RECORDS} 2 files of 5 bytes. "
                 ),
                 remedy=_restores_the_record,
@@ -1073,9 +1078,9 @@ def test_a_run_cache_restore_names_the_run_cache_row(
                 setup=_lock_of_another_size,
                 args=("repro",),
                 returncode=0,
-                read=_stage_warnings,
+                read=_settle_warnings,
                 refusal=(
-                    f"WARNING: {{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
+                    f"{{root}}/{_STAGE_LISTING}: lists 1 files of 5 bytes, but "
                     + f"{_LOCK_OR_PVT_RECORDS} 1 files of 6 bytes. "
                 ),
                 remedy=_restores_the_record,
@@ -1162,20 +1167,20 @@ def test_gc_keeps_its_own_words_for_a_run_cache_row(
 
 def test_a_run_cache_commit_names_the_run_cache_row(tmp_path: pathlib.Path) -> None:
     """A stage whose output is on disk and matches its run-cache row restores nothing and reads
-    no listing; the lock it then commits from the row reads the cache copy of the row's listing
-    first (``StageLock.write``), and the stage's failure names the run-cache row as the record
-    that copy was checked against. No lock is written."""
+    no listing; the lock its settle then commits from the row reads the cache copy of the row's
+    listing first (``StageLock.write``), and the stage's failure, the one line stderr holds for
+    the refusal, names the run-cache row as the record that copy was checked against. No lock is
+    written."""
     project = _without_the_lock(_pipeline_project(tmp_path))
     _cache_copy_of_other_hash(project)
 
     result = _pivot(project, "repro")
 
     names = _names(project)
+    refusal = f"{_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}".format(**names)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert not _stage_warnings(result), result.stdout
-    assert f"{_HASH_REFUSAL} {_RUN_CACHE_ROW_RECORDS}".format(**names) in _report(result), (
-        result.stdout
-    )
+    named = [line for line in _settle_warnings(result) if str(names["object"]) in line]
+    assert named == [f"Stage p/make failed: {refusal}"], result.stderr
     assert not (project.root / _STAGE_LOCK).exists(), "a lock was written from the refused row"
 
 
