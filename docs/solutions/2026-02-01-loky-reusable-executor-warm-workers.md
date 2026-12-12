@@ -183,11 +183,12 @@ discovery's checked loader):
 - `WorkerTerminated` is raised into a stage once; later stop signals do not interrupt its
   cleanup. If Python discards that exact `WorkerTerminated` instance at a weakref callback or
   `__del__` finalizer boundary, Pivot's `sys.unraisablehook` confirms the discarded instance and
-  arms a one-shot continuation (`sys.monitoring`, falling back to `sys.settrace`) to redeliver the
-  stop signal on the caller's next instruction, without silencing other unraisable reports or
-  extending the 10 s grace. A stage that replaces `sys.unraisablehook` itself bypasses this
-  recovery and falls back to the 10 s grace. A stage that catches `WorkerTerminated` and returns
-  has its result discarded before any output is written.
+  arms a one-shot `sys.monitoring` continuation under a free tool ID that redelivers the stop
+  signal on the caller's next instruction or, when the caller unwinds before running another
+  instruction, on that unwind, without silencing other unraisable reports or extending the 10 s
+  grace. A stage that replaces `sys.unraisablehook` itself, or occupies all six `sys.monitoring`
+  tool IDs, bypasses this recovery and falls back to the 10 s grace. A stage that catches
+  `WorkerTerminated` and returns has its result discarded before any output is written.
 - Every exit first SIGKILLs the processes still descended from the worker (psutil). A process
   that detached from that tree is not reached.
 

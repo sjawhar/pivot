@@ -244,6 +244,59 @@ _OBSERVED_CALLBACK_PIPELINE = _CALLBACK_PIPELINE.replace(
     '        sys.modules["sitecustomize"]._helper_finish_observing()\n        time.sleep(1)\n',
 )
 
+# The stage's helper, which handles no exception itself, calls int() on an object whose __del__
+# the gate holds. int() fails with TypeError and drops its argument, which runs the finalizer, and
+# the helper then unwinds without running another instruction: a stop Python discards in that
+# finalizer is recovered only on the helper's unwind. The stage records the sys.monitoring tool
+# ids in use before its loop and in its cleanup.
+_UNWINDING_CALLBACK_PIPELINE = """\
+import json
+import pathlib
+import subprocess
+import sys
+import time
+
+from pivot.compose import Pipeline, stage
+
+
+class _UnwindingFinalizer:
+    def __del__(self) -> None:
+        sys.modules["sitecustomize"]._helper_hold_unwinding_callback()
+
+
+def _helper_fail_conversion() -> None:
+    int(_UnwindingFinalizer())
+
+
+def _helper_record_monitoring_tools(name: str) -> None:
+    tools = [sys.monitoring.get_tool(tool) for tool in range(6)]
+    pathlib.Path({gate!r}, name).write_text(json.dumps(tools))
+
+
+@stage
+def unwind() -> str:
+    child = subprocess.Popen(["sleep", "600"])
+    pathlib.Path({child_pid!r}).write_text(str(child.pid))
+    _helper_record_monitoring_tools("tools-before.json")
+    try:
+        pathlib.Path({gate!r}, "started").write_text("started")
+        while True:
+            try:
+                _helper_fail_conversion()
+            except TypeError:
+                pass
+    except KeyboardInterrupt:
+        pathlib.Path({gate!r}, "cleanup-started").write_text("cleanup started")
+        _helper_record_monitoring_tools("tools-in-cleanup.json")
+        time.sleep(1)
+        pathlib.Path({gate!r}, "cleanup-complete").write_text("cleanup complete")
+        raise
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    unwind()
+"""
+
 # Two independent stages occupy separate workers before fast returns and leaves its worker idle.
 _IDLE_WORKER_PIPELINE = """\
 import pathlib
@@ -656,6 +709,11 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
     handlers = _NestedHandlerList()
     handlers.data = logging._handlerList
     logging._handlerList = handlers
+"""
+
+# The finalizer of _UNWINDING_CALLBACK_PIPELINE reaches the gate through this worker-only name.
+_UNWINDING_CALLBACK_HOOK = """\
+    _helper_hold_unwinding_callback = _helper_hold_callback
 """
 
 
@@ -1331,6 +1389,88 @@ def test_plain_watch_nested_callback_recovery_preserves_monitoring_and_opcode_tr
         assert not _helper_is_live(child), f"the stage's child {child} outlived {described}"
         assert not (project / "data" / "test" / "churn.txt").exists()
         assert not list((project / ".pivot").rglob("churn.lock"))
+    finally:
+        _helper_kill_session(proc)
+
+
+@pytest.mark.parametrize(
+    "stops",
+    [
+        pytest.param([(False, signal.SIGTERM, 0.0)], id="sigterm"),
+        pytest.param([(True, signal.SIGINT, 0.0)], id="group-sigint"),
+    ],
+)
+def test_plain_watch_stop_during_unwinding_callback_preserves_running_stage_cleanup(
+    tmp_path: pathlib.Path,
+    private_tmp: pathlib.Path,
+    stops: list[tuple[bool, int, float]],
+) -> None:
+    """A stop discarded in a finalizer whose caller then unwinds before running another
+    instruction still reaches the stage's KeyboardInterrupt cleanup, leaves no sys.monitoring
+    tool id taken, commits nothing and stops watch cleanly."""
+    project = tmp_path / "project"
+    child_pid = tmp_path / "child.pid"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    _helper_create_project(
+        project, _UNWINDING_CALLBACK_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+    )
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    callback_kind = "_UnwindingFinalizer.__del__"
+    (startup / "sitecustomize.py").write_text(
+        _CALLBACK_STOP_GATE.format(
+            gate=str(gate), callback_kind=callback_kind, callback_hook=_UNWINDING_CALLBACK_HOOK
+        )
+    )
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    described = f"{_helper_describe(stops)} while test/unwind ran {callback_kind}"
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    try:
+        _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
+        assert (gate / "callback-held").read_text() == callback_kind, (
+            f"the gate did not hold {callback_kind}; this test proves nothing\n"
+            + _helper_logs(tmp_path)
+        )
+        child = int(child_pid.read_text())
+        signalled = time.monotonic()
+        _helper_send_stops(proc, stops)
+        exit_code = _helper_wait_for_exit(proc, 30, described, tmp_path)
+        took = time.monotonic() - signalled
+        assert (gate / "stop-delivered").exists(), (
+            f"no real stop reached the held {callback_kind}\n{_helper_logs(tmp_path)}"
+        )
+        assert (gate / "callback-complete").exists(), (
+            f"{callback_kind} did not finish after the stop\n{_helper_logs(tmp_path)}"
+        )
+        assert (gate / "cleanup-started").exists(), (
+            f"the stage's KeyboardInterrupt cleanup did not start after {described}\n"
+            + _helper_logs(tmp_path)
+        )
+        assert (gate / "cleanup-complete").exists(), (
+            f"the stage's KeyboardInterrupt cleanup did not finish after {described}\n"
+            + _helper_logs(tmp_path)
+        )
+        before = json.loads((gate / "tools-before.json").read_text())
+        in_cleanup = json.loads((gate / "tools-in-cleanup.json").read_text())
+        assert in_cleanup == before, (
+            f"recovery left a sys.monitoring tool id taken after {described}: "
+            + f"{in_cleanup} in cleanup, {before} before the stop"
+        )
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, described, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+        assert took <= 20, (
+            f"pivot took {took:.1f} s to stop after {described}\n{_helper_logs(tmp_path)}"
+        )
+        assert not _helper_is_live(child), f"the stage's child {child} outlived {described}"
+        assert not (project / "data" / "test" / "unwind.txt").exists(), (
+            f"the interrupted stage's output was committed after {described}"
+        )
+        locks = sorted(str(path) for path in (project / ".pivot").rglob("unwind.lock"))
+        assert not locks, f"the interrupted stage's lock {locks} was committed after {described}"
     finally:
         _helper_kill_session(proc)
 

@@ -704,10 +704,6 @@ class _StopState:
     recovery_code: CodeType | None = None
     recovery_frame: FrameType | None = None
     recovery_signal: int | None = None
-    recovery_using_trace: bool = False
-    recovery_previous_trace: Callable[[FrameType, str, Any], Any] | None = None
-    recovery_previous_frame_trace: Callable[[FrameType, str, Any], Any] | None = None
-    recovery_previous_frame_opcodes: bool = False
 
 
 _stop = _StopState()
@@ -907,40 +903,28 @@ def _raise_stop(signum: int) -> NoReturn:
 
 
 def _disarm_recovery() -> None:
-    """Clear any pending one-shot stop recovery and release its monitoring or trace hook."""
+    """Clear any pending one-shot stop recovery and release its monitoring tool ID."""
     tool_id = _stop.recovery_tool_id
     code = _stop.recovery_code
-    frame = _stop.recovery_frame
-    using_trace = _stop.recovery_using_trace
-    previous_trace = _stop.recovery_previous_trace
-    previous_frame_trace = _stop.recovery_previous_frame_trace
-    previous_frame_opcodes = _stop.recovery_previous_frame_opcodes
 
     _stop.recovery_tool_id = None
     _stop.recovery_code = None
     _stop.recovery_frame = None
     _stop.recovery_signal = None
-    _stop.recovery_using_trace = False
-    _stop.recovery_previous_trace = None
-    _stop.recovery_previous_frame_trace = None
-    _stop.recovery_previous_frame_opcodes = False
 
-    if tool_id is not None:
-        if code is not None:
-            sys.monitoring.set_local_events(tool_id, code, 0)
-        sys.monitoring.register_callback(tool_id, sys.monitoring.events.INSTRUCTION, None)
-        sys.monitoring.free_tool_id(tool_id)
-
-    if using_trace:
-        sys.settrace(previous_trace)
-        if frame is not None:
-            frame.f_trace_opcodes = previous_frame_opcodes
-            frame.f_trace = previous_frame_trace
+    if tool_id is None:
+        return
+    if code is not None:
+        sys.monitoring.set_local_events(tool_id, code, 0)
+    sys.monitoring.set_events(tool_id, 0)
+    sys.monitoring.register_callback(tool_id, sys.monitoring.events.INSTRUCTION, None)
+    sys.monitoring.register_callback(tool_id, sys.monitoring.events.PY_UNWIND, None)
+    sys.monitoring.free_tool_id(tool_id)
 
 
-def _redeliver_on_instruction(_code: CodeType, _offset: int) -> None:
-    """One-shot ``sys.monitoring`` callback: redeliver a discarded stop in ``recovery_frame``."""
-    caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - inspect monitored frame
+def _redeliver_if_recovery_frame(caller: FrameType) -> None:
+    """Redeliver a discarded stop once ``caller``, the frame an event fired in, is
+    ``recovery_frame``; ignore every other frame."""
     if caller is not _stop.recovery_frame:
         return
     signum = _stop.recovery_signal
@@ -953,38 +937,25 @@ def _redeliver_on_instruction(_code: CodeType, _offset: int) -> None:
     _send_main_thread_signal(os.getpid(), signum)
 
 
-def _redeliver_on_trace(
-    frame: FrameType, event: str, arg: Any
-) -> Callable[[FrameType, str, Any], Any] | None:
-    """Fallback trace wrapper when all six ``sys.monitoring`` tool IDs are already occupied."""
-    if frame is _stop.recovery_frame and event in ("opcode", "line", "return"):
-        signum = _stop.recovery_signal
-        previous_frame_trace = _stop.recovery_previous_frame_trace
-        previous_frame_opcodes = _stop.recovery_previous_frame_opcodes
-        _disarm_recovery()
-        next_trace = previous_frame_trace
-        if previous_frame_trace is not None and (event != "opcode" or previous_frame_opcodes):
-            next_trace = previous_frame_trace(frame, event, arg)
-            frame.f_trace = next_trace
-        if _stop.stage_running and signum is not None:
-            if _stop.exit_requested:
-                signum = signal.SIGTERM
-            _stop.interrupted = False
-            _send_main_thread_signal(os.getpid(), signum)
-        return next_trace
-    if frame is _stop.recovery_frame:
-        previous_frame_trace = _stop.recovery_previous_frame_trace
-        if previous_frame_trace is not None:
-            _stop.recovery_previous_frame_trace = previous_frame_trace(frame, event, arg)
-        return _redeliver_on_trace
-    if event == "call":
-        previous_trace = _stop.recovery_previous_trace
-        return previous_trace(frame, event, arg) if previous_trace is not None else None
-    return None
+def _redeliver_on_instruction(_code: CodeType, _offset: int) -> None:
+    """One-shot ``sys.monitoring`` callback: ``recovery_frame`` runs its next instruction."""
+    caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - inspect monitored frame
+    _redeliver_if_recovery_frame(caller)
+
+
+def _redeliver_on_unwind(_code: CodeType, _offset: int, _exception: BaseException) -> None:
+    """One-shot ``sys.monitoring`` callback: a frame unwinds, ``recovery_frame`` among them."""
+    caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage] - inspect unwinding frame
+    _redeliver_if_recovery_frame(caller)
 
 
 def _arm_recovery(caller: FrameType, signum: int) -> None:
-    """Arm one-shot stop redelivery on the next instruction of ``caller``."""
+    """Arm one-shot stop redelivery on the next instruction of ``caller``, or on its unwind
+    when the exception a C call raises leaves it before another instruction runs there (a
+    finalizer that runs while ``int(obj)`` fails). A process whose six ``sys.monitoring`` tool
+    IDs are all in use gets no recovery: the stop's grace still bounds the worker, and an active
+    ``sys.settrace`` user is left as it is."""
+    _disarm_recovery()
     for tool_id in _RECOVERY_TOOL_IDS:
         if sys.monitoring.get_tool(tool_id) is not None:
             continue
@@ -999,19 +970,13 @@ def _arm_recovery(caller: FrameType, signum: int) -> None:
         sys.monitoring.register_callback(
             tool_id, sys.monitoring.events.INSTRUCTION, _redeliver_on_instruction
         )
+        sys.monitoring.register_callback(
+            tool_id, sys.monitoring.events.PY_UNWIND, _redeliver_on_unwind
+        )
         sys.monitoring.set_local_events(tool_id, caller.f_code, sys.monitoring.events.INSTRUCTION)
+        # PY_UNWIND is a global event in CPython 3.13: set_local_events refuses it.
+        sys.monitoring.set_events(tool_id, sys.monitoring.events.PY_UNWIND)
         return
-
-    # All six monitoring tool IDs are occupied: fall back to a chaining trace wrapper.
-    _stop.recovery_frame = caller
-    _stop.recovery_signal = signum
-    _stop.recovery_using_trace = True
-    _stop.recovery_previous_trace = sys.gettrace()
-    _stop.recovery_previous_frame_trace = caller.f_trace
-    _stop.recovery_previous_frame_opcodes = caller.f_trace_opcodes
-    sys.settrace(_redeliver_on_trace)
-    caller.f_trace = _redeliver_on_trace
-    caller.f_trace_opcodes = True
 
 
 def _recover_discarded_stop(unraisable: sys.UnraisableHookArgs) -> None:
