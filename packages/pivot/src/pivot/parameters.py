@@ -22,7 +22,7 @@ import pydantic.fields
 import pydantic.json_schema
 import yaml
 
-from pivot import display, exceptions, project, registry, yaml_config
+from pivot import display, exceptions, gc_guard, project, registry, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
 
@@ -467,18 +467,19 @@ def _merge_overrides(
     for key in _override_keys(stage_name):
         if key not in overrides:
             continue
-        raw = copy.deepcopy(overrides[key])
-        try:
-            structure = _structure_of(params_cls, data, raw)
-        except pydantic.ValidationError as exc:
-            failed = {error["loc"][0] for error in exc.errors() if error["loc"]}
-            kept = {name: value for name, value in raw.items() if name not in failed}
-            with contextlib.suppress(pydantic.ValidationError):
-                structure = _structure_of(params_cls, data, kept)
-        twice = list[str]()
-        normalized = _normalize(raw, structure, key, (), unknown, twice)
-        set_twice.extend((key, f"params.yaml key '{key}': {message}") for message in twice)
-        data = _params_merger.merge(data, normalized)
+        with gc_guard.pause_gc():
+            raw = copy.deepcopy(overrides[key])
+            try:
+                structure = _structure_of(params_cls, data, raw)
+            except pydantic.ValidationError as exc:
+                failed = {error["loc"][0] for error in exc.errors() if error["loc"]}
+                kept = {name: value for name, value in raw.items() if name not in failed}
+                with contextlib.suppress(pydantic.ValidationError):
+                    structure = _structure_of(params_cls, data, kept)
+            twice = list[str]()
+            normalized = _normalize(raw, structure, key, (), unknown, twice)
+            set_twice.extend((key, f"params.yaml key '{key}': {message}") for message in twice)
+            data = _params_merger.merge(data, normalized)
     return data
 
 

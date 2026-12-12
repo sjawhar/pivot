@@ -178,7 +178,7 @@ class _HoldWhileTuiRuns(logging.Filter):
 
         An own handle of the handler runs with no lock held, as logging calls it, and is counted
         so that takeover waits for it. Logging's own handle, or Pivot's hook, runs under
-        handler-then-deferral locks, which takeover's first phase also takes, so that no passing
+        handler-then-deferral locks, and takeover takes the deferral lock, so that no passing
         native write or flush runs while takeover marks the TUI started. The handler's own lock
         comes first: Pivot's hook takes it again inside, around emit, and a thread may already
         hold it here, when an emit logs through this handler again, so every path takes it
@@ -229,6 +229,34 @@ type _Wrapped = tuple[
 ]
 
 
+@contextlib.contextmanager
+def _hold_every_deferral_lock(locks: Sequence[threading.RLock]) -> Generator[None]:
+    """Hold every deferral lock at once, never waiting on one while holding another.
+
+    A native handle holds its deferral lock while its emit can log through another handler, so
+    taking the locks one by one in a fixed order can deadlock against it. As C++'s ``std::lock``
+    does, block on one lock and try each other without blocking; on a miss, let every lock go
+    and block first on the one missed. ``held`` owns each lock from the moment it is taken, so an
+    interrupt between locks lets every lock taken go.
+    """
+    with contextlib.ExitStack() as held:
+        first = 0
+        while locks:
+            held.enter_context(locks[first])
+            for index, lock in enumerate(locks):
+                if index == first:
+                    continue
+                # Pivot's own RLocks: a try without blocking is always valid.
+                if not lock.acquire(False):
+                    held.close()
+                    first = index
+                    break
+                held.callback(lock.release)
+            else:
+                break
+        yield
+
+
 class _ConsoleDeferral:
     """Attach console filters, and start the Textual TUI only after every write they passed."""
 
@@ -271,22 +299,18 @@ class _ConsoleDeferral:
     def start_holding(self) -> None:
         """Let Textual take the terminal once every write that passed before it has finished.
 
-        First, under every handler's lock and then every deferral lock, so that no passing
-        native write or flush, which logging's own handle makes under both (handle_with), is
-        running: set "TUI started" and note a cutoff under the count's lock, then let every lock
-        go. Then, holding no lock, wait until no own-handle or collecting call of these handlers
-        that started before the cutoff still runs; a collecting call's final write and flush take
-        no handler lock, so this wait is what covers them. A later call sees "TUI started" in its
-        filter and holds its record, so it cannot keep takeover waiting, and an older call that
-        waits on a newer one cannot deadlock it.
+        First, under every deferral lock (_hold_every_deferral_lock), so that no passing native
+        write or flush, which logging's own handle makes under its deferral lock (handle_with),
+        is running: set "TUI started" and note a cutoff under the count's lock, then let every
+        lock go. Takeover takes no handler lock. Then, holding no lock, wait until no own-handle
+        or collecting call of these handlers that started before the cutoff still runs; a
+        collecting call's final write and flush take no deferral lock, so this wait is what
+        covers them. A later call sees "TUI started" in its filter and holds its record, so it
+        cannot keep takeover waiting, and an older call that waits on a newer one cannot
+        deadlock it.
         """
         handlers = [handler for handler, _, _, _ in self._handlers]
-        with contextlib.ExitStack() as locks:
-            # All handler locks before any hold lock, as every other path takes them.
-            for handler in handlers:
-                locks.enter_context(handler.lock)  # pyright: ignore[reportArgumentType] - as handle_with takes it
-            for _, hold, _, _ in self._handlers:
-                locks.enter_context(hold.filter_lock)
+        with _hold_every_deferral_lock([hold.filter_lock for _, hold, _, _ in self._handlers]):
             cutoff = _own_emit.start_after(self._tui_started.set)
         _own_emit.wait_for_calls_before(handlers, cutoff)
 

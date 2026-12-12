@@ -134,6 +134,78 @@ does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends
 and LF can then make the copy's next `readline()` split differently from the sender's.
 Unbounded `readline()` sequences still match.
 
+### Bound methods
+
+Pivot's bound-method reducer (`core._reduce_bound_method`) uses `getattr(owner, name)` only
+when the worker can reconstruct that binding before the receiver's state loads. Otherwise it
+sends `types.MethodType(func, owner)`, preserving the original function, receiver and aliases
+within the pickle. The same reducer handles coordinator tasks, results and bound methods inside
+code that `core._JobPickler` sends by value to a stage's process pool (unless a joblib queue
+registers its own bound-method reducer). It does not change `ForkingPickler`'s top-level
+bound-method dispatch.
+The shared dictionary check and referenced binding proof require exact-string method names,
+callable type names and namespace keys before comparison.
+
+Every instance receiver must have no dictionary entry under the method's name. Pivot reads the
+real dictionary through a native descriptor, even when a property hides it. A present entry,
+including a false value or the bound method itself, requires `MethodType`: loading by name could
+return that value, or ask for state that the worker has not rebuilt yet. A missing native
+descriptor proves absence only when the native `type.__dictoffset__` is zero. A nonzero offset
+with no applicable native descriptor requires `MethodType`. A native read that raises
+`AttributeError` or returns an object whose actual type is neither `dict` nor a subclass also
+requires `MethodType`: its storage is opaque. Pivot accepts real dictionary subclasses but uses
+native iteration and membership to bypass their hooks. Before this dictionary check makes keyed
+lookups, native iteration checks that every class-namespace and instance-dictionary key is an
+exact `str`, so a colliding key's equality cannot run.
+
+For a referenced receiver class, Pivot proves the binding without calling custom getters.
+The first `__getattribute__` entry in the receiver type's native MRO must be
+`object.__getattribute__` for an instance or `type.__getattribute__` for a class; an explicit
+native-getter alias is valid. Pivot then reads class namespaces in MRO order, verifying
+exact-string keys in each class, metaclass and descriptor namespace before keyed membership.
+For a class receiver, a metaclass data descriptor takes precedence; otherwise the class's first
+entry wins, then the metaclass's first entry if the class has none. Descriptor flags come from
+the descriptor type's native MRO, without reading the descriptor's attributes.
+
+An exact plain Python function, an exact `classmethod`, or a raw Cython function can prove the
+binding, with function identity and the receiver that native lookup would bind. A plain Python
+function in a class's own namespace does not prove a method manually bound to that class, and a
+classmethod does not prove a method bound to an instance. A metaclass-only Python function binds
+its class receiver, while a metaclass-only classmethod binds the metaclass instead.
+
+For a raw Cython entry, its exact type must be named `cython_function_or_method` or
+`fused_cython_function` and hold its own native `__get__` wrapper. A name alone, a borrowed slot or
+a subclass does not prove native binding. Pivot calls that wrapper with the arguments of normal
+lookup: `(owner, type(owner))` for an entry in an instance's class MRO or a class's metaclass MRO,
+and `(None, owner)` for an entry in a class receiver's own MRO. The result must be an exact
+`types.MethodType` with the identical function and receiver. This is the proof's only invocation
+of a candidate binding descriptor; native descriptors also read metadata and storage. Properties,
+custom descriptors, descriptor subclasses, raw bound methods, static methods, missing entries and
+mismatches use `MethodType`. The proof runs no receiver hook and compares no methods for equality.
+
+For a receiver class sent by value, two reconstruction checks apply: the first MRO class
+defining the name must be sent by reference, and `getattr(super(owner_class, owner), name)`
+must give the same method. A class sent by value loads empty and receives its attributes last;
+its own pydantic validator can be needed before that, as can a method of a base whose dictionary
+reaches a subclass. The native instance-dictionary condition also applies to this branch.
+
+Ordinary `pandas.Timestamp.now` and `fromordinal` keep `getattr`: their exact classmethod
+descriptors wrap the same functions. Unchanged inherited versions on a by-value subclass keep it
+too, since `Timestamp`, sent by reference, defines the name and `super` gives the same method.
+Stock Cython instance methods such as `pandas.NaT.floor` and
+`pandas.offsets.BusinessHour().rollforward` also keep `getattr`: their class entries are the
+methods' own functions, and native Cython binding gives the same receiver and function.
+
+Pickle finds these Cython functions only through the class. The accepted boundary is a Cython
+function behind a descriptor other than classmethod, or under a custom getter. If the proof
+fails, Pivot uses `MethodType`; serialization can then raise `exceptions.UnsendableValueError`
+in the coordinator before any worker runs. A raw Cython function manually bound to its own class
+also uses `MethodType` when native lookup leaves it unbound. For
+`types.MethodType(type(pandas.NaT).__dict__["floor"], type(pandas.NaT))`, the coordinator refuses
+the raw function with `UnsendableValueError`; Pivot adds no raw Cython-function serializer.
+This refusal is safer than risking a wrong attribute at load. The metadata reads of
+`core._sent_by_value` can run metaclass code; the binding proof reads no receiver hook.
+
 ### Joblib backends inside a stage
 
 Joblib is optional. Pivot runs a stage under joblib's threading backend by default; a stage can

@@ -81,6 +81,7 @@ import immutables
 # would run inside the worker's import hook, which calls `record_modules`, and recurse.
 from pivot import (
     fingerprint,
+    gc_guard,
     import_origin,
     skip,
     source_compilation,
@@ -1841,12 +1842,14 @@ def _default_matches(value: object, expression: ast.expr) -> bool:
     literal (`_matches_literal`). A literal this process lacks the memory or the stack to evaluate
     here is not trusted, since the fingerprint may still take it as a literal."""
     try:
-        literal = ast.literal_eval(expression)
+        with gc_guard.pause_gc():
+            literal = ast.literal_eval(expression)
     except (ValueError, TypeError, SyntaxError):
         return True
     except (MemoryError, RecursionError):
         return False
-    return _matches_literal(value, literal)
+    with gc_guard.pause_gc():
+        return _matches_literal(value, literal)
 
 
 def _matches_literal(value: object, literal: object) -> bool:
