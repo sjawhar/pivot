@@ -1,10 +1,17 @@
-import pathlib
-import subprocess
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import pytest
 from tests import helpers
 
 from pivot import api, exceptions, fingerprint
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+
+    from _pytest.mark import ParameterSet
 
 _HEADER = "from typing import Annotated\n\nfrom pivot import Pipeline, StageParams, metric, stage\n"
 _WORDS = "alpha beta\ngamma delta epsilon\nzeta\n"
@@ -35,6 +42,11 @@ _PARAMS_CALL = "    count(text, params=CountParams())\n"
 _PARAMS_SIGNATURE = "text: str, params: CountParams"
 
 _SCALE_MODULE = {"ncg_scale.py": "def scale(n: int) -> int:\n    return n * 2\n"}
+
+
+def _helper_forms(row: str, expr: str) -> list[ParameterSet]:
+    """`_FORMS` with `expr` in place of `{expr}`, each with the id `<row>-<form>`."""
+    return [pytest.param(text.replace("{expr}", expr), id=f"{row}-{name}") for name, text in _FORMS]
 
 
 def _helper_pipeline(top: str, count: str, calls: str = "    count(text)\n") -> str:
@@ -102,15 +114,11 @@ def _helper_dependencies(manifest: dict[str, str]) -> set[str]:
 def _helper_status(tmp_path: pathlib.Path, pipeline_text: str) -> subprocess.CompletedProcess[str]:
     """`pivot status` in a git repository that holds `pipeline_text` as its `pipeline.py` and the
     input `words.txt`, after `pivot init`."""
-    home = tmp_path / "home"
-    project = tmp_path / "project"
-    (project / "data" / "raw").mkdir(parents=True)
-    (project / "data" / "raw" / "words.txt").write_text(_WORDS)
-    (project / "pipeline.py").write_text(pipeline_text)
-    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
-    init = helpers.run_pivot(project, home, "init")
-    assert init.returncode == 0, init.stdout + init.stderr
-    return helpers.run_pivot(project, home, "status")
+    root, home = helpers.git_project(tmp_path)
+    (root / "data" / "raw").mkdir(parents=True)
+    (root / "data" / "raw" / "words.txt").write_text(_WORDS)
+    (root / "pipeline.py").write_text(pipeline_text)
+    return helpers.run_pivot(root, home, "status")
 
 
 # An attribute that nested code reads names no global ---------------------------------------------
@@ -151,8 +159,7 @@ def test_status_of_a_stage_whose_nested_code_reads_an_attribute_named_like_a_sta
         tmp_path, _helper_pipeline(_SPLIT_STAGE, _helper_count(body), _BOTH_STAGES)
     )
 
-    message = status.stdout + status.stderr
-    assert status.returncode == 0, message
+    message = helpers.ok(status)
     assert "captures non-scalar variable" not in message, message
     assert "p/count" in status.stdout, message
 
@@ -178,10 +185,7 @@ def test_an_attribute_read_in_the_stages_own_body_adds_no_edge_to_the_global_of_
     assert "self:count" in manifest, manifest
 
 
-_PARAMS_FORMS = [
-    pytest.param(text.replace("{expr}", "min(len(w), params.LIMIT)"), id=f"N8-{name}")
-    for name, text in _FORMS
-]
+_PARAMS_FORMS = _helper_forms("N8", "min(len(w), params.LIMIT)")
 
 
 @pytest.mark.parametrize("body", _PARAMS_FORMS)
@@ -219,6 +223,10 @@ def test_an_attribute_named_like_a_scalar_global_keeps_the_manifest_cache_hit(
     )
     before = _helper_cached(info)
     _helper_edit_global(info, monkeypatch, "LIMIT", 4)
+    hit = fingerprint._try_manifest_cache_hit(_STAGE, info["func"])
+    assert hit is not None, (
+        "the row records no read of the unrelated global, so the lookup must hit"
+    )
 
     after = _helper_cached(info)
 
@@ -229,13 +237,7 @@ def test_an_attribute_named_like_a_scalar_global_keeps_the_manifest_cache_hit(
 # Globals that nested code reads by name ----------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(text.replace("{expr}", "min(len(w), LIMIT)"), id=f"N5-{name}")
-        for name, text in _FORMS
-    ],
-)
+@pytest.mark.parametrize("body", _helper_forms("N5", "min(len(w), LIMIT)"))
 def test_a_scalar_global_nested_code_reads_is_recorded_by_its_value(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: str
 ) -> None:
@@ -255,13 +257,7 @@ def test_a_scalar_global_nested_code_reads_is_recorded_by_its_value(
     assert cached == walked, "the cache row read the old value, so the lookup must miss"
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(text.replace("{expr}", "TABLE.get(w, 0)"), id=f"N6-{name}")
-        for name, text in _FORMS
-    ],
-)
+@pytest.mark.parametrize("body", _helper_forms("N6", "TABLE.get(w, 0)"))
 def test_a_mutable_global_nested_code_reads_is_refused(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: str
 ) -> None:
@@ -324,13 +320,7 @@ def test_a_global_a_nested_class_body_or_annotation_scope_reads_is_recorded(
     assert after.get(_LIMIT_KEY) == "4", after
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(text.replace("{expr}", "len(split(w).splitlines())"), id=f"N9-{name}")
-        for name, text in _FORMS
-    ],
-)
+@pytest.mark.parametrize("body", _helper_forms("N9", "len(split(w).splitlines())"))
 def test_nested_code_that_calls_a_stage_by_name_is_refused_through_it(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: str
 ) -> None:
@@ -350,13 +340,7 @@ def test_nested_code_that_calls_a_stage_by_name_is_refused_through_it(
     assert "Reached through: global 'split' -> global '_active_pipeline'" in message, message
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(text.replace("{expr}", "min(_width(w), LIMIT)"), id=f"N10-{name}")
-        for name, text in _FORMS
-    ],
-)
+@pytest.mark.parametrize("body", _helper_forms("N10", "min(_width(w), LIMIT)"))
 def test_nested_code_reading_no_attribute_records_its_helper_and_constant(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: str
 ) -> None:

@@ -827,9 +827,10 @@ _identity_active: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextV
 # type-hint classes (`_hint_parts`), user-class members (`_user_methods`), mark decisions
 # (`_mark_decision`), class identities (`_class_identity`), the parts of classes with no source
 # (`_sourceless_parts`), the library part of a loaded module (`_held_module`), and the parsed
-# source of a function's code object, a wrapper's code or any other object (`_source_tree`) and
-# a function's definition (`_function_ast`), each in a kind of its own; and by file name for
-# source file digests (`_source_digest`).
+# source of a function's code object, a wrapper's code or any other object (`_source_tree`),
+# a function's definition (`_function_ast`) and its nested code's global reads
+# (`_collect_nested_code_globals`), each in a kind of its own; and by file name for source file
+# digests (`_source_digest`).
 # Set only inside `fingerprint_pass()`; a reload, a mutated cell or an edit is seen by the next
 # pass.
 _pass_memo: contextvars.ContextVar[dict[tuple[str, int | str], Any] | None] = (
@@ -2311,11 +2312,11 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
 _GLOBAL_READ_OPNAMES = frozenset(("LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"))
 
 
-def _collect_nested_code_globals(code: types.CodeType) -> set[str]:
+def _collect_nested_code_globals(code: types.CodeType) -> frozenset[str]:
     """The names that the code nested in `code` reads as globals: in each code object that
     `code`'s constants hold (a nested function or class body, a lambda, a generator expression,
     an annotation scope), and in each one those hold, the names of its instructions that read a
-    global by name (`_GLOBAL_READ_OPNAMES`).
+    global by name (`_GLOBAL_READ_OPNAMES`), memoized per code object within `fingerprint_pass()`.
 
     A name `co_names` holds for any other instruction is no global read: an attribute (`split` in
     `w.split()` names no module-level `split`), a global the code only assigns or deletes, and a
@@ -2326,16 +2327,21 @@ def _collect_nested_code_globals(code: types.CodeType) -> set[str]:
     List, dict and set comprehensions are inlined into the code that holds them (PEP 709), so
     they have no code object of their own: their reads are that code's.
     """
-    nested_globals = set[str]()
-    for const in code.co_consts:
-        if isinstance(const, types.CodeType):
-            nested_globals.update(
-                instruction.argval
-                for instruction in dis.get_instructions(const)
-                if instruction.opname in _GLOBAL_READ_OPNAMES
-            )
-            nested_globals.update(_collect_nested_code_globals(const))
-    return nested_globals
+
+    def collect() -> frozenset[str]:
+        nested_globals = set[str]()
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                if const.co_names:
+                    nested_globals.update(
+                        instruction.argval
+                        for instruction in dis.get_instructions(const)
+                        if instruction.opname in _GLOBAL_READ_OPNAMES
+                    )
+                nested_globals.update(_collect_nested_code_globals(const))
+        return frozenset(nested_globals)
+
+    return _memoized("nested-globals", code, collect)
 
 
 def _nested_globals(
