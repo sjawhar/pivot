@@ -1731,11 +1731,13 @@ def _helper_hold_the_reload_import(
     reached, release = anyio.Event(), anyio.Event()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+    async def _held(
+        eng: engine.Engine, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
         if not reached.is_set():
             reached.set()
             await release.wait()
-        return await reload_registry(eng)
+        return await reload_registry(eng, changed_paths)
 
     monkeypatch.setattr(engine.Engine, "_reload_registry", _held)
     return reached, release
@@ -1750,8 +1752,10 @@ def _helper_hold_the_reload_after_its_import(
     reached, release = anyio.Event(), anyio.Event()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
-        result = await reload_registry(eng)
+    async def _held(
+        eng: engine.Engine, changed_paths: list[str]
+    ) -> dict[str, RegistryStageInfo] | str:
+        result = await reload_registry(eng, changed_paths)
         if not reached.is_set():
             reached.set()
             await release.wait()
@@ -1867,17 +1871,15 @@ async def test_reload_event_of_an_edit_during_a_run_has_an_empty_run_id_after_th
 
 # CI: a watch engine runs stages in worker processes
 @pytest.mark.anyio
-async def test_reload_event_carries_the_id_of_a_run_that_starts_during_its_import(
+async def test_reload_event_has_an_empty_run_id_while_a_run_taken_during_its_import_waits(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Run R of demo/slow ends with a reload deferred to its end, of an edit that removes
     demo/other; the test holds the reload before it imports the edited code. A ``run`` sent
     now gets -32004, but the engine takes run C of demo/twin, which the server passed to it
-    before the reload began (the test puts C in the engine's input stream), and starts it.
-    While C is in progress, the reload's ``pipeline_reloaded`` carries C's id, as C's own
-    events do, and no ``pipeline_reloaded`` with an empty run id comes: its run id does not
-    tell a client that the event is the reload's. The test holds C before its stages until the
-    reload has started its re-run, which restarts the workers and cancels C."""
+    before the reload began (the test puts C in the engine's input stream). C waits: no run
+    starts while the import is held, the reload's ``pipeline_reloaded`` has an empty run id,
+    and C joins the reload's re-run, which runs under the id C's reply named."""
     hold = tmp_path / "hold"
     pipeline = _helper_project(tmp_path, monkeypatch, _helper_held_source(hold))
     pipeline_py = project.get_project_root() / "pipeline.py"
@@ -1902,34 +1904,45 @@ async def test_reload_event_carries_the_id_of_a_run_that_starts_during_its_impor
         with anyio.fail_after(_RUN_TIMEOUT):
             await import_reached.wait()
         refused = await _helper_call(client, "run", {"stages": ["demo/twin"]})
-        # C waits for each reader of the registry once it has started, before its stages
-        async with served.eng.reading_registry():
-            await input_send.send(
-                served.eng.session_request(["demo/twin"], force=False, reason="agent")
-            )
-            run_start = await events.wait_for(
-                _helper_is("engine_state_changed", state="active"), start=started
-            )
+        send, answers = anyio.create_memory_object_stream[engine_types.RunReply](1)
+        try:
+            async with send, answers:
+                request = served.eng.session_request(["demo/twin"], force=False, reason="agent")
+                request["reply"] = send
+                await input_send.send(request)
+                with anyio.fail_after(_RUN_TIMEOUT):
+                    answer = await answers.receive()
+                assert (answer["error"], answer["removed_stages"]) == (None, None), answer
+                assert answer["run_id"] is not None, "C's reply named no run"
+                await anyio.wait_all_tasks_blocked()
+                assert served.eng._run_state is engine._RunState.IDLE, "C started a run"
+                await events.poll()
+                assert [
+                    event
+                    for event in events.events[started + 1 :]
+                    if event["type"] == "engine_state_changed" and event["state"] == "active"
+                ] == [], "a run started during the held import"
+                import_release.set()
+                reload = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
+                replay_start, replay_end = await events.wait_for_run(start=reload)
+        finally:
             import_release.set()
-            reload = await events.wait_for(_helper_is("pipeline_reloaded"), start=started)
-            with anyio.fail_after(_RUN_TIMEOUT):
-                await served.eng.wait_for_fingerprints()
-        replay_start, replay_end = await events.wait_for_run(start=reload)
 
-    run_c = events.events[run_start]["run_id"]
     replay = events.events[replay_start]["run_id"]
     assert refused == _RELOADING_REPLY, f"a run sent during the reload got {refused}"
     changes = _helper_reload_changes(events.events[started : replay_end + 1])
     assert changes == [
-        ("engine_state_changed", "active", run_c, None),
-        ("pipeline_reloaded", None, run_c, None),
+        ("pipeline_reloaded", None, "", None),
         ("engine_state_changed", "active", replay, None),
         ("engine_state_changed", "idle", replay, None),
     ], f"after R's stage started: {changes}"
-    assert replay not in (run_c, ""), f"C ran under {run_c}, the replay after it under {replay}"
-    assert events.events[reload]["stages_removed"] == ["demo/other"], (
-        f"the pipeline_reloaded with C's id is not the reload's: {events.events[reload]}"
-    )
+    assert replay == answer["run_id"], f"C's reply named {answer['run_id']}, the re-run {replay}"
+    assert events.events[reload]["stages_removed"] == ["demo/other"], events.events[reload]
+    assert _helper_completions(events.events[replay_start : replay_end + 1]) == {
+        "demo/slow": types.StageStatus.CACHED,
+        "demo/after": types.StageStatus.RAN,
+        "demo/twin": types.StageStatus.RAN,
+    }
 
 
 # CI: a watch engine runs stages in worker processes
