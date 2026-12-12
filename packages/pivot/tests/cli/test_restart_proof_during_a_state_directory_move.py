@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
@@ -19,6 +20,9 @@ import yaml
 from pivot.storage import lock
 from tests import helpers
 from tests.cli import map_removal_project
+
+if TYPE_CHECKING:
+    import subprocess
 
 _PIPELINE = """\
 from typing import Annotated
@@ -76,17 +80,29 @@ def _as_an_older_pivot_wrote_it(lock_path: pathlib.Path) -> None:
     lock_path.write_text(yaml.safe_dump(document, sort_keys=False))
 
 
+def _helper_refusal_reasons(proc: subprocess.CompletedProcess[str]) -> list[str]:
+    """Each reason the command's refusal gives for `p/grow`, once."""
+    return sorted(
+        {
+            line.removeprefix(_REFUSED)
+            for line in (proc.stdout + proc.stderr).splitlines()
+            if line.startswith(_REFUSED)
+        }
+    )
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
-def test_every_command_refuses_by_the_restart_proof_beside_the_current_lock(
+def test_status_lists_and_repro_refuses_by_the_restart_proof_beside_the_current_lock(
     tmp_path: pathlib.Path,
 ) -> None:
     """After a run that fell back to `.pivot` while `.state` could not be written, `p/grow`'s
     current lock is its `.pivot` one, and `.state/stages` keeps the older lock of the run
     before. When an older pivot rewrote that current lock over this pivot's, with this pivot's
     restart proof still beside it in `.pivot/stages`, and `.state/stages` holds no restart proof
-    of the stage, the proof that counts is the one beside the lock each command reads:
-    `pivot status`, `pivot repro --dry-run` and `pivot repro` refuse `p/grow` with one reason,
-    which names that `.pivot` lock and the proof beside it, and the run fails."""
+    of the stage, the proof that counts is the one beside the lock each command reads.
+    `pivot status` lists `p/grow` refused with that reason. `pivot repro --dry-run` and
+    `pivot repro` refuse it before any stage with one reason, which names that `.pivot` lock
+    and the proof beside it, and both exit 1."""
     root, home = _fallen_back_project(tmp_path)
     _as_an_older_pivot_wrote_it(root / ".pivot" / "stages" / "p" / "grow.lock")
     (root / ".state" / "stages" / "p" / "grow.incremental").unlink()
@@ -97,26 +113,20 @@ def test_every_command_refuses_by_the_restart_proof_beside_the_current_lock(
 
     output = "\n".join(proc.stdout + proc.stderr for proc in (status, dry_run, ran))
     helpers.ok(status)
-    helpers.ok(dry_run)
     reason = lock.restarted_reason(
         lock.StageLock("p/grow", pathlib.Path(".pivot", "stages")),
         [pathlib.Path(".pivot", "stages", "p", "grow.incremental")],
     )
     assert {
         "status": {row["name"]: row["reason"] for row in json.loads(status.stdout)["stages"]},
-        "dry run": json.loads(dry_run.stdout)["stages"]["p/grow"]["reason"],
-        # Each reason the run's refusal gives for `p/grow`, once
-        "run": sorted(
-            {
-                line.removeprefix(_REFUSED)
-                for line in (ran.stdout + ran.stderr).splitlines()
-                if line.startswith(_REFUSED)
-            }
-        ),
+        "dry run": _helper_refusal_reasons(dry_run),
+        "dry run exit": dry_run.returncode,
+        "run": _helper_refusal_reasons(ran),
         "run exit": ran.returncode,
     } == {
         "status": {"p/grow": f"Refused: {reason}"},
-        "dry run": f"Refused: {reason}",
+        "dry run": [reason],
+        "dry run exit": 1,
         "run": [reason],
         "run exit": 1,
     }, output
