@@ -746,6 +746,16 @@ class _Refusal:
     downgradable: bool
 
 
+@typing.final
+class _DeepInputRefusal(exceptions.StageDefinitionError):
+    """A fingerprint walk exceeded Python's or pydantic's nesting limit.
+
+    Propagates past per-pass memos and AST hash caches without storing partial results.
+    Walk processors collect it as a non-downgradable refusal, and manifest-cache replay
+    treats it as a cache miss.
+    """
+
+
 @dataclasses.dataclass(slots=True, eq=False)
 class _Node:
     """One code object of a `_Walk` and what its own edges found. Paths are relative to the node:
@@ -1216,7 +1226,10 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     if db is None:
         return None
 
-    key = _make_manifest_cache_key(stage_name, func)
+    try:
+        key = _make_manifest_cache_key(stage_name, func)
+    except _DeepInputRefusal:
+        return None
     try:
         raw = db.get_raw(key)
     except Exception:
@@ -1224,15 +1237,9 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
     if raw is None:
         return None
 
-    try:
-        data: object = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    typed_data = _manifest_row(raw)
+    if typed_data is None:
         return None
-
-    if not isinstance(data, dict):
-        return None
-    # Cast to dict[str, Any] after isinstance validation - json.loads returns dict[str, Any] for objects
-    typed_data = cast("dict[str, Any]", data)
     manifest_raw: object = typed_data.get("m")
     sources_raw: object = typed_data.get("s")
     reads_raw: object = typed_data.get("r")
@@ -1560,7 +1567,7 @@ def _read_step(owner: Any, step: str) -> Any:
                 return cast("type[Any]", type(owner))
             case _:
                 return _value_part(owner, kind, arg)
-    except _READ_ERRORS:
+    except (*_READ_ERRORS, _DeepInputRefusal):
         return _UNREAD
 
 
@@ -1718,7 +1725,13 @@ def _recorded_reads_hold(func: Callable[..., Any], reads: list[object]) -> bool:
             return False
         names = cast("list[str]", steps)
         owner = _walk_to(tuple(names[:-1]), owners)
-        if owner is _UNREAD or _read_token(owner, names[-1]) != token:
+        if owner is _UNREAD:
+            return False
+        try:
+            current = _read_token(owner, names[-1])
+        except _DeepInputRefusal:
+            return False
+        if current != token:
             return False
     return True
 
@@ -1828,15 +1841,24 @@ def _normalize_changed_paths(
     return normalized
 
 
+def _manifest_row(raw: bytes) -> dict[str, Any] | None:
+    """Decode a stored manifest row; None when it is not a JSON object or is nested too deep."""
+    try:
+        with gc_guard.pause_gc():
+            data: object = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # Cast to dict[str, Any] after isinstance validation - json.loads returns dict[str, Any] for objects
+    return cast("dict[str, Any]", data)
+
+
 def _manifest_references_paths(raw: bytes, changed_paths: set[str]) -> bool:
     """Check if a cached manifest references any changed path."""
-    try:
-        data: object = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    typed_data = _manifest_row(raw)
+    if typed_data is None:
         return False
-    if not isinstance(data, dict):
-        return False
-    typed_data = cast("dict[str, Any]", data)
     sources_raw: object = typed_data.get("s")
     if not isinstance(sources_raw, dict):
         return False
@@ -1945,7 +1967,11 @@ def _walk_stage_manifest(
     walk = _Walk()
     root = walk.node(func, _NodeKind.FUNCTION, _definition_ref(func))
     walk.run()
-    manifest = {f"self:{getattr(func, '__name__', '<lambda>')}": hash_function_ast(func)}
+    manifest = dict[str, str]()
+    try:
+        manifest[f"self:{getattr(func, '__name__', '<lambda>')}"] = hash_function_ast(func)
+    except _DeepInputRefusal as error:
+        _report_refusal(str(error), downgradable=False)
     reads = _project(root, manifest, recording=recording)
     # A mark changes object policy, not the classification of the module that defines it.
     module = _get_module(func)
@@ -2012,9 +2038,12 @@ def _project(
         if recording:
             if has_witness:
                 reads.append(((*path, "source"), _read_token(node.obj, "source")))
-            reads.extend(
-                ((*path, *steps), _read_token(owner, step)) for steps, owner, step in node.reads
-            )
+            for steps, owner, step in node.reads:
+                try:
+                    reads.append(((*path, *steps), _read_token(owner, step)))
+                except _DeepInputRefusal as error:
+                    # A value too deep to name refuses the stage, so these reads are never cached.
+                    _report_refusal(str(error), downgradable=False, path=(*path, *steps))
         for refusal in node.refusals:
             _report_refusal(
                 refusal.message,
@@ -2494,7 +2523,12 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
         if _attribute_hook(value) is not None:
             _record_refusal(_hooked_class_message(value), downgradable=True)
             return
-        prefix, kind, key = "class", _NodeKind.CLASS, _class_key(value, in_value=in_value)
+        try:
+            key = _class_key(value, in_value=in_value)
+        except _DeepInputRefusal as error:
+            _record_refusal(str(error), downgradable=False)
+            return
+        prefix, kind = "class", _NodeKind.CLASS
         module_name = _class_module(value)
     else:
         prefix, kind = "func", _NodeKind.FUNCTION
@@ -2503,9 +2537,13 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     entries = _entries()
     if isinstance(module_name, str):
         _mark_module_covered(module_name, entries)
+    try:
+        digest = hash_function_ast(value)
+    except _DeepInputRefusal as error:
+        _record_refusal(str(error), downgradable=False)
+        return
     child = _add_child(value, kind, key)
     entry = f"{prefix}:{child.key}"
-    digest = hash_function_ast(value)
     entries[entry] = digest
     _record_code_contribution(entry, value, digest)
 
@@ -3707,11 +3745,11 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     # weak AST hash cache retains the entry across loader fingerprint calls.
     methods = cast("Any", loader_type)
     if _on_mro(loader_type, loaders.Writer):
-        entries[f"loader:{key}:save"] = hash_function_ast(_method_function(methods.save))
+        _hash_loader_method(entries, key, "save", methods.save)
 
     # Fingerprint load() if this is a Reader
     if _on_mro(loader_type, loaders.Reader):
-        entries[f"loader:{key}:load"] = hash_function_ast(_method_function(methods.load))
+        _hash_loader_method(entries, key, "load", methods.load)
 
         # Only fingerprint empty() if it's overridden in a Loader subclass
         if _on_mro(loader_type, loaders.Loader):
@@ -3721,9 +3759,7 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                     break
                 if "empty" in _class_namespace(cls):
                     # Found override in a subclass
-                    entries[f"loader:{key}:empty"] = hash_function_ast(
-                        _method_function(methods.empty)
-                    )
+                    _hash_loader_method(entries, key, "empty", methods.empty)
                     break
     for method_name in _LOADER_METHODS:
         entry = f"loader:{key}:{method_name}"
@@ -3731,6 +3767,18 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             method = _method_function(getattr(methods, method_name))
             if is_user_code(method):
                 _record_code_contribution(entry, method, entries[entry])
+
+
+def _hash_loader_method(
+    entries: dict[str, str], key: str, name: str, method: Callable[..., Any]
+) -> None:
+    """Hash a loader's method `name` as `loader:<key>:<name>`, refusing under `lm:NAME` a source
+    too deep to hash."""
+    try:
+        entries[f"loader:{key}:{name}"] = hash_function_ast(_method_function(method))
+    except _DeepInputRefusal as error:
+        with _walking(f"lm:{name}"):
+            _record_refusal(str(error), downgradable=False)
 
 
 def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
@@ -5204,8 +5252,15 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
 
     def collect() -> _HintParts:
         parts = _HintParts(classes=[], modules=[])
-        for hint in _resolved_type_hints(func).values():
-            _collect_hint_classes(hint, parts)
+        try:
+            with gc_guard.pause_gc():
+                for hint in _resolved_type_hints(func).values():
+                    _collect_hint_classes(hint, parts)
+        except RecursionError:
+            qualname = _get_qualname_for_cache(func)
+            raise _DeepInputRefusal(
+                f"Type hint on '{qualname}' is nested too deep to fingerprint"
+            ) from None
         return parts
 
     return _memoized("hints", func, collect)
@@ -5243,8 +5298,12 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     """Add an edge to each user class in `func`'s type hints (`hc:INDEX`), and record by name the
     module of each library class in them (`_hint_parts`); a pydantic model's schema and field
     defaults are its class node's (`_process_model_schema`)."""
+    try:
+        parts = _hint_parts(func)
+    except _DeepInputRefusal as error:
+        _record_refusal(str(error), downgradable=False)
+        return
     _record_read(func, "hints")
-    parts = _hint_parts(func)
     for index, hint_class in enumerate(parts.classes):
         with _walking(f"hc:{index}"):
             _add_callable(hint_class)
@@ -5298,12 +5357,24 @@ def _process_model_schema(model: type) -> None:
     and each field default, a value root (`sd:NAME`) whose code is walked and whose unreadable
     state refuses the stage (`_admit`). A cache hit reads the schema hash again, field defaults
     included (`schema`)."""
-    _record_read(model, "schema")
     key = _current_node().key
-    for index, field_class in enumerate(_model_field_classes(model)):
+    refused = False
+    try:
+        field_classes = _model_field_classes(model)
+    except _DeepInputRefusal as error:
+        _record_refusal(str(error), downgradable=False)
+        field_classes = list[type]()
+        refused = True
+    try:
+        schema_hash, defaults = _schema_parts(cast("type[_PydanticModelProtocol]", model))
+    except _DeepInputRefusal as error:
+        _record_refusal(str(error), downgradable=False)
+        return
+    if not refused:
+        _record_read(model, "schema")
+    for index, field_class in enumerate(field_classes):
         with _walking(f"fc:{index}"):
             _add_callable(field_class)
-    schema_hash, defaults = _schema_parts(cast("type[_PydanticModelProtocol]", model))
     _entries()[f"schema:{key}"] = schema_hash
     for name, form in defaults:
         binding = f"{key}.{name}"
@@ -5332,8 +5403,20 @@ def _compute_schema_parts(
 ) -> tuple[str, list[tuple[str, "_Form"]]]:
     from pivot import parameters
 
-    schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
-    schema = _strip_schema_metadata(schema_raw)
+    try:
+        with gc_guard.pause_gc():
+            schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
+            schema = _strip_schema_metadata(schema_raw)
+    except RecursionError:
+        raise _DeepInputRefusal(
+            f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
+        ) from None
+    except ValueError as error:
+        if str(error) in parameters.SERIALIZATION_DEPTH_ERRORS:
+            raise _DeepInputRefusal(
+                f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
+            ) from None
+        raise
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     default_hashes = dict[str, str]()
     defaults = list[tuple[str, _Form]]()
@@ -5349,17 +5432,35 @@ def _compute_schema_parts(
         default_hashes[field_name] = xxhash.xxh64(form.text.encode()).hexdigest()
 
     payload = {"schema": schema, "defaults": default_hashes}
-    return (xxhash.xxh64(json.dumps(payload, sort_keys=True).encode()).hexdigest(), defaults)
+    try:
+        with gc_guard.pause_gc():
+            serialized = json.dumps(payload, sort_keys=True)
+    except RecursionError:
+        raise _DeepInputRefusal(
+            f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
+        ) from None
+    return (xxhash.xxh64(serialized.encode()).hexdigest(), defaults)
 
 
 def _model_field_classes(model: Any) -> list[type]:
     """Return each user class in a pydantic model's field annotations, in field order."""
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     found = list[type]()
-    for field_info in model_fields.values():
-        annotation = getattr(field_info, "annotation", None)
-        if annotation is not None:
-            found.extend(_annotation_classes(annotation))
+    try:
+        with gc_guard.pause_gc():
+            for field_info in model_fields.values():
+                annotation = getattr(field_info, "annotation", None)
+                if annotation is not None:
+                    found.extend(_annotation_classes(annotation))
+    except RecursionError:
+        name = (
+            _class_qualname(model)
+            if isinstance(model, type)
+            else getattr(model, "__qualname__", "<unknown>")
+        )
+        raise _DeepInputRefusal(
+            f"Field annotations on '{name}' are nested too deep to fingerprint"
+        ) from None
     return found
 
 
@@ -7721,8 +7822,10 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
                         # LMDB errors shouldn't break fingerprinting
                         pass
 
-        # 3. Compute hash. It never refuses: a class with no source that holds a value no form
-        # reads is refused by its node's `ns:` edges (`_process_sourceless_namespace`).
+        # 3. Compute hash. It refuses only a source too deep for `ast.dump`
+        # (`_DeepInputRefusal`), which escapes before either cache below stores anything; a class
+        # with no source that holds a value no form reads is refused by its node's `ns:` edges
+        # (`_process_sourceless_namespace`).
         result = _compute_function_hash(func)
         current = (
             not _active_evidence_invalid()
@@ -7871,9 +7974,19 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
 
         _t_norm = metrics.start()
         globals_dict = cast("dict[str, Any]", getattr(func, "__globals__", {}))
-        _strip_stage_decorator(tree, globals_dict)
-        tree = _normalize_ast(tree)
-        ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
+        try:
+            with gc_guard.pause_gc():
+                _strip_stage_decorator(tree, globals_dict)
+                tree = _normalize_ast(tree)
+                ast_str = ast.dump(tree, annotate_fields=True, include_attributes=False)
+        except RecursionError:
+            metrics.end("fingerprint.normalize_and_dump", _t_norm)
+            qualname = (
+                _class_qualname(func) if isinstance(func, type) else _get_qualname_for_cache(func)
+            )
+            raise _DeepInputRefusal(
+                f"Source of '{qualname}' is nested too deep to fingerprint"
+            ) from None
         metrics.end("fingerprint.normalize_and_dump", _t_norm)
         return xxhash.xxh64(ast_str.encode()).hexdigest()
     finally:
