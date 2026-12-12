@@ -34,6 +34,8 @@ class _Probe:
     next_call: int
     next_context: int
     gated: bool
+    stop_observed: bool
+    armed_context: int | None
     native_type: type[RustNotify]
 
     def __init__(self, directory: pathlib.Path) -> None:
@@ -44,6 +46,8 @@ class _Probe:
         self.next_call = 0
         self.next_context = 0
         self.gated = False
+        self.stop_observed = False
+        self.armed_context = None
         self.native_type = watchfiles.main.RustNotify  # pyright: ignore[reportPrivateImportUsage] - watchfiles.main re-exports RustNotify from _rust_notify
 
     def record(self, event: str, *, call: int | None = None, context: int | None = None) -> None:
@@ -80,37 +84,40 @@ class _Probe:
 class _NativeStop:
     probe: _Probe
     event: _StopEvent
-    entered: bool
     call: int
     context: int
-    gated: bool
-    stopped: bool
 
     def __init__(self, probe: _Probe, event: _StopEvent, call: int, context: int) -> None:
         self.probe = probe
         self.event = event
-        self.entered = False
         self.call = call
         self.context = context
-        self.gated = False
-        self.stopped = False
 
     def is_set(self) -> bool:
+        gated = False
         with self.probe.lock:
             if not self.probe.gated and (self.probe.directory / "arm").exists():
-                self.entered = True
                 self.probe.gated = True
-                self.gated = True
+                self.probe.armed_context = self.context
+                gated = True
                 # This callback is made by RustNotify.watch, not its Python wrapper.
                 self.probe._record_locked("native_entry", call=self.call, context=self.context)
-        if self.gated:
-            self.gated = False
+        if gated:
             self.probe.wait_for("begin-quit")
         stopped = self.event.is_set()
-        if stopped and self.entered and not self.stopped:
-            self.stopped = True
-            self.probe.record("stop_observed", call=self.call, context=self.context)
-            self.probe.wait_for("final-release")
+        if stopped:
+            hold_final = False
+            with self.probe.lock:
+                if (
+                    self.probe.gated
+                    and not self.probe.stop_observed
+                    and self.probe.armed_context == self.context
+                ):
+                    self.probe.stop_observed = True
+                    hold_final = True
+                    self.probe._record_locked("stop_observed", call=self.call, context=self.context)
+            if hold_final:
+                self.probe.wait_for("final-release")
         return stopped
 
 

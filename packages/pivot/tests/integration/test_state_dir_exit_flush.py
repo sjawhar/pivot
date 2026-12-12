@@ -415,13 +415,22 @@ def _helper_start_native_tui(
 
 
 def _helper_wait_native(
-    run: _NativeTuiRun, event: str, *, call: object = None, deadline: float | None = None
+    run: _NativeTuiRun,
+    event: str,
+    *,
+    call: object = None,
+    context: object = None,
+    deadline: float | None = None,
 ) -> dict[str, object]:
     if deadline is None:
         deadline = time.monotonic() + 30
     while True:
         for record in run.records():
-            if record["event"] == event and (call is None or record["call"] == call):
+            if (
+                record["event"] == event
+                and (call is None or record["call"] == call)
+                and (context is None or record["context"] == context)
+            ):
                 return record
         assert run.proc.poll() is None, (
             f"watch exited before {event} was acknowledged:\n{run.diagnostics()}"
@@ -436,7 +445,7 @@ def _helper_quit_inside_native_watch(run: _NativeTuiRun) -> list[dict[str, objec
     deadline = time.monotonic() + 30
     run.proc.send_signal(signal.SIGINT)
     run.release("begin-quit")
-    _helper_wait_native(run, "stop_observed", call=entered["call"], deadline=deadline)
+    _helper_wait_native(run, "stop_observed", context=entered["context"], deadline=deadline)
     assert run.proc.poll() is None, run.diagnostics()
     assert not any(record["event"] == "final_atexit" for record in run.records()), (
         "the command finalized while its native operation was still held:\n" + run.diagnostics()
@@ -460,26 +469,33 @@ def _helper_assert_native_closed_before_finalization(records: list[dict[str, obj
     final_index = final[0]
     assert records[final_index]["active_calls"] == [], records
     assert records[final_index]["active_contexts"] == [], records
-    entered = [record for record in records if record["event"] == "native_entry"]
+    entered = [
+        (index, record) for index, record in enumerate(records) if record["event"] == "native_entry"
+    ]
     assert len(entered) == 1, records
-    entry = entered[0]
-    entry_index = records.index(entry)
-    stopped = next(
+    entry_index, entry = entered[0]
+    stopped = [
+        (index, record)
+        for index, record in enumerate(records)
+        if record["event"] == "stop_observed" and record["context"] == entry["context"]
+    ]
+    assert len(stopped) == 1, records
+    stopped_index, stop_record = stopped[0]
+    returned = [
         index
         for index, record in enumerate(records)
-        if record["event"] == "stop_observed" and record["call"] == entry["call"]
-    )
-    returned = next(
-        index
-        for index, record in enumerate(records)
-        if record["event"] == "native_return" and record["call"] == entry["call"]
-    )
-    closed = next(
+        if record["event"] == "native_return" and record["call"] == stop_record["call"]
+    ]
+    assert len(returned) == 1, records
+    returned_index = returned[0]
+    closed = [
         index
         for index, record in enumerate(records)
         if record["event"] == "native_context_closed" and record["context"] == entry["context"]
-    )
-    assert entry_index < stopped < returned < closed < final_index, records
+    ]
+    assert len(closed) == 1, records
+    closed_index = closed[0]
+    assert entry_index < stopped_index < returned_index < closed_index < final_index, records
     for record in records[:final_index]:
         if record["event"] == "native_call":
             assert any(
