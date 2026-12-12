@@ -3284,20 +3284,22 @@ def shutdown_executor(executor: loky.ProcessPoolExecutor, *, kill_workers: bool)
     still running then is left, and the queue is cleaned up at exit, as without the wait.
     """
     # loky internals: ``_call_queue`` and ``_executor_manager_thread``, which ``shutdown`` sets to
-    # None, and the queue's feeder thread ``_thread``. Check them in a new loky release before
-    # widening ``loky>=3.5.6,<3.8``.
+    # None, and the queue's feeder thread ``_thread``. ``join_executor_internals`` calls
+    # ``call_queue.join_thread()``, but ``loky.backend.queues.Queue._start_thread`` only registers
+    # ``_jointhread`` when ``created_by_this_process`` is false, so it joins no feeder here.
+    # Check these in a new loky release before widening ``loky>=3.5.6,<3.8``.
     call_queue = executor._call_queue
     manager_thread = executor._executor_manager_thread
     executor.shutdown(wait=False, kill_workers=kill_workers)
     deadline = time.monotonic() + _EXECUTOR_THREADS_JOIN_S
-    if manager_thread is not None:
+    if manager_thread is not None and manager_thread.is_alive():
         manager_thread.join(max(0.0, deadline - time.monotonic()))
         # A manager thread still running may be starting the feeder, which cannot be joined yet.
         if manager_thread.is_alive():
             return
     # Read only now: the manager thread's first put to the queue starts the feeder.
     feeder_thread = None if call_queue is None else call_queue._thread
-    if feeder_thread is not None:
+    if feeder_thread is not None and feeder_thread.is_alive():
         feeder_thread.join(max(0.0, deadline - time.monotonic()))
 
 

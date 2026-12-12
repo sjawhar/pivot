@@ -269,11 +269,14 @@ elif "loky.backend.popen_loky_posix" in sys.orig_argv:
 # between a semaphore's unlink and its write to loky's resource tracker, as a thread the
 # scheduler took off its CPU would. Pivot's exit waits, before multiprocessing's exit function
 # runs the remaining semaphore cleanups, until such a cleanup starts or no feeder thread is left.
+# A marker proves the gate held the feeder while its manager was alive, so changed loky names
+# cannot silently turn this into an ungated SIGTERM test.
 _SEMAPHORE_CLEANUP_GATE = """\
 import sys
 
 if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
     import atexit
+    import pathlib
     import threading
     import time
 
@@ -282,9 +285,15 @@ if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
 
     feed = loky.backend.queues.Queue._feed
     cleanup = loky.backend.synchronize.SemLock._cleanup
+    sem_unlink = loky.backend.synchronize.sem_unlink
     cleanup_started = threading.Event()
 
     def feed_until_the_manager_thread_ends(*args):
+        if threading.current_thread().name == "QueueFeederThread" and any(
+            thread.name == "ExecutorManagerThread" and thread.is_alive()
+            for thread in threading.enumerate()
+        ):
+            pathlib.Path({gate!r}, "feeder-held").write_text("held")
         try:
             return feed(*args)
         finally:
@@ -300,7 +309,7 @@ if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
     def cleanup_held_on_the_feeder_thread(name):
         if threading.current_thread().name == "QueueFeederThread":
             cleanup_started.set()
-            loky.backend.synchronize.sem_unlink(name)
+            sem_unlink(name)
             time.sleep(5)
         cleanup(name)
 
@@ -960,9 +969,11 @@ def test_plain_watch_sigterm_leaves_no_semaphore_cleanup_to_loky_feeder_thread(
     window, so the test is deterministic."""
     project = tmp_path / "project"
     _helper_create_project(project, _PIPELINE)
+    gate = tmp_path / "gate"
+    gate.mkdir()
     startup = tmp_path / "startup"
     startup.mkdir()
-    (startup / "sitecustomize.py").write_text(_SEMAPHORE_CLEANUP_GATE)
+    (startup / "sitecustomize.py").write_text(_SEMAPHORE_CLEANUP_GATE.format(gate=str(gate)))
     search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
     stops = "SIGTERM to the process while loky's call-queue feeder thread outlived its manager"
     proc = _helper_start_watch(
@@ -974,6 +985,11 @@ def test_plain_watch_sigterm_leaves_no_semaphore_cleanup_to_loky_feeder_thread(
         )
         proc.send_signal(signal.SIGTERM)
         exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        assert (gate / "feeder-held").exists(), (
+            "the gate did not hold loky's call-queue feeder thread; this test proves nothing "
+            + "(for example, loky's thread names may have changed)\n"
+            + _helper_logs(tmp_path)
+        )
         _helper_assert_stopped_cleanly(
             proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
         )
