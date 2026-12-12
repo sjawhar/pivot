@@ -328,6 +328,7 @@ def decide(
             params=params,
             dep_hashes=hashes,
             changes=changes,
+            recovery=_waiting_recovery(stage, lock_data, changes, observer),
         )
     assert run_key is not None, "known inputs have a run key"
     if force:
@@ -436,6 +437,31 @@ def decide(
         miss=miss,
         recovery=recovery,
     )
+
+
+def _waiting_recovery(
+    stage: DecisionStage, lock_data: LockData | None, changes: ChangeDecision, observer: Observer
+) -> Recovery | None:
+    """What brings a waiting stage up to date without running it, once each producer it waits
+    on is brought up to date: where its lock matches, a pull of the outputs it lacks
+    (``Recovery.PULL_OUTPUTS``), or nothing more than its producers' recovery
+    (``Recovery.UPSTREAM``) where its outputs are in place; None where it runs on its own. The
+    prediction walk keeps it only when every producer it waits on has a recovery
+    (``status._Walk.decide``)."""
+    if changes["changed"]:
+        return None
+    assert lock_data is not None, "a matching lock exists"
+    try:
+        outputs = observer.outputs(stage, lock_data)
+    except exceptions.UnreadableLinkError:
+        return None
+    if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
+        return Recovery.UPSTREAM
+    if outputs.unavailable and _pull_restores_all(
+        outputs.unavailable, outputs.empty_dirs_unrecorded
+    ):
+        return Recovery.PULL_OUTPUTS
+    return None
 
 
 def _is_rerun_mark(key: str) -> bool:

@@ -433,10 +433,12 @@ class _Walk:
                 explanation = _failed_explanation(stage_name, error)
             self.result.explanations[stage_name] = explanation
         assert "outcome" in explanation, "the walk reuses only stage decisions"
-        if explanation["outcome"] == "waits" and all(
+        # A waiting stage's own recovery (``skip._waiting_recovery``) brings it up to date only
+        # once every producer it waits on is brought up to date without running
+        if explanation["outcome"] == "waits" and not all(
             "recovery" in self.result.explanations[name] for name in waits_on
         ):
-            explanation["recovery"] = Recovery.UPSTREAM
+            explanation.pop("recovery", None)
         if explanation["outcome"] in ("run", "waits", "cannot_run") and not (
             self.pull_current
             and explanation["outcome"] == "run"
