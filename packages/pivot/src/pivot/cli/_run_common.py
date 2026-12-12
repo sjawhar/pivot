@@ -297,17 +297,15 @@ class _ConsoleDeferral:
     def start_holding(self) -> None:
         """Let Textual take the terminal once every write that passed before it has finished.
 
-        First, under every deferral lock: set "TUI started" and note a cutoff under the count's
-        lock, then let every lock go. Takeover takes the deferral locks at once, never waiting on
-        one while it holds another (_hold_every_deferral_lock), because a native handle holds its
-        handler's lock, then its deferral lock, across filter, emit and flush (handle_with), and
-        an emit can log through another handler. Holding every deferral lock, takeover marks the
-        TUI started while no passing native write or flush runs; it takes no handler lock. Then,
-        holding no lock, wait until no own-handle or collecting call of these handlers that
-        started before the cutoff still runs; a collecting call's final write and flush take no
-        deferral lock, so this wait is what covers them. A later call sees "TUI started" in its
-        filter and holds its record, so it cannot keep takeover waiting, and an older call that
-        waits on a newer one cannot deadlock it.
+        First, under every deferral lock (_hold_every_deferral_lock), so that no passing native
+        write or flush, which logging's own handle makes under its deferral lock (handle_with),
+        is running: set "TUI started" and note a cutoff under the count's lock, then let every
+        lock go. Takeover takes no handler lock. Then, holding no lock, wait until no own-handle
+        or collecting call of these handlers that started before the cutoff still runs; a
+        collecting call's final write and flush take no deferral lock, so this wait is what
+        covers them. A later call sees "TUI started" in its filter and holds its record, so it
+        cannot keep takeover waiting, and an older call that waits on a newer one cannot
+        deadlock it.
         """
         handlers = [handler for handler, _, _, _ in self._handlers]
         with _hold_every_deferral_lock([hold.filter_lock for _, hold, _, _ in self._handlers]):
