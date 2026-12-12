@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 class _StopEvent(Protocol):
     def is_set(self) -> bool: ...
+    def wait(self, timeout: float | None = None) -> bool: ...
 
 
 @final
@@ -101,6 +102,9 @@ class _NativeStop:
                 self.probe._record_locked("native_entry", call=self.call, context=self.context)
         if gated:
             self.probe.wait_for("begin-quit")
+            # Keep this native callback active until the real stop request reaches its event.
+            if not self.event.wait(timeout=30):
+                raise TimeoutError("the native probe's stop event was not set within 30 seconds")
         stopped = self.event.is_set()
         if stopped:
             hold_final = False
