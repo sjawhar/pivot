@@ -12,17 +12,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pickled: stage functions, output TypedDicts and loader instances are module-level, and queues
   are manager queues, not `multiprocessing.Queue()` (`docs/contributing/gotchas.md`,
   Multiprocessing).
-- loky's pickler replaces cloudpickle's reducer for bound methods with `getattr(obj, name)`, which
-  fails for a class sent by value: the worker rebuilds it empty and sets its attributes last, so a
-  pydantic model's classmethod validator, held in its own schema, is not there yet. The
-  executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
-  pickle a bound method as cloudpickle does when cloudpickle sends its class by value
-  (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
-  qualified name), unless the first class of its MRO that defines the name is sent by reference
-  and gives this method by that name: while the worker rebuilds a subclass that the dictionary
-  of a base sent by value reaches, the base still lacks the attributes that reach it (next item).
-  Every other bound method keeps loky's form, since a Cython classmethod such as
-  `pd.Timestamp.now` pickles no other way.
+- loky's bound-method reducer uses `getattr(owner, name)`. `core._reduce_bound_method`, the
+  executor's `job_reducers` (which loky also uses for results, and `core._JobPickler` installs),
+  keeps that form only where a native proof shows that the worker gets the same function bound to
+  the same receiver before the receiver's state loads; otherwise it sends
+  `types.MethodType(func, owner)`. The binding proof runs no receiver hook (the metadata reads of
+  `core._sent_by_value` can). A Cython function the proof cannot show, such as one under a custom
+  getter, is refused in the coordinator (`UnsendableValueError`) rather than loaded as a wrong
+  attribute. The rules: the docstrings of `core._reduce_bound_method` and
+  `core._referenced_method_binding`, `docs/architecture/execution.md` ("Bound methods") and
+  `tests/execution/test_bound_method_pickling.py`.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
   cloudpickle's, except for a function, a module and a class sent by value, and for an object
