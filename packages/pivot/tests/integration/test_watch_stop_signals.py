@@ -597,6 +597,7 @@ _FINALIZER_CALLBACK_HOOK = """\
 # Nest a weakref callback inside logging's real weakref callback. Observers already own the
 # stage's instruction events and opcode trace when the stop arrives, and inspect them in cleanup.
 _NESTED_OBSERVED_CALLBACK_HOOK = """\
+    import gc
     import json
     import types
     import weakref
@@ -609,6 +610,8 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
         trace_opcode_before=0,
         trace_opcode_after=0,
         disabled_line=0,
+        trace_opcode_reused=0,
+        reused_recovery_instructions=0,
     )
     observer_frame = None
     observer_tool = None
@@ -617,12 +620,20 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
     previous_frame_trace = None
     previous_frame_opcodes = False
     disabled_line_before = 0
+    reused_opcode_primed = 0
+    reused_frames_freed = False
 
     def _helper_before() -> None:
         return None
 
     def _helper_after() -> None:
         return None
+
+    def _helper_reused(hold: bool = False) -> int:
+        value = 1
+        if hold:
+            _helper_hold_callback()
+        return value + 1
 
     def _helper_disabled_line() -> int:
         value = 1
@@ -642,7 +653,11 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
 
     def _helper_trace(frame: types.FrameType, event: str, _arg: object) -> object:
         code = frame.f_code
-        if event == "call" and code in (_helper_before.__code__, _helper_after.__code__):
+        if event == "call" and code in (
+            _helper_before.__code__,
+            _helper_after.__code__,
+            _helper_reused.__code__,
+        ):
             frame.f_trace_opcodes = True
         elif event == "line":
             if code is _helper_before.__code__:
@@ -654,11 +669,23 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
                 observer_counts["trace_opcode_before"] += 1
             elif code is _helper_after.__code__:
                 observer_counts["trace_opcode_after"] += 1
+            elif code is _helper_reused.__code__:
+                observer_counts["trace_opcode_reused"] += 1
+        elif event == "exception" and code is _helper_reused.__code__:
+            observer_counts["reused_recovery_instructions"] += int(
+                any(
+                    sys.monitoring.get_tool(tool) == "pivot.worker_stop_recovery"
+                    and sys.monitoring.get_local_events(tool, code)
+                    & sys.monitoring.events.INSTRUCTION
+                    for tool in range(6)
+                )
+            )
         return _helper_trace
 
     def _helper_arm_observers() -> None:
         global observer_frame, observer_tool, observer_tools, previous_trace
         global previous_frame_trace, previous_frame_opcodes, disabled_line_before
+        global reused_opcode_primed, reused_frames_freed
         observer_frame = sys._getframe(1)
         while observer_frame.f_code.co_name != "churn":
             observer_frame = observer_frame.f_back
@@ -688,16 +715,35 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
         # Two calls: CPython 3.13 delivers opcode events after f_trace_opcodes is armed on call.
         _helper_before()
         _helper_before()
+        _helper_reused()
+        _helper_reused()
+        reused_opcode_primed = observer_counts["trace_opcode_reused"]
+        reused_frames_freed = not any(
+            isinstance(obj, types.FrameType) and obj.f_code is _helper_reused.__code__
+            for obj in gc.get_objects()
+        )
 
     def _helper_finish_observing() -> None:
         global observer_frame
         _helper_after()
         _helper_after()
         _helper_disabled_line()
+        reused_opcode_before_cleanup = observer_counts["trace_opcode_reused"]
+        _helper_reused()
+        _helper_reused()
         report = dict(
             observer_counts,
             disabled_line_before=disabled_line_before,
             disabled_line_after=observer_counts["disabled_line"],
+            reused_opcode_primed=reused_opcode_primed,
+            reused_frames_freed=reused_frames_freed,
+            reused_opcode_before_cleanup=reused_opcode_before_cleanup,
+            reused_opcode_after_cleanup=observer_counts["trace_opcode_reused"],
+            reused_recovery_events=[
+                sys.monitoring.get_local_events(tool, _helper_reused.__code__)
+                for tool in range(6)
+                if sys.monitoring.get_tool(tool) == "pivot.worker_stop_recovery"
+            ],
             trace_function_preserved=sys.gettrace() is _helper_trace,
             frame_trace_preserved=observer_frame.f_trace is _helper_trace,
             frame_opcodes_preserved=observer_frame.f_trace_opcodes,
@@ -731,7 +777,7 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
         pass
 
     def _helper_inner_callback(ref: object) -> None:
-        _helper_hold_callback()
+        _helper_reused(True)
 
     class _NestedHandlerList(collections.UserList):
         def remove(self, handler_ref: object) -> None:
@@ -783,9 +829,13 @@ _MONITORING_CAPACITY_HOOK = """\
     stage_code: types.CodeType | None = None
     audit_refused = False
     set_events_refused = False
+    partial_registration_attempts = 0
+    partial_removal_attempts = 0
+    partial_callback_inspected = False
     armed_codes = set[tuple[int, types.CodeType]]()
 
     def _helper_record_report(report: "sys.UnraisableHookArgs") -> None:
+        global partial_callback_inspected
         owner = report.object
         with (gate / "reports.jsonl").open("a") as output:
             output.write(json.dumps(dict(
@@ -807,6 +857,17 @@ _MONITORING_CAPACITY_HOOK = """\
                     for slot, code in armed_codes
                 ],
             )) + "\\n")
+        if (
+            {fault_mode!r} in ("audit-partial-removal-denied", "audit-partial-removal-allowed")
+            and not partial_callback_inspected
+        ):
+            partial_callback_inspected = True
+            callback = sys.monitoring.register_callback(4, sys.monitoring.events.INSTRUCTION, None)
+            sys.monitoring.register_callback(4, sys.monitoring.events.INSTRUCTION, callback)
+            (gate / "partial-callback.json").write_text(json.dumps(dict(
+                survived=callback is sys.modules["pivot.executor.worker"]._on_recovery_instruction,
+                absent=callback is None,
+            )))
 
     for slot in {pre_slots!r}:
         sys.monitoring.use_tool_id(slot, "startup-observer-" + str(slot))
@@ -854,6 +915,23 @@ _MONITORING_CAPACITY_HOOK = """\
                 raise PermissionError("unconditional-audit-refusal")
 
         sys.addaudithook(_helper_refuse_all_callbacks)
+    elif {fault_mode!r} in ("audit-partial-removal-denied", "audit-partial-removal-allowed"):
+        def _helper_refuse_partial_callbacks(event: str, args: tuple[object, ...]) -> None:
+            global partial_registration_attempts, partial_removal_attempts
+            if event != "sys.monitoring.register_callback" or partial_callback_inspected:
+                return
+            if args[-1] is None:
+                if partial_registration_attempts < 2:
+                    return
+                partial_removal_attempts += 1
+                if {fault_mode!r} == "audit-partial-removal-denied":
+                    raise PermissionError("partial-callback-removal-refused")
+            elif getattr(args[-1], "__module__", None) == "pivot.executor.worker":
+                partial_registration_attempts += 1
+                if partial_registration_attempts > 1:
+                    raise PermissionError("partial-callback-registration-refused")
+
+        sys.addaudithook(_helper_refuse_partial_callbacks)
     elif {fault_mode!r} == "audit-after-startup":
         def _helper_refuse_late_callbacks(event: str, _args: tuple[object, ...]) -> None:
             if event == "sys.monitoring.register_callback":
@@ -875,6 +953,36 @@ _MONITORING_CAPACITY_HOOK = """\
                 frame = frame.f_back
             if frame is not None:
                 stage_code = frame.f_code
+            if {fault_mode!r} in ("audit-partial-removal-denied", "audit-partial-removal-allowed"):
+                partial_state = dict(
+                    registration_attempts=partial_registration_attempts,
+                    removal_attempts=partial_removal_attempts,
+                    tools_after_failure=[sys.monitoring.get_tool(slot) for slot in range(6)],
+                    events_after_failure=[sys.monitoring.get_events(slot) for slot in range(6)],
+                    local_events_after_failure=[
+                        sys.monitoring.get_local_events(slot, stage_code) for slot in range(6)
+                    ],
+                )
+                try:
+                    sys.monitoring.use_tool_id(4, "outside-observer")
+                except ValueError:
+                    partial_state["outside_claim_succeeded"] = False
+                else:
+                    partial_state["outside_claim_succeeded"] = True
+                sys.modules["pivot.executor.worker"]._reserve_recovery_tool()
+                partial_state.update(
+                    registration_attempts_after_reinitialization=partial_registration_attempts,
+                    tools_after_reinitialization=[
+                        sys.monitoring.get_tool(slot) for slot in range(6)
+                    ],
+                    events_after_reinitialization=[
+                        sys.monitoring.get_events(slot) for slot in range(6)
+                    ],
+                    local_events_after_reinitialization=[
+                        sys.monitoring.get_local_events(slot, stage_code) for slot in range(6)
+                    ],
+                )
+                (gate / "partial-state.json").write_text(json.dumps(partial_state))
             if {fault_mode!r} == "audit-after-startup":
                 sys.addaudithook(_helper_refuse_late_callbacks)
                 try:
@@ -1753,6 +1861,53 @@ def _helper_check_audit_before_startup(
     )
 
 
+def _helper_check_partial_rollback(
+    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+) -> dict[str, Any]:
+    state = json.loads((gate / "partial-state.json").read_text())
+    assert state["registration_attempts"] == 2, state
+    assert state["removal_attempts"] > 0, state
+    assert state["registration_attempts_after_reinitialization"] == 2, (
+        f"reinitialization retried a failed callback reservation: {state}"
+    )
+    assert state["tools_after_reinitialization"] == tools_before, state
+    assert tools_before[:4] == [None] * 4 and tools_before[5] is None, tools_before
+    assert state["events_after_failure"] == [0] * 6, state
+    assert state["local_events_after_failure"] == [0] * 6, state
+    assert state["events_after_reinitialization"] == [0] * 6, state
+    assert state["local_events_after_reinitialization"] == [0] * 6, state
+    assert reports[0]["tools"] == tools_before, reports
+    assert reports[0]["events"] == [0] * 6, reports
+    assert reports[0]["local_events"] == [0] * 6, reports
+    return state
+
+
+def _helper_check_partial_removal_denied(
+    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+) -> None:
+    state = _helper_check_partial_rollback(gate, tools_before, reports)
+    callback = json.loads((gate / "partial-callback.json").read_text())
+    assert callback["survived"], (
+        "rollback did not leave the first registered Pivot callback installed"
+    )
+    assert state["tools_after_failure"][4] == "pivot.worker_stop_recovery", state
+    assert not state["outside_claim_succeeded"], (
+        f"another tool claimed a slot still holding Pivot's callback: {state}"
+    )
+    assert tools_before[4] == "pivot.worker_stop_recovery", tools_before
+
+
+def _helper_check_partial_removal_allowed(
+    gate: pathlib.Path, tools_before: list[str | None], reports: list[dict[str, Any]]
+) -> None:
+    state = _helper_check_partial_rollback(gate, tools_before, reports)
+    callback = json.loads((gate / "partial-callback.json").read_text())
+    assert callback["absent"], "successful rollback left a callback installed"
+    assert state["tools_after_failure"] == [None] * 6, state
+    assert state["outside_claim_succeeded"], f"fully rolled-back slot was not released: {state}"
+    assert tools_before[4] == "outside-observer", tools_before
+
+
 def _helper_check_monitor_normal(before: dict[str, Any], after: dict[str, Any]) -> None:
     assert after["monitor_instructions"] > before["monitor_instructions"], (
         f"monitoring callback stopped firing after recovery: before={before}, after={after}"
@@ -2176,6 +2331,17 @@ def test_plain_watch_nested_callback_recovery_preserves_monitoring_and_opcode_tr
             "trace_opcode_after",
         ):
             assert observed[name] > 0, f"{name} received no events: {observed}"
+        assert observed["reused_opcode_primed"] > 0, observed
+        assert observed["reused_frames_freed"], "warm-up trace frames survived before recovery"
+        assert observed["reused_recovery_instructions"] > 0, (
+            f"Pivot never armed the reused helper's code during actual recovery: {observed}"
+        )
+        assert observed["reused_recovery_events"] == [0], (
+            f"Pivot did not clear the reused helper's recovery events: {observed}"
+        )
+        assert observed["reused_opcode_after_cleanup"] > observed["reused_opcode_before_cleanup"], (
+            f"fresh calls lost opcode callbacks after actual recovery cleared their code: {observed}"
+        )
         assert observed["disabled_line_before"] > 0, (
             f"monitoring LINE callback did not fire before DISABLE: {observed}"
         )
@@ -2469,6 +2635,18 @@ def test_plain_watch_startup_falls_back_to_optimizer_id_when_unreserved_ids_are_
             "audit-before-startup",
             _helper_check_audit_before_startup,
             id="audit-before-startup",
+        ),
+        pytest.param(
+            (),
+            "audit-partial-removal-denied",
+            _helper_check_partial_removal_denied,
+            id="audit-partial-removal-denied",
+        ),
+        pytest.param(
+            (),
+            "audit-partial-removal-allowed",
+            _helper_check_partial_removal_allowed,
+            id="audit-partial-removal-allowed",
         ),
     ],
 )

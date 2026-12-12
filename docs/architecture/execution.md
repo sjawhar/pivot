@@ -1013,14 +1013,20 @@ Python discards that exact `WorkerTerminated` instance inside a weakref callback
 finalizer, or a `sys.monitoring`/`sys.settrace` callback's finalizer, or if a stop arrives while
 Pivot's chained `sys.unraisablehook` is running, Pivot shields the hook chain and arms a bounded
 ancestor continuation that redelivers the stop on the next non-`NOP` instruction or unwind of an
-enclosing stage frame down to `execute_stage`. Clearing local `INSTRUCTION` events restores
-`f_trace_opcodes` on live and retained unwound frames without calling
-`sys.monitoring.restart_events()`, leaving other monitoring tools' `DISABLE`d locations intact (a
-function whose traced frames were already freed before recovery cleared its events can still lose
-later `f_trace_opcodes` callbacks under CPython 3.13). Recovery never extends the 10 s grace, and
-every non-discard unraisable report (as well as any discard report for which continuation cannot
-be armed) is forwarded unchanged to the previous hook. The reserved ID is unavailable to stage
-tools: requesting that ID raises CPython's `ValueError`.
+enclosing stage frame down to `execute_stage`. Each code object whose local `INSTRUCTION` events
+Pivot clears still has an origin, continuation, live or retiring frame available to restoration.
+Pivot restores `f_trace_opcodes` through those frames before releasing them, including when traced
+frames from earlier calls to the same function have already been freed. It does not call
+`sys.monitoring.restart_events()`, leaving other monitoring tools' `DISABLE`d locations intact.
+Recovery never extends the 10 s grace. Every non-discard unraisable report (as well as any discard
+report for which continuation cannot be armed) is forwarded unchanged to the previous hook. The
+reserved ID is unavailable to stage tools: requesting that ID raises CPython's `ValueError`.
+
+Startup registration is attempted only once. If a later callback registration fails, Pivot
+removes the callbacks already installed before releasing the ID. If an audit hook refuses removal
+of an installed callback, Pivot keeps the ID owned with zero local and global event masks, but
+never uses the incomplete registration for recovery. Repeated initialization neither retries the
+registration nor consumes another slot. An ID is released only when no Pivot callback remains.
 
 **Unresolved cleanup failure:** if IDs 3, 4, and 5 are all occupied before worker startup, or an
 audit hook already refuses `sys.monitoring.register_callback` before worker startup, recovery

@@ -191,13 +191,18 @@ discovery's checked loader):
   `sys.monitoring`/`sys.settrace` callback finalizer, or if a stop arrives inside the chained
   `sys.unraisablehook`, Pivot shields the hook chain and arms a bounded ancestor continuation
   that redelivers the stop on the next non-`NOP` instruction or unwind of an enclosing stage frame
-  down to `execute_stage`, without extending the 10 s grace. Clearing local `INSTRUCTION` events
-  restores `f_trace_opcodes` on live and retained unwound frames without calling
-  `sys.monitoring.restart_events()`, preserving other monitoring tools' `DISABLE`d locations (a
-  function whose traced frames were already freed before recovery cleared its events can still
-  lose later `f_trace_opcodes` callbacks under CPython 3.13). Non-discard reports and any discard
-  report whose continuation cannot be armed are forwarded unchanged to the previous hook. A stage
-  tool requesting Pivot's reserved ID gets CPython's `ValueError`.
+  down to `execute_stage`, without extending the 10 s grace. Each code object whose local
+  `INSTRUCTION` events Pivot clears still has an origin, continuation, live or retiring frame
+  available to restoration. Pivot restores `f_trace_opcodes` through those frames before releasing
+  them, even when traced frames from earlier calls have already been freed. It does not call
+  `sys.monitoring.restart_events()`, preserving other monitoring tools' `DISABLE`d locations.
+  Non-discard reports and any discard report whose continuation cannot be armed are forwarded
+  unchanged to the previous hook. A stage tool requesting Pivot's reserved ID gets CPython's
+  `ValueError`.
+  Startup registration is attempted only once. After partial registration fails, Pivot releases
+  the ID only when no Pivot callback remains installed. If an audit hook refuses removal of an
+  installed callback, the ID stays owned with zero local and global event masks and is never used
+  for recovery. Repeated initialization neither retries registration nor consumes another slot.
   **Unresolved cleanup failure:** IDs 3, 4, and 5 already occupied before worker startup, or an
   audit hook already refusing `sys.monitoring.register_callback` before worker startup, prevent
   tool registration. A cooperating stage can miss cleanup in that environment; the 10 s grace

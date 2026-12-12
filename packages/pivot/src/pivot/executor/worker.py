@@ -700,7 +700,8 @@ class _StopState:
     exit_lock: _ExitLock | None = None
     sigterm_ignored: bool = False
     previous_unraisablehook: Callable[[sys.UnraisableHookArgs], Any] | None = None
-    # Lifetime reserved monitoring ID (idle with zero events) and per-stage delivery state.
+    # A failed rollback may retain an owned ID, but only complete registration may arm recovery.
+    recovery_reservation_attempted: bool = False
     recovery_tool_id: int | None = None
     recovery_mode: Literal["idle", "tracking", "continuation"] = "idle"
     recovery_acknowledged: bool = False
@@ -905,8 +906,9 @@ def _reserve_recovery_tool() -> None:
     """Reserve one ``sys.monitoring`` tool ID and register persistent callbacks at startup with
     zero event masks armed while idle, so later ``register_callback`` audit hooks cannot block
     recovery."""
-    if _stop.recovery_tool_id is not None:
+    if _stop.recovery_reservation_attempted:
         return
+    _stop.recovery_reservation_attempted = True
     callbacks = (
         (sys.monitoring.events.INSTRUCTION, _on_recovery_instruction),
         (sys.monitoring.events.PY_RETURN, _on_track_return),
@@ -919,15 +921,21 @@ def _reserve_recovery_tool() -> None:
             sys.monitoring.use_tool_id(tool_id, _RECOVERY_TOOL_NAME)
         except Exception:
             continue
+        registered_events = set[int]()
         try:
             for event, callback in callbacks:
                 sys.monitoring.register_callback(tool_id, event, callback)
+                registered_events.add(event)
         except Exception as error:
             for event, _ in callbacks:
-                with contextlib.suppress(Exception):
+                try:
                     sys.monitoring.register_callback(tool_id, event, None)
-            with contextlib.suppress(Exception):
-                sys.monitoring.free_tool_id(tool_id)
+                except Exception:
+                    continue
+                registered_events.discard(event)
+            if not registered_events:
+                with contextlib.suppress(Exception):
+                    sys.monitoring.free_tool_id(tool_id)
             logger.warning(
                 "Stop-callback recovery unavailable: sys.monitoring callback registration "
                 + "refused at worker startup (%s)",
