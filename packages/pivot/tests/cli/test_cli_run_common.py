@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, final, override
 
 import anyio
+import anyio.to_thread
 import click
 import click.testing
 import networkx as nx
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     import contextlib
     from collections.abc import Callable
 
+    from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from pytest_mock import MockerFixture
 
 import pivot_tui.event_poller
@@ -1648,7 +1650,14 @@ def test_run_tui_with_engine_stops_its_poller_without_a_cancelled_wait(
     state.waits.assert_clean()
 
 
+@final
 class _WatchBarrierApp(_FakeApp):
+    entries: list[threading.Event]
+    error: BaseException | None
+    returning: threading.Event
+    engine_error_posted: threading.Event
+    engine_error: str | None
+
     def __init__(
         self, entries: list[threading.Event], *, error: BaseException | None = None
     ) -> None:
@@ -1657,7 +1666,7 @@ class _WatchBarrierApp(_FakeApp):
         self.error = error
         self.returning = threading.Event()
         self.engine_error_posted = threading.Event()
-        self.engine_error: str | None = None
+        self.engine_error = None
 
     @override
     def run(self) -> None:
@@ -1677,7 +1686,21 @@ class _WatchBarrierApp(_FakeApp):
         return super().post_message(message)
 
 
+@final
 class _WatchEngine:
+    source: watch_source_support.RecordedSource
+    script: watch_source_support.WatchScript
+    send: MemoryObjectSendStream[engine_types.InputEvent]
+    receive: MemoryObjectReceiveStream[engine_types.InputEvent]
+    worker_entered: threading.Event
+    worker_release: threading.Event
+    worker_returned: threading.Event
+    cancellation_seen: threading.Event
+    ended: threading.Event
+    loop: asyncio.AbstractEventLoop | None
+    scope: anyio.CancelScope | None
+    thread: threading.Thread | None
+
     def __init__(self, root: pathlib.Path, script: watch_source_support.WatchScript) -> None:
         self.source = watch_source_support.RecordedSource(watch_paths=[root])
         self.script = script
@@ -1687,9 +1710,9 @@ class _WatchEngine:
         self.worker_returned = threading.Event()
         self.cancellation_seen = threading.Event()
         self.ended = threading.Event()
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.scope: anyio.CancelScope | None = None
-        self.thread: threading.Thread | None = None
+        self.loop = None
+        self.scope = None
+        self.thread = None
 
     def _held_worker(self) -> None:
         self.worker_entered.set()

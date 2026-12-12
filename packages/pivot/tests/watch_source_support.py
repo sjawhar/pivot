@@ -4,15 +4,18 @@ import asyncio
 import collections.abc
 import dataclasses
 import threading
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, final, override
 
 import anyio
+import anyio.to_thread
 import watchfiles
 
 from pivot.engine import sources, types
 
 if TYPE_CHECKING:
     import pathlib
+
+    from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 
 @dataclasses.dataclass
@@ -25,7 +28,17 @@ class WatchCall:
     closed: threading.Event = dataclasses.field(default_factory=threading.Event)
 
 
+@final
 class WatchScript:
+    batch: bool
+    error: BaseException | None
+    open_error: bool
+    calls: list[WatchCall]
+    released: threading.Event
+    entered: threading.Event
+    generators: list[collections.abc.AsyncGenerator[set[tuple[watchfiles.Change, str]]]]
+    changed: threading.Condition
+
     def __init__(
         self, *, batch: bool = False, error: BaseException | None = None, open_error: bool = False
     ) -> None:
@@ -92,8 +105,12 @@ class WatchScript:
             call.stop_event.set()
 
 
+@final
 class RecordedSource(sources.FilesystemSource):
     """Observe the real public cleanup call without replacing its synchronization."""
+
+    stop_entered: threading.Event
+    stop_returned: threading.Event
 
     def __init__(self, *, watch_paths: list[pathlib.Path]) -> None:
         super().__init__(watch_paths=watch_paths)
@@ -107,8 +124,21 @@ class RecordedSource(sources.FilesystemSource):
         self.stop_returned.set()
 
 
+@final
 class SourceRun:
     """Keep the source's loop alive after run returns, as a live engine can do."""
+
+    source: sources.FilesystemSource
+    send: MemoryObjectSendStream[types.InputEvent]
+    receive: MemoryObjectReceiveStream[types.InputEvent]
+    ready: threading.Event
+    done: threading.Event
+    finish: threading.Event
+    error: BaseException | None
+    cancelled: bool
+    loop: asyncio.AbstractEventLoop | None
+    scope: anyio.CancelScope | None
+    thread: threading.Thread
 
     def __init__(self, source: sources.FilesystemSource, *, capacity: int = 10) -> None:
         self.source = source
@@ -116,10 +146,10 @@ class SourceRun:
         self.ready = threading.Event()
         self.done = threading.Event()
         self.finish = threading.Event()
-        self.error: BaseException | None = None
+        self.error = None
         self.cancelled = False
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.scope: anyio.CancelScope | None = None
+        self.loop = None
+        self.scope = None
         self.thread = threading.Thread(target=self._thread_main, daemon=True)
 
     def start(self) -> None:
@@ -166,12 +196,19 @@ class SourceRun:
         self.receive.close()
 
 
+@final
 class StopCall:
+    source: sources.FilesystemSource
+    started: threading.Event
+    returned: threading.Event
+    error: BaseException | None
+    thread: threading.Thread
+
     def __init__(self, source: sources.FilesystemSource) -> None:
         self.source = source
         self.started = threading.Event()
         self.returned = threading.Event()
-        self.error: BaseException | None = None
+        self.error = None
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:

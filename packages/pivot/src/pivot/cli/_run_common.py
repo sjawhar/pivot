@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     import networkx as nx
 
+    from pivot.engine import sources as engine_sources
     from pivot.engine.types import OutputEvent, StageCompleted
     from pivot.executor import ExecutionSummary
     from pivot.registry import PipelineLike
@@ -742,18 +743,49 @@ async def _cancel_on_stop(
         await anyio.sleep(_ENGINE_STOP_CHECK_S)
 
 
+def _finish_watch_tui(
+    poller_stop: threading.Event,
+    stop_engine: threading.Event,
+    poller_thread: threading.Thread,
+    watch_source: engine_sources.FilesystemSource | None,
+) -> KeyboardInterrupt | None:
+    """Request watch-engine cancellation and wait for the poller and owned watcher.
+
+    Repeats both waits through any further ``KeyboardInterrupt`` so the owned native watcher
+    closes before return, without joining the watch engine thread. Returns the first interrupt
+    caught during cleanup, if any.
+    """
+    poller_stop.set()
+    stop_engine.set()
+    cleanup_interrupt: KeyboardInterrupt | None = None
+    pending_poller: threading.Thread | None = (
+        poller_thread if poller_thread.ident is not None else None
+    )
+    pending_source = watch_source
+    while pending_poller is not None or pending_source is not None:
+        try:
+            if pending_poller is not None:
+                pending_poller.join()
+                pending_poller = None
+            if pending_source is not None:
+                pending_source.stop_and_wait()
+                pending_source = None
+        except KeyboardInterrupt as interrupt:
+            if cleanup_interrupt is None:
+                cleanup_interrupt = interrupt
+    return cleanup_interrupt
+
+
 async def _run_engine(
     engine_fn: Callable[[threading.Event], Coroutine[Any, Any, Any]],
     socket_ready: threading.Event,
-    stop_engine: threading.Event | None,
+    stop_engine: threading.Event,
     record: _EngineRecord,
 ) -> None:
-    """Run ``engine_fn`` until it ends, or, in run mode (``stop_engine`` given), until
-    ``stop_engine`` is set, which cancels it."""
+    """Run ``engine_fn`` until it ends or ``stop_engine`` is set, which cancels it."""
     async with anyio.create_task_group() as tg:
         tg.start_soon(_run_engine_fn, engine_fn, socket_ready, record)
-        if stop_engine is not None:
-            tg.start_soon(_cancel_on_stop, stop_engine, record, tg.cancel_scope)
+        tg.start_soon(_cancel_on_stop, stop_engine, record, tg.cancel_scope)
     if not (record.results or record.errors or tg.cancel_scope.cancelled_caught):
         # A cancel that no stop asked for ended engine_fn, which left no result
         raise RuntimeError("The engine was cancelled before its run ended")
@@ -768,6 +800,7 @@ def run_tui_with_engine(
     conditions: Callable[[], Mapping[str, object]] = dict,
     oneshot: bool = True,
     suppress_keyboard_interrupt: bool = False,
+    watch_source: engine_sources.FilesystemSource | None = None,
 ) -> None:
     """Run the TUI, engine and event poller on their required three threads.
 
@@ -787,6 +820,12 @@ def run_tui_with_engine(
     each command ends as it ends on Ctrl+C; after a confirmed quit it first prints
     ``exit_message`` on stderr.
 
+    In watch mode (``result_future`` is None), every exit requests watch-engine cancellation via
+    ``stop_engine``, joins the poller if it started, and waits for ``watch_source`` (if given) to
+    close its native watcher through any further KeyboardInterrupt, without joining the engine
+    thread. Engine errors are snapshotted before setting ``stop_engine``, so a pre-quit crash
+    still fails the command while a later teardown error does not change the outcome.
+
     Args:
         app: PivotApp instance (connects its own client on mount)
         engine_fn: Async function that runs the engine. Receives socket_ready Event.
@@ -798,6 +837,7 @@ def run_tui_with_engine(
         oneshot: If True, poller stops on connection close (run mode).
                  If False, poller retries on disconnect (watch mode).
         suppress_keyboard_interrupt: If True, suppress KeyboardInterrupt around app.run().
+        watch_source: Watch mode's owned filesystem source, stopped and awaited on TUI exit.
     """
     import pivot_tui.run as tui_run
     from pivot_tui.event_poller import EventPoller
@@ -809,16 +849,14 @@ def run_tui_with_engine(
     executor_core.start_resource_trackers()
     socket_ready = threading.Event()
     poller_stop = threading.Event()
-    # Set only in run mode, to stop the engine: the engine thread then cancels engine_fn.
+    # Setting stop_engine asks the engine thread to cancel engine_fn.
     stop_engine = threading.Event()
     engine_record = _EngineRecord()
 
     def engine_thread_target() -> None:
         """Run the async Engine in a background thread with its own event loop."""
-        # Only run mode sets stop_engine: watch mode keeps no check waking up
-        run_mode_stop = None if result_future is None else stop_engine
         try:
-            anyio.run(_run_engine, engine_fn, socket_ready, run_mode_stop, engine_record)
+            anyio.run(_run_engine, engine_fn, socket_ready, stop_engine, engine_record)
         except BaseException as e:
             engine_record.errors.append(e)
         finally:
@@ -899,31 +937,42 @@ def run_tui_with_engine(
     # warning the engine logs both before the TUI starts and while it runs reaches the terminal
     # once. A "Pipeline invalid" record held while the TUI ran prints only if ``conditions``
     # still reports that error when it exits.
-    with defer_console_logging(conditions, hold_now=False) as console_logging:
-        engine_thread.start()
-        if not socket_ready.wait(timeout=10.0):
-            logger.warning("Engine socket not ready after 10s, poller will retry connect")
-        poller_thread.start()
+    try:
+        with defer_console_logging(conditions, hold_now=False) as console_logging:
+            engine_thread.start()
+            if not socket_ready.wait(timeout=10.0):
+                logger.warning("Engine socket not ready after 10s, poller will retry connect")
+            poller_thread.start()
 
-        # Run TUI in main thread (required for signal handlers). This waits for every console
-        # write that passed the filter before Textual redirects stderr.
-        console_logging.start_holding()
-        try:
-            if suppress_keyboard_interrupt:
-                with contextlib.suppress(KeyboardInterrupt):
+            # Run TUI in main thread (required for signal handlers). This waits for every console
+            # write that passed the filter before Textual redirects stderr.
+            console_logging.start_holding()
+            try:
+                if suppress_keyboard_interrupt:
+                    with contextlib.suppress(KeyboardInterrupt):
+                        app.run()
+                else:
                     app.run()
-            else:
-                app.run()
-        except BaseException as e:
-            if result_future is None:
-                raise
-            app_error = e
-        finally:
-            poller_stop.set()
+            except BaseException as e:
+                if result_future is None:
+                    raise
+                app_error = e
+            finally:
+                poller_stop.set()
+    except BaseException:
+        if result_future is None:
+            _finish_watch_tui(poller_stop, stop_engine, poller_thread, watch_source)
+        raise
 
     if result_future is None:
-        # Watch mode: the engine thread ends with the process.
-        poller_thread.join()
+        # Watch mode: snapshot pre-quit errors before requesting cancellation, then wait only for
+        # the poller and owned watcher; unrelated engine work ends with the process.
+        pre_quit_errors = list(engine_record.errors)
+        cleanup_interrupt = _finish_watch_tui(poller_stop, stop_engine, poller_thread, watch_source)
+        if cleanup_interrupt is not None:
+            raise cleanup_interrupt
+        if pre_quit_errors:
+            raise pre_quit_errors[0]
     else:
         # Only a person's quit stops the run: a confirmed quit prompt sets exit_message, and the
         # TUI sets quit_requested as it exits on a quit. A TUI that ended on TuiShutdown, crashed
@@ -956,10 +1005,9 @@ def run_tui_with_engine(
         stopped_by_quit = exit_message is not None or (quit_requested and not engine_record.results)
         if stopped_by_quit and not engine_record.errors:
             raise KeyboardInterrupt
-
-    # A crashed engine fails the command with its own error, not the TUI's return code.
-    if engine_record.errors:
-        raise engine_record.errors[0]
+        # A crashed engine fails the command with its own error, not the TUI's return code.
+        if engine_record.errors:
+            raise engine_record.errors[0]
 
     # Textual sets a non-zero return code when the app exits on an unhandled exception;
     # surface it so callers (scripts, agents) can tell the TUI died.

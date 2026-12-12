@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.lowlevel
 import watchfiles
 
 from pivot.engine.types import CodeOrConfigChanged, DataArtifactChanged, RunRequested
@@ -48,7 +51,7 @@ def _is_code_or_config(path: str) -> bool:
     return name in _CONFIG_FILE_NAMES
 
 
-async def _set_when_cancelled(stop_event: anyio.Event) -> None:
+async def _set_when_cancelled(stop_event: threading.Event) -> None:
     """Set ``stop_event`` once this task is cancelled.
 
     watchfiles waits for changes in a shielded worker thread that checks only its stop event, so
@@ -158,8 +161,10 @@ class FilesystemSource:
 
     _watch_paths: list[Path]
     _debounce_ms: int | None
-    _stop_event: anyio.Event | None
+    _state_cond: threading.Condition
+    _stop_event: threading.Event | None
     _running: bool
+    _stopped: bool
 
     def __init__(
         self,
@@ -175,77 +180,118 @@ class FilesystemSource:
         """
         self._watch_paths = list(watch_paths)
         self._debounce_ms = debounce_ms
+        self._state_cond = threading.Condition()
         self._stop_event = None
         self._running = False
+        self._stopped = False
 
     @property
     def watch_paths(self) -> list[Path]:
         """Current watch paths."""
-        return list(self._watch_paths)
+        with self._state_cond:
+            return list(self._watch_paths)
 
     def set_watch_paths(self, paths: list[Path]) -> None:
         """Update watched paths.
 
-        If run() is currently active, this will restart the watcher with the new paths.
+        If run() is currently active and has not been permanently stopped, this restarts the
+        watcher with the new paths.
         """
-        self._watch_paths = list(paths)
-        # Signal current watcher to stop so it restarts with new paths
-        if self._running and self._stop_event is not None:
-            self._stop_event.set()
+        with self._state_cond:
+            self._watch_paths = list(paths)
+            stop_event = self._stop_event if self._running and not self._stopped else None
+        if stop_event is not None:
+            stop_event.set()
+
+    def stop_and_wait(self) -> None:
+        """Permanently stop this source and wait until its active watch finishes and closes."""
+        with self._state_cond:
+            self._stopped = True
+            stop_event = self._stop_event
+        if stop_event is not None:
+            stop_event.set()
+        with self._state_cond:
+            while self._running:
+                self._state_cond.wait()
 
     async def run(self, send: MemoryObjectSendStream[InputEvent]) -> None:
         """Watch filesystem and emit change events.
 
-        Restarts automatically if set_watch_paths() is called while running.
+        Restarts automatically if set_watch_paths() is called while running, until permanently
+        stopped with ``stop_and_wait()`` or cancelled.
         """
-        self._running = True
+        with self._state_cond:
+            if self._stopped:
+                return
+            self._running = True
+
         try:
             while True:
-                if not self._watch_paths:
-                    # No paths to watch, wait for paths to be set
+                with self._state_cond:
+                    if self._stopped:
+                        return
+                    paths = list(self._watch_paths)
+                    stop_event = threading.Event() if paths else None
+                    self._stop_event = stop_event
+
+                if stop_event is None:
+                    # No paths to watch: wait for paths to be set. The check above ends the loop
+                    # within one sleep of a terminal stop.
                     await anyio.sleep(1.0)
                     continue
 
-                # Create fresh stop event for this watch iteration
-                stop_event = anyio.Event()
-                self._stop_event = stop_event
                 debounce = (
                     self._debounce_ms if self._debounce_ms is not None else _DEFAULT_DEBOUNCE_MS
                 )
 
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(_set_when_cancelled, stop_event)
-                    async for changes in watchfiles.awatch(
-                        *self._watch_paths,
-                        debounce=debounce,
-                        stop_event=stop_event,
-                    ):
-                        code_paths = list[str]()
-                        data_paths = list[str]()
-
-                        for _change_type, path_str in changes:
-                            if _is_code_or_config(path_str):
-                                code_paths.append(path_str)
-                            else:
-                                data_paths.append(path_str)
-
-                        if code_paths:
-                            # One event for the batch: its data files changed before the reload
-                            # this starts, so the engine must not treat them as a later edit
-                            await send.send(
-                                CodeOrConfigChanged(
-                                    type="code_or_config_changed",
-                                    paths=code_paths,
-                                    data_paths=data_paths,
-                                )
+                try:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(_set_when_cancelled, stop_event)
+                        async with contextlib.aclosing(
+                            watchfiles.awatch(
+                                *paths,
+                                debounce=debounce,
+                                stop_event=stop_event,
                             )
-                        elif data_paths:
-                            await send.send(
-                                DataArtifactChanged(type="data_artifact_changed", paths=data_paths)
-                            )
-                    tg.cancel_scope.cancel()
+                        ) as watch:
+                            async for changes in watch:
+                                code_paths = list[str]()
+                                data_paths = list[str]()
 
-                # awatch() exited - either stop_event was set or paths changed
-                # Loop continues to restart with current paths
+                                for _change_type, path_str in changes:
+                                    if _is_code_or_config(path_str):
+                                        code_paths.append(path_str)
+                                    else:
+                                        data_paths.append(path_str)
+
+                                if code_paths:
+                                    # One event for the batch: its data files changed before the
+                                    # reload this starts, so the engine must not treat them as a
+                                    # later edit
+                                    await send.send(
+                                        CodeOrConfigChanged(
+                                            type="code_or_config_changed",
+                                            paths=code_paths,
+                                            data_paths=data_paths,
+                                        )
+                                    )
+                                elif data_paths:
+                                    await send.send(
+                                        DataArtifactChanged(
+                                            type="data_artifact_changed", paths=data_paths
+                                        )
+                                    )
+                        tg.cancel_scope.cancel()
+                finally:
+                    with self._state_cond:
+                        if self._stop_event is stop_event:
+                            self._stop_event = None
+
+                # Propagate an outer cancellation that stopped awatch via stop_event rather than
+                # opening another watch iteration.
+                await anyio.lowlevel.checkpoint_if_cancelled()
         finally:
-            self._running = False
+            with self._state_cond:
+                self._running = False
+                self._stop_event = None
+                self._state_cond.notify_all()

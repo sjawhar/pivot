@@ -73,7 +73,7 @@ The app exits within 2 s of a committed quit. This bound starts at confirmation 
 
 Because `poller_stop` is always set by the time `app.run()` returns, `poller_thread.join()` waits with no timeout.
 
-When the engine thread ends it posts `TuiShutdown(error=...)`. Run mode exits on it. Watch mode ignores a normal shutdown and keeps running until the user quits. On an engine error, watch mode exits with return code 1. `run_tui_with_engine()` re-raises the engine's exception so the command fails.
+When the engine thread ends it posts `TuiShutdown(error=...)`. Run mode exits on it. Watch mode ignores a normal shutdown and keeps running until the user quits. On a pre-quit engine error, watch mode exits with return code 1, and `run_tui_with_engine()` re-raises that engine exception so the command fails; watch mode snapshots engine errors before requesting cancellation, so an error recorded later during quit's own cancellation teardown does not change the watch command's outcome.
 
 In run mode, `q` while stages run opens the prompt "Stages are still running. Kill them and quit?". On confirmation, the TUI attempts one `cancel` request to stop new stages. It allows at most 1.0 s to send the request and get its reply, within the same 1.5 s exit budget. It then exits even if no reply came. When the person declines, the TUI sends nothing and stays open unless an engine shutdown was kept. `q` while no stage runs exits with no prompt and no request.
 
@@ -105,6 +105,8 @@ After a confirmed quit, the command prints `exit_message` on stderr. It then rai
 After `q` while no stage runs, the command reports the run if the run ended before the stop. Otherwise it raises the engine's error if the engine failed, or else `KeyboardInterrupt`.
 
 A TUI that exits for another reason does not stop the run. It ended on `TuiShutdown`, it crashed, or it ended on its own. The command waits for the run to end.
+
+In watch mode (`pivot repro --watch --tui`, `pivot repro --watch --serve --tui`), on every exit — whether `app.run()` returns normally or raises, or an exception occurs during startup or console-log release — `run_tui_with_engine()` sets `poller_stop` and `stop_engine` to request watch-engine cancellation, joins the poller thread if it started, and calls `FilesystemSource.stop_and_wait()` on the CLI-owned file watcher. Both waits repeat through any further `KeyboardInterrupt` so any active `watchfiles.awatch()` call returns and closes its native `RustNotify` context before process finalization rather than leaving it to interpreter shutdown; a source stopped during startup never opens a watcher later. Watch mode does not join the engine thread: unrelated shielded engine work (such as startup fingerprinting, artifact-lock waits, or worker-pool shutdown) and any abandoned reload import thread may still be running when the command returns.
 
 Both engine and poller threads are daemon threads, killed on process exit as fallback.
 

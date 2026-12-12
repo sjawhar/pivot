@@ -1434,7 +1434,12 @@ async def _helper_watch_session(pipeline: PipelineLike) -> AsyncIterator[_Served
                 ready=ready,
             )
         )
-        repro._configure_watch_sources(eng, [root], 50, force=False, stages=None)
+        repro._configure_watch_sources(
+            eng,
+            sources.FilesystemSource(watch_paths=[root], debounce_ms=50),
+            force=False,
+            stages=None,
+        )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             with anyio.fail_after(_RUN_TIMEOUT):

@@ -10,7 +10,7 @@ import runpy
 import select
 import sys
 import threading
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, final
 from unittest import mock
 
 import watchfiles.main
@@ -18,12 +18,24 @@ import watchfiles.main
 if TYPE_CHECKING:
     from types import TracebackType
 
+    from watchfiles._rust_notify import RustNotify
+
 
 class _StopEvent(Protocol):
     def is_set(self) -> bool: ...
 
 
+@final
 class _Probe:
+    directory: pathlib.Path
+    lock: threading.Lock
+    calls: set[int]
+    contexts: set[int]
+    next_call: int
+    next_context: int
+    gated: bool
+    native_type: type[RustNotify]
+
     def __init__(self, directory: pathlib.Path) -> None:
         self.directory = directory
         self.lock = threading.Lock()
@@ -32,7 +44,7 @@ class _Probe:
         self.next_call = 0
         self.next_context = 0
         self.gated = False
-        self.native_type = watchfiles.main.RustNotify
+        self.native_type = watchfiles.main.RustNotify  # pyright: ignore[reportPrivateImportUsage] - watchfiles.main re-exports RustNotify from _rust_notify
 
     def record(self, event: str, *, call: int | None = None, context: int | None = None) -> None:
         with self.lock:
@@ -64,7 +76,16 @@ class _Probe:
         self.record("final_atexit")
 
 
+@final
 class _NativeStop:
+    probe: _Probe
+    event: _StopEvent
+    entered: bool
+    call: int
+    context: int
+    gated: bool
+    stopped: bool
+
     def __init__(self, probe: _Probe, event: _StopEvent, call: int, context: int) -> None:
         self.probe = probe
         self.event = event
@@ -93,7 +114,12 @@ class _NativeStop:
         return stopped
 
 
+@final
 class _NativeWatch:
+    probe: _Probe
+    native: RustNotify
+    context: int
+
     def __init__(
         self,
         probe: _Probe,

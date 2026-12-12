@@ -185,12 +185,14 @@ Syntax errors or circular dependencies are reported and the Engine waits for a f
 
 ## Graceful Shutdown
 
-On `Ctrl+C` at the terminal:
+Without `--tui`, on `Ctrl+C` at the terminal:
 
 1. Running stages are interrupted mid-stage: each gets `WorkerTerminated` (a `KeyboardInterrupt`), its cleanup runs, and nothing it produced is committed (see [Stopping mid-stage](./execution.md#stopping-mid-stage))
 2. Pivot waits up to 10 s for the workers to exit, then kills any left with their child processes
 3. FilesystemSource stops watching
 4. Resources are released
+
+In watch TUI mode (`pivot repro --watch --tui`), quitting the TUI requests watch-engine cancellation, joins the event poller, and waits only for the CLI-owned `FilesystemSource` (`stop_and_wait()`) so its native watcher stops and closes before process finalization rather than being left to interpreter shutdown. It does not join the watch engine thread, unrelated shielded engine work, stage worker cleanup, or an uncooperative reload import thread, so quit stays prompt even if a reload import hangs or a coordinator operation waits on a lock (see [TUI Shutdown](./tui.md#shutdown)).
 
 ## Performance
 

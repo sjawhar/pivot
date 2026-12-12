@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.to_thread
 import pytest
 import watchfiles
 
@@ -194,37 +195,6 @@ async def test_async_filesystem_source_stops_promptly_when_cancelled(tmp_path: P
         start = time.monotonic()
         tg.cancel_scope.cancel()
     assert time.monotonic() - start < 1.0, "the watcher stops when its source is cancelled"
-
-
-async def test_async_filesystem_source_set_watch_paths_signals_stop_event() -> None:
-    """FilesystemSource.set_watch_paths() signals stop event when running."""
-    from pivot.engine.sources import FilesystemSource
-
-    source = FilesystemSource(watch_paths=[Path("/tmp/a")])
-
-    # Simulate running state
-    source._running = True
-    source._stop_event = anyio.Event()
-
-    # set_watch_paths should signal the stop event
-    source.set_watch_paths([Path("/tmp/b")])
-
-    assert source._stop_event.is_set(), "stop_event should be set when paths change while running"
-    assert source.watch_paths == [Path("/tmp/b")]
-
-
-async def test_async_filesystem_source_set_watch_paths_no_op_when_not_running() -> None:
-    """FilesystemSource.set_watch_paths() doesn't signal stop event when not running."""
-    from pivot.engine.sources import FilesystemSource
-
-    source = FilesystemSource(watch_paths=[Path("/tmp/a")])
-
-    # Not running, so stop_event should not be set
-    assert source._running is False
-    source.set_watch_paths([Path("/tmp/b")])
-
-    # Should just update paths without any stop event issues
-    assert source.watch_paths == [Path("/tmp/b")]
 
 
 async def test_async_filesystem_source_restarts_after_set_watch_paths(tmp_path: Path) -> None:
