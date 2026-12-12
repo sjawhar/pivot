@@ -961,19 +961,27 @@ def explain_stage(  # noqa: PLR0913 - mirror the former explanation API for its 
 
 
 def decision_of(explanation: types.StageExplanation) -> skip.Decision:
-    """Wrap an explanation for tests that replace the shared decision boundary."""
+    """Wrap an explanation for tests that replace the shared decision boundary. As
+    ``skip.decide`` does, the explanation carries the decision's ``outcome``, ``run_key`` and
+    ``waits_on`` (those it already names stay)."""
     outcome = (
         explanation["outcome"]
         if "outcome" in explanation
         else ("run" if explanation["will_run"] else "skip")
     )
+    run_key = explanation["run_key"] if "run_key" in explanation else None
+    waits_on = explanation["waits_on"] if "waits_on" in explanation else []
+    decided = explanation.copy()
+    decided["outcome"] = outcome
+    decided["run_key"] = run_key
+    decided["waits_on"] = waits_on
     return skip.Decision(
         outcome=outcome,
         reason=explanation["reason"],
         source=explanation["source"] if "source" in explanation else None,
-        run_key=explanation["run_key"] if "run_key" in explanation else None,
-        waits_on=explanation["waits_on"] if "waits_on" in explanation else [],
-        explanation=explanation,
+        run_key=run_key,
+        waits_on=waits_on,
+        explanation=decided,
         params={},
         dep_hashes={},
         to_restore=[],

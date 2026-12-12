@@ -927,9 +927,12 @@ def test_explain_of_an_expanded_template_names_the_instances_that_would_run(
         async with Engine(pipeline=pipeline) as eng:
             handler = AgentRpcHandler(engine=eng)
             before = await handler.handle_query("explain", {"stage": "p/_helper_cut"})
-            # An instance with no lock has no previous run
+            # An instance with no lock, and no run-cache row to restore it from, has no
+            # previous run
             (lock_file,) = (set_project_root / ".pivot").rglob("_helper_cut@b.lock")
             lock_file.unlink()
+            with state.StateDB(set_project_root / ".pivot") as db:
+                assert db.prune_run_cache(frozenset()) > 0
             after = await handler.handle_query("explain", {"stage": "p/_helper_cut"})
             return cast("StageExplanation", before), cast("StageExplanation", after)
 

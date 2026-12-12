@@ -873,7 +873,7 @@ def test_walk_a_changed_middle_stage_stales_it_and_below(
             b"tampered\n",
             True,
             r"Hash mismatch: expected",
-            r"^No previous run$",
+            r"^Upstream stale \(p/plan\)$",
             ("p/plan",),
             0,
             id="corrupt-listing",

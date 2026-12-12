@@ -272,6 +272,9 @@ def _text_rows(text: str) -> dict[str, Seen]:
         name, _, body = block.partition("\n")
         status = re.search(r"^  Status: (.+)$", body, re.MULTILINE)
         assert status is not None, block
+        # An orphaned instance carries no decision, as on `status --json`
+        if status[1] == "ORPHANED (WILL BE REMOVED)":
+            continue
         key = re.search(r"^  Run key: ([0-9a-f]{64})$", body, re.MULTILINE)
         reason = re.search(r"^  Reason: (.+)$", body, re.MULTILINE)
         rows[name] = Seen(

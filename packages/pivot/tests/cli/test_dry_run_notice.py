@@ -331,7 +331,7 @@ def test_repro_all_dry_run_keep_going_explain_checkout_missing_notes_a_mapped_st
 ) -> None:
     """--explain makes the same decisions as the dry run: on the tree where p/plan reads
     data/raw/dir/, which holds the missing tracked file f.txt whose object the cache holds, it
-    shows p/cut as not yet expanded and prints the same one notice on stderr."""
+    shows p/cut as waiting for p/plan and prints the same one notice on stderr."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         _helper_restore_limit_project(runner, cwd, _MAPPED_OVER_A_READ_DIRECTORY_CODE)
 
@@ -341,7 +341,7 @@ def test_repro_all_dry_run_keep_going_explain_checkout_missing_notes_a_mapped_st
 
         assert result.exit_code == 0, result.output
         assert (
-            "Stage: p/cut\n  Status: NOT YET EXPANDED\n"
+            "Stage: p/cut\n  Status: WAITS\n"
             + "  Reason: Not yet expanded: waits for 'p/plan': Input dependencies changed\n"
         ) in result.output, result.output
         assert _helper_notices(result.stderr) == [_helper_restore_limit_notice("p/plan")]
@@ -596,7 +596,7 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
                 {
                     "alpha/stage_a": _UNCHANGED,
                     "p/prep": _INPUTS_CHANGED,
-                    **_helper_waiting("Input dependencies changed"),
+                    **_helper_waiting("Upstream stale (p/prep)", outcome="waits"),
                 },
                 reader="p/plan",
                 plan="cached",
@@ -624,7 +624,7 @@ _NEVER_RAN = {"would_run": True, "reason": "No previous run", "outcome": "run"}
                 {
                     "alpha/stage_a": _UNCHANGED,
                     "p/prep": _INPUTS_CHANGED,
-                    **_helper_waiting("Input dependencies changed"),
+                    **_helper_waiting("Upstream stale (p/prep)", outcome="waits"),
                 },
                 reader=None,
                 plan="ran",
