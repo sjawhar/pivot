@@ -19,17 +19,26 @@ loaded after the edit uses the new one.
 
 from __future__ import annotations
 
+import dataclasses
+import json
+import os
 import signal
 import subprocess
 import sys
 import time
 import typing
 
+import anyio
+import pytest
+
+from pivot.engine import types as engine_types
 from pivot.storage import state
 from tests import helpers
+from tests.integration import manifest_reload_probe, native_watcher_probe, serve_test_support
 
 if typing.TYPE_CHECKING:
     import pathlib
+
 
 _ONE_STAGE_PIPELINE = """\
 from pivot import Pipeline, stage
@@ -348,6 +357,312 @@ def _wait_for(
         time.sleep(0.05)
 
 
+@dataclasses.dataclass
+class _NativeTuiRun:
+    proc: subprocess.Popen[bytes]
+    log: pathlib.Path
+    directory: pathlib.Path
+    gates: dict[str, int]
+
+    def records(self) -> list[dict[str, object]]:
+        path = self.directory / "native.jsonl"
+        if not path.exists():
+            return []
+        return helpers.jsonl_events(path.read_text())
+
+    def diagnostics(self) -> str:
+        return self.log.read_text(errors="replace") + "\n" + repr(self.records())
+
+    def release(self, name: str) -> None:
+        os.write(self.gates[name], b"x")
+
+    def close(self) -> None:
+        for name in self.gates:
+            self.release(name)
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(timeout=10)
+        for descriptor in self.gates.values():
+            os.close(descriptor)
+
+
+def _helper_start_native_tui(
+    tmp_path: pathlib.Path, home: pathlib.Path, root: pathlib.Path
+) -> _NativeTuiRun:
+    directory = tmp_path / "native-probe"
+    directory.mkdir()
+    gates = dict[str, int]()
+    for name in ("begin-quit", "final-release"):
+        path = directory / name
+        os.mkfifo(path)
+        gates[name] = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    log = tmp_path / "native-tui.log"
+    with log.open("wb") as output:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                native_watcher_probe.__file__,
+                str(directory),
+                helpers.PIVOT,
+            ],
+            cwd=root,
+            env=helpers.cli_env(home, TERM="xterm-256color", PYTHONFAULTHANDLER="1"),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    return _NativeTuiRun(proc, log, directory, gates)
+
+
+def _helper_wait_native(
+    run: _NativeTuiRun,
+    event: str,
+    *,
+    call: object = None,
+    context: object = None,
+    deadline: float | None = None,
+) -> dict[str, object]:
+    if deadline is None:
+        deadline = time.monotonic() + 30
+    while True:
+        for record in run.records():
+            if (
+                record["event"] == event
+                and (call is None or record["call"] == call)
+                and (context is None or record["context"] == context)
+            ):
+                return record
+        assert run.proc.poll() is None, (
+            f"watch exited before {event} was acknowledged:\n{run.diagnostics()}"
+        )
+        assert time.monotonic() < deadline, f"no {event} within 30 s:\n{run.diagnostics()}"
+        time.sleep(0.01)
+
+
+def _helper_quit_inside_native_watch(run: _NativeTuiRun) -> list[dict[str, object]]:
+    (run.directory / "arm").touch()
+    entered = _helper_wait_native(run, "native_entry")
+    deadline = time.monotonic() + 30
+    run.proc.send_signal(signal.SIGINT)
+    run.release("begin-quit")
+    _helper_wait_native(run, "stop_observed", context=entered["context"], deadline=deadline)
+    assert run.proc.poll() is None, run.diagnostics()
+    assert not any(record["event"] == "final_atexit" for record in run.records()), (
+        "the command finalized while its native operation was still held:\n" + run.diagnostics()
+    )
+    run.release("final-release")
+    try:
+        run.proc.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            "watch did not exit after its native watcher was released:\n" + run.diagnostics()
+        )
+    assert run.proc.returncode == 0, run.diagnostics()
+    records = run.records()
+    _helper_assert_native_closed_before_finalization(records)
+    return records
+
+
+def _helper_assert_native_closed_before_finalization(records: list[dict[str, object]]) -> None:
+    final = [index for index, record in enumerate(records) if record["event"] == "final_atexit"]
+    assert len(final) == 1, records
+    final_index = final[0]
+    assert records[final_index]["active_calls"] == [], records
+    assert records[final_index]["active_contexts"] == [], records
+    entered = [
+        (index, record) for index, record in enumerate(records) if record["event"] == "native_entry"
+    ]
+    assert len(entered) == 1, records
+    entry_index, entry = entered[0]
+    stopped = [
+        (index, record)
+        for index, record in enumerate(records)
+        if record["event"] == "stop_observed" and record["context"] == entry["context"]
+    ]
+    assert len(stopped) == 1, records
+    stopped_index, stop_record = stopped[0]
+    returned = [
+        index
+        for index, record in enumerate(records)
+        if record["event"] == "native_return" and record["call"] == stop_record["call"]
+    ]
+    assert len(returned) == 1, records
+    returned_index = returned[0]
+    closed = [
+        index
+        for index, record in enumerate(records)
+        if record["event"] == "native_context_closed" and record["context"] == entry["context"]
+    ]
+    assert len(closed) == 1, records
+    closed_index = closed[0]
+    assert entry_index < stopped_index < returned_index < closed_index < final_index, records
+    for record in records[:final_index]:
+        if record["event"] == "native_call":
+            assert any(
+                later["event"] == "native_return" and later["call"] == record["call"]
+                for later in records[:final_index]
+            ), records
+
+
+def test_quit_during_reload_preserves_active_native_resource(tmp_path: pathlib.Path) -> None:
+    # Job bet2680-quit-native-gnjqg, pinned diagnostic image: Python 3.13.5,
+    # watchfiles 1.1.1. RustNotify.watch was the faulting thread during finalization.
+    home, root = _project(tmp_path, "s1")
+    (root / "s1").mkdir()
+    (root / "state").symlink_to("s1")
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: state\n")
+    started = tmp_path / "reload_started"
+    run = _helper_start_native_tui(tmp_path, home, root)
+    try:
+        _wait_for(run.proc, run.log, (root / "data" / "test" / "process.txt").exists, "startup run")
+        helpers.publish_file(
+            root / "pipeline.py",
+            _reload_pipeline(_RELOAD_STAGES).replace(
+                "pathlib.Path('reload_started')", f"pathlib.Path({str(started)!r})"
+            ),
+            staging=tmp_path,
+        )
+        _wait_for(run.proc, run.log, started.exists, "reload import")
+        (root / "s2").mkdir()
+        relinked = root / "state.relinked"
+        relinked.symlink_to("s2")
+        relinked.replace(root / "state")
+        _helper_quit_inside_native_watch(run)
+        assert not any((root / "s2").iterdir()), run.diagnostics()
+        assert _cached_keys(root / "s1", b"sm:") > 0, run.diagnostics()
+        assert _cached_keys(root / "s1", b"fp:") > 0, run.diagnostics()
+    finally:
+        run.close()
+
+
+def test_idle_tui_quit_stops_the_native_watcher_before_exit(tmp_path: pathlib.Path) -> None:
+    home, root = _project(tmp_path, ".pivot")
+    # Exercise default resolution, not an explicit core.state_dir: .pivot value.
+    (root / ".pivot" / "config.yaml").unlink()
+    run = _helper_start_native_tui(tmp_path, home, root)
+    try:
+        output = root / "data" / "test" / "process.txt"
+        _wait_for(run.proc, run.log, output.exists, "startup run")
+        anyio.run(_helper_wait_for_engine_event, root, run, "engine_state_changed", "idle")
+        _helper_quit_inside_native_watch(run)
+        assert output.read_text() == "FIRST\n", run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"sm:") > 0, run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"fp:") > 0, run.diagnostics()
+    finally:
+        run.close()
+
+
+_ARTIFACT_WRITE_HOLDER = """\
+import pathlib
+import sys
+
+from pivot import config, discovery
+from pivot.storage import artifact_lock
+
+root, entered, release = map(pathlib.Path, sys.argv[1:])
+pipeline = discovery.discover_pipeline(root)
+assert pipeline is not None
+requests = artifact_lock.expand_lock_requests({}, pipeline.get_stage("test/process")["outs"], root)
+assert requests and all(request["mode"] is artifact_lock.LockMode.WRITE for request in requests)
+service = artifact_lock.LocalFlockLockService(config.get_state_dir() / "locks")
+with service.acquire_many(requests):
+    entered.write_text("WRITE held")
+    with release.open("rb") as gate:
+        assert gate.read(1) == b"x"
+"""
+
+
+async def _helper_wait_for_engine_event(
+    root: pathlib.Path, run: _NativeTuiRun, event_type: str, state_value: str | int
+) -> None:
+    version = 0
+    socket_path = root / ".pivot" / "agent.sock"
+    with anyio.fail_after(30):
+        async with await serve_test_support.Connection.open(socket_path) as connection:
+            while True:
+                await connection.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "events_since",
+                        "params": {"version": version},
+                        "id": "native-probe-events",
+                    }
+                )
+                reply = await connection.reply()
+                with (run.directory / "rpc-events.jsonl").open("a") as output:
+                    output.write(json.dumps(reply) + "\n")
+                result = typing.cast("dict[str, list[dict[str, object]]]", reply["result"])
+                for versioned in result["events"]:
+                    version = typing.cast("int", versioned["version"])
+                    event = typing.cast("dict[str, object]", versioned["event"])
+                    if event["type"] != event_type:
+                        continue
+                    if event["state"] != state_value:
+                        continue
+                    if event_type == "stage_state_changed":
+                        assert event["stage"] == "test/process", event
+                    return
+                assert run.proc.poll() is None, run.diagnostics()
+                await anyio.sleep(0.01)
+
+
+def test_tui_quit_stops_watcher_while_an_independent_writer_holds_the_artifact_lock(
+    tmp_path: pathlib.Path,
+) -> None:
+    home, root = _project(tmp_path, ".pivot")
+    cached = helpers.run_pivot(root, home, "repro")
+    assert cached.returncode == 0, cached.stdout + cached.stderr
+    output = root / "data" / "test" / "process.txt"
+    original_output = output.read_bytes()
+    entered = tmp_path / "writer-entered"
+    release = tmp_path / "writer-release"
+    os.mkfifo(release)
+    gate = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+    holder_log = tmp_path / "writer.log"
+    with holder_log.open("wb") as log:
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _ARTIFACT_WRITE_HOLDER, str(root), str(entered), str(release)],
+            cwd=root,
+            env=helpers.cli_env(home),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    run: _NativeTuiRun | None = None
+    try:
+        _wait_for(writer, holder_log, entered.exists, "independent output WRITE lock")
+        assert entered.read_text() == "WRITE held"
+        run = _helper_start_native_tui(tmp_path, home, root)
+        _wait_for(run.proc, run.log, (root / ".pivot" / "agent.sock").exists, "RPC socket")
+        anyio.run(
+            _helper_wait_for_engine_event,
+            root,
+            run,
+            "stage_state_changed",
+            engine_types.StageExecutionState.WAITING_ON_LOCK,
+        )
+        assert writer.poll() is None, holder_log.read_text()
+        _helper_quit_inside_native_watch(run)
+        assert writer.poll() is None, (
+            "watch quit depended on releasing the independent WRITE holder"
+        )
+        assert output.read_bytes() == original_output == b"FIRST\n", run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"sm:") > 0, run.diagnostics()
+        assert _cached_keys(root / ".pivot", b"fp:") > 0, run.diagnostics()
+    finally:
+        # A mutant that joins the lock-blocked engine is killed/reaped before releasing its lock.
+        if run is not None:
+            run.close()
+        os.write(gate, b"x")
+        os.close(gate)
+        try:
+            writer.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            writer.kill()
+            writer.wait(timeout=10)
+    assert writer.returncode == 0, holder_log.read_text(errors="replace")
+
+
 def test_a_tui_quit_while_the_engine_fingerprints_writes_its_caches_to_its_own_state_dir(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -518,3 +833,165 @@ def test_a_pipeline_loaded_after_an_edit_reads_and_fills_the_new_state_dir_s_cac
     for state_dir in ("libstate", "otherstate"):
         assert _cached_keys(root / state_dir, b"sm:") == 2, (state_dir, ran.stderr)
         assert _cached_keys(root / state_dir, b"fp:") == 4, (state_dir, ran.stderr)
+
+
+# Record the runtime surface with these commands alongside the pytest/JUnit output:
+# readlink -f /usr/bin/python3.13
+# /usr/bin/python3.13 -VV
+# uv run python -c 'import importlib.metadata as m; print(m.version("lmdb"))'
+# uv run python -c 'import importlib.metadata as m; print(m.version("watchfiles"))'
+# uv run python -c 'import lmdb, watchfiles; print(lmdb.__file__, watchfiles.__file__)'
+# case_file=packages/pivot/tests/integration/test_state_dir_exit_flush.py
+# uv run pytest -p no:xdist -p no:cacheprovider -vv --tb=long \
+#   "$case_file::test_aborted_reload_preserves_completed_manifest_candidates" \
+#   "$case_file::test_successful_reload_keeps_its_replacement_manifest_candidate" \
+#   "$case_file::test_reload_pins_manifest_state_before_import" \
+#   "$case_file::test_refused_config_reload_preserves_completed_manifest_candidates"
+
+
+def _helper_run_manifest_reload(
+    tmp_path: pathlib.Path, home: pathlib.Path, root: pathlib.Path, arguments: list[str]
+) -> manifest_reload_probe.ReloadEvidence:
+    # Isolate the intentionally abandoned import, including its import hooks, from pytest.
+    # All cases share the existing library-caller launcher rather than a second process harness.
+    source = (
+        "import runpy\n"
+        "import sys\n\n"
+        f"sys.argv.extend({arguments!r})\n"
+        f"runpy.run_path({manifest_reload_probe.__file__!r}, run_name='__main__')\n"
+    )
+    ran = _run_library_caller(tmp_path, home, root, source)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    return typing.cast(
+        "manifest_reload_probe.ReloadEvidence",
+        json.loads((tmp_path / "manifest-evidence.json").read_text()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("storage", "outcome", "reload_count"),
+    [
+        pytest.param("buffered", "cancelled", 0, id="buffered-cancelled"),
+        pytest.param("buffered", "rejected", 1, id="buffered-rejected"),
+        pytest.param("persisted", "cancelled", 0, id="persisted-cancelled"),
+        pytest.param("persisted", "rejected", 1, id="persisted-rejected"),
+    ],
+)
+def test_aborted_reload_preserves_completed_manifest_candidates(
+    tmp_path: pathlib.Path, storage: str, outcome: str, reload_count: int
+) -> None:
+    home, root = _project(tmp_path, "state")
+    (root / "s1").mkdir()
+    (root / "s2").mkdir()
+    (root / "state").symlink_to("s1")
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, [outcome, storage, ""])
+
+    original = evidence["original"]
+    assert not evidence["import_returned"], "the blocked import must not be released for quit"
+    assert not evidence["completions"], "an aborted import cannot produce a replacement run"
+    assert len(evidence["reloads"]) == reload_count, evidence["reloads"]
+    assert all(
+        event["error"] is not None and "rejected before replacement" in event["error"]
+        for event in evidence["reloads"]
+    ), evidence["reloads"]
+    assert original["producing_directory"] == str(root / "s1")
+    assert evidence["after_flush"] == original, evidence
+    with state.StateDB(root / "s1", readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(original["value"])
+    assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())
+
+
+@pytest.mark.parametrize(
+    "storage",
+    [
+        pytest.param("buffered", id="buffered"),
+        pytest.param("persisted", id="persisted"),
+    ],
+)
+def test_refused_config_reload_preserves_completed_manifest_candidates(
+    tmp_path: pathlib.Path, storage: str
+) -> None:
+    home, root = _project(tmp_path, "libstate")
+    (root / "s2").mkdir()
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, ["config-refused", storage, ""])
+
+    assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    error = evidence["reloads"][0]["error"]
+    assert error is not None, evidence["reloads"]
+    assert str(root / ".pivot" / "config.yaml") in error, error
+    assert not (root / "import_started").exists(), "a config refusal must precede user import"
+    assert not evidence["started"], evidence["started"]
+    assert not evidence["completions"], evidence["completions"]
+    assert not (root / "data" / "test" / "process.txt").exists()
+    original = evidence["original"]
+    assert original["producing_directory"] == str(root / "libstate")
+    assert evidence["after_flush"] == original, evidence
+    with state.StateDB(root / "libstate", readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(original["value"])
+    assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())
+
+
+def test_successful_reload_keeps_its_replacement_manifest_candidate(
+    tmp_path: pathlib.Path,
+) -> None:
+    home, root = _project(tmp_path, "libstate")
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, ["successful", "persisted", ""])
+
+    original = evidence["original"]
+    replacement = evidence["before_flush"]
+    assert replacement is not None, "ordinary reload must flush its newly computed candidate"
+    assert replacement["key"] == original["key"], "the helper edit must replace the same key"
+    assert replacement["value"] != original["value"]
+    assert replacement["manifest"] != original["manifest"]
+    assert replacement["sources"]["stage_helpers.py"] != original["sources"]["stage_helpers.py"]
+    assert replacement["producing_directory"] == str(root / "libstate")
+    assert evidence["after_flush"] == replacement, evidence
+    assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    assert evidence["reloads"][0]["error"] is None, evidence["reloads"]
+    assert evidence["reloads"][0]["stages_modified"] == ["test/process"]
+    assert [(event["stage"], event["status"]) for event in evidence["completions"]] == [
+        ("test/process", "ran")
+    ], evidence["completions"]
+    assert (root / "data" / "test" / "process.txt").read_text() == "replacement:FIRST\n"
+    with state.StateDB(root / "libstate", readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(original["key"])) == bytes.fromhex(replacement["value"])
+
+
+@pytest.mark.parametrize(
+    ("initial_config", "producing_directory", "change"),
+    [
+        pytest.param("{}\n", ".pivot", "config", id="default-config-edit"),
+        pytest.param("core:\n  state_dir: s1\n", "s1", "config", id="configured-config-edit"),
+        pytest.param("core:\n  state_dir: state\n", "s1", "symlink", id="configured-symlink-move"),
+    ],
+)
+def test_reload_pins_manifest_state_before_import(
+    tmp_path: pathlib.Path, initial_config: str, producing_directory: str, change: str
+) -> None:
+    home, root = _project(tmp_path, ".pivot")
+    (root / ".pivot" / "config.yaml").write_text(initial_config)
+    (root / "s1").mkdir()
+    (root / "s2").mkdir()
+    (root / "state").symlink_to("s1")
+
+    evidence = _helper_run_manifest_reload(tmp_path, home, root, ["pin", "persisted", change])
+
+    original = evidence["original"]
+    fresh = evidence["before_flush"]
+    assert fresh is not None, "the post-change stage must produce a candidate in the pinned dir"
+    assert fresh["key"] != original["key"], "an old retained candidate cannot prove pinning"
+    assert bytes.fromhex(fresh["key"]).startswith(b"sm:test/fresh\0")
+    assert fresh["sources"]["pipeline.py"] != original["sources"]["pipeline.py"]
+    assert fresh["producing_directory"] == str(root / producing_directory)
+    assert evidence["after_flush"] == fresh, evidence
+    assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    assert evidence["reloads"][0]["error"] is None, evidence["reloads"]
+    assert evidence["reloads"][0]["stages_added"] == ["test/fresh"]
+    assert evidence["reloads"][0]["stages_removed"] == ["test/process"]
+    assert not evidence["completions"], "the old target must disappear without starting a run"
+    with state.StateDB(root / producing_directory, readonly=True) as db:
+        assert db.get_raw(bytes.fromhex(fresh["key"])) == bytes.fromhex(fresh["value"])
+    assert not any((root / "s2").iterdir()), sorted((root / "s2").iterdir())

@@ -64,8 +64,7 @@ _logger = logging.getLogger(__name__)
 
 def _configure_watch_sources(
     eng: engine.Engine,
-    watch_paths: list[pathlib.Path],
-    debounce: int,
+    watch_source: engine_sources.FilesystemSource,
     *,
     force: bool,
     stages: list[str] | None,
@@ -78,7 +77,7 @@ def _configure_watch_sources(
     snapshot reaches it. It uses normal skip detection, so only stale stages execute unless
     ``force`` is set.
     """
-    eng.add_source(engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce))
+    eng.add_source(watch_source)
     eng.add_source(
         engine_sources.OneShotSource.from_request(
             eng.session_request(
@@ -615,6 +614,11 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 serve=serve,
                 socket_path=socket_path,
             )
+            # Construct on the CLI thread before the engine starts so quit owns watcher shutdown
+            # even during startup fingerprinting before FilesystemSource.run().
+            watch_source = engine_sources.FilesystemSource(
+                watch_paths=watch_paths, debounce_ms=debounce
+            )
             watch_engine: engine.Engine | None = None
 
             def conditions() -> dict[str, object]:
@@ -658,8 +662,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
 
                     _configure_watch_sources(
                         eng,
-                        watch_paths,
-                        debounce,
+                        watch_source,
                         force=force,
                         stages=stages_list,
                     )
@@ -673,6 +676,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 conditions=conditions,
                 oneshot=False,
                 suppress_keyboard_interrupt=True,
+                watch_source=watch_source,
             )
     else:
         # Non-TUI async mode
@@ -700,8 +704,7 @@ def _run_watch_mode(  # noqa: PLR0913 - many params needed for different modes
                 # Configure sources
                 _configure_watch_sources(
                     eng,
-                    watch_paths,
-                    debounce,
+                    engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce),
                     force=force,
                     stages=stages_list,
                 )
@@ -761,8 +764,7 @@ def _run_serve_mode(
             ) as eng:
                 _configure_watch_sources(
                     eng,
-                    watch_paths,
-                    debounce,
+                    engine_sources.FilesystemSource(watch_paths=watch_paths, debounce_ms=debounce),
                     force=force,
                     stages=stages_list,
                 )

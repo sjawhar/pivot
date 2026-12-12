@@ -1434,7 +1434,12 @@ async def _helper_watch_session(pipeline: PipelineLike) -> AsyncIterator[_Served
                 ready=ready,
             )
         )
-        repro._configure_watch_sources(eng, [root], 50, force=False, stages=None)
+        repro._configure_watch_sources(
+            eng,
+            sources.FilesystemSource(watch_paths=[root], debounce_ms=50),
+            force=False,
+            stages=None,
+        )
         async with anyio.create_task_group() as tg:
             tg.start_soon(functools.partial(eng.run, exit_on_completion=False))
             with anyio.fail_after(_RUN_TIMEOUT):
@@ -1731,13 +1736,11 @@ def _helper_hold_the_reload_import(
     reached, release = anyio.Event(), anyio.Event()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(
-        eng: engine.Engine, changed_paths: list[str]
-    ) -> dict[str, RegistryStageInfo] | str:
+    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
         if not reached.is_set():
             reached.set()
             await release.wait()
-        return await reload_registry(eng, changed_paths)
+        return await reload_registry(eng)
 
     monkeypatch.setattr(engine.Engine, "_reload_registry", _held)
     return reached, release
@@ -1752,10 +1755,8 @@ def _helper_hold_the_reload_after_its_import(
     reached, release = anyio.Event(), anyio.Event()
     reload_registry = engine.Engine._reload_registry
 
-    async def _held(
-        eng: engine.Engine, changed_paths: list[str]
-    ) -> dict[str, RegistryStageInfo] | str:
-        result = await reload_registry(eng, changed_paths)
+    async def _held(eng: engine.Engine) -> dict[str, RegistryStageInfo] | str:
+        result = await reload_registry(eng)
         if not reached.is_set():
             reached.set()
             await release.wait()
@@ -2078,7 +2079,7 @@ def _helper_hold_the_watcher_restart(
     awatch = watchfiles.awatch
 
     async def _held(
-        *paths: pathlib.Path, debounce: int, stop_event: anyio.Event
+        *paths: pathlib.Path, debounce: int, stop_event: threading.Event
     ) -> AsyncIterator[set[tuple[watchfiles.Change, str]]]:
         if not reached.is_set():
             reached.set()

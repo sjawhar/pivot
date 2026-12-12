@@ -89,7 +89,7 @@ While the pipeline is invalid (a missing input, or an edit the reload rejected),
 When Python files or `pipeline.py` change:
 
 1. FilesystemSource emits `CodeOrConfigChanged(paths=[...], data_paths=[...])`, one event for the whole batch: `data_paths` holds the batch's other changed files
-2. Engine invalidates caches and reloads registry
+2. Engine clears import and graph caches, then reloads registry
 3. Engine rebuilds bipartite graph and updates WatchCoordinator
 4. Engine updates FilesystemSource watch paths
 5. Engine re-runs every stage, or, in a session started with targets, those targets: a stage or
@@ -100,6 +100,13 @@ When Python files or `pipeline.py` change:
 The files in `data_paths` changed before the reload starts. If the reload starts a re-run of every stage, that re-run checks them and they start no run of their own: an editor that saves several buffers at once, or a checkout that changes `pipeline.py` and an input together, runs each stage once. A session started with targets re-runs only its targets, so its `data_paths` are handled as a data change once the re-run has started, and the stages they affect run as they would for a data change alone. If the reload starts no re-run, `data_paths` is handled as a data change once the reload ends: a pipeline left invalid drops it with a debug log (see below), and a valid pipeline with no stages finds no stage to run. If a run is in progress, the reload waits for that run to end, and `data_paths` is handled at once as a data change.
 
 A reload re-imports `pipeline.py`, fingerprints every stage and checks `params.yaml` in one daemon thread, so the RPC server, the TUI's event polling and cancellation keep running. That thread does every `sys.modules` change the reload makes (dropping project modules, importing the edited ones); the event loop then swaps in the new pipeline, emits `PipelineReloaded` and starts the re-run. Until the re-run has started, `run` and `commit` are refused at once with error `-32004` ("Engine is reloading"), and `explain` waits for the new pipeline. Reloads run one at a time. Ctrl-C or SIGTERM stops watch mode at once, even while an import is slow or never returns: the engine abandons the reload thread, and interpreter shutdown does not wait for a daemon thread. Cancelling the `FilesystemSource` also sets its watcher's stop event, so the watch thread ends within one poll step instead of at its 5 s timeout.
+
+Before importing user code, the reload accepts the new configuration and records its resolved state
+directory, including a symlink's current target. A refused configuration keeps the last good config
+and directory and prevents the import. Completed manifest-cache candidates stay in their producing
+directory, whether buffered or persisted, even when a reload is cancelled or rejected. Cache lookups
+still validate source digests and recorded evidence before reusing a candidate; a successful reload
+can replace it under the same key.
 
 A pipeline is invalid when it fails to load (a syntax error, no `pipeline` variable), a stage fails to fingerprint, or `params.yaml` fails its checks (it does not parse, a key names no stage, a field is not one of the stage's params, or a value is one its params field rejects), whether the startup snapshot finds it or an edit introduces it. A reload's config read also marks the pipeline invalid when it refuses a file. A run marks the pipeline invalid too, without running anything, when it loads a broken `params.yaml` before the watcher reports the edit, when a stage requests more of a resource than its capacity, or when a missing input leaves it no stage to run (`Stage '<stage>' depends on input '<name>' (path <path>), which does not exist`), as when an edit adds a stage before the file it reads exists. The Engine then logs `Pipeline invalid: <error>` and `Pipeline invalid - waiting for fix`, and emits `PipelineReloaded` with `error` set and the stages of the pipeline it still holds. While the pipeline is invalid, nothing runs and nothing is committed: RPC `run` and `commit` are refused with error `-32003`, and data changes and the startup run are dropped with a debug log, unless an input is missing (below). Data edited meanwhile therefore still differs from the stage locks, so the next edit that loads a good pipeline clears the error, reloads and reruns those stages.
 
@@ -185,12 +192,20 @@ Syntax errors or circular dependencies are reported and the Engine waits for a f
 
 ## Graceful Shutdown
 
-On `Ctrl+C` at the terminal, and on a `SIGTERM` to the `pivot` command's plain watch or serve mode (once or several times, to the process or its process group), Pivot takes the same steps:
+Without `--tui`, on `Ctrl+C` at the terminal, and on a `SIGTERM` to the `pivot` command's plain watch or serve mode (once or several times, to the process or its process group), Pivot takes the same steps:
 
 1. Running stages are interrupted mid-stage: each gets `WorkerTerminated` (a `KeyboardInterrupt`), its cleanup runs, and nothing it produced is committed (see [Stopping mid-stage](./execution.md#stopping-mid-stage))
 2. Pivot waits up to 10 s for the workers to exit, then kills any left with their child processes
 3. FilesystemSource stops watching
 4. Resources are released
+
+In watch TUI mode (`pivot repro --watch --tui`), quitting the TUI requests watch-engine cancellation, joins the event poller, and waits only for the CLI-owned `FilesystemSource` (`stop_and_wait()`) so its native watcher stops and closes before process finalization rather than being left to interpreter shutdown. It does not join the watch engine thread, unrelated shielded engine work, stage worker cleanup, or an uncooperative reload import thread, so quit stays prompt even if a reload import hangs or a coordinator operation waits on a lock (see [TUI Shutdown](./tui.md#shutdown)).
+
+RPC teardown is asynchronous relative to watch-TUI return. The RPC source owns its adopted
+socket claim until `AgentRpcSource.run()` finishes its real cleanup and releases it. Blocking
+`commit`, `diff_output` or `explain` query workers may retain that claim after the CLI returns;
+watch-TUI does not wait for them. The 2 s socket-wait backstop does not bound their work or the
+source's whole teardown.
 
 ## Performance
 

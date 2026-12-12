@@ -13,6 +13,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 import anyio
+import anyio.to_thread
 import pytest
 import watchfiles
 
@@ -97,10 +98,10 @@ class _Recorder:
 
 
 async def _helper_quiet_awatch(
-    *_paths: object, debounce: int, stop_event: anyio.Event
+    *_paths: object, debounce: int, stop_event: threading.Event
 ) -> AsyncGenerator[set[Any]]:
     """No filesystem events: the tests put the watcher's events on the input channel."""
-    await stop_event.wait()
+    await anyio.to_thread.run_sync(stop_event.wait)
     for batch in list[set[Any]]():
         yield batch
 
