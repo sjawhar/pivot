@@ -29,7 +29,8 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
     `classmethod`, or a raw Cython function must bind the identical function and correct receiver.
     A raw `cython_function_or_method` or `fused_cython_function` also needs its exact type's own
     native `__get__` wrapper: a type name, borrowed slot or subclass is not enough. This is the
-    only descriptor invocation in the proof. Its arguments follow where lookup found the entry:
+    only candidate binding descriptor invoked by the proof; native metadata readers also run.
+    The binding arguments follow where lookup found the entry:
     `(owner, type(owner))` for an instance's class or a class's metaclass, `(None, owner)` for a
     class's own MRO. The result must be an exact `MethodType` with identical `__func__` and
     `__self__`. No custom getter or method equality runs.

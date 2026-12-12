@@ -277,8 +277,9 @@ def _reduce_bound_method(
     receiver, whichever way its class is sent, must have no dictionary storage, or native
     dictionary storage with exact-string keys and no entry under the name. For a referenced
     receiver class, ``_referenced_method_binding`` proves the same function and receiver through
-    Python/Cython native binding or an exact classmethod. Only a Cython callable type's own native
-    ``__get__`` can run; no receiver hook, custom descriptor or class-namespace key equality runs.
+    Python/Cython native binding or an exact classmethod. Among candidate binding descriptors,
+    only a Cython callable type's own native ``__get__`` can run; native descriptors also read
+    metadata and storage. No receiver hook, custom descriptor or class-namespace key equality runs.
     The shared dictionary check and referenced binding proof require exact-string method names,
     callable type names and namespace keys before comparison.
 
