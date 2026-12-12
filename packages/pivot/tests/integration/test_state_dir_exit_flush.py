@@ -505,8 +505,6 @@ def _helper_assert_native_closed_before_finalization(records: list[dict[str, obj
 
 
 def test_quit_during_reload_preserves_active_native_resource(tmp_path: pathlib.Path) -> None:
-    # Job bet2680-quit-native-gnjqg, pinned diagnostic image: Python 3.13.5,
-    # watchfiles 1.1.1. RustNotify.watch was the faulting thread during finalization.
     home, root = _project(tmp_path, "s1")
     (root / "s1").mkdir()
     (root / "state").symlink_to("s1")
@@ -853,7 +851,6 @@ def _helper_run_manifest_reload(
     tmp_path: pathlib.Path, home: pathlib.Path, root: pathlib.Path, arguments: list[str]
 ) -> manifest_reload_probe.ReloadEvidence:
     # Isolate the intentionally abandoned import, including its import hooks, from pytest.
-    # All cases share the existing library-caller launcher rather than a second process harness.
     source = (
         "import runpy\n"
         "import sys\n\n"

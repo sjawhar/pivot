@@ -1824,7 +1824,7 @@ class _ObservedSource(agent_rpc.AgentRpcSource):
 
 
 def _held_commit(_pipeline):
-    # This is commit_stages itself, called inside handle_query's shielded to_thread worker.
+    # The RPC handler calls this replacement inside its shielded to_thread worker.
     _report("worker-entered", "entered")
     _worker_entered.set()
     _wait_for_release("worker-release", 60)
