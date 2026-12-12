@@ -73,9 +73,13 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   with an `ImportError` that names the supported range (`core._SUPPORTED_CLOUDPICKLE`).
   `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them, for the internals of a
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
-  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for the names of
-  the globals it sends with a function by value (`core._CODE_GLOBALS`); keep
-  `core._SUPPORTED_CLOUDPICKLE` in step, and check each before widening it.
+  `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for its original
+  global-name extractor (`core._CODE_GLOBALS`, cloudpickle's `_extract_code_globals`), which
+  `core._globals_sent` extends. Keep `core._SUPPORTED_CLOUDPICKLE` in step, and check each before
+  widening it. Also check the metadata cloudpickle's `_function_getnewargs` already supplies in
+  `base_globals`: `__package__`, `__name__`, `__path__` and `__file__`. The selector must not add
+  these again for a class body's prologue (`core._BASE_GLOBAL_NAMES`);
+  `test_the_skipped_base_global_names_are_those_cloudpickle_carries` checks this contract.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
   function's reduce or whether a module of the four kinds that
   `test_pivot_sends_a_module_by_value_where_cloudpickle_does` lists goes by value, and its control
@@ -83,6 +87,188 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
+- `core._globals_sent` selects the globals a function sent by value carries.
+  `core._cloudpickle_function_reduce` replaces the function state's `__globals__` before
+  `core._Bindings.add_function` inventories it; `core._Bindings._add_carried` uses the same
+  selector for functions carried by a module or class. It preserves cloudpickle's original
+  names, values and order, then adds module globals read through nested class-body `LOAD_NAME`
+  and class annotation-scope `LOAD_FROM_DICT_OR_GLOBALS`. Only names present in the function's
+  globals add values; absent names and ordinary builtins add nothing. Its tests are in
+  `tests/execution/test_worker_pickling.py`; an id below is a parameter id of
+  `test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpreter` (its table
+  `_CLASS_BODY_READS`) unless another test is named with it.
+  - `core._class_body_states` tracks names definitely bound before each instruction. A local
+    shadow suppresses capture only where it is definitely bound at the read: branch joins
+    intersect bindings, and deletion removes one. Exception-table edges carry the state before
+    each protected instruction, so a handler keeps only what is bound at every instruction that
+    can raise. Neither an empty handler-entry state nor the final try-block state is correct.
+    `SETUP_ANNOTATIONS` binds `__annotations__`. Definite assignment follows no correlation
+    between conditions, and a binding made only inside a loop is not definitely bound after it.
+  - `core._class_body_global_reads`, `core._eager_class_annotation_reads` and
+    `core._lazy_class_annotation_reads` distinguish evaluation points. Generic method
+    annotations read when the method is defined; lazy aliases are judged at later instructions
+    that may run code and force them, and at class completion: `core._class_annotation_points`
+    collects those points, and `core._judge_class_annotation_reads` judges each read against
+    them. `core._CLASS_SCOPE_READS` caches ordered `(name, falls_back, triggers)` facts per code
+    object, never values or the names held by `builtins`. `falls_back` says whether the class
+    statement can leave the read to the module; `triggers` are the names of `LOAD_NAME`
+    instructions that leave the read to the module only where the `builtins` module lacks those
+    names when the stage is pickled (an exit by exception, below). `core._globals_sent` reads
+    `builtins` at each pickle and sends a read that falls back, whose name `builtins` holds, or
+    one of whose triggers `builtins` lacks.
+  - `core._plain_class_statement` and `core._plain_build_call` read the enclosing code's build
+    call, without evaluating bases or metaclasses. A statement with no bases and no keywords
+    builds as `__build_class__(body, name)` and gets `type.__prepare__`'s exact-dict namespace.
+    Its name operations run no code, also for a decorated class or one with a closure
+    (`w4e-binding-after-a-lazy-alias`, `w14-decorated-plain-class-with-a-closure-read`). A bare
+    generic class `class Cap[T]:` is such a statement too (`w14b-bare-generic-class-is-plain`,
+    `w14b-bare-generic-class-nested-in-a-plain-class-is-plain`):
+    its build call adds only the compiler's `.generic_base`, a `typing.Generic[...]` whose
+    metaclass is `type`, within the bound on run-time replacements in the excluded events below.
+    Other statements (bases, keywords or `*`/`**` arguments, on a generic class too), and a body
+    whose build call is unidentified, can take a metaclass's `__prepare__` namespace. For these,
+    `core._class_scope_quiet` treats each of
+    `core._CLASS_NAMESPACE_OPS` as a possible forcing point: `LOAD_NAME`, `STORE_NAME`,
+    `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF`. The alias is judged
+    against bindings before the instruction
+    (`test_a_class_namespace_operation_can_force_an_alias_before_a_later_binding`). Name
+    analysis reads code only, never executing user code.
+  - `core._class_scope_quiet` counts every other instruction as a possible forcing point unless
+    it knows the instruction to be code-free: those of `core._CLASS_SCOPE_QUIET_OPS`, among them
+    `BUILD_LIST`, `LIST_APPEND`, `BUILD_CONST_KEY_MAP` (the constant keys of a dict display or
+    of keyword-only defaults) and `BUILD_STRING` (a joined string; each `FORMAT_*` of its fields
+    is a point); the intrinsics that make type parameters and aliases
+    (`core._CLASS_SCOPE_QUIET_INTRINSICS`); `LIST_EXTEND` only of the compiler's constant tuple
+    with no jump to it (`w5e-alias-forced-by-unpacking-a-conditional-into-a-list` jumps there
+    with another operand); and, in a plain statement, the `STORE_SUBSCR` of an annotated
+    attribute into the body's own `__annotations__`. That store stays code-free only while three
+    conditions hold (`core._compiler_owned_annotations`): the body never binds or deletes
+    `__annotations__`; it loads it only for annotation stores with a constant string key; and no
+    annotation scope of the body names it, nor does any scope of the body (an annotation scope, a
+    function, a nested class body or the body itself) read `__classdict__`, which holds the class
+    namespace, other than as the compiler does (`core._compiler_owned_classdict`): to build a
+    closure, to store `__classdictcell__`, to set the cell up, and to look up one name other than
+    `__classdict__` and `__annotations__` for an annotation scope. Any other use makes every
+    annotation store a point, since a key put into `__annotations__` that way can compare by user
+    code (`w21-annotation-store-after-the-body-stores-its-own-key`,
+    `w21-annotation-store-after-an-alias-escapes-the-annotations`,
+    `w21b-annotation-store-after-an-alias-reaches-the-class-namespace`,
+    `w21b-annotation-store-after-a-nested-class-reaches-the-class-namespace`,
+    `w21b-annotation-store-after-a-method-reaches-the-class-namespace`). So in a plain statement a
+    list display, a dict display with constant keys, a keyword-only default and an annotated
+    attribute are no forcing points of their own (`w19-common-class-body-shapes` and the other
+    `w19-…` ids). A one-key dict display compiles to `BUILD_MAP`, which hashes its keys, and
+    stays a point.
+  - A class statement that ends by an exception it does not handle lets the stage force a lazy
+    alias that escaped, against the namespace as the raise left it. So in a plain statement
+    `core._class_annotation_points` also counts a `DELETE_NAME` of a name not definitely bound
+    (`w20-class-statement-ended-by-a-delete`), and a `LOAD_NAME` of a name not definitely bound:
+    that load's name becomes a trigger of each lazy read whose name is not bound there, and
+    `core._globals_sent` sends the read where the `builtins` module lacks the trigger when the
+    stage is pickled (`w20b-class-statement-ended-by-a-deleted-global`). The function's globals
+    at pickle time prove nothing, since the stage can delete a global before the statement
+    runs. Instructions that run code, and explicit raises, are points already, and in a
+    statement that is not plain each name operation is one. Builtins added or removed at run
+    time, and a closure read of an unbound enclosing variable, add no point (excluded events,
+    below).
+  - Body bindings remain the proof even with bases or keywords
+    (`w12-binding-proven-in-a-class-with-a-base`). The analysis does not follow namespace
+    changes by a custom mapping, a metaclass's `__prepare__` or `__new__`, `__set_name__` or
+    `__init_subclass__` hooks, `locals()` or `exec`. A name only `__prepare__` seeds is a module
+    read (an accepted cost, below). Nor does it follow changes after the class statement.
+    `_CLASS_BODY_READS` keeps these boundary controls:
+    - `w10-binding-deleted-after-the-class`: the class binds `LIMIT = 3` and defines
+      `type A = LIMIT`; deleting `Cap.LIMIT` after the statement, before forcing the alias,
+      keeps the loud `NameError`, since no other read or point selects `LIMIT` and no builtin
+      holds it. No module fallback, stale class value or placeholder is substituted, and no
+      selected global is ever dropped to produce the error.
+    - `w10b-binding-replaced-after-the-class`: rebinding that existing class name to
+      `Cap.LIMIT = 9` before forcing the alias uses the live value `9`, without capturing the
+      same-named module lock.
+    - `w15-namespace-drops-a-body-binding`: a custom namespace that drops the body's `LIMIT`
+      binding keeps the loud `NameError` on the same terms. The analysis does not follow what
+      the namespace does with a body binding.
+  - A module global whose name the `builtins` module holds when the stage is pickled is sent
+    whenever a class scope reads that name, whatever the body binds. A lost class binding then
+    reads the module value, never the builtin, including after the statement or when a
+    namespace drops the binding (`w17-builtin-named-global-after-a-deleted-class-binding`,
+    `w17-builtin-named-global-after-a-dropped-class-binding`).
+  - The boundary has four accepted costs, each a contextual `UnsendableValueError` naming the
+    module value, for a stage that plain Python runs. They permit no stale value, placeholder or
+    broader refusal. `test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name` covers
+    each, by the ids named here:
+    - A name only other code binds, after or during the statement, still sends the module value
+      (`w10c-binding-added-after-the-class-statement`,
+      `w16-name-only-the-metaclass-namespace-binds`). A sendable module value lets the alias
+      return the later class value `3` (`w10c-binding-set-after-the-class`, in
+      `_CLASS_BODY_READS`), but a module lock is refused. Binding the name in the class body
+      avoids the refusal, also when only `__prepare__` would otherwise bind it.
+    - In a statement with bases or keywords, generic or not, a lazy scope created before the
+      body binds its name sends the module value; an unsendable one is refused. The alias's own
+      store can force it before the binding
+      (`w13-alias-before-the-binding-in-a-class-with-a-base`,
+      `w13-alias-before-the-binding-in-a-generic-class-with-a-base`). Bind the name before the
+      lazy scope to avoid the refusal.
+    - An unsendable module global sharing a builtin's name is refused when a class scope reads
+      that name, even with a class binding (`w17b-builtin-named-global-under-a-class-binding`).
+      Rename the module global, or the class binding and its reads, to a non-colliding name to
+      avoid the refusal.
+    - Definite assignment follows no correlation between conditions and no binding made only
+      inside a loop, and any instruction not known to be code-free counts as a point. Where that
+      leaves a possible read or point without a proven class binding, the module value is sent,
+      and an unsendable one is refused (`w18-binding-under-a-correlated-condition`,
+      `w18-binding-only-inside-a-loop`, and `w18-one-key-dict-display`, whose `BUILD_MAP` is
+      not shown code-free). Bind the name unconditionally before the read or the lazy alias, or
+      rename the class binding and its reads to a name no module global has, to avoid the
+      refusal.
+  - Excluded events add no point and select no name: builtins added or removed at run time, a
+    closure read of an unbound enclosing variable, finalizers and weakref callbacks, garbage
+    collection, other threads, signal handlers, trace/profile/monitoring hooks, and namespace
+    changes that other code makes through `__classdict__`, `locals()` or `exec` (such as a key
+    whose comparison runs code put into the namespace). Code that replaces or changes at run time
+    `__build_class__`, or a `typing` object or attribute that a bare generic class's build runs,
+    is not modelled either: what a type-parameter intrinsic calls, such as `typing._GenericAlias`,
+    and the `__mro_entries__` that `__build_class__` calls on the compiler's `.generic_base`. No
+    other run-time replacement is excluded. The function still carries one set of sent globals,
+    the union of the names every other read and point selected, so a lazy alias such an event
+    forces looks a name up as Python does (class namespace, sent globals, the worker's
+    builtins): it finds a module value another rule selected, or a builtin the stage added at
+    run time, and otherwise raises `NameError`.
+  - The bytecode and annotation-scope patterns are CPython 3.13's, including the immediate call
+    of a generic-parameter scope, `dis.Bytecode.exception_entries`, the code-free instructions
+    of `core._class_scope_quiet` and the two build-call patterns in `core._plain_build_call`.
+    Both start with `MAKE_FUNCTION`, any `SET_FUNCTION_ATTRIBUTE` instructions and the name's
+    `LOAD_CONST`. A class with no bases and no keywords then has `CALL 2`; a bare generic class
+    has `LOAD_DEREF` or `LOAD_FAST` of `.type_params`, or `LOAD_DEREF __classdict__` then
+    `LOAD_FROM_DICT_OR_DEREF .type_params` when the generic class is nested in a class body.
+    These are followed by `CALL_INTRINSIC_1 INTRINSIC_SUBSCRIPT_GENERIC`,
+    `STORE_FAST_LOAD_FAST` of `.generic_base` (or `STORE_FAST` then `LOAD_FAST` of it), then
+    `CALL 3`. Before a change that widens `requires-python` in `packages/pivot/pyproject.toml`
+    lands, run these tests of `test_worker_pickling.py` with
+    that change, under the proposed Python version. Their names hold `class_body`,
+    `class_namespace`, `class_scope` or `base_global`, and no other test's name there does:
+    ```bash
+    uv run --python <version> pytest packages/pivot/tests/execution/test_worker_pickling.py \
+      -k 'class_body or class_namespace or class_scope or base_global'
+    ```
+    - `test_a_class_body_in_code_sent_by_value_reads_its_globals_in_a_fresh_interpreter`: every
+      row of `_CLASS_BODY_READS`, the bare generic classes (`w14b-bare-generic-class-is-plain`,
+      `w14b-bare-generic-class-nested-in-a-plain-class-is-plain`) among them.
+    - `test_a_class_namespace_operation_can_force_an_alias_before_a_later_binding`: ids
+      `store-name`, `load-name` and `delete-name`.
+    - `test_the_accepted_class_scope_costs_refuse_the_module_lock_by_name`, the generic class
+      with a base (`w13-alias-before-the-binding-in-a-generic-class-with-a-base`) among them.
+    - `test_the_skipped_base_global_names_are_those_cloudpickle_carries`: the base globals.
+    - `test_the_pickler_sends_cloudpickles_globals_where_no_class_body_reads_another`:
+      cloudpickle's original globals, in their order.
+    - `test_a_class_body_reading_a_lock_is_refused_on_each_route_a_nested_function_is`: the
+      refusal for a function carried by a module or a class (`w6b-module-sent-whole`,
+      `w6b-method-of-a-class-sent-by-value`).
+    - `test_a_module_and_its_function_whose_class_body_reads_a_global_share_one_dictionary`: the
+      shared module dictionary.
+
+  This is a serialization rule, not broader acceptance of captured values. The stage pickle is no
+  part of a fingerprint or cache key (`run_history.compute_run_key`).
 - `core.Pickler.reducer_override`, `core._SubclassProbe.reducer_override`, `core._JobPickler`
   and `core._ModuleTrialPickler` share one serialization policy: a change to one affects all.
   Read their docstrings and `docs/architecture/execution.md`, "Library wrappers and values Pivot

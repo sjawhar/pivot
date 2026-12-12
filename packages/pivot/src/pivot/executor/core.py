@@ -7,9 +7,12 @@ import builtins
 import collections
 import contextlib
 import copyreg
+import dis
 import functools
 import importlib
+import inspect
 import io
+import itertools
 import logging
 import multiprocessing as mp
 import multiprocessing.context
@@ -495,12 +498,14 @@ _SUPPORTED_CLOUDPICKLE: Final = "cloudpickle>=3.0,<3.2"
 # namespace, its reduce of a module (``_module_reduce``), which ``Pickler`` keeps for a module it
 # sends by reference and ``_JobPickler``'s dispatch table for a module that has no module version
 # (``_reduce_module``), and the names of the globals a code object reads
-# (``_extract_code_globals``), whose values it sends with a function by value, which
-# ``_Bindings.add_module`` takes for each function of a module sent whole before any attribute
-# of the module pickles, and ``_Bindings.add_class`` for each function a class sent by value
-# carries before any entry of the class's dictionary pickles. ``Pickler.dump`` defers the first
-# own-reduction failure that is not yet a direct read and continues the same, already-failed dump
-# to find later reads. It never replays a pickle or a failed reducer to diagnose that failure.
+# (``_extract_code_globals``). ``_globals_sent`` keeps those names first and adds class-body and
+# class-annotation reads, except the module attributes ``_BASE_GLOBAL_NAMES`` already carries in
+# cloudpickle's ``base_globals``.
+# ``_Bindings.add_module`` takes these reads for each function of a module sent whole before any
+# attribute pickles, and ``_Bindings.add_class`` for each function a class sent by value carries
+# before any entry of its dictionary pickles. ``Pickler.dump`` defers the first own-reduction
+# failure that is not yet a direct read and continues the same, already-failed dump to find later
+# reads. It never replays a pickle or a failed reducer to diagnose that failure.
 try:
     _TRACKED_CLASSES: Final[Mapping[str, type]] = cloudpickle_module._DYNAMIC_CLASS_TRACKER_BY_ID  # pyright: ignore[reportPrivateUsage] - cloudpickle keeps no public class tracker
     _MAKE_FUNCTION: Final = cloudpickle_module._make_function  # pyright: ignore[reportPrivateUsage] - cloudpickle's reduce of a function names it
@@ -513,6 +518,594 @@ except AttributeError as error:
         + f"installed: it has no {error.name}, which Pivot's executor reads. "
         + "Install a supported cloudpickle."
     ) from error
+
+
+# cloudpickle's private ``Pickler._function_getnewargs`` puts these module attributes in
+# ``base_globals``, so adding them again for a class body's prologue would change every pickle.
+_BASE_GLOBAL_NAMES: Final = frozenset({"__package__", "__name__", "__path__", "__file__"})
+
+# Each class-scope read of a code object, in code order (``_class_scope_reads``): its name, whether
+# the class statement can leave it to the module, and its triggers, the names of the ``LOAD_NAME``
+# instructions that leave it to the module only where the ``builtins`` module lacks their names.
+# Such a load raises ``NameError`` and ends the class statement, after which the stage can force a
+# lazy scope that escaped, against the namespace as the raise left it. As cloudpickle caches
+# ``_extract_code_globals``, keep facts of the code only: never a function's changing values, nor
+# the names the ``builtins`` module holds, which ``_globals_sent`` reads at each pickle.
+type _ClassScopeReads = tuple[tuple[str, bool, frozenset[str]], ...]
+# The same facts by name while they are collected, in the order of each name's first read.
+type _ClassScopeNames = dict[str, tuple[bool, frozenset[str]]]
+_CLASS_SCOPE_READS: Final = weakref.WeakKeyDictionary[_stdlib_types.CodeType, _ClassScopeReads]()
+_CLASS_SCOPE_RETURNS: Final = frozenset({dis.opmap["RETURN_VALUE"], dis.opmap["RETURN_CONST"]})
+_CLASS_SCOPE_TERMINALS: Final = _CLASS_SCOPE_RETURNS | {
+    dis.opmap["RAISE_VARARGS"],
+    dis.opmap["RERAISE"],
+}
+_CLASS_SCOPE_UNCONDITIONAL_JUMPS: Final = frozenset(
+    dis.opmap[name] for name in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+)
+# These instructions cannot force a lazy class annotation to read its class dictionary: none calls
+# a method of a value. ``BUILD_CONST_KEY_MAP`` hashes only the compiler's tuple of constant keys,
+# and ``UNARY_NOT`` negates the bool that ``TO_BOOL`` made. ``BUILD_MAP``, ``BUILD_SET``,
+# ``TO_BOOL``, ``CONTAINS_OP``, comparisons, ``FOR_ITER`` and ``FORMAT_*`` call one,
+# ``LIST_EXTEND`` iterates its operand and ``STORE_SUBSCR`` compares its key with the keys of a
+# dict (``_class_scope_quiet``).
+_CLASS_SCOPE_QUIET_OPS: Final = frozenset(
+    dis.opmap[name]
+    for name in (
+        "NOP",
+        "RESUME",
+        "EXTENDED_ARG",
+        "LOAD_CONST",
+        "RETURN_CONST",
+        "RETURN_VALUE",
+        "LOAD_FAST",
+        "LOAD_FAST_CHECK",
+        "LOAD_FAST_AND_CLEAR",
+        "STORE_FAST",
+        "LOAD_DEREF",
+        "STORE_DEREF",
+        "LOAD_CLOSURE",
+        "MAKE_CELL",
+        "COPY_FREE_VARS",
+        "LOAD_LOCALS",
+        "PUSH_NULL",
+        "POP_TOP",
+        "COPY",
+        "SWAP",
+        "MAKE_FUNCTION",
+        "SET_FUNCTION_ATTRIBUTE",
+        "BUILD_TUPLE",
+        "JUMP_FORWARD",
+        "JUMP_BACKWARD",
+        "JUMP_BACKWARD_NO_INTERRUPT",
+        "POP_JUMP_IF_TRUE",
+        "POP_JUMP_IF_FALSE",
+        "POP_JUMP_IF_NONE",
+        "POP_JUMP_IF_NOT_NONE",
+        "BUILD_LIST",
+        "BUILD_CONST_KEY_MAP",
+        "BUILD_STRING",
+        "BUILD_SLICE",
+        "LIST_APPEND",
+        "IS_OP",
+        "UNARY_NOT",
+        "END_FOR",
+        "STORE_FAST_LOAD_FAST",
+        "LOAD_FAST_LOAD_FAST",
+        "STORE_FAST_STORE_FAST",
+    )
+)
+# The item operations of a class namespace. On the exact dict that ``type.__prepare__`` gives a
+# class statement with no bases and no keywords they run no code, but CPython 3.13 calls the
+# ``__getitem__``, ``__setitem__`` or ``__delitem__`` of a dict subclass or another mapping for
+# each, and any other class statement can take such a namespace from a metaclass ``__prepare__``.
+_CLASS_NAMESPACE_OPS: Final = frozenset(
+    dis.opmap[name]
+    for name in (
+        "LOAD_NAME",
+        "STORE_NAME",
+        "DELETE_NAME",
+        "SETUP_ANNOTATIONS",
+        "LOAD_FROM_DICT_OR_DEREF",
+    )
+)
+_CLASS_SCOPE_QUIET_INTRINSICS: Final = frozenset(
+    {
+        "INTRINSIC_TYPEVAR",
+        "INTRINSIC_PARAMSPEC",
+        "INTRINSIC_TYPEVARTUPLE",
+        "INTRINSIC_TYPEALIAS",
+        "INTRINSIC_TYPEVAR_WITH_BOUND",
+        "INTRINSIC_TYPEVAR_WITH_CONSTRAINTS",
+        "INTRINSIC_SET_TYPEPARAM_DEFAULT",
+        "INTRINSIC_SET_FUNCTION_TYPE_PARAMS",
+    }
+)
+# The rest of a bare generic class's build call after its one base is made: the compiler's
+# ``.generic_base`` is stored and loaded by one ``STORE_FAST_LOAD_FAST``, or by ``STORE_FAST``
+# and ``LOAD_FAST`` where the local's index is 16 or more, past that instruction's 4-bit fields.
+_GENERIC_BASE_CALLS: Final = (
+    (("STORE_FAST_LOAD_FAST", (".generic_base", ".generic_base")), ("CALL", 3)),
+    (("STORE_FAST", ".generic_base"), ("LOAD_FAST", ".generic_base"), ("CALL", 3)),
+)
+
+# An edge's flag selects the state before its source instruction, for an exception handler.
+type _ClassScopeSuccessors = list[list[tuple[int, bool]]]
+type _ClassScopeStates = tuple[list[dis.Instruction], _ClassScopeSuccessors, list[frozenset[str]]]
+# A point where other code can force a lazy annotation scope (``_class_annotation_points``): the
+# names definitely bound there, and the name of a ``LOAD_NAME`` that is a point only where the
+# ``builtins`` module lacks that name, or None for a point that always is one.
+type _ClassScopePoint = tuple[frozenset[str], str | None]
+
+
+def _globals_sent(func: _stdlib_types.FunctionType) -> dict[str, object]:
+    """The globals sent with ``func`` by value: cloudpickle's first, then each class-scope read
+    that the class statement can leave to the module, and each class-scope read of a name that the
+    ``builtins`` module holds now, whatever the class binds, so a class binding that other code
+    removes reads the module's value, never the builtin. A read also falls back where the
+    ``builtins`` module lacks one of its triggers now: that ``LOAD_NAME`` can then raise and end
+    the class statement while the read's name is unbound, whatever the function's globals hold
+    now, since the stage's own code can delete such a global before the statement runs."""
+    namespace = func.__globals__
+    sent = {name: namespace[name] for name in _CODE_GLOBALS(func.__code__) if name in namespace}
+    builtin = _MODULE_DICT(builtins)
+    for name, falls_back, triggers in _class_scope_reads(func.__code__):
+        if (
+            (falls_back or name in builtin or any(trigger not in builtin for trigger in triggers))
+            and name not in sent
+            and name not in _BASE_GLOBAL_NAMES
+            and name in namespace
+        ):
+            sent[name] = namespace[name]
+    return sent
+
+
+def _class_scope_reads(code: _stdlib_types.CodeType) -> _ClassScopeReads:
+    """Ordered reads of nested class bodies and their annotation scopes, each with whether the
+    class statement can leave it to the module and its triggers, from code only."""
+    cached = _CLASS_SCOPE_READS.get(code)
+    if cached is not None:
+        return cached
+    names = dict[str, tuple[bool, frozenset[str]]]()
+    # A function's own code has no build call to read, so a class body as its code is not plain.
+    _collect_class_scope_reads(code, (), names)
+    result = tuple((name, falls_back, triggers) for name, (falls_back, triggers) in names.items())
+    _CLASS_SCOPE_READS[code] = result
+    return result
+
+
+def _collect_class_scope_reads(
+    code: _stdlib_types.CodeType, enclosing: Sequence[dis.Instruction], names: _ClassScopeNames
+) -> None:
+    """Keep class-scope reads in code order, walking ordinary nested code independently. A class
+    body takes the shape of its class statement from ``enclosing``, the code that builds it. Only a
+    class body and its annotation scopes read their class namespace, so CPython 3.13 emits the
+    reads kept, ``LOAD_NAME`` and ``LOAD_FROM_DICT_OR_GLOBALS``, in no other code."""
+    if not code.co_flags & inspect.CO_OPTIMIZED:
+        _class_body_global_reads(code, _plain_class_statement(enclosing, code), names)
+        return
+    children = [child for child in code.co_consts if isinstance(child, _stdlib_types.CodeType)]
+    # Only a class body reads the code that builds it, so most functions carried by a whole module
+    # are never disassembled.
+    instructions: Sequence[dis.Instruction] = ()
+    if any(not child.co_flags & inspect.CO_OPTIMIZED for child in children):
+        instructions = list(dis.get_instructions(code))
+    for child in children:
+        _collect_class_scope_reads(child, instructions, names)
+
+
+def _keep_class_scope_read(
+    names: _ClassScopeNames, name: str, falls_back: bool, triggers: frozenset[str]
+) -> None:
+    """Keep a read at its name's first place; a name any of whose reads can fall back does, and
+    it keeps the triggers of all its reads."""
+    kept_falls_back, kept_triggers = names.get(name, (False, frozenset[str]()))
+    names[name] = (kept_falls_back or falls_back, kept_triggers | triggers)
+
+
+def _plain_class_statement(
+    enclosing: Sequence[dis.Instruction], body: _stdlib_types.CodeType
+) -> bool:
+    """Whether ``enclosing`` builds class body ``body`` only as ``__build_class__(body, name)``: a
+    class statement with no bases, keywords, ``*`` or ``**`` arguments, whose namespace is the
+    exact dict of ``type.__prepare__``. A bare generic class is such a statement too: its only base
+    is the compiler's ``.generic_base``, a ``typing.Generic[...]`` whose metaclass is ``type``,
+    while a generic class with another base or a keyword is not. Any other build call, or one not
+    found, can take a metaclass's namespace. Reads code only, never the bases or the metaclass,
+    which the statement computes when it runs."""
+    sites = [
+        index
+        for index, instruction in enumerate(enclosing)
+        if instruction.opname == "LOAD_CONST" and instruction.argval is body
+    ]
+    return bool(sites) and all(_plain_build_call(enclosing, index) for index in sites)
+
+
+def _plain_build_call(instructions: Sequence[dis.Instruction], start: int) -> bool:
+    """Whether CPython 3.13's build call of a class statement with no bases and no keywords follows
+    the class body's code constant at ``start``: ``MAKE_FUNCTION``, a ``SET_FUNCTION_ATTRIBUTE``
+    for each attribute such as its closure, the name's ``LOAD_CONST`` and ``CALL 2``. A bare
+    generic class loads ``.type_params`` with ``LOAD_DEREF`` or ``LOAD_FAST``, or with
+    ``LOAD_DEREF __classdict__`` then ``LOAD_FROM_DICT_OR_DEREF .type_params`` when its generic
+    scope can see an enclosing class. Its build call subscripts ``typing.Generic`` with those
+    parameters (``INTRINSIC_SUBSCRIPT_GENERIC``) and passes that ``.generic_base`` as its only base
+    with ``CALL 3``: its metaclass is ``type``. A generic class with another base or a keyword
+    passes more arguments, so it is not plain."""
+    following = (
+        instructions[index]
+        for index in range(start + 1, len(instructions))
+        if instructions[index].opname != "EXTENDED_ARG"
+    )
+    step = next(following, None)
+    if step is None or step.opname != "MAKE_FUNCTION":
+        return False
+    step = next(following, None)
+    while step is not None and step.opname == "SET_FUNCTION_ATTRIBUTE":
+        step = next(following, None)
+    if step is None or step.opname != "LOAD_CONST" or not isinstance(step.argval, str):
+        return False
+    step = next(following, None)
+    if step is not None and step.opname == "CALL":
+        return step.arg == 2
+    # Dotted names are the compiler's own, so neither load form can match a user base or keyword:
+    # LOAD_DEREF/LOAD_FAST of .type_params, or LOAD_DEREF __classdict__ then
+    # LOAD_FROM_DICT_OR_DEREF of .type_params when the generic scope can see an enclosing class.
+    if step is not None and step.opname == "LOAD_DEREF" and step.argval == "__classdict__":
+        step = next(following, None)
+        if step is None or step.opname != "LOAD_FROM_DICT_OR_DEREF":
+            return False
+    elif step is None or step.opname not in ("LOAD_DEREF", "LOAD_FAST"):
+        return False
+    if step.argval != ".type_params":
+        return False
+    step = next(following, None)
+    if (
+        step is None
+        or step.opname != "CALL_INTRINSIC_1"
+        or step.argrepr != "INTRINSIC_SUBSCRIPT_GENERIC"
+    ):
+        return False
+    rest = tuple((each.opname, each.argval) for each in itertools.islice(following, 3))
+    return any(rest[: len(tail)] == tail for tail in _GENERIC_BASE_CALLS)
+
+
+def _class_body_states(code: _stdlib_types.CodeType) -> _ClassScopeStates:
+    """The class body's control flow and definitely bound names before each instruction."""
+    instructions = list(dis.get_instructions(code))
+    offsets = {instruction.offset: index for index, instruction in enumerate(instructions)}
+    successors = [list[tuple[int, bool]]() for _ in instructions]
+    for index, instruction in enumerate(instructions):
+        if (
+            instruction.opcode not in _CLASS_SCOPE_TERMINALS
+            and instruction.opcode not in _CLASS_SCOPE_UNCONDITIONAL_JUMPS
+            and index + 1 < len(instructions)
+        ):
+            successors[index].append((index + 1, False))
+        if instruction.opcode in dis.hasjump:
+            successors[index].append((offsets[instruction.jump_target], False))
+    entries = cast(
+        "list[tuple[int, int, int, int, bool]]",
+        dis.Bytecode(code).exception_entries,  # pyright: ignore[reportAttributeAccessIssue] - typeshed omits the parsed exception table
+    )
+    for start, end, target, _, _ in entries:
+        handler = offsets[target]
+        for index, instruction in enumerate(instructions):
+            if start <= instruction.offset < end:
+                # A failing STORE_NAME must not promise its new binding to the handler.
+                successors[index].append((handler, True))
+    incoming: list[frozenset[str] | None] = [None] * len(instructions)
+    incoming[0] = frozenset()
+    work = [0]
+    while work:
+        index = work.pop()
+        before = cast("frozenset[str]", incoming[index])
+        instruction = instructions[index]
+        after = before
+        if instruction.opname == "STORE_NAME":
+            after = before | {cast("str", instruction.argval)}
+        elif instruction.opname == "SETUP_ANNOTATIONS":
+            # It leaves ``__annotations__`` bound in any namespace, so a later load of it, as each
+            # annotated attribute's store makes, cannot raise and end the class statement.
+            after = before | {"__annotations__"}
+        elif instruction.opname == "DELETE_NAME":
+            after = before - {cast("str", instruction.argval)}
+        for target, takes_before in successors[index]:
+            carried = before if takes_before else after
+            previous = incoming[target]
+            joined = carried if previous is None else previous & carried
+            if joined != previous:
+                incoming[target] = joined
+                work.append(target)
+    return (
+        instructions,
+        successors,
+        [frozenset() if bound is None else bound for bound in incoming],
+    )
+
+
+def _class_scope_quiet(
+    instructions: Sequence[dis.Instruction], index: int, plain: bool, compiler_annotations: bool
+) -> bool:
+    """Whether the instruction at ``index`` cannot run code that evaluates a lazy annotation scope:
+    a namespace item operation runs none only in a class statement with no bases and no keywords
+    (``plain``). ``LIST_EXTEND`` runs none only on the constant tuple with which the compiler
+    builds a list display: it iterates any other operand, whose iterator can be user code. The
+    ``STORE_SUBSCR`` that stores an annotated attribute into the class body's own
+    ``__annotations__`` runs none only while no other code reaches that dict
+    (``compiler_annotations``, ``_compiler_owned_annotations``): its constant string key then
+    meets only the compiler's string keys, whose comparison runs no user code."""
+    instruction = instructions[index]
+    if instruction.opcode in _CLASS_NAMESPACE_OPS:
+        return plain
+    if instruction.opcode in _CLASS_SCOPE_QUIET_OPS:
+        return True
+    if instruction.opname == "LIST_EXTEND":
+        # A jump to it, as from one branch of a conditional expression, brings another operand.
+        previous = instructions[index - 1] if index else None
+        return (
+            previous is not None
+            and not instruction.is_jump_target
+            and previous.opname == "LOAD_CONST"
+            and isinstance(previous.argval, tuple)
+        )
+    if instruction.opname == "STORE_SUBSCR":
+        # As for ``LIST_EXTEND``, a jump to the store or to its key brings another dict or key.
+        if not compiler_annotations or index < 2 or instruction.is_jump_target:
+            return False
+        owner, key = instructions[index - 2], instructions[index - 1]
+        return (
+            owner.opname == "LOAD_NAME"
+            and owner.argval == "__annotations__"
+            and key.opname == "LOAD_CONST"
+            and isinstance(key.argval, str)
+            and not key.is_jump_target
+        )
+    return (
+        instruction.opname in ("CALL_INTRINSIC_1", "CALL_INTRINSIC_2")
+        and instruction.argrepr in _CLASS_SCOPE_QUIET_INTRINSICS
+    )
+
+
+def _compiler_owned_annotations(
+    code: _stdlib_types.CodeType, instructions: Sequence[dis.Instruction]
+) -> bool:
+    """Whether only the compiler's annotated-attribute stores reach the ``__annotations__`` dict
+    that ``SETUP_ANNOTATIONS`` makes for class body ``code``, whose ``instructions`` these are.
+    Three conditions make it so: the body never binds or deletes that name; it loads it only as
+    ``LOAD_NAME`` followed by a constant string key and ``STORE_SUBSCR``, an annotated attribute's
+    store; and no annotation scope of the body names it, nor does any scope of the body read
+    ``__classdict__`` other than as the compiler does (``_compiler_owned_classdict``). Any other
+    route to the dict, the class namespace that ``__classdict__`` holds included, can put a key
+    there whose comparison runs user code when a later annotation store meets it, and that code
+    can force a lazy scope."""
+    if not any(instruction.opname == "SETUP_ANNOTATIONS" for instruction in instructions):
+        return False
+    for index, instruction in enumerate(instructions):
+        if (
+            instruction.opcode not in _CLASS_NAMESPACE_OPS
+            or instruction.argval != "__annotations__"
+        ):
+            continue
+        following = instructions[index + 1 : index + 3]
+        if (
+            instruction.opname != "LOAD_NAME"
+            or [each.opname for each in following] != ["LOAD_CONST", "STORE_SUBSCR"]
+            or not isinstance(following[0].argval, str)
+        ):
+            return False
+    scopes = [child for child in code.co_consts if isinstance(child, _stdlib_types.CodeType)]
+    while scopes:
+        scope = scopes.pop()
+        if not _class_annotation_scope(scope):
+            continue
+        if "__annotations__" in scope.co_names or "__annotations__" in scope.co_freevars:
+            return False
+        scopes.extend(
+            child for child in scope.co_consts if isinstance(child, _stdlib_types.CodeType)
+        )
+    return _compiler_owned_classdict(code, instructions)
+
+
+def _compiler_owned_classdict(
+    code: _stdlib_types.CodeType, instructions: Sequence[dis.Instruction]
+) -> bool:
+    """Whether class body ``code``, whose ``instructions`` these are, and every scope under it at
+    any depth (annotation scopes, functions, nested class bodies) use ``__classdict__`` only as the
+    compiler does. ``LOAD_FAST`` or ``LOAD_CLOSURE`` of its cell builds a closure or stores
+    ``__classdictcell__``; ``MAKE_CELL``, and ``LOAD_LOCALS`` then ``STORE_DEREF``, set a class
+    body's cell up; ``LOAD_DEREF`` immediately followed by ``LOAD_FROM_DICT_OR_GLOBALS`` or
+    ``LOAD_FROM_DICT_OR_DEREF`` is an annotation scope's lookup of one name in the class namespace,
+    which hands no code the namespace unless that name is ``__classdict__`` or
+    ``__annotations__``. Any other use, such as an alias ``type B = __classdict__``, a method that
+    returns it or a nested class body that names it, hands user code the class namespace."""
+    if not _compiler_classdict_scope(instructions):
+        return False
+    scopes = [child for child in code.co_consts if isinstance(child, _stdlib_types.CodeType)]
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(
+            child for child in scope.co_consts if isinstance(child, _stdlib_types.CodeType)
+        )
+        # An instruction that names ``__classdict__`` takes the name from one of these tuples.
+        named = (*scope.co_names, *scope.co_varnames, *scope.co_cellvars, *scope.co_freevars)
+        if "__classdict__" in named and not _compiler_classdict_scope(
+            list(dis.get_instructions(scope))
+        ):
+            return False
+    return True
+
+
+def _compiler_classdict_scope(instructions: Sequence[dis.Instruction]) -> bool:
+    """Whether each of one scope's ``instructions`` that names ``__classdict__`` is a use of the
+    compiler's (``_compiler_owned_classdict``)."""
+    steps = [each for each in instructions if each.opname != "EXTENDED_ARG"]
+    for index, step in enumerate(steps):
+        argval = cast("object", step.argval)
+        # A superinstruction such as ``LOAD_FAST_LOAD_FAST`` names a tuple of locals.
+        names = cast("tuple[object, ...]", argval) if isinstance(argval, tuple) else (argval,)
+        if step.opcode in dis.hasconst or "__classdict__" not in names:
+            continue
+        if step.opname in ("LOAD_FAST", "LOAD_CLOSURE", "MAKE_CELL"):
+            continue
+        if step.opname == "STORE_DEREF" and index and steps[index - 1].opname == "LOAD_LOCALS":
+            continue
+        lookup = steps[index + 1] if index + 1 < len(steps) else None
+        if (
+            step.opname != "LOAD_DEREF"
+            or lookup is None
+            or lookup.opname not in ("LOAD_FROM_DICT_OR_GLOBALS", "LOAD_FROM_DICT_OR_DEREF")
+            or lookup.argval in ("__classdict__", "__annotations__")
+        ):
+            return False
+    return True
+
+
+def _class_annotation_scope(code: _stdlib_types.CodeType) -> bool:
+    """Whether ``code`` is an annotation scope that can read its enclosing class dictionary."""
+    return bool(code.co_flags & inspect.CO_OPTIMIZED) and "__classdict__" in code.co_freevars
+
+
+def _class_annotation_points(
+    flow: _ClassScopeStates, starts: Sequence[int], plain: bool, compiler_annotations: bool
+) -> list[_ClassScopePoint]:
+    """Bound names before every reachable instruction that can run other code, each namespace
+    item operation of a class statement that is not ``plain`` included, and at class completion.
+    An instruction that raises ``NameError`` can end the class statement, after which the stage
+    can force a lazy scope that escaped, against the namespace as the raise left it. Such a
+    namespace item operation of a ``plain`` statement is a point too: a ``DELETE_NAME`` of a name
+    not definitely bound, and a ``LOAD_NAME`` of one where the ``builtins`` module lacks that name
+    when the stage is pickled, so that point carries the name for ``_globals_sent`` to judge."""
+    instructions, successors, incoming = flow
+    seen = set(starts)
+    work = list(starts)
+    points = list[_ClassScopePoint]()
+    while work:
+        index = work.pop()
+        instruction = instructions[index]
+        bound = incoming[index]
+        if instruction.opcode in _CLASS_SCOPE_RETURNS or not _class_scope_quiet(
+            instructions, index, plain, compiler_annotations
+        ):
+            points.append((bound, None))
+        elif instruction.opname in ("DELETE_NAME", "LOAD_NAME") and instruction.argval not in bound:
+            # The deletion always raises; the load raises only where no builtin has the name.
+            trigger = cast("str", instruction.argval) if instruction.opname == "LOAD_NAME" else None
+            points.append((bound, trigger))
+        for target, _ in successors[index]:
+            if target not in seen:
+                seen.add(target)
+                work.append(target)
+    return points
+
+
+def _class_body_global_reads(
+    code: _stdlib_types.CodeType, plain: bool, names: _ClassScopeNames
+) -> None:
+    """Keep each class read, falling back to the module where the body has not definitely bound
+    it, and judge annotation reads where their code may run. The body's own bindings are the
+    proof also where a namespace that is not ``plain`` runs code: what that code does to the
+    namespace is not followed. Whether only the compiler's annotation stores reach the body's
+    ``__annotations__`` is a fact of the whole body, found once."""
+    flow = _class_body_states(code)
+    instructions, successors, incoming = flow
+    compiler_annotations = plain and _compiler_owned_annotations(code, instructions)
+    for index, instruction in enumerate(instructions):
+        if instruction.opname == "LOAD_NAME":
+            name = cast("str", instruction.argval)
+            _keep_class_scope_read(names, name, name not in incoming[index], frozenset[str]())
+    for index, instruction in enumerate(instructions):
+        if instruction.opname != "LOAD_CONST" or not isinstance(
+            instruction.argval, _stdlib_types.CodeType
+        ):
+            continue
+        child = instruction.argval
+        if not _class_annotation_scope(child):
+            _collect_class_scope_reads(child, instructions, names)
+            continue
+        if not child.co_name.startswith("<generic parameters of "):
+            points = _class_annotation_points(flow, [index], plain, compiler_annotations)
+            _lazy_class_annotation_reads(child, points, names)
+            continue
+        # CPython calls a generic-parameter scope immediately after making its function.
+        call = next(
+            (
+                following
+                for following in range(index + 1, len(instructions))
+                if instructions[following].opname == "CALL"
+            ),
+            None,
+        )
+        if call is None:
+            points = _class_annotation_points(flow, [index], plain, compiler_annotations)
+            _lazy_class_annotation_reads(child, points, names)
+            continue
+        later = _class_annotation_points(
+            flow, [target for target, _ in successors[call]], plain, compiler_annotations
+        )
+        _eager_class_annotation_reads(child, incoming[call], later, plain, names)
+
+
+def _judge_class_annotation_reads(
+    code: _stdlib_types.CodeType, points: list[_ClassScopePoint], names: _ClassScopeNames
+) -> None:
+    """Keep each read of an annotation scope, falling back to the module unless every possible
+    evaluation point binds the name; a point that is one only where the ``builtins`` module lacks
+    its ``LOAD_NAME``'s name and does not bind the read's name gives the read that trigger."""
+    # No evaluation point means the lazy scope cannot read the name.
+    if not points:
+        return
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == "LOAD_FROM_DICT_OR_GLOBALS":
+            name = cast("str", instruction.argval)
+            falls_back = any(name not in bound for bound, trigger in points if trigger is None)
+            triggers = frozenset(
+                trigger for bound, trigger in points if trigger is not None and name not in bound
+            )
+            _keep_class_scope_read(names, name, falls_back, triggers)
+
+
+def _eager_class_annotation_reads(
+    scope: _stdlib_types.CodeType,
+    here: frozenset[str],
+    later: list[_ClassScopePoint],
+    plain: bool,
+    names: _ClassScopeNames,
+) -> None:
+    """Read generic parameters at their call, with lazy children also able to run later. The
+    scope reads its class's namespace, so ``plain`` is the class statement's; it is no class body,
+    so no store of it is an annotated attribute's."""
+    _judge_class_annotation_reads(scope, [(here, None)], names)
+    instructions = list(dis.get_instructions(scope))
+    for index, instruction in enumerate(instructions):
+        if instruction.opname != "LOAD_CONST" or not isinstance(
+            instruction.argval, _stdlib_types.CodeType
+        ):
+            continue
+        child = instruction.argval
+        if not _class_annotation_scope(child):
+            _collect_class_scope_reads(child, instructions, names)
+            continue
+        runs_code = any(
+            not _class_scope_quiet(instructions, following, plain, False)
+            for following in range(index + 1, len(instructions))
+        )
+        points = [*later, (here, None)] if runs_code else later
+        _lazy_class_annotation_reads(child, points, names)
+
+
+def _lazy_class_annotation_reads(
+    scope: _stdlib_types.CodeType, points: list[_ClassScopePoint], names: _ClassScopeNames
+) -> None:
+    """Read lazy scopes against the class statement, not later changes to the resulting class."""
+    _judge_class_annotation_reads(scope, points, names)
+    for child in scope.co_consts:
+        if not isinstance(child, _stdlib_types.CodeType):
+            continue
+        if _class_annotation_scope(child):
+            _lazy_class_annotation_reads(child, points, names)
+        else:
+            # A lazy scope is an expression, which holds no class statement and so no build call.
+            _collect_class_scope_reads(child, (), names)
 
 
 class Pickler(cloudpickle.Pickler):
@@ -721,10 +1314,11 @@ def _cloudpickle_function_reduce(
     """cloudpickle's own reduce of ``func``, which it sends by value, in the form
     ``_FunctionReduce`` (``_is_function_reduce``): a reduce of another form raises
     ``pickle.PicklingError`` naming the installed cloudpickle and ``_SUPPORTED_CLOUDPICKLE``,
-    so nothing of the function reaches the loading process. ``bindings`` then keep each value
-    the function's code reads from outside its body (``_Bindings.add_function``), before pickle
-    reaches any of them. ``Pickler``, ``_JobPickler`` and ``_SubclassProbe`` reduce a function
-    sent by value here."""
+    so nothing of the function reaches the loading process. ``_globals_sent`` replaces its
+    ``__globals__`` state with cloudpickle's globals followed by class-scope reads. ``bindings``
+    then keep those same globals and each other value the function's
+    code reads from outside its body (``_Bindings.add_function``), before pickle reaches any of
+    them. ``Pickler``, ``_JobPickler`` and ``_SubclassProbe`` reduce a function sent by value here."""
     reduced = cloudpickle.Pickler._dynamic_function_reduce(pickler, func)
     if not _is_function_reduce(reduced):
         raise pickle.PicklingError(
@@ -733,7 +1327,9 @@ def _cloudpickle_function_reduce(
             + f"{_SUPPORTED_CLOUDPICKLE}."
         )
     _, slot_state = cast("_FunctionState", reduced[2])
-    bindings.add_function(func, cast("dict[str, object]", slot_state["__globals__"]))
+    sent = _globals_sent(func)
+    slot_state["__globals__"] = sent
+    bindings.add_function(func, sent)
     return reduced
 
 
@@ -771,8 +1367,9 @@ class _Bindings:
     """The bindings through which one pickle reaches what it sends, kept as it reaches the places
     that bind them, for the refusal, ``exceptions.UnsendableValueError``
     (``_reduce_other_object``), to name what holds the object it refuses (``binding``): each global
-    (cloudpickle's extracted ``__globals__``), positional default, keyword-only default and closure
-    variable of a function sent by value, by its name (``add_function``), and each attribute of a
+    (``_globals_sent``: cloudpickle's extracted ``__globals__`` plus class-scope reads), positional
+    default, keyword-only default and closure variable of a function
+    sent by value, by its name (``add_function``), and each attribute of a
     module and each entry of the dictionary of a class sent by value, through the module's name or
     the class's qualified name (``add_namespace``, ``add_module``, ``add_class``). An object's
     first binding stays its own. Where ``reads`` is set, the values that a function's code reads
@@ -884,11 +1481,8 @@ class _Bindings:
 
     def _add_carried(self, func: _stdlib_types.FunctionType) -> None:
         """Keep what ``func``, a function the pickle sends by value, reads directly
-        (``add_function``), its globals being those cloudpickle sends with it
-        (``_CODE_GLOBALS``), as ``func.__globals__`` holds them."""
-        namespace = func.__globals__
-        names = _CODE_GLOBALS(func.__code__)
-        self.add_function(func, {name: namespace[name] for name in names if name in namespace})
+        (``add_function``), with the globals ``_globals_sent`` gives it."""
+        self.add_function(func, _globals_sent(func))
 
 
 def _functions_carried(
