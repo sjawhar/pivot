@@ -2550,7 +2550,6 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 ), "watch quit did not set the real native watcher's stop event"
                 gates["final-release"].write(b"x")
 
-                # This test-owned bound fails M-join before finally can release the worker.
                 returned = _helper_wait_probe(command, (reports / "cli-return").exists)
                 before = _helper_rpc_quit_snapshot(command, reports)
                 (reports / "before-worker-release.json").write_text(json.dumps(before) + "\n")

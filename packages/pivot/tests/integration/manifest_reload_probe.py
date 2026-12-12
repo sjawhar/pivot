@@ -259,7 +259,6 @@ async def _helper_reload(
                 if mode == "config-refused":
                     assert config_io.get_merged_config() is last_good_config
                     assert state_dir.resolution_for(root) is last_good_resolution
-                    # The config refusal must leave the Engine's actual loaded object alone.
                     assert eng._pipeline is pipeline
                 tasks.cancel_scope.cancel()
     if entered_read is not None and mode == "rejected":
