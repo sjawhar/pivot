@@ -207,12 +207,11 @@ discovery's checked loader):
   startup, an initial audit hook refusing `sys.monitoring.register_callback`, or a mid-arming
   monitoring failure), Pivot leaves every existing monitoring and tracing tool untouched and falls
   back to deferred main-thread signal redelivery from the worker's watchdog thread (`tgkill`,
-  falling back to `pthread_kill`), shielding active `sys.unraisablehook` and `sys.settrace`
-  callbacks so the stage's `KeyboardInterrupt` cleanup still runs within the original 10 s grace.
-  If neither monitoring nor the watchdog can arm recovery, the discarded report is forwarded
-  unchanged and `interrupted` is cleared. Under stock CPython 3.13, a discarded callback on the
-  final instruction of a `try:` block immediately before a `return` outside its exception-table
-  range cannot re-enter that `try:` handler even with a free monitoring ID; nothing is committed.
+  falling back to `os.kill` when `tgkill` is unavailable, and to `pthread_kill` only if that
+  raises), shielding active `sys.unraisablehook` and `sys.settrace` callbacks (including delegated
+  local tracers) so the stage's `KeyboardInterrupt` cleanup still runs within the original 10 s
+  grace. If neither monitoring nor the watchdog can arm recovery, the discarded report is forwarded
+  unchanged and `interrupted` is cleared.
   Replacing `sys.unraisablehook`, rewriting `exc.__traceback__` (for example with
   `with_traceback(None)`), clearing exceptions in native code without reporting, or catching and
   swallowing the stop in an observer can bypass recovery, as swallowing `KeyboardInterrupt` can.

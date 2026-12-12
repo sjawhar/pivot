@@ -35,6 +35,7 @@ import termios
 import textwrap
 import threading
 import time
+import types as stdlib_types
 import weakref
 import zipfile
 import zipimport
@@ -66,7 +67,7 @@ from tests import helpers
 if TYPE_CHECKING:
     import multiprocessing as mp
     from collections.abc import Callable, Mapping
-    from types import ModuleType
+    from types import FrameType, ModuleType
 
 
 def _drain(output_queue: mp.Queue[OutputMessage]) -> list[OutputMessage]:
@@ -3121,49 +3122,208 @@ def test_background_child_holding_stage_stdout_does_not_keep_the_worker_alive(
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
+class _DiscardingStopFinalizer:
+    raised: list[worker.WorkerTerminated]
+
+    def __init__(self, raised: list[worker.WorkerTerminated]) -> None:
+        self.raised = raised
+
+    def __del__(self) -> None:
+        try:
+            worker._raise_stop(sys._getframe(0))
+        except worker.WorkerTerminated as exc:
+            self.raised.append(exc)
+            raise
+
+
+_UNRECOVERABLE_RAISED: list[worker.WorkerTerminated] = []
+_UNRECOVERABLE_OBSERVED: list[str] = []
+
+
+def _helper_unrecoverable_discard(data: str) -> str:
+    worker._stop.stop_requested = True
+    subject = _DiscardingStopFinalizer(_UNRECOVERABLE_RAISED)
+    del subject
+    _UNRECOVERABLE_OBSERVED.append("discard returned")
+    try:
+        worker._interrupt_stage(signal.SIGINT, sys._getframe(0))
+    except worker.WorkerTerminated:
+        _UNRECOVERABLE_OBSERVED.append("next stop delivered")
+    return data
+
+
 def test_recover_discarded_stop_forwards_report_and_clears_latch_when_no_recovery_channel_is_available(
     monkeypatch: pytest.MonkeyPatch,
     project: pathlib.Path,
     worker_env: pathlib.Path,
     output_queue: mp.Queue[OutputMessage],
 ) -> None:
-    """When neither a monitoring tool nor the watchdog redelivery thread can arm recovery, a
-    confirmed discarded stop clears the interrupted latch and forwards the exact report unchanged."""
     forwarded: list[sys.UnraisableHookArgs] = []
-    observed = list[tuple[bool, object]]()
+    observed = list[str]()
     raised = list[worker.WorkerTerminated]()
-    state = worker._StopState(previous_unraisablehook=forwarded.append)
-    monkeypatch.setattr(worker, "_stop", state)
-
-    class _DiscardingFinalizer:
-        def __del__(self) -> None:
-            try:
-                worker._raise_stop(sys._getframe(0))
-            except worker.WorkerTerminated as exc:
-                raised.append(exc)
-                raise
-
-    def _unrecoverable_discard(data: str) -> str:
-        state.stop_requested = True
-        subject = _DiscardingFinalizer()
-        del subject
-        observed.append((state.interrupted, state.interrupted_exc))
-        return data
-
-    original_hook = sys.unraisablehook
-    sys.unraisablehook = worker._recover_discarded_stop
-    try:
-        result = worker.execute_stage(
-            helpers.WORKER_STAGE,
-            helpers.worker_stage_info(_unrecoverable_discard, project, worker_env),
-            worker_env,
-            output_queue,
-        )
-    finally:
-        sys.unraisablehook = original_hook
+    monkeypatch.setattr(sys.modules[__name__], "_UNRECOVERABLE_RAISED", raised)
+    monkeypatch.setattr(sys.modules[__name__], "_UNRECOVERABLE_OBSERVED", observed)
+    stop = worker._StopState()
+    stop.recovery.previous_unraisablehook = forwarded.append
+    monkeypatch.setattr(worker, "_stop", stop)
+    monkeypatch.setattr(sys, "unraisablehook", worker._recover_discarded_stop)
+    result = worker.execute_stage(
+        helpers.WORKER_STAGE,
+        helpers.worker_stage_info(
+            _helper_unrecoverable_discard, project, worker_env, no_commit=False
+        ),
+        worker_env,
+        output_queue,
+    )
 
     assert result["status"] == StageStatus.FAILED, result["reason"]
-    assert observed == [(False, None)], observed
+    assert observed == ["discard returned", "next stop delivered"], observed
+    assert not helpers.worker_output_path(project).exists(), "a cancelled result writes no output"
+    stage_lock = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot"))
+    assert not stage_lock.path.exists(), "a cancelled result commits no lock"
     assert len(raised) == 1
     assert len(forwarded) == 1
     assert forwarded[0].exc_value is raised[0]
+    assert forwarded[0].exc_type is worker.WorkerTerminated
+    assert forwarded[0].exc_traceback is not None
+    assert forwarded[0].err_msg is None
+
+
+def _helper_traced_target() -> None:
+    _ = 1
+
+
+def _helper_local_trace(observed: list[bool], frame: FrameType, event: str, _arg: Any) -> Any:
+    if frame.f_code is _helper_traced_target.__code__ and event == "line":
+        observed.append(worker._in_active_trace_callback(sys._getframe(0)))
+    return frame.f_trace
+
+
+class _LocalTraceObserver:
+    observed: list[bool]
+
+    def __init__(self, observed: list[bool]) -> None:
+        self.observed = observed
+
+    def trace(self, frame: FrameType, event: str, arg: Any) -> Any:
+        return _helper_local_trace(self.observed, frame, event, arg)
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> Any:
+        return _helper_local_trace(self.observed, frame, event, arg)
+
+
+def _helper_function_local_trace(frame: FrameType, event: str, _arg: Any) -> Any:
+    if frame.f_code is _helper_traced_target.__code__ and event == "line":
+        trace = cast("stdlib_types.FunctionType", frame.f_trace)
+        observed = cast("list[bool]", trace.__dict__["observed"])
+        observed.append(worker._in_active_trace_callback(sys._getframe(0)))
+    return frame.f_trace
+
+
+def _helper_global_trace(local_trace: Any, frame: FrameType, _event: str, _arg: Any) -> Any:
+    if frame.f_code is _helper_traced_target.__code__:
+        return local_trace
+    return None
+
+
+@pytest.mark.parametrize("form", ["function", "bound-method", "callable", "partial"])
+def test_delegated_local_trace_callback_is_recognized_without_replacing_observers(
+    form: str,
+) -> None:
+    observed = list[bool]()
+    observer = _LocalTraceObserver(observed)
+    function_trace = stdlib_types.FunctionType(
+        _helper_function_local_trace.__code__, _helper_function_local_trace.__globals__
+    )
+    function_trace.__dict__["observed"] = observed
+    tracers = {
+        "function": function_trace,
+        "bound-method": observer.trace,
+        "callable": observer,
+        "partial": functools.partial(_helper_local_trace, observed),
+    }
+    global_trace = functools.partial(_helper_global_trace, tracers[form])
+    previous = sys.gettrace()
+    try:
+        sys.settrace(global_trace)
+        _helper_traced_target()
+        assert sys.gettrace() is global_trace, (
+            "callback detection must leave the observer installed"
+        )
+    finally:
+        sys.settrace(previous)
+
+    assert observed and all(observed), (
+        "a delegated local callback is still an active trace callback"
+    )
+
+
+def _helper_local_trace_helper(
+    observed: list[bool], frame: FrameType, event: str, _arg: Any
+) -> Any:
+    if frame.f_code is _helper_traced_target.__code__ and event == "line":
+        observed.append(worker._in_active_trace_callback(sys._getframe(0)))
+    return frame.f_trace
+
+
+def _helper_nested_local_trace(observed: list[bool], frame: FrameType, event: str, arg: Any) -> Any:
+    return _helper_local_trace_helper(observed, frame, event, arg)
+
+
+def test_helper_called_inside_delegated_local_trace_callback_is_recognized() -> None:
+    observed = list[bool]()
+    local_trace = functools.partial(_helper_nested_local_trace, observed)
+    global_trace = functools.partial(_helper_global_trace, local_trace)
+    previous = sys.gettrace()
+    try:
+        sys.settrace(global_trace)
+        _helper_traced_target()
+    finally:
+        sys.settrace(previous)
+
+    assert observed and all(observed), (
+        "nested helpers inside a local tracer are still in the callback"
+    )
+
+
+def _helper_raise_stop_holding_local(
+    references: list[weakref.ReferenceType[_Big]], origin: FrameType
+) -> None:
+    value = _Big()
+    references.append(weakref.ref(value))
+    exc = worker.WorkerTerminated()
+    worker._stop.recovery.begin(exc, sys._getframe(0), (origin,))
+    raise exc
+
+
+def _helper_acknowledge_stop(
+    references: list[weakref.ReferenceType[_Big]], acknowledgement: str
+) -> None:
+    frame = sys._getframe(0)
+    with contextlib.suppress(worker.WorkerTerminated):
+        _helper_raise_stop_holding_local(references, frame)
+    worker._stop.recovery.mode = "tracking"
+    if acknowledgement == "return":
+        worker._on_track_return(frame.f_code, 0, None)
+        return
+    worker._on_track_instruction(frame.f_code, 0, frame)
+
+
+@pytest.mark.parametrize("acknowledgement", ["return", "instruction"])
+def test_acknowledged_stop_releases_unwound_leaf_locals_without_uncancelling(
+    monkeypatch: pytest.MonkeyPatch, acknowledgement: str
+) -> None:
+    stop = worker._StopState(stop_requested=True, exit_requested=True)
+    monkeypatch.setattr(worker, "_stop", stop)
+    references = list[weakref.ReferenceType[_Big]]()
+    _helper_acknowledge_stop(references, acknowledgement)
+    gc.collect()
+
+    assert len(references) == 1 and references[0]() is None, (
+        "acknowledgement pins unwound leaf locals"
+    )
+    with pytest.raises(worker.WorkerTerminated):
+        worker._raise_if_stopped()
+    worker._begin_stage()
+    with pytest.raises(worker.WorkerTerminated):
+        worker._raise_if_stopped()

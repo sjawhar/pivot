@@ -1032,18 +1032,13 @@ When no `sys.monitoring` continuation can be armed (for example because IDs 3, 4
 already occupied before worker startup, an audit hook already refuses
 `sys.monitoring.register_callback` at startup, or a monitoring call fails mid-arming), Pivot
 leaves every existing monitoring and tracing tool untouched and falls back to deferred
-main-thread signal redelivery from the worker's watchdog thread (`tgkill`, or `pthread_kill` if
-unavailable). The watchdog shields `sys.unraisablehook` and active `sys.settrace` callbacks,
+main-thread signal redelivery from the worker's watchdog thread (`tgkill`, falling back to `os.kill`
+when `tgkill` is unavailable, and to `pthread_kill` only if that raises). The watchdog shields
+`sys.unraisablehook` and active `sys.settrace` callbacks (including delegated local tracers),
 then redelivers the stop signal once execution leaves them so the stage's `KeyboardInterrupt`
 cleanup runs within the original 10 s grace. If neither monitoring nor the watchdog can arm
 recovery, the discarded report is forwarded unchanged and `interrupted` is cleared so a later
 signal can still interrupt.
-
-Under stock CPython 3.13, if the discarded callback runs on the final instruction inside a `try:`
-block immediately before a `return` outside that `try:` block's exception-table range, CPython
-computes exception-handler lookup from the following instruction offset (`RETURN_CONST`) and
-cannot re-enter the `try:` block's handler even with a free monitoring ID. Nothing the stage
-produced is committed and the 10 s grace still bounds exit.
 
 A stage that replaces `sys.unraisablehook`, rewrites `exc.__traceback__` (for example with
 `with_traceback(None)`), clears exceptions in native code without reporting, or runs an observer
