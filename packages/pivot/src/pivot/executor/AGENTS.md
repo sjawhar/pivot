@@ -23,19 +23,28 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   - For a referenced receiver class, `core._referenced_method_binding` requires the native
     `object.__getattribute__` or `type.__getattribute__`, including an explicit alias. It reads
     native class, metaclass and descriptor MROs and namespaces after verifying exact-string keys,
-    respecting metaclass data-descriptor precedence. Only an exact plain function or `classmethod`
-    with the identical function and correct receiver proves the binding. No candidate getter or
-    method equality runs.
+    respecting metaclass data-descriptor precedence. An exact plain Python function, an exact
+    `classmethod`, or a raw Cython function must bind the identical function and correct receiver.
+    A raw `cython_function_or_method` or `fused_cython_function` also needs its exact type's own
+    native `__get__` wrapper: a type name, borrowed slot or subclass is not enough. This is the
+    only descriptor invocation in the proof. Its arguments follow where lookup found the entry:
+    `(owner, type(owner))` for an instance's class or a class's metaclass, `(None, owner)` for a
+    class's own MRO. The result must be an exact `MethodType` with identical `__func__` and
+    `__self__`. No custom getter or method equality runs.
   - For a class sent by value (`core._sent_by_value`), the first MRO class defining the name
     must be sent by reference, and lookup through `super(owner_class, owner)` must give this
     method. A class sent by value loads empty and gets its attributes last; a pydantic validator
     held in its own schema is not there yet. A base whose dictionary reaches a subclass can also
     lack that method (next item).
   Every unproved binding uses `types.MethodType(func, owner)`, preserving ad-hoc functions and
-  receiver aliases. Proven Cython classmethods such as `pd.Timestamp.now` and `fromordinal`
-  keep `getattr`, since pickle finds their functions only through the class. An opaque Cython
-  binding, including one behind a custom getter, can instead raise `UnsendableValueError` in
-  the coordinator before any worker runs. This refusal is safer than loading a wrong attribute.
+  receiver aliases. Proven Cython instance methods such as `pd.NaT.floor` and
+  `pd.offsets.BusinessHour().rollforward`, and classmethods such as `pd.Timestamp.now` and
+  `fromordinal`, keep `getattr`, since pickle finds their functions only through the class.
+  The accepted boundary is a Cython function behind a descriptor other than classmethod, or under
+  a custom getter. An unproved binding can raise `UnsendableValueError` in the coordinator before
+  any worker runs. A raw Cython function bound to its own class uses `MethodType` when native
+  lookup leaves it unbound; the raw function behind `NaT.floor` is then refused. This refusal is
+  safer than loading a wrong attribute.
   The metadata reads of `core._sent_by_value` can run metaclass code; the binding proof reads
   no receiver hook.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
