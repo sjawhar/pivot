@@ -125,21 +125,68 @@ Required test cases:
 
 ## Garbage collection at the recursion limit
 
-`test_recursion_gc_guard.py` checks deep-input refusals and fallbacks with cyclic garbage waiting.
-Its finalizers need 20 stack frames and record completion or failure. The tests arm automatic
+The boundary tests live in `packages/pivot/tests/test_recursion_gc_guard.py` for configuration
+and JSON consumers, and `packages/pivot/tests/fingerprint/test_recursion_gc.py` for
+`fingerprint.py` and `loaded_source.py`. Both files can run whole without forking or reaping.
+`packages/pivot/tests/test_gc_guard.py` holds the guard's nested-scope, overlapping-thread,
+failed-entry and real-fork cases.
+
+`packages/pivot/tests/recursion_gc_support.py` holds the finalizer, monitoring, run, GC-state
+and thread-overlap instrumentation. `packages/pivot/tests/recursion_gc_cases.py` defines each
+boundary once, with its deep-input and non-recursion-error preparations together. Rows 2, 3,
+5 and 6 use those same cases, partitioned by domain without a separate error inventory. The
+support modules contain no collected tests.
+
+The finalizers need 20 stack frames and record completion or failure. The tests arm automatic
 collection near the recursion limit with `sys.monitoring`, then compare the result with a clean
-run. They collect explicitly only before and after the walk: `gc.collect()` inside the walk would
-still collect while automatic collection is disabled, so it would not exercise the same case.
+run at the same stack depth. They collect explicitly only before and after the walk:
+`gc.collect()` inside the walk would still collect while automatic collection is disabled, so
+it would not exercise the same case.
 
 The harness pauses automatic collection only while converting a caught error to text, not
 around the call under test. Pydantic renders a refused input recursively again in
 `str(ValidationError)`, after the validator's own pause ends. That reporting walk must not
-introduce a second GC fault. A file-local fixture initializes Hypothesis's persistent Python GC
-timing callback, so isolated runs also exercise the process state left by earlier `@given` tests.
+introduce a second GC fault. Each test module has a local fixture that calls the shared
+initialization helper for Hypothesis's persistent Python GC timing callback. Isolated runs
+therefore also exercise the process state left by earlier `@given` tests, without a globally
+autouse fixture.
 
 Each guarded walk also has cases for a caller that disabled collection, a non-recursion error,
-and overlapping threads. The fork cases use real `os.fork()` and reap their children. Select the
-other test functions by name when the test environment must not fork.
+and overlapping threads. In the shared issue pod, run only small named non-fork checks:
+
+```bash
+uv run pytest \
+  packages/pivot/tests/test_gc_guard.py::test_gc_guard_nested_scopes_restore_state \
+  --cov --cov-fail-under=0
+```
+
+Whole boundary files perform no fork or reaper operations, but a full selection can exceed the
+pod's three-minute work limit. Send runs that exceed that limit to a Job; do not reduce the
+tests to make them fit. On a suitable machine without that work limit, run both complete
+boundary files and every non-fork guard function in one pytest process:
+
+```bash
+uv run pytest \
+  packages/pivot/tests/test_recursion_gc_guard.py \
+  packages/pivot/tests/fingerprint/test_recursion_gc.py \
+  packages/pivot/tests/test_gc_guard.py::test_gc_guard_nested_scopes_restore_state \
+  packages/pivot/tests/test_gc_guard.py::test_gc_guard_failed_entry_restores_state \
+  packages/pivot/tests/test_gc_guard.py::test_gc_guard_failed_entry_preserves_active_pause \
+  packages/pivot/tests/test_gc_guard.py::test_gc_guard_thread_overlap_keeps_gc_disabled_until_last_thread_exits \
+  --cov --cov-fail-under=0
+```
+
+The fork cases use real `os.fork()` and reap their children; one starts a subprocess that
+forks. Run the complete guard file only in remote CI or a Job, never in the shared issue pod.
+In that remote environment, run all three test files together:
+
+```bash
+uv run pytest \
+  packages/pivot/tests/test_recursion_gc_guard.py \
+  packages/pivot/tests/fingerprint/test_recursion_gc.py \
+  packages/pivot/tests/test_gc_guard.py \
+  --cov --cov-fail-under=0
+```
 
 Guard-entry cases inject one-shot failures before and after disabling GC or registering the
 calling thread. Failed `__enter__` gets no `__exit__`: entry must undo its collector and
