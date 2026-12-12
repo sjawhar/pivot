@@ -280,6 +280,8 @@ async def _helper_session(
             while not socket.exists():
                 assert proc.poll() is None, stderr.read_text()
                 await anyio.sleep(0.02)
+            # The path can exist after bind() but before listen().
+            await helpers.wait_for_socket(socket, timeout=_TIMEOUT)
         async with (
             await serve_test_support.Connection.open(socket) as client,
             await serve_test_support.Connection.open(socket) as poller,
