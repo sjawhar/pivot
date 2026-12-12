@@ -861,6 +861,7 @@ class Engine:
     # sent to a worker holds until it ends, and the decision that sent it there
     _settling: set[str]
     _settled: anyio.Event
+    _wake: concurrent.futures.Future[None] | None
     _held_artifact_locks: dict[str, artifact_lock.LockHandle]
     _decisions: dict[str, skip.Decision]
     # Held while the pool starts, so two settles that reach `run` together start one pool; the
@@ -1021,6 +1022,7 @@ class Engine:
         self._first_submission_workers = 0
         self._settling = set[str]()
         self._settled = anyio.Event()
+        self._wake = None
         self._held_artifact_locks = dict[str, artifact_lock.LockHandle]()
         self._decisions = dict[str, skip.Decision]()
         self._pool_lock = anyio.Lock()
@@ -3126,6 +3128,8 @@ class Engine:
                 settled.held.release()
             self._settling.discard(stage_name)
             self._settled.set()
+            if self._wake is not None and not self._wake.done():
+                self._wake.set_result(None)
         await self._start_ready_stages(scope)
 
     async def _fail_stage(self, stage_name: str, error: Exception, scope: _RunScope) -> None:
@@ -3269,9 +3273,19 @@ class Engine:
             # Snapshot futures keys before passing to thread to avoid "dictionary changed size
             # during iteration": the event loop can change _futures while the thread waits.
             snapshot = list(self._futures)
-            return await anyio.to_thread.run_sync(
-                lambda: self._wait_for_futures_snapshot(snapshot, timeout=0.1)
-            )
+            wake = concurrent.futures.Future[None]()
+            self._wake = wake
+            try:
+                done = await anyio.to_thread.run_sync(
+                    lambda: concurrent.futures.wait(
+                        [*snapshot, wake],
+                        timeout=0.1,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )[0]
+                )
+            finally:
+                self._wake = None
+            return {future for future in snapshot if future in done}
         settled = self._settled
         with anyio.move_on_after(0.1):
             await settled.wait()
