@@ -1,8 +1,11 @@
 import os
 import pathlib
+import pickle
 from collections.abc import Collection
 from difflib import get_close_matches
 from typing import ClassVar, override
+
+from pivot import display
 
 # Fuzzy matching constants
 _FUZZY_CUTOFF = 0.6
@@ -21,8 +24,9 @@ class PivotError(Exception):
     """Base exception for Pivot errors."""
 
     def format_user_message(self) -> str:
-        """Format a user-friendly error message."""
-        return str(self)
+        """Format a user-friendly error message: its text, a composed message kept as such
+        (``display.text_of``)."""
+        return display.text_of(self)
 
     def get_suggestion(self) -> str | None:
         """Return actionable suggestion for resolving the error."""
@@ -147,9 +151,9 @@ class DependencyNotFoundError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        msg = str(self)
+        msg = display.text_of(self)
         if match := _fuzzy_suggest(self._dep, self._available):
-            msg += f"\n  Did you mean: '{match}'?"
+            msg = display.compose("{msg}\n  Did you mean: '{match}'?", msg=msg, match=match)
         return msg
 
     @override
@@ -200,10 +204,12 @@ class MultipleDependencyError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        lines = [f"{len(self._errors)} missing dependency error(s):"]
-        for err in self._errors:
-            lines.append(f"  - {err.format_user_message()}")
-        return "\n".join(lines)
+        header = f"{len(self._errors)} missing dependency error(s):"
+        lines = [
+            display.compose("  - {message}", message=err.format_user_message())
+            for err in self._errors
+        ]
+        return display.join("\n", [header, *lines])
 
     @override
     def get_suggestion(self) -> str:
@@ -231,7 +237,7 @@ class StageNotFoundError(DAGError):
 
     @override
     def format_user_message(self) -> str:
-        msg = str(self)
+        msg = display.text_of(self)
         if self._available:
             # Limit to 3 suggestions to avoid overwhelming output
             suggestions = [
@@ -240,9 +246,17 @@ class StageNotFoundError(DAGError):
                 if (m := _fuzzy_suggest(u, self._available))
             ]
             if suggestions:
-                msg += f"\n  Did you mean: {', '.join(suggestions)}?"
+                msg = display.compose(
+                    "{msg}\n  Did you mean: {suggestions}?",
+                    msg=msg,
+                    suggestions=", ".join(suggestions),
+                )
                 if len(self._unknown) > 3:
-                    msg += f"\n  (showing first 3 of {len(self._unknown)} unknown stages)"
+                    msg = display.compose(
+                        "{msg}\n  (showing first 3 of {count} unknown stages)",
+                        msg=msg,
+                        count=len(self._unknown),
+                    )
         return msg
 
     @override
@@ -267,7 +281,7 @@ class TargetsLeftOutError(DAGError):
         noun = "target" if len(causes) == 1 else "targets"
         lines = [f"The run left out {len(causes)} {noun} for a missing input:"]
         lines.extend(f"  - {target}: {cause}" for target, cause in causes.items())
-        super().__init__("\n".join(lines))
+        super().__init__(display.join("\n", lines))
 
     @override
     def get_suggestion(self) -> str:
@@ -288,6 +302,21 @@ class PivotDBWriteTimeoutError(PivotError):
 
 class ExecutionError(PivotError):
     """Raised when pipeline execution fails."""
+
+
+class UnsendableValueError(PivotError, pickle.PicklingError):
+    """Raised while the coordinator pickles a stage for its worker, before the stage runs, for an
+    object the stage reads from outside its own body that the worker cannot import as the same
+    object and whose own type cannot pickle it whole (``executor.core.Pickler``). Its message is
+    one line: the binding that holds the object, the object's own type and the fix, to make it
+    inside the stage's code. The error the pickler raises has as its ``__cause__`` the pickle error
+    that refused the object. loky's feeder replaces that error with its own, so for the engine's
+    output ``executor.core.StageCall.refusal_for`` builds a new one from the recorded message
+    alone, with no cause and no traceback. The pickler of a stage's own process pools raises it
+    too (``executor.core._JobPickler``), for an object that advertises a function's name and that
+    the pool can neither send by reference nor pickle with its own type's reduce; there it reaches
+    the stage as the ``__cause__`` of the ``pickle.PicklingError`` that
+    ``executor.core._forking_reducer_override`` raises."""
 
 
 class CacheError(PivotError):
@@ -398,34 +427,109 @@ class CacheModeCollisionError(CacheError):
 
 class CorruptListingError(CacheError):
     """A directory listing is malformed or cannot be read, or its bytes do not hash to the
-    directory hash its lock or ``.pvt`` records. The message names the file."""
+    directory hash its lock or ``.pvt`` records. The message names the file.
+
+    Each subclass names one kind of refusal. Every handler of this class catches them all, and
+    the plain CLI names no class: only ``repro --tui``'s shutdown text, which names the error's
+    class (``cli._run_common.run_tui_with_engine``), shows a subclass's name.
+
+    One rule decides whether a remedy follows the error, and every printer that appends a remedy
+    uses it (``with_remedy`` for a line, ``get_suggestion`` for a tip): an error whose
+    ``__cause__`` is an ``OSError`` prints alone (``remedy`` is empty). Its message names the
+    entry and the operating system's reason, which is what to put right: a cache object that
+    cannot be read, which the remedy's ``pivot track --force`` would fail to read again until
+    access is given back, or a directory, or a link to one, in the way of a listing file that
+    ``listing.write`` cannot remove, whose message says what to move aside. For any other error,
+    ``remedy`` is its class's ``REMEDY``. ``listing._warn_stale``, which warns of a committed
+    file passed over rather than of an error, prints this class's ``REMEDY`` without the rule:
+    the refusal it warns of never has an ``OSError`` cause."""
 
     REMEDY: ClassVar[str] = (
-        "`pivot repro --force <stage>` rewrites a stage's listing and `pivot track --force "
-        + "<path>` a tracked directory's; `git checkout <the revision its lock or .pvt came "
-        + "from> -- <file>` restores the one committed with it"
+        "`git checkout <the revision its lock or .pvt came from> -- <file>` restores the one "
+        + "committed with it. If no copy is left, `pivot repro --force <stage>` rewrites a "
+        + "stage's listing; for a tracked directory, rename whatever is at its committed listing "
+        + "path, the `.pvt.listing` beside its `.pvt`, to an unused name in the same directory, "
+        + "then, with the directory present, `pivot track --force <path>` writes its listing again"
     )
-    """What puts the file right. The listing may be stale in git's index as well (a lock put
-    back without it, a merge), so ``git checkout -- <file>`` alone can change nothing."""
+    """What puts the file right, on one line, as it prints after the error and ``". "``. The
+    listing may be stale in git's index as well (a lock put back without it, a merge), so
+    ``git checkout -- <file>`` alone can change nothing. ``pivot track --force`` replaces nothing
+    at a listing path but a listing pivot wrote for that directory (``cli.track``), so the
+    tracked-directory step renames whatever is there first."""
+
+    @property
+    def remedy(self) -> str:
+        """The remedy that follows this error by the class's rule; ``""`` for none."""
+        return "" if isinstance(self.__cause__, OSError) else self.REMEDY
+
+    def with_remedy(self) -> str:
+        """The message, followed by ``". "`` and the ``remedy`` when there is one."""
+        remedy = self.remedy
+        return f"{self}. {remedy}" if remedy else str(self)
 
     @override
     def get_suggestion(self) -> str:
-        return f"`pivot pull` fetches the cache's copy of a listing a remote holds. {self.REMEDY}"
+        remedy = self.remedy
+        if not remedy:
+            return ""
+        return f"`pivot pull` fetches the cache's copy of a listing a remote holds. {remedy}"
 
 
 class ListingUnavailableError(CorruptListingError):
     """A directory's listing is unavailable, though a cache was read for it: the committed
-    listing file is refused (stale, empty or unreadable) and the cache holds no copy of it to
-    fall back on (the listing is lost, as in a fresh clone), or the cache's listing object
-    cannot be read (``__cause__`` is the ``OSError``). ``storage.listing`` raises it at those two
-    sites alone, with the message a ``CorruptListingError`` gave there in 0.10.4. A read with no
-    cache raises the committed file's own refusal, and a prefix directory of the cache that
-    cannot be searched raises its ``OSError``, as in 0.10.4. A restore in leave-out mode leaves
-    such a directory missing (``executor.tracked_restore``); every other reader takes it as any
-    ``CorruptListingError``: every handler of that class catches it, and the plain CLI prints
-    only its message. Only ``repro --tui``'s shutdown text, which names the error's class
-    (``cli._run_common.run_tui_with_engine``), shows ``ListingUnavailableError`` where 0.10.4
-    showed ``CorruptListingError``."""
+    listing file is refused (stale, empty or unreadable, or a directory or a symlink to one in
+    its place) and the cache holds no copy of it to fall back on (the listing is lost, as in a
+    fresh clone), when the message is that refusal's and ``__cause__`` the refusal; or the
+    cache's listing object cannot be read, when the message names the object with the operating
+    system's reason and ``__cause__`` is the ``OSError``. ``storage.listing`` raises it at those
+    two sites alone. A read with no cache raises the committed file's own refusal, and a prefix
+    directory of the cache that cannot be searched raises its ``OSError`` as it is. A restore in
+    leave-out mode leaves such a directory missing (``executor.tracked_restore``); every other
+    reader takes it as any ``CorruptListingError``."""
+
+
+class ListingCollisionError(CorruptListingError):
+    """Two listings at one directory hash hold different bytes: a committed listing file, or the
+    bytes being stored (``listing.store_object``), beside the cache's listing object. Pivot
+    cannot tell which one is the directory's listing."""
+
+    REMEDY: ClassVar[str] = (
+        "Keep both until you know which one lists the directory's files, then move the other "
+        + "one aside: the committed file to an unused name in the same directory, or the "
+        + "cache's copy out of the cache"
+    )
+    """Neither copy is known to be the directory's listing, and ``listing.store_object`` refuses
+    other bytes at the hash of the cache's copy, so the class remedy's steps can meet the same
+    collision again."""
+
+
+class CachedListingHashError(CorruptListingError):
+    """The cache's listing object holds bytes that do not hash to the directory hash it is
+    stored under (``storage.listing``)."""
+
+    REMEDY: ClassVar[str] = (
+        "Remove the cache's copy the error names, whose bytes hash to another value than the "
+        + "directory hash; then "
+        + CorruptListingError.REMEDY
+    )
+    """``listing.store_object`` refuses to store a listing over that copy, so the class remedy's
+    ``pivot track --force`` of the directory it lists meets it again until it is removed."""
+
+
+class ListingRecordMismatchError(CorruptListingError):
+    """The listing's bytes hash to the directory hash its record names, but they do not decode,
+    or they list another file count or size than the record holds: the listing is that
+    directory's, and the record (or this pivot) is what does not fit."""
+
+    REMEDY: ClassVar[str] = (
+        "The listing is the directory's, but this pivot cannot decode it, or it does not fit the "
+        + "record that names it. If a newer pivot wrote the listing, use that pivot. Otherwise the "
+        + "record is wrong: `git checkout <the revision the lock or .pvt came from> -- "
+        + "<the lock or .pvt>` restores the one committed with the listing, then "
+        + "`pivot checkout <path>` restores a tracked directory. If no copy is left, "
+        + "`pivot repro --force <stage>` rewrites a stage's lock without its run-cache row, "
+        + "and, with a tracked directory present, `pivot track --force <path>` rewrites its `.pvt`"
+    )
 
 
 class ListingMissingError(CacheError):
@@ -504,12 +608,16 @@ class TrackedFileMissingError(CacheError):
                 "A 'Cannot restore' warning above names the cause of each restore that failed. "
                 + "The other files are not in local cache."
             )
-        missing_list = "\n".join(lines)
-        message = f"The following tracked files are missing:\n{missing_list}\n\n{reason}"
+        message = display.compose(
+            "The following tracked files are missing:\n{missing}\n\n{reason}",
+            missing=display.join("\n", lines),
+            reason=reason,
+        )
         if self._overlaps:
-            message += (
-                "\nPivot does not run a stage whose output overlaps a file above. "
-                + "That stage replaces its output when it runs."
+            message = display.compose(
+                "{message}\nPivot does not run a stage whose output overlaps a file above. "
+                + "That stage replaces its output when it runs.",
+                message=message,
             )
         return message
 
@@ -668,7 +776,7 @@ class StateDirTargetError(ConfigError):
 
     @override
     def __reduce__(self) -> tuple[type, tuple[str, pathlib.Path, bool]]:
-        return (self.__class__, (str(self), self.path, self.fallback))
+        return (self.__class__, (display.text_of(self), self.path, self.fallback))
 
 
 class ConfigValidationError(ConfigError):
@@ -715,16 +823,22 @@ class PipelineNotFoundError(PivotError):
         return "Create pipeline.py to define your pipeline"
 
 
+class HiddenDependencyError(PivotError):
+    """A project module would hide a module imported by Pivot's child processes
+    (``executor.admission.refuse_hidden_dependencies``)."""
+
+
 def describe_error(error: BaseException) -> str:
     """The text a user reads for ``error``, never a Python repr.
 
-    A PivotError keeps its own message. An OSError is the operating system's message and the
-    path or paths it names, with no exception class: ``<strerror>: <path>``,
-    ``<strerror>: <path> -> <path2>``, or ``<strerror>`` when it names no path; one raised with
-    its own message and no error number keeps that message. Any other exception is one pivot did
-    not expect, named by its type: ``Unexpected <type>: <message>``.
+    A PivotError keeps its own message, a composed one kept as such (``display.text_of``). An
+    OSError is the operating system's message and the path or paths it names, with no exception
+    class: ``<strerror>: <path>``, ``<strerror>: <path> -> <path2>``, or ``<strerror>`` when it
+    names no path; one raised with its own message and no error number keeps that message. Any
+    other exception is one pivot did not expect, named by its type: ``Unexpected <type>:
+    <message>``.
     """
-    message = str(error)
+    message = display.text_of(error)
     if isinstance(error, PivotError):
         return message or type(error).__name__
     if isinstance(error, OSError):
@@ -735,7 +849,9 @@ def describe_error(error: BaseException) -> str:
         if message:
             return message
     kind = type(error).__name__
-    return f"Unexpected {kind}: {message}" if message else f"Unexpected {kind}"
+    if not message:
+        return f"Unexpected {kind}"
+    return display.compose("Unexpected {kind}: {message}", kind=kind, message=message)
 
 
 def _path_text(name: object) -> str:

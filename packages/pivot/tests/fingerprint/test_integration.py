@@ -6,6 +6,7 @@ import types
 from typing import TYPE_CHECKING
 
 import pytest
+from tests import helpers
 
 from pivot import exceptions, fingerprint
 
@@ -17,7 +18,8 @@ if TYPE_CHECKING:
 def module_dir(tmp_path: pathlib.Path) -> "Generator[pathlib.Path]":
     """Create a temporary directory for test modules and add to sys.path."""
     sys.path.insert(0, str(tmp_path))
-    yield tmp_path
+    with helpers.project_imports(tmp_path):
+        yield tmp_path
     sys.path.remove(str(tmp_path))
     # Clean up any modules we imported from this directory
     to_remove = [name for name in sys.modules if name.startswith("test_mod_")]

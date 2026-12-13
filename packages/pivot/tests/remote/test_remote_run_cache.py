@@ -64,9 +64,8 @@ from pivot.engine.types import EngineState
 from pivot.executor import worker
 from pivot.remote import blobs, gcs, keys, protocol, run_cache, storage
 from pivot.storage import artifact_lock, cache, listing, lock, naming, state
-from tests import conftest, test_reads
+from tests import conftest, helpers, test_reads
 from tests.cli import test_shared_run_cache as shared
-from tests.execution import test_worker_contracts as contracts
 from tests.remote import test_gcs_remote
 from tests.remote import test_run_cache_rows as rows
 
@@ -82,7 +81,7 @@ if TYPE_CHECKING:
 
 type _Remote = storage.S3Remote | gcs.GCSRemote
 
-_STAGE = contracts._STAGE
+_STAGE = helpers.WORKER_STAGE
 # A second stage of the same pipeline, for two stages that restore one object
 _TWIN = "skip/twin"
 # The name every project here gives its remote
@@ -172,26 +171,28 @@ class _Stage(NamedTuple):
     incremental_inputs: dict[str, types.ArtifactIdentity] | None = None
 
 
-_COUNTED_OUT = contracts._ref(
+_COUNTED_OUT = helpers.artifact_ref(
     _STAGE, tag=types.ArtifactTag.INCREMENTAL, loader=loaders.JSON[dict[str, int]]()
 )
 
 # One file output
-_SHOUT = _Stage(_shout, [contracts._ref(_STAGE)])
+_SHOUT = _Stage(_shout, [helpers.artifact_ref(_STAGE)])
 # Two file outputs
-_BOTH = _Stage(_both, [contracts._ref(_STAGE, "upper"), contracts._ref(_STAGE, "lower")])
+_BOTH = _Stage(
+    _both, [helpers.artifact_ref(_STAGE, "upper"), helpers.artifact_ref(_STAGE, "lower")]
+)
 # One directory output holding two files
-_TREE = _Stage(_tree, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+_TREE = _Stage(_tree, [helpers.artifact_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
 # One file output, made from the object whose hash raw.txt holds (`pivot.read_by_hash`)
-_PINNED = _Stage(_pinned, [contracts._ref(_STAGE)])
+_PINNED = _Stage(_pinned, [helpers.artifact_ref(_STAGE)])
 # One file output and no dependency
-_FIXED = _Stage(_fixed, [contracts._ref(_STAGE)], deps={})
+_FIXED = _Stage(_fixed, [helpers.artifact_ref(_STAGE)], deps={})
 # A file output and a metric output
 _SCORED = _Stage(
     _scored,
     [
-        contracts._ref(_STAGE, "table"),
-        contracts._ref(_STAGE, "score", tag=types.ArtifactTag.METRIC),
+        helpers.artifact_ref(_STAGE, "table"),
+        helpers.artifact_ref(_STAGE, "score", tag=types.ArtifactTag.METRIC),
     ],
 )
 # An incremental output, which each run continues from
@@ -222,19 +223,21 @@ def _wide(data: str) -> dict[str, str]:
 
 
 # One file output whose bytes differ on each run (a fresh random token ends them)
-_STAMPED = _Stage(_stamped, [contracts._ref(_STAGE)])
+_STAMPED = _Stage(_stamped, [helpers.artifact_ref(_STAGE)])
 # One directory output whose a.txt differs on each run, and whose sub/b.txt does not
-_STAMPED_TREE = _Stage(_stamped_tree, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+_STAMPED_TREE = _Stage(
+    _stamped_tree, [helpers.artifact_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)]
+)
 # Two directory outputs whose bytes differ on each run
 _STAMPED_TWO_TREES = _Stage(
     _stamped_two_trees,
     [
-        contracts._ref(_STAGE, "left", tag=types.ArtifactTag.DIRECTORY),
-        contracts._ref(_STAGE, "right", tag=types.ArtifactTag.DIRECTORY),
+        helpers.artifact_ref(_STAGE, "left", tag=types.ArtifactTag.DIRECTORY),
+        helpers.artifact_ref(_STAGE, "right", tag=types.ArtifactTag.DIRECTORY),
     ],
 )
 # One directory output of as many files as raw.txt says
-_WIDE = _Stage(_wide, [contracts._ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
+_WIDE = _Stage(_wide, [helpers.artifact_ref(_STAGE, tag=types.ArtifactTag.DIRECTORY)])
 
 
 # =============================================================================
@@ -484,7 +487,7 @@ def _info(
 ) -> worker.WorkerStageInfo:
     """What the coordinator sends a worker to run ``stage`` in ``clone``, with ``remote`` as the
     run's remote run cache (None: the option is off)."""
-    info = contracts._stage_info(
+    info = helpers.worker_stage_info(
         stage.func,
         clone.root,
         clone.cache,
@@ -603,7 +606,7 @@ def _run_key(clone: _Clone, info: worker.WorkerStageInfo) -> str:
     its outputs."""
     raw_hash, _ = cache.hash_file(clone.root / "raw.txt")
     dep_hashes = dict[types.ArtifactIdentity, types.HashInfo](
-        (ref.identity, types.FileHash(hash=raw_hash)) for ref in info["deps"].values()
+        (ref.identity, types.FileHash(hash=raw_hash, isexec=False)) for ref in info["deps"].values()
     )
     return run_history.stage_run_key(
         info["fingerprint"], {}, info["deps"].values(), dep_hashes, info["outs"]
@@ -1167,8 +1170,10 @@ def test_a_no_commit_run_restores_from_the_remote_and_keeps_the_row(
     record = types.NoCommitRun(
         code_manifest=info["fingerprint"],
         dep_hashes={"raw": raw_hash},
+        dep_isexec={"raw": False},
         params={},
         output_hashes={_STAGE: output_hash},
+        output_isexec={_STAGE: False},
         output_paths={_STAGE: _output(clone_b).relative_to(clone_b.root).as_posix()},
     )
     assert writes == types.DeferredWrites(
@@ -1204,7 +1209,7 @@ def test_two_stages_restoring_one_object_both_restore(
     B's cache lacks. While the first stage's download of it is starting, the second stage
     restores to its end: it downloads the object and publishes it. The first stage's download
     then checks its own bytes and keeps the file the second published, and both restore."""
-    twin = _Stage(_shout, [contracts._ref(_TWIN)])
+    twin = _Stage(_shout, [helpers.artifact_ref(_TWIN)])
     pushed = dict[str, _Pushed]()
     for stage_name, stage in ((_STAGE, _SHOUT), (_TWIN, twin)):
         plain = _info(clone_a, stage)
@@ -1235,83 +1240,38 @@ def test_two_stages_restoring_one_object_both_restore(
     assert _runs(clone_b) == [], "neither stage function ran in clone B"
 
 
-def test_a_remote_row_with_an_inline_directory_restores(
-    remote: _Remote,
-    clone_a: _Clone,
-    clone_b: _Clone,
-    output_queue: mp.Queue[types.OutputMessage],
-    mocker: MockerFixture,
+def test_a_remote_row_with_an_inline_directory_is_a_named_unreadable_miss(
+    remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
 ) -> None:
-    """A20: the remote row records the stage's directory output as an older pivot's rows do:
-    the hash that pivot gave the directory, and its files inline under ``manifest``. The remote
-    holds the files and no listing object. The row is read as a local one is
-    (``_run_cache_output_hash``): the listing is made from the row, the files are downloaded,
-    and the stage is restored with the lock clone A's run wrote."""
-    plain = _info(clone_a, _TREE)
-    (output,) = _row(_produce(clone_a, plain, output_queue))["output_hashes"]
-    record = run_history.entry_to_output_hash(output)
-    assert record is not None
-    assert types.is_dir_hash(record)
-    members = listing.read(None, record, clone_a.files)
-    files = sorted(member["hash"] for member in members["files"])
-    inline = {
-        "run_id": "an-older-pivots-run",
-        "output_hashes": [
-            {
-                "path": output["path"],
-                "hash": listing.legacy_digest(members),
-                "manifest": members["files"],
-            }
-        ],
-    }
-    _upload(remote, clone_a, files)
-    key = _run_key(clone_a, plain)
-    _put_row(remote, key, _json(inline))
-    calls = _record(mocker, remote)
-
-    result = _execute(clone_b, _info(clone_b, _TREE, remote=_ref(remote)), output_queue)
-
-    assert (result["status"], result["reason"]) == _REMOTE_HIT
-    assert sorted(_downloaded(calls)) == files
-    assert _tree_files(clone_b) == {"a.txt": "HELLO", "sub/b.txt": "hello"}
-    assert _lock(clone_b) == _lock(clone_a)
-    assert _lock(clone_b) is not None
-    deferred = _deferred(result)
-    assert "run_cache_input_hash" in deferred
-    assert deferred["run_cache_input_hash"] == key[:16]
-    assert _row(result)["run_id"] == _REMOTE_RUN_ID
-    assert _runs(clone_b) == []
-
-
-@pytest.mark.parametrize(
-    "member",
-    [
-        pytest.param(
-            {"manifest": [{"relpath": "\ud800.txt", "hash": "0" * 16, "size": 1}]}, id="file"
-        ),
-        pytest.param({"manifest": [], "empty_dirs": ["\ud800"]}, id="empty-directory"),
-    ],
-)
-def test_an_unencodable_inline_member_is_a_named_unreadable_miss(
-    remote: _Remote,
-    clone_b: _Clone,
-    output_queue: mp.Queue[types.OutputMessage],
-    member: dict[str, object],
-) -> None:
+    """The row at the stage's run key records its directory output as an older pivot's rows do,
+    its files inline under ``manifest``, and the remote holds those files. No pivot files such a
+    row at a key this one computes, so no restore reads it: looking it up and fetching it are an
+    unreadable miss naming the directory, and the stage runs."""
     info = _info(clone_b, _TREE, remote=_ref(remote))
     key = _run_key(clone_b, info)
     path = types.identity_key(_TREE.outs[0].identity)
+    source = clone_b.root / "raw.txt"
+    content_hash, file_stat = cache.hash_file(source)
+    asyncio.run(remote.upload_file(source, content_hash))
     _put_row(
         remote,
         key,
         _json(
             {
                 "run_id": "an-older-pivots-run",
-                "output_hashes": [{"path": path, "hash": "0" * 16, **member}],
+                "output_hashes": [
+                    {
+                        "path": path,
+                        "hash": "0" * 16,
+                        "manifest": [
+                            {"relpath": "a.txt", "hash": content_hash, "size": file_stat.st_size}
+                        ],
+                    }
+                ],
             }
         ),
     )
-    detail = f"the row cannot be read: the inline listing of the directory {path} is malformed"
+    detail = f"the row cannot be read: the directory {path} lists its files inline"
     miss = run_cache.RowMiss("unreadable", detail)
 
     assert (
@@ -1324,40 +1284,6 @@ def test_an_unencodable_inline_member_is_a_named_unreadable_miss(
     result = _execute(clone_b, info, output_queue)
     _ran_after_a_miss(result, clone_b)
     assert _miss_detail(result, remote.url, key) == detail
-
-
-def test_a_remote_row_restores_an_inline_filename_with_a_filesystem_byte_escape(
-    remote: _Remote, clone_b: _Clone, output_queue: mp.Queue[types.OutputMessage]
-) -> None:
-    info = _info(clone_b, _TREE, remote=_ref(remote))
-    key = _run_key(clone_b, info)
-    source = clone_b.root / "raw.txt"
-    content_hash, file_stat = cache.hash_file(source)
-    asyncio.run(remote.upload_file(source, content_hash))
-    filename = "\udcff.txt"
-    _put_row(
-        remote,
-        key,
-        _json(
-            {
-                "run_id": "an-older-pivots-run",
-                "output_hashes": [
-                    {
-                        "path": types.identity_key(_TREE.outs[0].identity),
-                        "hash": "0" * 16,
-                        "manifest": [
-                            {"relpath": filename, "hash": content_hash, "size": file_stat.st_size}
-                        ],
-                    }
-                ],
-            }
-        ),
-    )
-
-    result = _execute(clone_b, info, output_queue)
-
-    assert (result["status"], result["reason"]) == _REMOTE_HIT, result
-    assert _tree_files(clone_b) == {filename: "hello"}
 
 
 # =============================================================================
@@ -1465,7 +1391,9 @@ def test_an_unreadable_remote_row_is_a_named_miss(
             id="top-level",
         ),
         pytest.param(
-            functools.partial(_with_output, isexec=False), (r"\bisexec\b",), id="output-entry"
+            functools.partial(_with_output, checksum="0123456789abcdef"),
+            (r"\bchecksum\b",),
+            id="output-entry",
         ),
     ],
 )
@@ -1764,7 +1692,7 @@ def test_a_failed_row_read_is_a_miss_of_its_kind(
 
     hit, downloaded = asyncio.run(
         run_cache.fetch_row(
-            protocol.open_remote(url), _STAGE, run_key, [contracts._ref(_STAGE)], tmp_path
+            protocol.open_remote(url), _STAGE, run_key, [helpers.artifact_ref(_STAGE)], tmp_path
         )
     )
 
@@ -1796,7 +1724,7 @@ def test_a_row_body_that_breaks_off_is_a_named_miss(
 
     hit, downloaded = asyncio.run(
         run_cache.fetch_row(
-            protocol.open_remote(url), _STAGE, run_key, [contracts._ref(_STAGE)], tmp_path
+            protocol.open_remote(url), _STAGE, run_key, [helpers.artifact_ref(_STAGE)], tmp_path
         )
     )
 
@@ -3075,7 +3003,7 @@ _DELETE_COMMAND = {storage.S3Remote: "aws s3 rm", gcs.GCSRemote: "gcloud storage
 
 @pytest.mark.parametrize(
     "unreadable",
-    ["empty", "not-json", "not-row", "newer", "malformed-inline", "directory-without-size"],
+    ["empty", "not-json", "not-row", "newer", "inline-directory", "directory-without-size"],
 )
 def test_a_push_leaves_an_unreadable_row_and_names_it(
     remote: _Remote,
@@ -3086,10 +3014,10 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
 ) -> None:
     """B33: the row at the key is empty, not JSON, not a row, or a newer pivot's row with a field this
     pivot does not know; or it parses and its objects cannot be named, as a restore cannot read
-    it either: an older pivot's inline directory listing that is malformed, or a directory
-    record without its size. Its objects cannot be known, so the push leaves it as it is
-    (unreadable), naming the row's URL, why it cannot be read, and the command that deletes it;
-    this is not a failure."""
+    it either: a directory that an older pivot's row lists inline, or a directory record without
+    its size. Its objects cannot be known, so the push leaves it as it is (unreadable), naming
+    the row's URL, why it cannot be read, and the command that deletes it; this is not a
+    failure."""
     ran = _ran(clone_a, output_queue)
     (output,) = ran.entry["output_hashes"]
     body, why = {
@@ -3104,9 +3032,16 @@ def test_a_push_leaves_an_unreadable_row_and_names_it(
             "its keys are newer, output_hashes, run_id, not output_hashes and run_id (and "
             + "optionally reads)",
         ),
-        "malformed-inline": (
-            _json({**ran.entry, "output_hashes": [{**output, "manifest": "not a list"}]}),
-            f"the inline listing of the directory {output['path']} is malformed",
+        "inline-directory": (
+            _json(
+                {
+                    **ran.entry,
+                    "output_hashes": [
+                        {"path": output["path"], "hash": output["hash"], "manifest": list[object]()}
+                    ],
+                }
+            ),
+            f"the directory {output['path']} lists its files inline",
         ),
         "directory-without-size": (
             _json({**ran.entry, "output_hashes": [{**output, "nfiles": 2}]}),
@@ -3433,6 +3368,67 @@ def test_a_local_row_naming_other_objects_than_the_lock_pushes_no_row(
 
     assert pushed == run_cache.RowPush("no_row", len(ran.objects), cause)
     assert _stored(remote, ran.key) is None
+    assert _on_remote(remote, ran.objects) == set(ran.objects)
+
+
+def test_a_local_row_whose_output_bits_differ_from_the_lock_pushes_no_row(
+    remote: _Remote, clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """The local row at the lock's run key names the lock's output bytes with the executable
+    bit, and the lock records that output (written by the stage, not executable) without it.
+    The output identities differ, so the push sends the lock's objects and no row: a restore
+    from that row would give the output another bit than the lock's (``no_row``, with the
+    cause)."""
+    info = _info(clone_a)
+    ran = _ran(clone_a, output_queue)
+    other = ran.entry.copy()
+    other["output_hashes"] = [{**ran.entry["output_hashes"][0], "isexec": True}]
+    _apply(
+        clone_a,
+        info,
+        types.DeferredWrites(run_cache_input_hash=ran.key[:16], run_cache_entry=other),
+    )
+    with state.StateDB(clone_a.root / ".pivot", readonly=True) as db:
+        assert db.lookup_run_cache(_STAGE, ran.key[:16]) == other
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    assert pushed == run_cache.RowPush(
+        "no_row",
+        len(ran.objects),
+        "the local row at the lock's run key names other outputs than the lock",
+    )
+    assert _row_names(remote) == []
+    assert _on_remote(remote, ran.objects) == set(ran.objects)
+
+
+def test_a_lock_without_bits_pushes_no_row_and_says_why(
+    remote: _Remote, clone_a: _Clone, output_queue: mp.Queue[types.OutputMessage]
+) -> None:
+    """The stage's lock records its single files by their hashes alone, as Pivot 0.14.0 writes
+    a lock, so its next run runs the stage. The push sends the lock's objects and no row, and
+    its cause says that the lock records no executable bits."""
+    info = _info(clone_a)
+    ran = _ran(clone_a, output_queue)
+    path = _stage_lock(clone_a).path
+    document = yaml.safe_load(path.read_text())
+    for entry in (*document["deps"], *document["outs"]):
+        entry.pop("isexec", None)
+    path.write_text(yaml.safe_dump(document))
+    row = run_cache.stage_row(
+        _STAGE, info["deps"].values(), info["outs"], clone_a.root / ".pivot", clone_a.files
+    )
+    assert isinstance(row, run_cache.StageRow)
+
+    pushed = asyncio.run(run_cache.push_stage(remote, clone_a.files, _STAGE, row, jobs=_JOBS))
+
+    assert (pushed.outcome, pushed.objects_sent) == ("no_row", len(ran.objects)), pushed
+    assert "records no executable bits" in pushed.detail, pushed.detail
+    assert _row_names(remote) == []
     assert _on_remote(remote, ran.objects) == set(ran.objects)
 
 

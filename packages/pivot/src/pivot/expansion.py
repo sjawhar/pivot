@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import lmdb
 
-from pivot import exceptions, incremental_checks, path_policy, project, registry, types
+from pivot import display, exceptions, incremental_checks, path_policy, project, registry, types
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, ownership
 from pivot.storage import state as state_mod
@@ -41,6 +41,17 @@ if TYPE_CHECKING:
 
     from pivot.explain import ResolvedListingLookup
     from pivot.storage import store as store_mod
+
+
+class MissingListing(NamedTuple):
+    """A directory listing that neither the committed file, the cache nor a pull dry run's
+    ``fetched`` holds (``Expansion["listings"]``)."""
+
+    record: types.DirHash
+    """The directory's record: the cache object at its hash is the listing a pull fetches."""
+    recorded_by: str
+    """The words for hash, count and size refusals: ``listing.RUN_CACHE_ROW_RECORDS`` for a
+    producer the run-cache walk resolved from a row, else ``listing.LOCK_OR_PVT_RECORDS``."""
 
 
 class Expansion(TypedDict):
@@ -55,8 +66,8 @@ class Expansion(TypedDict):
             instances adds those alone).
         not_expanded: Each template left unexpanded, with why.
         listings: For a template whose producer is current but whose listing neither the
-            committed file nor the cache holds, the record of that listing: the cache object a
-            pull fetches from the remote before it expands again.
+            committed file nor the cache holds, its record and recorder (``MissingListing``).
+            A pull fetches the cache object at the record's hash before it expands again.
         refused: Each template of ``not_expanded`` that a refusal left unexpanded (a listing
             that cannot be read, a file whose key cannot name a stage, a refusal of
             ``plan_instances``, an instance another stage's name or output path holds); its
@@ -77,7 +88,7 @@ class Expansion(TypedDict):
     expanded: dict[str, list[str]]
     listed: dict[str, list[str]]
     not_expanded: dict[str, str]
-    listings: dict[str, types.DirHash]
+    listings: dict[str, MissingListing]
     refused: set[str]
 
 
@@ -94,7 +105,9 @@ def without_templates(result: Expansion, names: Collection[str]) -> Expansion:
         not_expanded={
             name: why for name, why in result["not_expanded"].items() if name not in names
         },
-        listings={name: record for name, record in result["listings"].items() if name not in names},
+        listings={
+            name: missing for name, missing in result["listings"].items() if name not in names
+        },
         refused={name for name in result["refused"] if name not in names},
     )
 
@@ -139,11 +152,18 @@ def refusal_reason(source: types.ArtifactIdentity, error: exceptions.PivotError)
     is."""
     shown = types.identity_key(source)
     if isinstance(error, exceptions.ListingMissingError):
-        return (
-            f"the listing of '{shown}' is missing ({error}): `pivot pull` fetches it from a "
-            + f"remote that holds it, and `pivot repro --force {source.producer}` writes it again"
+        return display.compose(
+            "the listing of '{shown}' is missing ({error}): `pivot pull` fetches it from a "
+            + "remote that holds it, and `pivot repro --force {producer}` writes it again",
+            shown=shown,
+            error=display.text_of(error),
+            producer=source.producer,
         )
-    return f"cannot expand over the files of '{shown}': {error}"
+    return display.compose(
+        "cannot expand over the files of '{shown}': {error}",
+        shown=shown,
+        error=display.text_of(error),
+    )
 
 
 def plan_instances(
@@ -398,6 +418,7 @@ def expand_current(
     checks: InstanceChecks | None = None,
     pulled: Collection[str] = (),
     workspace: store_mod.WorkspaceStore | None = None,
+    listing_errors: dict[types.ArtifactIdentity, OSError] | None = None,
 ) -> Expansion:
     """Expand afresh each template of ``pipeline`` whose source's producer is current.
 
@@ -431,10 +452,13 @@ def expand_current(
     never reads the directory of a producer in ``pulled``, which the run replaces when it runs
     that producer again: a listing of such a producer that cannot be read leaves its templates
     unexpanded and not refused.
+    ``listing_errors``, which only checkout passes, receives the ``OSError`` of a source whose
+    listing lookup raises one, by source: its templates stay unexpanded and refused, and the
+    templates after them still expand. Without it, that ``OSError`` propagates.
     """
     pipeline.reset_expansions()
     result = empty_expansion()
-    read_by_source = dict[types.ArtifactIdentity, _SourceKeys]()
+    read_by_source = dict[types.ArtifactIdentity, _SourceKeys | OSError]()
     for name in _mapped_order(pipeline):
         template = pipeline.get_template(name)
         source = template["source"]
@@ -448,22 +472,37 @@ def expand_current(
             continue
         if producer not in locks:
             why = waiting[producer] if producer in waiting else "it has not run"
-            result["not_expanded"][name] = f"waits for '{producer}': {why}"
+            result["not_expanded"][name] = display.compose(
+                "waits for '{producer}': {why}", producer=producer, why=why
+            )
             continue
         read = read_by_source.get(source)
         if read is None:
-            read = _source_keys(
-                source,
-                pipeline.get_stage(producer),
-                locks[producer],
-                default_state_dir=default_state_dir,
-                cache_dir=cache_dir,
-                fetched=fetched,
-                resolved=resolved,
-                # The run runs a pulled producer again and reads the directory it rewrites
-                workspace=None if producer in pulled else workspace,
-            )
+            try:
+                read = _source_keys(
+                    source,
+                    pipeline.get_stage(producer),
+                    locks[producer],
+                    default_state_dir=default_state_dir,
+                    cache_dir=cache_dir,
+                    fetched=fetched,
+                    resolved=resolved,
+                    # The run runs a pulled producer again and reads the directory it rewrites
+                    workspace=None if producer in pulled else workspace,
+                )
+            except OSError as error:
+                if listing_errors is None:
+                    raise
+                read = listing_errors[source] = error
             read_by_source[source] = read
+        if isinstance(read, OSError):
+            result["not_expanded"][name] = display.compose(
+                "the listing of '{producer}' cannot be looked up: {why}",
+                producer=producer,
+                why=exceptions.describe_error(read),
+            )
+            result["refused"].add(name)
+            continue
         if read.missing is not None:
             result["listings"][name] = read.missing
         keys = read.keys
@@ -535,9 +574,9 @@ class _SourceKeys(NamedTuple):
     """The (key, file key) of each file of the directory, or why its templates cannot expand
     (``refusal_reason`` words it): ``ListingMissingError`` or ``CorruptListingError`` when no
     listing could be read, ``PipelineConfigError`` when a file's key cannot name a stage."""
-    missing: types.DirHash | None
-    """The record of the directory's listing when neither the committed file, the cache nor
-    ``fetched`` holds it, else None."""
+    missing: MissingListing | None
+    """The missing listing's record and recorder, else None when the committed file, the cache
+    or ``fetched`` holds it."""
 
 
 def _source_keys(
@@ -557,15 +596,17 @@ def _source_keys(
     else the cache's object, as a restore of the row reads it, never an older lock's committed
     file; for any other, ``read_keys``. Then ``workspace`` or (for a missing listing only)
     ``fetched``. Or why its templates cannot expand, with the record of a listing that none
-    holds."""
+    holds, including the words for hash, count and size refusals: a run-cache row's for a
+    producer the walk resolved from a row, its lock's for any other."""
     record = recorded_directory(source, lock_data)
     walked = None if record is None or resolved is None else resolved(source, record["hash"])
+    recorded_by = listing.LOCK_OR_PVT_RECORDS if walked is None else listing.RUN_CACHE_ROW_RECORDS
     try:
         if record is not None and walked is not None:
             members = (
                 walked.members
                 if walked.members is not None
-                else listing.read(None, record, cache_dir)
+                else listing.read(None, record, cache_dir, recorded_by=recorded_by)
             )
             return _SourceKeys(keys_of(members), None)
         return _SourceKeys(
@@ -594,7 +635,7 @@ def _source_keys(
             return _SourceKeys(e, None)
         members = None if record is None or fetched is None else fetched.get(record["hash"])
         if members is None:
-            return _SourceKeys(e, record)
+            return _SourceKeys(e, None if record is None else MissingListing(record, recorded_by))
         try:
             return _SourceKeys(keys_of(members), None)
         except exceptions.PipelineConfigError as error:

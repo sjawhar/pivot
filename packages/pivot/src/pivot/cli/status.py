@@ -174,7 +174,7 @@ def status(  # noqa: PLR0913 - one value per option
             config.get_state_dir(),
             resolved_cache_dir / "files",
         ):
-            click.echo(warning, err=True)
+            click.echo(display.terminal_message(warning), err=True)
 
     # A stage's own .pvt member of its output, in any pipeline, is no tracked file or import
     skip = (
@@ -622,7 +622,7 @@ def _print_pipeline_section(pipeline_status: list[PipelineStatusInfo], verbose: 
         PipelineStatus.ORPHANED: "\u2212",
     }
     for stage in stages_to_show:
-        reason = display.safe_message(stage["reason"]) or "-"
+        reason = display.safe_line(stage["reason"]) or "-"
         click.echo(f"  {icons[stage['status']]} {stage['name']:<20} {reason}")
 
 

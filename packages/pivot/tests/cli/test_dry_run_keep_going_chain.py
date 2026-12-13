@@ -320,6 +320,58 @@ def test_dry_run_keep_going_refuses_a_mapped_stage_over_a_missing_tracked_file(
     )
 
 
+def test_mapped_refusal_keeps_authored_layout_and_escapes_only_the_outside_filename(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A committed producer needs no worker; dry-run and explain retain the nested refusal."""
+    root, home = helpers.git_project(tmp_path)
+    (root / "pipeline.py").write_text(helpers.PRODUCER_PIPELINE)
+    produced = root / "data" / "p" / "plan"
+    produced.mkdir(parents=True)
+    for name in ("a", "b"):
+        (produced / f"{name}.txt").write_text(name)
+    helpers.ok(helpers.run_pivot(root, home, "commit", "p/plan"))
+    filename = "raw\nforged\x1b.txt"
+    visible = r"raw\x0aforged\x1b.txt"
+    relative = "data/p/cut@a.txt/" + filename
+    tracked = root / relative
+    tracked.parent.mkdir()
+    tracked.write_text("tracked bytes")
+    helpers.ok(helpers.run_pivot(root, home, "track", relative))
+    tracked.unlink()
+    (root / "pipeline.py").write_text(_CHAIN_PIPELINE)
+
+    document, _stderr = helpers.dry_run_keep_going(root, home)
+    text = helpers.ok(helpers.run_pivot(root, home, "repro", "--all", "--keep-going", "--dry-run"))
+    explained = helpers.ok(
+        helpers.run_pivot(root, home, "repro", "--all", "--keep-going", "--explain")
+    )
+
+    reason = (
+        "cannot expand over the files of 'p/plan': The following tracked files are missing:\n"
+        + f"  - {tracked}: it is inside output 'data/p/cut@a.txt' of stage 'p/cut@a'\n\n"
+        + "These files are tracked by Pivot but don't exist on disk.\n"
+        + helpers.OVERLAP_STOPS
+    )
+    assert document == {
+        "stages": {
+            "p/plan": helpers.UNCHANGED_ROW,
+            "p/cut": {"would_run": False, "reason": reason},
+            "p/build": _BLOCKED,
+            "p/final": _BLOCKED,
+        }
+    }, document
+    shown = reason.replace(filename, visible)
+    assert f"  p/cut: would fail ({shown})\n" in text, repr(text)
+    assert f"Stage: p/cut\n  Status: WILL FAIL\n  Reason: {shown}\n" in explained, repr(explained)
+    for output in (text, explained):
+        assert "\nforged" not in output and "\x1b" not in output, repr(output)
+        assert "missing:\n  - " in output and "\n\nThese files" in output, repr(output)
+    assert not tracked.exists()
+    assert tracked.parent.is_dir(), "no mapped output replaced the tracked file's directory"
+    assert (tracked.parent / (filename + ".pvt")).is_file()
+
+
 def test_dry_run_keep_going_shows_a_mapped_stage_the_run_fails_for_any_refusal(
     tmp_path: pathlib.Path,
 ) -> None:

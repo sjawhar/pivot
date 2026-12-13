@@ -98,9 +98,9 @@ only by the maintainer's decision, and the pull request that changes a rule says
 
 - A DataFrame output that names no format is written as JSONL. Arrow, when it is added, is an
   option beside JSONL, not the default.
-- Content hashes are xxhash64 today. A planned one-time format change adds a single file's
-  executable bit to its identity (a directory's listing records it already) and moves cache keys
-  to full-width BLAKE3.
+- Content hashes are xxhash64 today. A single file's identity holds its executable bit (the
+  owner's execute bit) beside its hash, as a directory's listing holds each file's. A planned
+  one-time format change moves cache keys to full-width BLAKE3.
 
 ## Sharing results between machines
 

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 
 import click
 
-from pivot import discovery, names, project, types
+from pivot import discovery, display, names, project, types
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
 
@@ -53,8 +53,10 @@ def parse_identity_target(target: str) -> types.ArtifactIdentity:
 
 
 def format_identity_display(identity: types.ArtifactIdentity, path: str) -> str:
-    """Format a stage output's identity and workspace path for human-facing CLI output."""
-    return f"{types.identity_key(identity)} → {path}"
+    """Format a stage output's identity and workspace path for human-facing CLI output, each
+    with its control characters escaped."""
+    key = display.escape_control(types.identity_key(identity))
+    return f"{key} → {display.escape_control(path)}"
 
 
 def resolve_cli_target(
@@ -178,7 +180,11 @@ def resolve_pipeline_file_targets(targets: list[str]) -> PipelineFileTargets:
                 )
             except discovery.DiscoveryError as exc:
                 raise TargetValidationError(
-                    f"Pipeline file '{target}' failed to load: {exc}"
+                    display.compose(
+                        "Pipeline file '{target}' failed to load: {error}",
+                        target=target,
+                        error=display.text_of(exc),
+                    )
                 ) from exc
             if pipeline is not None:
                 resolved.update(pipeline.list_stages())

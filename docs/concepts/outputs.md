@@ -141,7 +141,8 @@ restore, in every checkout mode.
 ### Listing files
 
 A lock file records a directory by its listing's hash, its total size and its
-file count (`listing`, `size`, `nfiles`), and a file by its `hash`. The
+file count (`listing`, `size`, `nfiles`), and a file by its `hash` and its
+executable bit (`isexec`, `true` when its owner may execute it). The
 directory's members are in its *listing*, a text file committed beside the
 lock: one line per file (`<hash> <size> <x|-> <path>`, `x` when its owner may
 execute it) and one per deepest empty directory (`- - - <path>/`), sorted by
@@ -193,10 +194,36 @@ warning naming the file. `pivot verify` refuses such a file, naming it, since a
 fresh clone has no cache to fall back on, and so does a command that needs the
 listing's content when the cache lacks that copy (`checkout` of that output,
 `get --rev`); `pivot status` marks the stages that need it, and `pivot pull`
-fetches the copy a remote holds. `pivot repro --force <stage>` or `pivot track
---force <path>` rewrites the file, and `git checkout <the revision its lock or
-.pvt came from> -- <file>` restores the one committed with it; `git checkout --
-<file>` alone changes nothing when git itself holds the stale file.
+fetches the copy a remote holds. `git checkout <the revision its lock or .pvt
+came from> -- <file>` restores the one committed with it; `git checkout --
+<file>` alone changes nothing when git itself holds the stale file. If no copy
+is left, `pivot repro --force <stage>` rewrites a stage's listing. For a
+tracked directory, first rename whatever is at its listing path, the
+`.pvt.listing` beside its `.pvt`, to an unused name in the same directory, then,
+with the directory present, `pivot track --force <path>` writes its listing
+again: it refuses while a listing it did not write is in the way. When the
+cache's copy itself cannot be read, the error names it with the system's reason
+and gives no steps: give access back to it.
+
+For a cache copy whose bytes hash to another value, remove only the cache object
+the error names before following the restore steps above.
+
+Different listing bytes at the same hash need a different repair. Keep both
+copies until you know which one lists the directory's files. Move the other
+copy aside. If it is the committed listing, rename it to an unused name in
+the same directory. If it is the cache's copy, move it out of the cache.
+
+A listing whose bytes hash to the directory hash its record names can still be
+refused: this Pivot cannot decode it, or it lists another file count or size
+than that record (a lock, a `.pvt` or a run-cache row) holds. Such a listing is
+the directory's; the record, or this Pivot, is what does not fit, and the steps
+above, which restore or rewrite the listing, leave the record as it is. If a
+newer Pivot wrote the listing, use that Pivot. Otherwise the record is wrong:
+`git checkout <the revision the lock or .pvt came from> -- <the lock or .pvt>`
+restores the one committed with the listing, then `pivot checkout <path>`
+restores a tracked directory. If no copy is left, `pivot repro --force <stage>`
+rewrites a stage's lock without its run-cache row, and, with a tracked
+directory present, `pivot track --force <path>` rewrites its `.pvt`.
 
 `pivot init` writes `*.listing -merge` into `.gitattributes`, so git never
 merges a listing line by line: when both branches of a merge changed a
@@ -210,11 +237,15 @@ A lock file an earlier Pivot wrote (any `schema_version` below 3; one that
 records a directory lists the directory's files inside it) is read as it is,
 with one warning naming it: each directory it lists stands for its listing, and
 that listing goes into the cache, so nothing reruns or restores differently
-because of the lock's format. The next time its stage's lock is written, it is
-written in this format, with its listing files. A lock a newer Pivot wrote is
-read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is, its
-inline file list standing in for the listing, with one warning; `pivot track
---force <path>` converts it.
+because of how it lists a directory. The next time its stage's lock is written,
+it is written in this format, with its listing files. A lock a newer Pivot wrote
+is read as missing. A directory `.pvt` an earlier Pivot wrote is read as it is,
+its inline file list standing in for the listing, with one warning; `pivot track
+--force <path>` converts it. A lock or `.pvt` an earlier Pivot wrote may record a single
+file with no executable bit: a lock that records one runs its stage once, and a
+`.pvt` of one reads as not executable until `pivot track --force <path>`
+records its bit (see
+[Records written before Pivot recorded executable bits](caching.md#records-written-before-pivot-recorded-executable-bits)).
 
 **A team upgrades together.** Everyone who works on a project upgrades Pivot
 together. A release before this
@@ -327,11 +358,12 @@ A downstream stage takes the directory in one of two ways:
 - **One file** (`fit(parts["train.csv"])`, or `out.parts["train.csv"]` for a
   `TypedDict` field): the parameter receives that file's value, or its path
   when the producer's files are `pathlib.Path`. The consumer's lock records
-  that file's hash alone, so it reruns when that file changes and not when
+  that file's hash and executable bit, so it reruns when that file's bytes or
+  owner execute bit change and not when
   another file in the directory does. A run where the producer did not write
   the file fails the consumer with `missing deps:` naming the producer and the
   file, and a path that names a directory inside the output fails it with
-  `unreadable deps:`; `pivot status` reads the file's hash from the
+  `unreadable deps:`; `pivot status` reads the file's hash and bit from the
   producer's lock when the directory is not on disk.
 
 A key must be a relative path with an extension, with no `..`, backslash,

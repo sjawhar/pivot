@@ -18,7 +18,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from pivot import loaders as loaders_module
-    from pivot.run_history import RunCacheEntry
+    from pivot.run_history import OutputHashEntry, RunCacheEntry
 
 # =============================================================================
 # Execution Types
@@ -161,28 +161,32 @@ class NoCommitRecord(TypedDict, total=False):
     Two features write the record, each its own keys. `code_manifest` is the manifest a
     `--no-commit` run's lock would have held, `dep_hashes` and `params` are the inputs it read
     (each dependency's content hash, by identity key, and its effective params), `output_hashes`
-    and `output_paths` identify the outputs it wrote, `reads` lists the objects it read by hash
-    (`pivot.read_by_hash`), when it read any, and `instance_of` names the mapped stage
-    (`Pipeline.map`) whose instance ran, when one did, as its lock would. The run writes these
-    (`NoCommitRun`, `StateDB.apply_deferred_writes`), a run the run cache served included; a
-    committed run that skips the stage rewrites `instance_of` alone, as it does in the lock
-    (`StateDB.set_no_commit_instance_of`). While the outputs on disk still have these hashes,
-    `pivot commit` writes that manifest and those reads when the inputs are these, and refuses
-    the stage when they differ (unless the stage's lock already records those outputs with the
-    inputs of now). `pvt_members` maps each `*.pvt`
-    file Pivot wrote in a directory output (path relative to the project root) to its content
-    hash; the feature that keeps those files owns it.
+    and `output_paths` identify the outputs it wrote, `dep_isexec` and `output_isexec` hold the
+    executable bit of each single file among those inputs and outputs (keyed as `dep_hashes` and
+    `output_hashes` are; a directory's listing holds its files' bits), `reads` lists the objects
+    it read by hash (`pivot.read_by_hash`), when it read any, and `instance_of` names the mapped
+    stage (`Pipeline.map`) whose instance ran, when one did, as its lock would. The run writes
+    these (`NoCommitRun`, `StateDB.apply_deferred_writes`), a run the run cache served included;
+    a committed run that skips the stage rewrites `instance_of` alone, as it does in the lock
+    (`StateDB.set_no_commit_instance_of`). While the outputs on disk still have these hashes and
+    bits, `pivot commit` writes that manifest and those reads when the inputs are these, and
+    refuses the stage when they differ (unless the stage's lock already records those outputs
+    with the inputs of now), or when the record holds no bits (an older Pivot wrote it).
+    `pvt_members` maps each `*.pvt` file Pivot wrote in a directory output (path relative to the
+    project root) to its content hash; the feature that keeps those files owns it.
 
     Every writer replaces only its own keys and keeps every other key, in one write transaction.
-    The reader (`StateDB.get_no_commit_record`) validates each of these eight keys on its own and
+    The reader (`StateDB.get_no_commit_record`) validates each of these ten keys on its own and
     returns every other key as stored, so a record that holds only one feature's keys reads as
     present, and a malformed key hides no other.
     """
 
     code_manifest: dict[str, str]
     dep_hashes: dict[str, str]  # dependency identity key -> content hash
+    dep_isexec: dict[str, bool]  # single-file dependency identity key -> executable bit
     params: dict[str, Any]
     output_hashes: dict[str, str]  # output identity key -> content hash
+    output_isexec: dict[str, bool]  # single-file output identity key -> executable bit
     output_paths: dict[str, str]  # output identity key -> project-relative output path
     pvt_members: dict[str, str]  # `*.pvt` path relative to the project root -> content hash
     reads: list[str]  # content hashes the run read, sorted, each once
@@ -191,15 +195,18 @@ class NoCommitRecord(TypedDict, total=False):
 
 class NoCommitRun(TypedDict):
     """The keys of `NoCommitRecord` a `--no-commit` run writes: the manifest, the inputs it read
-    (dependency hashes and params), output hashes and output paths always, never one alone,
-    `reads` when it read any, and `instance_of` when an instance of a mapped stage ran. Applying
-    it replaces all seven, so a later run of another stage of the same name (a variant
-    `p/pack@b` after the instance `p/pack@b`) keeps no `instance_of` of the earlier one."""
+    (dependency hashes and params), output hashes, output paths and the executable bits of its
+    single-file inputs and outputs always, never one alone, `reads` when it read any, and
+    `instance_of` when an instance of a mapped stage ran. Applying it replaces all nine, so a
+    later run of another stage of the same name (a variant `p/pack@b` after the instance
+    `p/pack@b`) keeps no `instance_of` of the earlier one."""
 
     code_manifest: dict[str, str]
     dep_hashes: dict[str, str]  # dependency identity key -> content hash
+    dep_isexec: dict[str, bool]  # single-file dependency identity key -> executable bit
     params: dict[str, Any]
     output_hashes: dict[str, str]  # output identity key -> content hash
+    output_isexec: dict[str, bool]  # single-file output identity key -> executable bit
     output_paths: dict[str, str]  # output identity key -> project-relative output path
     reads: NotRequired[list[str]]  # content hashes the run read, sorted, each once
     instance_of: NotRequired[str]  # the mapped stage whose instance ran
@@ -225,8 +232,7 @@ class DeferredWrites(TypedDict, total=False):
     run_cache_input_hash: str
     run_cache_entry: RunCacheEntry
     # A run the stage-import check flagged: delete any run-cache entry at these input hashes (its
-    # key, and the unmarked key an older pivot files under, each run_history.local_run_cache_key
-    # of a run key).
+    # key, the run_history.local_run_cache_key of its run key).
     run_cache_delete_input_hashes: list[str]
     increment_outputs: bool  # True → increment output generations; False/absent → skip
     file_hash_entries: list[FileHashEntry]
@@ -270,7 +276,7 @@ class StageResult(TypedDict):
 # Content-addressable hashes for files and directories. Used throughout
 # the caching system to detect changes and identify cached artifacts.
 #
-#   FileHash          Simple {hash: str} for individual files.
+#   FileHash          A single file: its hash and its owner execute bit (``isexec``).
 #
 #   DirHash           A directory as a lock records it: the hash of its listing, its total
 #                     size and its file count. The members live in the listing
@@ -281,9 +287,13 @@ class StageResult(TypedDict):
 
 
 class FileHash(TypedDict):
-    """Hash info for a single file."""
+    """A single file: the hash of its bytes and its owner execute bit (``stat.S_IXUSR``).
+
+    ``isexec`` is ``None`` only where a record written before Pivot recorded the bit is read.
+    """
 
     hash: str
+    isexec: bool | None
 
 
 class DirManifestEntry(TypedDict):
@@ -308,8 +318,43 @@ HashInfo = FileHash | DirHash
 
 
 def is_dir_hash(h: HashInfo) -> TypeGuard[DirHash]:
-    """Type guard to narrow HashInfo to DirHash."""
+    """Type guard to narrow HashInfo to DirHash. A caller whose other branch needs a FileHash
+    tests ``"nfiles" in h`` itself, which the type checker narrows both ways."""
     return "nfiles" in h
+
+
+# A record's hash and executable bit (``hash_and_bit``, ``entry_hash_and_bit``), as readers
+# compare records by both
+type HashAndBit = tuple[str, bool | None]
+
+
+def recorded_bit(record: HashInfo) -> bool | None:
+    """A record's executable bit: a single file's ``isexec`` (None where it was recorded before
+    Pivot recorded the bit), and None for a directory, whose listing records its files' bits."""
+    return None if "nfiles" in record else record["isexec"]
+
+
+def hash_and_bit(record: HashInfo) -> HashAndBit:
+    """A record's hash and executable bit (``recorded_bit``), as a reader that compares records
+    by both takes them."""
+    return record["hash"], recorded_bit(record)
+
+
+def bits_agree(one: bool | None, other: bool | None) -> bool:
+    """Whether two records of a single file agree on its executable bit: true when the bit is
+    unknown (None) on either side, or both bits are the same. A record written before Pivot
+    recorded the bit holds none, so a reader that compares hashes and then this compares such a
+    file by its hash alone: a change of its bytes still reads as a change, and a bit nothing
+    recorded never does."""
+    return one is None or other is None or one == other
+
+
+def entry_hash_and_bit(entry: OutEntry | OutputHashEntry) -> HashAndBit:
+    """A stored output entry's hash and executable bit, as a lock file's ``outs`` entry or a
+    run-cache row's output entry holds them: its ``isexec``, and None where it holds none (a
+    directory, whose listing records its files' bits, or a file recorded before Pivot recorded
+    the bit)."""
+    return entry["hash"], entry["isexec"] if "isexec" in entry else None
 
 
 MetricValue = str | int | float | bool | None
@@ -454,23 +499,27 @@ def validate_artifact_identity(identity: ArtifactIdentity) -> None:
 
 
 class DepEntry(TypedDict):
-    """Entry in deps list for lock file storage. A directory carries ``size`` and ``nfiles``."""
+    """Entry in deps list for lock file storage. A directory carries ``size`` and ``nfiles``; a
+    file carries ``isexec``, absent in a lock written before Pivot recorded the bit."""
 
     producer: str
     key: str | None
     hash: str
     size: NotRequired[int]
     nfiles: NotRequired[int]
+    isexec: NotRequired[bool]
 
 
 class OutEntry(TypedDict):
-    """Entry in outs list for lock file storage. A directory carries ``size`` and ``nfiles``."""
+    """Entry in outs list for lock file storage. A directory carries ``size`` and ``nfiles``; a
+    file carries ``isexec``, absent in a lock written before Pivot recorded the bit."""
 
     key: str | None
     hash: str
     path: NotRequired[str]
     size: NotRequired[int]
     nfiles: NotRequired[int]
+    isexec: NotRequired[bool]
 
 
 class StorageLockData(TypedDict):

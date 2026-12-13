@@ -19,16 +19,17 @@ from pivot.storage import state, track
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
-    from pivot.expansion import Expansion
+    from pivot.expansion import Expansion, MissingListing
     from pivot.registry import MapTemplate, PipelineLike
     from pivot.status import WalkResult
     from pivot.storage import listing
     from pivot.types import StageExplanation
 
-# Gets the listings at the records given (by hash): those read for expansion (a dry run's), the
-# hashes downloaded into the cache (a fetch's or pull's), and why each one missing was not had
+# Gets the listings at the records given (by hash), each with who records it: those read for
+# expansion (a dry run's), the hashes downloaded into the cache (a fetch's or pull's), and why
+# each one missing was not had
 type _ListingFetch = Callable[
-    [dict[str, types.DirHash]], tuple[dict[str, listing.DirListing], frozenset[str], list[str]]
+    [dict[str, MissingListing]], tuple[dict[str, listing.DirListing], frozenset[str], list[str]]
 ]
 
 
@@ -51,7 +52,7 @@ def remote_list() -> None:
 
     for name, url in remotes.items():
         marker = " (default)" if name == default else ""
-        shown_url = display.redact_url_credentials(display.escape_control(url))
+        shown_url = display.safe_line(url)
         click.echo(f"  {display.escape_control(name)}: {shown_url}{marker}")
 
 
@@ -127,11 +128,11 @@ def _refuse_mapped_targets(mapped: dict[str, tuple[str, str | None]], result: Ex
     refusals = dict[str, None]()
     for target, (template, instance) in mapped.items():
         if template in result["not_expanded"]:
-            refusals[f"'{template}' is not yet expanded: {result['not_expanded'][template]}"] = None
+            refusals[cli_helpers.not_expanded_target_message(template, result)] = None
         elif instance is not None and instance not in result["expanded"][template]:
             refusals[f"'{target}': mapped stage '{template}' has no instance '{instance}'"] = None
     if refusals:
-        raise click.ClickException("; ".join(refusals))
+        raise click.ClickException(display.join("; ", refusals))
 
 
 def _expand_mapped_targets(
@@ -180,7 +181,7 @@ def _expand_mapped_targets(
         dict.fromkeys(template for template, _ in mapped.values()), pipeline
     )
     records = {
-        result["listings"][name]["hash"]: result["listings"][name]
+        result["listings"][name].record["hash"]: result["listings"][name]
         for name in needed
         if name in result["listings"]
     }
@@ -201,7 +202,8 @@ def _expand_mapped_targets(
                 "; ".join(
                     f"'{name}' cannot expand: the listing of "
                     + f"'{types.identity_key(pipeline.get_template(name)['source'])}' "
-                    + f"({result['listings'][name]['hash']}) could not be fetched from the remote"
+                    + f"({result['listings'][name].record['hash']}) could not be fetched from "
+                    + "the remote"
                     for name in unfetched
                 )
             )
@@ -239,7 +241,7 @@ def _fetch_listings(
     remote_storage: protocol.RemoteStorage,
     remote_name: str,
     jobs: int,
-    records: dict[str, types.DirHash],
+    records: dict[str, MissingListing],
 ) -> tuple[dict[str, listing.DirListing], frozenset[str], list[str]]:
     """Download the directory listings at ``records`` from the remote into the cache, where
     expansion reads them (``_ListingFetch``)."""
@@ -251,11 +253,17 @@ def _fetch_listings(
 
 
 def _read_listings(
-    remote_storage: protocol.RemoteStorage, jobs: int, records: dict[str, types.DirHash]
+    remote_storage: protocol.RemoteStorage, jobs: int, records: dict[str, MissingListing]
 ) -> tuple[dict[str, listing.DirListing], frozenset[str], list[str]]:
     """Read the directory listings at ``records`` from the remote into a temporary directory,
-    for a dry run's expansion: nothing is written to the cache (``_ListingFetch``)."""
-    listings, errors = transfer.read_remote_listings(remote_storage, records, jobs)
+    for a dry run's expansion: nothing is written to the cache (``_ListingFetch``). Hash, count
+    and size refusals use each record's words (``MissingListing.recorded_by``)."""
+    listings, errors = transfer.read_remote_listings(
+        remote_storage,
+        {hash_: missing.record for hash_, missing in records.items()},
+        jobs,
+        recorded_by={hash_: missing.recorded_by for hash_, missing in records.items()},
+    )
     return listings, frozenset(), errors
 
 
@@ -320,17 +328,21 @@ def _walk_unlocked(  # noqa: PLR0913 - the targets, the remote, the walk so far,
 
 def _not_fetched(stage: str, explanation: StageExplanation) -> str:
     """The line that says why a pull fetches no row for ``stage``: the stage above it that runs
-    first, so its key is not known yet, or its own reason, its URLs' credentials hidden
-    (``display.safe_message``)."""
+    first, so its key is not known yet, or its own reason. Its layout is kept until the pull
+    renders it with ``display.terminal_message``, which also hides its URLs' credentials."""
     from pivot import status as status_mod
 
     upstream = explanation["upstream_stale"]
     reason = (
-        f"{status_mod.UPSTREAM_STALE_REASON_PREFIX} ({', '.join(upstream)})"
+        display.compose(
+            "{prefix} ({stages})",
+            prefix=status_mod.UPSTREAM_STALE_REASON_PREFIX,
+            stages=display.join(", ", upstream),
+        )
         if upstream
         else explanation["reason"]
     )
-    return f"  {stage}: {display.safe_message(reason)}"
+    return display.compose("  {stage}: {reason}", stage=stage, reason=reason)
 
 
 def _unlocked_rows(unlocked: _Unlocked) -> Iterator[tuple[str, run_cache.RowHit | None]]:
@@ -389,11 +401,19 @@ def _pull_rows(  # noqa: PLR0913 - the targets, the remote as both sides name it
             project_db.remote_hashes_add(remote.name, downloaded)
             if miss is not None:
                 failed += 1
-                lines.append(f"  {stage}: remote run cache: {display.escape_control(miss.detail)}")
+                lines.append(
+                    display.compose(
+                        "  {stage}: remote run cache: {detail}", stage=stage, detail=miss.detail
+                    )
+                )
                 continue
             _file_remote_row(stage, hit, state_dir)
             fetched += 1
-            lines.append(f"  {stage}: row fetched; pivot repro restores it with no run")
+            lines.append(
+                display.compose(
+                    "  {stage}: row fetched; pivot repro restores it with no run", stage=stage
+                )
+            )
     head = (
         f"Run-cache rows from '{shown}': {fetched} fetched, {without} without a row, "
         + f"{failed} failed"
@@ -430,7 +450,6 @@ def _pull_rows_dry_run(  # noqa: PLR0913 - the targets, the remote, the walk, th
     none. The walk sends ``jobs`` requests at once, as ``_pull_rows``'s does."""
     unlocked = _walk_unlocked(targets, remote, walked, state_dir, cache_dir, jobs)
     files_dir = cache_dir / "files"
-    shown = display.escape_control(remote.name)
     lines = list[str]()
     for stage, hit in _unlocked_rows(unlocked):
         if hit is None:
@@ -438,7 +457,12 @@ def _pull_rows_dry_run(  # noqa: PLR0913 - the targets, the remote, the walk, th
             continue
         lacking = run_cache.uncached(files_dir, hit.objects)
         lines.append(
-            f"Would fetch the run-cache row of {stage} from '{shown}' ({len(lacking)} objects)"
+            display.compose(
+                "Would fetch the run-cache row of {stage} from '{remote}' ({count} objects)",
+                stage=stage,
+                remote=remote.name,
+                count=len(lacking),
+            )
         )
     return lines
 
@@ -561,12 +585,12 @@ def push(
     quiet = cli_ctx["quiet"]
     jobs = jobs if jobs is not None else config.get_remote_jobs()
 
-    # A dry run uploads nothing and leaves the remote index as it is; it locates the cache and
-    # state directories without creating them. Reading a lock an older pivot wrote stores the
-    # listings it holds inline in the cache, creating the cache directory when there is none, as
-    # every command that reads such a lock does. Expanding the mapped stages (Pipeline.map) its
-    # targets name opens the state database, which creates state.lmdb in the state directory
-    # when it has none.
+    # A dry run uploads nothing and reads or writes no remote index entry, as it asks the remote
+    # itself; it locates the cache and state directories without creating them. Reading a lock an
+    # older pivot wrote stores the listings it holds inline in the cache, creating the cache
+    # directory when there is none, as every command that reads such a lock does. Expanding the
+    # mapped stages (Pipeline.map) its targets name opens the state database, which creates
+    # state.lmdb in the state directory when it has none.
     cache_dir = config.locate_cache_dir() if dry_run else config.get_cache_dir()
     state_dir = config.locate_state_dir() if dry_run else config.get_state_dir()
     # The rows go where the objects go, with -r NAME too: the remote the resolver opened
@@ -596,19 +620,17 @@ def push(
     # Under --remote-run-cache alone, what it says of its rows
     rows: _RowReport | None = None
     if dry_run:
-        with state.open_readonly(state_dir, create=False) as readonly_db:
-            would_push = transfer.push_dry_run(
-                cache_dir,
-                state_dir,
-                remote_storage,
-                readonly_db,
-                resolved_name,
-                targets_list,
-                jobs,
-                all_stages=all_stages,
-                templates=templates,
-                run_cache=rows_on,
-            )
+        would_push = transfer.push_dry_run(
+            cache_dir,
+            state_dir,
+            remote_storage,
+            resolved_name,
+            targets_list,
+            jobs,
+            all_stages=all_stages,
+            templates=templates,
+            run_cache=rows_on,
+        )
         if "rows" in would_push:
             rows = _dry_run_row_report(would_push["rows"], shown)
         result = would_push
@@ -942,7 +964,7 @@ def pull(  # noqa: PLR0913 - one value per option
             )
             if not quiet:
                 for line in row_lines:
-                    click.echo(line)
+                    click.echo(display.terminal_message(line))
         cli_helpers.print_transfer_errors(result["errors"])
         if result["failed"] > 0:
             raise SystemExit(1)
@@ -986,7 +1008,7 @@ def pull(  # noqa: PLR0913 - one value per option
     )
     if not quiet:
         for line in rows.lines:
-            click.echo(line)
+            click.echo(display.terminal_message(line))
 
     cli_helpers.print_transfer_errors(fetch_result["errors"])
 

@@ -259,7 +259,7 @@ cannot be used is the one exception, as its warning replaces the global notice.
     cache/files/       # Content-addressable cache (shared across pipelines)
     stages/<pipeline>/ # Per-stage lock files (commit these)
     state.lmdb/        # LMDB database (hashes, generations, run cache)
-    locks/             # Artifact locks for concurrent execution
+    locks/             # Artifact locks, and the agent socket's lock (agent.sock.lock)
   data/raw/            # Inputs you provide
   data/<pipeline>/     # Stage outputs
   metrics/<pipeline>/  # Outputs tagged metric

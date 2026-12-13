@@ -1,6 +1,9 @@
-"""What pivot v0.11.3 wrote reads the same at the head (R4: "Locks, local run keys and local
-run-cache rows keep their format, so a project's committed locks read the same after the
-upgrade").
+"""What pivot v0.11.3 wrote, read at the head. Its locks and listing read as v0.11.3 read them,
+but for the executable bit its file entry does not record, which reads as ``isexec: None``:
+`pivot status` calls fmt/plan, whose lock records only a directory, cached, and fmt/count, whose
+lock records a file, stale, with the reason that names a lock written before Pivot recorded
+executable bits. Its local run-cache rows restore nothing: the head's run key holds a marker
+that v0.11.3's lacks.
 
 The fixture ``tests/fixtures/v0_11_3_project`` is what v0.11.3 (commit fdafb05c) wrote for a
 two-stage project: stage fmt/plan writes the directory data/fmt/plan, so its listing is committed
@@ -75,8 +78,10 @@ _PLAN = types.ArtifactIdentity("fmt/plan", None)
 _COUNT = types.ArtifactIdentity("fmt/count", None)
 _PLAN_RECORD = types.DirHash(hash="4a42136d787f2300", nfiles=2, size=4)
 
-# Each fixture lock as v0.11.3 reads it: `lock.StageLock(<stage>, <fixture>/stages).read()`,
-# printed with pprint at fdafb05c (the command is test_a_v0_11_3_lock_reads_the_same's).
+# Each fixture lock as the head reads it (`lock.StageLock(<stage>, <fixture>/stages).read()`):
+# what v0.11.3 read, printed with pprint at fdafb05c (the command is
+# test_a_v0_11_3_lock_reads_the_same's), with `isexec: None` in fmt/count's file output, whose
+# entry records no executable bit.
 _V0_11_3_LOCKS: dict[str, types.LockData] = {
     "fmt/plan": types.LockData(
         code_manifest={
@@ -105,7 +110,7 @@ _V0_11_3_LOCKS: dict[str, types.LockData] = {
         },
         params={},
         dep_hashes={_PLAN: _PLAN_RECORD},
-        output_hashes={_COUNT: types.FileHash(hash="6021b5621680598b")},
+        output_hashes={_COUNT: types.FileHash(hash="6021b5621680598b", isexec=None)},
         output_paths={_COUNT: "data/fmt/count.txt"},
     ),
 }
@@ -145,8 +150,11 @@ def _helper_outputs(root: pathlib.Path) -> dict[str, bytes]:
 
 
 def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
-    """The locks and the listing v0.11.3 committed read at the head as at v0.11.3, and `pivot
-    checkout` then `pivot status` call both stages cached.
+    """The locks and the listing v0.11.3 committed read at the head as at v0.11.3, but for
+    fmt/count's file output, which reads with ``isexec: None`` (v0.11.3 records no executable
+    bit). `pivot checkout` restores v0.11.3's outputs, and `pivot status` then calls fmt/plan,
+    whose lock records only a directory, cached, and fmt/count stale, with the reason that names
+    a lock written before Pivot recorded executable bits.
 
     The expected LockData and listing were printed at fdafb05c with::
 
@@ -165,8 +173,10 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
         pprint.pprint(listing.read(sl.output_listing_path(ident), data['output_hashes'][ident], None), width=100)
         "
 
-    and the fixture was made as the module docstring says. The expected status rows are what
-    ``pivot status --json`` printed in the fixture's project right after its run at fdafb05c.
+    and the fixture was made as the module docstring says; fmt/count's ``isexec: None`` is the
+    head's reading of an entry with no bit. The expected status rows are what ``pivot status
+    --json`` printed in the fixture's project right after its run at fdafb05c, but for
+    fmt/count's.
     """
     root, home = _helper_v0_11_3_project(tmp_path)
     stages_dir = lock.get_stages_dir(root / ".pivot")
@@ -186,17 +196,21 @@ def test_a_v0_11_3_lock_reads_the_same(tmp_path: pathlib.Path) -> None:
     assert status.returncode == 0, status.stdout + status.stderr
     assert json.loads(status.stdout)["stages"] == [
         {"name": "fmt/plan", "status": "cached", "reason": "", "upstream_stale": []},
-        {"name": "fmt/count", "status": "cached", "reason": "", "upstream_stale": []},
+        {
+            "name": "fmt/count",
+            "status": "stale",
+            "reason": "Lock written before Pivot recorded executable bits",
+            "upstream_stale": [],
+        },
     ]
 
 
-def test_a_v0_11_3_run_cache_row_restores(tmp_path: pathlib.Path) -> None:
+def test_a_v0_11_3_run_cache_row_never_restores(tmp_path: pathlib.Path) -> None:
     """Each local run-cache row v0.11.3 filed, filed in a fresh StateDB under the key v0.11.3
-    used, through the writer pivot uses (``StateDB.apply_deferred_writes``), restores its stage
-    at the head with no lock and no run: `pivot repro` reports each stage ``unchanged (run
-    cache)``, writes v0.11.3's outputs, and the stage functions, which raise when
-    ``FIXTURE_STAGES_MUST_NOT_RUN`` is set, never run. A run key computed differently at the
-    head would miss the row, and the stage would run and fail.
+    used, through the writer pivot uses (``StateDB.apply_deferred_writes``), restores nothing at
+    the head: the head's run key holds a marker that v0.11.3's lacks, so `pivot repro` finds no
+    row at either stage's key and runs both stages, which have no lock (``No previous run``)
+    and write v0.11.3's outputs.
 
     The fixture was made as the module docstring says; ``run_cache_rows.json`` holds the rows.
     """
@@ -219,15 +233,13 @@ def test_a_v0_11_3_run_cache_row_restores(tmp_path: pathlib.Path) -> None:
     assert filed == rows, "the writer files v0.11.3's bytes under v0.11.3's key"
     assert not list(lock.get_stages_dir(root / ".pivot").rglob("*.lock"))
 
-    proc = helpers.run_pivot(
-        root, home, "repro", "--jsonl", extra_env={"FIXTURE_STAGES_MUST_NOT_RUN": "1"}
-    )
+    proc = helpers.run_pivot(root, home, "repro", "--jsonl")
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     completed = helpers.completed_stages(proc.stdout)
     assert {stage: (event["status"], event["reason"]) for stage, event in completed.items()} == {
-        "fmt/plan": ("cached", "unchanged (run cache)"),
-        "fmt/count": ("cached", "unchanged (run cache)"),
+        "fmt/plan": ("ran", "No previous run"),
+        "fmt/count": ("ran", "No previous run"),
     }
     assert _helper_outputs(root) == _V0_11_3_OUTPUTS
 

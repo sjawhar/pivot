@@ -134,16 +134,216 @@ does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends
 and LF can then make the copy's next `readline()` split differently from the sender's.
 Unbounded `readline()` sequences still match.
 
+### Bound methods
+
+Pivot's bound-method reducer (`core._reduce_bound_method`) uses `getattr(owner, name)` only
+when the worker can reconstruct that binding before the receiver's state loads. Otherwise it
+sends `types.MethodType(func, owner)`, preserving the original function, receiver and aliases
+within the pickle. The same reducer handles coordinator tasks, results and bound methods inside
+code that `core._JobPickler` sends by value to a stage's process pool (unless a joblib queue
+registers its own bound-method reducer). It does not change `ForkingPickler`'s top-level
+bound-method dispatch.
+The shared dictionary check and referenced binding proof require exact-string method names,
+callable type names and namespace keys before comparison.
+
+Every instance receiver must have no dictionary entry under the method's name. Pivot reads the
+real dictionary through a native descriptor, even when a property hides it. A present entry,
+including a false value or the bound method itself, requires `MethodType`: loading by name could
+return that value, or ask for state that the worker has not rebuilt yet. A missing native
+descriptor proves absence only when the native `type.__dictoffset__` is zero. A nonzero offset
+with no applicable native descriptor requires `MethodType`. A native read that raises
+`AttributeError` or returns an object whose actual type is neither `dict` nor a subclass also
+requires `MethodType`: its storage is opaque. Pivot accepts real dictionary subclasses but uses
+native iteration and membership to bypass their hooks. Before this dictionary check makes keyed
+lookups, native iteration checks that every class-namespace and instance-dictionary key is an
+exact `str`, so a colliding key's equality cannot run.
+
+For a referenced receiver class, Pivot proves the binding without calling custom getters.
+The first `__getattribute__` entry in the receiver type's native MRO must be
+`object.__getattribute__` for an instance or `type.__getattribute__` for a class; an explicit
+native-getter alias is valid. Pivot then reads class namespaces in MRO order, verifying
+exact-string keys in each class, metaclass and descriptor namespace before keyed membership.
+For a class receiver, a metaclass data descriptor takes precedence; otherwise the class's first
+entry wins, then the metaclass's first entry if the class has none. Descriptor flags come from
+the descriptor type's native MRO, without reading the descriptor's attributes.
+
+An exact plain Python function, an exact `classmethod`, or a raw Cython function can prove the
+binding, with function identity and the receiver that native lookup would bind. A plain Python
+function in a class's own namespace does not prove a method manually bound to that class, and a
+classmethod does not prove a method bound to an instance. A metaclass-only Python function binds
+its class receiver, while a metaclass-only classmethod binds the metaclass instead.
+
+For a raw Cython entry, its exact type must be named `cython_function_or_method` or
+`fused_cython_function` and hold its own native `__get__` wrapper. A name alone, a borrowed slot or
+a subclass does not prove native binding. Pivot calls that wrapper with the arguments of normal
+lookup: `(owner, type(owner))` for an entry in an instance's class MRO or a class's metaclass MRO,
+and `(None, owner)` for an entry in a class receiver's own MRO. The result must be an exact
+`types.MethodType` with the identical function and receiver. This is the proof's only invocation
+of a candidate binding descriptor; native descriptors also read metadata and storage. Properties,
+custom descriptors, descriptor subclasses, raw bound methods, static methods, missing entries and
+mismatches use `MethodType`. The proof runs no receiver hook and compares no methods for equality.
+
+For a receiver class sent by value, two reconstruction checks apply: the first MRO class
+defining the name must be sent by reference, and `getattr(super(owner_class, owner), name)`
+must give the same method. A class sent by value loads empty and receives its attributes last;
+its own pydantic validator can be needed before that, as can a method of a base whose dictionary
+reaches a subclass. The native instance-dictionary condition also applies to this branch.
+
+Ordinary `pandas.Timestamp.now` and `fromordinal` keep `getattr`: their exact classmethod
+descriptors wrap the same functions. Unchanged inherited versions on a by-value subclass keep it
+too, since `Timestamp`, sent by reference, defines the name and `super` gives the same method.
+Stock Cython instance methods such as `pandas.NaT.floor` and
+`pandas.offsets.BusinessHour().rollforward` also keep `getattr`: their class entries are the
+methods' own functions, and native Cython binding gives the same receiver and function.
+
+Pickle finds these Cython functions only through the class. The accepted boundary is a Cython
+function behind a descriptor other than classmethod, or under a custom getter. If the proof
+fails, Pivot uses `MethodType`; serialization can then raise `exceptions.UnsendableValueError`
+in the coordinator before any worker runs. A raw Cython function manually bound to its own class
+also uses `MethodType` when native lookup leaves it unbound. For
+`types.MethodType(type(pandas.NaT).__dict__["floor"], type(pandas.NaT))`, the coordinator refuses
+the raw function with `UnsendableValueError`; Pivot adds no raw Cython-function serializer.
+This refusal is safer than risking a wrong attribute at load. The metadata reads of
+`core._sent_by_value` can run metaclass code; the binding proof reads no receiver hook.
+
+### Joblib backends inside a stage
+
+Joblib is optional. Pivot runs a stage under joblib's threading backend by default; a stage can
+select another backend.
+See [Joblib backends inside a stage](joblib.md) for backend selection, task and result
+serialization, queue reducer precedence and memmapping.
+
 ### Module globals in a stage's pool
+
+In the worker, a module that the coordinator sends by value and the functions of it that a stage
+reaches load on one dictionary (`core.Pickler`), a module made at run time (`types.ModuleType`)
+included: a value the stage sets on the module object is the one the module's functions read as
+their globals, and a global that one of those functions sets is the one the module object holds.
+The worker loads them again with each stage, so a value one stage sets on them reaches no later
+stage.
+
+A function sent by value carries cloudpickle's selected globals plus module values read by
+class bodies and annotation scopes nested in it (`core._globals_sent`). Except for builtin
+names below, a class-local binding avoids sending the same-named module value only when it is
+definitely bound when the read can occur. Generic method annotations read when the method is
+defined; lazy type aliases read when forced.
+
+A class statement with no bases and no keywords builds as `__build_class__(body, name)`. Its
+namespace is an exact dict, whose name operations run no code, also with a decorator or closure.
+A bare generic class `class Cap[T]:` is such a statement too: its build call adds only the
+compiler's `.generic_base`, a `typing.Generic[...]` whose metaclass is `type`, within the bound on
+run-time replacements stated below. Other statements (bases, keywords or `*`/`**` arguments, on a
+generic class too), and an unidentified build call, may use a metaclass's `__prepare__`
+namespace. Pivot then counts `LOAD_NAME`,
+`STORE_NAME`, `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF` as points where
+other code can force a lazy alias, using the bindings before each instruction. Pivot reads only
+code to decide this; it never evaluates bases or metaclasses.
+
+In a plain statement, one with no bases and no keywords or a bare generic class, these
+class-body shapes run no code either, so they are no points where a lazy alias can be forced:
+list displays (`BUILD_LIST`, `LIST_APPEND`, and `LIST_EXTEND` only of the compiler's constant
+tuple with no jump to it), dict displays with constant keys (`BUILD_CONST_KEY_MAP`), the join of
+an f-string (`BUILD_STRING`; formatting each field calls its `__format__` and is a point),
+keyword-only defaults, and the store of an annotated attribute into the body's own
+`__annotations__` (`STORE_SUBSCR`). That store stays code-free only while three conditions hold
+(`core._compiler_owned_annotations`): the body never binds or deletes `__annotations__`; it loads
+it only for annotation stores with a constant string key; and no annotation scope of the body
+names it, nor does any scope of the body (an annotation scope, a function, a nested class body or
+the body itself) read `__classdict__`, which holds the class namespace, other than as the
+compiler does: to build a closure, to store `__classdictcell__`, to set the cell up, and to look
+up one name other than `__classdict__` and `__annotations__` for an annotation scope. Any other
+use, such as `__annotations__[key] = 0`, `type B = __annotations__`, `type B = __classdict__` or a
+method that returns `__classdict__`, makes every annotation store a point, since a key put into
+`__annotations__` that way can compare by user code. A one-key dict display such as `{"k": 1}`
+compiles to `BUILD_MAP`, which hashes its keys, and stays a point, as does every instruction Pivot
+does not know to be code-free.
+
+A class statement can also end by an exception it does not handle, and the stage can then force
+a lazy alias that escaped, such as one the body appended to a list, against the namespace as the
+raise left it. So in a plain statement Pivot also counts as such points a `del` of a name not
+definitely bound, and a read of a name not definitely bound that the `builtins` module lacks
+when the stage is pickled. That the function's globals hold the name when the stage is pickled
+proves nothing, since the stage can delete the global before the class statement runs.
+`SETUP_ANNOTATIONS` binds `__annotations__`, so an annotated attribute's load of it is no such
+point. Builtins added or removed at run time, and a closure read of an unbound enclosing
+variable, add no point; the rule for such excluded events follows below.
+
+Body bindings remain the proof in either kind of statement. Pivot does not follow namespace
+changes by mappings, metaclasses, hooks, `locals()` or `exec`, or changes after the statement.
+With unsafe fingerprinting enabled so the captured lock reaches serialization, this stage is
+refused with `exceptions.UnsendableValueError` naming `LIMIT`:
+
+```python
+import threading
+
+LIMIT = threading.Lock()
+
+
+def stage():
+    class Cap:
+        type A = LIMIT
+
+    Cap.LIMIT = 3
+    return Cap.A.__value__
+```
+
+Plain Python returns `3` here, but Pivot selects the module lock because
+the class statement never binds `LIMIT`. A name only `__prepare__` seeds likewise counts as a
+module read. Binding the name in the class body avoids both refusals; in this example, put
+`LIMIT = 3` before `type A = LIMIT`.
+
+Three other shapes send the module value although the class body binds the name:
+
+- In a statement with bases or keywords, generic or not, a lazy scope created before the body
+  binds its name sends the module value. If that value is unsendable, bind the name before the
+  lazy scope.
+- A module global whose name the `builtins` module holds when the stage is pickled is sent
+  whenever a class scope reads it, whatever the body binds. If it is unsendable, rename the module
+  global, or the class binding and its reads, to a non-colliding name.
+- Pivot proves a binding by definite assignment, which follows no correlation between conditions
+  (`if flag: LIMIT = 3`, then `if flag: size = LIMIT`) and no binding made only inside a loop,
+  and it counts every instruction it does not know to be code-free as a point where a lazy alias
+  can be forced. A possible read or point without a proven class binding sends the module value.
+  If that value is unsendable, bind the name unconditionally before the read or the lazy alias,
+  or rename the class binding and its reads to a name no module global has.
+
+All these refusals are contextual `UnsendableValueError`s naming the module value: accepted
+compatibility costs, not corrected failures. They permit no stale value, placeholder or broader
+refusal.
+Absent module globals, including ordinary builtins, add nothing; module metadata already
+supplied by cloudpickle is not sent twice.
+
+A class binding remains live: rebinding `Cap.LIMIT` to `9` before forcing the alias makes it
+read `9`. Deleting the binding, or a namespace dropping a body binding, keeps a loud `NameError`
+where no other read or point selected that name and no builtin holds it; Pivot never drops a
+selected global to produce that error. If a module global shares the lost binding's name with a
+builtin held at pickling, the read uses the sent module value, never the builtin.
+
+Some events add no point and select no name: builtins added or removed at run time, a closure
+read of an unbound enclosing variable, finalizers and weakref callbacks, garbage collection,
+other threads, signal handlers, trace/profile/monitoring hooks, and namespace changes that other
+code makes through `__classdict__`, as through `locals()` or `exec`. Code that replaces or
+changes at run time `__build_class__`, or a `typing` object or attribute that a bare generic
+class's build runs, is not modelled either: what a type-parameter intrinsic calls, such as
+`typing._GenericAlias`, and the `__mro_entries__` that `__build_class__` calls on the compiler's
+`.generic_base`. No other run-time replacement is excluded.
+The function still carries one set of sent globals, the union of the names every other read and
+point selected. A lazy alias such an event forces looks a name up as Python does: in the class
+namespace, then in those sent globals, then in the worker's builtins. It finds a module value
+another rule selected, or a builtin the stage added at run time, and otherwise raises
+`NameError`.
+
+These are serialization rules, not broader acceptance of captured values by fingerprinting.
+The stage pickle is no part of a fingerprint or cache key.
 
 Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
 whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function
 sent by value loads into it and a module object sent by value loads as its module, so a pool's
 initializer and per-child state in module globals work as in a plain `multiprocessing` program;
 without a record each load gets its own. A `fork` child differs (below). In the worker, a
-version's namespace is the job's own for the length of the job
-(`core.execute_stage_as_job`, which the engine submits for each stage): what a pool returns loads
-into the globals the stage's own code of that module runs in, found in the stage info the
+version's namespace is the job's own for the length of the job (`core.execute_stage_as_job`, as
+which the `core.StageCall` the engine submits for each stage loads there): what a pool returns
+loads into the globals the stage's own code of that module runs in, found in the stage info the
 coordinator sent (`core._code_reached`: through functions, module copies, classes sent by value and
 their instances, bound methods, static and class methods and properties, partials, and dict,
 list, tuple, set, frozenset and `collections.deque` containers and their subclasses).
@@ -169,31 +369,194 @@ that defines `__dict__` itself without a base descriptor, or a class whose only 
 A class sent by value gets the sender's class attributes on each load, undoing a task's change
 to one.
 
-The override sorts an object by `type(obj)`, never by its `__class__`, and hashes no type itself:
-it tells the types it sends with cloudpickle apart by their ids, so `ForkingPickler`'s own dispatch
-hashes the type of what the override leaves to it once, as without the override. Pivot reads the
+For standard-library pools, the override sorts an object by `type(obj)`, never by its
+`__class__`, and hashes no type itself: it tells the types it sends with cloudpickle apart by
+their ids, so `ForkingPickler` hashes a nonintercepted object's type once, as without the override.
+The joblib path likewise leaves nonintercepted types to its C-pickler table without an extra
+lookup, both outside and inside by-value code. Pivot reads the
 dictionary of each module it keeps for a version, makes for a job or sends through `ModuleType`'s
 own `__dict__` descriptor, since a task can change a kept module's class. Code of what a stage
 hands over still runs in these places: the pickle of what goes by value, which runs the reducers
-of what it reaches, as cloudpickle's does; the text-file rule above, which reads a file's `mode`
-and `name`; the error that names an object whose pickle by value failed; and two reads that Pivot
-accepts as a limit, although plain `ForkingPickler` or plain Python can succeed where they fail.
+of what it reaches, as cloudpickle's does, and reads the `__qualname__`, then the `__module__`, of
+an object that is no function, class or module by its own type, through the object's own
+attribute lookup (`core._function_metadata`, see the next section); the text-file rule above,
+which reads a file's `mode` and `name`; the error that names an object whose pickle by value
+failed; and two reads that Pivot accepts as a limit, although plain `ForkingPickler` or plain
+Python can succeed where they fail.
 To decide whether a function, a class or a `TypeVar` goes by value, in the override, and for a
-class or an instance's class in the search, `core._sent_by_value` reads its `__module__`, its
-`__qualname__` or `__name__` and its `__class__` through its metaclass, and calls the methods of
-the strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only
-a class's `__module__` and `__qualname__`. A lookup of `__name__`, `__dict__` or `__slots__` in a
-dictionary a stage handed over (a function's globals, a class's namespace) compares a stored key
-of the same hash by that key's own `__eq__`.
+class or an instance's class in the search, `core._sent_by_value` reads its `__module__` and its
+`__qualname__` or `__name__`, a class's through its metaclass, and calls the methods of the
+strings it reads (`==`, `hash`, `split`), as cloudpickle does, where plain pickling reads only a
+class's `__module__` and `__qualname__`; it tells a `TypeVar` by its type alone (`core._of_type`).
+A lookup of `__name__`, `__dict__` or `__slots__` in a dictionary a stage handed over (a
+function's globals, a class's namespace) compares a stored key of the same hash by that key's own
+`__eq__`.
 
 A `fork` child copies the worker, its job (`core._job`) included, and never runs the job's end,
 so for its life what it loads goes into that job's namespaces and modules, not into ones of its
-own. Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
-`global` and an attribute it sets through a module object reach the tasks that read that global
-or that same module object. One limit remains: the job's code can hold two dictionaries for one
-module, its module copy's and its functions' globals, and the child inherits both, so what a
-task reads through the module object and what the module's own functions read as their globals
-can differ.
+own, and those hold a module copy and its functions on one dictionary, as the worker loaded them.
+Its pool's initializer runs as copied from the worker, not loaded, so a global it sets with
+`global` or through a module object, in a module the worker holds with the coordinator's record,
+reaches the tasks that read it, as a global of that module's functions or through the module
+object.
+
+Two limits remain, in the worker and in a pool's child of each start method, which Pivot accepts
+and leaves as they are:
+
+1. A module without the coordinator's record, such as one made at run time, has no version. In
+   a pool's `spawn`, `forkserver` or `fork` child, each load of one of its functions gets a
+   namespace of its own, also where one message sends a function and its module as two objects
+   (a task and its argument). So an initializer's write to such a module does not reach a task
+   that is a function of it. A function and its module that one sent object reaches still load on
+   one dictionary. In the worker, such a module and the functions of it that the coordinator sends
+   load on one (above), but a function of it that a pool returns to the worker gets a namespace of
+   its own, as in a pool's child.
+2. A function that pickles by reference, such as a `functools.cache` or `functools.lru_cache`
+   wrapper of a project module's function, goes by its module's name and its qualified name. It
+   reads the module object that the worker imports from the module's file, not the copy sent by
+   value, so a value the stage sets on that copy does not reach it.
+
+### Library wrappers and values Pivot cannot send
+
+The coordinator pickles each stage's call with `core.Pickler`, which sorts what it pickles by the
+object's own type (`type(obj)`), never by the `__class__` the object reports. cloudpickle's own
+hook takes an object for a function by `isinstance`, which reads that `__class__`, and a `wrapt`
+wrapper reports there the class of the function it wraps. A class or a module by its own type
+goes as cloudpickle sends it, with Pivot's changes for one sent by value (`core.Pickler`; a class
+through `core._cloudpickle_class_reduce`). `core._reduce_other_object` decides for every other
+object that reaches the hook (`reducer_override`) of `core.Pickler` or of `core._SubclassProbe`,
+which pickles a class's state to find its subclasses. A function by its own type goes there as
+cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other object goes:
+
+- **By reference.** An object that advertises a module and a qualified name as a function does
+  (each a non-empty string, normalized to `str` through `str`'s own implementation, so a
+  subclass's methods never run) goes by reference, whatever its own type, where the worker can
+  import it by them as the same object: the qualified name names no function's local, neither
+  the module nor a package of it is registered for pickling by value, and the module holds the
+  object itself under that dotted name. The worker imports the module and reads each part of the
+  name (`core._load_reference`). So a function of an installed library behind a `wrapt` decorator
+  runs as in plain Python however the stage holds it: as a global, under another name, as a
+  default, a closure variable or a partial's function, in a class's namespace, or, under
+  `PIVOT_UNSAFE_FINGERPRINTING=1`, in a list (default fingerprinting refuses a list global that a
+  stage reads). So does a wrapped static method that the stage reads by its dotted name
+  (`Holder.static_square`), where each read of it on the class gives the same object.
+- **By its own type, or refused.** Any other object that advertises such a name, and any value
+  that a function the coordinator sends by value reads directly, as a global, a positional or
+  keyword-only default, or a closure variable, goes with its own reduction: the pickler's dispatch
+  table entry for the type, else the object's `__reduce_ex__`, else its `__reduce__` where the
+  `__reduce_ex__` lookup raises `AttributeError`. A present value of `None` is called, not treated
+  as absent; any other lookup error propagates. Pivot then makes every check the C pickler makes
+  of that reduction (`core._prepared_reduction`), without pickling its parts or consuming its
+  listitems or dictitems iterators: its shape (a string, or a tuple of 2 to 6 items whose first
+  is callable, whose second is a tuple, whose fourth and fifth are iterators or None and whose
+  sixth is callable or None), and the checks that read metadata, each read once: for a string,
+  the module the object's `__module__` names and the global there, which must be the object
+  itself, with the extension code and the name encoding of the pickle's protocol; for a tuple,
+  the constructor's `__name__`, and the object's `__class__` for `copyreg.__newobj__`. So an
+  object whose own code answers those reads goes as pickle sends it. For a module sent whole,
+  Pivot takes the reads of each of its
+  functions, and of each plain, static and class method and property accessor of its classes,
+  before any of its attributes, so the order of the module's definitions does not change the
+  outcome. For a class sent by value, also one sent without its module, Pivot takes the reads of
+  each of its functions, static and class methods and property accessors that goes by value
+  itself before any entry of its dictionary, which cloudpickle sends in the order of the entries'
+  names, so a lock that sorts before the static method whose default it is, as `LOCK` does
+  before `use`, is refused too; a library's function that the class holds goes by reference, and
+  what it captures is not read. Where that reduction and its checks succeed, the object loads as
+  the reduction says (the form it goes in is below), with no second call to its reducer: a
+  `functools.cache` wrapper of a project module's function goes by its name (the second limit
+  above). Where either fails, the stage fails before anything of it runs, with one
+  error, `exceptions.UnsendableValueError`, that names the binding through which the stage
+  reaches the object (where it finds none, it says that a value the stage reads holds the
+  object), the object's own qualified type, the module and qualified name it advertises, if any,
+  and the fix, as in the example below. The type's names come from `type`'s own descriptors, not
+  metaclass lookups. String subclasses use `str`'s own implementation. Only a string module
+  other than `builtins` prefixes the type's qualified name. Absent or non-string module values
+  omit the prefix and are never compared or formatted. Pivot never sends, in place of a wrapper
+  it refuses, the function that the wrapper wraps. A submodule that
+  the coordinator sends with the stage because the stage reads it through its package goes only
+  where its trial pickle succeeds or refuses an object that advertises such a name: the trial
+  keeps pickle's own error for a lock that one of the
+  submodule's functions reads, which leaves the submodule out (see
+  [Imports a Stage Makes While It Runs](fingerprinting.md#imports-a-stage-makes-while-it-runs)).
+- **Pickle's error.** An object that no function sent by value reads directly, reached only inside
+  another value (a lock in a list global, in a module sent whole that nothing in it reads, or in a
+  class sent by value that no function it sends by value captures), keeps pickle's own error, which
+  loky gives as `Could not pickle the task to send it to the workers.`
+
+The direct global reads above include those of nested class bodies and annotation scopes that
+`core._globals_sent` selects under the class-statement rules above, which read builtin names
+when the stage is pickled.
+
+The pickle can reach an unsendable value before a helper whose code reads it directly. If the
+value's own reduction or one of its checks fails before a direct read is known, Pivot retains
+that exact object and error. Only then, when the dump is certain to fail, it substitutes a
+placeholder and continues the same serialization to collect later function bindings. The
+subclass probe shares those bindings. Later failures cannot replace the first one, and that
+object's reducer is never called again, including through the probe. If traversal finishes and
+a function sent by value reads that object directly, Pivot raises the named refusal, caused by
+the retained error. If traversal cannot finish, or finds no such read, Pivot raises that first
+error with cloudpickle's outward contract: a `RecursionError` becomes
+`PicklingError("Could not pickle object as excessively deep recursion required.")`, chained to
+the original error; every other error stays unchanged. A failure while pickle saves what a
+reduction holds (a part, an items iterator, the state) belongs to that part, never to the object
+whose reduction holds it, and keeps its own error. Pivot never starts a second serialization for
+diagnosis: neither successful nor failed reducers are replayed.
+
+`core.Pickler.__init__` interprets an explicit protocol once with `operator.index`, as the C
+constructor does, before passing it to cloudpickle. The C constructor still validates it and
+selects the protocol; Pivot normalizes negative aliases to `pickle.HIGHEST_PROTOCOL` for its
+own reductions. The object's `__reduce_ex__` and the reduction's header checks use that same
+protocol, including for an `int` subclass whose `__int__` returns a different number. `None`
+keeps cloudpickle's default.
+
+Once a reduction and its checks succeed, Pivot gives the C pickler a form of it that needs none
+of those reads again: a private loader of `core` with the reduction's own parts, items
+iterators, state and state setter, which pickle saves as it saves them from the reduction, in
+the same order. In the worker, each loader builds the object with pickle's own C unpickler,
+which runs one fixed program of `core` over the parts the load has made already
+(`core._TrustedLoad`): REDUCE for a call, NEWOBJ for `copyreg.__newobj__`, NEWOBJ_EX for
+`copyreg.__newobj_ex__` from protocol 4, STACK_GLOBAL for a global under the pickle's protocol,
+and `copyreg`'s registry for an extension code. So the object loads as from pickle's own
+pickle: a `tuple` subclass of arguments is passed as it is, never iterated, and a class is
+built through its own allocator, with no read of `__new__` through its metaclass. Only Pivot
+loads these pickles, in a worker or in a stage's pool's child; the stage's arguments, the
+worker's entry (`core.execute_stage_as_job`), `core.StageCall` and the engine's events are
+unchanged.
+
+For `W = wlib.runtime()`, a wrapper of `wlib.plain_square` that a library `wlib` makes at run
+time, which a stage reads as a global, the stage fails with:
+
+```text
+Pivot cannot send 'W' to the worker: it is a FunctionWrapper standing for wlib.plain_square, which the worker cannot import as the same object and which its own type cannot pickle. Make it inside the stage's code.
+```
+
+So is a `wrapt` wrapper of a function of the project, whose modules go by value; the new bound
+wrapper that each read gives of a `wrapt` decorator applied over `@staticmethod`, held as a global
+(`sq = wlib.ReboundHolder.static_square`); and, under `PIVOT_UNSAFE_FINGERPRINTING=1`, a
+`threading.Lock` that the stage reads as a global, or that a static method of a class the stage
+reads captures as its default, named through the class (`'Holder.LOCK'`). Making the object
+inside the stage's code, which runs in the worker, sends nothing of it: a stage whose body calls
+`ReboundHolder.static_square(3)` runs as in plain Python.
+
+A stage's process pools pickle what goes by value with `core._JobPickler`, a subclass of
+`core.Pickler`: an object that advertises a module and a qualified name goes as above, but a
+value read directly keeps pickle's own error, without continuing past it. The submodule trial's
+`core._ModuleTrialPickler` also keeps that error and never continues a failed dump.
+
+loky pickles each call in its feeder thread, and where that pickle raises, it fails the call's
+future with its own `PicklingError`, `Could not pickle the task to send it to the workers.`, whose
+cause holds the refusal only as formatted traceback text. So the engine submits for each stage a
+new `core.StageCall` with the arguments `core.execute_stage_as_job` takes. Its pickle is a
+reference that loads as `execute_stage_as_job` in the worker, so its `refusal` slot never leaves
+the coordinator. While the feeder pickles the call, `core.Pickler.dump` finds that `StageCall` in
+loky's queued call (`_CallItem.fn`) and records in it the message of the first refusal. Once the
+future fails, the engine takes the stage's error from `StageCall.refusal_for`: the recorded
+refusal where there is one and the future's error is a `pickle.PicklingError`, else the future's
+own error. The stage fails with that error as any stage whose call fails does: one log line names
+the stage and the refusal, its reason (the `stage_complete` event's under `--json`) is the
+refusal's line, its dependents are blocked, and the run's error mode decides whether other stages
+start.
 
 ### Waiting for a stage's pools and children
 
@@ -316,6 +679,144 @@ available. Before a later run reuses workers, Pivot replaces them if a user-code
 imported changed. A watch-mode code reload starts the reloaded run's width of fresh workers
 together, so that run starts its stages at once.
 
+The executor's `pivot.executor.admission` check refuses a top-level project or working-directory
+module only when a child would select it instead of a library module. When those folders and a
+library share a top-level name, Pivot measures each kind of child's imports in a new interpreter
+before starting the real children. For each measured name, a probe reports the selected spec's
+origin and whether it is a project candidate, a canonical alias or a library module, before any
+clean substitution. A non-alias candidate counts once the probe starts loading its clean
+substitute. The first candidate record for a name stays the winner for that phase, even if the
+load fails and an optional-import handler, a startup library or a required loader catches the
+exception. A later caught retry that selects another candidate does not replace that record.
+A spec-only query, such as `importlib.util.find_spec`, starts no load and records no winner.
+
+Selection metadata is associated with the returned spec object, with the loader and the name it
+was selected for. The probe records a candidate when a loading entry of its clean spec's loader
+starts: `create_module`, `exec_module` or the legacy `load_module`, called by the import system or
+by other code, in a custom loader's override as in the standard implementations. It also records
+it when CPython's `_load_unlocked` starts with that selected spec, and when `module_from_spec`
+does so for a loader with no statically observable Python `create_module`. These two record points
+match the spec object's identity and keep its name from selection, even if `spec.name` changes;
+another spec is another load. The probe observes the Python code of those functions and methods
+with local `sys.monitoring` `PY_START` events, under a free tool id, and enables no other event.
+Calls through a saved bound method or a saved `module_from_spec` are observed too.
+Registration reads class namespaces and MROs through built-in descriptors and inspects each
+namespace's keys by native iteration before any keyed lookup. It runs no custom attribute hook,
+`__dict__` property, metaclass property, dictionary-subclass hook or key equality. A binding whose
+resolution needs a namespace with a key that is not an exact `str`, or an instance dictionary that
+no built-in descriptor reads, is outside observation, even when the entry is an ordinary Python
+function. After ruling out an unknown getter and checking every needed namespace, a built-in
+attribute lookup binds the entry, preserving Python methods held in data slots or on a metaclass.
+A data slot read through its built-in descriptor does not read the instance dictionary and stays
+observed. An opaque non-data getter is bypassed only when a built-in dictionary descriptor exposes
+a readable instance override; an inaccessible dictionary is not treated as empty.
+`module_from_spec` still records a selected spec whose loader has no observable `create_module`.
+The loader object, its class and its state stay unchanged, and each call runs with its own
+arguments, result, cache writes and exceptions. So a caught failure keeps its candidate when an
+extension module's creation fails, when a module object that already exists is executed, and when
+a required loader loads the module itself. The probe sees `_load_unlocked`, `module_from_spec` for
+a loader with no observable Python `create_module`, and Python-function loading entries whose
+bindings resolve within that storage rule. A direct call that bypasses all three to another kind
+of entry (such as a `functools.partial`, callable object, or C method), a C-to-C call, an opaque
+getter, an entry whose binding needs unsafe or inaccessible dictionary storage, or a change of a
+loader attribute after selection is outside it. Such a load behaves as it would without the check.
+One loader object that serves both a name's clean candidate and a library spec of that name (such
+as a ZIP archive's `zipimporter`) must be allowed to run its own entry on the library spec, and a
+call carrying that library spec therefore reads the same in the probe whichever spec's loader
+attribute the caller used, so a direct call through the candidate spec's loader cannot be told
+apart and is not refused.
+A namespace package's spec from the path finder has no loader: an import statement records it when
+`_load_unlocked` starts, and a direct `module_from_spec` of it records nothing.
+
+A loading entry's call counts only when its loader, module name and spec match one selection: at
+creation, the spec it is given; at execution, the module's name and `__spec__`; at `load_module`,
+which takes only a name, the library or alias spec that the import system's legacy caller
+holds when every matched entry is a shared binding that passes the checks below, and otherwise
+the one winner that the loader's selections of that name agree on. Target
+arguments are recovered from positional parameters, `*args`, and protocol-named keyword-only
+parameters or `**kwargs` (`spec`, `module` or `fullname`). A shared loader, such as a ZIP archive's
+`zipimporter`, serves several names and several specs of one name, so a library spec of that name
+does not inherit an earlier candidate query. A call that matches a candidate selection's loader,
+name and spec starts that candidate whoever makes it. A call that matches a library or alias
+selection's loader, name and spec counts when every matched entry belongs to that loader, whatever
+its binding, or when that loader's entry bound to the loader itself matched and the import system
+called it for that spec.
+A bound entry shows its receiver, not whose attribute the caller read, and a shared binding, an
+entry not bound to the loader itself (a static method, a class method of an instance loader, or a
+bound method of another object), does not show which loader object the caller used.
+Otherwise, a call whose matched entries are all shared bindings counts as that library or alias
+selection's own load only when the import system calls it for that spec, the name matches, the
+spec's own loader resolves the entry to the binding the call runs (the same code, closure contents
+and receiver), and the binding-source rule holds.
+Those callers are `module_from_spec` for `create_module`, `_load_unlocked` or `_exec` (used by
+`importlib.reload`) for `exec_module`, and `_load_backward_compatible` (the legacy fallback) or
+`_exec` for `load_module`.
+The binding-source rule compares where the entries come from: the spec's own loader and every
+matched entry must resolve the entry from the same class namespace to the same stored object.
+It adds to the binding check and does not replace it: a class method that loaders of two
+subclasses take from one base class has each loader's own class as its receiver, so the same
+namespace and stored object do not show the same receiver.
+The rule reads class namespaces only. If the spec's own loader or any matched entry takes the
+entry from its loader instance, in the instance dictionary or a slot, the whole rule is skipped
+for the call, not only for that entry, and the binding, caller, spec and name checks still apply.
+So a shared entry copied from the candidate spec's loader onto a library loader instance after
+selection is an allowed limit outside the check, although a real child runs the root's file
+through that copied entry: inside the probe it is the same state as a loader whose `__init__`
+sets a shared function on each instance, which must be allowed.
+By contrast, a copy of the candidate loader's own bound method onto a library loader instance
+stays refused by the binding check, since it is bound to the candidate loader itself, not shared.
+A limit: a library loader class that stores in its own namespace the same binding another observed
+loader takes from another class (such as `exec_module = Base.exec_module`) is refused, although an
+ordinary run loads only the library file. Inside the probe it is the same state as a copy of the
+candidate loader's entry into a library loader class, which runs the root's file in a real child.
+Renaming the root file lets such a project run.
+Any other call keeps the strict rules below: the named attribution failures and no change once
+that name's candidate has started.
+A spec query, a method lookup or a retrieved method starts no load, and another method of the
+loader, such as `get_filename`, is not a loading entry.
+Once a name's candidate has started in a phase, a later entry for that name changes nothing, such
+as one for the fresh spec Python's legacy `load_module` shim makes inside that call, except in the
+first two failing cases here. The probe fails with the loader, the entry and the reason, so the
+check refuses every suspect, for an observed call with no recoverable target or non-string module
+name on a loader that served an unstarted candidate, for an observed call given another unstarted
+candidate's selected spec with a mismatched loader or module name, and for any other entry of a
+loader that served a candidate of that name that matches no single selection (such as
+`exec_module` on a module with no spec).
+
+A loader that bypasses the probe's finder is classified from the loaded module's own located
+origin, not from its name alone. Its physical filename distinguishes a regular module from a
+package initializer. Mutable runtime package flags do not.
+
+The probe measures startup imports on the child's start path and later imports on the
+coordinator's worker path. A module held from the earlier phase keeps that phase's winner.
+A later load with a different winner is measured in the later phase. An earlier alias or
+library module prevents refusal of a later project candidate of the same name.
+
+The probe follows the worker's optional-import fallback for NumPy and joblib: it catches every
+`ImportError`, including `ModuleNotFoundError` for the optional module or one of its dependencies,
+and continues measuring modules left loaded by the attempt and retained candidate winners. It
+catches no other exception from an optional import. Loader modules are required, even when also
+listed as optional, and are imported outside that handler. Any required-loader import failure fails
+the probe, so the check refuses every suspect.
+
+Pivot repeats the measurement at each check: those imports depend on code that can read any
+file, the program's main module, which the output-queue manager runs again, and the loader
+modules a worker imports, so no measurement is kept for a later check.
+
+A project link is an alias only when it has the library module's loader kind and resolved file,
+with the same package status and resolved package search locations. The probe imports an alias
+normally, through its project path, only when the child would select it on that phase's path.
+Only a winning project candidate that is not an alias is replaced by its clean library spec in
+the probe. An earlier library winner runs unchanged, and Pivot measures the dependencies it
+imports. Alias code can read files beside `__file__`, inspect `__cached__` and import its own
+dependencies. Pivot measures those imports too.
+Ordinary imports may create bytecode before the module body runs. Pivot neither suppresses those
+writes nor changes the child's bytecode settings, and it does not compare code objects.
+
+A failed path-finder lookup of the manager's main module does not stop later meta-path finders,
+such as a setuptools editable mapping. Normal alias imports also preserve loader-created dotted
+modules such as `six.moves`.
+
 ## Stage resources
 
 Stages can reserve scheduler-held resources while they execute:
@@ -409,6 +910,8 @@ Before skip checks, dependency hashes are looked up via StateDB. Each cached has
 
 When all four match the current file's `stat()` result, the cached hash is returned in O(1) without re-reading the file. The inode check detects file replacement (delete + create with same name), which keeps mtime/size but changes inode. The device check detects a path that now reaches another filesystem (a directory symlink re-pointed at another mount), where an inode number can repeat. The entry holds no ctime: a new hard link changes it, so every hardlink checkout would invalidate the entries of the files it links. Only files with changed metadata require actual hashing.
 
+The cached hash is of the file's bytes. A single file's executable bit (`stat.S_IXUSR`, the owner's execute bit) is part of its record too, and it is read from that same `stat()`, never from StateDB: a `chmod` changes none of the four fields, so the cached hash stays right while the record takes the new bit. The group and other bits are not read.
+
 A dependency is hashed only when it is a regular file or a directory, symlinks followed: `storage.cache.hash_file` decides from the file's `stat`, before the StateDB lookup, and never opens a FIFO, a socket or a device (the rule `storage.regular_file.open_regular_file` states). Such a dependency is unreadable, as a file this user cannot read is, and named with its kind: the stage fails with `unreadable deps: data (a FIFO, not a file)`, and, for a stage that ran before, its explanation says `Unreadable deps: data (a FIFO, not a file)` (one with no lock is explained as `No previous run` before any dependency is hashed). The hash reads a file through `storage.regular_file.open_regular_file`, as a copy into the cache does, so an entry swapped in after the `stat` is refused at once too.
 
 ### Tier 1: Generation Check (O(1))
@@ -419,7 +922,7 @@ The fastest check uses monotonic generation counters to detect changes without c
 - When a stage runs, it **records the generation** of each dependency at that moment
 - On next run: if `recorded_generation == current_generation` for all deps → nothing changed → skip
 
-A dependency on one file of a directory output follows its directory's counter, which moves whenever any of its files are written; when it moved, the file's own hash in Tier 2 decides.
+A dependency on one file of a directory output follows its directory's counter, which moves whenever any of its files are written; when it moved, the file's own hash in Tier 2 decides. A single-file dependency's owner execute bit, read from the stat Tier 1 already takes, must also be the one the lock records, and a lock that records a single file with no bit (one written before Pivot recorded executable bits) is never skipped here: `skip.check_stage` gives its reason.
 
 **Example:** Stage `train` depends on `demo/preprocess`'s output.
 
@@ -439,7 +942,7 @@ If generations don't match, perform a full comparison:
 
 - Code fingerprint (AST hash of function + dependencies)
 - Parameters (Pydantic model values)
-- Dependency hashes (content hashes of all input files)
+- Dependency hashes (content hashes of all input files, each single file's with its executable bit)
 
 If all match the lock file → skip.
 
@@ -447,7 +950,7 @@ If all match the lock file → skip.
 
 If the current inputs differ from the lock file but match a previous execution:
 
-- Compute `input_hash` from fingerprint + params + dep_hashes
+- Compute `input_hash` from fingerprint + params + dep_hashes (each single file's with its executable bit), under a key format no Pivot before executable bits used (`run_history.compute_run_key`), so no entry an earlier Pivot filed is read
 - Look up in run cache: `input_hash → cached_outputs`
 - If found → restore outputs from cache, skip execution
 
@@ -594,15 +1097,29 @@ The Agent RPC `cancel` command sends a `CancelRequested` event, so an external t
 
 These events stop running stages mid-stage:
 
-- `Ctrl+C` at a terminal (outside the TUI).
+- `Ctrl+C` at a terminal (outside the TUI), and a `SIGTERM` to the `pivot` command's `repro --watch` (plain watch, without `--tui`) or `repro --watch --serve`, which those modes handle as `Ctrl+C`.
 - A confirmed quit of the TUI in run mode (`pivot run --tui`, `pivot repro --tui`). The command stops its engine, and `Engine.__aexit__` stops the workers with `WorkerPool.hard_cancel`, as on `Ctrl+C`.
-- The death of the Pivot process: `SIGKILL`, or `SIGTERM`. Pivot does not handle `SIGTERM` outside the `pivot` command's `repro --watch --serve`, and that serve mode handles `SIGTERM` as `Ctrl+C`.
+- The death of the Pivot process: `SIGKILL`, or a `SIGTERM` to any other command or mode, which Pivot leaves at its default.
+
+During startup discovery, before the watch loop or engine starts and before workers exist,
+SIGTERM keeps its default action and ends Pivot immediately.
+
+A `SIGTERM` that a launcher made Pivot ignore (`trap '' TERM`, `env --ignore-signal=TERM`)
+stops nothing. Pivot keeps it ignored, and its workers, which inherit it ignored, also ignore
+a `SIGTERM` sent to the whole process group, as both keep an inherited ignored `SIGINT`
+ignored. The workers keep taking stages; Pivot's own stop and its death still stop them.
+
+A stop sent to the whole process group (systemd, GNU `timeout`, `Ctrl+C` at a terminal) while a
+worker is still starting waits until that worker can handle it, so it cannot break the pool: each
+worker starts with `SIGTERM` and `SIGINT` blocked and unblocks them once its handlers are
+installed, then takes the stop as an idle worker does. The worker's bootstrap goes through a
+file, so a stalled starting worker never blocks Pivot's stop.
 
 Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
 
 - The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.
-- The worker exits once the stage has unwound, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Before exiting, it kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
-- Pivot itself (on `Ctrl+C` or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
+- The worker exits once the stage has unwound and Pivot has let it go, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Pivot lets a worker go when it takes it out of loky's executor (`WorkerPool.hard_cancel`, before it signals each worker) or when Pivot dies. A `SIGTERM` to the whole process group (systemd, GNU `timeout`) can reach a worker first: the worker then waits, running no further stage, until Pivot takes it out or dies, because loky takes a listed worker that exits for a broken pool and kills every other worker, which would cut off their cleanup. Before exiting, the worker kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
+- Pivot itself (on `Ctrl+C`, a `SIGTERM` that it handles as `Ctrl+C`, or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
 
 A cleanup that must finish therefore has 10 s: remove a container with `docker rm --force`, which takes about a second, not `docker stop`, which waits 10 s for the container by default.
 
@@ -644,7 +1161,7 @@ Without this flag, a missing tracked file stops the run, except in leave-out mod
 
 **How it works:** the pre-flight restores each missing file from the hash that its `.pvt` records, and a directory from its listing. It never replaces a file that exists, and no stage runs during the restore. The cache must hold the objects (`pivot pull` fetches them from a remote). After the restore, the normal execution flow continues and may skip stages if nothing else changed. In leave-out mode, the run then excludes only the stages that read a file that the pre-flight could not restore.
 
-Under `repro --all --keep-going`, with neither `--watch` nor `--fail-fast`, `--dry-run` and `--explain` restore nothing. With `--checkout-missing`, a missing tracked file is restorable when the local cache holds every object that its restore needs, the user can read each of them as the restore reads them (the lookup, then an open for reading, which each checkout of an object makes; a symlink restore of a directory whose whole tree the cache holds opens none once it can stat the tree's files, and restores file by file, opening each object, when it cannot: `cache.linked_tree` with `stat_files`, else `cache.missing_linked_objects` with `readable`), and the restore can write it: the nearest existing directory above it is one that the user can write in and search (`state_dir.nearest_entry_problem`, which a state directory is checked with too). A symlink restore of a directory whose whole tree the cache holds makes the directory that holds the path before it reads the tree or looks up any member's object (`cache.restore_tree`), so where that directory cannot be made it fails whatever the cache holds, and the dry run checks that first. Where that directory exists and the user cannot write in it, the restore's link of the whole tree fails there, and the restore looks up each member's object before it restores file by file: a member that the cache lacks leaves the path absent, with no warning, as in the dry run (`executor.tracked_restore.check_tracked`), and otherwise the restore cannot stage the directory. Where the run's registration in the cache refuses this process's links (the cache's register is on a filesystem mounted read-only here, which the dry run reads from `os.statvfs`: `naming.register_refuses_links`), the restore copies every object, and the dry run opens each one as the copy does. With no copy among the checkout modes (`cache.refused_link_modes`), the restore refuses where it reaches a link, which stops the run, and the dry run refuses there alone: at the link of a file's object, or of a directory's whole tree that a symlink restore links as it is (`cache.linked_tree`), once the directory that holds the path exists or can be made; and at the link of the first file of a directory restored file by file, once the restore can stage the directory beside the path. Where the restore cannot make or stage that directory, it fails with a `Cannot restore` warning, and a directory whose listing holds no file links nothing, so the restore brings it back. `executor.tracked_restore.check_tracked` predicts the restore for each missing file that `executor.core.find_missing_tracked_files` finds, sharing with it only the lookup of what it links, so a directory whose listing is unavailable is not restorable, as in the run; a path whose objects or listing the user cannot read (an object, or a directory of the cache, at mode `0o000`) gets the warning that the run's restore gives for the error, and a path that the restore cannot write gets one warning naming the directory, where the run's warning names the error that its write meets. Limit: they write nothing, so they do not register the project in the cache. Where the run's registration fails on a writable filesystem (a cache register that this user cannot write), the run stops before any stage runs while they list the stages; whether a registration writes there, and fails, only the write tells. They count as present each path that such a restore creates: the file or directory, and each file and empty directory of the directory's listing, with every directory that holds one. A dependency the restore does not create still excludes its stage, and so does one the restore creates that is a directory holding a missing tracked file that the restore does not bring back, as in the run. The [`--checkout-missing` row](../cli/index.md) of the CLI reference says where the dry run's `would_run` then comes from the disk. For a mapped stage that they show as not yet expanded, `--dry-run` and `--explain` print a `Notice:` line on stderr only where the run may expand it (`cli/leave_out_dry_run.py` `_log_restore_limits`, with `status.restore_limits`). The mapped stage waits for its producer (`status.expand_current` gives the stages that are not current). Each stage that runs by its own explanation, the producer or a stage upstream of it, has a dependency that is, holds or lies inside a restorable path, by its path or its resolved path (`engine.graph.tracked_overlap`, which asks `storage.path_forms`), and whose hash the explanation does not take from a `.pvt` (`explain.find_tracked_hash`, with the explanation's own store and cache). The rule starts from the dependencies that `get_runnable_stages` found present (`engine.graph.RunnableStages.present`), resolves their symlinks and reads the listings of the restorable directories. Then it explains each of those stages again with `explain.get_stage_explanation`, which reads the stage's lock and hashes its other dependencies on disk, giving each such dependency the hash that the lock recorded (`assume_restored`), as if the restore brought back what the stage last read. The notice is printed when each of those explanations says that the stage would not run, and no stage of the producer and its upstream stages that is current by its own explanation has such a dependency: that stage is current for the disk without the restored path, and the run runs it. So the explanation, not a second rule, decides code, params, other inputs, outputs, `--force` and a stage with no lock. The restore can bring back other contents, so the notice says that the run may add the instances. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents, the restored file's mode differs (a single file's `.pvt` records no executable bit, and a directory's hash holds each file's), or the stage never read the file (it was tracked after the stage's last run). It names the last of those stages in execution order (the producer itself when it is one of them), with its first such dependency.
+Under `repro --all --keep-going`, with neither `--watch` nor `--fail-fast`, `--dry-run` and `--explain` restore nothing. With `--checkout-missing`, a missing tracked file is restorable when the local cache holds every object that its restore needs, the user can read each of them as the restore reads them (the lookup, then an open for reading, which each checkout of an object makes; a symlink restore of a directory whose whole tree the cache holds opens none once it can stat the tree's files, and restores file by file, opening each object, when it cannot: `cache.linked_tree` with `stat_files`, else `cache.missing_linked_objects` with `readable` when copy is among the modes, or `cache.link_checkout_problem` without copy), and the restore can write it: the nearest existing directory above it is one that the user can write in and search (`state_dir.nearest_entry_problem`, which a state directory is checked with too). A symlink restore of a directory whose whole tree the cache holds makes the directory that holds the path before it reads the tree or looks up any member's object (`cache.restore_tree`), so where that directory cannot be made it fails whatever the cache holds, and the dry run checks that first. Where that directory exists and the user cannot write in it, the restore's link of the whole tree fails there, and the restore looks up each member's object before it restores file by file: a member that the cache lacks leaves the path absent, with no warning, as in the dry run (`executor.tracked_restore.check_tracked`), and otherwise the restore cannot stage the directory. Where the run's registration in the cache refuses this process's links (the cache's register is on a filesystem mounted read-only here, which the dry run reads from `os.statvfs`: `naming.register_refuses_links`), the restore copies every object, and the dry run opens each one as the copy does. With no copy among the checkout modes (`cache.refused_link_modes`), the restore refuses where it reaches a link, which stops the run, and the dry run refuses there alone: at the link of a file's object, or of a directory's whole tree that a symlink restore links as it is (`cache.linked_tree`), once the directory that holds the path exists or can be made; and at the link of the first file of a directory restored file by file, once the restore can stage the directory beside the path. Where the restore cannot make or stage that directory, it fails with a `Cannot restore` warning, and a directory whose listing holds no file links nothing, so the restore brings it back. Where the registration allows links and the checkout modes hold no copy, a restore that checks files out one by one (a file, or a directory that links no whole tree as it is) stats each object's owner execute bit and opens the object only as it links it, after that stat (`cache.link_checkout_problem`). An object that the walk's own lookup finds missing, though the availability pass found it, leaves the path absent without a warning and stops the walk before any later collision. It cannot link a file whose bit differs from the one its record holds, the `.pvt`'s or the listing entry's: it refuses with `CacheModeCollisionError` at the first such file, even where the user cannot read that object, and opens no later object. The dry run reads in the same order and raises the same error: for a file once the directory that holds it exists or can be made, and for a directory once the restore can stage it beside the path. A whole tree linked as it is gives each file the bit of the tree's own file and refuses nothing. `executor.tracked_restore.check_tracked` predicts the restore for each missing file that `executor.core.find_missing_tracked_files` finds, sharing with it only the lookup of what it links, so a directory whose listing is unavailable is not restorable, as in the run; a path whose objects or listing the user cannot read (an object, or a directory of the cache, at mode `0o000`) gets the warning that the run's restore gives for the error, and a path that the restore cannot write gets one warning naming the directory, where the run's warning names the error that its write meets. Limit: they write nothing, so they do not register the project in the cache. Where the run's registration fails on a writable filesystem (a cache register that this user cannot write), the run stops before any stage runs while they list the stages; whether a registration writes there, and fails, only the write tells. They count as present each path that such a restore creates: the file or directory, and each file and empty directory of the directory's listing, with every directory that holds one. A dependency the restore does not create still excludes its stage, and so does one the restore creates that is a directory holding a missing tracked file that the restore does not bring back, as in the run. The [`--checkout-missing` row](../cli/index.md) of the CLI reference says where the dry run's `would_run` then comes from the disk. For a mapped stage that they show as not yet expanded, `--dry-run` and `--explain` print a `Notice:` line on stderr only where the run may expand it (`cli/leave_out_dry_run.py` `_log_restore_limits`, with `status.restore_limits`). The mapped stage waits for its producer (`status.expand_current` gives the stages that are not current). Each stage that runs by its own explanation, the producer or a stage upstream of it, has a dependency that is, holds or lies inside a restorable path, by its path or its resolved path (`engine.graph.tracked_overlap`, which asks `storage.path_forms`), and whose hash the explanation does not take from a `.pvt` (`explain.find_tracked_hash`, with the explanation's own store and cache). The rule starts from the dependencies that `get_runnable_stages` found present (`engine.graph.RunnableStages.present`), resolves their symlinks and reads the listings of the restorable directories. Then it explains each of those stages again with `explain.get_stage_explanation`, which reads the stage's lock and hashes its other dependencies on disk, giving each such dependency the hash that the lock recorded (`assume_restored`), as if the restore brought back what the stage last read. The notice is printed when each of those explanations says that the stage would not run, and no stage of the producer and its upstream stages that is current by its own explanation has such a dependency: that stage is current for the disk without the restored path, and the run runs it. So the explanation, not a second rule, decides code, params, other inputs, outputs, `--force` and a stage with no lock. The restore can bring back other contents, so the notice says that the run may add the instances. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents or another executable bit, its `.pvt` was written before Pivot recorded executable bits and so restores without the bit a file the stage read as executable, or the stage never read the file (it was tracked after the stage's last run). It names the last of those stages in execution order (the producer itself when it is one of them), with its first such dependency.
 
 ## Deferred Commit Mode
 
@@ -660,10 +1177,10 @@ pivot commit
 
 ### How It Works
 
-1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written, with one exception: a stage restored from the remote's run-cache row (`--remote-run-cache`) keeps that row in the local run cache, with the run id `__remote__`, as `pivot pull --remote-run-cache` files it. The row is a record the remote holds, not a result of this run, as the remote index entries for the objects the run's reads fetched are (`engine._deferred_writes_to_apply`); the restore still writes no lock and no generation, and the cache gains only the objects it fetched from the remote. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash and the effective params) and the hashes of the outputs it wrote; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
+1. `--no-commit`: stages execute and outputs are written to disk. No lock files, cache copies, generations or run-cache entries are written, with one exception: a stage restored from the remote's run-cache row (`--remote-run-cache`) keeps that row in the local run cache, with the run id `__remote__`, as `pivot pull --remote-run-cache` files it. The row is a record the remote holds, not a result of this run, as the remote index entries for the objects the run's reads fetched are (`engine._deferred_writes_to_apply`); the restore still writes no lock and no generation, and the cache gains only the objects it fetched from the remote. StateDB keeps one record per stage (`nocommit:<stage>`): the code manifest the run's lock would have held, rerun marks included, the inputs it read (each dependency's hash, with a single file's executable bit in `dep_isexec`, and the effective params) and the hashes of the outputs it wrote, with a single file's executable bit in `output_isexec`; and the `*.pvt` files Pivot wrote in its directory outputs since its lock was last written, with their content hashes. A stage the run cache serves gets the same record, of the outputs restored and the inputs that chose them. Each `*.pvt` is added before the file is written, as every path that writes a stage's `*.pvt` member without writing its lock does (a run-cache restore, `pivot get` of the stage), so a crash leaves at worst a record without a file. Until a lock is written, each such file that still holds the recorded content is the stage's own: a later run or restore replaces it, and `status` does not warn about it. The stat-validated file hashes of dependencies and outputs the run read are also saved best-effort, so a later status need not read them again.
 2. `pivot commit [stage_names...]`: computes current workspace state (hashes deps and outputs), writes production lock files, saves outputs to cache, and updates StateDB. Without arguments, commits all stale stages. With stage names, unconditionally commits those stages. It takes as the stage's own only the `*.pvt` files its lock lists, or that its `nocommit:` record lists and that are unchanged since; it refuses, naming it, any other `.pvt` in an output, which may be a user's sidecar. A refusal fails that stage alone; the other stages are still committed, and the CLI and the RPC `commit` both report the full result. A written lock removes the record. The code manifest it writes depends on the outputs:
    - The outputs on disk are the ones a `--no-commit` run wrote (its record): those outputs came from the inputs that run read, so when a dependency or a param differs from its record now, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock and no run-cache entry; run the stage again. The one exception is a stale record, one whose inputs or code are not the ones on disk now: a run that skips a stage from its lock writes no record and removes none, so when the lock already records these same outputs with the inputs of now (a param that changes no output, set and reverted), the stage commits with the lock's code manifest and `reads`, where those outputs came from, which retires the record; when the lock's static code is the record's, the record's rerun marks are kept too, since a mark only adds reruns. With the same inputs it writes the manifest that run recorded, also over a lock of other code (a refactor that kept the output). The run's code is the code the stage ran, which can differ from the code on disk now (a helper edited while the run continued), and a rerun mark the run set stays. An unmarked record files a run-cache entry under that manifest. A marked record stays non-reusable: it files no entry and deletes one at its static input hash.
-   - A record that holds the run's code manifest and output hashes but not the inputs it read (an older Pivot wrote it), while the outputs on disk are still those: `pivot commit` refuses the stage, since those outputs cannot be checked against the inputs of now; run the stage again. The stale-record exception above applies to it too.
+   - A record that holds the run's code manifest and output hashes but not the inputs it read, or not its single files' executable bits (`dep_isexec`, `output_isexec`), as an older Pivot wrote it, while the outputs on disk are still those: `pivot commit` refuses the stage, since those outputs cannot be checked against the inputs of now; run the stage again. The stale-record exception above applies to it too.
    - No record, a record missing its code manifest or output hashes (one that holds only another feature's key), or outputs that differ from it (edited by hand after the run): `pivot commit` fingerprints the code on disk now and records the outputs against it, as below, with the rerun marks of the previous lock and of the record that were set for the same static code. The lock and the record each speak for a run of their own code on their own inputs, and which modules a run imports can depend on its inputs. When neither is of the static code and the inputs on disk now, and one of them carries an `uncovered-import:` or `unreadable-source:` mark for other code (its run imported a module its fingerprint does not cover, or used one whose source Pivot cannot read) that nothing carried holds, `pivot commit` refuses the stage instead, naming it, and writes no lock and no run-cache entry: the fingerprint never sees what the mark records, and the mark was set for the old code, so the commit has no mark to record; run the stage again. An `edited-source:` mark alone refuses nothing: it says only that the run's modules changed after Pivot loaded them, and a run of the code on disk now in a new pivot process records the same fingerprint without it. The same holds for a stage's own outputs committed after an edit to its code with no record. A limit: over a lock of the code now on other inputs, with no mark anywhere, the commit records no mark, since no run saw the code now on the inputs now.
 
 ### Use Case

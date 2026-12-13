@@ -180,7 +180,7 @@ def test_gc_dry_run_counts_what_a_real_run_removes_past_the_retention(
     """
     (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 1\n")
     row_only = _helper_publish(workspace, "named only by an old row")
-    _helper_two_runs_one_row(workspace, types.FileHash(hash=row_only))
+    _helper_two_runs_one_row(workspace, types.FileHash(hash=row_only, isexec=False))
 
     planned = _helper_json(runner, "--dry-run", "--grace-hours", "0")
     done = _helper_json(runner, "--yes", "--grace-hours", "0")
@@ -202,7 +202,7 @@ def test_gc_prunes_no_run_history_when_it_removes_nothing(
     """
     (workspace["state_dir"] / "config.yaml").write_text("core:\n  run_history_retention: 1\n")
     dead = _helper_publish(workspace, "dead")
-    _helper_two_runs_one_row(workspace, types.FileHash(hash=dead))
+    _helper_two_runs_one_row(workspace, types.FileHash(hash=dead, isexec=False))
 
     result = _helper_run(runner, "--grace-hours", "0")
 
@@ -231,7 +231,10 @@ def test_gc_refuses_a_projects_path_that_is_not_a_pivot_project(
     second_stages.mkdir(parents=True)
     live = _helper_publish(shared, "named by the second project")
     _helper_write_lock(
-        shared, "demo/other", stages_dir=second_stages, outs={None: types.FileHash(hash=live)}
+        shared,
+        "demo/other",
+        stages_dir=second_stages,
+        outs={None: types.FileHash(hash=live, isexec=False)},
     )
     not_a_project = tmp_path / "not-a-project"
     not_a_project.mkdir()
@@ -282,12 +285,12 @@ def test_gc_refuses_and_names_the_register_entry_whose_root_is_absent(
 def test_gc_summary_states_the_grace_it_applied(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:
-    """A grace under 0.05 h prints as "the last 0.0h", which reads as no grace at all."""
+    """A grace under 0.05 h would print as "the 0.0h grace" with one decimal, suggesting none."""
     _helper_publish(workspace, "young")
 
     result = _helper_run(runner, "--dry-run", "--grace-hours", "0.01")
 
-    assert "published in the last 0.01h" in result.output, result.output
+    assert "by the 0.01h grace" in result.output, result.output
 
 
 # =============================================================================
@@ -327,14 +330,20 @@ def test_gc_reports_a_lock_it_cannot_parse_as_a_pivot_error(
 def test_gc_collects_nothing_in_a_project_that_has_never_cached_anything(
     workspace: Workspace, runner: click.testing.CliRunner
 ) -> None:
-    """`pivot init` creates no cache directory, and `gc` opens `<cache>/gc.lock` without
-    creating its parent, so the first `pivot gc` of a fresh checkout exits 1 with "cannot
-    open …/gc.lock (No such file or directory). Collecting a cache needs write access to
-    it" — which blames permissions for an empty cache. A cache with no objects is a
-    collection of nothing, not a failure.
-    """
+    """A project with no cache reports no objects and creates no cache while collecting."""
     shutil.rmtree(workspace["cache_dir"])
 
     result = _helper_run(runner, "--dry-run")
 
     assert result.exit_code == 0, result.output
+
+    json_result = _helper_run(runner, "--dry-run", "--json")
+
+    assert json_result.exit_code == 0, json_result.output
+    document = json.loads(json_result.stdout)
+    assert document["scanned"] == {"objects": 0, "bytes": 0}, document
+    assert document["kept"]["objects"] == 0, document
+    assert document["kept"]["bytes"] == 0, document
+    assert all(count == 0 for count in document["kept"]["by"].values()), document
+    assert document["removed"] == {"objects": 0, "bytes": 0}, document
+    assert not workspace["cache_dir"].exists(), "collecting created an empty cache"

@@ -95,14 +95,15 @@ output, and a stage never opens a file to read an input or write an output.
 A [directory output](outputs.md#directory-outputs) is one artifact with one
 producer. A stage that takes one of its files (`fit(parts["train.csv"])`)
 gets an edge from the producer in the DAG like any consumer, but its lock
-records only that file's hash, so a change to another file in the directory
-does not re-run it.
+records only that file's hash and executable bit, so a change to another file
+in the directory does not re-run it.
 
 ## What triggers a re-run
 
 Invalidation is content-addressed. A stage re-runs when **any** of these change:
 
-- Content hash of any input artifact
+- Content hash of any input artifact, or the owner's execute bit of a single-file input
+  ([File Change Detection](caching.md#file-change-detection))
 - Stage function code and the helpers it calls ([fingerprinting](fingerprinting.md))
 - [Loader](loaders.md) code or configuration for its inputs and outputs
 - [Parameter](parameters.md) values

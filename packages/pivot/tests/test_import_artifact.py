@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import pathlib
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
@@ -866,6 +867,7 @@ def _helper_mock_resolved_import(mocker: MockerFixture) -> None:
         path="source/build",
         hash="abc1230000000000",
         size=7,
+        isexec=False,
         remote_url="s3://bucket/prefix",
         rev_lock="deadbeef",
     )
@@ -936,7 +938,8 @@ async def test_import_artifact_force_updates_an_import_saved_inside_an_output(
     pvt_path.parent.mkdir(parents=True)
     track.write_pvt_file(pvt_path, track.PvtData(path="imported.txt", hash="0" * 16, size=1))
 
-    async def _download(_url: str, _hash: str, data_path: pathlib.Path) -> int:
+    async def _download(_url: str, _hash: str, data_path: pathlib.Path, *, executable: bool) -> int:
+        del executable
         data_path.write_bytes(b"downloaded")
         return 10
 
@@ -1169,3 +1172,197 @@ async def test_import_artifact_imports_one_file_from_remote_directory_listing(
     assert "source" in pvt_data
     assert pvt_data["source"]["stage"] == stage
     assert pvt_data["source"]["path"] == artifact
+
+
+_RUN_SH = b"#!/bin/sh\necho imported\n"
+_RUN_SH_HASH = xxhash.xxh64(_RUN_SH).hexdigest()
+# Stage `train`'s lock, whose single-file output is the executable run.sh, as this pivot writes it
+_EXEC_FILE_SOURCE = {
+    ".pivot/stages/train.lock": _lock_bytes(
+        outs=[{"key": None, "hash": _RUN_SH_HASH, "isexec": True}]
+    )
+}
+# Stage `images`'s lock, whose directory output holds only the executable part/run.sh, and the
+# listing file committed beside it
+_RUN_SH_LISTING = f"{_RUN_SH_HASH} {len(_RUN_SH)} x part/run.sh\n".encode()
+_EXEC_MEMBER_SOURCE = {
+    ".pivot/stages/images.lock": _lock_bytes(
+        outs=[
+            {
+                "key": None,
+                "listing": xxhash.xxh64(_RUN_SH_LISTING).hexdigest(),
+                "size": len(_RUN_SH),
+                "nfiles": 1,
+            }
+        ]
+    ),
+    ".pivot/stages/images=.listing": _RUN_SH_LISTING,
+}
+
+
+def _helper_serve_source(mocker: MockerFixture, remote_url: str, files: dict[str, bytes]) -> None:
+    """Serve, as the GitHub API does, the source repository at commit ``deadbeef``: its config
+    names the remote ``remote_url``, and ``files`` maps each path under it to its bytes (each
+    stage's lock, and the listing files committed beside them)."""
+    served = {".pivot/config.yaml": _config_bytes(remote_url), **files}
+    locks = [path.rsplit("/", 1)[1] for path in files if path.endswith(".lock")]
+    mocker.patch(
+        "pivot.import_artifact.github.list_directory",
+        autospec=True,
+        return_value=_github_files(*locks),
+    )
+    mocker.patch("pivot.import_artifact.github.resolve_ref", autospec=True, return_value="deadbeef")
+
+    async def _read_file(
+        _owner: str, _repo: str, path: str, _ref: str, _token: str | None = None, **_kw: object
+    ) -> bytes:
+        if path in served:
+            return served[path]
+        raise AssertionError(f"Unexpected path: {path}")
+
+    mocker.patch("pivot.import_artifact.github.read_file", autospec=True, side_effect=_read_file)
+
+
+async def _helper_remote_holding(
+    mocker: MockerFixture, client: S3Client, bucket: str, content: bytes
+) -> str:
+    """Put ``content`` on the moto remote at its cache key, make each S3 remote the import opens
+    that remote, and return its URL."""
+    remote_url = f"s3://{bucket}/test-prefix/"
+    key = keys.hash_to_key("test-prefix/", xxhash.xxh64(content).hexdigest())
+    await client.put_object(Bucket=bucket, Key=key, Body=content)
+    mocker.patch(
+        "pivot.remote.storage.S3Remote",
+        autospec=True,
+        return_value=remote_mod.S3Remote(remote_url),
+    )
+    return remote_url
+
+
+def _helper_file_and_bit(path: pathlib.Path) -> tuple[bytes, bool] | None:
+    """The bytes of the file at ``path`` and whether its owner may execute it; None when no file
+    is there."""
+    if not path.exists():
+        return None
+    return path.read_bytes(), bool(path.stat().st_mode & stat.S_IXUSR)
+
+
+@pytest.mark.parametrize(
+    ("served", "artifact", "stage", "data_rel", "no_download", "size", "imported"),
+    [
+        pytest.param(
+            _EXEC_FILE_SOURCE,
+            "train",
+            "train",
+            "train",
+            False,
+            len(_RUN_SH),
+            (_RUN_SH, True),
+            id="stage-output",
+        ),
+        pytest.param(
+            _EXEC_FILE_SOURCE,
+            "train",
+            "train",
+            "train",
+            True,
+            0,
+            None,
+            id="stage-output-no-download",
+        ),
+        pytest.param(
+            _EXEC_MEMBER_SOURCE,
+            "images:part/run.sh",
+            "images",
+            "images/part/run.sh",
+            False,
+            len(_RUN_SH),
+            (_RUN_SH, True),
+            id="directory-member",
+        ),
+        pytest.param(
+            _EXEC_MEMBER_SOURCE,
+            "images:part/run.sh",
+            "images",
+            "images/part/run.sh",
+            True,
+            len(_RUN_SH),
+            None,
+            id="directory-member-no-download",
+        ),
+    ],
+)
+async def test_import_records_and_applies_the_source_files_bit(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    moto_s3_bucket: str,
+    aioboto3_s3_client: S3Client,
+    served: dict[str, bytes],
+    artifact: str,
+    stage: str,
+    data_rel: str,
+    no_download: bool,
+    size: int,
+    imported: tuple[bytes, bool] | None,
+) -> None:
+    """The import of an executable file, a stage's single-file output or one file of a
+    directory output, records the source's executable bit in its .pvt and, when it downloads the
+    file, gives the file that bit. With --no-download it records the bit and writes no file."""
+    remote_url = await _helper_remote_holding(mocker, aioboto3_s3_client, moto_s3_bucket, _RUN_SH)
+    _helper_serve_source(mocker, remote_url, served)
+
+    await import_artifact.import_artifact(
+        _REPO, artifact, rev="main", project_root=tmp_path, no_download=no_download
+    )
+
+    data_path = tmp_path / data_rel
+    assert track.read_pvt_file(track.get_pvt_path(data_path)) == {
+        "path": data_path.name,
+        "hash": _RUN_SH_HASH,
+        "size": size,
+        "isexec": True,
+        "source": {
+            "repo": _REPO,
+            "rev": "main",
+            "rev_lock": "deadbeef",
+            "stage": stage,
+            "path": artifact,
+            "remote": remote_url,
+        },
+    }
+    assert _helper_file_and_bit(data_path) == imported
+
+
+async def test_import_of_a_source_lock_without_bits_records_false(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    moto_s3_bucket: str,
+    aioboto3_s3_client: S3Client,
+) -> None:
+    """A source lock a pivot wrote before it recorded executable bits holds none for its file:
+    the import records ``isexec: false`` and writes a file its owner may not execute."""
+    remote_url = await _helper_remote_holding(mocker, aioboto3_s3_client, moto_s3_bucket, _RUN_SH)
+    _helper_serve_source(
+        mocker,
+        remote_url,
+        {".pivot/stages/train.lock": _lock_bytes(outs=[{"key": None, "hash": _RUN_SH_HASH}])},
+    )
+
+    await import_artifact.import_artifact(_REPO, "train", rev="main", project_root=tmp_path)
+
+    data_path = tmp_path / "train"
+    assert track.read_pvt_file(track.get_pvt_path(data_path)) == {
+        "path": "train",
+        "hash": _RUN_SH_HASH,
+        "size": len(_RUN_SH),
+        "isexec": False,
+        "source": {
+            "repo": _REPO,
+            "rev": "main",
+            "rev_lock": "deadbeef",
+            "stage": "train",
+            "path": "train",
+            "remote": remote_url,
+        },
+    }
+    assert _helper_file_and_bit(data_path) == (_RUN_SH, False)

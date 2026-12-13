@@ -38,7 +38,7 @@ from tests.integration import worker_capacity_probe
 
 if TYPE_CHECKING:
     import concurrent.futures
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
     from multiprocessing.process import BaseProcess
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -267,6 +267,12 @@ def _helper_slow_pid() -> int:
     return os.getpid()
 
 
+def _helper_start_run(pool: WorkerPool, max_workers: int) -> None:
+    """`WorkerPool.start` from a synchronous test, on this thread, which then holds loky's
+    executor as the Engine's event-loop thread does."""
+    anyio.run(functools.partial(pool.start, max_workers=max_workers, loader_modules=()))
+
+
 @pytest.mark.anyio
 async def test_consecutive_runs_in_one_engine_reuse_the_same_worker(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -307,7 +313,7 @@ def test_smaller_run_does_not_shrink_warm_worker_pool() -> None:
     executor_core.restart_workers(1, idle_timeout_s=None)
     pool = WorkerPool()
     try:
-        pool.start(max_workers=3)
+        _helper_start_run(pool, 3)
         for future in [pool.submit(_helper_slow_pid) for _ in range(3)]:
             future.result(timeout=60)
         assert pool._executor is not None
@@ -316,12 +322,12 @@ def test_smaller_run_does_not_shrink_warm_worker_pool() -> None:
         assert len(process_pids) == 3
 
         pool.end_run()
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         assert pool.submit(_helper_slow_pid).result(timeout=60) in process_pids
         assert set(executor._processes) == process_pids
 
         pool.end_run()
-        pool.start(max_workers=3)
+        _helper_start_run(pool, 3)
         assert set(executor._processes) == process_pids
     finally:
         pool.shutdown()
@@ -354,7 +360,7 @@ def test_deserialization_import_change_restarts_before_next_run(
     executor_core.restart_workers(1, idle_timeout_s=None)
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         first_future = pool.submit(_helper_call_user_function, module.value)
         _helper_wait_for_path(marker)
         write_source("bravo-two")
@@ -363,7 +369,7 @@ def test_deserialization_import_change_restarts_before_next_run(
         assert first_value == "alpha"
 
         pool.end_run()
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         second_pid, second_value, _ = pool.submit(_helper_call_user_function, module.value).result(
             timeout=60
         )
@@ -388,7 +394,7 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
     executor_core.restart_workers(1, idle_timeout_s=None)
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         first_future = pool.submit(_helper_import_user_module, module_name, str(marker))
         _helper_wait_for_path(marker)
         helper.unlink()
@@ -397,7 +403,7 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
         assert first_value == "alpha"
 
         pool.end_run()
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         replacement_pid = pool.submit(_helper_pid).result(timeout=60)
         assert replacement_pid != first_pid
         with pytest.raises(ModuleNotFoundError):
@@ -410,8 +416,10 @@ def test_deleted_worker_module_restarts_instead_of_reusing_cached_code(
 def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An edit whose timestamps do not move, as on a coarse or lagging filesystem clock, still
-    replaces the worker that imported the previous code."""
+    """An edit that leaves the coordinator's stat result unchanged, as on a coarse or lagging
+    filesystem clock, still replaces the worker that imported the previous code.
+
+    The test freezes the stat result the coordinator sees, not the file's physical timestamps."""
     module_name = f"warm_frozen_{uuid.uuid4().hex}"
     helper_dir = tmp_path / "helpers"
     helper_dir.mkdir()
@@ -430,7 +438,7 @@ def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
 
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         first_pid, first_value, files = pool.submit(
             _helper_call_user_function, module.value
         ).result(timeout=60)
@@ -439,10 +447,13 @@ def test_edit_that_keeps_file_timestamps_restarts_before_next_run(
 
         monkeypatch.setattr(os, "stat", stat_with_frozen_timestamps)
         helper.write_text('def value() -> str:\n    return "bravo"\n')
+        # The physical mtime moves so a fresh worker's timestamp .pyc check sees the edit; the
+        # coordinator's stat stays frozen, so only the content digest can detect it.
+        os.utime(helper, ns=(frozen.st_atime_ns, frozen.st_mtime_ns + 2_000_000_000))
         assert os.stat(target) == frozen, "the edit must be invisible to stat"
 
         pool.end_run()
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         second_pid, second_value, _ = pool.submit(_helper_call_user_function, module.value).result(
             timeout=60
         )
@@ -502,7 +513,7 @@ def test_unreachable_manager_is_replaced_between_runs(failure: str) -> None:
     executor_core.restart_workers(1, idle_timeout_s=None)
     pool = WorkerPool()
     try:
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         pool.end_run()
         manager = pool._manager
         assert manager is not None
@@ -514,7 +525,7 @@ def test_unreachable_manager_is_replaced_between_runs(failure: str) -> None:
         else:
             os.unlink(cast("str", manager.address))
 
-        pool.start(max_workers=1)
+        _helper_start_run(pool, 1)
         pool.output_queue().put_nowait(None)
         assert pool.output_queue().get(timeout=10) is None
     finally:
@@ -1891,8 +1902,10 @@ async def test_watch_reload_restarts_its_runs_width_of_warm_workers(
     after_run = set[int]()
     restart = WorkerPool.restart
 
-    def recording_restart(self: WorkerPool, *, max_workers: int) -> None:
-        restart(self, max_workers=max_workers)
+    def recording_restart(
+        self: WorkerPool, *, max_workers: int, loader_modules: Collection[str]
+    ) -> None:
+        restart(self, max_workers=max_workers, loader_modules=loader_modules)
         restarted.append(_helper_pool_worker_pids(self))
 
     monkeypatch.setattr(WorkerPool, "restart", recording_restart)

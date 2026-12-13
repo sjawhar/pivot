@@ -30,7 +30,7 @@ _TESTS = pathlib.Path(__file__).parent
         ),
         pytest.param(
             "test_discovery.py::test_discovery_reuses_the_bytecode_of_an_unchanged_project_file",
-            "fingerprint/test_fingerprint.py::test_manifest_cache_miss_on_file_deleted",
+            "fingerprint/test_fingerprint.py::test_manifest_cache_keeps_live_recorded_code_after_its_file_is_deleted",
             id="session-recorder-and-a-deleted-file",
         ),
     ],

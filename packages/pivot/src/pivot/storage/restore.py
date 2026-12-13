@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 import xxhash
 import yaml
 
-from pivot import config, exceptions, git, project, types, yaml_config
+from pivot import config, display, exceptions, git, project, types, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.storage import cache, listing, lock, naming, ownership, state, track
 from pivot.types import HashInfo, is_dir_hash
@@ -296,10 +296,12 @@ def resolve_targets(
 def _write_fallback_content(
     dest_path: pathlib.Path,
     content: bytes,
+    executable: bool,
     lock_token: str | None,
     before_swap: Callable[[pathlib.Path], None],
 ) -> os.stat_result:
-    """Atomically replace a cache-miss target; return the staged file's stat before its swap."""
+    """Atomically replace a cache-miss target, mode 0o755 when ``executable`` and 0o644 when
+    not, as a copy from the cache gives it; return the staged file's stat before its swap."""
 
     def write_content(fd: int) -> None:
         with os.fdopen(fd, "wb") as file:
@@ -309,7 +311,11 @@ def _write_fallback_content(
         cache.restore_staging_path(dest_path, lock_token) if lock_token is not None else None
     )
     return cache.atomic_write_file(
-        dest_path, write_content, staging_path=staging_path, before_swap=before_swap
+        dest_path,
+        write_content,
+        0o755 if executable else 0o644,
+        staging_path=staging_path,
+        before_swap=before_swap,
     )
 
 
@@ -337,8 +343,8 @@ def _replace_checked[T](
 def _reason(error: exceptions.PivotError | OSError) -> str:
     """``error``'s message, followed on the next line by the tip a pivot error carries."""
     if isinstance(error, exceptions.PivotError) and (tip := error.get_suggestion()):
-        return f"{error}\n  Tip: {tip}"
-    return str(error)
+        return display.compose("{message}\n  Tip: {tip}", message=display.text_of(error), tip=tip)
+    return display.text_of(error)
 
 
 def _download_error(failed: list[TransferResult]) -> exceptions.RemoteError:
@@ -494,7 +500,11 @@ def restore_file(
         )
     except exceptions.OutputOwnershipError as error:
         return RestoreResult(
-            status=RestoreStatus.ERROR, path=str(dest_path), message=f"Error: {dest_path} - {error}"
+            status=RestoreStatus.ERROR,
+            path=str(dest_path),
+            message=display.compose(
+                "Error: {path} - {error}", path=dest_path, error=display.text_of(error)
+            ),
         )
 
 
@@ -562,16 +572,18 @@ def _restore_from_sources(
                 path=path_str,
                 message=f"Restored: {dest_path} (from cache)",
             )
-    # Strategy 2: Try git fallback
+    # Strategy 2: Try git fallback, with the bit a tracked file's record holds (a record written
+    # before Pivot recorded the bit, or a file git tracks alone, is written non-executable)
     content = git.read_file_from_revision(rel_path, rev)
     if content is not None:
+        executable = output_hash is not None and bool(types.recorded_bit(output_hash))
         try:
             written = _replace_checked(
                 dest_path,
                 target,
                 state_dir,
                 lambda token, before_swap: _write_fallback_content(
-                    dest_path, content, token, before_swap
+                    dest_path, content, executable, token, before_swap
                 ),
             )
         except exceptions.OutputOwnershipError:
@@ -647,7 +659,11 @@ def _restore_from_sources(
             failure = RestoreResult(
                 status=RestoreStatus.ERROR,
                 path=path_str,
-                message=f"Error: {dest_path} - failed to download from remote: {_reason(e)}",
+                message=display.compose(
+                    "Error: {path} - failed to download from remote: {reason}",
+                    path=dest_path,
+                    reason=_reason(e),
+                ),
             )
             if remote is not None and isinstance(e, exceptions.RemoteUnreachableError):
                 failure["unreachable_remote"] = remote.url
@@ -656,7 +672,12 @@ def _restore_from_sources(
             return RestoreResult(
                 status=RestoreStatus.ERROR,
                 path=path_str,
-                message=f"Error: {dest_path} - failed to restore from {source}: {_reason(e)}",
+                message=display.compose(
+                    "Error: {path} - failed to restore from {source}: {reason}",
+                    path=dest_path,
+                    source=source,
+                    reason=_reason(e),
+                ),
             )
         if success:
             if recorded is not None:

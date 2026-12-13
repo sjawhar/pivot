@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import functools
 import logging
 import os
 import pathlib
+from typing import TYPE_CHECKING, NamedTuple
+from unittest import mock
 
 import hypothesis
 import hypothesis.strategies as st
@@ -13,6 +17,12 @@ import xxhash
 
 from pivot import exceptions, types
 from pivot.storage import cache, listing, lock
+from tests import xxh64_forge
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pytest_mock import MockerFixture
 
 _A = xxhash.xxh64(b"a").hexdigest()
 _RUN = xxhash.xxh64(b"#!/bin/sh\n").hexdigest()
@@ -320,6 +330,798 @@ def test_write_replaces_a_listing_atomically_and_leaves_identical_bytes_alone(
 
     assert target.read_bytes() == data
     assert target.stat().st_mtime_ns == first.st_mtime_ns, "unchanged bytes must not be rewritten"
+
+
+# =============================================================================
+# What a read finds at the listing path: each entry it cannot use named as what it is
+# =============================================================================
+
+_DATA = f"{_A} 1 - a.txt\n".encode()
+_RECORD = _helper_record(_DATA, size=1, nfiles=1)
+_LISTED = listing.DirListing(files=_helper_files(("a.txt", _A, 1, False)), empty_dirs=[])
+_JUNK = b"junk\n"
+_WORDS = "the mount went away"
+_IN_THE_WAY = (
+    "a directory where pivot keeps a listing file; move anything in it aside and remove it "
+    + "before anything else (a stage run refuses it, and `git checkout` deletes what it holds)"
+)
+_ROOT_READS_MODE_000 = pytest.mark.skipif(
+    os.geteuid() == 0, reason="root reads a file at mode 0o000"
+)
+_REAL_READ_BYTES = pathlib.Path.read_bytes
+_REAL_READLINK = os.readlink
+
+_NEITHER = "No listing for directory {h}: neither {path} nor the cache object {h} exists"
+_DANGLING_NO_CACHE = (
+    "No listing for directory {h}: {path} is a symlink whose target {target} does not exist"
+)
+_DANGLING = _DANGLING_NO_CACHE + ", and the cache object {h} does not exist"
+_LINK_TO_DIRECTORY = (
+    "{path}: a symlink to the directory {target}, where pivot keeps a listing file; move the "
+    + "link aside before anything else"
+)
+_DIRECTORY = "{path}: {in_the_way}"
+_PATH_DENIED = "{path}: cannot be read ({denied})"
+_OBJECT_DENIED = "{object}: cannot be read ({denied})"
+_LOOP = "{path}: cannot be read ({loop})"
+_TAKEN_FROM_THE_CACHE = "; using the cache's copy of that listing. {remedy}"
+
+
+class _Layout(NamedTuple):
+    """What a row put on disk for a read, and how a message prints the entry."""
+
+    committed: pathlib.Path | None
+    cache_dir: pathlib.Path | None
+    path: str
+    """The listing path, as a message prints it."""
+    target: str = ""
+    """The link's target, as a message prints it."""
+
+
+type _Build = Callable[[pathlib.Path, MockerFixture], _Layout]
+
+
+class _Outcome(NamedTuple):
+    """What ``listing.read`` gives: the listing, or its refusal's class, whole message and the
+    class of its ``__cause__``."""
+
+    returned: listing.DirListing | None
+    error: type[BaseException] | None
+    message: str
+    cause: object
+    """The class of the refusal's ``__cause__``; ``mock.ANY`` where the row names none."""
+
+
+_RETURNS = _Outcome(_LISTED, None, "", None)
+
+
+class _Expected(NamedTuple):
+    """A row's outcome under one ``OnStale`` mode."""
+
+    outcome: _Outcome
+    warnings: tuple[str, ...] = ()
+    """Each WARNING record's message, in order: a text with the fields of ``_helper_fields``."""
+
+
+class _ReadRow(NamedTuple):
+    """A row: what is at the listing path and in the cache, and the outcome under each
+    ``OnStale`` mode."""
+
+    name: str
+    build: _Build
+    warn: _Expected
+    quiet: _Expected
+    refuse: _Expected
+    locked: bool = False
+    """Whether the row needs an entry at mode 000, which root reads anyway."""
+
+
+def _helper_raises(error: type[BaseException], message: str, cause: object = mock.ANY) -> _Outcome:
+    return _Outcome(None, error, message, cause)
+
+
+def _helper_row(name: str, build: _Build, outcome: _Outcome, *, locked: bool = False) -> _ReadRow:
+    """A row with one outcome, and no warning, under every ``OnStale`` mode."""
+    return _ReadRow(name, build, _Expected(outcome), _Expected(outcome), _Expected(outcome), locked)
+
+
+def _helper_refused_row(
+    name: str, build: _Build, message: str, *, locked: bool = False
+) -> _ReadRow:
+    """A row whose committed entry is refused with ``message`` and the cache holds no copy: a
+    ``ListingUnavailableError`` under ``WARN`` and ``QUIET``, the ``CorruptListingError``
+    itself under ``REFUSE``."""
+    unavailable = _Expected(_helper_raises(exceptions.ListingUnavailableError, message))
+    refused = _Expected(_helper_raises(exceptions.CorruptListingError, message))
+    return _ReadRow(name, build, unavailable, unavailable, refused, locked)
+
+
+def _helper_passed_over_row(
+    name: str, build: _Build, message: str, warning: str, *, locked: bool = False
+) -> _ReadRow:
+    """A row whose committed entry is passed over for the cache's good copy: with ``warning``
+    under ``WARN``, without a word under ``QUIET``, and refused with ``message`` under
+    ``REFUSE``."""
+    return _ReadRow(
+        name,
+        functools.partial(_helper_beside_the_object, build),
+        _Expected(_RETURNS, (warning,)),
+        _Expected(_RETURNS),
+        _Expected(_helper_raises(exceptions.CorruptListingError, message)),
+        locked,
+    )
+
+
+def _helper_listing_path(tmp_path: pathlib.Path) -> pathlib.Path:
+    return tmp_path / "s=k.listing"
+
+
+def _helper_cache_dir(tmp_path: pathlib.Path) -> pathlib.Path:
+    return tmp_path / "files"
+
+
+def _helper_object(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Where the cache keeps the listing object at the record's hash."""
+    return cache.get_cache_path(_helper_cache_dir(tmp_path), _RECORD["hash"])
+
+
+def _helper_store(tmp_path: pathlib.Path) -> pathlib.Path:
+    """The record's listing object, published in the cache as pivot publishes it."""
+    listing.store_object(_helper_cache_dir(tmp_path), _RECORD["hash"], _DATA)
+    return _helper_object(tmp_path)
+
+
+def _helper_object_slot(tmp_path: pathlib.Path) -> pathlib.Path:
+    """The listing object's path, with its prefix directory made and nothing at it."""
+    cached = _helper_object(tmp_path)
+    cached.parent.mkdir(parents=True)
+    return cached
+
+
+def _helper_at(tmp_path: pathlib.Path, committed: pathlib.Path, target: str = "") -> _Layout:
+    """A read of ``committed`` with the cache; ``target`` is the link's target as printed."""
+    return _Layout(committed, _helper_cache_dir(tmp_path), str(committed), target)
+
+
+def _helper_fields(tmp_path: pathlib.Path, layout: _Layout) -> dict[str, str]:
+    """The values a row's expected texts name: the entry as printed, and the words they spell."""
+    return {
+        "h": _RECORD["hash"],
+        "path": layout.path,
+        "target": layout.target,
+        "object": str(_helper_object(tmp_path)),
+        "junk": xxhash.xxh64(_JUNK).hexdigest(),
+        "empty": xxhash.xxh64(b"").hexdigest(),
+        "denied": os.strerror(errno.EACCES),
+        "eacces": str(errno.EACCES),
+        "eio": os.strerror(errno.EIO),
+        "loop": os.strerror(errno.ELOOP),
+        "notdir": os.strerror(errno.ENOTDIR),
+        "words": _WORDS,
+        "in_the_way": _IN_THE_WAY,
+        "remedy": exceptions.CorruptListingError.REMEDY,
+    }
+
+
+def _helper_fail_at(
+    path: pathlib.Path,
+    error: OSError,
+    real: Callable[..., object],
+    at: str | os.PathLike[str],
+    *args: object,
+    **kwargs: object,
+) -> object:
+    """``real``'s answer, but ``error`` for ``path``: a file system that fails that one call."""
+    if os.fspath(at) == os.fspath(path):
+        raise error
+    return real(at, *args, **kwargs)
+
+
+def _helper_fail_reads(mocker: MockerFixture, path: pathlib.Path, error: OSError) -> None:
+    """Every ``pathlib.Path.read_bytes`` of ``path`` raises ``error``."""
+    mocker.patch.object(
+        pathlib.Path,
+        "read_bytes",
+        autospec=True,
+        side_effect=functools.partial(_helper_fail_at, path, error, _REAL_READ_BYTES),
+    )
+
+
+def _helper_fail_readlink(mocker: MockerFixture, path: pathlib.Path, error: OSError) -> None:
+    """Every ``os.readlink`` of ``path`` raises ``error``."""
+    mocker.patch.object(
+        os,
+        "readlink",
+        autospec=True,
+        side_effect=functools.partial(_helper_fail_at, path, error, _REAL_READLINK),
+    )
+
+
+def _helper_beside_the_object(
+    build: _Build, tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """``build``'s entry at the listing path, the record's good listing object in the cache."""
+    _helper_store(tmp_path)
+    return build(tmp_path, mocker)
+
+
+def _helper_dangling_link(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 1: a symlink to an absolute path that does not exist."""
+    target = str(tmp_path / "nowhere" / "gone.listing")
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to(target)
+    return _helper_at(tmp_path, link, target)
+
+
+def _helper_dangling_link_and_no_cache(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 1b: row 1's link, read with no cache."""
+    return _helper_dangling_link(tmp_path, mocker)._replace(cache_dir=None)
+
+
+def _helper_dangling_relative_link(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 1c: a symlink to a relative name that does not exist beside it."""
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to("gone.listing")
+    return _helper_at(tmp_path, link, "gone.listing")
+
+
+def _helper_dangling_link_to_a_name_with_controls(
+    tmp_path: pathlib.Path, _mocker: MockerFixture
+) -> _Layout:
+    """Row 1d: a symlink to a name, holding an ESC and a newline, that does not exist."""
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to("gone\x1b[2J\n.listing")
+    return _helper_at(tmp_path, link, r"gone\x1b[2J\x0a.listing")
+
+
+def _helper_dangling_link_removed_since(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 1e: row 1's link, removed after the read and before ``os.readlink``."""
+    layout = _helper_dangling_link(tmp_path, mocker)
+    link = _helper_listing_path(tmp_path)
+    gone = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(link))
+    _helper_fail_readlink(mocker, link, gone)
+    return layout
+
+
+def _helper_dangling_link_replaced_by_a_file_since(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 1e: row 1's link, replaced by a regular file after the read and before
+    ``os.readlink``."""
+    layout = _helper_dangling_link(tmp_path, mocker)
+    link = _helper_listing_path(tmp_path)
+    _helper_fail_readlink(mocker, link, OSError(errno.EINVAL, os.strerror(errno.EINVAL), str(link)))
+    return layout
+
+
+def _helper_link_to_a_dangling_link(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 1f: a symlink to a second symlink, whose target does not exist."""
+    second = tmp_path / "second.listing"
+    second.symlink_to(tmp_path / "nowhere" / "gone.listing")
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to(second)
+    return _helper_at(tmp_path, link, str(second))
+
+
+def _helper_nothing(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 3: no entry at the listing path."""
+    return _helper_at(tmp_path, _helper_listing_path(tmp_path))
+
+
+def _helper_no_listing_path(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 3b: a read that names no listing path, only the cache."""
+    return _Layout(None, _helper_cache_dir(tmp_path), "")
+
+
+def _helper_listing_file(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 4: a readable listing file whose bytes hash to the record."""
+    committed = _helper_listing_path(tmp_path)
+    listing.write(committed, _DATA)
+    return _helper_at(tmp_path, committed)
+
+
+def _helper_listing_file_and_an_unreadable_object(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 4a-unreadable: row 4's file; the record's listing object at mode 000."""
+    _helper_store(tmp_path).chmod(0)
+    return _helper_listing_file(tmp_path, mocker)
+
+
+def _helper_listing_file_and_an_object_of_other_bytes(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 4a-hash: row 4's file; the record's listing object overwritten with bytes that hash
+    to another value."""
+    cached = _helper_store(tmp_path)
+    cached.unlink()
+    cached.write_bytes(_JUNK)
+    return _helper_listing_file(tmp_path, mocker)
+
+
+def _helper_listing_file_and_a_colliding_object(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 4a-collision: row 4's file; a listing object of other bytes at the record's hash."""
+    forged = xxh64_forge.forge_listing(_RECORD["hash"])
+    listing.store_object(_helper_cache_dir(tmp_path), _RECORD["hash"], forged)
+    return _helper_listing_file(tmp_path, mocker)
+
+
+def _helper_empty_file(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 4e: an empty regular file."""
+    committed = _helper_listing_path(tmp_path)
+    committed.write_bytes(b"")
+    return _helper_at(tmp_path, committed)
+
+
+def _helper_unreadable_file(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 5: row 4's file at mode 000."""
+    layout = _helper_listing_file(tmp_path, mocker)
+    _helper_listing_path(tmp_path).chmod(0)
+    return layout
+
+
+def _helper_link_to_an_unreadable_file(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 6: a symlink to a listing file at mode 000."""
+    locked = tmp_path / "locked.listing"
+    listing.write(locked, _DATA)
+    locked.chmod(0)
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to(locked)
+    return _helper_at(tmp_path, link, str(locked))
+
+
+def _helper_unreadable_object(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 8: no entry at the listing path; the record's listing object at mode 000."""
+    _helper_store(tmp_path).chmod(0)
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_object_whose_read_fails(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 9: no entry at the listing path; the record's listing object, whose read fails with
+    an I/O error."""
+    cached = _helper_store(tmp_path)
+    _helper_fail_reads(mocker, cached, OSError(errno.EIO, os.strerror(errno.EIO), str(cached)))
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_file_whose_read_fails(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 9w: row 4's file, whose read fails with an I/O error."""
+    layout = _helper_listing_file(tmp_path, mocker)
+    committed = _helper_listing_path(tmp_path)
+    _helper_fail_reads(
+        mocker, committed, OSError(errno.EIO, os.strerror(errno.EIO), str(committed))
+    )
+    return layout
+
+
+def _helper_object_whose_read_fails_in_words(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 9s-object: row 9, the read failing with an OSError of words and no strerror."""
+    _helper_fail_reads(mocker, _helper_store(tmp_path), OSError(_WORDS))
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_file_whose_read_fails_in_words(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 9s-file: row 9w, the read failing with an OSError of words and no strerror."""
+    layout = _helper_listing_file(tmp_path, mocker)
+    _helper_fail_reads(mocker, _helper_listing_path(tmp_path), OSError(_WORDS))
+    return layout
+
+
+def _helper_directory(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 10: an empty directory."""
+    committed = _helper_listing_path(tmp_path)
+    committed.mkdir()
+    return _helper_at(tmp_path, committed)
+
+
+def _helper_link_to_a_directory(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 11: a symlink to a directory that holds a file."""
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    (directory / "a.txt").write_bytes(b"a")
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to(directory)
+    return _helper_at(tmp_path, link, str(directory))
+
+
+def _helper_link_to_a_directory_changed_since(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 11e: row 11's link, no longer a link when ``os.readlink`` looks: it changed since."""
+    layout = _helper_link_to_a_directory(tmp_path, mocker)
+    link = _helper_listing_path(tmp_path)
+    _helper_fail_readlink(mocker, link, OSError(errno.EINVAL, os.strerror(errno.EINVAL), str(link)))
+    return layout
+
+
+def _helper_link_to_a_directory_named_with_controls(
+    tmp_path: pathlib.Path, _mocker: MockerFixture
+) -> _Layout:
+    """Row 11d: a symlink to a directory whose name holds an ESC and a newline."""
+    directory = tmp_path / "d\x1b[2J\nir"
+    directory.mkdir()
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to(directory)
+    return _helper_at(tmp_path, link, str(tmp_path) + r"/d\x1b[2J\x0air")
+
+
+def _helper_link_loop(tmp_path: pathlib.Path, _mocker: MockerFixture) -> _Layout:
+    """Row 12: a symlink to itself."""
+    link = _helper_listing_path(tmp_path)
+    link.symlink_to(link)
+    return _helper_at(tmp_path, link)
+
+
+def _helper_link_loop_named_with_controls(
+    tmp_path: pathlib.Path, _mocker: MockerFixture
+) -> _Layout:
+    """Row 12d: a symlink to itself, whose name, the listing path read, holds an ESC and a
+    newline."""
+    link = tmp_path / "s\x1b[2J\n.listing"
+    link.symlink_to(link)
+    return _Layout(link, _helper_cache_dir(tmp_path), str(tmp_path) + r"/s\x1b[2J\x0a.listing")
+
+
+def _helper_directory_at_the_object_path(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 14: no entry at the listing path; a directory at the listing object's path."""
+    _helper_object_slot(tmp_path).mkdir()
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_dangling_link_at_the_object_path(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 14: no entry at the listing path; a dangling symlink at the listing object's path."""
+    _helper_object_slot(tmp_path).symlink_to(tmp_path / "nowhere")
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_link_to_a_directory_at_the_object_path(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> _Layout:
+    """Row 14: no entry at the listing path; a symlink to a directory at the listing object's
+    path."""
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    _helper_object_slot(tmp_path).symlink_to(directory)
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_link_loop_at_the_object_path(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 14: no entry at the listing path; a symlink to itself at the listing object's path."""
+    cached = _helper_object_slot(tmp_path)
+    cached.symlink_to(cached)
+    return _helper_nothing(tmp_path, mocker)
+
+
+def _helper_unsearchable_object_prefix(tmp_path: pathlib.Path, mocker: MockerFixture) -> _Layout:
+    """Row 14p: no entry at the listing path; the listing object's prefix directory at mode
+    000."""
+    _helper_store(tmp_path).parent.chmod(0)
+    return _helper_nothing(tmp_path, mocker)
+
+
+_READ_ROWS = [
+    _helper_row(
+        "1", _helper_dangling_link, _helper_raises(exceptions.ListingMissingError, _DANGLING)
+    ),
+    _helper_row(
+        "1b",
+        _helper_dangling_link_and_no_cache,
+        _helper_raises(exceptions.ListingMissingError, _DANGLING_NO_CACHE),
+    ),
+    _helper_row(
+        "1c",
+        _helper_dangling_relative_link,
+        _helper_raises(exceptions.ListingMissingError, _DANGLING),
+    ),
+    _helper_row(
+        "1d",
+        _helper_dangling_link_to_a_name_with_controls,
+        _helper_raises(exceptions.ListingMissingError, _DANGLING),
+    ),
+    _helper_row(
+        "1e-removed",
+        _helper_dangling_link_removed_since,
+        _helper_raises(exceptions.ListingMissingError, _NEITHER),
+    ),
+    _helper_row(
+        "1e-replaced",
+        _helper_dangling_link_replaced_by_a_file_since,
+        _helper_raises(exceptions.ListingMissingError, _NEITHER),
+    ),
+    _helper_row(
+        "1f",
+        _helper_link_to_a_dangling_link,
+        _helper_raises(exceptions.ListingMissingError, _DANGLING),
+    ),
+    _helper_row("2", functools.partial(_helper_beside_the_object, _helper_dangling_link), _RETURNS),
+    _helper_row("3", _helper_nothing, _helper_raises(exceptions.ListingMissingError, _NEITHER)),
+    _helper_row(
+        "3b",
+        _helper_no_listing_path,
+        _helper_raises(
+            exceptions.ListingMissingError,
+            "No listing for directory {h}: the cache object {h} does not exist",
+        ),
+    ),
+    _helper_row("4-no-object", _helper_listing_file, _RETURNS),
+    _helper_row(
+        "4-object", functools.partial(_helper_beside_the_object, _helper_listing_file), _RETURNS
+    ),
+    _helper_row(
+        "4a-unreadable",
+        _helper_listing_file_and_an_unreadable_object,
+        _helper_raises(exceptions.ListingUnavailableError, _OBJECT_DENIED, PermissionError),
+        locked=True,
+    ),
+    _helper_row(
+        "4a-hash",
+        _helper_listing_file_and_an_object_of_other_bytes,
+        _helper_raises(
+            exceptions.CachedListingHashError,
+            "{object}: its bytes hash to {junk}, not to the directory hash {h} its lock or .pvt "
+            + "records",
+        ),
+    ),
+    _helper_row(
+        "4a-collision",
+        _helper_listing_file_and_a_colliding_object,
+        _helper_raises(
+            exceptions.ListingCollisionError,
+            "{path}: its bytes differ from the canonical cache listing {object}, though both "
+            + "hash to directory {h}; refuse an XXH64 collision",
+        ),
+    ),
+    _helper_refused_row(
+        "4e",
+        _helper_empty_file,
+        "{path}: its bytes hash to {empty}, not to the directory hash {h} its lock or .pvt records",
+    ),
+    _helper_refused_row("5", _helper_unreadable_file, _PATH_DENIED, locked=True),
+    _helper_refused_row("6", _helper_link_to_an_unreadable_file, _PATH_DENIED, locked=True),
+    _helper_passed_over_row(
+        "7-file",
+        _helper_unreadable_file,
+        _PATH_DENIED,
+        _PATH_DENIED + _TAKEN_FROM_THE_CACHE,
+        locked=True,
+    ),
+    _helper_passed_over_row(
+        "7-link",
+        _helper_link_to_an_unreadable_file,
+        _PATH_DENIED,
+        _PATH_DENIED + _TAKEN_FROM_THE_CACHE,
+        locked=True,
+    ),
+    _helper_row(
+        "8",
+        _helper_unreadable_object,
+        _helper_raises(exceptions.ListingUnavailableError, _OBJECT_DENIED, PermissionError),
+        locked=True,
+    ),
+    _helper_row(
+        "9",
+        _helper_object_whose_read_fails,
+        _helper_raises(
+            exceptions.ListingUnavailableError, "{object}: cannot be read ({eio})", OSError
+        ),
+    ),
+    _helper_refused_row("9w", _helper_file_whose_read_fails, "{path}: cannot be read ({eio})"),
+    _helper_row(
+        "9s-object",
+        _helper_object_whose_read_fails_in_words,
+        _helper_raises(
+            exceptions.ListingUnavailableError, "{object}: cannot be read ({words})", OSError
+        ),
+    ),
+    _helper_refused_row(
+        "9s-file", _helper_file_whose_read_fails_in_words, "{path}: cannot be read ({words})"
+    ),
+    _helper_refused_row("10", _helper_directory, _DIRECTORY),
+    _helper_refused_row("11", _helper_link_to_a_directory, _LINK_TO_DIRECTORY),
+    _helper_refused_row("11e", _helper_link_to_a_directory_changed_since, _DIRECTORY),
+    _helper_refused_row("11d", _helper_link_to_a_directory_named_with_controls, _LINK_TO_DIRECTORY),
+    _helper_refused_row("12", _helper_link_loop, _LOOP),
+    _helper_refused_row("12d", _helper_link_loop_named_with_controls, _LOOP),
+    _helper_passed_over_row(
+        "13-dir", _helper_directory, _DIRECTORY, _DIRECTORY + _TAKEN_FROM_THE_CACHE
+    ),
+    _helper_passed_over_row(
+        "13-link",
+        _helper_link_to_a_directory,
+        _LINK_TO_DIRECTORY,
+        _LINK_TO_DIRECTORY + _TAKEN_FROM_THE_CACHE,
+    ),
+    _helper_passed_over_row("13-loop", _helper_link_loop, _LOOP, _LOOP + _TAKEN_FROM_THE_CACHE),
+    _helper_row(
+        "14-directory",
+        _helper_directory_at_the_object_path,
+        _helper_raises(exceptions.ListingMissingError, _NEITHER),
+    ),
+    _helper_row(
+        "14-dangling-link",
+        _helper_dangling_link_at_the_object_path,
+        _helper_raises(exceptions.ListingMissingError, _NEITHER),
+    ),
+    _helper_row(
+        "14-directory-link",
+        _helper_link_to_a_directory_at_the_object_path,
+        _helper_raises(exceptions.ListingMissingError, _NEITHER),
+    ),
+    _helper_row(
+        "14-loop",
+        _helper_link_loop_at_the_object_path,
+        _helper_raises(exceptions.ListingMissingError, _NEITHER),
+    ),
+    _helper_row(
+        "14p",
+        _helper_unsearchable_object_prefix,
+        _helper_raises(PermissionError, "[Errno {eacces}] {denied}: '{object}'"),
+        locked=True,
+    ),
+]
+
+_READ_PARAMS = [
+    pytest.param(
+        row.build,
+        on_stale,
+        expected,
+        id=f"{row.name}-{on_stale.value}",
+        marks=[_ROOT_READS_MODE_000] if row.locked else [],
+    )
+    for row in _READ_ROWS
+    for on_stale, expected in (
+        (listing.OnStale.WARN, row.warn),
+        (listing.OnStale.QUIET, row.quiet),
+        (listing.OnStale.REFUSE, row.refuse),
+    )
+]
+
+
+def _helper_read(layout: _Layout, on_stale: listing.OnStale) -> _Outcome:
+    """What ``listing.read`` gives for ``layout`` under ``on_stale``."""
+    try:
+        returned = listing.read(layout.committed, _RECORD, layout.cache_dir, on_stale=on_stale)
+    except (exceptions.PivotError, OSError) as e:
+        return _Outcome(None, type(e), str(e), type(e.__cause__))
+    return _Outcome(returned, None, "", None)
+
+
+def _helper_entries_under(root: pathlib.Path) -> dict[pathlib.Path, tuple[int, int, int, int]]:
+    """Each entry under ``root``, symlinks not followed: its inode, mode, size and mtime, which a
+    removal, a replacement or a write changes."""
+    entries = dict[pathlib.Path, tuple[int, int, int, int]]()
+    for path in root.rglob("*"):
+        info = path.lstat()
+        entries[path.relative_to(root)] = (
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+        )
+    return entries
+
+
+@pytest.mark.parametrize(("build", "on_stale", "expected"), _READ_PARAMS)
+def test_read_names_what_is_at_the_listing_path(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    build: _Build,
+    on_stale: listing.OnStale,
+    expected: _Expected,
+) -> None:
+    """Each row of the table of what is at a listing path and in the cache, under each
+    ``OnStale`` mode. ``listing.read`` takes the listing from where it took it before, or refuses
+    with the row's class and whole message: a symlink whose target is gone is named as one, with
+    its target, a symlink to a directory as one, and a file or cache object that cannot give its
+    bytes with the system's reason; a path or target read from disk prints escaped, on one line.
+    It warns only when ``WARN`` passes a committed entry over for the cache's copy."""
+    caplog.set_level(logging.WARNING)
+    layout = build(tmp_path, mocker)
+    fields = _helper_fields(tmp_path, layout)
+
+    outcome = _helper_read(layout, on_stale)
+
+    assert outcome == expected.outcome._replace(message=expected.outcome.message.format(**fields))
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warned == [text.format(**fields) for text in expected.warnings]
+
+
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [
+        pytest.param(
+            _helper_unreadable_file,
+            os.strerror(errno.EACCES),
+            id="mode-000",
+            marks=[_ROOT_READS_MODE_000],
+        ),
+        pytest.param(_helper_dangling_link, os.strerror(errno.ENOENT), id="dangling-link"),
+    ],
+)
+def test_read_bytes_if_matching_passes_over_an_entry_it_cannot_read(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    build: _Build,
+    reason: str,
+) -> None:
+    """Row 15: ``listing.read_bytes_if_matching`` passes over a listing file it cannot read, a
+    file at mode 000 or a symlink whose target is gone: it returns None, and logs one debug
+    record naming the path and the system's reason."""
+    caplog.set_level(logging.DEBUG, logger=listing.logger.name)
+    layout = build(tmp_path, mocker)
+
+    found = listing.read_bytes_if_matching(
+        _helper_listing_path(tmp_path), _RECORD, layout.cache_dir
+    )
+
+    assert found is None
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.DEBUG, f"{layout.path}: cannot be read ({reason}); passed over")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        pytest.param(_helper_link_to_a_directory, _LINK_TO_DIRECTORY, id="W1"),
+        pytest.param(
+            _helper_link_to_a_directory_changed_since, _DIRECTORY + " ({notdir})", id="W1e"
+        ),
+    ],
+)
+def test_write_refuses_a_symlink_to_a_directory_naming_the_link(
+    tmp_path: pathlib.Path,
+    mocker: MockerFixture,
+    build: _Build,
+    message: str,
+) -> None:
+    """Row W1: ``listing.write`` to a symlink to a directory refuses it with row 11's text
+    alone, raised from ``rmdir``'s error, so no tip follows, and touches neither the link nor
+    the directory. W1e: when ``os.readlink`` fails, the entry having changed since, it gives the
+    directory text with ``rmdir``'s reason, as W2, raised from that error too, so no tip
+    follows."""
+    layout = build(tmp_path, mocker)
+    before = _helper_entries_under(tmp_path)
+
+    with pytest.raises(exceptions.CorruptListingError) as info:
+        listing.write(_helper_listing_path(tmp_path), _DATA)
+
+    assert type(info.value) is exceptions.CorruptListingError
+    assert str(info.value) == message.format(**_helper_fields(tmp_path, layout))
+    assert type(info.value.__cause__) is NotADirectoryError, "raised from rmdir's error"
+    assert info.value.get_suggestion() == ""
+    assert _helper_entries_under(tmp_path) == before, "the link and its directory are untouched"
+
+
+def test_write_refuses_a_directory_that_holds_anything(tmp_path: pathlib.Path) -> None:
+    """Row W2: ``listing.write`` to a directory that holds a file refuses it, naming it with
+    ``rmdir``'s reason, raised from ``rmdir``'s error, so no tip follows: `pivot repro --force`
+    would meet the same directory. The directory and what it holds are untouched."""
+    path = _helper_listing_path(tmp_path)
+    path.mkdir()
+    (path / "kept.txt").write_bytes(b"kept\n")
+    before = _helper_entries_under(tmp_path)
+
+    with pytest.raises(exceptions.CorruptListingError) as info:
+        listing.write(path, _DATA)
+
+    assert type(info.value) is exceptions.CorruptListingError
+    assert str(info.value) == f"{path}: {_IN_THE_WAY} ({os.strerror(errno.ENOTEMPTY)})"
+    assert type(info.value.__cause__) is OSError, "raised from rmdir's error"
+    assert info.value.get_suggestion() == "", "`pivot repro --force` would meet the same directory"
+    assert _helper_entries_under(tmp_path) == before, (
+        "the directory and what it holds are untouched"
+    )
 
 
 # =============================================================================

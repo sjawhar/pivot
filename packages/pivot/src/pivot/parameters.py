@@ -16,13 +16,13 @@ import typing
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
-import deepmerge
+import deepmerge.merger
 import pydantic
 import pydantic.fields
 import pydantic.json_schema
 import yaml
 
-from pivot import exceptions, project, registry, yaml_config
+from pivot import display, exceptions, gc_guard, project, registry, yaml_config
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
 
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Custom merger: replace lists instead of appending (deepmerge default appends)
-_params_merger = deepmerge.Merger(  # pyright: ignore[reportPrivateImportUsage]
+_params_merger = deepmerge.merger.Merger(
     type_strategies=[
         (list, ["override"]),  # Replace lists entirely
         (dict, ["merge"]),  # Merge dicts recursively
@@ -141,7 +141,7 @@ def load_params_yaml(
                 errors_by_key[key].append(message)
     errors = [message for messages in errors_by_key.values() for message in messages]
     if errors:
-        raise exceptions.PipelineConfigError("\n".join(errors))
+        raise exceptions.PipelineConfigError(display.join("\n", errors))
     return result
 
 
@@ -192,7 +192,7 @@ def describe_validation_error(
     params_cls: type[pydantic.BaseModel], exc: pydantic.ValidationError
 ) -> str:
     """One line per error of validating ``params_cls``, never showing a secret's value."""
-    return "\n".join(_describe_error(params_cls, error) for error in exc.errors())
+    return display.join("\n", [_describe_error(params_cls, error) for error in exc.errors()])
 
 
 def _describe_error(params_cls: type[pydantic.BaseModel], error: pydantic_core.ErrorDetails) -> str:
@@ -440,18 +440,19 @@ def _merge_overrides(
     for key in _override_keys(stage_name):
         if key not in overrides:
             continue
-        raw = copy.deepcopy(overrides[key])
-        try:
-            structure = _structure_of(params_cls, data, raw)
-        except pydantic.ValidationError as exc:
-            failed = {error["loc"][0] for error in exc.errors() if error["loc"]}
-            kept = {name: value for name, value in raw.items() if name not in failed}
-            with contextlib.suppress(pydantic.ValidationError):
-                structure = _structure_of(params_cls, data, kept)
-        twice = list[str]()
-        normalized = _normalize(raw, structure, key, (), unknown, twice)
-        set_twice.extend((key, f"params.yaml key '{key}': {message}") for message in twice)
-        data = _params_merger.merge(data, normalized)
+        with gc_guard.pause_gc():
+            raw = copy.deepcopy(overrides[key])
+            try:
+                structure = _structure_of(params_cls, data, raw)
+            except pydantic.ValidationError as exc:
+                failed = {error["loc"][0] for error in exc.errors() if error["loc"]}
+                kept = {name: value for name, value in raw.items() if name not in failed}
+                with contextlib.suppress(pydantic.ValidationError):
+                    structure = _structure_of(params_cls, data, kept)
+            twice = list[str]()
+            normalized = _normalize(raw, structure, key, (), unknown, twice)
+            set_twice.extend((key, f"params.yaml key '{key}': {message}") for message in twice)
+            data = _params_merger.merge(data, normalized)
     return data
 
 

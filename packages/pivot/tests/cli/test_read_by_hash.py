@@ -898,9 +898,13 @@ def test_pivot_0_6_3_reads_a_lock_that_records_reads_and_reruns_nothing(
     assert (root / _LOCK).read_bytes() == written, "0.6.3 should leave the lock as it was"
 
 
-def test_this_pivot_reads_a_lock_pivot_0_6_3_wrote_and_reruns_nothing(
+def test_this_pivot_runs_a_lock_pivot_0_6_3_wrote_once_then_caches_it(
     tmp_path: pathlib.Path,
 ) -> None:
+    """Pivot 0.6.3's lock records the pin, a single file, with no executable bit. This pivot runs
+    `p/plan` once, with the reason that names a lock written before Pivot recorded executable
+    bits, and the lock it writes records the pin's bit (``isexec: false``); the next `pivot
+    repro` and `pivot status` find the stage cached."""
     root = _project(tmp_path / "p")
     _helper_pin(root, "0123456789abcdef")
     plain = _PIPELINE.replace(
@@ -908,13 +912,19 @@ def test_this_pivot_reads_a_lock_pivot_0_6_3_wrote_and_reruns_nothing(
     )
     (root / "pipeline.py").write_text(plain)
     _ok(_helper_run(root, _released("0.6.3"), "repro"))
-    written = (root / _LOCK).read_bytes()
+    pin_hash = xxhash.xxh64((root / _PIN).read_bytes()).hexdigest()
 
-    proc = _pivot(root, "repro", "--json")
+    first = _pivot(root, "repro", "--json")
+    deps = yaml.safe_load((root / _LOCK).read_text())["deps"]
+    second = _pivot(root, "repro", "--json")
 
-    assert _helper_completed(proc)["p/plan"][0] == "cached", proc.stdout + proc.stderr
+    assert _helper_completed(first)["p/plan"] == (
+        "ran",
+        "Lock written before Pivot recorded executable bits",
+    ), first.stdout + first.stderr
+    assert {entry["hash"]: entry.get("isexec") for entry in deps} == {pin_hash: False}, deps
+    assert _helper_completed(second)["p/plan"][0] == "cached", second.stdout + second.stderr
     assert _helper_status(root) == ("cached", "")
-    assert (root / _LOCK).read_bytes() == written
 
 
 # `plan` imports a module its fingerprint does not cover only when its pin names two objects.

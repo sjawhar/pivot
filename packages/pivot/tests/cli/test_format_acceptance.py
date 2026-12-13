@@ -18,13 +18,16 @@ import boto3
 import xxhash
 import yaml
 
-from pivot.storage import listing
+from pivot import types
+from pivot.storage import listing, state
 
 _PIVOT = str(pathlib.Path(sys.executable).parent / "pivot")
 _A = xxhash.xxh64(b"a").hexdigest()
 _RUN = xxhash.xxh64(b"#!/bin/sh\n").hexdigest()
 _TREE_LISTING = f"{_A} 1 - a.txt\n{_RUN} 10 x bin/run.sh\n- - - empty/\n".encode()
 _OLD_FORMAT = "written by an older pivot"
+# The reason a stage runs whose lock records a single file without its executable bit
+_NO_BITS_REASON = "Lock written before Pivot recorded executable bits"
 
 
 def _env(**extra: str) -> dict[str, str]:
@@ -325,16 +328,20 @@ with Pipeline("p") as pipeline:
 
 
 def _helper_rewrite_as_schema_2(lock_path: pathlib.Path) -> None:
-    """Rewrite a lock the way pivot 0.5.9 wrote it: schema 2, each directory listing its files
-    inline (its old hash is any valid one: this pivot computes the record from the list). The
-    caller removes the listing files, which no older pivot wrote; the stage's restart proof,
-    which no older pivot writes either, is removed here."""
+    """Rewrite a lock the way pivot 0.5.9 wrote it: schema 2, each single file's entry without
+    its executable bit (`isexec`), which no older pivot recorded, and each directory listing its
+    files inline (its old hash is any valid one: this pivot computes the record from the list).
+    The caller removes the listing files, which no older pivot wrote; the stage's restart proof,
+    which no older pivot writes either, is removed here. So are the stage's run-cache rows: the
+    run this pivot made filed one at this pivot's run key, where no older pivot files any, and a
+    restore from it would stand in for the run of a project an older pivot built."""
     data = yaml.safe_load(lock_path.read_text())
     data.update(data.pop("records", {}))
     data["schema_version"] = 2
     stages_dir = lock_path.parent
     for entry in data["deps"] + data["outs"]:
         if "listing" not in entry:
+            entry.pop("isexec", None)
             continue
         record_hash = entry.pop("listing")
         del entry["nfiles"], entry["size"]
@@ -349,11 +356,24 @@ def _helper_rewrite_as_schema_2(lock_path: pathlib.Path) -> None:
         entry["empty_dirs"] = members["empty_dirs"]
     lock_path.write_text(yaml.safe_dump(data, sort_keys=False))
     lock_path.with_suffix(".incremental").unlink(missing_ok=True)
+    stages = next(parent for parent in lock_path.parents if parent.name == "stages")
+    stage_name = lock_path.relative_to(stages).with_suffix("").as_posix()
+    with state.StateDB(stages.parent) as db:
+        filed = [
+            name.removeprefix(f"{stage_name}:")
+            for name, _ in db.list_run_cache_rows()
+            if name.startswith(f"{stage_name}:")
+        ]
+        db.apply_deferred_writes(
+            stage_name, [], types.DeferredWrites(run_cache_delete_input_hashes=filed)
+        )
 
 
 def test_an_old_file_lock_is_read_as_it_is_with_one_warning(tmp_path: pathlib.Path) -> None:
-    """An old lock is read in place: nothing reruns because of its format, and the next write of
-    its stage's lock is in this format."""
+    """An old lock is read in place, with one warning naming it. It records the stage's files
+    with no executable bit, so `pivot verify` names the stage changed with the reason that names
+    a lock written before Pivot recorded executable bits; `pivot repro` runs it once and writes
+    its lock in this format, and the next `pivot repro` and `pivot verify` are clean."""
     root = _project(tmp_path, {"pipeline.py": _PLAIN_PIPELINE, "data/raw/in.txt": "abc"})
     _ok(_pivot(root, "repro"))
     lock_path = root / ".pivot" / "stages" / "p" / "upper.lock"
@@ -363,21 +383,30 @@ def test_an_old_file_lock_is_read_as_it_is_with_one_warning(tmp_path: pathlib.Pa
     assert status.count(_OLD_FORMAT) == 1, status
     assert "p/upper.lock" in status, status
     assert "No previous run" not in _ok(_pivot(root, "status", "--explain")), status
-    repro = _ok(_pivot(root, "repro"))
-    assert "0 ran, 1 cached" in repro, repro
-    assert "Verification passed" in _ok(_pivot(root, "verify"))
-    assert yaml.safe_load(lock_path.read_text())["schema_version"] == 2
-
-    (root / "data" / "raw" / "in.txt").write_text("abcd")
-    assert "1 ran" in _ok(_pivot(root, "repro"))
+    verified = _pivot(root, "verify", "--json")
+    assert json.loads(verified.stdout) == {
+        "passed": False,
+        "stages": [
+            {"name": "p/upper", "status": "failed", "reason": _NO_BITS_REASON, "missing_files": []}
+        ],
+    }, verified.stdout + verified.stderr
+    assert verified.returncode == 1, verified.stdout + verified.stderr
+    assert "1 ran, 0 cached" in _ok(_pivot(root, "repro"))
     assert yaml.safe_load(lock_path.read_text())["schema_version"] == 3
+
+    assert "0 ran, 1 cached" in _ok(_pivot(root, "repro"))
+    assert "Verification passed" in _ok(_pivot(root, "verify"))
     assert _OLD_FORMAT not in _ok(_pivot(root, "status"))
 
 
 def test_checkout_and_verify_read_an_old_lock_that_lists_a_directory(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A directory an old lock lists inline is restored, verified and cached like any other."""
+    """A directory an old lock lists inline is restored, verified and cached like any other: the
+    stage that records only directories stays cached. The stage that also records a file, with no
+    executable bit, is named changed by `pivot verify` with the reason that names a lock written
+    before Pivot recorded executable bits; `pivot repro` runs it once, and the next `pivot
+    repro` and `pivot verify` are clean."""
     root = _helper_tree_project(tmp_path)
     for stage in ("copy", "count"):
         _helper_rewrite_as_schema_2(root / ".pivot" / "stages" / "t" / f"{stage}.lock")
@@ -388,8 +417,19 @@ def test_checkout_and_verify_read_an_old_lock_that_lists_a_directory(
     checkout = _ok(_pivot(root, "checkout"))
     assert checkout.count(_OLD_FORMAT) == 2, checkout
     _helper_assert_tree(root / "data" / "t" / "copy" / "tree.dat")
-    assert "Verification passed" in _ok(_pivot(root, "verify"))
+    verified = _pivot(root, "verify", "--json")
+    assert json.loads(verified.stdout) == {
+        "passed": False,
+        "stages": [
+            {"name": "t/copy", "status": "passed", "reason": "", "missing_files": []},
+            {"name": "t/count", "status": "failed", "reason": _NO_BITS_REASON, "missing_files": []},
+        ],
+    }, verified.stdout + verified.stderr
+    assert verified.returncode == 1, verified.stdout + verified.stderr
+    assert "1 ran, 1 cached" in _ok(_pivot(root, "repro"))
+
     assert "0 ran, 2 cached" in _ok(_pivot(root, "repro"))
+    assert "Verification passed" in _ok(_pivot(root, "verify"))
 
 
 _INCREMENTAL_PIPELINE = """\
@@ -408,11 +448,12 @@ with Pipeline("p") as pipeline:
 """
 
 
-def test_an_incremental_old_lock_stays_cached_and_carries_its_output_on(
+def test_an_incremental_old_lock_runs_once_from_the_output_it_carries(
     tmp_path: pathlib.Path,
 ) -> None:
-    """An incremental stage whose inputs did not change is not run again (which would append
-    its input a second time); its next run continues from the output the old lock records."""
+    """An incremental stage whose old lock records its files with no executable bit runs once,
+    though its input did not change: from the output the old lock records, not from empty, so it
+    appends its input to that output a second time. The next run is cached."""
     root = _project(tmp_path, {"pipeline.py": _INCREMENTAL_PIPELINE, "data/raw/in.txt": "abc"})
     _ok(_pivot(root, "repro"))
     lock_path = root / ".pivot" / "stages" / "p" / "grow.lock"
@@ -421,12 +462,12 @@ def test_an_incremental_old_lock_stays_cached_and_carries_its_output_on(
 
     repro = _ok(_pivot(root, "repro"))
     assert repro.count(_OLD_FORMAT) == 1, repro
-    assert output.read_text() == "abc", "an unchanged incremental stage must not run again"
-
-    (root / "data" / "raw" / "in.txt").write_text("de")
-    _ok(_pivot(root, "repro"))
-    assert output.read_text() == "abcde"
+    assert output.read_text() == "abcabc", "the stage must run once, from the old lock's output"
+    assert "1 ran, 0 cached" in repro, repro
     assert yaml.safe_load(lock_path.read_text())["schema_version"] == 3
+
+    assert "0 ran, 1 cached" in _ok(_pivot(root, "repro"))
+    assert output.read_text() == "abcabc"
 
 
 # =============================================================================
@@ -1146,11 +1187,6 @@ def test_a_listing_path_that_is_a_directory_is_named_and_replaced_by_a_stage_run
     _ok(_pivot(root, "repro", "--force", "t/copy"))
     assert listing_file.read_bytes() == good
     assert "Verification passed" in _ok(_pivot(root, "verify"))
-
-
-# `pivot track --force` on a tracked directory whose committed listing pivot wrote, where the
-# configured cache holds no object for that listing (docs/cli/index.md: `--force` overwrites a
-# directory's `.pvt.listing`; CorruptListingError.REMEDY names `pivot track --force <path>`).
 
 
 def _tracked_assets(root: pathlib.Path) -> pathlib.Path:

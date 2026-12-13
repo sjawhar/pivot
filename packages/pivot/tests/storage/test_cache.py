@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import pathlib
 import queue
+import re
 import shutil
 import stat
 import time
@@ -23,6 +24,8 @@ from pivot.types import DirHash, FileHash, HashInfo, is_dir_hash
 from tests import helpers
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytest_mock import MockerFixture
 
 
@@ -671,7 +674,7 @@ def test_restore_from_cache_missing(tmp_path: pathlib.Path) -> None:
     """restore_from_cache returns False if cache entry missing."""
     test_file = tmp_path / "file.txt"
     cache_dir = tmp_path / "cache"
-    missing_hash: FileHash = {"hash": "0" * 16}
+    missing_hash: FileHash = {"hash": "0" * 16, "isexec": False}
 
     restored = cache.restore_from_cache(test_file, missing_hash, cache_dir)
 
@@ -1628,7 +1631,7 @@ def _helper_commit_same_new_outputs_at_barrier(
         if kind == "file":
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(content)
-            output_hash = FileHash(hash=cache.hash_file(out)[0])
+            output_hash = FileHash(hash=cache.hash_file(out)[0], isexec=False)
         else:
             (out / "sub").mkdir(parents=True)
             (out / "sub" / "tool").write_text(content)
@@ -2120,7 +2123,7 @@ def test_checkout_from_cache_idempotent_symlink(tmp_path: pathlib.Path) -> None:
     cache_path = cache.get_cache_path(cache_dir, output_hash["hash"])
 
     # Call _checkout_from_cache again - should be idempotent
-    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.SYMLINK)
+    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.SYMLINK, executable=False)
 
     assert test_file.is_symlink()
     assert test_file.read_text() == "content"
@@ -2140,7 +2143,7 @@ def test_checkout_from_cache_idempotent_hardlink(tmp_path: pathlib.Path) -> None
     original_inode = test_file.stat().st_ino
 
     # Call _checkout_from_cache again - should be idempotent
-    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.HARDLINK)
+    cache._checkout_from_cache(test_file, cache_path, cache.CheckoutMode.HARDLINK, executable=False)
 
     assert test_file.stat().st_ino == original_inode
 
@@ -2246,7 +2249,7 @@ def test_checkout_with_fallback_uses_first_successful_mode(tmp_path: pathlib.Pat
     target = tmp_path / "target.txt"
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.exists()
@@ -2276,7 +2279,7 @@ def test_checkout_with_fallback_falls_back_on_exdev(
     monkeypatch.setattr(os, "link", mock_link)
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.exists()
@@ -2312,7 +2315,10 @@ def test_checkout_with_fallback_raises_on_last_mode_failure(
 
     with pytest.raises(OSError) as exc_info:
         cache._checkout_with_fallback(
-            target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+            target,
+            cache_path,
+            [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
+            executable=False,
         )
 
     assert exc_info.value.errno == errno.EACCES
@@ -2563,13 +2569,13 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_symlink_tree_isexe
     output_hash = cache.save_to_cache(output, cache_dir, checkout_modes=modes)
     assert is_dir_hash(output_hash)
 
-    # Simulate a tree an older pivot built: force every file in the tree cache dir back to
-    # 0o444, as pivot 0.3.2 did regardless of isexec, and drop the mark this pivot gives a tree
-    # it built. The listing's record is unchanged.
+    # Simulate a tree an older pivot built: make each file in the tree cache dir a private copy,
+    # as pivot 0.12.8 left it, with mode 0o444, as pivot 0.3.2 forced regardless of isexec, and
+    # drop the mark this pivot gives a tree it built. The listing's record is unchanged.
     tree_path = cache.tree_path(cache_dir, output_hash["hash"])
-    for f in tree_path.rglob("*"):
+    for f in list(tree_path.rglob("*")):
         if f.is_file() and not f.is_symlink():
-            os.chmod(f, 0o444)
+            helpers.copy_tree_member(f, 0o444)
     cache._tree_layout_marker(tree_path).unlink()
 
     cache.remove_output(output)
@@ -2584,7 +2590,7 @@ def test_restore_from_cache_restores_file_by_file_past_legacy_symlink_tree_isexe
 def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path) -> None:
     """`_store_directory`'s SYMLINK branch must repair a legacy tree directory's isexec bits
     even when it already exists (so the ``not cache_dir_path.exists()`` build step is
-    skipped)."""
+    skipped): a file with the wrong bit becomes a hard link of its cache object."""
     cache_dir = tmp_path / "cache"
     modes = [cache.CheckoutMode.SYMLINK]
 
@@ -2595,10 +2601,12 @@ def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path
     output_hash = cache.save_to_cache(first_output, cache_dir, checkout_modes=modes)
     assert is_dir_hash(output_hash)
 
+    # Each file a private copy with mode 0o444, as pivot 0.12.8 left it, so no cache object's
+    # mode changes
     tree_path = cache.tree_path(cache_dir, output_hash["hash"])
-    for f in tree_path.rglob("*"):
+    for f in list(tree_path.rglob("*")):
         if f.is_file() and not f.is_symlink():
-            os.chmod(f, 0o444)
+            helpers.copy_tree_member(f, 0o444)
     cache._tree_layout_marker(tree_path).unlink()
 
     second_output = tmp_path / "second"
@@ -2610,12 +2618,20 @@ def test_save_to_cache_symlink_repairs_legacy_tree_isexec(tmp_path: pathlib.Path
     assert os.access(second_output / "run.sh", os.X_OK), (
         "saving against an existing legacy tree must still produce an executable checkout"
     )
+    run_sh = next(
+        entry
+        for entry in _helper_cached_listing(cache_dir, output_hash)["files"]
+        if entry["relpath"] == "run.sh"
+    )
+    assert (
+        os.lstat(tree_path / "run.sh").st_ino
+        == os.lstat(cache.get_cache_path(cache_dir, run_sh["hash"])).st_ino
+    ), "the repaired file is a hard link of its cache object"
 
 
 def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -> None:
-    """_repair_tree_dir_isexec must not chmod outside the tree cache directory: a listing
-    entry with a relpath outside the tree must raise instead of reaching through to a file
-    outside the tree, exactly like the file-by-file restore branch."""
+    """The executable-bit repair refuses a listing entry that resolves outside the cache tree
+    before it can replace the file there."""
     from pivot import exceptions
     from pivot.types import DirManifestEntry
 
@@ -2640,8 +2656,8 @@ def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -
         )
     ]
 
-    with pytest.raises(exceptions.SecurityValidationError, match="path traversal"):
-        cache._repair_tree_dir_isexec(tree_path, malicious_members)
+    with pytest.raises(exceptions.SecurityValidationError, match="which resolves outside the tree"):
+        cache._repair_tree_dir_isexec(tree_path, malicious_members, cache_dir)
 
     assert victim.stat().st_mode & 0o777 == 0o644, "victim file must be untouched"
 
@@ -2649,8 +2665,8 @@ def test_repair_tree_dir_isexec_rejects_path_traversal(tmp_path: pathlib.Path) -
 def test_restore_from_cache_symlink_fast_path_rejects_listing_traversal(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The symlink fast path rejects an invalid listing member before it checks or repairs an
-    unmarked tree, the same way the file-by-file branch rejects it."""
+    """The symlink fast path names a listing member that resolves outside an unmarked tree
+    before it checks or repairs that tree."""
     from pivot import exceptions
     from pivot.types import DirManifestEntry
 
@@ -2682,12 +2698,34 @@ def test_restore_from_cache_symlink_fast_path_rejects_listing_traversal(
     )
 
     cache.remove_output(output)
-    with pytest.raises(exceptions.SecurityValidationError, match="path traversal"):
+    with pytest.raises(exceptions.SecurityValidationError, match="which resolves outside the tree"):
         cache.restore_from_cache(
             output, output_hash, cache_dir, checkout_modes=modes, members=tampered_members
         )
 
     assert victim.stat().st_mode & 0o777 == 0o644, "victim file must be untouched"
+
+
+@pytest.mark.parametrize("check", [cache._tree_matches, cache._repair_tree_dir_layout])
+def test_tree_checks_name_an_empty_directory_that_resolves_outside_the_tree(
+    tmp_path: pathlib.Path,
+    check: Callable[[pathlib.Path, listing.DirListing, tuple[list[str], list[str]]], object],
+) -> None:
+    """A listed empty directory reached through a symlink gets the cache-tree refusal."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tree / "escape").symlink_to(outside)
+    members = listing.DirListing(files=[], empty_dirs=["escape"])
+
+    with pytest.raises(exceptions.SecurityValidationError) as error:
+        check(tree, members, ([], []))
+
+    assert str(error.value) == (
+        f"The listing of cache tree {tree} names 'escape', which resolves outside the tree"
+    )
+    assert outside.is_dir()
 
 
 def test_directory_output_restore_isexec_mismatch_without_copy_fallback_raises(
@@ -2724,31 +2762,121 @@ def test_directory_output_restore_isexec_mismatch_without_copy_fallback_raises(
         )
 
 
-def test_single_file_output_unaffected_by_directory_entry_sharing_its_bytes(
+_SHARED_SCRIPT = "#!/bin/sh\necho hi\n"
+
+
+@pytest.mark.parametrize(
+    ("first_mode", "first_bit", "second_mode", "second_bit", "object_mode"),
+    [
+        pytest.param(0o755, True, 0o644, False, 0o555, id="executable-first"),
+        pytest.param(0o644, False, 0o755, True, 0o444, id="non-executable-first"),
+    ],
+)
+def test_single_files_with_the_same_bytes_and_other_bits_each_keep_their_bit(
     tmp_path: pathlib.Path,
+    first_mode: int,
+    first_bit: bool,
+    second_mode: int,
+    second_bit: bool,
+    object_mode: int,
 ) -> None:
-    """A single-file output (``FileHash``, no ``isexec`` field) must not be forced through
-    the directory exec-bit guard just because another file with identical bytes is tracked
-    as executable in some directory listing. A single file's mode is never part of any hash,
-    so there is no wrong result for the guard to prevent: under a restrictive checkout_modes
-    with no COPY, it must still hardlink rather than raise ``CacheModeCollisionError``."""
+    """Two single files with the same bytes and other owner execute bits, saved in the default
+    mode order: each record holds its own file's bit and each file keeps it. The first file
+    publishes the object with its bit and is linked to it; the second, needing the other bit, is
+    a copy, and the object keeps its mode."""
     cache_dir = tmp_path / "cache"
-    content = "#!/bin/sh\necho hi\n"
+    first, second = tmp_path / "first.sh", tmp_path / "second.sh"
+    for path, mode in ((first, first_mode), (second, second_mode)):
+        path.write_text(_SHARED_SCRIPT)
+        path.chmod(mode)
+    file_hash = xxhash.xxh64(_SHARED_SCRIPT.encode()).hexdigest()
+    object_path = cache.get_cache_path(cache_dir, file_hash)
 
-    exec_dir = tmp_path / "exec_dir"
-    exec_dir.mkdir()
-    (exec_dir / "shared.sh").write_text(content)
-    (exec_dir / "shared.sh").chmod(0o755)
-    cache.save_to_cache(exec_dir, cache_dir, checkout_modes=[cache.CheckoutMode.HARDLINK])
+    first_record = cache.save_to_cache(first, cache_dir)
+    second_record = cache.save_to_cache(second, cache_dir)
 
-    single_file = tmp_path / "shared.sh"
-    single_file.write_text(content)
-    cache.save_to_cache(single_file, cache_dir, checkout_modes=[cache.CheckoutMode.HARDLINK])
-
-    assert single_file.stat().st_ino == (exec_dir / "shared.sh").stat().st_ino, (
-        "a single-file output sharing bytes with an executable directory entry must still "
-        "hardlink to the shared cache object, not fall back to a private copy"
+    assert (first_record, second_record) == (
+        {"hash": file_hash, "isexec": first_bit},
+        {"hash": file_hash, "isexec": second_bit},
     )
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+    assert first.stat().st_ino == object_path.stat().st_ino, "the first file links the object"
+    assert stat.S_IMODE(first.stat().st_mode) == object_mode
+    assert not second.is_symlink()
+    assert second.stat().st_ino != object_path.stat().st_ino, "the second file is a copy"
+    assert stat.S_IMODE(second.stat().st_mode) == second_mode
+    assert second.read_text() == _SHARED_SCRIPT
+
+
+@pytest.mark.parametrize(
+    "mode", [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.SYMLINK], ids=["hardlink", "symlink"]
+)
+@pytest.mark.parametrize(
+    ("first_mode", "first_bit", "second_mode", "object_mode"),
+    [
+        pytest.param(0o755, True, 0o644, 0o555, id="executable-object"),
+        pytest.param(0o644, False, 0o755, 0o444, id="non-executable-object"),
+    ],
+)
+def test_a_single_file_needing_another_bit_than_its_object_raises_without_copy(
+    tmp_path: pathlib.Path,
+    mode: cache.CheckoutMode,
+    first_mode: int,
+    first_bit: bool,
+    second_mode: int,
+    object_mode: int,
+) -> None:
+    """With no COPY in the mode order, a single file whose bytes already have an object of the
+    other owner execute bit cannot be linked to it without taking that object's mode: saving it
+    raises ``CacheModeCollisionError`` naming the file, and leaves the file as it stood."""
+    cache_dir = tmp_path / "cache"
+    first, second = tmp_path / "first.sh", tmp_path / "second.sh"
+    for path, path_mode in ((first, first_mode), (second, second_mode)):
+        path.write_text(_SHARED_SCRIPT)
+        path.chmod(path_mode)
+    file_hash = xxhash.xxh64(_SHARED_SCRIPT.encode()).hexdigest()
+    object_path = cache.get_cache_path(cache_dir, file_hash)
+
+    first_record = cache.save_to_cache(first, cache_dir, checkout_modes=[mode])
+
+    assert first_record == {"hash": file_hash, "isexec": first_bit}
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+    with pytest.raises(exceptions.CacheModeCollisionError, match=re.escape(str(second))):
+        cache.save_to_cache(second, cache_dir, checkout_modes=[mode])
+    assert not second.is_symlink()
+    assert second.stat().st_ino != object_path.stat().st_ino
+    assert stat.S_IMODE(second.stat().st_mode) == second_mode
+    assert second.read_text() == _SHARED_SCRIPT
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+
+
+@pytest.mark.parametrize(
+    ("file_mode", "isexec", "object_mode"),
+    [
+        pytest.param(0o755, True, 0o555, id="executable"),
+        pytest.param(0o644, False, 0o444, id="non-executable"),
+    ],
+)
+def test_save_to_cache_of_a_link_to_its_object_keeps_the_bit(
+    tmp_path: pathlib.Path, file_mode: int, isexec: bool, object_mode: int
+) -> None:
+    """A SYMLINK save of an output that is already a symlink to its cache object, as a second
+    commit in symlink mode finds it, records the owner execute bit of that object."""
+    cache_dir = tmp_path / "cache"
+    out = tmp_path / "run.sh"
+    out.write_text(_SHARED_SCRIPT)
+    out.chmod(file_mode)
+    modes = [cache.CheckoutMode.SYMLINK]
+    file_hash = xxhash.xxh64(_SHARED_SCRIPT.encode()).hexdigest()
+    object_path = cache.get_cache_path(cache_dir, file_hash)
+    cache.save_to_cache(out, cache_dir, checkout_modes=modes)
+    assert out.is_symlink()
+
+    record = cache.save_to_cache(out, cache_dir, checkout_modes=modes)
+
+    assert record == {"hash": file_hash, "isexec": isexec}
+    assert stat.S_IMODE(object_path.stat().st_mode) == object_mode
+    assert out.resolve() == object_path.resolve()
 
 
 # === _resolve_checkout_modes Tests ===
@@ -3000,17 +3128,17 @@ def test_copy_to_cache_refuses_a_source_that_is_not_a_regular_file_at_once(
 def test_symlink_save_of_a_directory_holding_a_fifo_fails_naming_its_kind(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A SYMLINK save copies the whole directory into the cache's tree with
-    ``regular_file.copy_regular_file``: a FIFO in it, which its listing leaves out, fails the
-    copy with a message that names its kind ("Is a FIFO, not a regular file", where
-    ``shutil.copy2``'s says "is a named pipe"), and stays where it is."""
+    """A SYMLINK save of a directory holding a FIFO, which its listing leaves out, fails with
+    ``exceptions.NotAFileError``, whose message names its kind ("Is a FIFO, not a regular file",
+    where ``shutil.copy2``'s says "is a named pipe"), before any tree is published, and the FIFO
+    stays where it is."""
     out = tmp_path / "out"
     out.mkdir()
     (out / "a.txt").write_text("a")
     fifo = out / "pipe"
     helpers.occupy(fifo, "fifo")
 
-    with pytest.raises(shutil.Error) as raised:
+    with pytest.raises(exceptions.NotAFileError) as raised:
         helpers.call_without_waiting(
             lambda: cache.save_to_cache(
                 out, tmp_path / "cache", checkout_mode=cache.CheckoutMode.SYMLINK
@@ -3021,6 +3149,10 @@ def test_symlink_save_of_a_directory_holding_a_fifo_fails_naming_its_kind(
 
     assert f"Is a FIFO, not a regular file: {fifo}" in str(raised.value)
     assert stat.S_ISFIFO(os.lstat(fifo).st_mode), "the FIFO stays"
+    trees = cache.tree_root(tmp_path / "cache")
+    assert not [
+        tree for tree in trees.glob("*/*") if cache.is_valid_hash(tree.parent.name + tree.name)
+    ]
 
 
 @pytest.mark.parametrize("link_errno", [errno.EPERM, errno.ENOTSUP, errno.ENOSYS])
@@ -3106,25 +3238,11 @@ def test_hardlink_checkout_falls_through_a_link_the_filesystem_cannot_make(
     monkeypatch.setattr(os, "link", _refuse_link)
 
     cache._checkout_with_fallback(
-        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY]
+        target, cache_path, [cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY], executable=False
     )
 
     assert target.read_text() == "content"
     assert target.stat().st_ino != cache_path.stat().st_ino
-
-
-def _helper_refuse_links_to(
-    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path, link_errno: int
-) -> None:
-    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path."""
-    real_link = os.link
-
-    def _link(source: str, dest: str, **kwargs: Any) -> None:
-        if pathlib.Path(source) == cache_path:
-            raise OSError(link_errno, os.strerror(link_errno))
-        real_link(source, dest, **kwargs)
-
-    monkeypatch.setattr(os, "link", _link)
 
 
 _FULL_OBJECT_CONTENT = "#!/bin/sh\necho full\n"
@@ -3157,7 +3275,7 @@ def _helper_restore_with_one_link_refused(
     output_hash = cache.save_to_cache(output, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     cache.remove_output(output)
     full_object = cache.get_cache_path(cache_dir, full_hash)
-    _helper_refuse_links_to(monkeypatch, full_object, link_errno)
+    helpers.refuse_links_to(monkeypatch, full_object, link_errno)
 
     assert cache.restore_from_cache(
         output, output_hash, cache_dir, checkout_modes=modes, state_dir=tmp_path / ".pivot"
@@ -3230,7 +3348,7 @@ def test_copy_at_the_hard_link_limit_is_staged_under_the_targets_restore_name(
     output_hash = cache.save_to_cache(target, cache_dir, checkout_mode=cache.CheckoutMode.COPY)
     if operation == "restore":
         target.unlink()
-    _helper_refuse_links_to(
+    helpers.refuse_links_to(
         monkeypatch, cache.get_cache_path(cache_dir, output_hash["hash"]), errno.EMLINK
     )
     copied = list[pathlib.Path]()
@@ -3271,10 +3389,13 @@ def test_commit_keeps_a_written_output_whose_cache_object_is_at_the_hard_link_li
     output = tmp_path / "out.txt"
     output.write_text("")
     output_hash, written = cache.hash_file(output)
-    _helper_refuse_links_to(monkeypatch, cache.get_cache_path(cache_dir, output_hash), errno.EMLINK)
+    helpers.refuse_links_to(monkeypatch, cache.get_cache_path(cache_dir, output_hash), errno.EMLINK)
 
     cache.store_hashed_output(
-        output, FileHash(hash=output_hash), cache_dir, state_dir=tmp_path / ".pivot"
+        output,
+        FileHash(hash=output_hash, isexec=False),
+        cache_dir,
+        state_dir=tmp_path / ".pivot",
     )
 
     kept = os.lstat(output)
@@ -3334,24 +3455,24 @@ def test_symlink_tree_keeps_a_tree_another_writer_published_first(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two outputs with the same directory content, saved in SYMLINK mode at once, both find
-    no cache tree and both copy one. The one that finishes second neither fails on nor
+    no cache tree and both build one. The one that finishes second neither fails on nor
     touches the tree the first published."""
     cache_dir = tmp_path / "cache"
     first, second = _helper_same_tree_twice(tmp_path)
     tree = cache.tree_path(cache_dir, cache.hash_directory(second)["record"]["hash"])
-    real_copytree = shutil.copytree
+    real_rename = pathlib.Path.rename
     published = list[int]()
 
-    def _copytree_while_another_writer_publishes(
-        source: str, dest: str, *args: Any, **kwargs: Any
-    ) -> object:
-        if not published:
+    def _rename_once_another_writer_published(
+        self: pathlib.Path, target: str | os.PathLike[str]
+    ) -> pathlib.Path:
+        if not published and pathlib.Path(target) == tree:
             published.append(-1)
             cache.save_to_cache(first, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
             published[0] = tree.stat().st_ino
-        return real_copytree(source, dest, *args, **kwargs)
+        return real_rename(self, target)
 
-    monkeypatch.setattr(shutil, "copytree", _copytree_while_another_writer_publishes)
+    monkeypatch.setattr(pathlib.Path, "rename", _rename_once_another_writer_published)
 
     cache.save_to_cache(second, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
@@ -3368,49 +3489,60 @@ def test_symlink_tree_appears_only_once_complete(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A restore that finds a tree's cache name symlinks to it at once, so the name exists
-    only once every file is in place with its final mode."""
+    only once every file is in place with its final mode, each file a hard link of its cache
+    object."""
     cache_dir = tmp_path / "cache"
     out, _ = _helper_same_tree_twice(tmp_path)
-    tree = cache.tree_path(cache_dir, cache.hash_directory(out)["record"]["hash"])
-    real_copytree = shutil.copytree
-    tree_named_after_copy = list[bool]()
+    hashed = cache.hash_directory(out)
+    tree = cache.tree_path(cache_dir, hashed["record"]["hash"])
+    objects = {
+        entry["relpath"]: cache.get_cache_path(cache_dir, entry["hash"])
+        for entry in hashed["listing"]["files"]
+    }
+    real_place = cache._place_tree_member
+    placed = list[pathlib.Path]()
+    tree_named_after_build = list[bool]()
 
-    def _copytree_then_look(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        result = real_copytree(source, dest, *args, **kwargs)
-        if pathlib.Path(source) == out:  # not copytree's own call for a subdirectory
-            tree_named_after_copy.append(tree.exists())
-        return result
+    def _place_then_look(target: pathlib.Path, *args: Any, **kwargs: Any) -> None:
+        real_place(target, *args, **kwargs)
+        placed.append(target)
+        if len(placed) == len(objects):  # the last member
+            tree_named_after_build.append(tree.exists())
 
-    monkeypatch.setattr(shutil, "copytree", _copytree_then_look)
+    monkeypatch.setattr(cache, "_place_tree_member", _place_then_look)
 
     cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
-    assert tree_named_after_copy == [False]
+    assert tree_named_after_build == [False]
     assert out.resolve() == tree.resolve()
     assert (tree / "run.sh").stat().st_mode & 0o777 == 0o555
     assert (tree / "sub" / "f.txt").stat().st_mode & 0o777 == 0o444
+    assert os.lstat(tree / "run.sh").st_ino == os.lstat(objects["run.sh"]).st_ino
+    assert os.lstat(tree / "sub" / "f.txt").st_ino == os.lstat(objects["sub/f.txt"]).st_ino
 
 
-def _helper_crash_during_tree_copy(out: pathlib.Path, cache_dir: pathlib.Path) -> None:
-    """Simulate a kill while copying a directory output into the cache as a SYMLINK tree."""
-    real_copytree = shutil.copytree
+def _helper_crash_during_tree_build(out: pathlib.Path, cache_dir: pathlib.Path) -> None:
+    """Simulate a kill once a directory output's SYMLINK tree is built in the cache, before it
+    is renamed into place."""
+    real_rename = pathlib.Path.rename
 
-    def _copy_and_crash(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        real_copytree(source, dest, *args, **kwargs)
-        os._exit(73)
+    def _crash(self: pathlib.Path, target: str | os.PathLike[str]) -> pathlib.Path:
+        if self.name.startswith(cache._CACHE_TEMP_PREFIX):  # the tree, built but not renamed
+            os._exit(73)
+        return real_rename(self, target)
 
-    shutil.copytree = _copy_and_crash
+    pathlib.Path.rename = _crash
     _ = cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
 
 def test_symlink_tree_publish_removes_a_killed_publishers_copy(tmp_path: pathlib.Path) -> None:
-    """A process killed while copying a tree into the cache leaves its copy beside the tree's
-    cache name, never under it; the next publish into that directory removes the copy."""
+    """A process killed while building a tree in the cache leaves its build beside the tree's
+    cache name, never under it; the next publish into that directory removes the build."""
     cache_dir = tmp_path / "cache"
     out, _ = _helper_same_tree_twice(tmp_path)
     tree = cache.tree_path(cache_dir, cache.hash_directory(out)["record"]["hash"])
     process = multiprocessing.get_context("spawn").Process(
-        target=_helper_crash_during_tree_copy, args=(out, cache_dir)
+        target=_helper_crash_during_tree_build, args=(out, cache_dir)
     )
     process.start()
     process.join(timeout=60)
@@ -3418,7 +3550,7 @@ def test_symlink_tree_publish_removes_a_killed_publishers_copy(tmp_path: pathlib
     assert process.exitcode == 73
     assert not tree.exists()
     left = _helper_entries(tree.parent)
-    assert len(left) == 1 and left[0].startswith(cache._CACHE_TEMP_PREFIX), "the killed copy"
+    assert len(left) == 1 and left[0].startswith(cache._CACHE_TEMP_PREFIX), "the killed build"
     # The sweep of one prefix directory runs at most once per _CACHE_SWEEP_INTERVAL.
     os.utime(tree.parent / cache._PREFIX_LOCK, (0, 0))
 
@@ -3434,23 +3566,22 @@ def _helper_publish_tree_unseen(
     hashed: listing.HashedDirectory,
     cache_dir: pathlib.Path,
     unseen_pid: int,
-    copied: Event,
+    built: Event,
     release: Event,
 ) -> None:
     """Publish ``tree`` as a process the caller cannot see: one whose PID, from the caller's PID
-    namespace or host, belongs to no running process. It pauses once its copy is complete,
+    namespace or host, belongs to no running process. It pauses once its build is complete,
     before renaming it into place, until ``release`` is set."""
     os.getpid = lambda: unseen_pid
-    real_copytree = shutil.copytree
+    real_rename = pathlib.Path.rename
 
-    def _copy_then_pause(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        result = real_copytree(source, dest, *args, **kwargs)
-        if pathlib.Path(source) == src:
-            copied.set()
+    def _pause_then_rename(self: pathlib.Path, target: str | os.PathLike[str]) -> pathlib.Path:
+        if pathlib.Path(target) == tree:
+            built.set()
             assert release.wait(60)
-        return result
+        return real_rename(self, target)
 
-    shutil.copytree = _copy_then_pause
+    pathlib.Path.rename = _pause_then_rename
     cache._publish_tree(src, tree, hashed["listing"], cache_dir)
 
 
@@ -3475,14 +3606,13 @@ def test_symlink_tree_publish_keeps_a_live_publishers_copy_it_cannot_see(
     exited.start()
     exited.join(timeout=60)
     with ctx.Manager() as manager:
-        copied, release = manager.Event(), manager.Event()
+        built, release = manager.Event(), manager.Event()
         publisher = ctx.Process(
             target=_helper_publish_tree_unseen,
-            args=(src, prefix / "cdef0123456789", theirs, cache_dir, exited.pid)
-            + (copied, release),
+            args=(src, prefix / "cdef0123456789", theirs, cache_dir, exited.pid) + (built, release),
         )
         publisher.start()
-        assert copied.wait(60)
+        assert built.wait(60)
         cache._publish_tree(ours_src, prefix / "99990123456789", ours["listing"], cache_dir)
         release.set()
         publisher.join(timeout=60)
@@ -3757,20 +3887,22 @@ def test_symlink_restore_goes_file_by_file_past_a_damaged_tree_it_cannot_lock(
 def test_symlink_commit_repairs_a_tree_that_lost_a_file_while_it_was_copied(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tree copy that loses a file before it is renamed into place (a sweep on another host
+    """A tree build that loses a file before it is renamed into place (a sweep on another host
     whose flock is not coherent with this one's) is not marked complete; the commit then checks
-    the tree and repairs it from the file objects before it symlinks the output to it."""
+    the tree and repairs it from the file objects, linking the lost file back to its object,
+    before it symlinks the output to it."""
     out, _ = _helper_same_tree_twice(tmp_path)
     cache_dir = tmp_path / "cache"
-    real_copytree = shutil.copytree
+    real_rename = pathlib.Path.rename
 
-    def _copy_then_lose_a_file(source: str, dest: str, *args: Any, **kwargs: Any) -> object:
-        result = real_copytree(source, dest, *args, **kwargs)
-        if pathlib.Path(source) == out:  # not copytree's own call for a subdirectory
-            (pathlib.Path(dest) / "sub" / "f.txt").unlink()
-        return result
+    def _lose_a_file_then_rename(
+        self: pathlib.Path, target: str | os.PathLike[str]
+    ) -> pathlib.Path:
+        if self.name.startswith(cache._CACHE_TEMP_PREFIX):  # the tree, built but not renamed
+            (self / "sub" / "f.txt").unlink()
+        return real_rename(self, target)
 
-    monkeypatch.setattr(shutil, "copytree", _copy_then_lose_a_file)
+    monkeypatch.setattr(pathlib.Path, "rename", _lose_a_file_then_rename)
 
     output_hash = cache.save_to_cache(out, cache_dir, checkout_mode=cache.CheckoutMode.SYMLINK)
 
@@ -3779,6 +3911,8 @@ def test_symlink_commit_repairs_a_tree_that_lost_a_file_while_it_was_copied(
     assert (tree / "sub" / "f.txt").read_text() == "same"
     assert cache.hash_directory(out, cache_dir=cache_dir)["record"] == output_hash
     assert cache._tree_layout_marker(tree).exists()
+    lost_object = cache.get_cache_path(cache_dir, xxhash.xxh64(b"same").hexdigest())
+    assert os.lstat(tree / "sub" / "f.txt").st_ino == os.lstat(lost_object).st_ino
 
 
 def test_symlink_tree_refuses_forged_listing_bytes_that_share_its_xxh64_name(
@@ -3900,7 +4034,7 @@ def test_hardlink_no_op_check_compares_the_device_too(
     recorded = list[tuple[pathlib.Path, os.stat_result, str]]()
     assert cache.restore_from_cache(
         out,
-        FileHash(hash=file_hash),
+        FileHash(hash=file_hash, isexec=False),
         cache_dir,
         checkout_modes=[cache.CheckoutMode.HARDLINK, cache.CheckoutMode.COPY],
         recorded=recorded,

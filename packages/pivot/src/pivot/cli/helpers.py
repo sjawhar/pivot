@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from pivot.status import WalkResult
     from pivot.storage import listing, track
     from pivot.storage.store import WorkspaceStore
-    from pivot.types import StageExplanation
+    from pivot.types import ArtifactIdentity, StageExplanation
 
 from pivot import display, exceptions, incremental_checks, names, project
 from pivot.cli import decorators as cli_decorators
@@ -36,11 +36,11 @@ class NoPipelineError(exceptions.PivotError):
 
     @override
     def format_user_message(self) -> str:
-        return (
+        return display.compose(
             "No pipeline definition found.\n"
-            "\n"
-            "This command requires a pipeline to be defined in one of:\n"
-            "  - pipeline.py"
+            + "\n"
+            + "This command requires a pipeline to be defined in one of:\n"
+            + "  - pipeline.py"
         )
 
 
@@ -96,6 +96,7 @@ def expand_mapped_stages(
     checks: InstanceChecks | None = None,
     no_commit: bool = False,
     not_current: set[str] | None = None,
+    listing_errors: dict[ArtifactIdentity, OSError] | None = None,
 ) -> tuple[Expansion, dict[str, StageExplanation]]:
     """Expand each mapped stage of the Pipeline in context whose producer is current, as a run
     would (``status.expand_current``, a listing the cache lacks taken from ``fetched``, the
@@ -103,7 +104,10 @@ def expand_mapped_stages(
     ``expansion.plan_instances`` plans over ``checks`` added, the keys read as a ``--no-commit``
     run reads them with ``no_commit``, each stage of the producers' execution order that is not
     current given to ``not_current``), and return the expansion with the explanations it read. A
-    command that lists stages calls it first, so the stages it lists hold the instances."""
+    command that lists stages calls it first, so the stages it lists hold the instances.
+    ``listing_errors``, which only checkout passes, receives, by source, the ``OSError`` of each
+    mapped source whose listing lookup raised one; the expansion goes on past it
+    (``expansion.expand_current``)."""
     from pivot import status as status_mod
 
     return status_mod.expand_current(
@@ -115,6 +119,7 @@ def expand_mapped_stages(
         checks=checks,
         no_commit=no_commit,
         not_current=not_current,
+        listing_errors=listing_errors,
     )
 
 
@@ -279,7 +284,7 @@ def refuse_template_output_targets(targets: list[str]) -> None:
             + f"each instance writes its own ({written})"
         )
     if refusals:
-        raise click.ClickException("\n".join(refusals))
+        raise click.ClickException(display.join("\n", refusals))
 
 
 def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
@@ -304,6 +309,14 @@ def mapped_target_names(targets: list[str], result: Expansion) -> list[str]:
     return named
 
 
+def not_expanded_target_message(name: str, result: Expansion) -> str:
+    """The refusal of a target naming mapped stage ``name``, which ``result`` did not expand,
+    saying what it waits for."""
+    return display.compose(
+        "'{name}' is not yet expanded: {reason}", name=name, reason=result["not_expanded"][name]
+    )
+
+
 def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tuple[str, ...]:
     """``mapped_target_names`` for a command that transfers or restores outputs, which a mapped
     stage not yet expanded has none of.
@@ -315,9 +328,7 @@ def require_expanded_targets(targets: tuple[str, ...], result: Expansion) -> tup
     waiting = dict.fromkeys(name for name in named if name in result["not_expanded"])
     if waiting:
         raise click.ClickException(
-            "; ".join(
-                f"'{name}' is not yet expanded: {result['not_expanded'][name]}" for name in waiting
-            )
+            display.join("; ", (not_expanded_target_message(name, result) for name in waiting))
         )
     return tuple(named)
 
@@ -329,7 +340,7 @@ def not_expanded_note(waiting: Mapping[str, str]) -> str:
     hidden."""
     lines = [f"Mapped stages, not yet expanded ({len(waiting)}):"]
     for name, why in waiting.items():
-        shown = display.redact_url_credentials(display.escape_control(why))
+        shown = display.safe_line(why)
         lines.extend((f"  {name}", f"    {shown}"))
     return "\n".join(lines)
 
@@ -490,11 +501,15 @@ def require_workspace_store() -> WorkspaceStore:
     return store
 
 
-def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
+def own_member_skip(
+    cache_dir: pathlib.Path, *, attribute_listing_errors: bool = False
+) -> track.PvtSkip:
     """The skip that leaves a stage's own ``*.pvt`` member out of what this command discovers
     (``member_skip.own_member_skip``): the loaded pipeline's stages (none without a pipeline)
     decide their outputs, and every other stage's recorded lock or ``--no-commit`` record
-    decides its own. ``cache_dir`` is the cache object root."""
+    decides its own. ``cache_dir`` is the cache object root. ``attribute_listing_errors``
+    (checkout's) raises ``ownership.ListingLookupError`` for an output whose listing lookup
+    fails (``ownership.members_reader``)."""
     from pivot import config
     from pivot.storage import member_skip
 
@@ -504,11 +519,15 @@ def own_member_skip(cache_dir: pathlib.Path) -> track.PvtSkip:
         get_all_stages() if pipeline is not None else {},
         config.locate_state_dir(),
         cache_dir,
+        attribute_listing_errors=attribute_listing_errors,
     )
 
 
 def restorable_tracked_files(
-    cache_dir: pathlib.Path, tracked: Mapping[str, track.PvtData]
+    cache_dir: pathlib.Path,
+    tracked: Mapping[str, track.PvtData],
+    *,
+    listing_errors: dict[pathlib.Path, OSError] | None = None,
 ) -> dict[str, track.PvtData]:
     """The paths of ``tracked`` (the checkout's discovered ``.pvt`` files) the workspace lacks
     whose objects the cache at ``cache_dir`` (the cache object root) holds: a file's object, or
@@ -519,7 +538,9 @@ def restorable_tracked_files(
     This is not the run's rule (``executor.core.find_missing_tracked_files``): the run stops
     before any stage when one tracked path cannot be restored, while checkout restores and
     reports each path itself, so one corrupt or missing listing leaves that path out here and
-    every other path is still restored."""
+    every other path is still restored. ``listing_errors``, which only checkout passes,
+    receives each directory whose listing lookup raised an ``OSError``, left out here too;
+    without it that ``OSError`` propagates."""
     from pivot.storage import cache as cache_mod
     from pivot.storage import track as track_mod
 
@@ -529,6 +550,11 @@ def restorable_tracked_files(
         try:
             members = track_mod.tracked_members(pathlib.Path(path), data, cache_dir)
         except (exceptions.ListingMissingError, exceptions.CorruptListingError):
+            return False
+        except OSError as error:
+            if listing_errors is None:
+                raise
+            listing_errors[pathlib.Path(path)] = error
             return False
         return all(
             cache_mod.resolve_cache_object_path(cache_dir, entry["hash"]) is not None
@@ -786,6 +812,7 @@ def print_transfer_errors(errors: list[str], max_shown: int = 5) -> None:
     if not errors:
         return
     for err in errors[:max_shown]:
-        click.echo(f"  Error: {display.safe_message(err)}", err=True)
+        shown = display.safe_line(err)
+        click.echo(f"  Error: {shown}", err=True)
     if len(errors) > max_shown:
         click.echo(f"  ... and {len(errors) - max_shown} more errors", err=True)

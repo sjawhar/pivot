@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pivot import config, exceptions, project, registry, types
+from pivot import config, display, exceptions, project, registry, types
 from pivot.storage import lock
 from pivot.storage import store as store_mod
 
@@ -87,19 +87,24 @@ def incremental_refusal(
     if not allow_uncached_incremental:
         uncached = check_uncached_incremental_outputs(stage_order, stages)
         if uncached:
-            files_list = "\n".join(f"  - {stage}: {path}" for stage, path in uncached)
+            files_list = display.join("\n", [f"  - {stage}: {path}" for stage, path in uncached])
             return exceptions.UncachedIncrementalOutputError(
-                "The following incremental output files exist but are not in cache:\n"
-                + f"{files_list}\n\n"
-                + "Running the pipeline will DELETE these files and they cannot be restored.\n"
-                + "To proceed anyway, use --allow-uncached-incremental or back up these "
-                + "files first."
+                display.compose(
+                    "The following incremental output files exist but are not in cache:\n"
+                    + "{files}\n\n"
+                    + "Running the pipeline will DELETE these files and they cannot be restored.\n"
+                    + "To proceed anyway, use --allow-uncached-incremental or back up these "
+                    + "files first.",
+                    files=files_list,
+                )
             )
     if not force:
         restarted = check_restarted_incremental_outputs(stage_order, stages)
         if restarted:
             return exceptions.RestartedIncrementalOutputError(
-                "Pivot will not run these stages:\n"
-                + "\n".join(f"  - {reason}" for reason in restarted)
+                display.compose(
+                    "Pivot will not run these stages:\n{reasons}",
+                    reasons=display.join("\n", [f"  - {reason}" for reason in restarted]),
+                )
             )
     return None

@@ -7,7 +7,6 @@ the way a user does, so it covers discovery, config and the real command wiring.
 from __future__ import annotations
 
 import contextlib
-import errno
 import json
 import os
 import pathlib
@@ -31,6 +30,7 @@ import xxhash
 import yaml
 
 from pivot import loaders, types
+from pivot.engine import agent_rpc
 from pivot.remote import keys
 from pivot.storage import cache, listing, naming, state
 from tests import helpers
@@ -507,29 +507,35 @@ def test_checkout_restores_a_stage_output_in_data_symlinked_outside_the_project(
     assert output.read_text() == "VALUE"
 
 
+# CI: runs pivot repro, whose exit stops its worker processes
 def test_runtime_files_pivot_creates_are_git_ignored(tmp_path: pathlib.Path) -> None:
-    """Config lock, artifact locks and the agent socket must not show up as untracked files."""
+    """Config lock, artifact locks, the agent socket and its lock must not show up as untracked
+    files."""
     home = tmp_path / "home"
     root = _project(tmp_path, home, {"pipeline.py": _CLONE_PIPELINE, "data/raw/t.csv": "a\n1\n2\n"})
     helpers.ok(
         helpers.run_pivot(root, home, "config", "set", "remotes.origin", "s3://unused-bucket/cache")
     )
     helpers.ok(helpers.run_pivot(root, home, "repro"))
-    (root / ".pivot" / "agent.sock").touch()
+    socket_path = root / ".pivot" / "agent.sock"
 
-    created = sorted(
-        str(p.relative_to(root)) for p in (root / ".pivot").iterdir() if p.name != ".gitignore"
-    )
+    # A server's hold of its socket: the claim makes and locks .pivot/locks/agent.sock.lock
+    with agent_rpc.claim_socket(socket_path):
+        socket_path.touch()
+        created = sorted(
+            str(p.relative_to(root)) for p in (root / ".pivot").iterdir() if p.name != ".gitignore"
+        )
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all", ".pivot"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
     assert ".pivot/config.yaml.lock" in created, created
     assert ".pivot/locks" in created, created
-
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all", ".pivot"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    assert (root / ".pivot" / "locks" / "agent.sock.lock").is_file(), "the claim made no lock file"
     untracked = sorted(line[3:] for line in status.stdout.splitlines())
     # Only committed state (config, ignore file, per-stage lock files) may be untracked.
     runtime = [
@@ -2744,23 +2750,6 @@ with Pipeline("lim") as pipeline:
     right()
 """
 
-# Above ext4's limit of 65,000 hard links per file.
-_LINK_LIMIT_PROBE = 70_000
-
-
-def _helper_fill_hard_links(target: pathlib.Path, scratch: pathlib.Path) -> None:
-    """Hard-link ``target`` from ``scratch`` until the filesystem refuses another link with
-    EMLINK; skip the test on a filesystem that allows more than _LINK_LIMIT_PROBE links."""
-    scratch.mkdir()
-    for i in range(_LINK_LIMIT_PROBE):
-        try:
-            os.link(target, scratch / str(i))
-        except OSError as e:
-            if e.errno != errno.EMLINK:
-                raise
-            return
-    pytest.skip(f"{target}'s filesystem allows more than {_LINK_LIMIT_PROBE} hard links")
-
 
 def test_outputs_whose_cache_object_is_at_the_hard_link_limit_are_copied(
     tmp_path: pathlib.Path,
@@ -2779,7 +2768,7 @@ def test_outputs_whose_cache_object_is_at_the_hard_link_limit_are_copied(
     assert {o.stat().st_ino for o in outputs} == {empty_object.stat().st_ino}
     for output in outputs:
         output.unlink()
-    _helper_fill_hard_links(empty_object, tmp_path / "links")
+    helpers.fill_hard_links(empty_object, tmp_path / "links")
 
     restored = helpers.ok(helpers.run_pivot(root, home, "checkout"))
     assert "Restored 2 file(s)" in restored, restored

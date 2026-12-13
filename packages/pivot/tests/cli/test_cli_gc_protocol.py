@@ -523,7 +523,9 @@ def _name_in_lock(stages_dir: pathlib.Path, stage: str, key: str) -> None:
             code_manifest={"self:test": "abc123"},
             params={},
             dep_hashes={},
-            output_hashes={types.ArtifactIdentity(stage, None): types.FileHash(hash=key)},
+            output_hashes={
+                types.ArtifactIdentity(stage, None): types.FileHash(hash=key, isexec=False)
+            },
         )
     )
 
@@ -706,7 +708,7 @@ def test_pivot_gc_keeps_an_object_a_run_cache_row_written_before_its_lock_names(
                         run_id="20991231T000000-9",
                         output_hashes=[
                             run_history.output_hash_to_entry(
-                                "data/late.txt", types.FileHash(hash=victim)
+                                "data/late.txt", types.FileHash(hash=victim, isexec=False)
                             )
                         ],
                     ),
@@ -1932,7 +1934,7 @@ def test_pivot_gc_refuses_a_directory_whose_listing_is_gone(tmp_path: pathlib.Pa
 
     out = refused.stdout + refused.stderr
     assert refused.returncode != 0, out
-    assert record["hash"] in out and "no listing of it" in out, out
+    assert record["hash"] in out and "no readable listing of it" in out, out
     flat = " ".join(out.split())
     assert "until its listing is back" in flat and "register entry" not in flat, out
     for path in member_objects:

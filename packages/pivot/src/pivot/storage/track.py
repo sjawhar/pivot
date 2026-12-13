@@ -54,6 +54,9 @@ class PvtData(TypedDict):
     hash: str  # Content hash; a directory's is its listing's
     size: int  # Total size (file or sum of directory)
     nfiles: NotRequired[int]  # For directories only
+    # A file's owner execute bit; absent in a .pvt written before Pivot recorded it, which
+    # reads as not executable (``pvt_to_hash_info``). A directory's listing holds its files' bits.
+    isexec: NotRequired[bool]
     source: NotRequired[ImportSource]  # Import source metadata
 
 
@@ -62,7 +65,7 @@ type PvtSkip = Callable[[pathlib.Path, PvtData | None], bool]
 
 
 _REQUIRED_KEYS = frozenset({"path", "hash", "size"})
-_VALID_KEYS = frozenset({"path", "hash", "size", "nfiles", "source"})
+_VALID_KEYS = frozenset({"path", "hash", "size", "nfiles", "isexec", "source"})
 # Keys an older pivot wrote for a directory, with its files listed in the .pvt itself.
 _OLD_FORMAT_KEYS = frozenset({"num_files", "manifest", "empty_dirs"})
 _REQUIRED_SOURCE_KEYS = frozenset({"repo", "rev", "rev_lock", "stage", "path", "remote"})
@@ -85,6 +88,8 @@ def is_pvt_data(data: object) -> TypeGuard[PvtData]:
     if not isinstance(str_data["path"], str) or not isinstance(str_data["hash"], str):
         return False
     if not all(_is_count(str_data[key]) for key in ("size", "nfiles") if key in str_data):
+        return False
+    if "isexec" in str_data and not isinstance(str_data["isexec"], bool):
         return False
     if "source" in str_data:
         source = str_data["source"]
@@ -645,11 +650,18 @@ def refuse_unreadable_pvt_files(
     unreadable: list[tuple[pathlib.Path, str]],
     tracked: Mapping[str, PvtData],
     cache_dir: pathlib.Path,
+    *,
+    listing_errors: dict[pathlib.Path, OSError] | None = None,
 ) -> None:
     """Refuse damaged current-format sidecars, not foreign formats or directory payloads.
 
     Checkout calls this after ownership preflight; ordinary discovery remains permissive so
     ownership checks and recovery can classify unreadable files before replacing anything.
+
+    ``listing_errors``, which only checkout passes, holds the tracked directories whose listing
+    lookup failed with an ``OSError``. A damaged sidecar whose membership in such a directory
+    would decide it is added there with that error, neither refused nor accepted, and a lookup
+    that fails here is added for the directory too. Without it, that ``OSError`` propagates.
     """
     member_names = dict[str, set[str]]()
     for path, reason in unreadable:
@@ -674,8 +686,17 @@ def refuse_unreadable_pvt_files(
             directory = pathlib.Path(data_path)
             if "nfiles" not in data or not path.is_relative_to(directory):
                 continue
+            if listing_errors is not None and directory in listing_errors:
+                listing_errors[path] = listing_errors[directory]
+                break
             if data_path not in member_names:
-                members = tracked_members(directory, data, cache_dir)
+                try:
+                    members = tracked_members(directory, data, cache_dir)
+                except OSError as error:
+                    if listing_errors is None:
+                        raise
+                    listing_errors[directory] = listing_errors[path] = error
+                    break
                 member_names[data_path] = {entry["relpath"] for entry in members["files"]}
             if path.relative_to(directory).as_posix() in member_names[data_path]:
                 break
@@ -974,11 +995,14 @@ def discover_import_pvt_files(
 
 
 def pvt_to_hash_info(pvt_data: PvtData) -> HashInfo:
-    """Convert PvtData to HashInfo format for cache operations."""
+    """Convert PvtData to HashInfo format for cache operations. A file .pvt written before Pivot
+    recorded the executable bit reads as not executable."""
     from pivot.types import DirHash, FileHash
 
     if "nfiles" not in pvt_data:
-        return FileHash(hash=pvt_data["hash"])
+        return FileHash(
+            hash=pvt_data["hash"], isexec=pvt_data["isexec"] if "isexec" in pvt_data else False
+        )
     return DirHash(hash=pvt_data["hash"], size=pvt_data["size"], nfiles=pvt_data["nfiles"])
 
 

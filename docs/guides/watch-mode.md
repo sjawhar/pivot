@@ -10,6 +10,8 @@ pivot repro --watch
 
 Pivot first runs the pipeline once with normal [skip detection](../concepts/caching.md), so stale stages run and cached ones are skipped (`--force` re-runs every stage on this first run). It then watches for changes. When you save a file, it re-runs only the stages affected by that change — the stage whose [dependency](../concepts/dependencies.md) changed, plus all downstream stages.
 
+Ctrl-C or SIGTERM (a service manager's stop, sent once or several times, to the process or its whole process group) stops `pivot repro --watch`: running stages are interrupted and their cleanup runs (see [Stopping mid-stage](../architecture/execution.md#stopping-mid-stage)), the workers stop, and it prints `Watch mode stopped.` (unless `--json` or `--quiet` is given) and exits 0. During startup discovery, before the watch loop or engine starts and before workers exist, SIGTERM keeps its default action and ends Pivot immediately. Run in-process through `pivot.cli.main()`, watch adds no stop-signal handling, so the caller decides what SIGTERM does. On the main thread, Python's `asyncio` runner temporarily handles default SIGINT and restores it afterward.
+
 ### With the Interactive TUI
 
 ```bash
@@ -127,13 +129,14 @@ pivot repro --watch --serve
 This creates `<state dir>/agent.sock` — a JSON-RPC 2.0 endpoint that the TUI or external tools
 can connect to for status queries and triggering runs. `core.state_dir` defaults to `.pivot`.
 Ctrl-C or SIGTERM (a service manager's stop, sent once or several times, to the server or its
-whole process group) shuts the `pivot` command's server down, removes the socket and exits 0.
-Run in-process through `pivot.cli.main()`, serve leaves the caller's signal handlers alone, so
-the caller decides what SIGTERM does.
+whole process group) shuts the `pivot` command's server down as it stops
+[watch mode](#start-watching), removes the socket and exits 0. Run in-process through
+`pivot.cli.main()`, serve leaves the caller's signal handlers alone, so the caller decides what
+SIGTERM does.
 
 A client can stay silent for any length of time; the server closes a connection only in the cases of the [connection rule](../architecture/agent-server.md#protocol).
 
-One server serves the socket of a project. While a server answers on the socket, a second `pivot repro --watch --serve` in the same project exits 1 before it starts a worker, and its message names the socket. A `pivot repro --tui`, `pivot run --tui` or `pivot repro --watch --tui` in that project does the same. The first server keeps its socket and its clients. When no server listens on the socket, for example after a SIGKILL, the new server removes the old socket file and starts.
+One server serves the socket of a project. A server holds an exclusive `flock` on `<state dir>/locks/agent.sock.lock` from its check of the socket until its listener closes, its start fails, or its process dies, SIGKILL included. While another server holds that lock or answers on the socket, a second `pivot repro --watch --serve` in the same project exits 1 before it starts a worker, and its message names the socket. A `pivot repro --tui`, `pivot run --tui` or `pivot repro --watch --tui` in that project does the same. Each leaves the socket path as it stands, also when someone removed the first server's socket. The first server keeps its socket and its clients. When no server holds the lock and none listens on the socket, for example after a SIGKILL, the new server removes the old socket file and starts. A new server that cannot make or take the lock, for example when it cannot make `locks/` in the state directory or when the filesystem's `flock` fails, exits 1 with `Cannot lock …` before it probes or removes anything at the socket path; [Agent Server](../architecture/agent-server.md#protocol) lists the causes.
 
 What a client can rely on:
 
@@ -154,6 +157,13 @@ pivot repro --watch --keep-going
 ```
 
 If a stage reads an input file that does not exist yet, for example because you saved `pipeline.py` with a new stage before creating its file, watch mode logs `Pipeline invalid - waiting for fix` with the missing path, runs nothing and keeps watching. Creating the file runs the stages that were waiting for it, also when the file arrives inside a new directory (`mkdir -p`, `mv`, `cp -r` or `tar -x`). With `--all --keep-going`, a stage whose input is missing is instead skipped with a `Skipping:` warning, and the other stages run. Watch mode waits as above only when no stage is left to run. A missing tracked file (one with a `.pvt` sidecar) is different, also with `--all --keep-going`: it stops the run before any stage runs and ends watch mode with the error `The following tracked files are missing`.
+
+If a reload's config read refuses a file, watch mode reports the file and refusal, logs `Pipeline invalid - waiting for fix`, keeps the last good config, runs nothing and keeps watching until an edit fixes the file.
+
+Optional config files keep their normal defaults when opening them reports a missing file or
+a missing or non-directory parent. Other open failures, including permission denial, I/O errors
+and a symbolic-link loop, reject the reload instead of indicating absence. A read failure after
+a successful open also rejects the reload.
 
 ## Tips
 

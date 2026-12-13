@@ -15,6 +15,7 @@ from pivot import cli, exceptions, executor, project
 from pivot.executor import core as executor_core
 from pivot.storage import cache, ownership, track
 from tests import helpers
+from tests.execution import test_tracked_restore as tracked_restore_tests
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -116,6 +117,40 @@ def test_run_succeeds_with_hash_mismatch(
 
     assert results["test/process"]["status"] == "ran"
     assert _output("process").read_text() == "done"
+
+
+@pytest.mark.parametrize(
+    ("tracked_mode", "changed_mode"),
+    [
+        pytest.param(0o644, 0o755, id="made-executable"),
+        pytest.param(0o755, 0o644, id="made-non-executable"),
+    ],
+)
+def test_run_warns_on_a_tracked_file_whose_bit_changed(
+    test_pipeline: Pipeline,
+    pipeline_dir: pathlib.Path,
+    runner: click.testing.CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    tracked_mode: int,
+    changed_mode: int,
+) -> None:
+    """A tracked input with the bytes `pivot track` recorded but another owner execute bit gets
+    the warning a content change gets from the check before a run, and the stage still runs."""
+    data_file = pipeline_dir / "data.csv"
+    data_file.write_text("content")
+    data_file.chmod(tracked_mode)
+    assert runner.invoke(cli.cli, ["track", "data.csv"]).exit_code == 0
+    data_file.chmod(changed_mode)
+    _register_data_stage(_process_simple)
+
+    with tracked_restore_tests._caught_warnings(caplog) as warnings:
+        results = executor.run(pipeline=test_pipeline)
+
+    assert warnings == [
+        f"Tracked file '{data_file}' has changed since tracking. "
+        + "Run 'pivot track --force data.csv' to update."
+    ]
+    assert results["test/process"]["status"] == "ran"
 
 
 def test_tracked_file_change_triggers_downstream_rerun(
@@ -294,7 +329,7 @@ def test_checkout_missing_keeps_a_tracked_file_that_lands_during_directory_resto
         cache_path: pathlib.Path,
         checkout_modes: list[cache.CheckoutMode],
         *,
-        executable: bool | None = None,
+        executable: bool,
         staging_path: pathlib.Path | None = None,
         keep_existing_copy: bool = False,
         display_path: pathlib.Path | None = None,

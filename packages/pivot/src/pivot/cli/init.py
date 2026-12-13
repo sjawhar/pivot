@@ -5,7 +5,7 @@ import pathlib
 
 import click
 
-from pivot import config, exceptions, ignore
+from pivot import config, display, exceptions, ignore
 from pivot import state_dir as state_dir_mod
 from pivot.cli import decorators as cli_decorators
 from pivot.cli import helpers as cli_helpers
@@ -80,7 +80,8 @@ def init(ctx: click.Context, force: bool) -> None:
             state_dir_mod.create_gitignore_if_absent(state_gitignore)
             created_gitignores.append(state_gitignore)
         elif force and not quiet:
-            click.echo(f"Leaving {state_gitignore}; Pivot does not own it.")
+            shown = display.escape_control(str(state_gitignore))
+            click.echo(f"Leaving {shown}; Pivot does not own it.")
     else:
         # Warn if overwriting existing .gitignore with custom content
         if force and marker_gitignore.exists():
@@ -109,9 +110,9 @@ def init(ctx: click.Context, force: bool) -> None:
         click.echo()
         click.echo("Created:")
         click.echo("  .pivot/")
-        click.echo(f"  {_display_path(stages_dir, cwd)}/")
+        click.echo(f"  {display.escape_control(str(_display_path(stages_dir, cwd)))}/")
         for gitignore_path in created_gitignores:
-            click.echo(f"  {_display_path(gitignore_path, cwd)}")
+            click.echo(f"  {display.escape_control(str(_display_path(gitignore_path, cwd)))}")
         if created_pivotignore:
             click.echo("  .pivotignore")
         if created_gitattributes:

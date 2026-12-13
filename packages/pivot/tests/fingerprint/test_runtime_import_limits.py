@@ -2,10 +2,12 @@
 
 """Stated limits of the worker's stage-import check, driven through the installed ``pivot`` CLI.
 
-A stage whose static manifest is unchanged may reuse a result an earlier Pivot cached. A stage
-whose static walk gains entries (a user class method or a user module) reruns once after an
-upgrade; after that its current manifest reuses normally. `runpy` loads that never register a
-module are not seen. The docs list each case with its remedy.
+A stage whose static manifest is unchanged may reuse a lock that holds no mark: one this version
+wrote before the check marked the stage, or an earlier Pivot's that records only directories (an
+earlier Pivot recorded no executable bit for a single file, so its lock of a stage that records
+one reruns that stage once). A stage whose static walk gains entries (a user class method or a
+user module) reruns once after an upgrade; after that its current manifest reuses normally.
+`runpy` loads that never register a module are not seen. The docs list each case with its remedy.
 """
 
 import pathlib
@@ -62,8 +64,9 @@ with Pipeline("t") as pipeline:
 """
 
 # The lock `pivot repro` at main 19fd78cb (release 0.5.2) wrote for `_RUNTIME_IMPORT` with
-# `_LINES_0_5_2` as its input. This version's own lock for the same project is these bytes plus
-# one `uncovered-import:` line.
+# `_LINES_0_5_2` as its input. This version's own lock for the same project records the same
+# `deps` and `outs`, each also with its file's executable bit (`isexec`), which 0.5.2 did not
+# record.
 _LINES_0_5_2 = "Local Set Default Proof Using\nSet Default Proof Using\nLemma a\n"
 _LOCK_0_5_2 = """\
 schema_version: 2
@@ -93,12 +96,13 @@ outs:
 def test_result_cached_by_0_5_2_reruns_once_and_its_run_marks_the_stage(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A 0.5.2 lock is read as it is, with one warning naming it. Each output's tag joined the
-    manifest after 0.5.6 (`out:<key>:tag`), so it no longer matches: the first `pivot repro`
-    after the upgrade reruns the stage once as Code changed, and the stage-import check sees that
-    run and marks the lock. A marked result is never reused, so the next `pivot repro` reruns it
-    with the uncovered-import reason, and an edit to the module it imports is picked up. Both
-    docs state the upgrade rerun."""
+    """A 0.5.2 lock is read as it is, with one warning naming it. This version's own lock records
+    the same input and output, each also with its file's executable bit, which 0.5.2 did not
+    record. Each output's tag joined the manifest after 0.5.6 (`out:<key>:tag`), so the 0.5.2
+    lock no longer matches: the first `pivot repro` after the upgrade reruns the stage once as
+    Code changed, and the stage-import check sees that run and marks the lock. A marked result
+    is never reused, so the next `pivot repro` reruns it with the uncovered-import reason, and an
+    edit to the module it imports is picked up. Both docs state the upgrade rerun."""
     project, home = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT}, lines=_LINES_0_5_2)
     flagged = helpers.run_pivot(project, home, "repro")
     assert flagged.returncode == 0, flagged.stdout + flagged.stderr
@@ -106,6 +110,12 @@ def test_result_cached_by_0_5_2_reruns_once_and_its_run_marks_the_stage(
     lock = project / ".pivot" / "stages" / "t" / "count.lock"
     head_lock = yaml.safe_load(lock.read_text())
     fixture = yaml.safe_load(_LOCK_0_5_2)
+    entries = [*head_lock["deps"], *head_lock["outs"]]
+    assert [entry.get("isexec") for entry in entries] == [False, False], (
+        f"this version records the input's and the output's executable bit: {entries}"
+    )
+    for entry in entries:
+        del entry["isexec"]
     assert head_lock["deps"] == fixture["deps"], "input bytes differ from the 0.5.2 fixture"
     assert head_lock["outs"] == fixture["outs"], "output bytes differ from the 0.5.2 fixture"
     lock.write_text(_LOCK_0_5_2)
@@ -142,12 +152,14 @@ def test_result_cached_by_0_5_2_reruns_once_and_its_run_marks_the_stage(
 def test_result_cached_with_the_same_static_fingerprint_is_reused_until_a_forced_run_marks_it(
     tmp_path: pathlib.Path,
 ) -> None:
-    """An earlier Pivot's lock whose static fingerprint matches this version's (this version's own
-    lock without its `uncovered-import:` key) is served from that lock without running, so the
-    stage-import check has nothing to see, and plain `pivot repro` keeps reusing it.
-    `pivot repro --force <stage>` runs a dynamically importing stage once under this version: the
-    check marks it, and the next edit to the module it imports reruns it. Both docs list the
-    boundary."""
+    """This version's own lock without its `uncovered-import:` key, a lock that holds no mark and
+    whose static fingerprint matches this version's, is served from that lock without running,
+    so the stage-import check has nothing to see, and plain `pivot repro` keeps reusing it. It
+    models a result cached before the check marked the stage. An earlier Pivot's lock of this
+    stage does not: it records the stage's input and output files with no executable bit, so
+    this version runs the stage once. `pivot repro --force <stage>` runs a dynamically importing
+    stage once under this version: the check marks it, and the next edit to the module it imports
+    reruns it. Both docs list the boundary."""
     project, home = _project(tmp_path, {**_LIB, "pipeline.py": _RUNTIME_IMPORT}, lines=_LINES_0_5_2)
     first = helpers.run_pivot(project, home, "repro")
     assert first.returncode == 0, first.stdout + first.stderr

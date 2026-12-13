@@ -4,6 +4,7 @@ import asyncio
 
 import click
 
+from pivot import display
 from pivot.cli import decorators as cli_decorators
 
 
@@ -28,6 +29,6 @@ def import_cmd(
         )
     )
     if result["downloaded"]:
-        click.echo(f"Imported {result['data_path']}")
+        click.echo(f"Imported {display.escape_control(result['data_path'])}")
     else:
-        click.echo(f"Created {result['pvt_path']} (metadata only)")
+        click.echo(f"Created {display.escape_control(result['pvt_path'])} (metadata only)")

@@ -27,11 +27,11 @@ import logging
 import os
 import pathlib
 import stat
-from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, final
 
 import lmdb
 
-from pivot import config, exceptions, project, types
+from pivot import config, display, exceptions, project, types
 from pivot import state_dir as state_dir_mod
 from pivot.config import io as config_io
 from pivot.storage import cache, listing, lock, naming, path_forms, state, track
@@ -679,7 +679,9 @@ def ownership_error(
     project_root: pathlib.Path, overlaps: Sequence[OutputOverlap]
 ) -> exceptions.OutputOwnershipError:
     """The refusal naming each overlap; its first and last lines fit the kinds of path replaced."""
-    details = "\n".join(f"  - {_describe(overlap, project_root)}" for overlap in overlaps)
+    details = display.join(
+        "\n", [f"  - {_describe(overlap, project_root)}" for overlap in overlaps]
+    )
     kinds = {overlap["replacement"]["kind"] for overlap in overlaps}
     if kinds == {ReplacementKind.DESTINATION}:
         header = "Refusing to replace a path that holds user-owned files:"
@@ -699,7 +701,11 @@ def ownership_error(
             "Move each tracked path and its sidecar outside every stage output and every "
             + "restored path (for example under data/raw/), then rerun."
         )
-    return exceptions.OutputOwnershipError(f"{header}\n{details}\n{remedy}")
+    return exceptions.OutputOwnershipError(
+        display.compose(
+            "{header}\n{details}\n{remedy}", header=header, details=details, remedy=remedy
+        )
+    )
 
 
 def _restored_listing(target: ForcedRestore) -> listing.DirListing | None:
@@ -877,9 +883,12 @@ def control_path_refusal(
     if not refused:
         return None
     return exceptions.OutputOwnershipError(
-        "Refusing to restore Git or Pivot control paths, even with --force:\n"
-        + "\n".join(refused)
-        + "\nChoose a data path outside metadata; correct its .pvt sidecar or stage output declaration."
+        display.compose(
+            "Refusing to restore Git or Pivot control paths, even with --force:\n{refused}\n"
+            + "Choose a data path outside metadata; correct its .pvt sidecar or stage output "
+            + "declaration.",
+            refused=display.join("\n", refused),
+        )
     )
 
 
@@ -1125,19 +1134,57 @@ class LockedOutput(NamedTuple):
     """A reader of the directory's listing (committed beside the lock, else the cache's copy)."""
 
 
+@final
+class ListingLookupError(OSError):
+    """The ``OSError`` of looking up the listing that decides an output's ``*.pvt`` members,
+    raised only where checkout asks for it (``members_reader``'s ``attribute_listing_errors``),
+    so checkout can fail that output and the members it cannot decide. Its text is the error's.
+    """
+
+    def __init__(self, output_path: pathlib.Path, error: OSError) -> None:
+        super().__init__(*error.args)
+        self.filename = error.filename
+        self.filename2 = error.filename2
+        self.output_path = output_path
+        self.error = error
+
+
 def members_reader(
     project_root: pathlib.Path,
     locked: Callable[[pathlib.Path], LockedOutput],
     cache_dir: pathlib.Path,
+    *,
+    attribute_listing_errors: bool = False,
 ) -> Callable[[pathlib.Path], StageMembers]:
     """A reader of an output's own ``*.pvt`` members: ``stage_members`` of the claims that
     ``locked`` gives for the output (the hash its stage's lock records and that directory's
     listing) and the stage's ``nocommit:`` record, with ``cache_dir`` the cache object root.
-    Each output's claims are read once, when asked."""
+    Each output's claims are read once, when asked.
+
+    With ``attribute_listing_errors`` (checkout's), an ``OSError`` from looking up that listing
+    raises ``ListingLookupError`` naming the output, rather than leaving every ``*.pvt`` in it
+    to be decided without the listing. Every other caller reads as before."""
 
     @functools.cache
     def members_of(output_path: pathlib.Path) -> StageMembers:
         output = locked(output_path)
+        if (
+            attribute_listing_errors
+            and output.output_hash is not None
+            and types.is_dir_hash(output.output_hash)
+        ):
+            try:
+                members = (
+                    output.read_listing()
+                    if output.read_listing is not None
+                    else _cached_listing(output.output_hash, cache_dir)
+                )
+            except exceptions.PivotError:
+                members = None
+            except OSError as error:
+                raise ListingLookupError(output_path, error) from error
+            if members is not None:
+                output = output._replace(read_listing=lambda: members)
         claims = read_stage_claims(
             project_root,
             output.stage_name,

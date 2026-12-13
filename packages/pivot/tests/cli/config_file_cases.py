@@ -1,5 +1,27 @@
 """Shared config fixtures and related variants used by config command tests."""
 
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING
+
+from tests import helpers
+
+if TYPE_CHECKING:
+    import pathlib
+    import subprocess
+
+
+def timed_read(
+    root: pathlib.Path, home: pathlib.Path, command: tuple[str, ...]
+) -> subprocess.CompletedProcess[str]:
+    """A CLI read with a hard deadline as well as the spec's ten-second pass limit."""
+    start = time.monotonic()
+    proc = helpers.run_pivot(root, home, *command, timeout=30)
+    took = time.monotonic() - start
+    assert took < 10, f"{command} took {took:.1f} s"
+    return proc
+
 
 def config_readers(scope: str, key: str = "core.state_dir") -> dict[str, tuple[str, ...]]:
     """Each command that reads the config file of ``scope``, by name: the scoped listing and
@@ -49,6 +71,24 @@ def mappings_doubled(levels: int) -> str:
         f"  m{level}: &m{level} {{x: *m{level - 1}, y: *m{level - 1}}}\n"
         for level in range(1, levels)
     )
+
+
+def chain_in_pairs(prefix: str, first: str, held: str, levels: int) -> str:
+    """``levels`` values, each the value of a pair of `p: !!pairs` (line 1): `<prefix>0` holds
+    ``first`` on line 2, and `<prefix><n>` on line `n + 2` holds ``held`` with each `<previous>`
+    an alias of the value before it. The scoped read keeps a pair's value as the file read it, so
+    only an alias outside `p` makes that read walk the chain."""
+    return f"p: !!pairs\n  - {prefix}0: &{prefix}0 {first}\n" + "".join(
+        f"  - {prefix}{level}: &{prefix}{level} "
+        + held.replace("<previous>", f"*{prefix}{level - 1}")
+        + "\n"
+        for level in range(1, levels)
+    )
+
+
+SINGLE_LISTS_IN_PAIRS = (
+    chain_in_pairs("a", "[1]", "[<previous>]", 1000) + "cache:\n  dir: *a999\n"
+).encode()
 
 
 TIMESTAMPS = b"remotes:\n  a: 2026-01-01T00:00:00Z\nfoo: 2026-01-01T00:00:00Z\n"
@@ -153,3 +193,17 @@ DOUBLING_CHAIN_AT_A_RESOURCE = f"resources: {{a: {_DOUBLING_CHAIN}}}\n".encode()
 DOUBLING_CHAIN_AT_A_CHECKOUT_MODE_ITEM = f"cache: {{checkout_mode: [{_DOUBLING_CHAIN}]}}\n".encode()
 DOUBLING_CHAIN_OF_20_LEVELS_AT_CACHE_DIR = f"cache: {{dir: {_doubling_chain(20)}}}\n".encode()
 DOUBLING_CHAIN_OF_20_LEVELS_IN_PAIRS = f"foo: !!pairs [{{a: {_doubling_chain(20)}}}]\n".encode()
+
+# Anchor names, by case: each name, the text the undefined-alias error and the duplicate-anchor
+# warning show for it (by the config key rule, a control character escaped once, quoted as
+# Python quotes text), and the texts no output may hold. U+202E shows `'a\u202eb'`, neither raw
+# nor with its backslash escaped again; the literal text `\u202e` shows its backslash escaped,
+# `'a\\u202eb'`, never U+202E's text; a plain name and a quote show as Python quotes them; and a
+# URL shows up to `://`, its password, host and path hidden.
+ANCHOR_NAMES_SHOWN = (
+    ("control-character", "a\u202eb", "'a\\u202eb'", ("\u202e", "'a\\\\u202eb'")),
+    ("literal-backslash-text", "a\\u202eb", "'a\\\\u202eb'", ("\u202e", "'a\\u202eb'")),
+    ("plain", "plain", "'plain'", ()),
+    ("quote", "a'b", '"a\'b"', ()),
+    ("url", "s3://u:wJalr/K7MDENG@bucket/x", "'s3://***'", ("wJalr", "K7MDENG", "bucket/x")),
+)

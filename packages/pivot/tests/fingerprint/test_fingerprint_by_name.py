@@ -33,6 +33,7 @@ from pivot import (  # noqa: F401
     exceptions,
     fingerprint,
     fingerprint_by_name,
+    loaded_source,
     parameters,
 )
 
@@ -45,6 +46,7 @@ from pivot import (  # noqa: F401
 def module_dir(tmp_path: pathlib.Path):
     """Create temp directory for test modules and add to sys.path."""
     sys.path.insert(0, str(tmp_path))
+    discovery.install_user_code_loader(str(tmp_path))
     yield tmp_path
     sys.path.remove(str(tmp_path))
     to_remove = [
@@ -2548,10 +2550,7 @@ _SPY_STAGES = {
 def test_no_source_or_hint_read_of_the_walk_reaches_a_marked_function(
     module_dir: pathlib.Path, monkeypatch: pytest.MonkeyPatch, shape: str, stage: str
 ) -> None:
-    """`inspect.getsource` and `typing.get_type_hints` follow `__wrapped__` with no stop. Each
-    object the walk gives them stops above the mark: a user decorator's own code, or no read.
-    No call reaches the marked function, through any wrapper, for a stage that calls the
-    helper or reads it as a class member."""
+    """Own-source reads stop above a by-name mark; wrapped reads and type hints never reach it."""
     decorators, verb = _SPY_SHAPES[shape]
     _write(module_dir / "rk_spy_settings.py", "FACTOR = 2\nBASE = 5\n")
     _write(module_dir / "rk_spy_cfg.py", "class Cfg:\n    X = 1\n")
@@ -2562,20 +2561,20 @@ def test_no_source_or_hint_read_of_the_walk_reaches_a_marked_function(
         "rk_spy_settings", "rk_spy_cfg", "rk_spy_deco", "rk_spy_h", "rk_spy_s"
     ).my_stage
 
-    sources = list[object]()
+    sources = list[tuple[object, bool]]()
     hinted = list[object]()
-    getsourcelines = inspect.getsourcelines
+    getsource = loaded_source.getsource
     get_type_hints = typing.get_type_hints
 
-    def spy_sourcelines(obj: object) -> object:
-        sources.append(obj)
-        return getsourcelines(obj)
+    def spy_source(obj: object, *, follow_wrapped: bool = True) -> str:
+        sources.append((obj, follow_wrapped))
+        return getsource(obj, follow_wrapped=follow_wrapped)
 
     def spy_type_hints(obj: object, *args: object, **kwargs: object) -> object:
         hinted.append(obj)
         return get_type_hints(obj, *args, **kwargs)
 
-    monkeypatch.setattr(inspect, "getsourcelines", spy_sourcelines)
+    monkeypatch.setattr(loaded_source, "getsource", spy_source)
     monkeypatch.setattr(typing, "get_type_hints", spy_type_hints)
     fingerprint.get_stage_fingerprint(my_stage)
     monkeypatch.undo()
@@ -2586,8 +2585,12 @@ def test_no_source_or_hint_read_of_the_walk_reaches_a_marked_function(
         end = inspect.unwrap(obj, stop=fingerprint.fingerprinted_by_name)
         return fingerprint.fingerprinted_by_name(end)
 
-    assert my_stage in sources, sources
-    assert [obj for obj in sources if reaches_mark(obj)] == []
+    assert any(obj is my_stage for obj, _ in sources), sources
+    assert [
+        obj
+        for obj, follow_wrapped in sources
+        if (reaches_mark(obj) if follow_wrapped else fingerprint.fingerprinted_by_name(obj))
+    ] == []
     assert [obj for obj in hinted if reaches_mark(obj)] == []
 
 

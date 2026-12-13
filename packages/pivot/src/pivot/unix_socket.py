@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 import anyio.abc
+import anyio.lowlevel
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -79,6 +80,76 @@ async def connect_unix(path: pathlib.Path) -> anyio.abc.SocketStream:
     """Connect to the Unix socket at ``path``."""
     with _address(path) as address:
         return await anyio.connect_unix(address)
+
+
+# anyio's own stream waits register a bare Future.set_result as the socket's reader or writer, so
+# a cancel that lands in the loop turn where the socket becomes ready makes that callback raise
+# InvalidStateError into the loop's exception handler. anyio.wait_readable
+# and anyio.wait_writable guard their set_result, so receive and send wait through them around
+# nonblocking recv and send, and end as anyio's UNIX stream ends. A descriptor closed under such a
+# wait leaves the selector and nothing wakes the wait, so aclose wakes it first. A stream these
+# helpers use is closed only through aclose: anyio's own stream.aclose(), which an `async with
+# stream` exit calls, wakes only anyio's own waits, so a helper wait pending then is never woken,
+# and the descriptor's wait record stays and refuses a later wait on a descriptor that reuses the
+# number with BusyResourceError. Nor is the stream's own receive or send used while a helper
+# waits: it registers its reader or writer in place of the helper's, whose wait then never ends.
+# pivot-tui's test_socket_waits.py::test_a_helper_wait_cancelled_when_ready_reports_nothing
+# exercises the race; test_unix_socket.py::test_helpers_end_like_the_stream and
+# test_unix_socket.py::test_a_helper_wait_ends_when_its_stream_closes exercise the endings.
+async def receive(stream: anyio.abc.SocketStream, max_bytes: int) -> bytes:
+    """Receive at most ``max_bytes`` from ``stream``, ending as the stream's own receive ends."""
+    raw = stream.extra(anyio.abc.SocketAttribute.raw_socket)
+    await anyio.lowlevel.checkpoint()
+    while True:
+        try:
+            data = raw.recv(max_bytes)
+        except BlockingIOError:
+            await _wait_readable(stream, raw)
+        except OSError as error:
+            if raw.fileno() == -1:
+                raise anyio.ClosedResourceError from None
+            raise anyio.BrokenResourceError from error
+        else:
+            if not data:
+                raise anyio.EndOfStream
+            return data
+
+
+async def send(stream: anyio.abc.SocketStream, data: bytes) -> None:
+    """Send every byte of ``data`` on ``stream``, ending as the stream's own send ends."""
+    raw = stream.extra(anyio.abc.SocketAttribute.raw_socket)
+    await anyio.lowlevel.checkpoint()
+    view = memoryview(data)
+    while view:
+        try:
+            sent = raw.send(view)
+        except BlockingIOError:
+            await _wait_writable(stream, raw)
+        except OSError as error:
+            if raw.fileno() == -1:
+                raise anyio.ClosedResourceError from None
+            raise anyio.BrokenResourceError from error
+        else:
+            view = view[sent:]
+
+
+async def aclose(stream: anyio.abc.SocketStream) -> None:
+    """Close ``stream``, first ending its receive and send waits with ClosedResourceError."""
+    raw = stream.extra(anyio.abc.SocketAttribute.raw_socket)
+    if raw.fileno() != -1:
+        anyio.notify_closing(raw)
+    await stream.aclose()
+
+
+# Readiness waits of their own, so that pivot-tui's socket recorder sees a cancel in the wait
+# itself, as it sees one in anyio's own stream waits, and not one at the first checkpoint. The
+# recorder names their first argument, the stream, as the wait's owner; ``raw`` is its socket.
+async def _wait_readable(_stream: anyio.abc.SocketStream, raw: socket.socket) -> None:
+    await anyio.wait_readable(raw)
+
+
+async def _wait_writable(_stream: anyio.abc.SocketStream, raw: socket.socket) -> None:
+    await anyio.wait_writable(raw)
 
 
 def end_waits(stream: anyio.abc.SocketStream) -> None:

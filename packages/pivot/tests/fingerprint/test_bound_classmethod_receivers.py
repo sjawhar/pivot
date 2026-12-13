@@ -5,7 +5,7 @@ import types
 
 import pytest
 
-from pivot import fingerprint, project
+from pivot import discovery, fingerprint, project
 from pivot.storage import state
 
 
@@ -15,7 +15,11 @@ def _load_module(
     (root / ".pivot").mkdir()
     path = root / "bound_receivers.py"
     path.write_text(source)
-    spec = importlib.util.spec_from_file_location("bound_receivers", path)
+    spec = importlib.util.spec_from_file_location(
+        "bound_receivers",
+        path,
+        loader=discovery._ProjectSourceLoader("bound_receivers", str(path)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "bound_receivers", module)

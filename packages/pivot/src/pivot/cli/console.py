@@ -109,7 +109,7 @@ class Console:
         header = self._color("Failed stages:", "red", "bold")
         self._echo(header)
         for name in failed_names:
-            self._echo(f"  {self._color(name, 'red')}")
+            self._echo(f"  {self._color(display.escape_control(name), 'red')}")
 
     def _print_changes(
         self,
@@ -118,8 +118,11 @@ class Console:
         key_field: str,
         old_field: str,
         new_field: str,
+        *,
+        same_values: str | None = None,
     ) -> None:
-        """Print a list of changes with consistent formatting."""
+        """Print a list of changes with consistent formatting. ``same_values`` is printed, with
+        the value, in place of the two values of a modified change whose values are equal."""
         if not changes:
             return
 
@@ -135,7 +138,10 @@ class Console:
 
             self._echo(f"    {display.escape_control(str(key))}")
 
-            if change_type == "modified":
+            if change_type == "modified" and same_values is not None and old_val == new_val:
+                same = display.escape_control(str(new_val))
+                self._echo(f"      {self._color(same_values, 'yellow')} {same}")
+            elif change_type == "modified":
                 old_text = display.escape_control(str(old_val) if old_val is not None else "N/A")
                 new_text = display.escape_control(str(new_val) if new_val is not None else "N/A")
                 self._echo(f"      Old: {self._color(old_text, 'red')}")
@@ -155,7 +161,7 @@ class Console:
         is_forced = explanation["is_forced"]
         reason = explanation["reason"]
 
-        self._echo(f"\nStage: {self._color(name, 'bold')}")
+        self._echo(f"\nStage: {self._color(display.escape_control(name), 'bold')}")
 
         if will_run:
             status_label = "WILL RUN (forced)" if is_forced else "WILL RUN"
@@ -167,7 +173,7 @@ class Console:
         self._echo(f"  Status: {status_text}")
 
         if reason:
-            self._echo(f"  Reason: {display.safe_message(reason)}")
+            self._echo(f"  Reason: {display.terminal_message(reason)}")
 
         self._print_changes(
             "Code Changes:", explanation["code_changes"], "key", "old_hash", "new_hash"
@@ -175,16 +181,23 @@ class Console:
         self._print_changes(
             "Param Changes:", explanation["param_changes"], "key", "old_value", "new_value"
         )
+        # A file dependency whose bytes are the same and whose executable bit changed is modified
+        # with two equal hashes (``skip.diff_dep_hashes``), as the RPC's ``DepChange`` keeps them
         self._print_changes(
-            "Dependency Changes:", explanation["dep_changes"], "identity", "old_hash", "new_hash"
+            "Dependency Changes:",
+            explanation["dep_changes"],
+            "identity",
+            "old_hash",
+            "new_hash",
+            same_values="(executable bit changed)",
         )
 
     def explain_row(self, row: ExplainRow) -> None:
         """Print ``row``: its name, its kind's status label in its kind's color, and its
         reason."""
-        self._echo(f"\nStage: {self._color(row.name, 'bold')}")
+        self._echo(f"\nStage: {self._color(display.escape_control(row.name), 'bold')}")
         self._echo(f"  Status: {self._color(row.kind.label, row.kind.color)}")
-        self._echo(f"  Reason: {display.safe_message(row.reason)}")
+        self._echo(f"  Reason: {display.terminal_message(row.reason)}")
 
     def explain_summary(
         self, will_run: int, unchanged: int, counts: Mapping[ExplainRowKind, int]

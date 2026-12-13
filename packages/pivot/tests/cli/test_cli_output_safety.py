@@ -680,7 +680,8 @@ def test_a_multi_line_pivot_error_keeps_its_line_breaks(
 
 
 def test_the_log_formatter_keeps_a_record_byte_for_byte(caplog: pytest.LogCaptureFixture) -> None:
-    """A record with no control character and no credential formats as the plain formatter does.
+    """A composed record with no outside control character and no credential formats as the plain
+    formatter does.
 
     The traceback of an ``exc_info`` record keeps its line breaks too.
     """
@@ -692,11 +693,10 @@ def test_the_log_formatter_keeps_a_record_byte_for_byte(caplog: pytest.LogCaptur
             logging.ERROR,
             __file__,
             1,
-            "something failed:\n  on two lines",
+            display.compose("something failed:\n  on two lines"),
             None,
             sys.exc_info(),
         )
-
     safe = cli._SafeFormatter("%(message)s")
     plain = logging.Formatter("%(message)s")
 
@@ -828,11 +828,6 @@ _ROWS = [
     pytest.param(_Row("", "", ()), id="empty"),
     *_LONG_ROWS,
 ]
-
-
-def _multi_line(text: str) -> str:
-    """``text`` as a writer that escapes control characters but keeps line breaks prints it."""
-    return text.replace("\r", "\\x0d")
 
 
 def _one_line(text: str) -> str:
@@ -1473,22 +1468,22 @@ def _drive_explained_text(
 
 
 def _want_status_text(shown: str, text: str) -> _Wanted:
-    line = f"  \u26a0 {'demo/leak':<20} {_multi_line(_explanation_error(shown))}\n"
+    line = f"  \u26a0 {'demo/leak':<20} {_one_line(_explanation_error(shown))}\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_explain_text(shown: str, text: str) -> _Wanted:
-    line = f"  Reason: {_multi_line(_explanation_error(shown))}\n"
+    line = f"  Reason: {_one_line(_explanation_error(shown))}\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/leak: would run ({_multi_line(_explanation_error(shown))})\n"
+    line = f"  demo/leak: would run ({_one_line(_explanation_error(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
 def _want_verify_text(shown: str, text: str) -> _Wanted:
-    line = f"      {_multi_line(_explanation_error(shown))}\n"
+    line = f"      {_one_line(_explanation_error(shown))}\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 
@@ -1502,7 +1497,7 @@ def _drive_explain_row(text: str, _env: _Env) -> _Shown:
 
 
 def _want_explain_row(shown: str, text: str) -> _Wanted:
-    return _Wanted(printed=[], inputs=[], lines=[f"  Reason: {_multi_line(shown)}\n"])
+    return _Wanted(printed=[], inputs=[], lines=[f"  Reason: {_one_line(shown)}\n"])
 
 
 # --- A mapped stage not yet expanded ---------------------------------------------
@@ -1604,7 +1599,7 @@ def _drive_mapped_text(
 
 
 def _want_row_dry_run_text(shown: str, text: str) -> _Wanted:
-    line = f"  demo/cut: would expand ({_multi_line(_not_expanded_row(shown))})\n"
+    line = f"  demo/cut: would expand ({_one_line(_not_expanded_row(shown))})\n"
     return _Wanted(printed=[], inputs=[], lines=[line])
 
 

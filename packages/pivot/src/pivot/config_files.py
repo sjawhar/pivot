@@ -22,7 +22,7 @@ import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 
-from pivot import display, exceptions
+from pivot import display, exceptions, gc_guard
 
 NOT_FOUND: object = object()
 
@@ -38,6 +38,12 @@ class Pairs(list[tuple[Any, Any]]):
     """A YAML pairs value (``!!pairs``): its pairs in order, each a (key, value) tuple. ruamel
     builds pairs as a plain ``list``, which an empty one shares with an empty list; built as this
     class, pairs keep the kind YAML reads, with no pair or with many (``round_trip``)."""
+
+    def __init__(self, *, source_line: int) -> None:
+        super().__init__()
+        # Not ruamel's `lc`: its constructor reads `lc` on a list used as a mapping key, so with
+        # it a `!!pairs` key would be built instead of refused.
+        self.source_line: int = source_line
 
 
 class _DuplicateKeyError(ruamel.yaml.YAMLError):
@@ -71,9 +77,10 @@ def _shown_key(key: str) -> str:
 
 
 class _ConfigComposer(ruamel.yaml.composer.Composer):
-    """ruamel's composer, showing an anchor's name by the config key rule (``_shown_key``) where
-    ruamel shows it as written, in the error for an undefined alias and in the warning for an
-    anchor given twice: a person can name an anchor with a URL and its password.
+    """ruamel's composer, showing an anchor's name by the config key rule
+    (``display.config_key_repr``) where ruamel shows it as written, in the error for an
+    undefined alias and in the warning for an anchor given twice: a person can name an anchor
+    with a URL and its password.
 
     An alias to a mapping or list it is inside is refused with a ``_HoldsItselfError``, as no
     reader of a config file can walk such a node to its end. ruamel gives such a node no end
@@ -94,7 +101,8 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
     @override
     def compose_document(self) -> Any:
         try:
-            return super().compose_document()
+            with gc_guard.pause_gc():
+                return super().compose_document()
         except RecursionError:
             raise _BuildError(self.parser.last_event.start_mark.line + 1) from None
 
@@ -107,14 +115,14 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
                 raise ruamel.yaml.composer.ComposerError(
                     None,
                     None,
-                    f"found undefined alias {_shown_key(event.anchor)!r}",
+                    f"found undefined alias {display.config_key_repr(event.anchor)}",
                     event.start_mark,
                 )
             if target.end_mark is None:
                 raise _HoldsItselfError
         elif event.anchor is not None and event.anchor in self.anchors:
             warnings.warn(
-                f"\nfound duplicate anchor {_shown_key(event.anchor)!r}\n"
+                f"\nfound duplicate anchor {display.config_key_repr(event.anchor)}\n"
                 + f"first occurrence {self.anchors[event.anchor].start_mark}\n"
                 + f"second occurrence {event.start_mark}",
                 ruamel.yaml.error.ReusedAnchorWarning,
@@ -133,6 +141,13 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
     ruamel builds a key tagged ``!!str`` as a ``TaggedScalar``, which equals no text: ``!!str
     remotes`` would be another key than ``remotes``, and ``a`` and ``!!str a`` two keys of one
     mapping. Built as text, they are one key, which the duplicate check refuses.
+
+    A key of a mapping written as a mapping or a list, which ruamel builds as a
+    ``CommentedKeyMap`` or a ``CommentedKeySeq`` just before ``check_mapping_key``, is given
+    ``display``'s subclass of its class there, before anything hashes or compares it. It keeps
+    its native hash and memoizes nested key comparisons (``display.CommentedKeyMap``), for the
+    duplicate check and ruamel's later insert alike. A pair's key, an ordered map's entry key and
+    a set member keep the class ruamel builds.
 
     The duplicate check refuses a second merge key (``<<``) of a mapping before any key of it is
     built, whatever the first one merges (ruamel refuses one only after a first that merged a
@@ -169,7 +184,9 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         # Build each node's contents before `construct_object` returns, never later from a
         # generator `construct_document` runs; ruamel resets this after each document
         self.deep_construct: bool = True
-        return super().construct_document(node)
+        # Paused once per document, not in `construct_object`, which runs once per node.
+        with gc_guard.pause_gc():
+            return super().construct_document(node)
 
     @override
     def construct_object(self, node: ruamel.yaml.nodes.Node, deep: bool = False) -> Any:
@@ -214,7 +231,7 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         # alias of the node gets it, and takes its pairs once the builder has filled it
         builder = super().construct_yaml_pairs(node)
         built = next(builder)
-        pairs = Pairs()
+        pairs = Pairs(source_line=node.start_mark.line + 1)
         yield pairs
         for _ in builder:
             pass
@@ -237,6 +254,12 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         key: Any,
         value: Any,
     ) -> bool:
+        # ruamel builds a key written as a mapping or a list as its own class just before this
+        # check, which hashes it first; as `display`'s subclass, the key keeps that hash
+        if type(key) is ruamel.yaml.comments.CommentedKeyMap:
+            key.__class__ = display.CommentedKeyMap
+        elif type(key) is ruamel.yaml.comments.CommentedKeySeq:
+            key.__class__ = display.CommentedKeySeq
         self._check_key(node, key_node, key)
         return True
 
@@ -480,11 +503,18 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
 
 
 @contextlib.contextmanager
-def _opened(path: pathlib.Path) -> Generator[TextIO]:
-    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; an
-    OSError opening it or reading it in the block is a ConfigError naming ``path``."""
+def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
+    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; None
+    only if opening it raises FileNotFoundError or NotADirectoryError. Any other OSError from
+    opening it, or any OSError in the block, is a ConfigError naming ``path``.
+    UnicodeDecodeError passes through."""
     try:
-        with path.open(encoding="utf-8") as f:
+        try:
+            f = path.open(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            yield None
+            return
+        with f:
             yield f
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied reading {path}") from None
@@ -494,10 +524,9 @@ def _opened(path: pathlib.Path) -> Generator[TextIO]:
 
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
     """Load YAML config with error handling."""
-    if not path.exists():
-        return {} if as_dict else None
-
     with _opened(path) as f:
+        if f is None:
+            return {} if as_dict else None
         return parse_yaml(f, path, as_dict=as_dict)
 
 
@@ -511,22 +540,36 @@ def not_utf8_error(path: pathlib.Path) -> exceptions.ConfigError:
     return exceptions.ConfigError(f"{path} is not valid UTF-8")
 
 
-def unbuildable_value_error(source: object, line: int) -> exceptions.ConfigError:
-    """The refusal of a value of the config file ``source`` that a reader cannot walk to its end
-    on Python's stack, at ``line`` from 1 (``value_line``), in the words ``parse_yaml`` refuses a
-    node YAML cannot build with: ``Invalid YAML in <source>: cannot build the value at line
-    <line>``."""
-    return exceptions.ConfigError(f"Invalid YAML in {source}: {_BuildError(line)}")
+@contextlib.contextmanager
+def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
+    """Refuse a walk in the block that passes Python's recursion limit, of a value of the config
+    file ``file`` that starts at ``line`` from 1 (``value_line``) or of a key of the entry whose
+    value starts there, in the words ``parse_yaml`` refuses a node YAML cannot build with:
+    ``Invalid YAML in <file>: cannot build the value at line <line>``. Each walk that shows,
+    writes, merges or compares a value or a key takes a frame for each level, and lists or keys
+    that aliases nest about 1,000 levels deep pass the limit. With no file to name the error goes
+    on, for the caller to refuse or let through."""
+    try:
+        # Automatic GC must not run finalizers in the deepest frames of the caller's walk, which
+        # leave them too little stack to finish.
+        with gc_guard.pause_gc():
+            yield
+    except RecursionError:
+        if file is None:
+            raise
+        raise exceptions.ConfigError(f"Invalid YAML in {file}: {_BuildError(line)}") from None
 
 
 def value_line(value: object, *, fallback: object = None) -> int:
     """The line from 1 where ``value`` starts, or ``fallback`` when the value has no record.
 
-    ruamel records the starting line on its containers, at the anchor for an alias. A merge
-    can create a plain dict with no record, so its original source value supplies the fallback.
-    If neither value has a recorded line, return 1.
+    ruamel records the starting line on its containers; Pairs records its YAML node's start.
+    Aliases keep their node's line. A merge can create a plain dict with no record, so its
+    original source value supplies the fallback. If neither value has a recorded line, return 1.
     """
     for item in (value, fallback):
+        if isinstance(item, Pairs):
+            return item.source_line
         if isinstance(item, ruamel.yaml.comments.CommentedBase) and item.lc.line is not None:
             return item.lc.line + 1
     return 1
@@ -543,10 +586,9 @@ def comment_lines(path: pathlib.Path) -> str:
     A byte order mark (U+FEFF) at the very start of the file is dropped before its first line is
     judged.
     """
-    if not path.exists():
-        return ""
-
     with _opened(path) as f:
+        if f is None:
+            return ""
         lines = itertools.chain((f.readline().removeprefix("\ufeff"),), f)
         kept = "".join(line for line in lines if not line.strip() or line.lstrip().startswith("#"))
     return kept if not kept or kept.endswith("\n") else kept + "\n"

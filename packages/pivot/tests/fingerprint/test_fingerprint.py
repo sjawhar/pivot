@@ -24,7 +24,6 @@ import threading
 import time
 import types
 import typing
-from collections.abc import Generator
 
 import networkx as nx
 import pydantic
@@ -35,6 +34,7 @@ from pydantic import BaseModel
 import pivot_tui.stats
 from pivot import (
     ast_utils,
+    discovery,
     exceptions,
     fingerprint,
     installed_distributions,
@@ -219,7 +219,9 @@ def _helper_uses_stdlib_callable(x: object) -> str:
 
 
 def _helper_load_module_from_path(name: str, path: pathlib.Path) -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=discovery._ProjectSourceLoader(name, str(path))
+    )
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -4563,7 +4565,11 @@ def my_stage():
     # Import the function
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("my_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "my_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("my_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["my_stage"] = module
@@ -4591,11 +4597,7 @@ def my_stage():
 
         # Reload module to get fresh function object (memory cache uses object identity)
         del sys.modules["my_stage"]
-        spec2 = importlib.util.spec_from_file_location("my_stage", test_module)
-        assert spec2 is not None and spec2.loader is not None
-        module2 = importlib.util.module_from_spec(spec2)
-        sys.modules["my_stage"] = module2
-        spec2.loader.exec_module(module2)
+        module2 = _helper_load_module_from_path("my_stage", test_module)
         func2 = module2.my_stage
 
         # Step 3: Second call - should hit persistent cache
@@ -4616,11 +4618,7 @@ def my_stage():
         # Clear memory cache and reload
         fingerprint._hash_function_ast_cache.clear()
         del sys.modules["my_stage"]
-        spec3 = importlib.util.spec_from_file_location("my_stage", test_module)
-        assert spec3 is not None and spec3.loader is not None
-        module3 = importlib.util.module_from_spec(spec3)
-        sys.modules["my_stage"] = module3
-        spec3.loader.exec_module(module3)
+        module3 = _helper_load_module_from_path("my_stage", test_module)
         func3 = module3.my_stage
 
         # Step 5: Should miss cache (mtime changed) and compute new hash
@@ -4666,7 +4664,11 @@ def graceful_stage():
 
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("graceful_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "graceful_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("graceful_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["graceful_stage"] = module
@@ -4751,7 +4753,9 @@ lambda_b = lambda x: x + 2
 """)
 
     # Import fresh module
-    spec = importlib.util.spec_from_file_location("test_lambdas", mod_py)
+    spec = importlib.util.spec_from_file_location(
+        "test_lambdas", mod_py, loader=discovery._ProjectSourceLoader("test_lambdas", str(mod_py))
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["test_lambdas"] = mod
@@ -4778,7 +4782,11 @@ def test_same_line_lambdas_disambiguated(tmp_path, monkeypatch):
     mod_py = tmp_path / "test_same_line.py"
     mod_py.write_text("pair = (lambda x: x, lambda y: y)\n")
 
-    spec = importlib.util.spec_from_file_location("test_same_line", mod_py)
+    spec = importlib.util.spec_from_file_location(
+        "test_same_line",
+        mod_py,
+        loader=discovery._ProjectSourceLoader("test_same_line", str(mod_py)),
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["test_same_line"] = mod
@@ -4804,7 +4812,9 @@ class MyClass:
         return 42
 """)
 
-    spec = importlib.util.spec_from_file_location("test_method", mod_py)
+    spec = importlib.util.spec_from_file_location(
+        "test_method", mod_py, loader=discovery._ProjectSourceLoader("test_method", str(mod_py))
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["test_method"] = mod
@@ -4825,11 +4835,7 @@ class MyClass:
 
         # Reimport
         del sys.modules["test_method"]
-        spec2 = importlib.util.spec_from_file_location("test_method", mod_py)
-        assert spec2 is not None and spec2.loader is not None
-        mod2 = importlib.util.module_from_spec(spec2)
-        sys.modules["test_method"] = mod2
-        spec2.loader.exec_module(mod2)
+        mod2 = _helper_load_module_from_path("test_method", mod_py)
         h2 = fingerprint.hash_function_ast(mod2.MyClass.method)
 
         assert h1 == h2, "Comment change should not affect hash (dedent fix)"
@@ -4847,7 +4853,11 @@ def my_stage():
     return 42
 """)
 
-    spec = importlib.util.spec_from_file_location("collected_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "collected_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("collected_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["collected_stage"] = module
@@ -4872,6 +4882,7 @@ def test_cached_manifest_source_map_includes_module_attribute_source(
     monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
     (tmp_path / "f8_settings.py").write_text("FACTOR = 10\n")
+    discovery.install_user_code_loader(str(tmp_path))
     (tmp_path / "f8_stage.py").write_text(
         "import f8_settings\n\n\ndef scale(x):\n    return x * f8_settings.FACTOR\n"
     )
@@ -4895,6 +4906,7 @@ def test_project_module_scan_is_reused_until_loaded_modules_change(
     """Cache misses reuse one scan of sys.modules; importing or reloading a module redoes it."""
     monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
+    discovery.install_user_code_loader(str(tmp_path))
     (tmp_path / "scan_first.py").write_text("VALUE = 1\n")
     (tmp_path / "scan_second.py").write_text("VALUE = 2\n")
     classified = list[object]()
@@ -4980,6 +4992,7 @@ def test_recorded_reads_detect_each_changed_live_value(
     monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
     source = {"factor": 1, "width": 2, "offset": 3, "by": 4, "scale": 5}
+    discovery.install_user_code_loader(str(tmp_path))
     (tmp_path / "reads_settings.py").write_text(f"SOURCE = {source!r}\nATTR = 6\n")
     (tmp_path / "reads_stage.py").write_text(_READS_MODULE)
     writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
@@ -5047,6 +5060,7 @@ def test_recorded_reads_replay_method_and_body_import_reads(
     monkeypatch.syspath_prepend(str(tmp_path))
     (tmp_path / "replay_settings.py").write_text("SOURCE = {'method': 1, 'body': 2}\n")
     (tmp_path / "replay_lib.py").write_text(_REPLAY_LIB)
+    discovery.install_user_code_loader(str(tmp_path))
     (tmp_path / "replay_body.py").write_text(_REPLAY_BODY)
     (tmp_path / "replay_stage.py").write_text(_REPLAY_STAGE)
     writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
@@ -5214,7 +5228,11 @@ def cached_stage():
     return 42
 """)
 
-    spec = importlib.util.spec_from_file_location("cached_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "cached_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("cached_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["cached_stage"] = module
@@ -5275,7 +5293,11 @@ def changing_stage():
     return 42
 """)
 
-    spec = importlib.util.spec_from_file_location("changing_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "changing_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("changing_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["changing_stage"] = module
@@ -5303,11 +5325,7 @@ def changing_stage():
 
         # Reload module
         del sys.modules["changing_stage"]
-        spec2 = importlib.util.spec_from_file_location("changing_stage", test_module)
-        assert spec2 is not None and spec2.loader is not None
-        module2 = importlib.util.module_from_spec(spec2)
-        sys.modules["changing_stage"] = module2
-        spec2.loader.exec_module(module2)
+        module2 = _helper_load_module_from_path("changing_stage", test_module)
 
         manifest2 = fingerprint.get_stage_fingerprint_cached(
             "changing_stage", module2.changing_stage
@@ -5322,8 +5340,8 @@ def changing_stage():
         fingerprint._state_db_init_attempted = False
 
 
-def test_manifest_cache_miss_on_file_deleted(tmp_path, monkeypatch):
-    """Delete source file -> recomputes manifest."""
+def test_manifest_cache_keeps_live_recorded_code_after_its_file_is_deleted(tmp_path, monkeypatch):
+    """Deleted files keep live code's provenance; cache replay must equal an uncached walk."""
     from pivot.storage import state as state_mod
 
     state_dir = tmp_path / ".pivot"
@@ -5355,23 +5373,15 @@ def main_stage():
     return helper_mod.helper()
 """)
 
-    spec_h = importlib.util.spec_from_file_location("helper_mod", helper_file)
-    assert spec_h is not None and spec_h.loader is not None
-    mod_h = importlib.util.module_from_spec(spec_h)
-    sys.modules["helper_mod"] = mod_h
-    spec_h.loader.exec_module(mod_h)
+    _helper_load_module_from_path("helper_mod", helper_file)
 
-    spec_m = importlib.util.spec_from_file_location("main_mod", main_file)
-    assert spec_m is not None and spec_m.loader is not None
-    mod_m = importlib.util.module_from_spec(spec_m)
-    sys.modules["main_mod"] = mod_m
     try:
-        spec_m.loader.exec_module(mod_m)
+        mod_m = _helper_load_module_from_path("main_mod", main_file)
 
-        fingerprint.get_stage_fingerprint_cached("main_stage", mod_m.main_stage)
+        first = fingerprint.get_stage_fingerprint_cached("main_stage", mod_m.main_stage)
         fingerprint.flush_manifest_cache()
 
-        # Delete helper file — stat will fail for cached source
+        # Removing the file does not retire the loaded helper or its compiled-run witness.
         helper_file.unlink()
 
         # Clear caches
@@ -5381,9 +5391,11 @@ def main_stage():
         fingerprint._state_db = None
         fingerprint._state_db_init_attempted = False
 
-        # Recompute — should miss because helper_mod.py stat fails
-        fingerprint.get_stage_fingerprint_cached("main_stage", mod_m.main_stage)
-        assert len(_pending_manifest_entries()) == 1  # Cache miss -> re-queued
+        cached = fingerprint.get_stage_fingerprint_cached("main_stage", mod_m.main_stage)
+        uncached = fingerprint.get_stage_fingerprint(mod_m.main_stage)
+        assert cached == uncached == first
+        assert mod_m.main_stage() == 99
+        assert len(_pending_manifest_entries()) == 0, "the live recorded source still hits"
     finally:
         sys.modules.pop("helper_mod", None)
         sys.modules.pop("main_mod", None)
@@ -5418,7 +5430,11 @@ def builtin_stage(items):
     return len(items)
 """)
 
-    spec = importlib.util.spec_from_file_location("builtin_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "builtin_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("builtin_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["builtin_stage"] = module
@@ -5473,9 +5489,10 @@ def test_make_manifest_cache_key_different_functions_differ(tmp_path, monkeypatc
         path = tmp_path / directory / "pipeline.py"
         path.parent.mkdir()
         path.write_text("def make():\n    return 1\n")
-        namespace = dict[str, typing.Any]()
-        exec(compile(path.read_text(), str(path), "exec"), namespace)  # noqa: S102 - test fixture
-        functions.append(namespace["make"])
+        name = "cache_key_stage"
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        module = _helper_load_module_from_path(name, path)
+        functions.append(module.make)
 
     first, second = (fingerprint._make_manifest_cache_key("rep/make", f) for f in functions)
     assert first != second
@@ -5625,7 +5642,11 @@ def main():
     return helper() + helper()
 """)
 
-    spec = importlib.util.spec_from_file_location("dedup_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "dedup_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("dedup_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["dedup_stage"] = module
@@ -5658,7 +5679,11 @@ def no_db_stage():
     return 42
 """)
 
-    spec = importlib.util.spec_from_file_location("no_db_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "no_db_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("no_db_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["no_db_stage"] = module
@@ -5882,7 +5907,11 @@ def test_stage():
 """)
 
     # Import the function
-    spec = importlib.util.spec_from_file_location("test_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "test_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("test_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["test_stage"] = module
@@ -6004,7 +6033,11 @@ def invalidate_stage():
     return 42
 """)
 
-    spec = importlib.util.spec_from_file_location("invalidate_stage", test_module)
+    spec = importlib.util.spec_from_file_location(
+        "invalidate_stage",
+        test_module,
+        loader=discovery._ProjectSourceLoader("invalidate_stage", str(test_module)),
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["invalidate_stage"] = module
@@ -6058,35 +6091,10 @@ def _helper_rewrite_keeping_stat(path: pathlib.Path, old: str, new: str) -> None
     )
 
 
-@pytest.fixture
-def same_stat_project(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[pathlib.Path]:
-    """A project root with a StateDB that the fingerprint caches read and flush to; no bytecode
-    is cached, so a module imported again runs its file's current source."""
-    state_dir = tmp_path / ".pivot"
-    state_dir.mkdir()
-    with state_mod.StateDB(state_dir):
-        pass
-    monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
-    monkeypatch.setattr(fingerprint, "_producing_state_dir", lambda: state_dir)
-    monkeypatch.setattr(sys, "dont_write_bytecode", True)
-    fingerprint._pending_manifest_writes.clear()
-    fingerprint._pending_ast_writes.clear()
-    fingerprint._hash_function_ast_cache.clear()
-    fingerprint._state_db = None
-    fingerprint._state_db_init_attempted = False
-    try:
-        yield tmp_path
-    finally:
-        if fingerprint._state_db is not None:
-            fingerprint._state_db.close()
-        fingerprint._state_db = None
-        fingerprint._state_db_init_attempted = False
-
-
 def _helper_import_fresh(name: str, path: pathlib.Path) -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=discovery._ProjectSourceLoader(name, str(path))
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -6141,6 +6149,7 @@ def test_cached_manifest_misses_when_a_recorded_file_changes_keeping_its_stat(
         )
 
         _helper_rewrite_keeping_stat(source, "alpha", "bravo")
+        stage = _helper_import_fresh("same_stat_stage", source).same_stat_stage
 
         assert fingerprint._try_manifest_cache_hit("same/stage", stage) is None
     finally:
@@ -6200,6 +6209,7 @@ def test_a_helper_chain_deeper_than_the_recursion_limit_is_fingerprinted(
     helpers.append("def stage():\n    return helper_0(0)\n")
     (tmp_path / "deep_helpers.py").write_text("\n\n".join(helpers))
     monkeypatch.syspath_prepend(str(tmp_path))
+    discovery.install_user_code_loader(str(tmp_path))
     try:
         module = importlib.import_module("deep_helpers")
         manifest = fingerprint.get_stage_fingerprint(module.stage)
@@ -6258,6 +6268,7 @@ def test_a_cache_hit_reaches_the_classes_inside_a_set_and_a_dict_again(
     in a new import follows the same steps to the same classes, so an unchanged value hits."""
     monkeypatch.setattr("pivot.project._project_root_cache", tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
+    discovery.install_user_code_loader(str(tmp_path))
     (tmp_path / "value_steps.py").write_text(_VALUE_STEPS_MODULE.format(held=held))
     writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
     monkeypatch.setattr(fingerprint, "_pending_manifest_writes", writes)

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pivot import project
-from pivot.cli import checkout as checkout_mod
+from pivot.cli import _checkout_restore
 from pivot.storage import cache, listing, ownership
 from pivot.types import HashInfo, is_dir_hash
 
@@ -26,11 +26,11 @@ def _helper_file_content(i: int) -> str:
     return f"file {i}\n" * _FILE_LINES
 
 
-def _helper_expected(output_hash: HashInfo, cache_dir: pathlib.Path) -> checkout_mod.Expected:
+def _helper_expected(output_hash: HashInfo, cache_dir: pathlib.Path) -> _checkout_restore.Expected:
     """What checkout expects at an output, reading a directory's listing from the cache."""
     if not is_dir_hash(output_hash):
-        return checkout_mod.Expected(output_hash)
-    return checkout_mod.Expected(
+        return _checkout_restore.Expected(output_hash)
+    return _checkout_restore.Expected(
         output_hash, functools.partial(listing.read, None, output_hash, cache_dir)
     )
 
@@ -73,7 +73,7 @@ def _helper_checkout_all_at_barrier(
     cache_dir: pathlib.Path,
     state_dir: pathlib.Path,
     checkout_modes: list[cache.CheckoutMode],
-    behavior: checkout_mod.CheckoutBehavior,
+    behavior: _checkout_restore.CheckoutBehavior,
     barrier: Barrier,
 ) -> list[str]:
     """Check out every output from 8 threads, like one `pivot checkout` process."""
@@ -82,7 +82,7 @@ def _helper_checkout_all_at_barrier(
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures = [
             pool.submit(
-                checkout_mod._restore_path_sync,
+                _checkout_restore._restore_path_sync,
                 pathlib.Path(path),
                 _helper_expected(output_hash, cache_dir),
                 cache_dir,
@@ -149,12 +149,12 @@ def test_checkout_recovers_fresh_crash_orphans_under_outer_lock(tmp_path: pathli
     assert process.exitcode == 73
     assert not target.exists()
 
-    outcome = checkout_mod._restore_path_sync(
+    outcome = _checkout_restore._restore_path_sync(
         target,
         _helper_expected(output_hash, cache_dir),
         cache_dir,
         [cache.CheckoutMode.COPY],
-        checkout_mod.CheckoutBehavior.SKIP_EXISTING,
+        _checkout_restore.CheckoutBehavior.SKIP_EXISTING,
         state_dir,
         target=_helper_own_restore(target, output_hash),
     )
@@ -177,12 +177,12 @@ def _helper_checkout_file_crash_before_replace(
         os._exit(73)
 
     pathlib.Path.replace = _replace_and_crash  # pyright: ignore[reportAttributeAccessIssue]
-    _ = checkout_mod._restore_path_sync(
+    _ = _checkout_restore._restore_path_sync(
         path,
         _helper_expected(output_hash, cache_dir),
         cache_dir,
         [cache.CheckoutMode.COPY],
-        checkout_mod.CheckoutBehavior.FORCE,
+        _checkout_restore.CheckoutBehavior.FORCE,
         state_dir,
         target=_helper_own_restore(path, output_hash),
     )
@@ -210,12 +210,12 @@ def test_file_checkout_removes_staging_file_left_by_killed_checkout(
     assert process.exitcode == 73
     assert [p.name for p in data.iterdir() if p.name.startswith(".pivot_")], "nothing staged"
 
-    outcome = checkout_mod._restore_path_sync(
+    outcome = _checkout_restore._restore_path_sync(
         target,
         _helper_expected(output_hash, cache_dir),
         cache_dir,
         [cache.CheckoutMode.COPY],
-        checkout_mod.CheckoutBehavior.FORCE,
+        _checkout_restore.CheckoutBehavior.FORCE,
         state_dir,
         target=_helper_own_restore(target, output_hash),
     )
@@ -244,12 +244,12 @@ def test_file_checkout_computes_restore_token_once(
 
     monkeypatch.setattr(cache, "_restore_target_token", _counted_token)
 
-    outcome = checkout_mod._restore_path_sync(
+    outcome = _checkout_restore._restore_path_sync(
         target,
         _helper_expected(output_hash, cache_dir),
         cache_dir,
         [cache.CheckoutMode.COPY],
-        checkout_mod.CheckoutBehavior.FORCE,
+        _checkout_restore.CheckoutBehavior.FORCE,
         state_dir,
         target=_helper_own_restore(target, output_hash),
     )
@@ -259,7 +259,7 @@ def test_file_checkout_computes_restore_token_once(
 
 @pytest.mark.parametrize(
     "behavior",
-    [checkout_mod.CheckoutBehavior.ERROR, checkout_mod.CheckoutBehavior.FORCE],
+    [_checkout_restore.CheckoutBehavior.ERROR, _checkout_restore.CheckoutBehavior.FORCE],
 )
 @pytest.mark.parametrize(
     "checkout_modes",
@@ -271,7 +271,7 @@ def test_file_checkout_computes_restore_token_once(
 def test_concurrent_checkouts_of_same_outputs(
     tmp_path: pathlib.Path,
     checkout_modes: list[cache.CheckoutMode],
-    behavior: checkout_mod.CheckoutBehavior,
+    behavior: _checkout_restore.CheckoutBehavior,
 ) -> None:
     """Concurrent checkout processes of the same project all succeed (#461).
 

@@ -20,7 +20,7 @@ import pytest
 
 from conftest import isolated_pivot_dir
 from pivot import cli, project, types
-from pivot.cli import checkout as checkout_mod
+from pivot.cli import _checkout_restore
 from pivot.remote import storage as remote_storage
 from pivot.storage import cache, track
 
@@ -445,7 +445,7 @@ def test_forced_restore_keeps_a_tracked_file_that_lands_in_an_output_while_it_ru
         return_value=types.TransferSummary(transferred=0, skipped=0, failed=0, errors=[]),
     )
     # One restore at a time, so the second output's restore starts after the first one's
-    monkeypatch.setattr(checkout_mod, "MAX_CONCURRENT_RESTORES", 1)
+    monkeypatch.setattr(_checkout_restore, "MAX_CONCURRENT_RESTORES", 1)
     landed = list[pathlib.Path]()
     restore_from_cache = cache.restore_from_cache
 
@@ -519,7 +519,7 @@ def test_forced_restore_keeps_a_tracked_file_that_lands_in_an_output_during_its_
         "pivot.remote.sync.pull",
         return_value=types.TransferSummary(transferred=0, skipped=0, failed=0, errors=[]),
     )
-    monkeypatch.setattr(checkout_mod, "MAX_CONCURRENT_RESTORES", 1)
+    monkeypatch.setattr(_checkout_restore, "MAX_CONCURRENT_RESTORES", 1)
     landed = list[pathlib.Path]()
     checkout_with_fallback = cache._checkout_with_fallback
 

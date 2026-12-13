@@ -10,12 +10,19 @@ fast as possible.
 Every output file is hashed with `xxhash64` and stored under
 `<state dir>/cache/files/<hash[:2]>/<hash[2:]>` (a two-level directory structure
 using the first two hex characters as a prefix). A directory has one cache
-object at its directory hash too: its text listing. The directory's whole-tree
-symlink checkout, when configured, is separate under
-`<state dir>/cache/trees/<hash[:2]>/<hash[2:]>`; it cannot collide with a file or
-listing object. The per-stage lock records a file's hash, or a directory's
-listing hash, total size and file count. `<state dir>` is `core.state_dir`,
-which defaults to `.pivot`.
+object at its directory hash too: its text listing. When `symlink` is the first
+checkout mode, a commit also writes the directory's tree under
+`<state dir>/cache/trees/<hash[:2]>/<hash[2:]>`, apart from the objects, so it cannot
+collide with a file or listing object. A tree is a complete directory for symlink
+checkout. Each of its files is a hard link of its cache object where a link can be
+made, and a private copy otherwise: when the object's executable bit is not the one the
+listing records for the file, when the filesystem refuses the link or the tree is on
+another filesystem than the object, when the object already has as many links as the
+filesystem allows, when a collection removed the object meanwhile, or when the object's
+bytes no longer match its key (changed outside Pivot, for example through a `hardlink`
+checkout edited in place): in those last two cases the output's file is copied. The
+per-stage lock records a file's hash and executable bit, or a directory's listing hash, total
+size and file count. `<state dir>` is `core.state_dir`, which defaults to `.pivot`.
 
 ```
 <state dir>/
@@ -27,7 +34,7 @@ which defaults to `.pivot`.
       ...
     trees/
       a1/
-        b2c3d4e5f6g7h8     # a complete directory for symlink checkout
+        b2c3d4e5f6g7h8     # a complete directory for symlink checkout: each file a hard link of its object, or a copy
     projects/
       3f2a1c0d9e8b7a65.json  # one view of a project that uses this cache (see below)
     mounts/
@@ -47,13 +54,19 @@ uses a `.pivot_tmp_*` entry. In `symlink` mode, each cached directory tree has a
 the canonical listing bytes after Pivot verifies the tree. Pivot uses a tree without a check only
 when the listing bytes match that marker. It checks an unmarked tree by content first, and it does
 not use a tree marked for other listing bytes. A restore can mark a matching tree, but it never
-repairs a tree. Only a commit can repair a tree from its file objects. Pivot keeps lock files and
-removes stale `.pivot_tmp_*` entries at most once each hour per prefix directory. Do not delete
-these files while Pivot runs. A tree that Pivot 0.5.11 or older marked `<hash>.verified` is
-checked by content again. A user who cannot write the cache cannot mark or repair a tree. Pivot
-then checks the tree on each of their symlink restores and commits, and their symlink commit
-through a stale tree fails. A `pivot checkout --checkout-mode symlink` by a user who can write the
-cache marks a tree that matches. Only a symlink commit by such a user repairs a stale tree.
+repairs a tree. Only a commit can repair a tree from its file objects. A commit whose repair of
+an existing tree meets an object whose bytes no longer match its key, or that finds the tree
+marked for other listing bytes, fails and says to remove the tree with
+`find <tree> -type d -exec chmod u+w {} +`, then `rm -rf <tree>` (the commands of
+[Deleting a project](#deleting-a-project), given the tree), then its marker with
+`rm -f <tree>.content-checked`, which `rm -rf <tree>` leaves; the next commit then publishes the
+tree afresh. Pivot keeps lock files and removes stale `.pivot_tmp_*` entries at most once each
+hour per prefix directory. Do not delete these files while Pivot runs. A tree that Pivot 0.5.11
+or older marked `<hash>.verified` is checked by content again. A user who cannot write the cache
+cannot mark or repair a tree. Pivot then checks the tree on each of their symlink restores and
+commits, and their symlink commit through a stale tree fails. A `pivot checkout --checkout-mode
+symlink` by a user who can write the cache marks a tree that matches. Only a symlink commit by
+such a user repairs a stale tree.
 
 A cache several machines share (a `cache.dir` on a network filesystem) needs
 file locks that work across those machines: NFSv4, or NFSv3 with its lock
@@ -82,22 +95,39 @@ git records, and keeps every object that any of these names:
 | `.pvt` file | anywhere under the project root | a tracked file's hash, or a tracked directory's listing hash and every file its listing names |
 | Run-cache row | `.pivot/state.lmdb/` | the output hashes a previous run can restore without executing, a directory's members included, and the objects that run read by hash |
 | `--no-commit` record | `.pivot/state.lmdb/` | the objects an uncommitted run read by hash, which `pivot commit` writes into the lock |
-| Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/` |
+| Workspace link | `data/**` and any tracked path | the object a `symlink` checkout points at: a file, or a whole directory's tree under `trees/`, which keeps the tree, its listing and each file object its listing names |
 
-A directory's members are read from its listing: the cache's object at the directory's hash,
-or, when the cache has lost it (a fresh clone), the listing file committed beside the lock or
-`.pvt`. A recorded directory whose listing is in neither place refuses the collection, naming
-the record: its files are unknown, so none of them may be removed. A `.pvt` that a stage
-wrote into its own directory output is the stage's data, not a record; its objects are kept,
-but a listing it lacks does not refuse. A lock an older pivot wrote lists each directory's
-files inline, and those, with the directory hash it recorded, are kept as they are. An entry a
-killed run left beside an output (`.pivot_backup_<token>.*`) is walked like any other, so the
-links it still holds keep their objects until a later restore of that path removes it. Each
-instance of a mapped stage (`<stage>@<key>`, from `pipeline.map`) records its
-outputs in a lock of its own, and a collection reads every lock on disk, of an instance a run
-expanded or not. The run that expands a mapped stage removes the lock of each instance whose key
-left its producer's listing, so once no other record names that instance's objects (a run-cache
-row, a `nocommit:` record), a collection may remove them.
+A directory's members are read from its listing, in an order that depends on the record. For a
+`.pvt`, it is the `.pvt.listing` committed beside it when that file's bytes hash to the
+directory hash and the cache's object at that hash, when there is one, holds the same bytes;
+otherwise it is the cache's object. For a stage lock or a run-cache row, it is the cache's
+object at the directory's hash first, and only when the cache has none (a fresh clone) a
+listing file committed in the project or a state directory whose bytes hashed to the directory
+hash when the collection first read it. For either kind, a cache object that cannot be read, or
+whose bytes hash to another value, refuses the collection; for a stage lock or a run-cache row,
+no committed file is tried then. A recorded directory whose listing is in neither place refuses
+the collection, naming the record: its files are unknown, so none of them may be removed. The
+refusal gives the steps for its kind of record (a stage lock, a run-cache row or a `.pvt`): how
+to bring the listing back and, for a lock or a `.pvt` with no copy left, the last way out. A
+listing whose bytes hash to the directory but that does not fit the record (another file count
+or size, or bytes this pivot cannot decode) refuses too, and its steps replace or remove the
+record, never the listing alone: the listing can be the directory's. Two copies of a `.pvt`'s
+listing that both hash to the directory and hold other bytes refuse until the user moves aside
+the one that does not list the directory's files. A tree a workspace link names is read by its
+key as a stage lock's directory is, and one whose listing is in neither place refuses the
+collection, naming the link. A `.pvt`
+that a stage wrote into its own directory output is the stage's data, not a record; its objects
+are kept, but a listing it lacks or cannot use does not refuse; only a cache prefix directory
+that cannot be searched does. A
+lock an older pivot wrote lists each directory's files inline, and those, with the directory
+hash it recorded, are kept as they are. An entry a killed run left beside an output
+(`.pivot_backup_<token>.*`) is walked like any other, so the links it still holds keep their
+objects until a later restore of that path removes it. Each instance of a mapped stage
+(`<stage>@<key>`, from `pipeline.map`) records its outputs in a lock of its own, and a
+collection reads every lock on disk, of an instance a run expanded or not. The run that expands
+a mapped stage removes the lock of each instance whose key left its producer's listing, so once
+no other record names that instance's objects (a run-cache row, a `nocommit:` record), a
+collection may remove them.
 
 A record the collection cannot fully read refuses it, naming the record: a stage lock, `.pvt`
 or run-cache row whose text does not parse (a git merge left conflict markers in it, a
@@ -115,9 +145,20 @@ Two more rules cover objects no record names yet:
   object's `st_ctime`: a cached file carries its source file's mtime, which says nothing
   about when it was cached. The grace covers objects a run newly publishes; an object a run
   re-uses is protected by the naming lock below, not by its age.
-- **Hard links.** An object with more than one link is kept, because some directory entry
-  outside the cache holds that inode. `--remove-linked` overrides this, for a worktree that
-  was deleted without unlinking its outputs; the plan then says how many objects that is.
+- **Hard links.** An object that a directory entry outside the cache also links is kept.
+  `--remove-linked` removes it anyway, for a worktree that was deleted without unlinking its
+  outputs; the plan then says how many objects that is. A link held by a tree the collection
+  would remove keeps no object: the collection subtracts, from each object's link count, the
+  links that members of the trees it would remove hold (a member it cannot read, or a tree it
+  keeps, counts as a link outside the cache). A link or an unlink of a second name moves an
+  object's change time, so it restarts the object's grace; so does a collection's own removal
+  of a dead tree that links an object that stays. A link added or removed between the plan and
+  the removal keeps the object, with `--remove-linked` too: the removal compares each object's
+  change time and link count with the plan's. On a filesystem with whole-second change times,
+  one link added and another removed after the plan's read but in the same second as the
+  object's last change leave both unchanged. A collection removes only an object whose last
+  change is older than its grace, so only a run whose grace is shorter than one second,
+  `--grace-hours 0` for one, can remove an object so changed.
 
 A collection is safe to run while pipelines use the same cache, by mutual exclusion rather
 than timing. Every pivot command that names a cache object — a stage committing its outputs
@@ -246,13 +287,13 @@ cache root, or, when the cache root's `files/` is a link, in the directory that 
 directory it links to. So every cache root that uses one object store (several roots whose
 `files/` link one directory, or a root whose `files/` links another root's `files/`) shares one
 register and one lock, and a collection through any of them reads every project that names
-objects in the store. Whole-directory trees (`trees/`) live in two places in a linked layout:
-a stage's commit through any root writes its tree beside the object store (`trees/` next to the
-register), which every root of the store shares, and `pivot track` or a restore through a root
-writes it under that root's own `trees/`. A collection through a root lists both of its tree
-stores, removes a dead tree from either, and keeps a tree under another root of the store when
-a project links it. The directory that holds the store must be writable by every user who names
-objects in the store.
+objects in the store. In a linked layout a commit through any root writes its whole-directory
+tree beside the object store (`trees/` next to the register), which every root of the store
+shares. A collection through a root lists two tree stores, that one and the root's own
+`trees/`, and removes a dead tree from either. It never lists a tree under another root of the
+store: when a project links such a tree, the tree's listing and member objects stay, and its
+members' links to an object count as links outside the cache. The directory that holds the
+store must be writable by every user who names objects in the store.
 When the object store is the root of a mount of its own (a mount point or a bind mount), the
 directory that holds it is on another filesystem, which other hosts and mount namespaces that
 mount the store need not reach, so the register cannot follow the store: it stays at the cache
@@ -360,13 +401,45 @@ successful run:
 |-----------------|----------|
 | `code_manifest` | [Fingerprint](fingerprinting.md) dict (key → hash) |
 | `params` | Serialised [parameters](parameters.md) dict |
-| `deps` | One entry per input: producer, key, content hash |
-| `outs` | One entry per output: key, project-relative POSIX path, content hash |
+| `deps` | One entry per input: producer, key, content hash, and for a single file its executable bit (`isexec`) |
+| `outs` | One entry per output: key, project-relative POSIX path, content hash, and for a single file its executable bit (`isexec`) |
 | `reads` | The content hashes of the objects the run read by hash ([`pivot.read_by_hash`](dependencies.md#objects-named-by-hash)), sorted, each once; absent when it read none |
 | `instance_of` | For an instance of a mapped stage (`p/cut@a`), the mapped stage (`p/cut`); absent for every other stage ([Which files are an instance's](outputs.md#one-stage-per-file-pipelinemap)) |
 
 This is the ground truth for "what did the stage look like last time it
 ran?" The skip algorithm compares current state against these fields.
+
+A file's `isexec` is `true` when its owner may execute it (`stat.S_IXUSR`) and `false`
+otherwise ([File Change Detection](#file-change-detection)). A directory's entry holds no
+`isexec`: its listing records each file's bit
+([Listing files](outputs.md#listing-files)).
+
+### Records written before Pivot recorded executable bits
+
+Earlier releases of Pivot recorded a single file by its hash alone, so their records of a single
+file hold no `isexec`. This Pivot reads what they wrote as follows:
+
+| Record an earlier Pivot wrote | What this Pivot does with it |
+|-------------------------------|------------------------------|
+| A lock that records a single file | Reads it as it is, with the file's bit unknown. The stage runs once, whatever the file's mode now, with the reason `Lock written before Pivot recorded executable bits`, unless another reason applies first, such as `--force` or a change of code, params, an input's bytes or output paths. That run writes the bits, and the next run is cached. An incremental stage runs once from the output the lock carries, so it adds to that output once more. A restore from such a lock gives the file no executable bit. |
+| A lock that records only directories | Nothing changes: the stage stays cached. |
+| A local run-cache entry, or a row on a remote ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) | Never read: the run key now holds each file input's executable bit, so no key an earlier Pivot wrote matches. |
+| A `.pvt` of a file | Read as `isexec: false`, so a restore gives the file no executable bit. `pivot status`, the tracked-file check before a run and `pivot checkout` read an executable file there as changed until `pivot track --force <path>` records its bit. |
+| A `--no-commit` record | `pivot commit` refuses the stage, saying that an older Pivot wrote the record: run the stage again. |
+| The source's lock, for `pivot import` | The import records `isexec: false` and writes the file with no executable bit. |
+
+So the first run after the upgrade runs each stage whose lock records a single file, and each
+stage the run cache would have restored; a stage whose lock records only directories stays
+cached. Until a stage runs again, `pivot push --remote-run-cache` sends no row for it: the local
+run cache holds no row at the new key of a stage that stayed cached, and for a lock that records
+no bits the push says so. The entries an earlier Pivot filed stay in `state.lmdb` until a prune
+of run history removes them; a row restored from a remote (`__remote__`) is never pruned, and
+`pivot gc` keeps the objects it names.
+
+**Every machine of a project upgrades together.** An earlier Pivot does not know `isexec` on a
+single file's record. It skips each `.pvt` of a file this Pivot writes, with
+`Skipping <path>: invalid or unreadable tracking data`, and its `pivot gc` refuses to collect
+while a lock, `.pvt` or run-cache row this Pivot wrote records a single file's bit.
 
 ## Three-Tier Skip Algorithm
 
@@ -385,8 +458,10 @@ On the next run, the worker checks: "are my dependency generations the
 same as when I last ran?" This is a handful of integer comparisons — no
 file I/O at all.
 
-If generations match **and** the code fingerprint and params haven't
-changed, the stage is skipped immediately.
+If generations match, each file input's owner execute bit is the one the
+lock records, **and** the code fingerprint and params haven't changed, the
+stage is skipped immediately. A lock that records a single file with no bit
+is never skipped here.
 
 ### Tier 2: Lock File Comparison — O(n)
 
@@ -396,7 +471,8 @@ generations diverged), the worker falls through to a full comparison:
 1. Recompute the code fingerprint manifest, including call-site input wiring
    (parameter bindings, collection kind and order, and every input's declared path)
 2. Serialise current parameters
-3. Hash all dependency files (xxhash64, with StateDB-cached results)
+3. Hash all dependency files (xxhash64, with StateDB-cached results) and read
+   each file's executable bit
 4. Compare all three against the lock file
 
 If everything matches, the stage is skipped. The worker also restores any
@@ -410,13 +486,15 @@ combination of:
 
 - Code fingerprint (including call-site input wiring)
 - Current parameters
-- Dependency hashes
+- Dependency hashes, each single file's with its executable bit
 - Output specs (identities and formats)
 
 This input hash is looked up in the run cache
 (`runcache:<stage>:<input_hash>` in StateDB). If a previous run with
 identical inputs exists, Pivot restores its outputs from cache and writes
-a new lock file — without executing the stage function.
+a new lock file — without executing the stage function. No key an earlier
+Pivot wrote matches one this Pivot computes (see
+[Records written before Pivot recorded executable bits](#records-written-before-pivot-recorded-executable-bits)).
 
 This handles cases like: "I changed a parameter, ran the pipeline, then
 changed it back." The original outputs are still in cache and can be
@@ -481,6 +559,19 @@ mtime, such as a tool that restores the original mtime. Pivot detects the
 file after its metadata changes. Run `pivot repro --force <stage>` to rewrite
 the stage's output.
 
+A single file's executable bit is part of what Pivot records for it: the owner's
+execute bit (`stat.S_IXUSR`), read from the same stat as the check above. A
+change of that bit alone (`chmod u+x`, `chmod 0644`) reruns each stage that
+reads the file, and `pivot status` names a tracked file whose bit changed as
+modified until `pivot track --force <path>` records it. Pivot reads no group or
+other bit, so a change of those bits or of the umask changes nothing. The StateDB
+cache holds the hash of the file's bytes: a `chmod` changes no byte and none of the
+four stat fields, so the cached hash stays right, and the bit always comes from
+the fresh stat. A symbolic link to a file takes its target's bit. An output
+whose bit was changed by hand gets its recorded bit back from the next full
+`pivot repro`, and the stages that read it stay cached; `pivot run` of a reader
+alone runs it, as after an edit of the output's bytes.
+
 The StateDB entry is keyed by the file's path. A copy of a project made outside
 Pivot holds the original's `<state dir>/state.lmdb`, whose entries name the original's
 paths: a copy that hard-links Pivot's read-only outputs and copies the database,
@@ -509,9 +600,27 @@ its cache entry after the stage runs, and when a skipped stage restores it:
 
 | Mode | How it works | Trade-off |
 |------|-------------|-----------|
-| `hardlink` | Hard link to cache file | Zero copy, but editing the file modifies the cache |
-| `symlink` | Symbolic link to cache file | Zero copy, visibly a link |
+| `hardlink` | Hard link to cache file | Zero copy, but editing the file modifies the cache, and so does a `chmod` of it |
+| `symlink` | Symbolic link to cache file; a directory output links to its tree | Zero copy, visibly a link, but editing a file through it modifies the cache, and so does a `chmod` through it |
 | `copy` | Full file copy | Safe but uses disk space |
+
+A file linked to its cache object has the object's mode, and an object has one mode. Pivot
+publishes a single file's new object with mode 0555 when the file is executable and 0444 when
+it is not, and an object downloaded from a remote is 0444. A single file that needs the other
+executable bit than its object is a copy, with its bit, when `copy` is in the order, as in the
+default order. With no `copy` in the order, its restore fails with `CacheModeCollisionError`
+naming the file, and leaves the file's path as it was. A `chmod` through a hard link or a
+symbolic link changes the cache object's mode, as it does for a file of a directory output.
+Pivot does not prevent it: the next restore of a file that needs the other bit copies it, or,
+with no `copy` in the order, fails as above.
+
+When `symlink` is first in the order, a directory output is one symbolic link to its tree
+under `trees/`. The tree's files are the cache objects themselves (hard links of them), so a
+file made writable and edited in place through the link changes the cache, as in `hardlink`
+mode. A file that cannot be a link is a private copy in the tree (see
+[Content-Addressable Cache](#content-addressable-cache)). A marked tree is used without a
+check, so an object changed outside Pivot shows through each tree that links it: a published
+object must never change, its mode included.
 
 The default order is `hardlink → symlink → copy`. A hard link refused because
 the cache object already has as many links as the filesystem allows (65,000 on
@@ -529,6 +638,25 @@ Or override per-command:
 ```
 $ pivot checkout --checkout-mode copy
 ```
+
+### Deleting a project
+
+A tree's root directory is read-only (mode 0o555), so `rm -rf <project>` on a project whose
+cache is inside it and holds a tree exits 1 and leaves the trees. Give the owner write on every
+directory of the project, then remove it:
+
+```sh
+find <project> -type d -exec chmod u+w {} +
+rm -rf <project>
+```
+
+`find` changes the mode of directories only, never of a file. So a `cp -al` copy of the
+project, whose files are hard links of the same inodes, keeps its read-only objects. Neither
+command follows a symbolic link, so a cache outside the project (a `cache.dir` or
+`PIVOT_CACHE_DIR` elsewhere) stays, with the trees and objects the project used. A collection
+of that cache refuses while its register holds the deleted project's entry, and names the
+entry. Delete it (see [A Cache Several Projects Share](#a-cache-several-projects-share)), and
+`pivot gc` then collects what no other project names.
 
 ## CLI Commands
 
@@ -593,6 +721,11 @@ For other targets, `--force` checks the required local cache objects before repl
 existing file. If any object is missing, it names the missing hash and leaves
 the workspace file unchanged.
 
+Without `--force` or `--only-missing`, checkout refuses a file that exists with other content
+than its record. A file whose bytes match its record and whose executable bit does not is
+refused too, with a message that names the executable bit; `--force` restores the recorded bit,
+and `--only-missing` skips the file.
+
 ### `pivot commit`
 
 Record current outputs in lock files and cache without re-running:
@@ -603,16 +736,17 @@ $ pivot commit demo/train
 
 Outputs a `pivot repro --no-commit` run wrote, unchanged since, are recorded
 against the code that run ran, so a code edit made during or after it still
-reruns the stage. They came from the inputs that run read, so when an input or
-a param has changed since, `pivot commit` refuses the stage, naming what
-changed, and records nothing for it: run it again. (A stage whose lock already
-records those outputs with the current inputs is committed as it is.) Other
-outputs (edited by hand, or written another way) are recorded against the code
-on disk now, with a rerun mark (a run imported a module its fingerprint does
-not cover) that the stage's lock or `--no-commit` record holds for that code.
-When neither is of the code and the inputs on disk now, one holds such a mark
-for other code, and the commit carries no such mark, `pivot commit` refuses the
-stage and records nothing for it: run it again.
+reruns the stage. They came from the inputs that run read, so when an input (its
+bytes or its executable bit) or a param has changed since, `pivot commit`
+refuses the stage, naming what changed, and records nothing for it: run it
+again. (A stage whose lock already records those outputs with the current
+inputs is committed as it is.) Other outputs (edited by hand, or written
+another way) are recorded against the code on disk now, with a rerun mark (a
+run imported a module its fingerprint does not cover) that the stage's lock or
+`--no-commit` record holds for that code. When neither is of the code and the
+inputs on disk now, one holds such a mark for other code, and the commit
+carries no such mark, `pivot commit` refuses the stage and records nothing for
+it: run it again.
 
 ### `pivot gc`
 

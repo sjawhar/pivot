@@ -1,31 +1,75 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import pathlib
 import tempfile
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import click
-from click.shell_completion import CompletionItem
+from click import shell_completion
 
 from pivot import state_dir as state_dir_mod
 from pivot.config import models as config_models
 
+if TYPE_CHECKING:
+    from collections.abc import Generator, MutableMapping
+
+    from pivot.registry import PipelineLike
+
 logger = logging.getLogger(__name__)
 
 CACHE_VERSION = "v1"
+
+# The shell whose completion request is being answered (``_completing_for``); None outside one,
+# as when a test calls a completion callback itself.
+_shell = contextvars.ContextVar[str | None]("completion_shell", default=None)
+
+
+@contextlib.contextmanager
+def _completing_for(shell: str) -> Generator[None]:
+    """Answer a completion request from ``shell`` for the block."""
+    token = _shell.set(shell)
+    try:
+        yield
+    finally:
+        _shell.reset(token)
+
+
+def _allow_completion_value(value: str, shell: str | None) -> bool:
+    """Whether ``value`` can go to ``shell``'s completion script as one candidate.
+
+    Every shell's script reads one record per line, so a value holding LF would end its record
+    early and forge the next one. Click's fish script also cuts a record at each comma, and fish
+    reads a TAB as the start of a description. ``shell`` None (no request being answered) takes
+    the rule every shell shares. Every other character, CR and terminal controls included, is
+    argument data the shell inserts, so it is kept as it is and never escaped.
+    """
+    if "\n" in value:
+        return False
+    return shell != "fish" or ("\t" not in value and "," not in value)
+
+
+def _completable(values: list[str]) -> list[str]:
+    """``values`` that the shell being answered can take as candidates, in order."""
+    shell = _shell.get()
+    return [value for value in values if _allow_completion_value(value, shell)]
 
 
 def complete_config_keys(
     _ctx: click.Context,
     _param: click.Parameter,
     incomplete: str,
-) -> list[CompletionItem]:
+) -> list[shell_completion.CompletionItem]:
     """Provide config key completions with descriptions."""
     try:
         keys = _get_config_keys()
+        shell = _shell.get()
         return [
-            CompletionItem(k, help=desc) for k, desc in keys.items() if k.startswith(incomplete)
+            shell_completion.CompletionItem(k, help=desc)
+            for k, desc in keys.items()
+            if k.startswith(incomplete) and _allow_completion_value(k, shell)
         ]
     except Exception:
         logger.debug("Config key completion failed", exc_info=True)
@@ -97,14 +141,10 @@ def complete_stages(
             stages = _get_stages_full()
         completions = [s for s in stages if s.startswith(incomplete)]
         _add_bare_completions(stages, completions, incomplete)
-        return completions
+        return _completable(completions)
     except Exception:
         logger.debug("Completion failed", exc_info=True)
         return []
-
-
-if TYPE_CHECKING:
-    from pivot.registry import PipelineLike
 
 
 def complete_targets(
@@ -124,12 +164,12 @@ def complete_targets(
 
         # Only load full pipeline (expensive) when user is completing a stage:key target
         if ":" not in incomplete:
-            return completions
+            return _completable(completions)
 
         if not discovered:
             pipeline = _discover_pipeline()
         if pipeline is None:
-            return completions
+            return _completable(completions)
 
         prefixes = {s.split("/", 1)[0] for s in stages if "/" in s}
         single_prefix = next(iter(prefixes)) if len(prefixes) == 1 else None
@@ -148,7 +188,7 @@ def complete_targets(
                     bare_target = f"{stage[len(single_prefix) + 1 :]}:{key}"
                     if bare_target.startswith(incomplete) and bare_target not in completions:
                         completions.append(bare_target)
-        return completions
+        return _completable(completions)
     except Exception:
         logger.debug("Completion failed", exc_info=True)
         return []
@@ -171,12 +211,14 @@ def _detect_config_file(root: pathlib.Path) -> tuple[str, float] | None:
 def _get_stages_from_cache(root: pathlib.Path) -> list[str] | None:
     """Read stage names from cache if fresh.
 
-    Returns stage names if cache exists and is valid, None otherwise.
+    Returns the stage names the shell being answered can take (``_allow_completion_value``) if
+    the cache exists and is valid, None otherwise.
     Cache is valid when version matches and config file mtime unchanged.
     """
     cache_path = state_dir_mod.state_dir_or_default(root) / "cache" / "stages.cache"
     try:
-        lines = cache_path.read_text().splitlines()
+        # Split on LF alone: universal newlines would read a CR inside a name as a line end.
+        lines = cache_path.read_text(encoding="utf-8", newline="").split("\n")
     except OSError:
         return None
 
@@ -198,7 +240,7 @@ def _get_stages_from_cache(root: pathlib.Path) -> list[str] | None:
     if str(current_mtime) != mtime_str:
         return None
 
-    return [line for line in lines[2:] if line]
+    return _completable([line for line in lines[2:] if line])
 
 
 def _write_stages_cache(
@@ -226,7 +268,7 @@ def _write_stages_cache(
     fd, tmp_path_str = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
     tmp_path = pathlib.Path(tmp_path_str)
     try:
-        with open(fd, "w") as f:
+        with open(fd, "w", encoding="utf-8", newline="") as f:
             f.write(content)
         tmp_path.rename(cache_path)
     except OSError:
@@ -301,9 +343,40 @@ def _find_project_root_fast() -> pathlib.Path | None:
     return None
 
 
+def answer_instruction(
+    cli: click.Command,
+    ctx_args: MutableMapping[str, Any],
+    prog_name: str,
+    complete_var: str,
+    shell: str,
+    instruction: str,
+) -> int:
+    """Answer a shell-completion instruction, returning its exit status."""
+    # Click's text writer strips ANSI on pipes; source and candidates must keep their exact bytes.
+    comp_cls = shell_completion.get_completion_class(shell)
+    if comp_cls is None:
+        return 1
+    comp = comp_cls(cli, ctx_args, prog_name, complete_var)
+    if instruction == "source":
+        click.echo(comp.source().encode(), nl=False)
+        return 0
+    if instruction != "complete":
+        return 1
+    with _completing_for(shell):
+        args, incomplete = comp.get_completion_args()
+        out = [
+            comp.format_completion(item)
+            for item in comp.get_completions(args, incomplete)
+            if _allow_completion_value(str(item.value), shell)
+        ]
+    click.echo("\n".join(out).encode())
+    return 0
+
+
 @click.command("completion")
 @click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]))
-def completion_cmd(shell: Literal["bash", "zsh", "fish"]) -> None:
+@click.pass_context
+def completion_cmd(ctx: click.Context, shell: Literal["bash", "zsh", "fish"]) -> None:
     """Generate shell completion script.
 
     To enable completions, add to your shell config:
@@ -320,15 +393,12 @@ def completion_cmd(shell: Literal["bash", "zsh", "fish"]) -> None:
     Fish (~/.config/fish/config.fish):
         pivot completion fish | source
     """
-    import contextlib
-    import os
-    import sys
+    from pivot import cli
 
-    from pivot.cli import cli
-
-    prog_name = os.path.basename(sys.argv[0]) if sys.argv else "pivot"
-    complete_var = f"_{prog_name.upper().replace('-', '_')}_COMPLETE"
-    os.environ[complete_var] = f"{shell}_source"
-
-    with contextlib.suppress(SystemExit):
-        cli.main(standalone_mode=False)
+    root = ctx.find_root()
+    # Root info_name honors Click's explicit prog_name; argv[0] may be an embedding launcher.
+    prog_name = cast("str", root.info_name)
+    # Do not return the status: embedded non-standalone calls must still return None.
+    answer_instruction(
+        root.command, {}, prog_name, cli.completion_variable(prog_name), shell, "source"
+    )

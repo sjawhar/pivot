@@ -118,15 +118,17 @@ def list_cmd(ctx: click.Context, as_json: bool, show_deps: bool) -> None:
         click.echo(f"  {name}")
         resources = info["resources"]
         if resources:
-            click.echo(
-                "    resources: " + ", ".join(f"{key}={value}" for key, value in resources.items())
+            shown = ", ".join(
+                f"{display.escape_control(key)}={display.escape_control(str(value))}"
+                for key, value in resources.items()
             )
+            click.echo(f"    resources: {shown}")
 
         if show_deps or verbose:
             if deps:
                 click.echo("    deps:")
                 for dep in deps:
-                    dep_key = types.identity_key(dep.identity)
+                    dep_key = display.escape_control(types.identity_key(dep.identity))
                     # One file of a directory output comes from its directory's producer
                     source = output_sources.get(types.source_identity(dep))
                     if source and source != name:

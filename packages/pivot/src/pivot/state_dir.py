@@ -21,6 +21,7 @@ from pivot import config_files, exceptions, project
 if typing.TYPE_CHECKING:
     from pivot.storage.lock import DirectoryRecord
     from pivot.storage.state import StateDB
+    from pivot.types import HashAndBit
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +74,11 @@ class OrderingView(typing.TypedDict):
     mentions: dict[str, list[StageRunMention]]
     # Each database's last committed write when the view was read or last checked.
     markers: tuple[int, ...]
-    # Per stage, the output hashes the run-cache entry of its newest run records, from the first
-    # database that has one (None when none has). None as a whole after a write that recorded no
-    # run, as during a run: the entries are then looked up per stage.
-    first_outputs: dict[str, list[str] | None] | None
+    # Per stage, each output's hash and executable bit, sorted, as the run-cache entry of its
+    # newest run records them, from the first database that has one (None when none has). None as
+    # a whole after a write that recorded no run, as during a run: the entries are then looked up
+    # per stage.
+    first_outputs: "dict[str, list[HashAndBit] | None] | None"
 
 
 class LockOrdering(typing.TypedDict):
@@ -793,6 +795,16 @@ def clear_state_dir_cache() -> None:
         invocation["resolved"].clear()
         invocation["fallback"].clear()
         invocation["cache_roots"].clear()
+
+
+def install_resolution(root: pathlib.Path, resolution: StateDirResolution) -> None:
+    """Install an accepted resolution in this record, preserving its warning history."""
+    invocation = _invocation.get()
+    if invocation is None:
+        return
+    clear_state_dir_cache()
+    invocation["resolved"][root] = resolution
+    _state_dir_or_default(root, resolution, warn=True)
 
 
 def ignored_global_state_dir_message(

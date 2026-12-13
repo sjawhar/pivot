@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib
 import importlib.util
 import json
@@ -18,12 +19,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import urllib.error
 import urllib.request
 import uuid
 from collections.abc import AsyncGenerator, Callable, Generator
+from multiprocessing import reduction
 from typing import TYPE_CHECKING
 
+import _pytest.assertion.rewrite as pytest_rewrite
 import click.testing
 import pytest
 from moto import server as moto_server
@@ -43,7 +47,7 @@ sys.modules[_SHELL_ISOLATION].isolate_from_shell(os.environ)
 isolate_session_home = sys.modules[_SHELL_ISOLATION].isolate_session_home
 isolate_home = sys.modules[_SHELL_ISOLATION].isolate_home
 
-from pivot import discovery, installed_distributions, project  # noqa: E402
+from pivot import discovery, installed_distributions, loaded_source, project  # noqa: E402
 from pivot.compose import Pipeline  # noqa: E402
 from pivot.config import io as config_io  # noqa: E402
 from pivot.executor import core as executor_core  # noqa: E402
@@ -53,6 +57,7 @@ _tests_dir = pathlib.Path(__file__).parent
 if str(_tests_dir) not in sys.path:
     sys.path.insert(0, str(_tests_dir))
 _tests_root = _tests_dir.parent
+_assertion_source_pid = os.getpid()
 if str(_tests_root) not in sys.path:
     sys.path.insert(0, str(_tests_root))
 pythonpath = os.environ.get("PYTHONPATH")
@@ -278,8 +283,86 @@ def reset_pivot_state(_default_project_root: pathlib.Path) -> Generator[None]:
     project._project_root_cache = None
 
 
+@functools.cache
+def _assertion_source(filename: str) -> bytes | None:
+    # Rewriting changes code, not source ownership. Bootstrap only files unchanged since this
+    # process started. pytest's rewriter compiles the source itself and writes its own cache into
+    # `__pycache__` after start, so CPython's bytecode check does not apply to these modules.
+    # The code passed with these bytes is the rewritten code pytest ran (`_assertion_code`).
+    return loaded_source._verified_file(
+        filename, loaded_source._process_start_ns(), bytecode=False
+    )[0]
+
+
+@functools.cache
+def _assertion_code(filename: str, config: pytest.Config) -> types.CodeType:
+    # pytest's rewrite of the file; bytes edited after verification only leave functions unreadable.
+    _stat, code = pytest_rewrite._rewrite_test(pathlib.Path(filename), config)
+    return code
+
+
 @pytest.fixture(autouse=True)
-def restore_import_machinery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def _record_assertion_rewritten_test_source(request: pytest.FixtureRequest) -> None:
+    """Declare this package's rewritten test and conftest modules, not test projects."""
+    if os.getpid() != _assertion_source_pid:
+        return
+    modules = [getattr(request, "module", None), *request.config.pluginmanager.get_plugins()]
+    root = _tests_dir.resolve()
+    for module in modules:
+        if not isinstance(module, types.ModuleType):
+            continue
+        namespace = vars(module)
+        # Source-state regressions install their own empty authority. Bootstrap would make
+        # their unknown-code and callback controls depend on fixture ordering.
+        if namespace.get("_PIVOT_SOURCE_ISOLATION"):
+            continue
+        if not isinstance(namespace.get("__loader__"), pytest_rewrite.AssertionRewritingHook):
+            continue
+        filename = namespace.get("__file__")
+        if (
+            isinstance(filename, str)
+            and pathlib.Path(filename).resolve().is_relative_to(root)
+            and (data := _assertion_source(filename)) is not None
+        ):
+            loaded_source._record_initial_source(
+                module, filename, data, _assertion_code(filename, request.config)
+            )
+
+
+@pytest.fixture(autouse=True)
+def restore_stage_pool_picklers(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Restore pool pickler hooks without importing optional joblib.
+
+    The test's ``monkeypatch`` changes are undone first, so an undo cannot reinstall a hook or
+    delete one already restored. ``restore_import_machinery`` requests this fixture, so its import
+    session ends before that undo.
+    """
+    missing = object()
+    picklers: list[tuple[type, object]] = [
+        (
+            reduction.ForkingPickler,
+            vars(reduction.ForkingPickler).get("reducer_override", missing),
+        )
+    ]
+    joblib_pool = sys.modules.get("joblib.pool")
+    if joblib_pool is not None:
+        pickler: type = joblib_pool.CustomizablePickler
+        picklers.append((pickler, vars(pickler).get("reducer_override", missing)))
+    yield
+    monkeypatch.undo()
+    loaded_pool = sys.modules.get("joblib.pool")
+    if joblib_pool is None and loaded_pool is not None:
+        picklers.append((loaded_pool.CustomizablePickler, missing))
+    for pickler, original in picklers:
+        if original is missing:
+            if "reducer_override" in vars(pickler):
+                delattr(pickler, "reducer_override")
+        else:
+            pickler.reducer_override = original
+
+
+@pytest.fixture(autouse=True)
+def restore_import_machinery(restore_stage_pool_picklers: None) -> Generator[None]:
     """Give the next test the import machinery this test started with.
 
     One pytest-xdist worker runs many tests in one process. A test that installs Pivot's user-code
@@ -288,8 +371,8 @@ def restore_import_machinery(monkeypatch: pytest.MonkeyPatch) -> Generator[None]
     ``sys.path_importer_cache``, ``importlib.util.spec_from_file_location``, and the import
     session a discovery leaves for fingerprinting and workers, with its records of loaded source.
     Left behind, they change what a later test imports and fingerprints. The session is ended
-    before ``monkeypatch`` undoes the test's ``sys.path`` and ``sys.modules`` changes, which this
-    fixture depends on for that order.
+    before ``restore_stage_pool_picklers`` undoes the test's ``sys.path`` and ``sys.modules``
+    changes through ``monkeypatch``; this fixture requests that fixture for that order.
     """
     meta_path = list(sys.meta_path)
     path_hooks = list(sys.path_hooks)

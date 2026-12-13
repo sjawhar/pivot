@@ -231,6 +231,40 @@ def test_parse_yaml_warns_of_an_anchor_given_twice_in_bytes_by_line_and_column_a
     ]
 
 
+@pytest.mark.parametrize(
+    ("name", "shown", "absent"),
+    [
+        pytest.param(name, shown, absent, id=case)
+        for case, name, shown, absent in config_file_cases.ANCHOR_NAMES_SHOWN
+    ],
+)
+def test_parse_yaml_shows_an_anchor_name_escaped_once(
+    name: str, shown: str, absent: tuple[str, ...]
+) -> None:
+    r"""The error for an undefined alias and the warning for an anchor given twice show the
+    anchor's name by the config key rule, a control character escaped once, quoted as Python
+    quotes text: U+202E as `'a\u202eb'` and the literal text `\u202e` as `'a\\u202eb'`, so the
+    two stay distinct, with no raw control character; a plain name and a quote as Python quotes
+    them, and a URL up to `://`, its password, host and path hidden."""
+    with pytest.raises(exceptions.ConfigError) as raised:
+        config_files.parse_yaml(f"a: *{name}\n", "src", as_dict=False)
+    with pytest.warns(ruamel.yaml.error.ReusedAnchorWarning) as caught:
+        config_files.parse_yaml(f"x: &{name} 1\ny: &{name} 2\n", "src", as_dict=False)
+
+    error = str(raised.value)
+    warned = [str(warning.message) for warning in caught]
+    assert error == (
+        f"Invalid YAML in src: found undefined alias {shown}\n" + '  in "<file>", line 1, column 4'
+    )
+    assert warned == [
+        f"\nfound duplicate anchor {shown}\n"
+        + 'first occurrence   in "<file>", line 1, column 4\n'
+        + 'second occurrence   in "<file>", line 2, column 4'
+    ]
+    printed = error + "".join(warned)
+    assert [part for part in absent if part in printed] == [], printed
+
+
 def test_parse_yaml_reads_a_str_tagged_key_as_its_text_at_every_depth() -> None:
     """A key tagged `!!str` is read as its text, a `str`: at the top level, in a nested mapping,
     in a mapping inside a list and as a set member. A value tagged `!!str` and a key under a tag

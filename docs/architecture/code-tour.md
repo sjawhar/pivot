@@ -8,7 +8,7 @@ This guide maps Pivot's architectural concepts to actual file paths, helping you
 |---------|-------------|-------------|
 | `pivot repro` | `packages/pivot/src/pivot/cli/repro.py` → `Engine.run(exit_on_completion=True)` | DAG-aware batch execution |
 | `pivot run` | `packages/pivot/src/pivot/cli/run.py` → `Engine.run(exit_on_completion=True)` | Single-stage execution |
-| `pivot list` | `packages/pivot/src/pivot/cli/list.py` | Stage listing |
+| `pivot list` | `packages/pivot/src/pivot/cli/list_cmd.py` | Stage listing |
 | `pivot status --explain` | `packages/pivot/src/pivot/cli/status.py` → `status.get_pipeline_explanations()` | Change detection explanation |
 | `pivot repro --watch` | `packages/pivot/src/pivot/cli/repro.py` → `Engine.run(exit_on_completion=False)` | Watch mode |
 
@@ -238,9 +238,9 @@ Test structure mirrors source:
 |--------|-------|
 | `packages/pivot/src/pivot/fingerprint.py` | `packages/pivot/tests/fingerprint/` |
 | `packages/pivot/src/pivot/executor/` | `packages/pivot/tests/execution/test_executor.py` |
-| `packages/pivot/src/pivot/cli/` | `packages/pivot/tests/integration/test_cli_*.py` |
+| `packages/pivot/src/pivot/cli/` | `packages/pivot/tests/cli/test_<command>.py` |
 
-See `tests/CLAUDE.md` for testing guidelines.
+See [Testing Guide](../contributing/testing.md) for testing guidelines.
 
 ## Adding Features
 
@@ -249,7 +249,7 @@ See `tests/CLAUDE.md` for testing guidelines.
 1. Create `packages/pivot/src/pivot/cli/mycommand.py`
 2. Use `@cli_decorators.pivot_command()` decorator
 3. Add to `packages/pivot/src/pivot/cli/__init__.py`
-4. Add tests in `packages/pivot/tests/integration/test_cli_mycommand.py`
+4. Add tests in `packages/pivot/tests/cli/test_mycommand.py`
 
 See [CLI Development](../contributing/cli.md)
 

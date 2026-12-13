@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import collections
+import functools
+import json
+import pathlib
+import re
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -22,11 +26,12 @@ from pivot.types import (
     TuiWatchMessage,
     WatchStatus,
 )
+from pivot_tui import event_poller
 from pivot_tui import run as run_tui
 from pivot_tui.client import StagesResult
 from pivot_tui.screens import ConfirmCommitScreen
 from pivot_tui.testing import FakeRpcServer
-from pivot_tui.types import LogEntry, StageInfo, TuiExpandedMessage
+from pivot_tui.types import LogEntry, StageInfo, TuiExpandedMessage, TuiMessage
 from pivot_tui.widgets import (
     StageListPanel,
     StageLogPanel,
@@ -36,9 +41,10 @@ from pivot_tui.widgets import (
 from pivot_tui.widgets import status as tui_status
 
 if TYPE_CHECKING:
-    import pathlib
+    from collections.abc import Awaitable, Callable
 
     from pytest_mock import MockerFixture
+    from textual.pilot import Pilot
 
     from pivot.registry import PipelineLike
 
@@ -1754,3 +1760,127 @@ async def test_reload_drops_a_removed_template_and_adds_a_new_one() -> None:
 
         assert app._stage_order == ["demo/plan", "demo/build"]
         assert "not yet expanded" in _row_text(app, "demo/build")
+
+
+def _helper_raw_reason_fixture() -> dict[str, str]:
+    path = (
+        pathlib.Path(__file__).resolve().parents[2] / "pivot/tests/fixtures/raw_reason_guard.json"
+    )
+    return json.loads(path.read_text())
+
+
+def _helper_post_reason_update(
+    app: run_tui.PivotApp,
+    decoded: list[TuiStatusMessage],
+    received: anyio.Event,
+    message: TuiMessage,
+) -> None:
+    if message["type"] == TuiMessageType.STATUS:
+        decoded.append(message)
+        if message["status"] != StageStatus.IN_PROGRESS:
+            received.set()
+    app.post_message(run_tui.TuiUpdate(message))
+
+
+def _helper_inject_reason(server: FakeRpcServer, stage: str, reason: str) -> None:
+    server.inject_event(
+        {
+            "type": "stage_started",
+            "stage": stage,
+            "index": 1,
+            "total": 1,
+            "run_id": "raw-reason-guard",
+        }
+    )
+    server.inject_event(
+        {
+            "type": "stage_completed",
+            "stage": stage,
+            "index": 1,
+            "total": 1,
+            "status": "failed",
+            "reason": reason,
+            "display_reason": reason,
+            "duration_ms": 1250,
+            "run_id": "raw-reason-guard",
+        }
+    )
+
+
+async def _helper_show_raw_reason(
+    socket_path: pathlib.Path,
+    server: FakeRpcServer,
+    stage: str,
+    width: int,
+    check: Callable[[run_tui.PivotApp, Pilot[None]], Awaitable[None]],
+) -> None:
+    """Serve ``stage`` failing with the shared raw reason from ``server`` to a watch-mode app
+    ``width`` columns wide through the RPC client and the event poller; once the poller decoded
+    the raw reason unchanged, run ``check`` on the app, then stop the poller, client and server."""
+    reason = _helper_raw_reason_fixture()["raw"]
+    await server.start(socket_path)
+    client = pivot_tui.rpc_client_impl.RpcPivotClient()
+    try:
+        await rpc_helpers.wait_for_socket(socket_path)
+        await client.connect(socket_path)
+        app = run_tui.PivotApp(stage_names=[stage], watch_mode=True, socket_path=socket_path)
+        decoded = list[TuiStatusMessage]()
+        received = anyio.Event()
+        poller = event_poller.EventPoller(
+            client,
+            functools.partial(_helper_post_reason_update, app, decoded, received),
+        )
+        app.set_event_poller(poller)
+        async with app.run_test(size=(width, 40)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            _helper_inject_reason(server, stage, reason)
+            async with anyio.create_task_group() as group:
+                group.start_soon(poller.run)
+                try:
+                    with anyio.fail_after(10):
+                        await received.wait()
+                    await pilot.pause()
+                    assert [message["reason"] for message in decoded] == ["", reason]
+                    await check(app, pilot)
+                finally:
+                    poller.stop()
+    finally:
+        await client.disconnect()
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_completed_reason_from_rpc_stays_raw_and_keeps_history_rendering(
+    tmp_path: pathlib.Path,
+) -> None:
+    fixture = _helper_raw_reason_fixture()
+    server = FakeRpcServer()
+    server.set_stages(["demo/fail"])
+
+    async def check(app: run_tui.PivotApp, pilot: Pilot[None]) -> None:
+        await pilot.press("H")
+        await pilot.pause()
+        table = app.screen.query_one("#history-table", textual.widgets.Static)
+        shown = str(table.render())
+        assert shown.split("\n")[-1].split(" │ ")[-1] == fixture["history_reason"]
+
+    await _helper_show_raw_reason(tmp_path / "raw-history.sock", server, "demo/fail", 160, check)
+
+
+@pytest.mark.asyncio
+async def test_failed_template_reason_from_rpc_keeps_full_log_rendering(
+    tmp_path: pathlib.Path,
+) -> None:
+    fixture = _helper_raw_reason_fixture()
+    server = FakeRpcServer()
+    server.set_stages([])
+    server.set_templates({"demo/cut": []})
+
+    async def check(app: run_tui.PivotApp, _pilot: Pilot[None]) -> None:
+        assert app.selected_stage_name == "demo/cut"
+        panel = app.query_one("#stage-logs", StageLogPanel)
+        shown = [re.sub(r"^\[\d{2}:\d{2}:\d{2}\] ", "", strip.text) for strip in panel.lines]
+        assert shown == [fixture["tui_logs"]]
+
+    await _helper_show_raw_reason(tmp_path / "raw-template.sock", server, "demo/cut", 600, check)

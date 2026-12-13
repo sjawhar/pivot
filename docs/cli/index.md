@@ -40,8 +40,9 @@ All commands support:
 
 **Output.** Three rules hold for every command:
 
-- **URL credentials are hidden.** Any URL Pivot prints — an import's repository URL, a remote
-  cache URL, a URL in a warning, a log line or an error — shows `***` in place of its user-info:
+- **URL credentials are hidden, with logging exceptions below.** URLs Pivot prints — an import's
+  repository URL, a remote cache URL, a URL in a warning, its own log lines, native
+  `logging.Formatter` output or an error — show `***` in place of their user-info:
   `https://user:token@host/repo.git` prints as `https://***@host/repo.git`. So does a URL in a
   stage's reason or an error text in `--json` and `--jsonl` output, in the reason `pivot list`
   and `pivot params` give a mapped stage not yet expanded, in the
@@ -65,14 +66,78 @@ All commands support:
   source repository of `pivot import`), shows as `***` in the error when it holds `@`, `:`, `/`
   or a control character, and as written otherwise:
   `pivot push --remote 's3://u:pw@bucket/x'` prints `Error: Remote '***' not found`.
-- **Control characters are escaped in text output.** A value Pivot read from a file (a `.pvt`
-  file, a lock file, `.pivot/config.yaml`, `params.yaml`, a remote listing) prints each control
-  character as visible text (`\x1b`), tab and newline included, so one value stays on one line
-  and a crafted repository cannot drive the terminal. Control characters here are C0 (U+0000
-  to U+001F), DEL (U+007F), C1 (U+0080 to U+009F), and the 11 Unicode layout characters U+202A
-  to U+202E, U+2066 to U+2069, U+2028 and U+2029. A code point below 0x100 prints as `\xNN`;
-  the others print as `\uNNNN` with lower-case hexadecimal digits (`\u202e` for U+202E).
-  `--json` output is unchanged: JSON escapes these characters itself.
+  A custom log formatter's output keeps URL credentials as written. So does the collected
+  terminal output of a `StreamHandler` subclass with its own `emit` or `handle`, even with a
+  native formatter; on a pipe, that subclass's native formatter hides credentials as usual.
+- **Control characters are escaped in plain text output.** Every text Pivot did not write itself
+  — a file name or path, a command-line argument, a value read from a file (a `.pvt` file, a lock
+  file, `.pivot/config.yaml`, `params.yaml`, a remote listing), or a library's error, log or
+  warning message — prints each control character as visible text (`\x1b`), tab (`\x09`),
+  carriage return (`\x0d`) and newline (`\x0a`) included, so one value stays on one line and a
+  crafted name or message cannot restyle the terminal or inject extra lines. Pivot's own words,
+  numbers, ANSI colours and authored multi-line layout (lists, `Tip:` lines, traceback frames)
+  stay as written. Control characters here are C0 (U+0000 to U+001F), DEL (U+007F), C1 (U+0080 to
+  U+009F), and the 11 Unicode layout characters U+202A to U+202E, U+2066 to U+2069, U+2028 and
+  U+2029. A code point below 0x100 prints as `\xNN`; the others print as `\uNNNN` with lower-case
+  hexadecimal digits (`\u202e` for U+202E). Stored paths (in locks, `.pvt` files and restored
+  files), `--json` / `--jsonl` output, agent RPC payloads, and TUI / Rich console output keep the
+  original raw value (JSON escapes control characters itself, and Rich / TUI output escapes
+  controls and markup through its own renderer).
+  The invoked executable's name is escaped in usage, help and `Try '... --help'` hints too.
+  Its actual name, command-line arguments and generated shell completion source stay unchanged.
+  Stream handlers on the process's standard output or standard error, including Python's
+  `lastResort` handler, follow the rules below without changing the record or its values.
+  With a native `logging.Formatter` (or Pivot's own), each outside field is escaped and the
+  handler keeps its own format, prefixes and layout, on a terminal and a pipe alike.
+  A custom formatter's text has every control character escaped on a terminal, its own colours,
+  tabs and line breaks included, and prints as written on a pipe or a redirected file.
+  The handler's terminator stays as written.
+  For a `StreamHandler` subclass with its own `emit` or its own `handle`, defined on its class
+  or bound on the instance, Pivot collects writes to the handler's `stream` on a terminal when a
+  logger, a `logging.handlers.QueueListener` or the flush of a `logging.handlers.MemoryHandler`
+  hands it a record; an own `emit` is also collected when other code calls the handler's base
+  `handle`. Collection lasts for the whole call of a subclass's own `handle`, with or without an
+  `emit` of its own, including writes before and after `emit`.
+  The combined text appears when `emit`, or an own `handle`, returns or raises. Every control
+  character is escaped except one final line feed. This escapes even a native formatter's own
+  tabs and colours and a terminator tab written by `super().emit`. URL credentials in this
+  collected terminal output stay as written; on a pipe, the native formatter hides them.
+  While the TUI runs, a plain handler keeps the native formatting and an own `handle` is still
+  collected. Any wrapper of `handle` other than Pivot's own, such as a `functools.partial`,
+  counts as an own `handle`.
+  A stream object that the handler's code reads from `stream` during a collecting call and keeps
+  stays bound to its original stream: later writes through it collect into a collecting call of
+  that same handler on that stream, and otherwise pass unchanged to that stream, even after
+  `setStream`. The handler's class never changes. While a collecting call of a class's instances
+  runs, and until any writes queued behind its end are written, the class's own attributes show
+  Pivot's wrapper in place of its `stream` property, also on a subclass that inherits the
+  property; the class's attributes are as before once that work ends.
+  On a pipe or a redirected file, writes appear immediately and formatting follows the
+  native or custom rule above. Four cases are outside this output rule: writes to another
+  stream object, such as directly to `sys.__stderr__`; a direct call of a subclass's own
+  `handle` by other code, not through a logger, a `QueueListener` or a `MemoryHandler`'s flush,
+  whose base `handle` then emits as it does for a handler without an own `handle`; writes that
+  a subclass's own `handle` makes to its stream after another thread replaced that stream during
+  the call, with `setStream` or by assignment, which reach the terminal as written, and a
+  `setStream` from another thread that lands while Pivot swaps its collector in or puts the
+  stream back, which can be undone (do not swap a handler's stream from another thread while it
+  logs); and a call whose stream descriptor's defining class and handler class are both
+  immutable. That last call runs unchanged.
+  Collection also costs a stall where a stream's `flush()` waits for another thread's write to
+  it: when a thread started in a context copied during a collecting call on a terminal logs
+  through the handler and then waits in that `flush()` for a third thread's write straight to the
+  handler's stream, Pivot queues that write behind the waiting thread's text, so the `flush()`
+  waits until it gives up, or for ever if it never does; a terminal's, a file's or a pipe's
+  `flush()` never waits on another writer.
+  `rich.logging.RichHandler` is not a `StreamHandler` and is not covered.
+  Native Python `stack_info=True` logs keep Python's stack layout and escape each frame's
+  filename, function name and source text. Their raw stack text and caller metadata stay unchanged.
+  Opaque stack strings and cached exception text are escaped as outside text.
+  The console command protects logs and warnings through process exit.
+  Embedded invocations restore the caller's diagnostic hooks, log handlers and levels.
+  File, queue, socket and in-memory handlers on other streams, and raw stage stdout and stderr,
+  keep the original values. [CLI Development](../contributing/cli.md#diagnostic-messages)
+  describes how Pivot applies these rules.
 - **`--json` and `--jsonl` are strict JSON.** A non-finite float prints as the string
   `"Infinity"`, `"-Infinity"` or `"NaN"`, so a strict RFC 8259 parser reads every document. See
   [CI Integration](../guides/ci-integration.md#pivot-status-json).
@@ -234,7 +299,7 @@ pivot repro [STAGES...] [OPTIONS]
 | `--keep-going` / `-k` | Continue running stages after failures. Skip only the stages downstream of a failed stage. With `--all`, a missing input file does not stop the other stages. Pivot excludes each stage that reads the file, and every stage downstream of it. A `Skipping:` line names each stage that reads the file, and the file. With `--watch`, a missing tracked file (`.pvt`) still stops the run. Without `--watch`, an excluded named target makes the command exit 1 after the other targets run. Without `--watch`, `--dry-run` and `--explain` exclude the same stages and targets as the run (`--explain` with `--fail-fast` too is not this mode). A missing tracked file that is, lies inside or holds a stage output still stops the run before any stage runs. If that output belongs to an instance of a mapped stage, that mapped stage fails instead and adds no instance. `--dry-run` shows a mapped stage that the run fails this way, or for any other refusal of its expansion (such as an incremental output not in the cache), as one row that would not run (`would_run: false`), with the run's reason, and each mapped stage mapped over its instances, directly or through other mapped stages, which the run blocks (`WILL BE BLOCKED` in `--explain`), as one row that would not run, naming it. A mapped stage whose producer is current only because `pivot pull` would restore it, and whose producer's listing cannot be read, is shown as not yet expanded instead: the run never pulls, so it runs that producer again and reads the listing that the producer writes. With `--no-commit` too, the dry run does not read that producer's directory on disk, which the run replaces. Any other refusal of such a mapped stage still shows as a row that would not run: the dry run takes the files that the producer's recorded listing names as the files that the producer writes again, so the run meets the same refusal. |
 | `--serve` | Start RPC server for agent control (requires --watch) |
 | `--allow-uncached-incremental` | Allow running stages with incremental output files not in cache |
-| `--checkout-missing` | Restore tracked files that do not exist on disk from the cache before running. Without `--watch`, `--all --keep-going` then excludes only the stages that read a file that the restore does not bring back: one that the cache lacks, or one whose restore fails, with a `Cannot restore` warning, because the restore could not write it (this user cannot write in and search its nearest existing directory) or read its cache objects, because a socket, a FIFO or a device, or a symlink to one, stands in its place (the restore neither replaces nor opens it), or because it lies in a tracked directory whose committed listing is stale, empty or unreadable with no cached copy. `--dry-run` and `--explain` restore nothing. With `--all --keep-going`, and neither `--watch` nor `--fail-fast`, they count as present each path that the restore brings back: the file or directory itself, and each file and subdirectory that the directory's listing holds. So a stage that reads one of those paths is not excluded for it. A path that the restore does not create, such as a file that the restored directory's listing does not hold, still excludes its stage, as in the run. A stage that reads a created directory holding a missing tracked file that the restore does not bring back is excluded too, as in the run. On a cache whose filesystem is read-only here, the run's restore copies each object, and they read each object as the copy does. They write nothing, so they cannot tell that the run cannot register the project in the cache (a cache register that this user cannot write): the run then stops before any stage runs, while they list the stages. Limit: they take the hash of a cached tracked file from its `.pvt` only for a stage that reads the file or directory itself, or a file of the directory's listing. When a stage reads a directory that holds a cached tracked file, a subdirectory of a restored directory, or a path that reaches a cached tracked file through a symlink, the stage is listed, but its `would_run` and reason come from the files as they are on disk. So when that stage is the producer of a mapped stage, or is upstream of that producer, the dry run can show the producer as one that runs and the mapped stage as one row that is not yet expanded, while the run restores the file, finds the producer current and runs the mapped stage's instances. For such a mapped stage, `--dry-run` and `--explain` print one `Notice:` line on stderr, but only where the run may expand it. The mapped stage waits for its producer. Of the producer and the stages upstream of it, each stage that would run for a reason of its own, not only because a stage upstream of it runs, reads such a path, and its explanation, computed again with each such path at the hash that the stage's lock recorded, says that the stage would not run. No stage of them that would not run reads such a path: the restore changes what that stage reads, so the run runs it. So there is no notice when one of those stages has not run before, is forced (`--force`), or has any other change, such as its code, its params or another input. The notice says that the run *may* expand the mapped stage, because the restore can bring back contents other than the ones the stage last read. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents, the restored file's mode differs (a single file's `.pvt` records no executable bit), or the stage never read the file (it was tracked after the stage's last run). It names the mapped stage, the stage that reads the path (the producer, when the producer is one of those stages), the path and the tracked file. The JSON document on stdout does not change. |
+| `--checkout-missing` | Restore tracked files that do not exist on disk from the cache before running. Without `--watch`, `--all --keep-going` then excludes only the stages that read a file that the restore does not bring back: one that the cache lacks, or one whose restore fails, with a `Cannot restore` warning, because the restore could not write it (this user cannot write in and search its nearest existing directory) or read its cache objects, because a socket, a FIFO or a device, or a symlink to one, stands in its place (the restore neither replaces nor opens it), or because it lies in a tracked directory whose committed listing is stale, empty or unreadable with no cached copy. `--dry-run` and `--explain` restore nothing. With `--all --keep-going`, and neither `--watch` nor `--fail-fast`, they count as present each path that the restore brings back: the file or directory itself, and each file and subdirectory that the directory's listing holds. So a stage that reads one of those paths is not excluded for it. A path that the restore does not create, such as a file that the restored directory's listing does not hold, still excludes its stage, as in the run. A stage that reads a created directory holding a missing tracked file that the restore does not bring back is excluded too, as in the run. On a cache whose filesystem is read-only here, the run's restore copies each object, and they read each object as the copy does. They write nothing, so they cannot tell that the run cannot register the project in the cache (a cache register that this user cannot write): the run then stops before any stage runs, while they list the stages. Limit: they take the hash of a cached tracked file from its `.pvt` only for a stage that reads the file or directory itself, or a file of the directory's listing. When a stage reads a directory that holds a cached tracked file, a subdirectory of a restored directory, or a path that reaches a cached tracked file through a symlink, the stage is listed, but its `would_run` and reason come from the files as they are on disk. So when that stage is the producer of a mapped stage, or is upstream of that producer, the dry run can show the producer as one that runs and the mapped stage as one row that is not yet expanded, while the run restores the file, finds the producer current and runs the mapped stage's instances. For such a mapped stage, `--dry-run` and `--explain` print one `Notice:` line on stderr, but only where the run may expand it. The mapped stage waits for its producer. Of the producer and the stages upstream of it, each stage that would run for a reason of its own, not only because a stage upstream of it runs, reads such a path, and its explanation, computed again with each such path at the hash that the stage's lock recorded, says that the stage would not run. No stage of them that would not run reads such a path: the restore changes what that stage reads, so the run runs it. So there is no notice when one of those stages has not run before, is forced (`--force`), or has any other change, such as its code, its params or another input. The notice says that the run *may* expand the mapped stage, because the restore can bring back contents other than the ones the stage last read. The notice is wrong when the restore does not give back exactly what the stage last read: another file of the read directory changed or was added, the file was tracked again with new contents or another executable bit, its `.pvt` was written before Pivot recorded executable bits and so restores without the bit a file the stage read as executable, or the stage never read the file (it was tracked after the stage's last run). It names the mapped stage, the stage that reads the path (the producer, when the producer is one of those stages), the path and the tracked file. The JSON document on stdout does not change. |
 | `--allow-missing` | Allow missing dep files if tracked (`.pvt` exists). Only affects `--dry-run` and `--explain`. Refused (exit 2) with `--all --keep-going` and neither `--watch` nor `--fail-fast`: that mode excludes each stage with a missing input. |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
 | `--remote-run-cache` / `--no-remote-run-cache` | Restore a stage that no lock matches and the local run cache has no row for from the default remote's run-cache row, with no run; a row that cannot restore it is named on stderr and the stage runs. `--dry-run` and `--explain` show a stage such a row would restore as skipped (`remote run cache`), restoring nothing and putting nothing from the remote into the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Refused (exit 2) with `--watch`, `--serve` and `--tui`, with `--dry-run` or `--explain` too. Default: the `remote.run_cache` config key ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
@@ -350,7 +415,7 @@ pivot status [STAGES...] [OPTIONS]
 | `--stages-only` | Show only pipeline status |
 | `--tracked-only` | Show only tracked files |
 | `--remote-only` | Show only remote status |
-| `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload (it lists the remote), and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds |
+| `--remote` / `-r` | Include remote sync status: the files an untargeted `pivot push` would upload, and the files an untargeted `pivot pull` would download, as `pivot pull --dry-run` counts them: those the `.pvt` files and stage locks reference that the local cache lacks and the remote holds. It lists the remote: a file counts as on the remote only when the listing holds it, whatever the remote index records. It then drops from the remote index each entry the listing lacks, and records each cached file the listing holds |
 | `--check-imports` | Check for import updates (requires network). JSON adds an `imports` field. |
 | `--remote-run-cache` / `--no-remote-run-cache` | Decide each stage as `pivot repro --remote-run-cache` would: a stage that no lock matches and that a local run-cache row, or the default remote's, would restore is cached (reason `local run cache` or `remote run cache`), and JSON names its source (`"source": "local"` or `"remote"`); nothing is restored and nothing from the remote enters the cache (a directory listing the cache lacks is read from the remote into a temporary directory). Default: the `remote.run_cache` config key |
 | `--all` | Show status across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
@@ -374,7 +439,7 @@ other `.pvt` in an output, such as a user's sidecar or one this version of Pivot
 instead of recording it as the stage's output. A refusal fails that stage alone: the command
 still commits the other stages, lists the refused one under `Failed`, and exits 1.
 
-The code a lock records depends on where the outputs came from. If they are the outputs a `pivot repro --no-commit` run wrote (or restored from the run cache), unchanged since, the lock records the code that run ran, so an edit made while it ran, or since, still reruns the stage. Those outputs came from the inputs that run read: when a dependency or a param has changed since, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock; run the stage again. It refuses too when the run's record holds no inputs (an older Pivot wrote it). It does not refuse when the stage's lock already records those outputs with the current inputs (a later run skipped the stage from its lock and left the run's record): it commits the stage as its lock records it, and when the run's static code is the lock's it adds the run's rerun marks too, so the next `pivot repro` reruns the stage. A stage that `--no-commit` skipped because its lock was current writes no record and removes none: a record an earlier `--no-commit` run left still decides, and a stage with no record at all has its commit record what is on disk without checking its inputs. Otherwise (outputs edited by hand, or written another way) the lock records the code on disk now: the "trust me" path. It keeps each rerun mark that the stage's lock or its `--no-commit` record holds for that code: each speaks for a run of its own code on its own inputs. When neither is of the code and the inputs on disk now, one holds a mark, for other code, of a module its run imported that the fingerprint does not cover or whose source Pivot cannot read, and the commit carries no such mark, `pivot commit` refuses that stage instead and writes no lock, since nothing records which modules the new code imports at run time: run the stage again. A mark that a module changed after Pivot loaded it refuses nothing: a run of the code on disk now in a new pivot process records the same fingerprint without it. Over a lock of the code now on other inputs, with no mark anywhere, the commit records no mark: no run saw the code now on the inputs now.
+The code a lock records depends on where the outputs came from. If they are the outputs a `pivot repro --no-commit` run wrote (or restored from the run cache), unchanged since, the lock records the code that run ran, so an edit made while it ran, or since, still reruns the stage. Those outputs came from the inputs that run read: when a dependency (its bytes or its executable bit) or a param has changed since, `pivot commit` refuses the stage, naming each one that changed (`params.<name>` for a param), and writes no lock; run the stage again. It refuses too when the run's record holds no inputs, or no executable bits (an older Pivot wrote it). It does not refuse when the stage's lock already records those outputs with the current inputs (a later run skipped the stage from its lock and left the run's record): it commits the stage as its lock records it, and when the run's static code is the lock's it adds the run's rerun marks too, so the next `pivot repro` reruns the stage. A stage that `--no-commit` skipped because its lock was current writes no record and removes none: a record an earlier `--no-commit` run left still decides, and a stage with no record at all has its commit record what is on disk without checking its inputs. Otherwise (outputs edited by hand, or written another way) the lock records the code on disk now: the "trust me" path. It keeps each rerun mark that the stage's lock or its `--no-commit` record holds for that code: each speaks for a run of its own code on its own inputs. When neither is of the code and the inputs on disk now, one holds a mark, for other code, of a module its run imported that the fingerprint does not cover or whose source Pivot cannot read, and the commit carries no such mark, `pivot commit` refuses that stage instead and writes no lock, since nothing records which modules the new code imports at run time: run the stage again. A mark that a module changed after Pivot loaded it refuses nothing: a run of the code on disk now in a new pivot process records the same fingerprint without it. Over a lock of the code now on other inputs, with no mark anywhere, the commit records no mark: no run saw the code now on the inputs now.
 
 **Options:**
 
@@ -396,8 +461,10 @@ pivot history [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--limit` / `-n N` | Number of runs to show |
+| `--limit N` / `-n N` | Maximum number of runs to show (at least 1; default: 10) |
 | `--json` | Output as JSON |
+
+Limits below 1 are usage errors and exit 2.
 
 ---
 
@@ -483,6 +550,7 @@ Every committed listing file a stage's lock records, its outputs' and its direct
 hash to its record; one that does not fails that stage, naming the file and how to put it right.
 With no stage named, `pivot verify` also checks each tracked directory's `<path>.pvt.listing`
 against its `.pvt`, whether or not a stage reads it, and fails naming that path.
+The plain-text result row escapes control characters in that path; `--json` keeps the raw path.
 
 **Arguments:**
 
@@ -653,6 +721,35 @@ destinations retain the metadata and parent-alias checks.
 Checkout summaries count restored, skipped, and missing **files**. Each file in a directory output
 counts separately.
 
+Checkout finishes independent targets even when a target differs from its recorded content or
+its directory listing cannot be looked up. It prints the complete restore summary, names each
+failed target and its error, and exits 1. A listing lookup failure is not a cache miss: checkout
+does not suggest pulling remote data for it. If a failed listing leaves a selected `.pvt`
+file's membership undecided, that sidecar is reported as failed, not as an unknown target,
+and remains unchanged. Without explicit targets, both the directory and its undecided
+sidecars are reported as failed; neither is restored. A mapped stage whose producer is current
+but whose producer's listing cannot be looked up stays unexpanded and is reported as not
+restored; other mapped stages can still expand and restore. When that producer's output is
+absent instead, the producer is not current, its mapped stages wait for it as usual, and its
+output is reported as failed.
+
+With explicit targets, listing failures affect only selected paths and stage outputs, sources
+of selected mapped stages, and undecided sidecars inside selected targets. Healthy selected
+targets still restore. Unselected listing failures produce no failure report and do not change
+the exit status. Selecting only a failed mapped stage does not restore unrelated targets.
+
+Missing ordinary tracked files and stage outputs keep the `pivot pull` hint. Missing imports
+instead show `pivot update -- <sidecar>`, using the project-relative, shell-quoted `.pvt` path,
+including when its `path:` names a different target. The `--` ends command options, so a
+sidecar path beginning with `-` is read as a target, not an option. Update downloads the version
+the import's recorded ref names **now**, not necessarily the recorded bytes: a branch or tag may
+have moved since the import. Imports restored successfully from the cache show no missing-data hint.
+
+Control-path refusals still stop checkout before any restore, also when the refused target's
+listing lookup failed. With `--force`, an ownership refusal also stops all selected replacements
+before any restore; a target whose listing lookup failed is excluded from those replacements,
+not allowed to bypass ownership checks.
+
 Before publishing a directory restored file by file, Pivot checks its staged filenames, content
 hashes, executable bits and directories against the recorded listing, including links restored
 from a legacy cache. A mismatch, including filenames collapsing on a case-insensitive filesystem,
@@ -687,7 +784,7 @@ Retrieve files or stage outputs from a specific git revision.
 
 Each output comes from the local cache, then git, then the remote: `get` downloads the cache objects the output is missing and restores it from the cache. An output that fails is reported with its reason; `get` still restores and reports the other targets. An object the remote does not serve (missing, corrupt, refused with an HTTP status, or a download that breaks off) fails only the outputs that need it. If no connection to the remote can be made (a DNS failure, a refused connection, a connect timeout, a TLS failure or a proxy that cannot be connected to, after `remote.retries` retries; on S3 also a connection reset on every retry), `get` stops using the remote for the rest of the command: each later output that needs it fails naming the remote, even if the remote would answer by then, so run `get` again. Missing or refused credentials do not stop it: each output that needs the remote tries again.
 
-A target whose `.pvt` file at the revision has a field `get` cannot use fails naming the file and that field: a `path` or `hash` that is not a string, a `manifest` that is not a list, a manifest entry that is not a mapping, lacks `relpath`, `hash` or `isexec`, or whose `relpath` or `hash` is not a string, and a manifest `relpath` or an `empty_dirs` entry holding a NUL byte. A target already in the workspace is skipped first, as for a valid `.pvt` file. A `.pvt` file that is not the shape pivot writes (a mapping with `path`, `hash` and `size`, and only keys pivot writes) is not read as a `.pvt` file, nor is one whose fields `get` can use but whose `path` is absolute or holds `..`: `get` looks the target up in git, and stops before restoring anything if git does not track it.
+A target whose `.pvt` file at the revision has a field `get` cannot use fails naming the file and that field: a `path` or `hash` that is not a string, a `manifest` that is not a list, a manifest entry that is not a mapping, lacks `relpath`, `hash` or `isexec`, or whose `relpath` or `hash` is not a string, and a manifest `relpath` or an `empty_dirs` entry holding a NUL byte. A target already in the workspace is skipped first, as for a valid `.pvt` file. A `.pvt` file that is not the shape pivot writes (a mapping with `path`, `hash` and `size`, only keys pivot writes, and an `isexec` of `true` or `false` when it has one) is not read as a `.pvt` file, nor is one whose fields `get` can use but whose `path` is absolute or holds `..`: `get` looks the target up in git, and stops before restoring anything if git does not track it. A tracked file comes back with the executable bit its `.pvt` records, also when `get` writes it from git's content; a `.pvt` with no `isexec`, which Pivot 0.14.0 and earlier releases wrote, restores the file without the bit.
 
 ```bash
 pivot get TARGETS... --rev REVISION [OPTIONS]
@@ -707,7 +804,7 @@ pivot get TARGETS... --rev REVISION [OPTIONS]
 | `--checkout-mode MODE` | `symlink`, `hardlink`, or `copy` |
 | `--force` / `-f` | Overwrite existing files. Refuses, before changing anything, when a replaced path holds another user's file: a stage output or an `--output` path that holds a tracked file or `.pvt` sidecar, or a tracked path that holds another tracked file, import or `.pvt` sidecar beneath it. Each target is checked again before its replacement is built and once more at its swap, over the old entry once it is moved aside: one that a user's file entered meanwhile, even while its replacement was being built, fails alone, named, and the others are still restored. A target whose `.pvt` is not valid is only reported, so it refuses nothing. A tracked file restored over a file is always overwritten |
 
-A downloaded cache object has no executable bit, so an executable file in a directory output cannot be hard-linked or symlinked to it. With a mode order that has no `copy` (`--checkout-mode hardlink` or `symlink`, or a `cache.checkout_mode` without `copy`), that output fails with an error naming the file. The default order, hardlink, symlink, copy, ends with `copy`, which restores the bit.
+A cache object has one mode, and a file hard-linked or symlinked to it has that mode. A downloaded cache object has no executable bit, so an executable file, a single-file output or tracked file or a file in a directory output, cannot be hard-linked or symlinked to it; nor can a single file whose executable bit is not its object's, such as the second of two files with the same bytes and other bits. With a mode order that has no `copy` (`--checkout-mode hardlink` or `symlink`, or a `cache.checkout_mode` without `copy`), the restore of such a file fails with `CacheModeCollisionError` naming the file, and leaves the workspace path as it stood: an absent file stays absent, a file with older bytes keeps them and its mode, and a directory output keeps its old directory. The same holds for a restore from a shared run-cache row and for `pivot pull`. The leave-out dry run, `pivot repro --all --keep-going --checkout-missing --dry-run`, names that refusal for a missing tracked file, as the run's `--checkout-missing` restore meets it. A plain `pivot pull` (`--only-missing`, its default) skips a file that already exists before any mode check; `pivot pull --force` reaches the refusal. The default order, hardlink, symlink, copy, ends with `copy`, which restores the bit.
 
 **Examples:**
 
@@ -939,14 +1036,14 @@ pivot push [TARGETS...] [OPTIONS]
 
 - `TARGETS` - Stage names or file paths to push (optional, pushes all if not specified). A target sends what `pivot pull` of the same target fetches: the stage's outputs and the objects its lock lists under `reads`, or the file's or tracked path's objects. A mapped stage's instance also sends the producer listing a clone needs to expand it. Push fetches nothing, so a mapped stage whose producer listing is neither committed nor cached cannot expand, and a push of it or of an instance, by name or output path, fails saying so. A target that is not a stage, stage output or tracked path fails, naming it.
 
-A file the remote lacks and the local cache does not hold fails the push (exit 1), naming its hash.
+Before it skips a file, the push asks the remote whether it holds it: it asks about every file it considers, in one batch, whatever the remote index records ([Push Outputs](../guides/remote-storage.md#push-outputs)). A file deleted from the remote is sent again from the local cache. A file the remote lacks and the local cache does not hold fails the push (exit 1), naming its hash.
 
 **Options:**
 
 | Option | Description |
 |--------|-------------|
 | `--remote` / `-r NAME` | Remote name (uses default if not specified) |
-| `--dry-run` / `-n` | Show how many files a push would upload, asking the remote which it holds; fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does |
+| `--dry-run` / `-n` | Show how many files a push would upload, asking the remote about every file as the push does; it reads and writes no remote index entry, and fails as the push would for a file it could not send. A committed listing the push would store in the cache before uploading it counts as the cache's and is not stored; reading a lock an older pivot wrote stores in the cache the directory listings that lock holds inline, creating the cache directory when there is none, as every command that reads such a lock does |
 | `--jobs` / `-j N` | Parallel upload jobs (default: 20) |
 | `--remote-run-cache` / `--no-remote-run-cache` | Also push the run-cache row of each stage pushed that has a lock and a local row at its key, once the remote itself holds every object the row names, and print how many rows had each outcome; a row push that fails fails the push (exit 1), and each stage whose row push failed is named on stderr, as is each stage whose row was left because the remote's row at its key cannot be read (it does not parse, or the objects it names cannot be known) or names other outputs than the stage declares. With `--dry-run`, the dry run decides each stage's row push by the push's own rules and, beyond the inline listings `--dry-run` says a lock read stores, writes nothing on the remote, in the cache or in the remote index. It asks the remote itself which of each stage's objects it holds, counting a committed listing the push would store in the cache as the cache's without storing it; then it reads the row already at the stage's key, its bytes alone, and checks it as the push does. A directory listing that row names and the cache lacks is taken from such a committed listing, else read from the remote when the remote holds it, through a temporary directory that it removes, and each listing is checked against the row's file count and size for its directory. It names on stderr, in the push's words, each stage whose lock, a directory listing its lock records, or local row cannot be read; each stage with a lock, with or without a row to push, one of whose objects is in neither the local cache nor the remote; and each stage whose row on the remote cannot be read or checked, or is an unreadable row the push leaves in place. It exits 1 for each of these but an unreadable row left in place, and names each other stage with a row to push as one whose row it would push. It foresees no later upload or write failing and no row another writer changes meanwhile, and its requests keep to the push's limit on requests at once. With `--remote NAME`, the rows go to that remote. Default: the `remote.run_cache` config key ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
 | `--all` | Push all stages (ignore target filtering) |
@@ -1067,7 +1164,17 @@ Update imported artifacts from their source repositories.
 pivot update [TARGETS...] [OPTIONS]
 ```
 
-If no TARGETS specified, updates all imports found in the project.
+With no targets, updates all imports found in the project. Ordinary tracked files are ignored.
+If no imports are found, prints `No imports found to update.` and exits 0.
+
+An explicit target may name a data file or its `.pvt` sidecar. Each missing, unreadable,
+malformed, or non-import sidecar is reported on stderr with its actual `.pvt` path. Other valid
+imports still update, but the command exits 1 if any named target is invalid, including when none
+are valid. With `--dry-run`, valid imports are checked without modifying files; invalid named
+targets still make the command exit 1.
+
+A named sidecar must be a regular file (symlinks are followed). A FIFO or any other
+non-regular sidecar is reported as unreadable without being opened.
 
 **Arguments:**
 
@@ -1163,17 +1270,47 @@ starts (for a key that cannot be hashed, the mapping that holds it), with neithe
 the reason. A file nested too deep to read, such as block mappings 400 levels deep, fails with
 the same words, `<n>` the line where the read stopped; 100 levels read. A command that cannot walk
 a value to show or write it also fails with these words. Lists that aliases nest 1,000 levels
-deep can cause this failure; 800 levels read. Here, `<n>` is the line where the value whose walk
-failed starts (an alias's value starts at its anchor).
-Scoped commands first normalize the file's mappings and lists. This preparation can refuse
-another entry before `config get` selects its requested value. A plain scoped listing then
-flattens each top-level entry into rows and formats each row's value. A JSON listing converts
-and encodes each top-level entry. After preparation, `config get` formats the requested value.
+deep can cause this failure when they hold no list or mapping twice; 800 levels read. Here,
+`<n>` is the line where the value whose walk failed starts (an alias's value starts at its
+anchor). A `!!pairs` value starts at the line of
+its anchor, or of its tag when it has no anchor, not at its first pair. A mapping key that aliases
+nest about 1,000 levels deep (`k0: &k0 {flag: true}`, then `k<i>: &k<i> {? *k<i-1> : 1}` for each
+`i` up to 1,000) fails with these words each `config list` with `--local` or `--global`, plain or
+`--json`, whose display of it walks its depth: in a key path the listing expands, as a remote
+name, or inside a value that holds no list or mapping twice. `<n>` is the line where the value
+of the top-level key that holds it starts, or, for a key that is itself a top-level key, the line
+where its value starts (line 1 for a value that is neither a mapping, a list nor a `!!pairs`
+value). In a plain scoped listing, though, such a key inside a value that a row shows (a list,
+a `!!pairs` value or a `remotes` mapping) is refused at the line where that value starts, as a
+value too deep is. Where the value that holds such a key holds a list or mapping twice, as a
+list or a `!!pairs` value holding the chain's mappings does through the keys it shows in full,
+the scoped listing shows that value by its kind (`a list` for those) and exits 0, as described
+below. The merged `config list`, plain or `--json`, and the commands that check the merged
+configuration with the config model, such as `status` and `remote list`, refuse such a key in
+these words where the config model reads it (under `resources`), naming the file that sets it,
+and where the merge compares such keys of the two files, naming the project file.
+`config set`, and `config unset` of a key the file holds, write such a key whole, each alias in
+it expanded, so they exit 1 with
+`Error: Cannot write <file> without changing what it means; the file is unchanged` and leave the
+file as it is; lists that aliases nest as deep are written once each, their aliases naming them,
+and such a write succeeds.
+Scoped commands first normalize the file's mappings and lists with an explicit stack.
+This preparation refuses no entry at any depth. Parsing still refuses invalid files as described
+above. For depth failures after parsing, scoped `config get` refuses only for its requested value
+or a key on its path, not for an unrelated entry.
+
+A plain scoped listing then flattens each top-level entry into rows and formats each row's value.
+A JSON listing converts and encodes each top-level entry. A requested value that holds no list
+or mapping twice and is too deep to build still refuses in both scoped `config get` forms.
+The refusal names the line where that value starts, at its anchor for an alias.
+A plain scoped listing uses that same line for a row's value too deep to build.
+The scoped JSON listing instead names the line where the containing top-level entry's value starts.
 A merged read also refuses a value too deep to show in the config model's refusal message.
 The name of an alias that names no anchor, in
 `found undefined alias '<name>'`, and of an anchor a file gives twice, in the warning
 `found duplicate anchor '<name>'` that a read of that file prints before it goes on, is shown by
-the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`). A config
+the key rule too, quoted as Python's `repr()` quotes text, as ruamel does (`"a'b"`), which
+escapes a control character once (`'a\u202eb'` for U+202E). A config
 file in which a mapping or list holds itself through an alias, directly or through other mappings
 and lists (`&r` on the first line, then `core: *r` or `resources: *r`), fails the same commands
 in one line, `Invalid config in <file>: a mapping holds itself`, for a list too. A read meets every
@@ -1188,12 +1325,22 @@ refused value that is a YAML-tagged scalar, one tagged `!!str` included, shows b
 value, a list item, a set member or in a `!!pairs` pair) as `a list`, `a mapping` or `a set`:
 neither its text, which can hold a password with a space or a `/`, nor its tag, which can be a
 URL, shows. A
-refused value that holds one list or mapping more than once through aliases shows by its kind
-alone, `a list` or `a mapping`, since its text can be many times the file's size; one that
-repeats only a scalar shows that scalar in full at each alias. A value that
-`config list` or `config get` is asked to print, in any form (scoped or merged, plain or
-`--json`), is printed at its full size, each alias expanded, under a key whose value it does not
-mask, so a value built from aliases can print many times the file's size. A
+refused value or a value shown whole by `config list` or `config get`, scoped or merged, plain or
+`--json`, shows by its kind alone, `a list` or `a mapping`, when its text would write one list or
+mapping more than once: through its values and items, and through each key it holds that shows in
+full, with everything inside that key. A key holding a list or mapping twice shows as
+`(a mapping)` where it stands, without quotes or its contents, so nothing inside it counts. This
+includes keys of `!!pairs`, which can also be lists and show as `(a list)`. JSON keeps keys with the
+same shown text separate with `:<n>` suffixes, for example `(a mapping):1`. Remote names keep
+their own masks, `***` or `***:<n>`, instead.
+This by-kind rule applies at any depth and never builds the value's full text.
+Listings judge each top-level entry separately. Mapping levels keep their rows unless a mapping
+branch repeats; then the entry shows as `a mapping` before flattening can multiply its rows.
+Each list or other leaf is judged on its own, so aliases in separate displayed leaves stay
+fully shown when no leaf holds a container twice. A JSON listing uses the same boundaries in
+its nested shape. `config get` judges its whole requested value by the same rule: all its values
+and items, and each mapping key, set member or `!!pairs` key in it that shows in full.
+A value repeating only a scalar still shows that scalar in full at each alias. A
 refused remote shows its URL as `<scheme>://***`, with no bucket, prefix or user-info, whatever
 the reason: user-info, an empty bucket part, a scheme other than `s3` or `gs`, a bucket name
 Cloud Storage does not allow, or the remote's name. This also applies to YAML `!!binary` URLs,
@@ -1227,6 +1374,12 @@ text forms label every row of a global `core.state_dir` `(global, ignored)` inst
 type: a mapping shows one row for each nested key. Only the project's own
 `.pivot/config.yaml` sets the state directory. `--json` prints the values as JSON, with no source
 labels for any key.
+
+For a visible global state-directory row, the plain `--global` listing emits its ignored-value
+warning after flattening, before formatting values. This warning can precede a refusal while
+formatting a later value. If the by-kind `core = a mapping` row hides the state-directory rows,
+the recovered warning waits until every output row formats successfully, before any row is
+printed. `--json` does not emit this warning.
 
 Raw listings show an unsafe remote name as `***:<n>`, where `<n>` is its 1-based position among
 all entries in that file's `remotes` mapping, not just masked entries. Text and JSON use the
@@ -1379,11 +1532,21 @@ an `!!omap` ordered map, a list, a `!!pairs` value and each of its pairs, a set,
 value with its tag and text, so `1` and `1.0` differ, and so do a timestamp and a date, and an
 empty `!!pairs []` is not an empty list `[]`), never by its comments, spacing, quoting, flow or
 block style, or anchors and aliases.
-When the text reads back with another meaning, or not at all, such as an alias used as a key
-of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined alias `k:`) or a
-`!!pairs` value, empty or not (which the writer writes as a list), the command exits 1 with
-`Error: Cannot write <file> without changing what it means; the file is unchanged` and leaves
-the file byte for byte as it was. An unset that removes nothing writes nothing.
+YAML sets with list members, including empty lists, keep their set type and members when another
+key is edited.
+The writer keeps its default output and 80-column target width whenever that output reads back
+as the edited file. If the read-back differs or the config reader refuses it, the command retries
+once, writing each key that is itself a mapping or a list as an explicit key (`? <key>`, then
+`: <value>`). These keys can span lines, exceed
+YAML's 1,024-character limit for implicit keys, and keep a comment after the key inside its
+mapping. The command checks the retry's meaning before writing the file.
+When the retry also reads back with another meaning, or not at all, such as an
+alias used as a key of a flow mapping (`bar: {*k : 2}`, which the writer writes as an undefined
+alias `k:`) or a `!!pairs` value, empty or not (which the writer writes as a list), the command
+exits 1 with `Error: Cannot write <file> without changing what it means; the file is unchanged`
+and leaves the file byte for byte as it was. Serialization, read-back and comparison failures
+produce the same refusal, without exposing file values in the error.
+An unset that removes nothing writes nothing.
 
 Removing a mapping's own override reveals the inherited value. Changing a merge source updates
 the mappings that merge it, including when adding or removing an entry. Removing an inherited-only
@@ -1590,28 +1753,39 @@ pivot gc [OPTIONS]
 | `--dry-run` | Print the plan and remove nothing |
 | `--yes` / `-y` | Remove without asking. Required when stdin is not a terminal |
 | `--projects PATH` | Another project that shares this cache. Repeatable, and recorded in the cache's register |
-| `--grace-hours FLOAT` | Keep every object published in the last N hours (default 24) |
-| `--remove-linked` | Also remove objects a directory entry outside the cache still hardlinks |
+| `--grace-hours FLOAT` | Keep every object published, or whose hard links changed, in the last N hours (default 24) |
+| `--remove-linked` | Also remove objects a directory entry outside the cache, or a tree this run keeps, still hardlinks |
 | `--json` | Write one JSON document to stdout; notes go to stderr |
 
 Pivot keeps every object named by a stage lock (`outs`, `deps` and `reads`, the objects its run
 read by hash), a `.pvt` file, a run-cache row (its outputs and `reads`), a `--no-commit` run's
 record of what it read by hash or a workspace link, in this project and in every
-project the cache records; every object published in the last `--grace-hours`; and every object
-some directory entry outside the cache still hardlinks. It removes the rest. See
-[Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the whole rule, and
-for what `pivot gc` does with a cache several projects share. A `--projects` path must be a
-real pivot project (a directory with a readable `.pivot` marker); its records are read from
-that project's configured `core.state_dir`, which can be outside `.pivot`. A path whose state
+project the cache records; every object published, or whose hard links changed, in the last
+`--grace-hours`; and every object some directory entry outside the cache, or a file of a tree the
+run keeps, still hardlinks. It removes the rest. See
+[Caching](../concepts/caching.md#what-keeps-a-cache-object-alive) for the
+whole rule (how a tree's files link their objects, and a link made or removed while the run
+collects), and for what `pivot gc` does with a cache several projects share. A `--projects` path
+must be a real pivot project (a directory with a readable `.pivot` marker); its records are read
+from that project's configured `core.state_dir`, which can be outside `.pivot`. A path whose state
 directory cannot be read is refused and nothing is removed. A registered project is read only
 when its root, `.pivot`, state directory and project id are visible; on the host that
 registered it, every recorded mount below it must also be mounted. Otherwise the run refuses,
 names the entry, and removes nothing. A symlinked directory in a project that leads outside it
 (`data -> /mnt/big/data`, or a plain `.venv -> /opt/venvs/x`), a symlink whose target is
-missing, or a link Pivot cannot classify as a cache object hides records. `pivot gc` keeps every
-object, removes nothing, and names the link. A link into the cache's own `files/` is a checkout;
-a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=/scratch`) is outside the
-project and keeps everything.
+missing, or a link Pivot cannot classify as a cache object may hide records. `pivot gc` keeps every
+object, removes nothing, and names the link. A link into the cache's own `files/` or `trees/` is
+a checkout; a link elsewhere under a broad cache root (such as `PIVOT_CACHE_DIR=/scratch`) is
+outside the project and keeps everything.
+
+In the summary, `still hardlinked elsewhere` counts the objects kept only because a directory
+entry outside the cache, or a file of a tree the run keeps, still links them. A run that keeps
+every object because a symlink this run could not follow may hide records counts them under
+`kept.by.unfollowed` in the `--json` document. When that count is not zero, the summary prints
+`every object was kept because a symlink this run could not follow may hide records` in place
+of the per-reason list. A cache that exists but holds no objects counts none there, so its
+summary prints the per-reason list, each reason keeping 0 objects.
+Each inode's bytes count once in every total the run reports, however many names it has.
 
 When it collects, the run also prunes this project's run history to
 `core.run_history_retention`, as every pipeline run does, and counts the run-cache rows that
@@ -1636,7 +1810,7 @@ pivot gc --yes
 # A cache two projects share, named once and recorded for later runs
 pivot gc --projects ../other-experiment
 
-# Nothing published in the last hour is kept
+# Keep objects no record names for one hour instead of 24
 pivot gc --yes --grace-hours 1
 ```
 
@@ -1644,7 +1818,7 @@ pivot gc --yes --grace-hours 1
 $ pivot gc --dry-run
 Scanned 163,692 objects (33.5 GB) in /data/pivot-cache/files.
 Kept 141,398 objects (29.1 GB): 137,204 named by 235 locks and 812 run-cache entries in 2 projects,
-  3,996 by 110,024 workspace links, 198 published in the last 24.0h, 1,204 still hardlinked elsewhere.
+  3,996 by 110,024 workspace links, 198 by the 24.0h grace, 1,204 still hardlinked elsewhere.
 Would remove 22,294 objects (4.4 GB). Nothing was removed (--dry-run).
 ```
 
@@ -1714,6 +1888,30 @@ eval "$(pivot completion zsh)"
 # Fish (~/.config/fish/config.fish)
 pivot completion fish | source
 ```
+
+Shell-completion candidates are argument data for shell insertion, not terminal display lines, so
+accepted values are emitted as exact UTF-8 bytes without escaping or ANSI stripping. Candidates
+that a shell's completion protocol cannot represent as one item are omitted instead: any candidate
+containing a newline (`\n`) is omitted in bash, zsh and fish, and fish also omits candidates
+containing a tab (`\t`) or comma (`,`). Every other candidate — including carriage return (`\r`),
+ESC and Unicode layout controls — is returned verbatim.
+
+Generated completion scripts (`pivot completion <shell>` and the `*_source` instructions) are
+shell code, not display lines. Their source and command identities stay unchanged.
+During completion, warnings and logs on standard error or standard output use the same plain-CLI
+rules in every thread. Stream handlers on these streams follow the native-formatter,
+custom-formatter and own-`emit` rules above, including their terminal-versus-pipe differences.
+The console command keeps this protection through process exit.
+Embedded calls restore the previous diagnostic hooks, handler registrations and logger levels,
+including on failure. File, queue, socket and in-memory handlers on other streams keep their
+own formats and raw text.
+
+The script registers completion for the name the command was run as, the file name of the
+invoked path, so a link such as `pivot-dev` or `pivot.dev` completes under its own name. Its
+requests reach that command through the environment variable Click derives from that name:
+`_PIVOT_COMPLETE` for `pivot`, with `-` and `.` made `_` (`_PIVOT_DEV_COMPLETE` for both
+`pivot-dev` and `pivot.dev`). `_PIVOT_DEV_COMPLETE=bash_source pivot.dev` writes the same script
+as `pivot.dev completion bash`.
 
 ---
 

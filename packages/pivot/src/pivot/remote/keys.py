@@ -18,8 +18,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import xxhash
 
-from pivot import config, exceptions, project
-from pivot import state_dir as state_dir_mod
+from pivot import config, exceptions
 from pivot.storage import cache, lock
 
 if TYPE_CHECKING:
@@ -161,21 +160,10 @@ def check_digest(expected_hash: str, actual_hash: str, location: str) -> None:
     authenticate remote content.
     """
     if actual_hash != expected_hash:
-        root = project.get_project_root()
-        state_db_path = state_dir_mod.state_dir_or_default(root, warn=False) / "state.lmdb"
-        if state_db_path.is_relative_to(root):
-            state_db_path = state_db_path.relative_to(root)
         raise exceptions.RemoteError(
-            f"Hash mismatch: expected {expected_hash}, got {actual_hash} "
-            + f"for {location}. Delete {location} from the remote, then run "
-            + "`pivot push` on a machine whose cache has a good copy and has not run "
-            + "`pivot push`, `pivot pull`, `pivot fetch`, or `pivot status --remote` "
-            + "against this remote for this object, nor completed a stage whose "
-            + "`pivot.read_by_hash` downloaded it from this remote. Pivot records hashes those "
-            + "commands upload, download, or find, and those a stage's reads downloaded when "
-            + "the stage completes (not when it fails), then skips recorded hashes. If every "
-            + f"machine with a good copy has recorded it, delete `{state_db_path}/` before "
-            + "pushing; this also clears run history and local caches."
+            f"Hash mismatch: expected {expected_hash}, got {actual_hash} for {location}. "
+            + f"Delete {location} from the remote, then run `pivot push` on a machine whose "
+            + "cache has a good copy."
         )
 
 

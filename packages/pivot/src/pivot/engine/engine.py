@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import anyio
 import anyio.from_thread
@@ -25,6 +25,7 @@ import anyio.to_thread
 
 from pivot import (
     config,
+    display,
     exceptions,
     expansion,
     fingerprint,
@@ -89,7 +90,7 @@ from pivot.types import (
 
 if TYPE_CHECKING:
     import multiprocessing as mp
-    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Collection, Iterator, Mapping
 
     import networkx as nx
     from anyio.abc import ObjectSendStream, TaskGroup, TaskStatus
@@ -140,6 +141,11 @@ class _SkipOutcome(Enum):
     RUN = "run"  # dispatch the stage to a worker
     SKIPPED = "skipped"  # recorded cached; its outputs already match the lock
     NEEDS_RESTORE = "needs_restore"  # cached, but outputs must first be written from the cache
+
+
+class _PendingStage(NamedTuple):
+    stage_name: str
+    call: executor_core.StageCall
 
 
 @dataclass(slots=True)
@@ -457,10 +463,11 @@ def _deferred_writes_to_apply(
 def _split_project_writes(
     writes: types.DeferredWrites, stage_state_dir: pathlib.Path, project_state_dir: pathlib.Path
 ) -> tuple[types.DeferredWrites, types.DeferredWrites | None]:
-    """Split off the remote index entries for what a stage's reads fetched when the stage keeps
-    its records outside the project's state directory (a pipeline included from another root):
-    ``reads.unavailable``, ``pivot pull`` and ``pivot push`` read the index in the project's.
-    Returns the writes for the stage's state directory and those for the project's, or None."""
+    """Split off the remote index entries for what a stage's reads, or its restore from a remote
+    run-cache row, fetched when the stage keeps its records outside the project's state directory
+    (a pipeline included from another root): the remote index lives in the project's, where
+    ``reads.unavailable`` reads it. Returns the writes for the stage's state directory and those
+    for the project's, or None."""
     if "remote_hashes" not in writes or stage_state_dir == project_state_dir:
         return writes, None
     stage_writes = writes.copy()
@@ -790,10 +797,11 @@ class Engine:
     _stage_indices: dict[str, tuple[int, int]]
     _deferred_events: dict[str, list[InputEvent]]
     # Execution orchestration state
-    _futures: dict[concurrent.futures.Future[StageResult], str]
+    _futures: dict[concurrent.futures.Future[StageResult], _PendingStage]
     _worker_pool: worker_pool_mod.WorkerPool | None
     _effective_max_workers: int
     _worker_idle_timeout_s: float | None
+    _exit_on_completion: bool
     # Workers the run's first submission starts: the run's resource width
     # (Scheduler.resource_width). Zero once that submission is made.
     _first_submission_workers: int
@@ -811,6 +819,8 @@ class Engine:
     # The request of a run a restart cancelled, merged into the restart only when it replays;
     # an explicit cancel clears it, so that run's own stages stay cancelled
     _cancelled_request: _WaitingRequest | None
+    # New run requests wait from reload entry until its re-run starts.
+    _runs_held: bool
     _reload_pending: set[str] | None
     _idle_condition: anyio.Condition
     # Held by each emit while it sends to the output stream, so that the events of one emit, as
@@ -818,8 +828,8 @@ class Engine:
     # ``engine_state_changed`` event between them (a sink-state change, which the dispatcher
     # sends without this lock, may come between)
     _emit_lock: anyio.Lock
-    # The ids of the requests a reload emptied while a run was in progress
-    # (``_end_unrun_request``), whose ends wait for the next ``idle`` or for the engine's end
+    # Ids of library requests taken during a run, after their stages were removed
+    # (``_handle_waiting_request``). Their ends wait for that run's ``idle`` or the engine's end.
     _held_run_ends: list[str]
 
     # The session's run options: RPC runs and the runs the engine starts itself (a watched
@@ -935,10 +945,11 @@ class Engine:
         self._stage_indices = dict[str, tuple[int, int]]()
         self._deferred_events = collections.defaultdict(list)
 
-        self._futures = dict[concurrent.futures.Future[StageResult], str]()
+        self._futures = dict[concurrent.futures.Future[StageResult], _PendingStage]()
         self._worker_pool = None
         self._effective_max_workers = 1
         self._worker_idle_timeout_s = None
+        self._exit_on_completion = True
         self._first_submission_workers = 0
 
         # Run state machine (Task 10/11)
@@ -947,6 +958,7 @@ class Engine:
         self._restart_pending = list[_WaitingRequest]()
         self._running_request = None
         self._cancelled_request = None
+        self._runs_held = False
         self._reload_pending = None
         self._idle_condition = anyio.Condition()
         self._emit_lock = anyio.Lock(fast_acquire=True)
@@ -1118,7 +1130,7 @@ class Engine:
         return dict(self._push_outcomes)
 
     @contextlib.asynccontextmanager
-    async def reading_registry(self) -> AsyncIterator[None]:
+    async def reading_registry(self) -> AsyncGenerator[None]:
         """Hold off every change to the registry while the caller reads it in a worker thread:
         a run start removing the instances (``reset_expansions``) and an expansion adding them
         wait until the block ends."""
@@ -1216,9 +1228,9 @@ class Engine:
 
     async def _emit_idle(self, run_id: str) -> None:
         """Emit ``engine_state_changed`` with state ``idle`` stamped with ``run_id``, the id of
-        the run that ended (``""`` for none), then the end of each request a reload emptied
-        while a run was in progress (``_send_held_run_ends``), with no stage event and no other
-        ``engine_state_changed`` event among them. The caller reads the id as the run ends,
+        the run that ended (``""`` for none), then the held ends of library requests taken while
+        a run was in progress (``_send_held_run_ends``). No stage event and no other
+        ``engine_state_changed`` event comes among them. The caller reads the id as the run ends,
         before any yield: a run that starts while this waits for ``_emit_lock`` or sends sets
         ``_current_run_id`` to its own id."""
         async with self._emit_lock:
@@ -1228,8 +1240,8 @@ class Engine:
             await self._send_held_run_ends()
 
     async def _send_held_run_ends(self) -> None:
-        """Send the end of each request a reload emptied while a run was in progress
-        (``_end_unrun_request``), oldest first. The caller holds ``_emit_lock``."""
+        """Send the held ends of library requests taken with their own ids after their stages
+        were removed (``_end_unrun_request``), oldest first. The caller holds ``_emit_lock``."""
         held, self._held_run_ends = self._held_run_ends, list[str]()
         for run_id in held:
             await self._send_run_end(run_id)
@@ -1285,6 +1297,7 @@ class Engine:
         self._worker_idle_timeout_s = (
             executor_core.ONE_SHOT_WORKER_IDLE_TIMEOUT_S if exit_on_completion else None
         )
+        self._exit_on_completion = exit_on_completion
 
         async with anyio.create_task_group() as tg:
             self._run_task_group = tg
@@ -1340,7 +1353,7 @@ class Engine:
                 async for event in self._input_recv:
                     await self._handle_input_event(event)
 
-            # The requests a reload emptied during a run that never reached its ``idle`` get
+            # Library requests whose ends waited for a run that never reached its ``idle`` get
             # their ends, after each emit in flight. Then close output channel to signal
             # end-of-stream to dispatcher. This lets it drain remaining events before we cancel.
             async with self._emit_lock:
@@ -1661,14 +1674,22 @@ class Engine:
         earlier second than the id it runs under (``_queue_cancelled_request``), else first.
         When a reload was deferred to that run's end, its re-run runs first, with the queued
         restart of its options folded in, and the others replay after it. While a run is
-        cancelling, the event joins the queue. An explicit cancel, before or after, keeps the
-        cancelled run's stages out of the replay.
+        cancelling or a reload holds runs, the event joins the queue. An explicit cancel,
+        before or after, keeps the cancelled run's stages out of the replay.
 
         Only a request whose client waits for an id gets its id when it is queued
         (``_name_queued``), as does the request of a run a restart cancels, whose id is made
         before the restart's; every other request gets its id when its run starts, and a run's
         id names no later run.
         """
+        if self._runs_held:
+            index = self._queue_restart(waiting)
+            return (
+                RunReply(run_id=self._name_queued(index), error=None, removed_stages=None)
+                if wants_id
+                else None
+            )
+
         if self._pipeline_error is not None:
             missing = self._missing_dependency_run
             if missing is None or not recover_missing:
@@ -1704,9 +1725,8 @@ class Engine:
         self._queue_cancelled_request()
         pending = self._take_queued(waiting)
         if pending is not None:
-            # A run starts while restarts wait when a reload's re-run or a missing-input
-            # recovery starts, or when a request arrives while a reload deferred to a run's end
-            # imports the edited code; it runs those with its options too
+            # A reload's re-run or a missing-input recovery takes the first waiting request of
+            # its options too, wherever that request is in the queue.
             kept = self._drop_removed_stages(pending)
             if kept is None:
                 await self._end_unrun_request(pending)
@@ -1772,6 +1792,10 @@ class Engine:
                     remote_run_cache=event["remote_run_cache"],
                     push=event["push"],
                 )
+        except exceptions.HiddenDependencyError as exc:
+            if self._exit_on_completion:
+                raise
+            _logger.error("%s", exc)
         finally:
             self._running_request = None
             replays = (
@@ -1779,10 +1803,10 @@ class Engine:
                 or bool(self._restart_pending)
                 or self._cancelled_request is not None
             )
-            # The run's state and its id are cleared together, with no yield between, so a
-            # ``run`` the input loop takes at any later yield starts its run under its own id,
-            # which this end neither stamps on its ``idle`` nor clears. The ``idle`` carries the
-            # ended run's id when nothing waits to replay, and none when something does.
+            # The run's state and its id are cleared together, with no yield between. A run
+            # that starts at a later yield uses its own id, which this end neither stamps on its
+            # ``idle`` nor clears. The ``idle`` carries the ended run's id when nothing waits to
+            # replay, and none when something does.
             # ``_emit_idle`` takes a free ``_emit_lock`` without yielding (``fast_acquire``) and
             # queues for a held one in order, so the ``idle`` goes out before a new run's
             # ``active``. Its sends yield, and so does the condition's entry, which comes after
@@ -1854,9 +1878,7 @@ class Engine:
         one that waits under a later id, unless one of two things happens. A run that starts
         while requests wait takes the first waiting request of its options with it, wherever that
         request sits, and runs under its id (``_take_queued`` in ``_route_run_request``): a
-        reload's re-run, a missing-input recovery, and a ``run`` the engine takes while a
-        deferred reload imports the edited code, or while it ends the ids of the queued requests
-        that it emptied (``_drop_removed_stages_from_queue``). Or a library caller's request with
+        reload's re-run or a missing-input recovery. Or a library caller's request with
         options of its own waits: a ``set_on_error`` can give it the session's options, or it can
         carry a reply stream of its own, and a request whose client waits for an id can then join
         a waiting request that no reply named at that request's earlier place, under a new id
@@ -1867,10 +1889,9 @@ class Engine:
         cancelled it. Its own id, which no reply named, needs no end when a reload empties it.
 
         The cancelled run's request is held apart until now so an explicit cancel made after the
-        restart was queued can still drop it. It loses here the stages the loaded pipeline no
-        longer has, whenever the reload that removed them ran: the run can have started during a
-        deferred reload's import, under the old pipeline, and been cancelled by its re-run. The
-        merge with a queued request loses them too, so no stage the pipeline lacks reaches a run.
+        restart was queued can still drop it. A deferred reload can remove its stages before it
+        is queued here. Both it and its merge with a queued request lose the stages the loaded
+        pipeline no longer has, so none of those stages reaches a run.
         """
         cancelled = self._cancelled_request
         self._cancelled_request = None
@@ -1904,9 +1925,10 @@ class Engine:
     async def _drop_removed_stages_from_queue(self) -> None:
         """Take the stages a reload removed out of every request queued to replay; drop a
         request left with none, and end the id a reply named for it (``_end_unrun_request``).
-        The queue changes before the first await, so a run that ends meanwhile replays none of
-        those stages. The cancelled run's request stays apart, so an explicit cancel can still
-        drop it, and loses them when it is queued (``_queue_cancelled_request``)."""
+        The queue changes before the first await, so requests taken while emptied ids end see
+        only the retained requests. The cancelled run's request stays apart, so an explicit
+        cancel can still drop it, and loses them when it is queued
+        (``_queue_cancelled_request``)."""
         kept_requests = list[_WaitingRequest]()
         emptied = list[_WaitingRequest]()
         for request in self._restart_pending:
@@ -1920,15 +1942,15 @@ class Engine:
             await self._end_unrun_request(request)
 
     async def _end_unrun_request(self, request: _WaitingRequest) -> None:
-        """End the id of a queued request dropped before its run started, because a reload
-        removed every stage it names, as a run of no stage when a reply named that id:
-        ``engine_state_changed`` with state ``active``, then with state ``idle``, both carrying
-        the id with no stage event and no other ``engine_state_changed`` event between them
-        (``_send_run_end``), so a client that waits on it sees its end. While no run is in
-        progress the end goes out at once. While one is (a run that started during a deferred
-        reload's import), it waits for the next ``idle``, which ends that run, or for the
-        engine's end (``_held_run_ends``): the run's own events and its end come first, so a
-        client that waits on that run sees no other id's end before its own.
+        """End a request dropped before its run started because a reload removed every stage it
+        names. An id a reply named gets ``engine_state_changed`` with state ``active``, then
+        with state ``idle``, both carrying the id. No stage event and no other
+        ``engine_state_changed`` event comes between them (``_send_run_end``), so a client that
+        waits on it sees its end.
+        A library request carrying its own id can reach here while a run is in progress
+        (``_handle_waiting_request``). Its end waits for the next ``idle`` or for the engine's
+        end (``_held_run_ends``), so a client waiting on the running run sees that run's end
+        first. While no run is in progress the end goes out at once.
         The engine's own state and run stay as they are. An id no reply named (a cancelled run's
         request) or no id needs no end."""
         run_id = request.named_id
@@ -2144,7 +2166,7 @@ class Engine:
                     self._require_pipeline(), project.get_project_root()
                 )
             except pivot_exceptions.PipelineConfigError as exc:
-                await self._invalidate_pipeline([str(exc)])
+                await self._invalidate_pipeline([display.text_of(exc)])
                 return {}
         else:
             discovery.require_current_state_dirs(self._require_pipeline())
@@ -2373,7 +2395,7 @@ class Engine:
         except exceptions.ValidationError as exc:
             if not self._watches_filesystem():
                 raise
-            await self._invalidate_pipeline([str(exc)])
+            await self._invalidate_pipeline([display.text_of(exc)])
             return {}
         # A template holds no resource: it runs nothing, its instances do
         stage_resources.update({name: {} for name in run_templates})
@@ -2385,7 +2407,7 @@ class Engine:
         except (pivot_exceptions.ParamsError, pivot_exceptions.PipelineConfigError) as exc:
             if not self._watches_filesystem():
                 raise
-            await self._invalidate_pipeline([str(exc)])
+            await self._invalidate_pipeline([display.text_of(exc)])
             return {}
         checkout_modes = config.get_checkout_mode_order()
         self._current_overrides = overrides
@@ -2457,6 +2479,7 @@ class Engine:
         run_push = await self._start_pushes(push, cache_dir, no_commit=no_commit)
         self._run_push = run_push
 
+        child_refusal: exceptions.HiddenDependencyError | None = None
         try:
             # Ensure default StateDB exists before skip checks
             _get_state_db(default_state_dir)
@@ -2523,7 +2546,8 @@ class Engine:
                             )
 
                             for future in done:
-                                stage_name = self._futures.pop(future)
+                                pending = self._futures.pop(future)
+                                stage_name = pending.stage_name
                                 start_time = stage_start_times.get(stage_name, time.perf_counter())
 
                                 try:
@@ -2594,13 +2618,14 @@ class Engine:
                                     # TerminatedWorkerError so a deliberate stop is not logged
                                     # as a stage failure.
                                     await anyio.lowlevel.checkpoint_if_cancelled()
+                                    error = pending.call.refusal_for(e)
                                     # One line names the stage and why; --verbose shows the
-                                    # traceback. The reason recorded below stays str(e), and the
+                                    # traceback. The reason records the selected error, and the
                                     # console prints no second copy under the stage line.
                                     _logger.error(
                                         "Stage %s failed: %s",
                                         stage_name,
-                                        exceptions.describe_error(e),
+                                        exceptions.describe_error(error),
                                     )
                                     _logger.debug(
                                         "Traceback of stage %s's failure", stage_name, exc_info=True
@@ -2609,7 +2634,7 @@ class Engine:
                                     failed_result = StageResult(
                                         display_reason="",
                                         status=StageStatus.FAILED,
-                                        reason=str(e),
+                                        reason=str(error),
                                         input_hash=None,
                                         output_lines=[],
                                     )
@@ -2623,7 +2648,7 @@ class Engine:
                                     stage_durations[stage_name] = duration_ms
                                     results[stage_name] = executor_core.ExecutionSummary(
                                         status=StageStatus.FAILED,
-                                        reason=str(e),
+                                        reason=str(error),
                                         input_hash=None,
                                     )
 
@@ -2693,6 +2718,30 @@ class Engine:
             if self._cancel_event.is_set():
                 await self._finalize_cancelled_stages(results, run_id)
 
+        except exceptions.HiddenDependencyError as exc:
+            # A one-shot command reports the refusal once, as its Error, with no stage line.
+            if self._exit_on_completion:
+                raise
+            child_refusal = exc
+            # Pool admission failed before submission. A persistent session records it as the
+            # run's failure through ordinary failed-stage completion and fail-fast events, so
+            # sinks, the scheduler and run history agree on the result.
+            for name, state in list(self._scheduler.stage_states.items()):
+                if state == StageExecutionState.PREPARING:
+                    result = StageResult(
+                        status=StageStatus.FAILED,
+                        reason=str(exc),
+                        display_reason="",
+                        input_hash=None,
+                        output_lines=[],
+                    )
+                    stage_durations[name] = await self._handle_stage_completion(
+                        name, result, time.perf_counter(), default_state_dir, run_id=run_id
+                    )
+                    results[name] = executor_core.ExecutionSummary(
+                        status=StageStatus.FAILED, reason=str(exc), input_hash=None
+                    )
+            await self._apply_fail_fast(results, run_id)
         finally:
             # Close StateDBs first, then release this run's output queue after its drain exits.
             with anyio.CancelScope(shield=True):
@@ -2734,6 +2783,8 @@ class Engine:
             state_dir=default_state_dir,
         )
         self._warn_ignored_committed_files(committed_before, project_root)
+        if child_refusal is not None:
+            raise child_refusal
         return results
 
     def _wait_for_futures_snapshot(
@@ -2956,17 +3007,41 @@ class Engine:
         """Check whether a ready stage has all requested resources available."""
         return self._scheduler.can_start(stage_name)
 
-    def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
-        """Lazily begin this run's worker pool on first worker dispatch."""
+    async def _ensure_worker_pool(self) -> worker_pool_mod.WorkerPool:
+        """Lazily begin this run's worker pool on first worker dispatch. Its check of the
+        children's imports runs off this event loop (``WorkerPool.start``)."""
         if self._worker_pool is None:
             self._worker_pool = worker_pool_mod.WorkerPool()
         if not self._worker_pool.in_run:
-            self._worker_pool.start(
+            await self._worker_pool.start(
                 max_workers=self._effective_max_workers,
+                loader_modules=registry.loader_modules(self._require_pipeline()),
                 idle_timeout_s=self._worker_idle_timeout_s,
                 track_remote_unreachable=self._run_remote_run_cache is not None,
             )
         return self._worker_pool
+
+    async def _cancel_unsubmitted(
+        self,
+        stage_name: str,
+        results: dict[str, executor_core.ExecutionSummary],
+        run_id: str,
+    ) -> bool:
+        """End ``stage_name``, admitted but not yet submitted, as cancelled when this run is
+        cancelled, releasing its resources. A cancel can arrive while the coordinator's skip
+        check or the pool's start awaited; no stage goes to the pool after it."""
+        if not self._cancel_event.is_set():
+            return False
+        self._scheduler.release_resources(stage_name)
+        await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
+        await self._emit_terminal_stage(
+            stage_name,
+            StageStatus.CANCELLED,
+            "cancelled",
+            results,
+            run_id=run_id,
+        )
+        return True
 
     async def _start_ready_stages(
         self,
@@ -3054,23 +3129,21 @@ class Engine:
                     skipped = False
                 if skipped:
                     continue
+                # The skip check leaves the stage WAITING_ON_LOCK when the lock vanished under its
+                # artifact locks or the check raised. Unsubmitted, it is PREPARING: the state whose
+                # stages a refused pool start completes as failed (_orchestrate_execution). Only
+                # that state is restored, so no other state the check left is rewound.
+                if self._get_stage_state(stage_name) == StageExecutionState.WAITING_ON_LOCK:
+                    await self._set_stage_state(stage_name, StageExecutionState.PREPARING)
                 # A watch event may cancel this run while its coordinator skip check awaited.
-                # Do not submit a stage to the pool after cancellation stopped admissions.
-                if self._cancel_event.is_set():
-                    self._scheduler.release_resources(stage_name)
-                    await self._set_stage_state(stage_name, StageExecutionState.COMPLETED)
-                    await self._emit_terminal_stage(
-                        stage_name,
-                        StageStatus.CANCELLED,
-                        "cancelled",
-                        results,
-                        run_id=run_id,
-                    )
+                if await self._cancel_unsubmitted(stage_name, results, run_id):
                     continue
 
                 # Stage must run — lazily create pool on first dispatch
                 started += 1
-                pool = self._ensure_worker_pool()
+                pool = await self._ensure_worker_pool()
+                if await self._cancel_unsubmitted(stage_name, results, run_id):
+                    continue
                 worker_info = executor_core.prepare_worker_info(
                     stage_info,
                     pipeline,
@@ -3100,15 +3173,16 @@ class Engine:
                     active_after_parent + direct_consumers, self._first_submission_workers
                 )
                 self._first_submission_workers = 0
+                call = executor_core.StageCall()
                 future = pool.submit(
-                    executor_core.execute_stage_as_job,
+                    call,
                     stage_name,
                     worker_info,
                     cache_dir,
                     pool.output_queue(),
                     prestart_target=prestart_target,
                 )
-                self._futures[future] = stage_name
+                self._futures[future] = _PendingStage(stage_name, call)
                 pool.keep_consumers_warm(stage_name, direct_consumers)
 
                 stage_start_times[stage_name] = time.perf_counter()
@@ -4189,20 +4263,22 @@ class Engine:
                 try:
                     _ = await anyio.to_thread.run_sync(pipeline.ensure_fingerprint, stage_name)
                 except exceptions.PivotError as exc:
-                    errors.append(str(exc))
+                    errors.append(display.text_of(exc))
         try:
             _ = parameters.load_params_yaml(pipeline)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
-            errors.append(str(exc))
+            errors.append(display.text_of(exc))
         if errors:
             await self._invalidate_pipeline(errors)
 
     async def _invalidate_pipeline(self, errors: list[str]) -> None:
         """Mark the loaded pipeline invalid: log and report ``errors``; nothing runs until a fix."""
-        self._pipeline_error = "\n".join(errors)
+        self._pipeline_error = display.join("\n", errors)
         condition = {"pivot_condition": (PIPELINE_ERROR_CONDITION, self._pipeline_error)}
         for error in errors:
-            _logger.warning(f"Pipeline invalid: {error}", extra=condition)
+            _logger.warning(
+                display.compose("Pipeline invalid: {error}", error=error), extra=condition
+            )
         _logger.error("Pipeline invalid - waiting for fix", extra=condition)
         await self._emit_pipeline_error(self._pipeline_error)
 
@@ -4316,13 +4392,17 @@ class Engine:
             await self._handle_run_requested(missing.request, recover_missing=True)
             return
 
-        affected = self._get_affected_stages_for_paths(filtered_paths)
+        coordinator = self._get_watch_coordinator()
+        if coordinator is None:
+            return
+        impact = coordinator.get_change_impact(filtered_paths)
+        affected = impact["stages"]
         if not affected:
             return
 
         _logger.info(
             "Data changed: %d file(s) affect %d stage(s)",
-            len(filtered_paths),
+            impact["affecting_path_count"],
             len(affected),
         )
         await self._execute_affected_stages(affected)
@@ -4357,7 +4437,7 @@ class Engine:
 
         self._reload_done = anyio.Event()
         try:
-            reran = await self._reload_and_rerun(event)
+            reran = await self._reload_and_rerun()
         finally:
             self._reload_done.set()
         await self._replay_restarts()
@@ -4370,144 +4450,156 @@ class Engine:
             DataArtifactChanged(type="data_artifact_changed", paths=event["data_paths"])
         )
 
-    async def _reload_and_rerun(self, event: CodeOrConfigChanged) -> bool:
+    async def _reload_and_rerun(self) -> bool:
         """Reload the edited pipeline off the event loop, then re-run every stage, or the
         targets the session was started with (``targets``).
+
+        New requests wait in the restart queue while the reload holds runs. The hold is released
+        before its re-run starts and on every exit. After a rejected reload, requests wait for a
+        fix.
 
         Returns whether a re-run started: none does when the edit leaves the pipeline invalid,
         when it has no stages, or when a session started with targets has none of them left
         (logged with each target's reason).
         """
-        _logger.info("Code/config changed - reloading pipeline")
+        self._runs_held = True
+        try:
+            _logger.info("Code/config changed - reloading pipeline")
 
-        # Invalidate caches
-        self._invalidate_caches()
-        # A reload loads the pipeline as a new command would: it reads the project's
-        # configuration again, `core.state_dir` included, so an edit of it moves the session's
-        # runs to the directory `pivot gc` reads (L3w). Entries the old pipeline produced stay
-        # filed under the directory they were produced in.
-        config_io.clear_config_cache()
+            # Invalidate caches
+            self._invalidate_caches()
+            # Reload registry - returns the old stages on success, the error message on failure
+            reload_result = await self._reload_registry()
+            # Before any other await and before the re-run starts: queued requests lose the
+            # stages the reload removed, and a request left with none ends its named id. The
+            # cancelled run's request stays apart until it is queued, when it loses them too
+            # (``_queue_cancelled_request``). A rejected reload keeps the old pipeline, so
+            # nothing changes then.
+            await self._drop_removed_stages_from_queue()
 
-        # Invalidate manifest cache entries for changed source files
-        fingerprint.invalidate_manifests_for_paths(event["paths"])
-
-        # Reload registry - returns the old stages on success, the error message on failure
-        reload_result = await self._reload_registry()
-        # Before any other await and before the re-run starts: the requests queued to replay lose
-        # the stages the reload removed, and a request left with none ends the id a reply named
-        # for it. The cancelled run's request loses them when it is queued, since the re-run can
-        # cancel a run that started during the import and so is cancelled only after this. A
-        # rejected reload keeps the old pipeline, so nothing changes then.
-        await self._drop_removed_stages_from_queue()
-
-        if isinstance(reload_result, str):
-            _logger.error(
-                "Pipeline invalid - waiting for fix",
-                extra={"pivot_condition": (PIPELINE_ERROR_CONDITION, reload_result)},
-            )
-            await self._emit_pipeline_error(reload_result)
-            return False
-        old_stages = reload_result
-
-        # Emit reload event
-        await self._emit_reload_event(old_stages)
-
-        # Flush manifest cache so cached manifests survive the reload
-        fingerprint.flush_manifest_cache()
-
-        # The reloaded pipeline holds no expansion: each template (Pipeline.map) is a stage of
-        # the graph and of the re-run, which expands it, as the first run did
-        all_stages = self._get_graph_stages()
-        # Hot-reload: build the graph without checking dependencies, which may be missing while
-        # the user edits
-        self._graph = engine_graph.build_graph(all_stages)
-
-        # Update watch paths if we have a FilesystemSource.
-        from pivot.engine.sources import FilesystemSource
-
-        coordinator = self._get_watch_coordinator()
-        if coordinator is not None:
-            watch_paths = engine_watch.get_watch_paths(
-                project.get_project_root(),
-                coordinator.artifact_paths,
-            )
-            for source in self._sources:
-                if isinstance(source, FilesystemSource):
-                    source.set_watch_paths(watch_paths)
-
-        # Re-run every stage, or the session's targets where it has them: a targeted session
-        # keeps its targets across a reload, an instance of a mapped stage as given and a named
-        # pipeline.py as what the file holds now. Across all pipelines with keep-going, leave
-        # out the stages a missing dependency breaks, unless none is left; any other run checks
-        # dependencies when it starts.
-        stages = list(all_stages)
-        left_out = dict[str, exceptions.DependencyNotFoundError]()
-        if engine_graph.skips_missing_dependencies(
-            all_pipelines=self._all_pipelines, on_error=self._session_on_error
-        ):
-            pipeline = self._require_pipeline()
-            store = store_mod.WorkspaceStore(
-                project_root=project.get_project_root(),
-                pipeline_name=pipeline.name,
-                input_bindings=pipeline.input_bindings,
-            )
-            runnable = engine_graph.get_runnable_stages(
-                all_stages, store, all_pipelines=True, on_error=self._session_on_error
-            )
-            left_out = runnable.left_out
-            stages = list(runnable.stages or all_stages)
-        templates = self._require_pipeline().list_templates()
-        if self._session_targets is not None:
-            schedulable = set(stages)
-            targets = list(
-                dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)])
-            )
-            stages = [
-                name
-                for name in self._current_targets(targets)
-                if registry.run_target(name, templates) in schedulable
-            ]
-            if not stages:
-                reasons = list[str]()
-                for name in targets:
-                    cause = left_out.get(registry.run_target(name, templates))
-                    reason = cause.format_user_message() if cause else "no longer in the pipeline"
-                    reasons.append(f"{name}: {reason}")
-                _logger.info(
-                    "No target of this watch session is left after the reload (%s)",
-                    "; ".join(reasons),
+            if isinstance(reload_result, str):
+                _logger.error(
+                    "Pipeline invalid - waiting for fix",
+                    extra={"pivot_condition": (PIPELINE_ERROR_CONDITION, reload_result)},
                 )
+                await self._emit_pipeline_error(reload_result)
+                return False
+            old_stages = reload_result
 
-        if stages:
-            # Restart the worker pool with the re-run's width of fresh workers so the next run
-            # picks up reloaded code and starts its stages together. Run in thread to avoid
-            # blocking the event loop during process kill/spawn.
-            # A failed restart leaves the pool without an executor, so the re-run's start()
-            # creates new workers; the failure is logged rather than ending the session.
+            # Emit reload event
+            await self._emit_reload_event(old_stages)
+
+            # Flush manifest cache so cached manifests survive the reload
+            fingerprint.flush_manifest_cache()
+
+            # The reloaded pipeline holds no expansion: each template (Pipeline.map) is a stage of
+            # the graph and of the re-run, which expands it, as the first run did
+            all_stages = self._get_graph_stages()
+            # Hot-reload: build the graph without checking dependencies, which may be missing while
+            # the user edits
+            self._graph = engine_graph.build_graph(all_stages)
+
+            # Update watch paths if we have a FilesystemSource.
+            from pivot.engine.sources import FilesystemSource
+
             coordinator = self._get_watch_coordinator()
-            if coordinator is not None and coordinator.should_restart_workers(
-                parallel=self._session_parallel
-            ):
-                width = engine_graph.get_width(
-                    engine_graph.get_stage_dag(self._graph),
-                    [registry.run_target(name, templates) for name in stages],
-                    limit=executor_core.configured_worker_count(self._session_max_workers),
+            if coordinator is not None:
+                watch_paths = engine_watch.get_watch_paths(
+                    project.get_project_root(),
+                    coordinator.artifact_paths,
                 )
-                if self._worker_pool is None:
-                    self._worker_pool = worker_pool_mod.WorkerPool()
-                worker_pool = self._worker_pool
-                try:
-                    await anyio.to_thread.run_sync(lambda: worker_pool.restart(max_workers=width))
-                    _logger.info("Worker pool restarted for code reload")
-                except Exception:
-                    _logger.warning(
-                        "Failed to restart worker pool - the next run starts new workers",
-                        exc_info=True,
+                for source in self._sources:
+                    if isinstance(source, FilesystemSource):
+                        source.set_watch_paths(watch_paths)
+
+            # Re-run every stage, or the session's targets where it has them: a targeted session
+            # keeps its targets across a reload, an instance of a mapped stage as given and a named
+            # pipeline.py as what the file holds now. Across all pipelines with keep-going, leave
+            # out the stages a missing dependency breaks, unless none is left; any other run checks
+            # dependencies when it starts.
+            stages = list(all_stages)
+            left_out = dict[str, exceptions.DependencyNotFoundError]()
+            if engine_graph.skips_missing_dependencies(
+                all_pipelines=self._all_pipelines, on_error=self._session_on_error
+            ):
+                pipeline = self._require_pipeline()
+                store = store_mod.WorkspaceStore(
+                    project_root=project.get_project_root(),
+                    pipeline_name=pipeline.name,
+                    input_bindings=pipeline.input_bindings,
+                )
+                runnable = engine_graph.get_runnable_stages(
+                    all_stages, store, all_pipelines=True, on_error=self._session_on_error
+                )
+                left_out = runnable.left_out
+                stages = list(runnable.stages or all_stages)
+            templates = self._require_pipeline().list_templates()
+            if self._session_targets is not None:
+                schedulable = set(stages)
+                targets = list(
+                    dict.fromkeys([*self._session_targets, *sorted(self._pipeline_file_stages)])
+                )
+                stages = [
+                    name
+                    for name in self._current_targets(targets)
+                    if registry.run_target(name, templates) in schedulable
+                ]
+                if not stages:
+                    reasons = list[str]()
+                    for name in targets:
+                        cause = left_out.get(registry.run_target(name, templates))
+                        reason = (
+                            cause.format_user_message() if cause else "no longer in the pipeline"
+                        )
+                        reasons.append(
+                            display.compose("{name}: {reason}", name=name, reason=reason)
+                        )
+                    _logger.info(
+                        "No target of this watch session is left after the reload (%s)",
+                        display.join("; ", reasons),
                     )
 
-            await self._execute_affected_stages(stages)
-            return True
-        return False
+            if stages:
+                # Restart the worker pool with the re-run's width of fresh workers so the next run
+                # picks up reloaded code and starts its stages together. Run in thread to avoid
+                # blocking the event loop during process kill/spawn.
+                # A failed restart leaves the pool without an executor, so the re-run's start()
+                # creates new workers; the failure is logged rather than ending the session.
+                coordinator = self._get_watch_coordinator()
+                if coordinator is not None and coordinator.should_restart_workers(
+                    parallel=self._session_parallel
+                ):
+                    width = engine_graph.get_width(
+                        engine_graph.get_stage_dag(self._graph),
+                        [registry.run_target(name, templates) for name in stages],
+                        limit=executor_core.configured_worker_count(self._session_max_workers),
+                    )
+                    if self._worker_pool is None:
+                        self._worker_pool = worker_pool_mod.WorkerPool()
+                    worker_pool = self._worker_pool
+                    try:
+                        await anyio.to_thread.run_sync(
+                            lambda: worker_pool.restart(
+                                max_workers=width,
+                                loader_modules=registry.loader_modules(self._require_pipeline()),
+                            )
+                        )
+                        _logger.info("Worker pool restarted for code reload")
+                    except exceptions.HiddenDependencyError as exc:
+                        _logger.warning("Failed to restart worker pool: %s", exc)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to restart worker pool - the next run starts new workers",
+                            exc_info=True,
+                        )
+
+                # The pruned queue lets the re-run reach RUNNING without yielding after this clear.
+                self._runs_held = False
+                await self._execute_affected_stages(stages)
+                return True
+            return False
+        finally:
+            self._runs_held = False
 
     async def _execute_affected_stages(self, stages: list[str]) -> None:
         """Run ``stages`` for a watched change or a reload, with the session's run options,
@@ -4598,20 +4690,6 @@ class Engine:
             )
         )
 
-    def _get_affected_stages_for_paths(self, filtered_paths: list[pathlib.Path]) -> list[str]:
-        """Get all stages affected by multiple path changes (including downstream).
-
-        Args:
-            filtered_paths: Paths that have already been filtered through
-                ``_should_filter_path`` to exclude executing-stage outputs.
-        """
-        coordinator = self._get_watch_coordinator()
-        if coordinator is None:
-            return []
-        if not filtered_paths:
-            return []
-        return coordinator.get_affected_stages(filtered_paths)
-
     # =========================================================================
     # Registry Reload
     # =========================================================================
@@ -4627,18 +4705,18 @@ class Engine:
             self._pipeline.invalidate_dag_cache()
 
     async def _reload_registry(self) -> dict[str, RegistryStageInfo] | str:
-        """Reload the pipeline by re-importing pipeline definition.
+        """Reload configuration and re-import the pipeline definition.
 
         Returns the old pipeline's stages if reload succeeded, or the error message if the
-        pipeline is invalid: it fails to load, one of its stages fails to fingerprint, or
-        ``params.yaml`` fails its checks against it. On failure the last loaded pipeline stays
-        loaded but is marked invalid, so nothing runs until a good reload. The new fingerprints
-        stay cached for the reload event's diff. The caller should emit the reload event using
-        the returned stages.
+        pipeline is invalid: configuration is refused, it fails to load, one of its stages fails
+        to fingerprint, or ``params.yaml`` fails its checks against it. On refusal the last loaded
+        pipeline stays loaded but is marked invalid, so nothing runs until a good reload. The new
+        fingerprints stay cached for the reload event's diff. The caller should emit the reload
+        event using the returned stages.
 
-        The import, the fingerprints and the ``params.yaml`` checks run in one daemon thread
-        (``_load_pipeline``), so the RPC server keeps answering and an exit never waits for an
-        import that hangs; the pipeline swap happens here, on the event loop.
+        Config reads, then the import, fingerprints and ``params.yaml`` checks run in daemon
+        threads, so the RPC server keeps answering and an exit never waits for a read or import
+        that hangs; the pipeline swap happens here, on the event loop.
         """
         old_pipeline = self._pipeline
         old_stages = old_pipeline.snapshot() if old_pipeline else {}
@@ -4659,12 +4737,21 @@ class Engine:
             self._queue_restart(_WaitingRequest(missing.request))
         self._missing_dependency_run = None
         root = project.get_project_root()
+        config_error: str | None = None
+        try:
+            await _run_in_daemon_thread(config_io.reload_config)
+        except exceptions.ConfigError as e:
+            config_error = display.text_of(e)
+        # reload_config installs the accepted producing directory before user imports.
+        # Keep completed manifest candidates; cache lookups validate their source evidence.
+        if config_error is not None:
+            return self._reject_reload(old_pipeline, [config_error])
         try:
             new_pipeline, errors, file_stages = await _run_in_daemon_thread(
                 lambda: self._load_pipeline(root)
             )
         except Exception as e:
-            return self._reject_reload(old_pipeline, [str(e)])
+            return self._reject_reload(old_pipeline, [display.text_of(e)])
         if new_pipeline is None:
             return self._reject_reload(old_pipeline, ["No pipeline found during reload"])
         if errors:
@@ -4699,7 +4786,9 @@ class Engine:
             try:
                 named = discovery.load_pipeline_from_path(path, beside_discovered=True, strict=True)
             except (discovery.DiscoveryError, exceptions.PivotError) as exc:
-                errors.append(f"{path}: {exc}")
+                errors.append(
+                    display.compose("{path}: {error}", path=path, error=display.text_of(exc))
+                )
                 continue
             if named is None:
                 continue
@@ -4709,26 +4798,30 @@ class Engine:
                 try:
                     new_pipeline.include(named)
                 except exceptions.PivotError as exc:
-                    errors.append(f"{path}: {exc}")
+                    errors.append(
+                        display.compose("{path}: {error}", path=path, error=display.text_of(exc))
+                    )
         with fingerprint.fingerprint_pass():
             for stage_name in new_pipeline.list_stages():
                 try:
                     _ = new_pipeline.ensure_fingerprint(stage_name)
                 except exceptions.PivotError as exc:
-                    errors.append(str(exc))
+                    errors.append(display.text_of(exc))
         try:
             _ = parameters.load_params_yaml(new_pipeline)
         except (exceptions.ParamsError, exceptions.PipelineConfigError) as exc:
-            errors.append(str(exc))
+            errors.append(display.text_of(exc))
         return new_pipeline, errors, file_stages
 
     def _reject_reload(self, old_pipeline: registry.PipelineLike | None, errors: list[str]) -> str:
         """Keep the last loaded pipeline but mark it invalid; return the error message."""
         self._pipeline = old_pipeline
-        self._pipeline_error = "\n".join(errors)
+        self._pipeline_error = display.join("\n", errors)
         condition = {"pivot_condition": (PIPELINE_ERROR_CONDITION, self._pipeline_error)}
         for error in errors:
-            _logger.warning(f"Pipeline invalid: {error}", extra=condition)
+            _logger.warning(
+                display.compose("Pipeline invalid: {error}", error=error), extra=condition
+            )
         return self._pipeline_error
 
     async def _emit_reload_event(self, old_stages: dict[str, RegistryStageInfo]) -> None:

@@ -23,7 +23,7 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `run:` | run id → run history manifest; `StateDB.prune_runs` keeps the newest `core.run_history_retention` runs, and the `runcache:` rows `run_history.run_cache_keeps` keeps: a row no run filed (`__` prefix), a kept run's, or one whose ID carries a time no older than the oldest kept run's |
 | `sm:` | fingerprint manifest cache (stage manifests and source maps); best-effort, never needed for correctness |
 | `fp:` | AST fingerprint and hash cache |
-| `remote:` | `remote_name:hash` → present when the remote is known to hold the object |
+| `remote:` | `remote_name:hash` → present when `pivot push` found the object on the remote or sent it there, `pivot status --remote` found it there, or `pivot pull`, `pivot fetch`, `pivot commit`, a run's read or a restore from a remote run-cache row downloaded it from there. Plain `status` and `repro` read it as a hint (`reads.unavailable`); `pivot push` and `pivot status --remote` decide by the remote's own answer, not by this entry, and drop the entry of each object they find the remote lacks |
 | `remote_url:` | remote name → the URL its `remote:` entries were recorded for |
 | `nocommit:` | stage → `types.NoCommitRecord`: what the stage's outputs hold that no lock records yet |
 
@@ -32,7 +32,8 @@ hash still applies, so a link re-pointed at another file no longer matches. Gene
 the artifact identity, so they stay the same wherever an output's path points.
 
 A `nocommit:` record holds a `--no-commit` run's code manifest, the inputs it read (dependency
-hashes and params), its output hashes and paths and its `reads`, for `pivot commit`, and the
+hashes and params), its output hashes and paths, each single file's executable bit among its
+inputs and outputs (`dep_isexec`, `output_isexec`), and its `reads`, for `pivot commit`, and the
 `*.pvt` members Pivot wrote (`pvt_members`). An instance's record also names its mapped stage
 (`instance_of`); [instance cleanup](../concepts/outputs.md#one-stage-per-file-pipelinemap) uses
 that membership, never the name alone. Each writer replaces only its own keys, in one write
@@ -40,7 +41,8 @@ transaction; a run replaces all of its keys, so an earlier run's `reads` or `ins
 stays beside a later run's outputs. A committed run that skips a stage gives each of its records
 the `instance_of` it gives the lock (`worker.record_membership`), changing no other key. A
 `--no-commit` run of an older Pivot replaces only the keys it knows, so after switching versions,
-run the stage again with this Pivot before `pivot commit`. The reader validates each key on its
+run the stage again with this Pivot before `pivot commit`; a record with no bit maps is an older
+Pivot's, and `pivot commit` refuses its stage. The reader validates each key on its
 own and drops only a malformed one. A written lock (`DeferredWrites.clear_no_commit_record`) or
 removal of the instance removes the record.
 
@@ -152,7 +154,15 @@ says its order of forms and questions.
   (`lock._from_document`, `lock._to_document`). A lock that records a directory keeps every entry
   under `records` and leaves `deps` and `outs` empty (`lock._shaped`), so a released pivot reads
   it as recording nothing. Run-cache keys hold `run_history._DIRECTORY_RECORD` for the same
-  reason; an older entry is found under `worker.older_pivot_input_hash`.
+  reason.
+- A single file's lock entry, `.pvt`, run-cache output entry and `nocommit:` bit maps hold its
+  executable bit, `isexec` (`stat.S_IXUSR` of the stat `cache.hash_file` takes; a directory's
+  listing holds each file's). A lock entry of a file with no `isexec` marks a lock an older Pivot
+  wrote: `lock.SCHEMA_VERSION` stays 3, the entry reads as `isexec: None`, and `skip.check_stage`
+  calls the stage changed with the reason `Lock written before Pivot recorded executable bits`
+  when no other reason applies. A `.pvt` with no `isexec` reads as `false`. Every run key holds
+  each file dependency's bit and a marker of this key format (`run_history.compute_run_key`), so
+  no local entry or remote row an older Pivot wrote is read.
 - A lock whose `schema_version` is below `lock.SCHEMA_VERSION` is read as it is, with one warning
   per process; a newer pivot's lock reads as missing.
 - A restart proof (`lock.restart_proof_path`) beside a lock an older pivot wrote means that pivot
@@ -172,8 +182,13 @@ says its order of forms and questions.
   what a stale one does: `REFUSE` for `pivot verify`, `QUIET` for a stage the command does not run.
   Where a cache was read and could not give the listing, the refusal is
   `ListingUnavailableError` (its docstring says where), which a restore under
-  `repro --all --keep-going` tolerates (`executor/tracked_restore.py`); every other refusal is a
-  plain `CorruptListingError`.
+  `repro --all --keep-going` tolerates (`executor/tracked_restore.py`). Every other refusal is a
+  `CorruptListingError` of its own kind: `ListingCollisionError` when the committed listing and
+  the cache's copy both hash to the record and differ, `CachedListingHashError` when the cache's
+  copy does not hash to the hash it is stored under, `ListingRecordMismatchError` when the bytes
+  hash to the record but do not decode or do not hold its file count and size (`listing.parse`),
+  and a plain `CorruptListingError` when a committed listing is refused with no cache or at once
+  (`REFUSE`). A prefix directory of the cache that cannot be searched raises its `OSError`.
 
 ### Objects read by hash
 
@@ -212,12 +227,12 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   place (`worker._place_output`). A symlink-mode commit checks a directory output the same way
   through `cache.store_hashed_output`.
 - A forced restore makes one decision, `ownership.forced_restore_refusal`, over targets built once
-  (`checkout._restore_targets`, `restore._restore_targets`), and checks each target three times:
-  with every target before any changes, under its restore lock before its replacement is built
-  (`checkout._restore_path_locked`, `restore._replace_checked`), and at its swap
+  (`_checkout_restore._restore_targets`, `restore._restore_targets`), and checks each target three
+  times: with every target before any changes, under its restore lock before its replacement is
+  built (`_checkout_restore._restore_path_locked`, `restore._replace_checked`), and at its swap
   (`ownership.swap_refusal`, passed to `cache.restore_from_cache` as `before_swap`).
 - A swap's backup cleanup (`cache._remove_backup_left`) catches only `OutputOwnershipError`, so
-  every swap check raises that error itself (`checkout._refuse_swap`).
+  every swap check raises that error itself (`_checkout_restore._refuse_swap`).
 - A stage's own `*.pvt` members: `ownership.stage_members` decides from the lock, the hash a
   restore writes, what this run writes and the `nocommit:` record, read once per command
   (`ownership.StageClaims`). A run records the members its staged outputs hold
@@ -231,6 +246,35 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
 - Every file object is published by `cache.publish_cache_object` and every temporary entry made
   by `cache.staged_cache_file` or `cache._staging_in`; the sweep of `.pivot_tmp_*` entries runs at
   most once per `_CACHE_SWEEP_INTERVAL` per prefix directory.
+- `cache._place_tree_member` places each file of a whole-directory tree, in a publish and in a
+  repair: a hard link of the object when the object's executable bit is the one the listing
+  records, else a private copy of it with mode 0o555 or 0o444. A link error in
+  `cache._TREE_MEMBER_COPY_ERRNO` makes a copy too:
+  a filesystem without hard links, or another user's object where the kernel protects hard links
+  (`_NO_HARDLINK_ERRNO`), a tree on another filesystem than the object (`EXDEV`), or an object at
+  its filesystem's link limit (`EMLINK`). An object that is absent, or gone at its read, its link
+  or its copy, makes a copy of the source: the output's file in a publish, the member itself in
+  the executable-bit repair. The file repair (`_repair_tree_dir_files`) has no source: an object
+  gone at its link fails the commit with `FileNotFoundError` naming the object. A publish passes
+  the member's listed hash (`expected_hash`), and an object whose bytes differ from it (changed
+  outside Pivot) is not used: the member is a copy of the output's file. A repair does not check,
+  so a repair over such an object fails its tree's hash check, and the commit says to remove
+  the tree and its `.content-checked` marker, which removing the tree leaves. Any other link
+  error is raised, `EACCES` included, and so is anything but a regular file at the object's path
+  (`CacheError`). It never changes the object, nor the mode of a name it linked: that name is the
+  object.
+- `cache._publish_tree` (from `_store_directory` and `publish_hashed_output`) builds a tree under
+  a temporary name beside it and renames it into place. Each directory below the root takes the
+  mode of the output's directory at its relpath, and the root is 0o555. A FIFO, a socket or a
+  device in the output fails the publish (`cache._refuse_unstored_special_files`).
+- Only a commit repairs a tree (`cache._ensure_tree_complete(repair=True)`):
+  `_repair_tree_dir_isexec` replaces each member whose executable bit is not the listing's,
+  `_repair_tree_dir_layout` removes unlisted entries and makes missing empty directories, and
+  `_repair_tree_dir_files` places each missing or wrong file from its object, or changes nothing
+  when one of those objects is absent. A repaired member is placed under a temporary name and
+  renamed over the old one (`_replace_tree_member`). A repair gives the owner write only on
+  directories, and puts their modes back; it never changes a member in place, since a member may
+  be its object.
 - A whole-directory tree (`cache.tree_path`) is used unchecked only when its `.content-checked`
   marker holds the listing's bytes. Restores and `cache.missing_cache_objects` check it with
   `repair=False`; only the commit path repairs (`cache._ensure_tree_complete`).

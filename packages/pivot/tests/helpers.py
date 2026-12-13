@@ -4,10 +4,17 @@ trees and a cache register on a read-only mount, git projects that the installed
 the output of `pivot repro --jsonl` and its restore warnings, the dry run and the run of `pivot
 repro --all --keep-going`, the CLI's logging set up in this process and put back, sockets, a call
 that must not wait on a FIFO or a lock, an entry of each kind where a path belongs, a cache object
-swapped once its lookup found it, a copy that must not go through userspace, values that fail the
-test when they are turned into text, a YAML alias chain that doubles at each level, the characters
-that reorder or break a line, venvs that CI-only tests install with uv, and an edit a file watcher
-sees as one change."""
+swapped once its lookup found it, a path removed before a call reads it, a copy that must not go
+through userspace, hard links to one cache object refused, failed or filled to the filesystem's
+limit, a directory made writable for a block, a tree member or every member of a tree made a
+private copy, a tree marked for another listing, the commands that delete a project or a tree a
+commit refused, values that fail the test when they are turned into text, values whose text
+holds a line feed or whose conversion raises, a YAML alias chain that doubles at each level, the
+characters that reorder or break a line, a module imported before Pivot's import recorder is
+installed, venvs that CI-only tests install with uv, a stage's registry entry with one JSON
+dependency, what the coordinator sends a worker to run a stage on raw.txt and that run with its
+deferred writes applied, a stage that ran once for the worker's generation tier, and an edit a
+file watcher sees as one change."""
 
 # pyright: reportMissingImports=false, reportImplicitRelativeImport=false
 
@@ -17,6 +24,8 @@ import contextlib
 import errno
 import functools
 import gc
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import inspect
 import json
@@ -24,6 +33,8 @@ import logging
 import os
 import pathlib
 import re
+import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -31,27 +42,30 @@ import sys
 import textwrap
 import threading
 import typing
+import uuid
 from typing import TYPE_CHECKING, Any, NoReturn, Self, override
 
 import anyio
 import pytest
 
-from pivot import cli, compose, discovery, exceptions, project, stage_def
+from pivot import cli, compose, discovery, exceptions, loaders, project, registry, stage_def, types
 from pivot import names as stage_names
-from pivot.storage import cache, naming, state, store, track
+from pivot.executor import worker
+from pivot.storage import cache, listing, naming, state, store, track
 from pivot.storage import mounts as mounts_module
 from tests import shell_isolation
 
 if TYPE_CHECKING:
+    import multiprocessing as mp
     import types as stdlib_types
     from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
     from multiprocessing.synchronize import Event
 
     import click.testing
 
-    from pivot import types
     from pivot.registry import PipelineLike
-    from pivot.storage import listing, ownership
+    from pivot.storage import ownership
+    from pivot.storage.store import WorkspaceStore
 
 DepValue = compose.ArtifactHandle | str | list[compose.ArtifactHandle]
 
@@ -550,6 +564,155 @@ def no_userspace_copy(*args: object, **kwargs: object) -> None:
     raise AssertionError("the bytes were copied through userspace")
 
 
+def refuse_links_to(
+    monkeypatch: pytest.MonkeyPatch, cache_path: pathlib.Path, link_errno: int
+) -> None:
+    """Make os.link refuse, with link_errno, every new link to the cache object at cache_path,
+    naming that object and the link as os.link names them."""
+    real_link = os.link
+
+    def _link(source: str, dest: str, **kwargs: Any) -> None:
+        if pathlib.Path(source) == cache_path:
+            raise OSError(link_errno, os.strerror(link_errno), source, None, dest)
+        real_link(source, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", _link)
+
+
+def remove_before(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, path: pathlib.Path
+) -> list[pathlib.Path]:
+    """Wrap ``owner.name`` so its first call whose first argument is ``path`` records and
+    removes it, then makes the real call: a path removed after the caller found it.
+    Every other call, a later one with ``path`` included, is the real function's alone.
+    Return the record."""
+    real = getattr(owner, name)
+    removed = list[pathlib.Path]()
+
+    def _remove_then_call(first: str | os.PathLike[str], *args: Any, **kwargs: Any) -> Any:
+        if not removed and pathlib.Path(first) == path:
+            removed.append(path)
+            path.unlink()
+        return real(first, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, _remove_then_call)
+    return removed
+
+
+# Above ext4's limit of 65,000 hard links per file.
+_LINK_LIMIT_PROBE = 70_000
+
+
+def fill_hard_links(target: pathlib.Path, scratch: pathlib.Path) -> None:
+    """Hard-link ``target`` from ``scratch`` until the filesystem refuses another link with
+    EMLINK; skip the test on a filesystem that allows more than _LINK_LIMIT_PROBE links."""
+    scratch.mkdir()
+    for i in range(_LINK_LIMIT_PROBE):
+        try:
+            os.link(target, scratch / str(i))
+        except OSError as e:
+            if e.errno != errno.EMLINK:
+                raise
+            return
+    pytest.skip(f"{target}'s filesystem allows more than {_LINK_LIMIT_PROBE} hard links")
+
+
+@contextlib.contextmanager
+def writable_directory(directory: pathlib.Path) -> Generator[None]:
+    """Give the owner write on ``directory`` for the block, a cache tree's read-only one
+    included, then put its mode back. Directories only: a file there may be a hard link of a
+    cache object, which a chmod would change too."""
+    mode = stat.S_IMODE(os.lstat(directory).st_mode)
+    os.chmod(directory, mode | stat.S_IWUSR)
+    try:
+        yield
+    finally:
+        os.chmod(directory, mode)
+
+
+def copy_tree_member(member: pathlib.Path, mode: int) -> None:
+    """Make the file ``member`` of a whole-directory cache tree a private copy with ``mode``, as
+    pivot 0.12.8's ``copytree`` left every member: its bytes copied beside it, given ``mode``,
+    and renamed over it (``writable_directory``). A member that was a hard link of its cache
+    object no longer shares it, and the object keeps its mode and bytes."""
+    staged = member.with_name(f".{member.name}.private-copy")
+    with writable_directory(member.parent):
+        shutil.copyfile(member, staged)
+        os.chmod(staged, mode)
+        os.replace(staged, member)
+
+
+def copy_tree_members(tree: pathlib.Path, hashed: listing.HashedDirectory) -> None:
+    """Give the whole-directory cache tree ``tree`` of ``hashed`` the form pivot 0.12.8
+    published: each member a private copy with the mode of its listed bit
+    (``copy_tree_member``)."""
+    for entry in hashed["listing"]["files"]:
+        copy_tree_member(tree / entry["relpath"], 0o555 if entry["isexec"] else 0o444)
+
+
+def mark_for_another_listing(tree: pathlib.Path) -> listing.DirListing:
+    """Overwrite the marker of the marked whole-directory cache tree ``tree`` with the bytes of
+    another listing, as a listing whose hash is the same leaves it; return that listing."""
+    marker = cache._tree_layout_marker(tree)
+    other = listing.DirListing(
+        files=[
+            types.DirManifestEntry(
+                relpath="other.txt", hash="0123456789abcdef", size=6, isexec=False
+            )
+        ],
+        empty_dirs=[],
+    )
+    other_bytes = listing.encode(other)
+    assert other_bytes != marker.read_bytes()
+    cache._mark_tree(tree, other_bytes)
+    assert marker.read_bytes() == other_bytes
+    return other
+
+
+# The page, and the section of it, whose one ``sh`` block ``delete_commands`` reads
+_CACHING_DOC = pathlib.Path(__file__).parents[3] / "docs" / "concepts" / "caching.md"
+_DELETE_HEADING = re.compile(r"^(#+) Deleting a project\n", re.MULTILINE)
+_SH_BLOCK = re.compile(r"^```sh\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+
+
+def delete_commands(path: pathlib.Path) -> list[str]:
+    """Each command of the one ``sh`` block in the section "Deleting a project" of
+    ``docs/concepts/caching.md``, in order, with ``<project>`` replaced by ``path`` quoted for
+    ``sh`` (``shlex.quote``)."""
+    text = _CACHING_DOC.read_text()
+    heading = _DELETE_HEADING.search(text)
+    assert heading is not None, f'{_CACHING_DOC} has no heading "Deleting a project"'
+    section = text[heading.end() :]
+    following = re.search(rf"^#{{1,{len(heading[1])}}} ", section, re.MULTILINE)
+    if following is not None:
+        section = section[: following.start()]
+    blocks = _SH_BLOCK.findall(section)
+    assert len(blocks) == 1, f'"Deleting a project" in {_CACHING_DOC} holds {len(blocks)} sh blocks'
+    quoted = shlex.quote(str(path))
+    return [line.replace("<project>", quoted) for line in blocks[0].splitlines() if line.strip()]
+
+
+def run_commands(commands: list[str]) -> None:
+    """Run each of ``commands`` with ``sh -c``, in order: each exits 0."""
+    for command in commands:
+        proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (command, proc.stderr)
+
+
+def run_refusal_commands(message: str, tree: pathlib.Path) -> None:
+    """Run (``run_commands``) the commands a commit refused at the tree ``tree`` gives, which
+    must be the first ``message`` gives in backticks once its whitespace is joined (the CLI's
+    output wraps): the commands of "Deleting a project" given the tree (``delete_commands``),
+    then an ``rm -f`` of its marker. The tree and its marker are then gone."""
+    marker = cache._tree_layout_marker(tree)
+    expected = [*delete_commands(tree), f"rm -f {shlex.quote(str(marker))}"]
+    spans = re.findall(r"`([^`]+)`", " ".join(message.split()))
+    assert spans[: len(expected)] == expected, message
+    run_commands(expected)
+    assert not os.path.lexists(tree)
+    assert not os.path.lexists(marker)
+
+
 # The 11 characters Pivot treats as control characters besides Unicode category Cc: the
 # bidirectional embedding, override and isolate controls reorder the text after them, and the line
 # and paragraph separators break its line.
@@ -566,6 +729,27 @@ LAYOUT_CONTROLS = [
     pytest.param("\u2028", id="line-separator"),
     pytest.param("\u2029", id="paragraph-separator"),
 ]
+
+
+class MultilineText:
+    """A value whose ``str()`` and ``repr()`` each hold a line feed: outside text that a
+    conversion makes before its control characters are escaped."""
+
+    @override
+    def __str__(self) -> str:
+        return "a\nb"
+
+    @override
+    def __repr__(self) -> str:
+        return "<a\nb>"
+
+
+class FailedConversion:
+    """A value whose ``str()`` raises ``ValueError("conversion failed")``."""
+
+    @override
+    def __str__(self) -> str:
+        raise ValueError("conversion failed")
 
 
 def _converted(calls: list[str], conversion: str) -> NoReturn:
@@ -730,12 +914,10 @@ def run_pivot(
 
 @contextlib.contextmanager
 def restored_cli_logging() -> Iterator[None]:
-    """Lend the root logger to the CLI's logging setup (``cli._setup_logging``) for the block,
-    then give back the root's handlers and level and the ``watchfiles`` logger's level.
+    """Temporarily detach root handlers for a block that configures logging.
 
-    The root's handlers (pytest's capture among them) leave it first, so the setup's
-    ``logging.basicConfig(force=True)`` does not close them; the handlers the block installed
-    leave it at the end.
+    The block may change the root's handlers and level and the ``watchfiles`` logger's level.
+    Restore those saved handlers and levels when the block ends.
     """
     root = logging.getLogger()
     watchfiles_logger = logging.getLogger("watchfiles")
@@ -1154,6 +1336,37 @@ def discover_project(
     return loaded
 
 
+class _ProjectSourceFinder(importlib.abc.MetaPathFinder):
+    root: pathlib.Path
+
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root.resolve()
+
+    @override
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: stdlib_types.ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        for entry in (str(self.root),) if path is None else path:
+            directory = pathlib.Path(entry).resolve()
+            if directory.is_relative_to(self.root):
+                spec = discovery._project_finder_for(str(directory)).find_spec(fullname, target)
+                if spec is not None:
+                    return spec
+        return None
+
+
+@contextlib.contextmanager
+def project_imports(root: pathlib.Path) -> Iterator[None]:
+    """Load only this temporary project's modules through Pivot, before pytest's rewrite hook."""
+    discovery.install_user_code_loader(str(root))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "meta_path", [_ProjectSourceFinder(root), *sys.meta_path])
+        yield
+
+
 def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdlib_types.ModuleType:
     """Write ``text`` as ``root/<name>.py``, import it, and return the module.
 
@@ -1164,9 +1377,27 @@ def project_module(root: pathlib.Path, text: str, name: str = "stages") -> stdli
     """
     path = root / f"{name}.py"
     path.write_text(text)
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=discovery._ProjectSourceLoader(name, str(path))
+    )
     assert spec is not None and spec.loader is not None, f"no spec for {path}"
     module = importlib.util.module_from_spec(spec)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+    return module
+
+
+def import_before_recorder(
+    path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> stdlib_types.ModuleType:
+    """Import `path` as a plain `sys.path` import does, with CPython's source file loader and no
+    recorder installed: what `sitecustomize` or a `.pth` import line does before Pivot starts."""
+    name = f"unseen_{uuid.uuid4().hex}"
+    spec = discovery._original_spec_from_file_location(name, path)
+    assert spec is not None and type(spec.loader) is importlib.machinery.SourceFileLoader
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
 
@@ -1202,3 +1433,209 @@ def hold_write_lock(state_dir: str, held: Event, release: Event) -> None:
     with db, db._write_transaction(timeout=10.0):
         held.set()
         release.wait(120)
+
+
+# The stage the worker builders below run, in pipeline `skip`
+WORKER_STAGE = "skip/consume"
+# The code manifest WORKER_STAGE runs with
+WORKER_FINGERPRINT = {"self:consume": "0123456789abcdef"}
+# The output hash the lock of a `GenerationCase` records
+WORKER_OUTPUT_HASH = types.FileHash(hash="feedfacefeedface", isexec=False)
+
+
+def registry_stage_info(func: object) -> registry.RegistryStageInfo:
+    """The registry entry of stage ``api/use``, which runs ``func`` on one JSON dependency,
+    ``data``."""
+    data = types.ArtifactRef(
+        identity=types.ArtifactIdentity(producer="upstream", key="data"),
+        format=loaders.JSON[dict[str, int]](),
+        python_type=dict,
+        tag=types.ArtifactTag.DATA,
+    )
+    assert callable(func)
+    return registry.RegistryStageInfo(
+        func=func,
+        name="api/use",
+        deps={"data": data},
+        outs=[],
+        incremental_inputs={},
+        params=None,
+        resources={},
+        variant=None,
+        signature=inspect.signature(func),
+        fingerprint=None,
+        params_arg_name=None,
+        state_dir=None,
+        collection_params={},
+        no_fingerprint=False,
+        code_deps=[],
+        input_paths={},
+        unsafe_fingerprint=False,
+    )
+
+
+def artifact_ref(
+    producer: str,
+    key: str | None = None,
+    *,
+    tag: types.ArtifactTag = types.ArtifactTag.DATA,
+    loader: loaders.Reader[object]
+    | loaders.Writer[object]
+    | loaders.Loader[object, object]
+    | None = None,
+) -> types.ArtifactRef:
+    """The ``str`` artifact ``key`` of ``producer``, read and written by ``loader`` (None: by
+    ``loaders.Text()``)."""
+    return types.ArtifactRef(
+        identity=types.ArtifactIdentity(producer=producer, key=key),
+        format=loaders.Text() if loader is None else loader,
+        python_type=str,
+        tag=tag,
+    )
+
+
+def worker_stage_info(
+    func: Callable[..., object],
+    root: pathlib.Path,
+    worker_env: pathlib.Path,
+    *,
+    deps: dict[str, types.ArtifactRef] | None = None,
+    outs: list[types.ArtifactRef] | None = None,
+    bindings: dict[str, str] | None = None,
+    no_commit: bool = True,
+    force: bool = False,
+    unsafe_fingerprint: bool = False,
+) -> worker.WorkerStageInfo:
+    """What the coordinator sends a worker to run ``func`` as WORKER_STAGE in the project at
+    ``root`` with the cache of ``worker_env``. By default the stage reads raw.txt as its
+    dependency ``data`` and writes one text output."""
+    return worker.WorkerStageInfo(
+        func=func,
+        fingerprint=dict(WORKER_FINGERPRINT),
+        deps={"data": artifact_ref("raw", tag=types.ArtifactTag.INPUT)} if deps is None else deps,
+        outs=[artifact_ref(WORKER_STAGE)] if outs is None else outs,
+        store_spec=typing.cast(
+            "store.StoreSpec",
+            typing.cast(
+                "object",
+                {
+                    "cache_dir": str(worker_env / "files"),
+                    "project_root": str(root),
+                    "pipeline_name": "skip",
+                    "input_bindings": {"raw": "raw.txt"} if bindings is None else bindings,
+                    "checkout_modes": cache.DEFAULT_CHECKOUT_MODE_ORDER.copy(),
+                },
+            ),
+        ),
+        signature=None,
+        params=None,
+        variant=None,
+        overrides={},
+        run_id="test_run",
+        force=force,
+        no_commit=no_commit,
+        params_arg_name=None,
+        project_root=root,
+        state_dir=root / ".pivot",
+        state_dir_resolution=root / ".pivot",
+        collection_params={},
+        incremental_inputs={},
+        unsafe_fingerprint=unsafe_fingerprint,
+        no_fingerprint=False,
+        declared_code_files=(),
+        loaded_sources_token="",
+        remote_run_cache=None,
+    )
+
+
+def worker_output_path(root: pathlib.Path) -> pathlib.Path:
+    """The path of WORKER_STAGE's one text output in the project at ``root``."""
+    return root / "data" / f"{WORKER_STAGE}.txt"
+
+
+def upper(data: str) -> str:
+    """A stage function: its text dependency in upper case."""
+    return data.upper()
+
+
+def run_and_apply(
+    info: worker.WorkerStageInfo,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+    stage: str = WORKER_STAGE,
+) -> types.StageResult:
+    """Run the stage and apply its deferred writes, as the coordinator does."""
+    result = worker.execute_stage(stage, info, worker_env, output_queue)
+    if "deferred_writes" in result:
+        with state.StateDB(info["state_dir"]) as db:
+            db.apply_deferred_writes(
+                stage,
+                [types.identity_key(out.identity) for out in info["outs"]],
+                result["deferred_writes"],
+            )
+    return result
+
+
+def record_dep_generation(root: pathlib.Path, stage: str = WORKER_STAGE) -> None:
+    """Record a generation for the dependency, as the coordinator does for a produced artifact."""
+    with state.StateDB(root / ".pivot") as db:
+        db.record_dep_generations(stage, {"raw": db.increment_generation("raw")})
+
+
+def workspace_store(root: pathlib.Path, bindings: dict[str, str]) -> store.WorkspaceStore:
+    """The workspace of pipeline ``skip`` in the project at ``root``, with input ``bindings`` and
+    its cache under ``.pivot/cache/files``."""
+    return store.WorkspaceStore(
+        project_root=root,
+        pipeline_name="skip",
+        input_bindings=bindings,
+        cache_dir=root / ".pivot" / "cache" / "files",
+    )
+
+
+class GenerationCase:
+    """A stage that ran once on ``raw.txt``: lock written, generations recorded, stat cached."""
+
+    # In the class body the name `store` is this attribute, not the module
+    store: WorkspaceStore
+    state_db: state.StateDB
+    raw: pathlib.Path
+    dep: types.ArtifactRef
+    out: types.ArtifactRef
+    lock_data: types.LockData
+
+    def __init__(self, root: pathlib.Path, state_db: state.StateDB) -> None:
+        self.store = workspace_store(root, {"raw": "raw.txt"})
+        self.state_db = state_db
+        self.raw = root / "raw.txt"
+        self.raw.write_text("input-v1")
+        self.dep = artifact_ref("raw", tag=types.ArtifactTag.INPUT)
+        self.out = artifact_ref(WORKER_STAGE)
+        dep_hash = cache.hash_file_record(self.raw, state_db)
+        generation = state_db.increment_generation("raw")
+        state_db.record_dep_generations(WORKER_STAGE, {"raw": generation})
+        self.lock_data = types.LockData(
+            code_manifest=dict(WORKER_FINGERPRINT),
+            params={},
+            dep_hashes={self.dep.identity: dep_hash},
+            output_hashes={self.out.identity: WORKER_OUTPUT_HASH},
+        )
+
+    def can_skip(
+        self,
+        *,
+        fingerprint: dict[str, str] = WORKER_FINGERPRINT,
+        params: dict[str, object] | None = None,
+        outs: list[str] | None = None,
+        deps: dict[str, types.ArtifactRef] | None = None,
+    ) -> bool:
+        return worker.can_skip_via_generation(
+            WORKER_STAGE,
+            fingerprint,
+            {"data": self.dep} if deps is None else deps,
+            [WORKER_STAGE] if outs is None else outs,
+            {} if params is None else params,
+            self.lock_data,
+            self.state_db,
+            self.store,
+        )

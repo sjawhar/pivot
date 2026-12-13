@@ -1,6 +1,7 @@
 """Type stubs for loky - a robust multiprocessing library."""
 
 import concurrent.futures
+import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import Executor
 from contextlib import AbstractContextManager
@@ -25,12 +26,23 @@ class _WorkItem:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
 
+# loky defines this in loky.process_executor too.
+class _SafeQueue:
+    """The executor's call queue, a ``multiprocessing.queues.Queue``; only what Pivot reads."""
+
+    # The feeder thread, which the first put starts; None until then.
+    _thread: threading.Thread | None
+
 class ProcessPoolExecutor(Executor):
     """Process pool executor that can be used with concurrent.futures."""
 
     _flags: _ExecutorFlags
     _max_workers: int
     _pending_work_items: dict[int, _WorkItem]
+    # None once the executor has been shut down.
+    _call_queue: _SafeQueue | None
+    # None until the first submit starts it, and once the executor has been shut down.
+    _executor_manager_thread: threading.Thread | None
     _processes: dict[int, BaseProcess]
     # None once the executor has been shut down.
     _processes_management_lock: AbstractContextManager[object] | None

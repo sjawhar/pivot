@@ -8,6 +8,7 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
+import anyio
 import pytest
 
 from pivot.engine import worker_pool
@@ -56,7 +57,14 @@ def _helper_start_held_source(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> concurrent.futures.Future[tuple[int, int]]:
-    pool.start(max_workers=4, idle_timeout_s=_MAINTENANCE_IDLE_TIMEOUT_S)
+    anyio.run(
+        functools.partial(
+            pool.start,
+            max_workers=4,
+            loader_modules=(),
+            idle_timeout_s=_MAINTENANCE_IDLE_TIMEOUT_S,
+        )
+    )
     assert pool._manager is not None and pool._executor is not None
     # The real action runs in the SyncManager server, leaving the intrinsic ping untouched.
     monkeypatch.setattr(
@@ -205,7 +213,14 @@ def _helper_prepare_next_run_running(
     worker_capacity_probe.wait_path(tmp_path / "ping.entered")
     _helper_release_source(source, tmp_path)
     pool.end_run()
-    pool.start(max_workers=4, idle_timeout_s=_MAINTENANCE_IDLE_TIMEOUT_S)
+    anyio.run(
+        functools.partial(
+            pool.start,
+            max_workers=4,
+            loader_modules=(),
+            idle_timeout_s=_MAINTENANCE_IDLE_TIMEOUT_S,
+        )
+    )
     assert pool._executor is executor, "a healthy next run must retain its executor"
     assert set(executor._processes) == initial, "next run must retain healthy workers"
     assert ping.running()
@@ -441,7 +456,7 @@ def test_stage_demand_and_prestarts_keep_the_worker_ceiling(
     worker_log = _helper_observe_pool(tmp_path, monkeypatch)
     pool = worker_pool.WorkerPool()
     try:
-        pool.start(max_workers=3)
+        anyio.run(functools.partial(pool.start, max_workers=3, loader_modules=()))
         futures = [
             pool.submit(
                 _helper_held_job,

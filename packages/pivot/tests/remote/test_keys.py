@@ -327,28 +327,16 @@ def test_check_digest_accepts_match() -> None:
 
 
 def test_check_digest_mismatch_names_location_and_recovery() -> None:
-    """check_digest raises the hash-mismatch error naming the object and how to repair it."""
+    """check_digest raises the hash-mismatch error naming the object and how to repair it: delete
+    it from the remote, then push from a cache with a good copy, whatever the index records."""
     with pytest.raises(exceptions.RemoteError) as exc_info:
         keys.check_digest("abcdef1234567890", "0000000000000000", "gs://b/files/ab/cdef1234567890")
 
-    message = str(exc_info.value)
-    assert message.startswith("Hash mismatch: expected abcdef1234567890, got 0000000000000000")
-    assert "Delete gs://b/files/ab/cdef1234567890 from the remote, then run `pivot push`" in message
-    assert "delete `.pivot/state.lmdb/`" in message
-
-
-def test_check_digest_names_the_configured_state_database(
-    set_project_root: pathlib.Path,
-) -> None:
-    """The repair instructions name the state database of the project's configured directory."""
-    (set_project_root / ".pivot" / "config.yaml").write_text(
-        "core:\n  state_dir: alternate-state\n"
+    assert str(exc_info.value) == (
+        "Hash mismatch: expected abcdef1234567890, got 0000000000000000 for "
+        + "gs://b/files/ab/cdef1234567890. Delete gs://b/files/ab/cdef1234567890 from the remote, "
+        + "then run `pivot push` on a machine whose cache has a good copy."
     )
-
-    with pytest.raises(exceptions.RemoteError) as exc_info:
-        keys.check_digest("abcdef1234567890", "0000000000000000", "gs://b/files/ab/cdef1234567890")
-
-    assert "delete `alternate-state/state.lmdb/`" in str(exc_info.value)
 
 
 # -----------------------------------------------------------------------------
