@@ -30,9 +30,9 @@ class Change(IntEnum):
 
 type FileChange = tuple[Change, str]
 
-# AnyEvent can be anyio.Event, asyncio.Event, or trio.Event
-# We use anyio.Event as the primary type since that's what anyio uses
-type AnyEvent = anyio.Event
+# AnyEvent can be threading.Event, anyio.Event, asyncio.Event, or trio.Event.
+# awatch only checks is_set() and calls set(), so threading.Event is valid at runtime.
+type AnyEvent = anyio.Event | ThreadingEvent
 
 class BaseFilter:
     def __call__(self, change: Change, path: str) -> bool: ...
@@ -74,7 +74,7 @@ def awatch(
     watch_filter: Callable[[Change, str], bool] | None = ...,
     debounce: int = 1600,
     step: int = 50,
-    stop_event: anyio.Event | None = None,
+    stop_event: AnyEvent | None = None,
     rust_timeout: int | None = None,
     yield_on_timeout: bool = False,
     debug: bool | None = None,

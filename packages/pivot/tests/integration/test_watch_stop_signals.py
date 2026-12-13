@@ -261,6 +261,71 @@ elif "loky.backend.popen_loky_posix" in sys.orig_argv:
         time.sleep(0.01)
 """
 
+# A sitecustomize, loaded through PYTHONPATH into pivot and every process it starts, that holds
+# pivot's exit where loky's call-queue feeder thread runs the queue's semaphore cleanup. That
+# daemon thread's arguments hold the queue (its error hook is a bound method of it), and it ends
+# only after the queue is closed: the gate keeps it until loky's manager thread, the queue's other
+# holder, has ended, so the feeder drops the queue last. A cleanup on the feeder thread waits 5 s
+# between a semaphore's unlink and its write to loky's resource tracker, as a thread the
+# scheduler took off its CPU would. Pivot's exit waits, before multiprocessing's exit function
+# runs the remaining semaphore cleanups, until such a cleanup starts or no feeder thread is left.
+# A marker proves the gate held the feeder while its manager was alive, so changed loky names
+# cannot silently turn this into an ungated SIGTERM test.
+_SEMAPHORE_CLEANUP_GATE = """\
+import sys
+
+if "repro" in sys.orig_argv and "--watch" in sys.orig_argv:
+    import atexit
+    import pathlib
+    import threading
+    import time
+
+    import loky.backend.queues
+    import loky.backend.synchronize
+
+    feed = loky.backend.queues.Queue._feed
+    cleanup = loky.backend.synchronize.SemLock._cleanup
+    sem_unlink = loky.backend.synchronize.sem_unlink
+    cleanup_started = threading.Event()
+
+    def feed_until_the_manager_thread_ends(*args):
+        if threading.current_thread().name == "QueueFeederThread" and any(
+            thread.name == "ExecutorManagerThread" and thread.is_alive()
+            for thread in threading.enumerate()
+        ):
+            pathlib.Path({gate!r}, "feeder-held").write_text("held")
+        try:
+            return feed(*args)
+        finally:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and any(
+                thread.name == "ExecutorManagerThread" for thread in threading.enumerate()
+            ):
+                time.sleep(0.01)
+            # The ended manager thread's object, which holds the queue too, is freed after it
+            # leaves threading.enumerate().
+            time.sleep(0.1)
+
+    def cleanup_held_on_the_feeder_thread(name):
+        if threading.current_thread().name == "QueueFeederThread":
+            cleanup_started.set()
+            sem_unlink(name)
+            time.sleep(5)
+        cleanup(name)
+
+    def exit_once_a_feeder_cleans_up():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not cleanup_started.is_set():
+            if not any(thread.name == "QueueFeederThread" for thread in threading.enumerate()):
+                return
+            time.sleep(0.01)
+
+    loky.backend.queues.Queue._feed = staticmethod(feed_until_the_manager_thread_ends)
+    loky.backend.synchronize.SemLock._cleanup = staticmethod(cleanup_held_on_the_feeder_thread)
+    # Registered after multiprocessing's exit function (loky imports it), so it runs first.
+    atexit.register(exit_once_a_feeder_cleans_up)
+"""
+
 
 @pytest.fixture
 def private_tmp() -> Generator[pathlib.Path]:
@@ -888,6 +953,47 @@ def test_plain_watch_group_sigterm_stops_a_worker_with_large_bootstrap(
         assert not locks, f"the interrupted stage's lock {locks} was committed after {stops}"
     finally:
         release.touch()
+        _helper_kill_session(proc)
+
+
+def test_plain_watch_sigterm_leaves_no_semaphore_cleanup_to_loky_feeder_thread(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """SIGTERM stops plain watch with each semaphore of the executor's call queue unlinked and
+    taken off loky's resource tracker before pivot exits.
+
+    loky feeds the call queue from a daemon thread whose arguments hold the queue. When that
+    thread drops the queue last, the queue's semaphores are cleaned up on it, and pivot's exit can
+    stop it between a semaphore's unlink and its write to the tracker: the tracker then reports
+    the semaphore leaked. The `sitecustomize` gate holds that thread and that cleanup in the
+    window, so the test is deterministic."""
+    project = tmp_path / "project"
+    _helper_create_project(project, _PIPELINE)
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_SEMAPHORE_CLEANUP_GATE.format(gate=str(gate)))
+    search_path = os.pathsep.join(filter(None, [str(startup), os.environ.get("PYTHONPATH")]))
+    stops = "SIGTERM to the process while loky's call-queue feeder thread outlived its manager"
+    proc = _helper_start_watch(
+        project, tmp_path, private_tmp, extra_env={"PYTHONPATH": search_path}
+    )
+    try:
+        _helper_wait_until_ready(
+            proc, tmp_path, project / "data" / "test" / "copy.txt", private_tmp
+        )
+        proc.send_signal(signal.SIGTERM)
+        exit_code = _helper_wait_for_exit(proc, 30, stops, tmp_path)
+        assert (gate / "feeder-held").exists(), (
+            "the gate did not hold loky's call-queue feeder thread; this test proves nothing "
+            + "(for example, loky's thread names may have changed)\n"
+            + _helper_logs(tmp_path)
+        )
+        _helper_assert_stopped_cleanly(
+            proc.pid, exit_code, stops, tmp_path, private_tmp, _helper_check_human_stdout
+        )
+    finally:
         _helper_kill_session(proc)
 
 
