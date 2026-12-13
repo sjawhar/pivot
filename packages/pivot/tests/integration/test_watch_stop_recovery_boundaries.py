@@ -373,8 +373,7 @@ def test_plain_watch_parent_death_with_all_monitoring_ids_occupied_forwards_disc
         assert reports[0]["traceback"] is True, reports
         assert reports[0]["err_msg"] is None, reports
         watch_signals._helper_assert_original_stop_report(gate, "_HeldFinalizer.__del__")
-        # Parent SIGKILL stops the output-queue manager via os._exit(0) in
-        # executor.core._exit_when_parent_dies, so only live session processes clear.
+        # SIGKILL bypasses manager shutdown, so its pymp-* entry may remain.
         session_deadline = time.monotonic() + 5.0
         while (
             watch_signals._helper_live_session_members(proc.pid)
