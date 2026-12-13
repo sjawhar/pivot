@@ -638,6 +638,7 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
     )
     monitor_reused = 0
     monitor_stage = 0
+    monitor_reused_primed = 0
     trace_stage_opcodes = 0
     disabled_instruction_count = 0
     disabled_instruction_before = 0
@@ -660,6 +661,7 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
     observer_masks = None
     previous_frame_lines = False
     helper_trace_flags = True
+    nested_callback_warmed = False
 
     def _helper_before() -> None:
         return None
@@ -752,12 +754,18 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
     def _helper_arm_observers() -> None:
         global observer_frame, observer_tool, observer_tools, previous_trace
         global previous_frame_trace, previous_frame_opcodes, disabled_line_before
-        global reused_opcode_primed, reused_frames_freed
+        global reused_opcode_primed, reused_frames_freed, monitor_reused_primed
         global disabled_instruction_before
         global disabled_locations_before, observer_masks, previous_frame_lines
         observer_frame = sys._getframe(1)
         while observer_frame.f_code.co_name != "churn":
             observer_frame = observer_frame.f_back
+        previous_trace = sys.gettrace()
+        previous_frame_trace = observer_frame.f_trace
+        previous_frame_opcodes = observer_frame.f_trace_opcodes
+        previous_frame_lines = observer_frame.f_trace_lines
+        sys.settrace(_helper_trace)
+        observer_frame.f_trace = _helper_trace
         observer_tool = next(tool for tool in range(6) if sys.monitoring.get_tool(tool) is None)
         sys.monitoring.use_tool_id(observer_tool, "stage-observer")
         sys.monitoring.register_callback(
@@ -766,44 +774,45 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
         sys.monitoring.register_callback(
             observer_tool, sys.monitoring.events.LINE, _helper_monitor_line
         )
-        for code in (
+        instruction_codes = (
             observer_frame.f_code,
             _helper_before.__code__,
             _helper_after.__code__,
             _helper_reused.__code__,
             _helper_disabled_instruction.__code__,
-        ):
-            sys.monitoring.set_local_events(observer_tool, code, sys.monitoring.events.INSTRUCTION)
+        )
+        # Sharing LINE makes CPython allocate shared instruction masks before opcode tracing joins.
+        for code in instruction_codes:
+            sys.monitoring.set_local_events(
+                observer_tool, code, sys.monitoring.events.INSTRUCTION | sys.monitoring.events.LINE
+            )
         sys.monitoring.set_local_events(
             observer_tool, _helper_disabled_line.__code__, sys.monitoring.events.LINE
         )
+        observer_frame.f_trace_opcodes = True
+        for code in instruction_codes:
+            sys.monitoring.set_local_events(observer_tool, code, sys.monitoring.events.INSTRUCTION)
         observer_tools = [sys.monitoring.get_tool(tool) for tool in range(6)]
         observer_masks = _helper_observer_masks()
-        previous_trace = sys.gettrace()
-        previous_frame_trace = observer_frame.f_trace
-        previous_frame_opcodes = observer_frame.f_trace_opcodes
-        previous_frame_lines = observer_frame.f_trace_lines
-        sys.settrace(_helper_trace)
-        observer_frame.f_trace = _helper_trace
-        observer_frame.f_trace_opcodes = True
-        _helper_disabled_line()
-        disabled_line_before = observer_counts["disabled_line"]
-        _helper_disabled_line()
-        _helper_disabled_instruction()
-        disabled_instruction_before = disabled_instruction_count
-        _helper_disabled_instruction()
-        disabled_locations_before = (
-            set(disabled_line_locations), set(disabled_instruction_locations)
-        )
         # Two calls: CPython 3.13 delivers opcode events after f_trace_opcodes is armed on call.
         _helper_before()
         _helper_before()
         _helper_reused()
         _helper_reused()
         reused_opcode_primed = observer_counts["trace_opcode_reused"]
+        monitor_reused_primed = monitor_reused
         reused_frames_freed = not any(
             isinstance(obj, types.FrameType) and obj.f_code is _helper_reused.__code__
             for obj in gc.get_objects()
+        )
+        _helper_disabled_line()
+        _helper_disabled_line()
+        disabled_line_before = observer_counts["disabled_line"]
+        _helper_disabled_instruction()
+        _helper_disabled_instruction()
+        disabled_instruction_before = disabled_instruction_count
+        disabled_locations_before = (
+            frozenset(disabled_line_locations), frozenset(disabled_instruction_locations)
         )
 
     def _helper_sample_observing() -> None:
@@ -887,6 +896,17 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
         pass
 
     def _helper_inner_callback(ref: object) -> None:
+        global nested_callback_warmed
+        if not nested_callback_warmed:
+            _helper_reused()
+            _helper_reused()
+            nested_callback_warmed = True
+            return
+        (gate / "observers-before.json").write_text(json.dumps(dict(
+            monitor_reused=monitor_reused,
+            monitor_stage=monitor_stage,
+            monitor_reused_primed=monitor_reused_primed,
+        )))
         _helper_reused(True)
 
     class _NestedHandlerList(collections.UserList):
@@ -899,7 +919,8 @@ _NESTED_OBSERVED_CALLBACK_HOOK = """\
                 or sys._getframe(1).f_code is not logging._removeHandlerRef.__code__
             ):
                 return
-            _helper_arm_observers()
+            if observer_frame is None:
+                _helper_arm_observers()
             subject = _CallbackSubject()
             kept = weakref.ref(subject, _helper_inner_callback)
             del subject
@@ -2436,6 +2457,14 @@ def test_plain_watch_nested_discarded_stop_preserves_monitoring_and_opcode_trace
     try:
         _helper_wait_until_ready(proc, tmp_path, gate / "callback-held", private_tmp)
         assert (gate / "callback-held").read_text() == callback_kind, _helper_logs(tmp_path)
+        before = json.loads((gate / "observers-before.json").read_text())
+        for name in ("monitor_reused", "monitor_stage"):
+            assert type(before[name]) is int and before[name] > 0, (
+                f"pre-stop {name} received no INSTRUCTION events: {before}"
+            )
+        assert before["monitor_reused"] > before["monitor_reused_primed"], (
+            f"fresh pre-stop helper calls lost local INSTRUCTION callbacks: {before}"
+        )
         child = int(child_pid.read_text())
         signalled = time.monotonic()
         _helper_send_stops(proc, stops)
