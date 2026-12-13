@@ -797,6 +797,16 @@ def clear_state_dir_cache() -> None:
         invocation["cache_roots"].clear()
 
 
+def install_resolution(root: pathlib.Path, resolution: StateDirResolution) -> None:
+    """Install an accepted resolution in this record, preserving its warning history."""
+    invocation = _invocation.get()
+    if invocation is None:
+        return
+    clear_state_dir_cache()
+    invocation["resolved"][root] = resolution
+    _state_dir_or_default(root, resolution, warn=True)
+
+
 def ignored_global_state_dir_message(
     global_path: pathlib.Path, root: pathlib.Path | None, *, shadowed: bool
 ) -> str:

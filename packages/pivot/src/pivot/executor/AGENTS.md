@@ -12,17 +12,16 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   pickled: stage functions, output TypedDicts and loader instances are module-level, and queues
   are manager queues, not `multiprocessing.Queue()` (`docs/contributing/gotchas.md`,
   Multiprocessing).
-- loky's pickler replaces cloudpickle's reducer for bound methods with `getattr(obj, name)`, which
-  fails for a class sent by value: the worker rebuilds it empty and sets its attributes last, so a
-  pydantic model's classmethod validator, held in its own schema, is not there yet. The
-  executor's `job_reducers` (`core._reduce_bound_method`), which loky also uses for results,
-  pickle a bound method as cloudpickle does when cloudpickle sends its class by value
-  (`core._sent_by_value`: `__main__`, a registered module, or a class no module holds by its
-  qualified name), unless the first class of its MRO that defines the name is sent by reference
-  and gives this method by that name: while the worker rebuilds a subclass that the dictionary
-  of a base sent by value reaches, the base still lacks the attributes that reach it (next item).
-  Every other bound method keeps loky's form, since a Cython classmethod such as
-  `pd.Timestamp.now` pickles no other way.
+- loky's bound-method reducer uses `getattr(owner, name)`. `core._reduce_bound_method`, the
+  executor's `job_reducers` (which loky also uses for results, and `core._JobPickler` installs),
+  keeps that form only where a native proof shows that the worker gets the same function bound to
+  the same receiver before the receiver's state loads; otherwise it sends
+  `types.MethodType(func, owner)`. The binding proof runs no receiver hook (the metadata reads of
+  `core._sent_by_value` can). A Cython function the proof cannot show, such as one under a custom
+  getter, is refused in the coordinator (`UnsendableValueError`) rather than loaded as a wrong
+  attribute. The rules: the docstrings of `core._reduce_bound_method` and
+  `core._referenced_method_binding`, `docs/architecture/execution.md` ("Bound methods") and
+  `tests/execution/test_bound_method_pickling.py`.
 - loky pickles each call and result with `core.Pickler`, which `_get_executor` names to
   `loky.set_loky_pickler`; loky's pickler is process-wide, and nothing sets it back. It is
   cloudpickle's, except for a function, a module and a class sent by value, and for an object
@@ -75,8 +74,10 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   `packages/pivot/pyproject.toml` caps cloudpickle below 3.2 for them, for the internals of a
   function's and a module's reduce that `core.py` reads (`core._FunctionReduce`,
   `core._MAKE_FUNCTION`, `core._FUNCTION_SETSTATE`, `core._MODULE_REDUCE`) and for the names of
-  the globals it sends with a function by value (`core._CODE_GLOBALS`); keep
-  `core._SUPPORTED_CLOUDPICKLE` in step, and check each before widening it.
+  the globals it sends with a function by value (`core._CODE_GLOBALS`, which
+  `core._globals_sent` extends); keep `core._SUPPORTED_CLOUDPICKLE` in step, and check each before
+  widening it. Also read the release's `Pickler._function_getnewargs`, whose `base_globals` must
+  match `core._BASE_GLOBAL_NAMES`.
   `test_worker_pickling.py` fails on a cloudpickle release that changes either class internal, a
   function's reduce or whether a module of the four kinds that
   `test_pivot_sends_a_module_by_value_where_cloudpickle_does` lists goes by value, and its control
@@ -84,6 +85,20 @@ Tests: `uv run pytest packages/pivot/tests/execution -n auto`.
   name `sys.modules` gives to another module: `core._module_sent_by_value` sends it by reference,
   as cloudpickle does by reading the name alone, so read that branch of a release's
   `_should_pickle_by_reference` before widening the cap.
+- A function sent by value also carries the module globals that class bodies and class
+  annotation scopes nested in it may read, except where the class statement definitely binds the
+  name at every point the read can run; a module global with a builtin's name is sent whatever
+  the body binds (`core._globals_sent`, the one selector for `core._cloudpickle_function_reduce`
+  and `core._Bindings._add_carried`). The analysis reads code only and runs no user code. The
+  coordinator refuses a selected value it cannot send with `exceptions.UnsendableValueError`
+  naming it; it never sends a stale value or a placeholder. The rule has accepted refusal costs
+  and events it does not model; `docs/architecture/execution.md`, "Module globals in a stage's
+  pool", lists them. How each instruction counts is in the
+  docstrings of `core._class_body_states`, `core._class_scope_quiet`, `core._plain_build_call`,
+  `core._class_annotation_points` and `core._compiler_owned_annotations`, and the cases are
+  `_CLASS_BODY_READS` in `tests/execution/test_worker_pickling.py`. Before widening
+  `requires-python`, read `core._plain_build_call` against the new compiler's bytecode and run that
+  file's tests selected by `-k 'class_body or class_namespace or class_scope or base_global'`.
 - `core.Pickler.reducer_override`, `core._SubclassProbe.reducer_override`, `core._JobPickler`
   and `core._ModuleTrialPickler` share one serialization policy: a change to one affects all.
   Read their docstrings and `docs/architecture/execution.md`, "Library wrappers and values Pivot

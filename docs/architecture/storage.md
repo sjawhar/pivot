@@ -59,6 +59,10 @@ A write waits for `StateDB._write_transaction` up to the StateDB's `write_timeou
 default); a best-effort hash-cache save waits `_WRITE_BACK_TIMEOUT` (2 s). The worker/coordinator
 split and the generation counters are in [Execution Model](execution.md#statedb-architecture).
 
+`StateDB.save_ast_hash_many` and `StateDB.put_raw_many` accept iterable rows. An empty sized
+input returns before opening a transaction. Lazy rows are consumed only inside the write
+transaction, after writer exclusion, so a caller can snapshot its queue in commit order.
+
 ## File-hash write-back
 
 Every command that hashes, commits or restores a workspace file saves its hash, so the next

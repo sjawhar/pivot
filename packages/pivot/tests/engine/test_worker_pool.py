@@ -664,6 +664,103 @@ def test_worker_pool_hard_cancel_blocks_new_submissions() -> None:
         pool.submit(_helper_identity, 3)
 
 
+def test_hard_cancel_preserves_loky_manager_thread_start_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teardown reaps workers without replacing an unstarted loky manager's start failure."""
+    pool = WorkerPool()
+    failure = RuntimeError("injected loky manager thread start failure")
+    failed_threads = list[threading.Thread]()
+    workers = list["BaseProcess"]()
+    start = threading.Thread.start
+
+    def _fail_manager_start(thread: threading.Thread) -> None:
+        if thread.name == "ExecutorManagerThread":
+            failed_threads.append(thread)
+            raise failure
+        start(thread)
+
+    try:
+        executor_core.create_fresh_executor(1)
+        _helper_start_run(pool, 1)
+        executor = pool._executor
+        assert executor is not None
+        with monkeypatch.context() as patched:
+            patched.setattr(threading.Thread, "start", _fail_manager_start)
+            with pytest.raises(
+                RuntimeError, match="injected loky manager thread start failure"
+            ) as exc:
+                try:
+                    pool.submit(_helper_identity, 1)
+                finally:
+                    workers.extend(executor._processes.values())
+                    pool.hard_cancel()
+        assert exc.value is failure, "teardown replaced the manager's original start failure"
+        assert len(failed_threads) == 1, "the gate did not fail loky's manager thread start"
+        assert failed_threads[0].ident is None, "the failed manager thread actually started"
+        assert not failed_threads[0].is_alive(), "the failed manager thread is still alive"
+        assert workers, "loky started no workers before its manager thread start failed"
+        assert all(process.exitcode is not None for process in workers), (
+            "teardown did not stop and reap every worker after the manager thread start failed"
+        )
+    finally:
+        pool.hard_cancel()
+
+
+def test_hard_cancel_reaps_workers_after_loky_feeder_thread_start_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unstarted call-queue feeder does not prevent teardown from stopping loky's workers.
+
+    loky 3.5.6 and 3.6 let the start failure end the manager thread through the thread
+    excepthook; 3.7 catches it and breaks the executor, killing its workers. Either way the
+    manager ends with the queue's feeder thread object never started."""
+    pool = WorkerPool()
+    failure = RuntimeError("injected loky feeder thread start failure")
+    failed_threads = list[threading.Thread]()
+    thread_failures = list[threading.ExceptHookArgs]()
+    workers = list["BaseProcess"]()
+    start = threading.Thread.start
+
+    try:
+        executor_core.create_fresh_executor(1)
+        _helper_start_run(pool, 1)
+        executor = pool._executor
+        assert executor is not None
+
+        def _fail_feeder_start(thread: threading.Thread) -> None:
+            if thread.name == "QueueFeederThread":
+                failed_threads.append(thread)
+                # Taken here, on the manager thread, before loky 3.7 kills the workers.
+                workers.extend(executor._processes.values())
+                raise failure
+            start(thread)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(threading.Thread, "start", _fail_feeder_start)
+            patched.setattr(threading, "excepthook", thread_failures.append)
+            pool.submit(_helper_identity, 1)
+            manager_thread = executor._executor_manager_thread
+            assert manager_thread is not None
+            manager_thread.join(timeout=10)
+            assert not manager_thread.is_alive(), "loky's failed manager thread did not exit"
+            pool.hard_cancel()
+        assert all(args.exc_value is failure for args in thread_failures), (
+            f"unexpected thread failures: {thread_failures}"
+        )
+        assert len(failed_threads) == 1, (
+            "the gate did not fail loky's call-queue feeder thread start"
+        )
+        assert failed_threads[0].ident is None, "the failed feeder thread actually started"
+        assert not failed_threads[0].is_alive(), "the failed feeder thread is still alive"
+        assert workers, "loky started no workers before its feeder thread start failed"
+        assert all(process.exitcode is not None for process in workers), (
+            "teardown did not stop and reap every worker after the feeder thread start failed"
+        )
+    finally:
+        pool.hard_cancel()
+
+
 def test_worker_pool_submit_requires_start() -> None:
     pool = WorkerPool()
 

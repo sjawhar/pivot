@@ -22,7 +22,7 @@ import ruamel.yaml.error
 import ruamel.yaml.events
 import ruamel.yaml.nodes
 
-from pivot import display, exceptions
+from pivot import display, exceptions, gc_guard
 
 NOT_FOUND: object = object()
 
@@ -101,7 +101,8 @@ class _ConfigComposer(ruamel.yaml.composer.Composer):
     @override
     def compose_document(self) -> Any:
         try:
-            return super().compose_document()
+            with gc_guard.pause_gc():
+                return super().compose_document()
         except RecursionError:
             raise _BuildError(self.parser.last_event.start_mark.line + 1) from None
 
@@ -183,7 +184,9 @@ class _ConfigConstructor(ruamel.yaml.constructor.RoundTripConstructor):
         # Build each node's contents before `construct_object` returns, never later from a
         # generator `construct_document` runs; ruamel resets this after each document
         self.deep_construct: bool = True
-        return super().construct_document(node)
+        # Paused once per document, not in `construct_object`, which runs once per node.
+        with gc_guard.pause_gc():
+            return super().construct_document(node)
 
     @override
     def construct_object(self, node: ruamel.yaml.nodes.Node, deep: bool = False) -> Any:
@@ -500,11 +503,18 @@ def parse_yaml(stream: str | bytes | TextIO, source: object, *, as_dict: bool) -
 
 
 @contextlib.contextmanager
-def _opened(path: pathlib.Path) -> Generator[TextIO]:
-    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; an
-    OSError opening it or reading it in the block is a ConfigError naming ``path``."""
+def _opened(path: pathlib.Path) -> Generator[TextIO | None]:
+    """The config file at ``path`` open for reading as UTF-8, whatever the locale's codec; None
+    only if opening it raises FileNotFoundError or NotADirectoryError. Any other OSError from
+    opening it, or any OSError in the block, is a ConfigError naming ``path``.
+    UnicodeDecodeError passes through."""
     try:
-        with path.open(encoding="utf-8") as f:
+        try:
+            f = path.open(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            yield None
+            return
+        with f:
             yield f
     except PermissionError:
         raise exceptions.ConfigError(f"Permission denied reading {path}") from None
@@ -514,10 +524,9 @@ def _opened(path: pathlib.Path) -> Generator[TextIO]:
 
 def load_yaml(path: pathlib.Path, *, as_dict: bool) -> Any:
     """Load YAML config with error handling."""
-    if not path.exists():
-        return {} if as_dict else None
-
     with _opened(path) as f:
+        if f is None:
+            return {} if as_dict else None
         return parse_yaml(f, path, as_dict=as_dict)
 
 
@@ -541,7 +550,10 @@ def refusing_too_deep(file: pathlib.Path | None, line: int) -> Generator[None]:
     that aliases nest about 1,000 levels deep pass the limit. With no file to name the error goes
     on, for the caller to refuse or let through."""
     try:
-        yield
+        # Automatic GC must not run finalizers in the deepest frames of the caller's walk, which
+        # leave them too little stack to finish.
+        with gc_guard.pause_gc():
+            yield
     except RecursionError:
         if file is None:
             raise
@@ -574,10 +586,9 @@ def comment_lines(path: pathlib.Path) -> str:
     A byte order mark (U+FEFF) at the very start of the file is dropped before its first line is
     judged.
     """
-    if not path.exists():
-        return ""
-
     with _opened(path) as f:
+        if f is None:
+            return ""
         lines = itertools.chain((f.readline().removeprefix("\ufeff"),), f)
         kept = "".join(line for line in lines if not line.strip() or line.lstrip().startswith("#"))
     return kept if not kept or kept.endswith("\n") else kept + "\n"

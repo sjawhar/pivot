@@ -134,6 +134,78 @@ does not distinguish modes. A later bounded `read(n)` or `readline(n)` that ends
 and LF can then make the copy's next `readline()` split differently from the sender's.
 Unbounded `readline()` sequences still match.
 
+### Bound methods
+
+Pivot's bound-method reducer (`core._reduce_bound_method`) uses `getattr(owner, name)` only
+when the worker can reconstruct that binding before the receiver's state loads. Otherwise it
+sends `types.MethodType(func, owner)`, preserving the original function, receiver and aliases
+within the pickle. The same reducer handles coordinator tasks, results and bound methods inside
+code that `core._JobPickler` sends by value to a stage's process pool (unless a joblib queue
+registers its own bound-method reducer). It does not change `ForkingPickler`'s top-level
+bound-method dispatch.
+The shared dictionary check and referenced binding proof require exact-string method names,
+callable type names and namespace keys before comparison.
+
+Every instance receiver must have no dictionary entry under the method's name. Pivot reads the
+real dictionary through a native descriptor, even when a property hides it. A present entry,
+including a false value or the bound method itself, requires `MethodType`: loading by name could
+return that value, or ask for state that the worker has not rebuilt yet. A missing native
+descriptor proves absence only when the native `type.__dictoffset__` is zero. A nonzero offset
+with no applicable native descriptor requires `MethodType`. A native read that raises
+`AttributeError` or returns an object whose actual type is neither `dict` nor a subclass also
+requires `MethodType`: its storage is opaque. Pivot accepts real dictionary subclasses but uses
+native iteration and membership to bypass their hooks. Before this dictionary check makes keyed
+lookups, native iteration checks that every class-namespace and instance-dictionary key is an
+exact `str`, so a colliding key's equality cannot run.
+
+For a referenced receiver class, Pivot proves the binding without calling custom getters.
+The first `__getattribute__` entry in the receiver type's native MRO must be
+`object.__getattribute__` for an instance or `type.__getattribute__` for a class; an explicit
+native-getter alias is valid. Pivot then reads class namespaces in MRO order, verifying
+exact-string keys in each class, metaclass and descriptor namespace before keyed membership.
+For a class receiver, a metaclass data descriptor takes precedence; otherwise the class's first
+entry wins, then the metaclass's first entry if the class has none. Descriptor flags come from
+the descriptor type's native MRO, without reading the descriptor's attributes.
+
+An exact plain Python function, an exact `classmethod`, or a raw Cython function can prove the
+binding, with function identity and the receiver that native lookup would bind. A plain Python
+function in a class's own namespace does not prove a method manually bound to that class, and a
+classmethod does not prove a method bound to an instance. A metaclass-only Python function binds
+its class receiver, while a metaclass-only classmethod binds the metaclass instead.
+
+For a raw Cython entry, its exact type must be named `cython_function_or_method` or
+`fused_cython_function` and hold its own native `__get__` wrapper. A name alone, a borrowed slot or
+a subclass does not prove native binding. Pivot calls that wrapper with the arguments of normal
+lookup: `(owner, type(owner))` for an entry in an instance's class MRO or a class's metaclass MRO,
+and `(None, owner)` for an entry in a class receiver's own MRO. The result must be an exact
+`types.MethodType` with the identical function and receiver. This is the proof's only invocation
+of a candidate binding descriptor; native descriptors also read metadata and storage. Properties,
+custom descriptors, descriptor subclasses, raw bound methods, static methods, missing entries and
+mismatches use `MethodType`. The proof runs no receiver hook and compares no methods for equality.
+
+For a receiver class sent by value, two reconstruction checks apply: the first MRO class
+defining the name must be sent by reference, and `getattr(super(owner_class, owner), name)`
+must give the same method. A class sent by value loads empty and receives its attributes last;
+its own pydantic validator can be needed before that, as can a method of a base whose dictionary
+reaches a subclass. The native instance-dictionary condition also applies to this branch.
+
+Ordinary `pandas.Timestamp.now` and `fromordinal` keep `getattr`: their exact classmethod
+descriptors wrap the same functions. Unchanged inherited versions on a by-value subclass keep it
+too, since `Timestamp`, sent by reference, defines the name and `super` gives the same method.
+Stock Cython instance methods such as `pandas.NaT.floor` and
+`pandas.offsets.BusinessHour().rollforward` also keep `getattr`: their class entries are the
+methods' own functions, and native Cython binding gives the same receiver and function.
+
+Pickle finds these Cython functions only through the class. The accepted boundary is a Cython
+function behind a descriptor other than classmethod, or under a custom getter. If the proof
+fails, Pivot uses `MethodType`; serialization can then raise `exceptions.UnsendableValueError`
+in the coordinator before any worker runs. A raw Cython function manually bound to its own class
+also uses `MethodType` when native lookup leaves it unbound. For
+`types.MethodType(type(pandas.NaT).__dict__["floor"], type(pandas.NaT))`, the coordinator refuses
+the raw function with `UnsendableValueError`; Pivot adds no raw Cython-function serializer.
+This refusal is safer than risking a wrong attribute at load. The metadata reads of
+`core._sent_by_value` can run metaclass code; the binding proof reads no receiver hook.
+
 ### Joblib backends inside a stage
 
 Joblib is optional. Pivot runs a stage under joblib's threading backend by default; a stage can
@@ -149,6 +221,120 @@ included: a value the stage sets on the module object is the one the module's fu
 their globals, and a global that one of those functions sets is the one the module object holds.
 The worker loads them again with each stage, so a value one stage sets on them reaches no later
 stage.
+
+A function sent by value carries cloudpickle's selected globals plus module values read by
+class bodies and annotation scopes nested in it (`core._globals_sent`). Except for builtin
+names below, a class-local binding avoids sending the same-named module value only when it is
+definitely bound when the read can occur. Generic method annotations read when the method is
+defined; lazy type aliases read when forced.
+
+A class statement with no bases and no keywords builds as `__build_class__(body, name)`. Its
+namespace is an exact dict, whose name operations run no code, also with a decorator or closure.
+A bare generic class `class Cap[T]:` is such a statement too: its build call adds only the
+compiler's `.generic_base`, a `typing.Generic[...]` whose metaclass is `type`, within the bound on
+run-time replacements stated below. Other statements (bases, keywords or `*`/`**` arguments, on a
+generic class too), and an unidentified build call, may use a metaclass's `__prepare__`
+namespace. Pivot then counts `LOAD_NAME`,
+`STORE_NAME`, `DELETE_NAME`, `SETUP_ANNOTATIONS` and `LOAD_FROM_DICT_OR_DEREF` as points where
+other code can force a lazy alias, using the bindings before each instruction. Pivot reads only
+code to decide this; it never evaluates bases or metaclasses.
+
+In a plain statement, one with no bases and no keywords or a bare generic class, these
+class-body shapes run no code either, so they are no points where a lazy alias can be forced:
+list displays (`BUILD_LIST`, `LIST_APPEND`, and `LIST_EXTEND` only of the compiler's constant
+tuple with no jump to it), dict displays with constant keys (`BUILD_CONST_KEY_MAP`), the join of
+an f-string (`BUILD_STRING`; formatting each field calls its `__format__` and is a point),
+keyword-only defaults, and the store of an annotated attribute into the body's own
+`__annotations__` (`STORE_SUBSCR`). That store stays code-free only while three conditions hold
+(`core._compiler_owned_annotations`): the body never binds or deletes `__annotations__`; it loads
+it only for annotation stores with a constant string key; and no annotation scope of the body
+names it, nor does any scope of the body (an annotation scope, a function, a nested class body or
+the body itself) read `__classdict__`, which holds the class namespace, other than as the
+compiler does: to build a closure, to store `__classdictcell__`, to set the cell up, and to look
+up one name other than `__classdict__` and `__annotations__` for an annotation scope. Any other
+use, such as `__annotations__[key] = 0`, `type B = __annotations__`, `type B = __classdict__` or a
+method that returns `__classdict__`, makes every annotation store a point, since a key put into
+`__annotations__` that way can compare by user code. A one-key dict display such as `{"k": 1}`
+compiles to `BUILD_MAP`, which hashes its keys, and stays a point, as does every instruction Pivot
+does not know to be code-free.
+
+A class statement can also end by an exception it does not handle, and the stage can then force
+a lazy alias that escaped, such as one the body appended to a list, against the namespace as the
+raise left it. So in a plain statement Pivot also counts as such points a `del` of a name not
+definitely bound, and a read of a name not definitely bound that the `builtins` module lacks
+when the stage is pickled. That the function's globals hold the name when the stage is pickled
+proves nothing, since the stage can delete the global before the class statement runs.
+`SETUP_ANNOTATIONS` binds `__annotations__`, so an annotated attribute's load of it is no such
+point. Builtins added or removed at run time, and a closure read of an unbound enclosing
+variable, add no point; the rule for such excluded events follows below.
+
+Body bindings remain the proof in either kind of statement. Pivot does not follow namespace
+changes by mappings, metaclasses, hooks, `locals()` or `exec`, or changes after the statement.
+With unsafe fingerprinting enabled so the captured lock reaches serialization, this stage is
+refused with `exceptions.UnsendableValueError` naming `LIMIT`:
+
+```python
+import threading
+
+LIMIT = threading.Lock()
+
+
+def stage():
+    class Cap:
+        type A = LIMIT
+
+    Cap.LIMIT = 3
+    return Cap.A.__value__
+```
+
+Plain Python returns `3` here, but Pivot selects the module lock because
+the class statement never binds `LIMIT`. A name only `__prepare__` seeds likewise counts as a
+module read. Binding the name in the class body avoids both refusals; in this example, put
+`LIMIT = 3` before `type A = LIMIT`.
+
+Three other shapes send the module value although the class body binds the name:
+
+- In a statement with bases or keywords, generic or not, a lazy scope created before the body
+  binds its name sends the module value. If that value is unsendable, bind the name before the
+  lazy scope.
+- A module global whose name the `builtins` module holds when the stage is pickled is sent
+  whenever a class scope reads it, whatever the body binds. If it is unsendable, rename the module
+  global, or the class binding and its reads, to a non-colliding name.
+- Pivot proves a binding by definite assignment, which follows no correlation between conditions
+  (`if flag: LIMIT = 3`, then `if flag: size = LIMIT`) and no binding made only inside a loop,
+  and it counts every instruction it does not know to be code-free as a point where a lazy alias
+  can be forced. A possible read or point without a proven class binding sends the module value.
+  If that value is unsendable, bind the name unconditionally before the read or the lazy alias,
+  or rename the class binding and its reads to a name no module global has.
+
+All these refusals are contextual `UnsendableValueError`s naming the module value: accepted
+compatibility costs, not corrected failures. They permit no stale value, placeholder or broader
+refusal.
+Absent module globals, including ordinary builtins, add nothing; module metadata already
+supplied by cloudpickle is not sent twice.
+
+A class binding remains live: rebinding `Cap.LIMIT` to `9` before forcing the alias makes it
+read `9`. Deleting the binding, or a namespace dropping a body binding, keeps a loud `NameError`
+where no other read or point selected that name and no builtin holds it; Pivot never drops a
+selected global to produce that error. If a module global shares the lost binding's name with a
+builtin held at pickling, the read uses the sent module value, never the builtin.
+
+Some events add no point and select no name: builtins added or removed at run time, a closure
+read of an unbound enclosing variable, finalizers and weakref callbacks, garbage collection,
+other threads, signal handlers, trace/profile/monitoring hooks, and namespace changes that other
+code makes through `__classdict__`, as through `locals()` or `exec`. Code that replaces or
+changes at run time `__build_class__`, or a `typing` object or attribute that a bare generic
+class's build runs, is not modelled either: what a type-parameter intrinsic calls, such as
+`typing._GenericAlias`, and the `__mro_entries__` that `__build_class__` calls on the compiler's
+`.generic_base`. No other run-time replacement is excluded.
+The function still carries one set of sent globals, the union of the names every other read and
+point selected. A lazy alias such an event forces looks a name up as Python does: in the class
+namespace, then in those sent globals, then in the worker's builtins. It finds a module value
+another rule selected, or a builtin the stage added at run time, and otherwise raises
+`NameError`.
+
+These are serialization rules, not broader acceptance of captured values by fingerprinting.
+The stage pickle is no part of a fingerprint or cache key.
 
 Each `spawn` or `forkserver` child of a stage's pool keeps one namespace per version of a module
 whose copies the worker holds with the coordinator's record of it (`core._MODULES`): a function
@@ -297,6 +483,10 @@ cloudpickle sends it, as does a module of a subclass of `ModuleType`; any other 
   another value (a lock in a list global, in a module sent whole that nothing in it reads, or in a
   class sent by value that no function it sends by value captures), keeps pickle's own error, which
   loky gives as `Could not pickle the task to send it to the workers.`
+
+The direct global reads above include those of nested class bodies and annotation scopes that
+`core._globals_sent` selects under the class-statement rules above, which read builtin names
+when the stage is pickled.
 
 The pickle can reach an unsendable value before a helper whose code reads it directly. If the
 value's own reduction or one of its checks fails before a direct read is known, Pivot retains

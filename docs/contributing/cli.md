@@ -438,8 +438,10 @@ The first replay error stops all remaining held-record replay and propagates unc
 then, every attached handler loses the temporary filter, write listener and wrapper registration
 and gets its saved `handle` back, so new records pass normally after release.
 
-Before Textual takes the terminal, `start_holding()` takes all attached handler locks, then all
-deferral locks, so a passing native write and its flush finish first. A whole-handle collecting
+Before Textual takes the terminal, `start_holding()` takes every attached handler's deferral
+lock at once, never waiting on one while it holds another, so a passing native write and its
+flush, which run under their handler's deferral lock, finish first. It takes no handler lock, so
+a handler's lock needs only the `with` statement that logging uses. A whole-handle collecting
 call or a wrapped own `handle` holds no lock across its call, so takeover then marks the TUI
 started, under the same lock that every such call takes to start, and notes the calls of its
 handlers already running; it lets every lock go and waits for those calls alone to end. A call

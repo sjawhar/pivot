@@ -123,6 +123,38 @@ Required test cases:
 - Error paths
 - Output formats (`--json`, `--md`)
 
+## Garbage collection at the recursion limit
+
+The boundary tests live in `packages/pivot/tests/test_recursion_gc_guard.py` for configuration
+and JSON consumers, and `packages/pivot/tests/fingerprint/test_recursion_gc.py` for
+`fingerprint.py` and `loaded_source.py`. Both files can run whole without forking or reaping.
+`packages/pivot/tests/test_gc_guard.py` holds the guard's nested-scope, overlapping-thread,
+failed-entry and real-fork cases.
+
+Use `sys.monitoring` to arm automatic collection near the recursion limit. An explicit
+`gc.collect()` still runs while automatic collection is disabled, so collect explicitly only
+before and after the walk. Compare clean and armed calls at the same stack depth, because a
+deep-input refusal can depend on the remaining frames.
+
+Protect error-to-text conversion separately from the call under test. Pydantic renders a
+refused input recursively again in `str(ValidationError)`, which can create a second GC fault.
+Initialize Hypothesis's persistent Python GC timing callback in isolated runs, because earlier
+`@given` tests leave it installed.
+
+Run the boundary and guard suites together:
+
+```bash
+uv run pytest \
+  packages/pivot/tests/test_recursion_gc_guard.py \
+  packages/pivot/tests/fingerprint/test_recursion_gc.py \
+  packages/pivot/tests/test_gc_guard.py \
+  --cov --cov-fail-under=0
+```
+
+The guard suite uses real `os.fork()` and reaps its children. If the environment prohibits
+these operations, select non-fork test functions by name instead of running the whole file.
+Use one-shot fault injection so cleanup can finish without a second injected interruption.
+
 ## Coverage
 
 - Minimum: 90%

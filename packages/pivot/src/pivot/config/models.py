@@ -6,7 +6,7 @@ from typing import Annotated, Any, Self, cast
 import pydantic
 import pydantic_core
 
-from pivot import config_files, display, exceptions
+from pivot import config_files, display, exceptions, gc_guard
 
 _REMOTES_PREFIX = "remotes."
 
@@ -57,7 +57,8 @@ def _checkout_mode_item(
             "enum", "Input should be {expected}", {"expected": _CHECKOUT_MODE_CHOICES}
         )
     try:
-        return cast("CheckoutMode", handler(value))
+        with gc_guard.pause_gc():
+            return cast("CheckoutMode", handler(value))
     except RecursionError:
         raise ValueError("checkout mode value is too deeply nested") from None
 
@@ -376,7 +377,8 @@ def validate_config_value(key: str, value: Any) -> ConfigValue:
     for part in reversed(parts):
         nested = {part: nested}
     try:
-        config = PivotConfig.model_validate(nested)
+        with gc_guard.pause_gc():
+            config = PivotConfig.model_validate(nested)
     except pydantic.ValidationError as e:
         if key in _INT_VALIDATION_SPECS:
             raise exceptions.ConfigValidationError(

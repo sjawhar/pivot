@@ -13,7 +13,6 @@ from pivot.cli import helpers as cli_helpers
 from pivot.cli import remote as remote_cli
 from pivot.cli import targets as cli_targets
 from pivot.engine import engine as engine_mod
-from pivot.engine import types as engine_types
 from pivot.executor import commit
 from pivot.storage import cache, ownership, restore, store, track
 from pivot.types import OnError
@@ -209,11 +208,7 @@ with Pipeline("p") as pipeline:
         parallel=False,
         on_error=OnError.KEEP_GOING,
     ) as engine:
-        started = await engine._reload_and_rerun(
-            engine_types.CodeOrConfigChanged(
-                type="code_or_config_changed", paths=[str(pipeline_file)], data_paths=[]
-            )
-        )
+        started = await engine._reload_and_rerun()
 
     assert not started
     records = [
