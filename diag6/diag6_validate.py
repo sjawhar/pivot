@@ -450,7 +450,12 @@ def main(out_path: str) -> int:
         script = pathlib.Path(tmp) / "pivot"
         script.write_text(_CHILD)
         env = dict(os.environ, DIAG6_OUT=str(activation), DIAG6_LEVEL="coarse")
-        child = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
+        try:
+            child = subprocess.run(
+                [sys.executable, str(script)], env=env, capture_output=True, text=True, check=False, timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            child = subprocess.CompletedProcess(exc.cmd, -1, "", f"timed out after {exc.timeout} s")
     written = sorted(activation.glob("*.json"))
     check("15 child exit 0", float(child.returncode == 0), 1, 1)
     check("15 one record written", float(len(written)), 1, 1)

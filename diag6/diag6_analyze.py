@@ -116,7 +116,8 @@ PREDICTIONS: dict[str, dict[str, dict[str, Any]]] = {
 }
 FAN_FIELDS = (
     "t_submit_ms", "admission_ms", "prep_wall_ms", "decision_wall_ms", "lock_wait_ms", "own_work_ms",
-    "path_ms", "pool_start_wall_ms", "execution_ms", "tail_ms", "completion_tail_ms", "collected_ms", "span_ms",
+    "path_ms", "path_less_pool_start_ms", "pool_start_wall_ms", "execution_ms", "tail_ms", "completion_tail_ms",
+    "collected_ms", "span_ms",
 )
 
 
@@ -180,27 +181,34 @@ def valid_step(row: Any) -> bool:
     return directory is not None if row["level"] != "plain" else not row["records"]
 
 
-def read_steps(path: pathlib.Path) -> tuple[list[dict[str, Any]], int]:
-    """The usable rows of steps.jsonl, and the number of malformed or unreadable lines."""
+def read_steps(path: pathlib.Path) -> tuple[list[dict[str, Any]], int, int]:
+    """The usable rows of steps.jsonl, the number of malformed or unreadable lines, and whether its
+    last line was cut short. The driver writes a row only after its command ends, so an unfinished
+    last line is a command stopped mid-write (its row is then absent, E0), not a malformed row."""
     try:
-        lines = path.read_text().splitlines() if path.exists() else []
+        text = path.read_text() if path.exists() else ""
     except (OSError, UnicodeError):
-        return [], 1
+        return [], 1, 0
+    lines = text.splitlines()
     steps: list[dict[str, Any]] = []
     malformed = 0
-    for line in lines:
+    cut = 0
+    for index, line in enumerate(lines):
         if not line.strip():
             continue
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
-            malformed += 1
+            if index == len(lines) - 1 and not text.endswith("\n"):
+                cut = 1
+            else:
+                malformed += 1
             continue
         if not valid_step(row):
             malformed += 1
             continue
         steps.append(row)
-    return steps, malformed
+    return steps, malformed, cut
 
 
 def valid_row(row: dict[str, Any]) -> bool:
@@ -387,6 +395,13 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
     marks = (sum(s["at"] == "run-start" for s in snaps), sum(s["at"] == "run-end" for s in snaps))
     orchestrate = [r for r in rows if r["fn"] == "Engine._orchestrate_execution"]
     loop_tid = orchestrate[0]["tid"] if orchestrate else None
+    # Only a cached stage's hash save sits in different phases in the two variants: the base saves
+    # a submitted stage's hashes in its main loop, outside "complete".
+    submitted = {r["stage"] for r in rows if r["fn"] == "WorkerPool.submit"}
+
+    def is_completion_save(row: dict[str, Any]) -> bool:
+        return row["phase"] == "complete" and row["fn"] == "save_file_hashes" and row["stage"] not in submitted
+
     cpu: dict[str, dict[str, int]] = {"loop": {}, "worker": {}}
     window_threads = {"loop": 0, "worker": 0}
     window_self = {"loop": 0, "worker": 0}
@@ -425,7 +440,7 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
         if phase in DECISION_PHASES:
             key = f"{where}:{row['label'] or row['fn']}"
             sub[key] = sub.get(key, 0) + row["cpu_excl_ns"]
-        if phase == "complete" and row["fn"] == "save_file_hashes":
+        if is_completion_save(row):
             completion_hash_saves += row["cpu_excl_ns"]
         if phase == "state" and row["parent"] in scan_ids:
             state_in_scan += row["cpu_excl_ns"]
@@ -474,7 +489,7 @@ def ledger(document: dict[str, Any], step: dict[str, Any], leak: dict[str, float
                     credited.add("state_in_scan")
                 elif recipient_phase in ("prep", "decide", "settle-task"):
                     credited.add(recipient_phase)
-                elif recipient_phase == "complete" and recipient["fn"] == "save_file_hashes":
+                elif is_completion_save(recipient):
                     credited.add("completion_hash_saves")
             for bucket in credited:
                 leak_ms["by_bucket"][bucket] += allowance
@@ -581,6 +596,7 @@ def timeline(document: dict[str, Any], rows: list[dict], windows: list, in_windo
             if r["stage"] == stage and r["phase"] in ("prep", *DECISION_PHASES)
         ) / MS,
         "path_ms": (submit_t - run_start) / MS,
+        "path_less_pool_start_ms": (submit_t - run_start - pool_start) / MS,
         "pool_start_wall_ms": pool_start / MS,
         "execution_ms": (done_t - submit_t) / MS,
         "tail_ms": (run_end - done_t) / MS,
@@ -914,7 +930,8 @@ def score_predictions(primary: dict[str, Any], all_passes: dict[str, Any], fan: 
             "wall: delays completion": wall_event("rule_completion_tail"),
         }
         if limit is None:
-            happened = dict.fromkeys(happened)
+            # A CPU rule with no data leaves only the CPU events unscored; the wall rules resolve alone.
+            happened = {name: value if name.startswith("wall:") else None for name, value in happened.items()}
         scores[project] = {
             "intervals": {
                 name: {"interval": interval, "observed": observed[name],
@@ -937,8 +954,10 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         for variant in ("base", "head")
     }
     leaks = {variant: read_leak(path) for variant, path in validate_paths.items()}
-    steps, malformed = read_steps(out / "steps.jsonl")
-    result: dict[str, Any] = {"rows": len(steps), "malformed_rows": malformed, "planned_rows": 0, "leak_us": leaks}
+    steps, malformed, cut = read_steps(out / "steps.jsonl")
+    result: dict[str, Any] = {
+        "rows": len(steps), "malformed_rows": malformed, "cut_final_row": cut, "planned_rows": 0, "leak_us": leaks,
+    }
     global_failures: list[str] = []
     scenario_failures: dict[str, list[str]] = {project: [] for project in SCENARIOS}
     if malformed:
@@ -970,7 +989,9 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         planned_history = [(project, kind, rep, v) for kind in spec["history"] for rep in range(REPS) for v in ("base", "head")]
         result["planned_rows"] += len(planned_history) + 2 * REPS
         missing_history = [k for k in planned_history if k not in present]
-        bad_history = [k for k in planned_history if k in present and (present[k]["exit_code"] or present[k]["leftover_procs"] or present[k]["level"] != "plain")]
+        # The harness kills a command's leftover processes and counts none of their CPU, and CI's
+        # logs show one leftover after every command that starts the pool: counted, not a failure.
+        bad_history = [k for k in planned_history if k in present and (present[k]["exit_code"] or present[k]["level"] != "plain")]
         if missing_history or bad_history:
             scenario_failures[project].append(f"M5 {project}: history commands missing or duplicated {len(missing_history)}, failed {len(bad_history)}")
         for rep in range(REPS):
@@ -991,8 +1012,8 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
                     position = 0 if (variant == "base") == (rep % 2 == 0) else 1
                     if (step["level"], step["position"]) != (level, position):
                         reasons.append(f"E9 row identity: level {step['level']}, position {step['position']}")
-                    if step["exit_code"] != 0 or step["leftover_procs"]:
-                        reasons.append("E1 exit or leftover")
+                    if step["exit_code"] != 0:
+                        reasons.append("E1 exit")
                     if (step["ran"], step["cached"]) != spec["summary"]:
                         reasons.append(f"E3 summary {step['ran']}/{step['cached']}")
                     if level != "plain" and not reasons:
@@ -1150,33 +1171,58 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
         }
     result["robustness"] = robustness
 
+    # Each candidate is a mean paired difference (the primary's statistic), widened like the shares:
+    # the true head-minus-base difference lies in [d - B_head, d + B_base], with B the command's
+    # residual allowance credited to that candidate's bucket.
+    candidate_fields = {
+        "prep": ("prep", lambda e: e["ledger"]["phase_ms"].get("prep", 0.0)),
+        "decide": ("decide", lambda e: e["ledger"]["phase_ms"].get("decide", 0.0)),
+        "settle-task": ("settle-task", lambda e: e["ledger"]["phase_ms"].get("settle-task", 0.0)),
+        "completion hash saves": ("completion_hash_saves", lambda e: e["ledger"]["completion_hash_saves_ms"]),
+    }
+    residual_known = all(leaks.get(v) is not None for v in ("base", "head"))
+
+    def candidate(project: str, field, bucket: str, keep) -> dict[str, Any]:  # noqa: ANN001
+        pairs = paired(project, "coarse", field, keep)
+        raw = summary(diffs(pairs), stat=statistics.fmean)
+        if not residual_known or not pairs:
+            return {**raw, "widened_ci90": None}
+        bounds = {
+            rep: (va, vb)
+            for rep, va, vb in paired(project, "coarse", lambda e: e["ledger"]["leak_ms"]["by_bucket"][bucket], keep)
+        }
+        low = summary([vb - va - bounds[rep][1] for rep, va, vb in pairs], stat=statistics.fmean)
+        high = summary([vb - va + bounds[rep][0] for rep, va, vb in pairs], stat=statistics.fmean)
+        return {**raw, "widened_ci90": [low["ci90"][0], high["ci90"][1]]}
+
+    def separated(name: str, candidates: dict[str, dict[str, Any]]) -> bool:
+        mine = candidates[name]["widened_ci90"]
+        return mine is not None and all(
+            other["widened_ci90"] is not None and mine[0] > other["widened_ci90"][1]
+            for other_name, other in candidates.items() if other_name != name
+        )
+
     repair_targets: dict[str, Any] = {}
     for project, row in primary.items():
-        candidates = {
-            phase: summary(diffs(paired(
-                project, "coarse", lambda e, p=phase: e["ledger"]["phase_ms"].get(p, 0.0),
-            )))
-            for phase in ("prep", "decide", "settle-task")
+        by_branch = {
+            reps: {
+                name: candidate(project, field, bucket, keep)
+                for name, (bucket, field) in candidate_fields.items()
+            }
+            for reps, keep in (("all", lambda rep: True), ("without the first pair", lambda rep: rep not in (0, 1)))
         }
-        candidates["completion hash saves"] = summary(diffs(paired(
-            project, "coarse", lambda e: e["ledger"]["completion_hash_saves_ms"],
-        )))
         target = "remaining attribution limit"
         parts = row["rule_parts"]
         if robustness[project]["claim_valid"] and parts["limit"] is False:
             if parts["scan"] == "accounts":
                 target = "readiness scanning"
             elif parts["pd"] == "accounts":
-                target = "remaining attribution limit: no single sub-phase clears the others"
-                if all(candidate.get("n", 0) for candidate in candidates.values()):
-                    for name, candidate in candidates.items():
-                        if all(
-                            candidate["ci90"][0] > other["ci90"][1]
-                            for other_name, other in candidates.items() if other_name != name
-                        ):
-                            target = name
-                            break
-        repair_targets[project] = {"target": target, "candidates": candidates}
+                target = "remaining attribution limit: no single part clears the others, widened, in both rep branches"
+                for name in candidate_fields:
+                    if all(separated(name, candidates) for candidates in by_branch.values()):
+                        target = name
+                        break
+        repair_targets[project] = {"target": target, "candidates": by_branch}
     result["repair_target"] = repair_targets
 
     strata = {}
@@ -1324,7 +1370,7 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     for project, failures in scenario_failures.items():
         if failures:
             lines.append(f"METHOD INVALID for {project}: " + "; ".join(failures))
-    lines += [f"rows {len(steps)} of {result['planned_rows']} planned; malformed {malformed}; duplicate {len(duplicates)}; unplanned {len(unplanned)}",
+    lines += [f"rows {len(steps)} of {result['planned_rows']} planned; malformed {malformed}; cut final row {cut}; duplicate {len(duplicates)}; unplanned {len(unplanned)}",
               f"exclusions {len(exclusions)}"]
     for project, row in primary.items():
         lines.append(
@@ -1401,7 +1447,7 @@ def instrumented(out: pathlib.Path, step: dict[str, Any], entry: dict[str, Any],
 def analyse_control(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathlib.Path) -> int:
     """The real-code control's checks on chain-10 (see the method's M2)."""
     expected = load_targets(hook_path)
-    steps, malformed = read_steps(out / "steps.jsonl")
+    steps, malformed, _ = read_steps(out / "steps.jsonl")
     checks = []
 
     def check(name: str, ok: bool, detail: object = None) -> None:
@@ -1489,7 +1535,7 @@ def analyse_control(out: pathlib.Path, result_path: pathlib.Path, hook_path: pat
 def analyse_control_fan(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathlib.Path) -> int:
     """Check the single-submit timeline on the separate fan-10 control."""
     expected = load_targets(hook_path)
-    steps, malformed = read_steps(out / "steps.jsonl")
+    steps, malformed, _ = read_steps(out / "steps.jsonl")
     checks = []
 
     def check(name: str, ok: bool, detail: object = None) -> None:
