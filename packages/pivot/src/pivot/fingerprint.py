@@ -28,6 +28,7 @@ import pathlib
 import re
 import sys
 import textwrap
+import threading
 import types
 import typing
 import uuid
@@ -263,6 +264,17 @@ _state_db_dir: pathlib.Path | None = None
 _pending_ast_writes = dict[pathlib.Path, list[AstHashEntry]]()
 # Manifest cache values: (key_bytes, value_bytes) tuples.
 _pending_manifest_writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
+# Guards the pending queues. Flushers take it inside StateDB writer exclusion, so never hold it
+# across StateDB or filesystem I/O.
+_pending_writes_lock = threading.Lock()
+
+
+def _reset_pending_writes_lock_after_fork() -> None:
+    global _pending_writes_lock
+    _pending_writes_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_reset_pending_writes_lock_after_fork)
 
 
 # Source files visited during a single stage's fingerprinting.
@@ -935,8 +947,9 @@ def flush_and_close() -> None:
     """
     flush_ast_hash_cache()
     flush_manifest_cache()
-    _pending_ast_writes.clear()
-    _pending_manifest_writes.clear()
+    with _pending_writes_lock:
+        _pending_ast_writes.clear()
+        _pending_manifest_writes.clear()
     _close_state_db()
 
 
@@ -1736,74 +1749,138 @@ def _walk_to(path: tuple[str, ...], owners: dict[tuple[str, ...], Any]) -> Any:
     return owner
 
 
+def _pending_dir_counts[T](
+    pending: dict[pathlib.Path, list[T]],
+) -> list[tuple[pathlib.Path, int]]:
+    with _pending_writes_lock:
+        return [(state_dir, len(entries)) for state_dir, entries in pending.items() if entries]
+
+
+def _iter_pending_for_write[T](
+    pending: dict[pathlib.Path, list[T]],
+    state_dir: pathlib.Path,
+    written: list[T],
+) -> Iterator[T]:
+    # Runs inside StateDB._write_transaction so the snapshot orders with writer exclusion.
+    with _pending_writes_lock:
+        snapshot = list(pending[state_dir]) if state_dir in pending else list[T]()
+    written.extend(snapshot)
+    yield from snapshot
+
+
+def _acknowledge_pending[T](
+    pending: dict[pathlib.Path, list[T]],
+    state_dir: pathlib.Path,
+    written: list[T],
+) -> None:
+    if not written:
+        return
+    # Strong snapshot references distinguish old rows from fresh, byte-equal ABA admissions.
+    counts = collections.Counter(id(entry) for entry in written)
+    with _pending_writes_lock:
+        if state_dir not in pending:
+            return
+        remaining = list[T]()
+        for entry in pending[state_dir]:
+            entry_id = id(entry)
+            if counts[entry_id] > 0:
+                counts[entry_id] -= 1
+            else:
+                remaining.append(entry)
+        if remaining:
+            pending[state_dir] = remaining
+        else:
+            pending.pop(state_dir, None)
+
+
+def _save_ast_hash_snapshot(
+    state_db: "StateDB",
+    *,
+    pending: dict[pathlib.Path, list[AstHashEntry]],
+    state_dir: pathlib.Path,
+    written: list[AstHashEntry],
+) -> None:
+    state_db.save_ast_hash_many(_iter_pending_for_write(pending, state_dir, written))
+
+
+def _save_manifest_snapshot(
+    state_db: "StateDB",
+    *,
+    pending: dict[pathlib.Path, list[tuple[bytes, bytes]]],
+    state_dir: pathlib.Path,
+    written: list[tuple[bytes, bytes]],
+) -> None:
+    state_db.put_raw_many(_iter_pending_for_write(pending, state_dir, written))
+
+
 def flush_ast_hash_cache() -> None:
     """Write each pending AST hash to the state directory it is filed under, best-effort.
 
-    A write that cannot happen at once (``state.save_best_effort``: another process holds the
-    write lock past its short wait, or the database cannot be opened or written) keeps its
-    entries pending under the same directory, so a later flush retries them instead of holding
-    a read command behind a pivot write.
+    Entries remain visible in ``_pending_ast_writes`` until a write transaction commits them,
+    and the row snapshot is taken lazily inside ``StateDB._write_transaction`` after writer
+    exclusion. A write that cannot happen at once (``state.save_best_effort``) leaves its
+    entries pending under the same directory for a later flush.
     """
-    global _pending_ast_writes
-    if not _pending_ast_writes:
+    pending = _pending_ast_writes
+    targets = _pending_dir_counts(pending)
+    if not targets:
         return
 
-    pending = _pending_ast_writes
-    _pending_ast_writes = dict[pathlib.Path, list[AstHashEntry]]()
-
-    for state_dir, entries in pending.items():
+    for state_dir, count in targets:
+        written = list[AstHashEntry]()
         saved = False
         try:
             from pivot.storage import state
 
             saved = state.save_best_effort(
                 state_dir,
-                lambda db, entries=entries: db.save_ast_hash_many(entries),
-                what=f"{len(entries)} AST hashes",
+                functools.partial(
+                    _save_ast_hash_snapshot,
+                    pending=pending,
+                    state_dir=state_dir,
+                    written=written,
+                ),
+                what=f"{count} AST hashes",
             )
         except Exception:
-            _logger.debug(
-                "Failed to flush AST hash cache (%d entries)", len(entries), exc_info=True
-            )
-        if saved:
+            _logger.debug("Failed to flush AST hash cache (%d entries)", count, exc_info=True)
+        if saved and written:
+            _acknowledge_pending(pending, state_dir, written)
             metrics.count("fingerprint.ast_hash_cache.flush")
-        else:
-            _pending_ast_writes.setdefault(state_dir, list[AstHashEntry]()).extend(entries)
 
 
 def flush_manifest_cache() -> None:
     """Write each pending manifest to the state directory it is filed under, best-effort.
 
-    A skipped write keeps its entries pending under the same directory, as
-    ``flush_ast_hash_cache`` does.
+    Entries stay visible until commit and are snapshotted lazily inside the write transaction,
+    as ``flush_ast_hash_cache`` does.
     """
-    global _pending_manifest_writes
-    if not _pending_manifest_writes:
+    pending = _pending_manifest_writes
+    targets = _pending_dir_counts(pending)
+    if not targets:
         return
 
-    pending = _pending_manifest_writes
-    _pending_manifest_writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
-
-    for state_dir, entries in pending.items():
+    for state_dir, count in targets:
+        written = list[tuple[bytes, bytes]]()
         saved = False
         try:
             from pivot.storage import state
 
             saved = state.save_best_effort(
                 state_dir,
-                lambda db, entries=entries: db.put_raw_many(entries),
-                what=f"{len(entries)} manifest entries",
+                functools.partial(
+                    _save_manifest_snapshot,
+                    pending=pending,
+                    state_dir=state_dir,
+                    written=written,
+                ),
+                what=f"{count} manifest entries",
             )
         except Exception:
-            _logger.debug(
-                "Failed to flush manifest cache (%d entries)", len(entries), exc_info=True
-            )
-        if saved:
+            _logger.debug("Failed to flush manifest cache (%d entries)", count, exc_info=True)
+        if saved and written:
+            _acknowledge_pending(pending, state_dir, written)
             metrics.count("fingerprint.manifest_cache.flush")
-        else:
-            _pending_manifest_writes.setdefault(state_dir, list[tuple[bytes, bytes]]()).extend(
-                entries
-            )
 
 
 def _normalize_changed_paths(
@@ -1874,15 +1951,32 @@ def invalidate_manifests_for_paths(
     except Exception:
         _logger.debug("Failed to scan manifest cache for invalidation", exc_info=True)
 
-    for pending_dir, pending in _pending_manifest_writes.items():
+    with _pending_writes_lock:
+        pending_items = [
+            (pending_dir, list(pending))
+            for pending_dir, pending in _pending_manifest_writes.items()
+            if pending
+        ]
+    stale_by_dir = dict[pathlib.Path, set[bytes]]()
+    for pending_dir, pending in pending_items:
         stale = {key for key, raw in pending if _manifest_references_paths(raw, changed_paths)}
         if not stale:
             continue
-        _pending_manifest_writes[pending_dir] = [
-            (key, value) for key, value in pending if key not in stale
-        ]
+        stale_by_dir[pending_dir] = stale
         if pending_dir == state_dir:
             keys_to_delete.update(stale)
+    if stale_by_dir:
+        with _pending_writes_lock:
+            for pending_dir, stale in stale_by_dir.items():
+                if pending_dir not in _pending_manifest_writes:
+                    continue
+                remaining = [
+                    row for row in _pending_manifest_writes[pending_dir] if row[0] not in stale
+                ]
+                if remaining:
+                    _pending_manifest_writes[pending_dir] = remaining
+                else:
+                    _pending_manifest_writes.pop(pending_dir, None)
 
     if not keys_to_delete:
         return
@@ -2296,9 +2390,10 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
                     separators=(",", ":"),
                 ).encode()
                 if not _active_evidence_invalid() and loaded_source.source_revision() is revision:
-                    _pending_manifest_writes.setdefault(
-                        state_dir, list[tuple[bytes, bytes]]()
-                    ).append((key, value))
+                    with _pending_writes_lock:
+                        _pending_manifest_writes.setdefault(
+                            state_dir, list[tuple[bytes, bytes]]()
+                        ).append((key, value))
 
             return manifest
         finally:
@@ -7743,9 +7838,16 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
             state_dir = _producing_state_dir()
             if state_dir is not None:
                 rel_path, digest = source_info
-                _pending_ast_writes.setdefault(state_dir, list[AstHashEntry]()).append(
-                    (rel_path, digest, qualname, _PYTHON_VERSION, _CACHE_SCHEMA_VERSION, result)
+                entry: AstHashEntry = (
+                    rel_path,
+                    digest,
+                    qualname,
+                    _PYTHON_VERSION,
+                    _CACHE_SCHEMA_VERSION,
+                    result,
                 )
+                with _pending_writes_lock:
+                    _pending_ast_writes.setdefault(state_dir, list[AstHashEntry]()).append(entry)
                 metrics.count("fingerprint.hash_function_ast.persistent_cache_miss")
 
         return result
