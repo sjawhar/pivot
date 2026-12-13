@@ -74,6 +74,12 @@ _CALLED_VALUE_SOURCE = b"""CFG = None
 def helper():
     return CFG.VALUE
 """
+_FORWARDED_VALUE_SOURCE = b"""VALUE_FN = None
+
+
+def helper():
+    return VALUE_FN()
+"""
 _DIRECT_LABEL_SOURCE = b"""LABEL = "a"
 VALUE_FN = None
 
@@ -310,6 +316,24 @@ def _helper_values(
         monkeypatch.setattr(module, "VALUE", value)
 
 
+def _helper_anchor_native_members[T](
+    members: Iterable[T],
+    original_members: Sequence[T],
+    labels: Sequence[types.ModuleType],
+    values: Sequence[types.ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[types.ModuleType]:
+    holders = {
+        member: (label, value)
+        for member, label, value in zip(original_members, labels, values, strict=True)
+    }
+    ordered = [holders[member] for member in members]
+    for index, (label, value) in enumerate(ordered):
+        monkeypatch.setattr(label, "LABEL", "abc"[index])
+        monkeypatch.setattr(value, "VALUE", index + 1)
+    return [value for _, value in ordered]
+
+
 def _helper_cross_owner(
     root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[list[types.ModuleType], list[types.ModuleType]]:
@@ -511,6 +535,44 @@ def test_transitive_cross_owner_tied_members_preserve_pairing(
 
 @pytest.mark.parametrize("container", _CONTAINERS)
 @pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+def test_depth_three_tied_members_preserve_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    configs = _helper_modules(same_stat_project, monkeypatch, "cfg", _CONFIG_SOURCE)
+    leaves = _helper_modules(same_stat_project, monkeypatch, "held_p", _CALLED_VALUE_SOURCE)
+    intermediates = _helper_modules(
+        same_stat_project, monkeypatch, "held_g", _FORWARDED_VALUE_SOURCE
+    )
+    helpers = _helper_modules(same_stat_project, monkeypatch, "held", _DIRECT_LABEL_SOURCE)
+    for helper, intermediate, leaf, config in zip(
+        helpers, intermediates, leaves, configs, strict=True
+    ):
+        monkeypatch.setattr(helper, "VALUE_FN", intermediate.helper)
+        monkeypatch.setattr(intermediate, "VALUE_FN", leaf.helper)
+        monkeypatch.setattr(leaf, "CFG", config)
+    functions = [helper.helper for helper in helpers]
+    members = _helper_container(container, functions)
+    configs = _helper_anchor_native_members(members, functions, helpers, configs, monkeypatch)
+    module, info = _helper_pipeline(same_stat_project, monkeypatch)
+    monkeypatch.setattr(module, "_BOUND", functools.partial(module._helper_collect, members))
+    _helper_values(configs, before_values, monkeypatch)
+    before_output = info["func"]()
+    assert before_output == list(zip("abc", before_values, strict=True))
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+    _helper_values(configs, after_values, monkeypatch)
+    after_output = info["func"]()
+    assert after_output == list(zip("abc", after_values, strict=True))
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    _helper_assert_swap(before_output, after_output, before, after, _CROSS_KEYS)
+
+
+@pytest.mark.parametrize("container", _CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
 def test_multi_report_unordered_members_preserve_pairing(
     same_stat_project: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -542,18 +604,19 @@ def test_nested_unordered_groups_preserve_pairing(
     before_values: tuple[int, ...],
     after_values: tuple[int, ...],
 ) -> None:
-    labels, values = _helper_split_holders(
-        same_stat_project, monkeypatch, _TAGGED_LABEL_SOURCE, _TAGGED_VALUE_SOURCE
-    )
+    labels = _helper_modules(same_stat_project, monkeypatch, "held_label", _TAGGED_LABEL_SOURCE)
+    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _TAGGED_VALUE_SOURCE)
     groups = [
         frozenset({label.helper, value.helper}) for label, value in zip(labels, values, strict=True)
     ]
     assert all(len(group) == 2 for group in groups)
+    members = _helper_container(container, groups)
+    values = _helper_anchor_native_members(members, groups, labels, values, monkeypatch)
     module, info = _helper_pipeline(same_stat_project, monkeypatch)
     monkeypatch.setattr(
         module,
         "_BOUND",
-        functools.partial(module._helper_collect_nested, _helper_container(container, groups)),
+        functools.partial(module._helper_collect_nested, members),
     )
     _helper_values(values, before_values, monkeypatch)
     before_output = info["func"]()
