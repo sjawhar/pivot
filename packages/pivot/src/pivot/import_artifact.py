@@ -358,8 +358,22 @@ async def list_remote_lock_files(
     return stage_names
 
 
-def _parse_remote_lock(raw: bytes, path: str, stage_name: str) -> storage_lock.CommittedLock | None:
-    """Parse remote lock bytes, warning and skipping when YAML is invalid or nested too deep."""
+async def read_remote_lock_file(
+    repo_url: str,
+    stage_name: str,
+    rev: str,
+    token: str | None,
+    stages_dir: str,
+    *,
+    session: aiohttp.ClientSession | None = None,
+) -> storage_lock.CommittedLock | None:
+    """Read a remote stage lock, retaining its listing-bearing historical representation."""
+    path = f"{stages_dir}/{stage_name}.lock"
+    raw = await _read_remote_file(repo_url, path, rev, token, session=session)
+    if raw is None:
+        return None
+    # Parsed here, not in a helper function: a frame between this coroutine and the walk would
+    # lower the deepest YAML the base accepts.
     try:
         with gc_guard.pause_gc():
             data = cast("object", yaml.safe_load(raw))
@@ -378,23 +392,6 @@ def _parse_remote_lock(raw: bytes, path: str, stage_name: str) -> storage_lock.C
         logger.warning("Invalid lock file structure for stage '%s'", stage_name)
         return None
     return parsed
-
-
-async def read_remote_lock_file(
-    repo_url: str,
-    stage_name: str,
-    rev: str,
-    token: str | None,
-    stages_dir: str,
-    *,
-    session: aiohttp.ClientSession | None = None,
-) -> storage_lock.CommittedLock | None:
-    """Read a remote stage lock, retaining its listing-bearing historical representation."""
-    path = f"{stages_dir}/{stage_name}.lock"
-    raw = await _read_remote_file(repo_url, path, rev, token, session=session)
-    if raw is None:
-        return None
-    return _parse_remote_lock(raw, path, stage_name)
 
 
 def _entry_size(entry: OutEntry, identity: str) -> int:

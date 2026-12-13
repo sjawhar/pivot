@@ -481,6 +481,8 @@ class Pickler(cloudpickle.Pickler):
                     try:
                         with gc_guard.pause_gc():
                             super().dump(obj)
+                    except exceptions.UnsendableValueError:
+                        raise
                     except (RecursionError, pickle.PicklingError) as error:
                         if _of_type(error, RecursionError) or _of_type(
                             error.__cause__, RecursionError

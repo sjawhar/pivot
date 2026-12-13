@@ -10,7 +10,7 @@ import pathlib
 import stat
 import subprocess
 import sys
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 from unittest.mock import AsyncMock
 
 import boto3
@@ -18,12 +18,12 @@ import pytest
 import yaml
 
 from conftest import isolated_pivot_dir
-from pivot import cli, compose, import_artifact, project, types
+from pivot import cli, compose, import_artifact, project, types, yaml_config
 from pivot import status as status_mod
 from pivot.cli import console
 from pivot.storage import cache, track
 from pivot.types import RemoteSyncInfo
-from tests import deep_input_support, helpers, recursion_gc_support
+from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -2057,7 +2057,15 @@ def _helper_status_snapshot(root: pathlib.Path) -> tuple[dict[str, bytes], list[
         ).stdout.splitlines()
         if not any(
             skip in line
-            for skip in (".pivot/state.lmdb/", ".pivot/cache/", ".pivot/locks/", "__pycache__/")
+            for skip in (
+                ".pivot/state.lmdb/",
+                ".pivot/cache/",
+                ".pivot/locks/",
+                ".pivot-custom/state.lmdb/",
+                ".pivot-custom/cache/",
+                ".pivot-custom/locks/",
+                "__pycache__/",
+            )
         )
     ]
     return files, status
@@ -2103,6 +2111,65 @@ def test_status_explain_json_deep_removed_param_refuses_naming_stage_and_key(
     assert _helper_status_snapshot(root) == before
 
 
+def test_status_json_deep_lock_under_safeloader_keeps_malformed_lock_outcome(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 1, "x")
+    lock_path = root / ".pivot" / "stages" / "p" / "s.lock"
+    content = recursion_gc_cases._helper_storage_lock_yaml(550).encode()
+    lock_path.write_bytes(content)
+    before = _helper_status_snapshot(root)
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == f"Failed to parse lock file {lock_path}: YAML is nested too deep\n"
+    stages = json.loads(result.stdout)["stages"]
+    assert [(stage["name"], stage["status"], stage["reason"]) for stage in stages] == [
+        ("p/s", "stale", "No previous run")
+    ]
+    deep_input_support.assert_no_generic_report(result.output)
+    assert lock_path.read_bytes() == content
+    assert _helper_status_snapshot(root) == before
+
+
+def test_status_json_dual_state_dir_deep_lock_under_safeloader_keeps_malformed_lock_outcome(
+    runner: click.testing.CliRunner,
+    git_repo: tuple[pathlib.Path, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = git_repo
+    monkeypatch.chdir(root)
+    _helper_deep_status_lock(runner, monkeypatch, root, 1, "x")
+    other_lock = root / ".pivot" / "stages" / "p" / "s.lock"
+    other_before = other_lock.read_bytes()
+    (root / ".pivot" / "config.yaml").write_text("core:\n  state_dir: .pivot-custom\n")
+    deep_lock = root / ".pivot-custom" / "stages" / "p" / "s.lock"
+    deep_lock.parent.mkdir(parents=True, exist_ok=True)
+    content = recursion_gc_cases._helper_storage_lock_yaml(550).encode()
+    deep_lock.write_bytes(content)
+    before = _helper_status_snapshot(root)
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+
+    result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == f"Failed to parse lock file {deep_lock}: YAML is nested too deep\n"
+    stages = json.loads(result.stdout)["stages"]
+    assert [(stage["name"], stage["status"], stage["reason"]) for stage in stages] == [
+        ("p/s", "stale", "No previous run")
+    ]
+    deep_input_support.assert_no_generic_report(result.output)
+    assert deep_lock.read_bytes() == content
+    assert other_lock.read_bytes() == other_before
+    assert _helper_status_snapshot(root) == before
+
+
 @pytest.mark.parametrize(
     ("option", "expected_exit"),
     [pytest.param([], 1, id="plain"), pytest.param(["--json"], 0, id="json")],
@@ -2130,23 +2197,27 @@ def test_status_plain_deep_modified_lock_param_marks_stage_stale(
     assert _helper_status_snapshot(root) == before
 
 
+@pytest.mark.parametrize("command", ["status", "repro"])
 @pytest.mark.parametrize("key", ["a_deep", "x"])
 def test_status_explain_plain_deep_param_refuses_naming_stage_and_key(
     runner: click.testing.CliRunner,
     git_repo: tuple[pathlib.Path, object],
     monkeypatch: pytest.MonkeyPatch,
+    command: str,
     key: str,
 ) -> None:
     root, _ = git_repo
     monkeypatch.chdir(root)
     _helper_deep_status_lock(runner, monkeypatch, root, 10005, key)
     before = _helper_status_snapshot(root)
-    result = runner.invoke(cli.cli, ["status", "--explain"])
+    result = runner.invoke(cli.cli, [command, "--explain"])
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert result.stderr.endswith(
-        f"Error: Parameter '{key}' of stage 'p/s' is nested too deep to display\n"
-    )
+    expected_line = f"Error: Parameter '{key}' of stage 'p/s' is nested too deep to display"
+    lines = result.stderr.splitlines()
+    assert lines.count(expected_line) == 1, result.stderr
+    assert lines[-1] == expected_line, result.stderr
+    assert [line for line in lines if line.startswith("Error:")] == [expected_line], result.stderr
     deep_input_support.assert_no_generic_report(result.output)
     assert _helper_status_snapshot(root) == before
 
@@ -2167,6 +2238,11 @@ def test_status_explain_json_keeps_stack_safe_removed_param(
     changes = json.loads(result.stdout)["stages"][0]["param_changes"]
     assert changes[0]["key"] == "a_deep"
     assert changes[0]["change_type"] == "removed"
+    value = changes[0]["old_value"]
+    for _ in range(depth):
+        assert isinstance(value, list)
+        (value,) = cast("list[object]", value)
+    assert value == 1
     assert _helper_status_snapshot(root) == before
 
 

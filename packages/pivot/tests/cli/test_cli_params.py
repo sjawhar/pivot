@@ -1158,11 +1158,24 @@ def test_deep_secret_status_refuses_without_leaking_secret(
         assert _helper_git_snapshot(cwd) == status
 
 
+@pytest.mark.parametrize("force", [[], ["--force"]], ids=["normal", "force"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["repro"], id="plain"),
+        pytest.param(["--quiet", "repro", "--json"], id="json"),
+    ],
+)
 def test_deep_secret_repro_refuses_without_leaking_secret(
     runner: click.testing.CliRunner,
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    force: list[str],
 ) -> None:
+    refusal = (
+        "Pivot cannot send a value the stage carries to the worker: it is nested too deep to pickle"
+    )
     monkeypatch.setenv("PIVOT_SECRET_KEY", "ab" * 32)
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(
@@ -1171,13 +1184,20 @@ def test_deep_secret_repro_refuses_without_leaking_secret(
             )
         )
         before = _helper_project_files(cwd)
-        result = runner.invoke(cli.cli, ["--quiet", "repro"])
+        result = runner.invoke(cli.cli, [*args, *force])
         assert result.exit_code == 1, result.output
         deep_input_support.assert_no_generic_report(result.output)
-        assert (
-            "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
-            "it is nested too deep to pickle"
-        ) in result.output
+        if "--json" in args:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == refusal
+        else:
+            assert result.output.splitlines().count(f"Stage p/s failed: {refusal}") == 1, (
+                result.output
+            )
         assert "private-leaf" not in result.output
         assert _helper_project_files(cwd) == before
 
@@ -1213,7 +1233,9 @@ def test_repro_deep_param_refuses_sending_naming_stage(
             assert completed["p/s"]["status"] == "failed"
             assert completed["p/s"]["reason"] == refusal
         else:
-            assert f"Stage p/s failed: {refusal}" in result.output
+            assert result.output.splitlines().count(f"Stage p/s failed: {refusal}") == 1, (
+                result.output
+            )
         assert "private-leaf" not in result.output
         assert _helper_project_files(cwd) == before
 
@@ -1236,17 +1258,28 @@ def test_repro_deep_param_verbose_keeps_named_line_and_engine_traceback(
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert (
-        "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
-        + "it is nested too deep to pickle"
-    ) in output
+        output.splitlines().count(
+            "Stage p/s failed: Pivot cannot send a value the stage carries to the worker: "
+            + "it is nested too deep to pickle"
+        )
+        == 1
+    ), output
     assert "Traceback (most recent call last)" in output, output
     assert "Unexpected PicklingError" not in output, output
     assert "private-leaf" not in output
     assert _helper_project_files(root) == before
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["status", "--json"], id="status-json"),
+        pytest.param(["repro"], id="repro-plain"),
+        pytest.param(["repro", "--json"], id="repro-json"),
+    ],
+)
 def test_params_yaml_value_nested_too_deep_refuses_naming_key(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, command: list[str]
 ) -> None:
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "None"))
@@ -1257,10 +1290,19 @@ def test_params_yaml_value_nested_too_deep_refuses_naming_key(
         )
         _helper_commit_deep_project(cwd)
         before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
-        result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
-        deep_input_support.assert_cli_refusal(
-            result, "params.yaml key 'p/s' is nested too deep to merge"
-        )
+        result = runner.invoke(cli.cli, ["--quiet", *command])
+        refusal = "params.yaml key 'p/s' is nested too deep to merge"
+        if command == ["repro", "--json"]:
+            assert result.exit_code == 1, result.output
+            deep_input_support.assert_no_generic_report(result.output)
+            assert result.stderr == f"Error: {refusal}\n"
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            assert events[0] == {"type": "schema_version", "version": 4}
+            assert all(
+                event["type"] in {"schema_version", "engine_state_changed"} for event in events
+            ), events
+        else:
+            deep_input_support.assert_cli_refusal(result, refusal)
         assert _helper_project_files(cwd) == before
         assert _helper_git_snapshot(cwd) == status
 
@@ -1293,33 +1335,91 @@ def test_params_nested_mappings_too_deep_to_merge_refuses_naming_key(
             + "".join(f"  unused{i}: &n{i} {{x: *n{i - 1}}}\n" for i in range(1, 325))
             + "  data: *n324\n"
         )
-        before = _helper_project_files(cwd)
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
         result = runner.invoke(cli.cli, ["--quiet", "status", "--json"])
         deep_input_support.assert_cli_refusal(
             result, "params.yaml key 'p/s' is nested too deep to merge"
         )
         assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
 
 
-@pytest.mark.parametrize("option", [[], ["--json"], ["--md"]], ids=["plain", "json", "md"])
+@pytest.mark.parametrize(
+    ("option", "key", "action", "depth_margin"),
+    [
+        pytest.param([], "data", "compare", -100, id="plain"),
+        pytest.param(["--json"], "data", "compare", -100, id="json"),
+        pytest.param(["--md"], "data", "compare", -100, id="md"),
+        pytest.param([], "removed", "format", -100, id="removed-plain"),
+        pytest.param(["--json"], "removed", "format", 14, id="removed-json"),
+        pytest.param(["--md"], "removed", "format", -100, id="removed-md"),
+    ],
+)
 def test_params_diff_deep_head_lock_refuses_naming_stage_and_key(
-    runner: click.testing.CliRunner, tmp_path: pathlib.Path, option: list[str]
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    option: list[str],
+    key: str,
+    action: str,
+    depth_margin: int,
 ) -> None:
+    # At test stack 32, the CLI formatter is at stack 42: depth 954 reaches JSON, not precision.
+    depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - depth_margin
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "1"))
         lock_path = cwd / ".pivot" / "stages" / "p" / "s.lock"
         lock_path.parent.mkdir(parents=True)
         lock_path.write_text(
-            "schema_version: 3\ncode_manifest: {}\ndeps: []\nouts: []\nparams:\n  data: &n0 [1]\n"
-            + "".join(f"  unused{i}: &n{i} [*n{i - 1}]\n" for i in range(1, 1000))
-            + "  data: *n999\n"
+            f"schema_version: 3\ncode_manifest: {{}}\ndeps: []\nouts: []\nparams:\n  {key}: &n0 [1]\n"
+            + "".join(f"  unused{i}: &n{i} [*n{i - 1}]\n" for i in range(1, depth))
+            + f"  {key}: *n{depth - 1}\n"
         )
         _helper_commit_deep_project(cwd)
         before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
         result = runner.invoke(cli.cli, ["--quiet", "params", "diff", *option])
         deep_input_support.assert_cli_refusal(
-            result, "Parameter 'data' of stage 'p/s' is nested too deep to compare"
+            result, f"Parameter '{key}' of stage 'p/s' is nested too deep to {action}"
         )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_snapshot(cwd) == status
+
+
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["plain", "json"])
+def test_params_diff_deep_head_yaml_under_safeloader_warns_and_treats_head_as_absent(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+) -> None:
+    monkeypatch.setattr(yaml_config, "Loader", yaml.SafeLoader)
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "1"))
+        lock_path = cwd / ".pivot" / "stages" / "p" / "s.lock"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.write_text(
+            "schema_version: 3\ncode_manifest: {}\ndeps: []\nouts: []\nparams:\n"
+            + "".join("  " * (level + 1) + f"unused: &n{level}\n" for level in range(550))
+            + "  " * 551
+            + "[1]\n  data: *n0\n"
+        )
+        _helper_commit_deep_project(cwd)
+        before, status = _helper_project_files(cwd), _helper_git_snapshot(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "params", "diff", *option])
+        assert result.exit_code == 0, result.output
+        assert result.stderr == (
+            "Failed to parse lock file .pivot/stages/p/s.lock at HEAD: YAML is nested too deep\n"
+        )
+        deep_input_support.assert_no_generic_report(result.output)
+        if "--json" in option:
+            assert json.loads(result.stdout) == [
+                {"stage": "p/s", "key": "data", "old": None, "new": 1, "change_type": "added"}
+            ]
+        else:
+            assert "p/s" in result.stdout
+            assert "data" in result.stdout
+            assert "added" in result.stdout
+            assert "p/s data - 1 added" in " ".join(result.stdout.split())
         assert _helper_project_files(cwd) == before
         assert _helper_git_snapshot(cwd) == status
 
@@ -1379,6 +1479,41 @@ def _helper_format_refusal(call: Callable[[int], str], depth: int) -> str | None
 
 
 @pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        pytest.param(
+            _helper_format_params_json,
+            '{\n  "a": {\n    "ok": 1\n  },\n  "p/s": {\n    "data": VALUE\n  }\n}',
+            id="show",
+        ),
+        pytest.param(
+            _helper_format_param_diffs_json,
+            '[\n  {\n    "stage": "a",\n    "key": "ok",\n    "old": 1,\n    "new": 2,\n'
+            + '    "change_type": "modified"\n  },\n  {\n    "stage": "p/s",\n    "key": "data",\n'
+            + '    "old": null,\n    "new": VALUE,\n    "change_type": "added"\n  }\n]',
+            id="diff",
+        ),
+    ],
+)
+def test_format_params_json_base_boundary_keeps_formatted_value(
+    call: Callable[[int], str], expected: str
+) -> None:
+    # Highest passing offset at base 806b3ef, the same on CPython 3.13.5 and 3.13.18: -6 under
+    # `pytest` and `python -m pytest` (962 levels at stack 32), -7 under coverage (`pytest --cov`
+    # and CI's `pytest -n auto --cov`). Zero margin under coverage, so a frame the head adds to the
+    # walk fails it in CI; a later 3.13 release that costs more frames per level fails it too.
+    depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 7
+    value_json = (
+        "[\n"
+        + "".join("  " * (level + 2) + "[\n" for level in range(1, depth))
+        + "  " * (depth + 2)
+        + "1\n"
+        + "\n".join("  " * (level + 2) + "]" for level in range(depth - 1, -1, -1))
+    )
+    assert call(depth) == expected.replace("VALUE", value_json)
+
+
+@pytest.mark.parametrize(
     "call",
     [_helper_format_params_json, _helper_format_param_diffs_json],
     ids=["show", "diff"],
@@ -1400,6 +1535,7 @@ def test_format_params_json_boundary_window_names_deep_key(call: Callable[[int],
         depth: outcome for depth, outcome in outcomes.items() if outcome not in (None, expected)
     }
     assert wrong == {}, f"Window around first failing depth {first} gave other outcomes: {wrong}"
+    assert _helper_format_refusal(call, first + 1) == expected
 
 
 def test_params_comparison_stack_safe_value_keeps_outcome() -> None:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
 
@@ -451,7 +451,61 @@ def test_mapped_stage_stack_safe_params_keeps_expansion(tmp_path: pathlib.Path) 
     with compose.Pipeline("p", root=tmp_path) as pipeline:
         plan = _helper_plan(_plan_input(pipeline))
         _helper_cut_deep_params(pipeline.map(plan), params=_HelperDeepMapParams(data=value))
-    assert pipeline.expand_template("p/_helper_cut_deep_params", _PAIRS) == [
+    expanded = pipeline.expand_template("p/_helper_cut_deep_params", _PAIRS)
+    assert expanded == [
         "p/_helper_cut_deep_params@a",
         "p/_helper_cut_deep_params@b",
     ]
+    for instance_name in expanded:
+        copied = pipeline.get_stage(instance_name)["params"]
+        assert isinstance(copied, _HelperDeepMapParams)
+        assert copied.data is not value
+        current: object = copied.data
+        for _ in range(depth):
+            assert type(current) is list
+            items = cast("list[object]", current)
+            assert len(items) == 1
+            current = items[0]
+        assert current == 1
+
+
+@pytest.mark.parametrize("error_type", [exceptions.ConfigError, exceptions.PipelineConfigError])
+def test_mapped_stage_keeps_named_parameter_copy_errors(
+    runner: click.testing.CliRunner,
+    tmp_path: pathlib.Path,
+    error_type: type[exceptions.PivotError],
+) -> None:
+    source = _MAPPED_DEEP_PIPELINE.replace(
+        "from pivot import Pipeline,", "from pivot import exceptions, Pipeline,"
+    ).replace(
+        "value: Any = 1\nfor _ in range(DEPTH):\n    value = [value]",
+        "class RefusingCopy:\n"
+        + "    def __deepcopy__(self, memo):\n"
+        + f"        raise exceptions.{error_type.__name__}('parameter copy refused')\n\n"
+        + "value = RefusingCopy()",
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(source)
+        _helper_seed_current_plan(cwd)
+        before = _helper_project_files(cwd)
+        git_before = _helper_git_status(cwd)
+        loaded = discovery.discover_pipeline(project_root=cwd)
+        assert loaded is not None
+        checks = expansion.InstanceChecks(
+            wanted={},
+            missing_tracked=ownership.MissingTracked(paths=[], checkout_attempted=False),
+            allow_uncached_incremental=False,
+            force=False,
+        )
+        with pytest.raises(error_type, match="^parameter copy refused$"):
+            expansion.plan_instances(loaded.get_template("p/cut"), _PAIRS, checks)
+
+        result = runner.invoke(cli.cli, ["--quiet", "list", "--json"])
+        assert result.exit_code == 0, result.output
+        assert result.stderr == ""
+        payload = json.loads(result.stdout)
+        assert payload["templates"][0]["reason"] == (
+            "cannot expand over the files of 'p/plan': parameter copy refused"
+        )
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_status(cwd) == git_before

@@ -47,6 +47,27 @@ with Pipeline("broken") as pipeline:
     bad()
 """
 
+_DEEP_OUTPUT_PIPELINE = """\
+from __future__ import annotations
+
+from typing import TypedDict
+
+from pivot import Pipeline, stage
+
+Hint = str
+for i in range(1100):
+    Hint = TypedDict(f"T{i}", {"x": Hint})
+
+
+@stage
+def s() -> Hint:
+    return "x"
+
+
+with Pipeline("p") as pipeline:
+    s()
+"""
+
 _DEEP_PARAMS_PIPELINE = """\
 from typing import Any
 
@@ -145,6 +166,11 @@ def _helper_init_git(root: pathlib.Path) -> None:
             id="annotation",
         ),
         pytest.param(
+            _DEEP_OUTPUT_PIPELINE,
+            "Stage 'p/s': output type annotation is nested too deep",
+            id="output-walk",
+        ),
+        pytest.param(
             _DEEP_INCLUDE_PIPELINE,
             "Pipeline 'parent' cannot include stage 'child/bad' from 'child': "
             + "metadata is nested too deep",
@@ -190,6 +216,67 @@ def test_all_nonstrict_skips_deep_compose_pipeline_and_keeps_valid(
             f"--all: failed to load pipeline from {broken_file}, skipping "
             + "(Stage 'broken/bad': type annotations are nested too deep)"
         ) in result.stderr, result.stderr
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_status(cwd) == status
+
+
+def test_all_strict_refuses_deep_compose_pipeline(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "good").mkdir()
+        (cwd / "good" / "pipeline.py").write_text(_GOOD_PIPELINE)
+        (cwd / "broken").mkdir()
+        broken_file = cwd / "broken" / "pipeline.py"
+        broken_file.write_text(_DEEP_OUTPUT_PIPELINE)
+        (cwd / "data").mkdir()
+        (cwd / "data" / "other.txt").write_text("other")
+        _helper_init_git(cwd)
+        before = _helper_project_files(cwd)
+        status = _helper_git_status(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "track", "data/other.txt"])
+        deep_input_support.assert_cli_refusal(
+            result,
+            f"Failed to load pipeline from {broken_file}: "
+            + "Stage 'p/s': output type annotation is nested too deep",
+        )
+        assert not (cwd / "data" / "other.txt.pvt").exists()
+        assert _helper_project_files(cwd) == before
+        assert _helper_git_status(cwd) == status
+
+
+def test_all_nonstrict_skips_deep_included_pipeline_and_keeps_valid(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "good").mkdir()
+        (cwd / "good" / "pipeline.py").write_text(_GOOD_PIPELINE)
+        (cwd / "broken").mkdir()
+        broken_file = cwd / "broken" / "pipeline.py"
+        broken_file.write_text(_DEEP_INCLUDE_PIPELINE)
+        _helper_init_git(cwd)
+        before = _helper_project_files(cwd)
+        status = _helper_git_status(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "list", "--all", "--json"])
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.stdout) == {
+            "stages": [
+                {
+                    "name": "good/kept",
+                    "deps": [],
+                    "outs": ["good/kept"],
+                    "resources": {},
+                    "variant": None,
+                }
+            ],
+            "templates": [],
+        }
+        assert result.stderr == (
+            f"--all: failed to load pipeline from {broken_file}, skipping "
+            + "(Pipeline 'parent' cannot include stage 'child/bad' from 'child': "
+            + "metadata is nested too deep)\n"
+        )
+        deep_input_support.assert_no_generic_report(result.output)
         assert _helper_project_files(cwd) == before
         assert _helper_git_status(cwd) == status
 

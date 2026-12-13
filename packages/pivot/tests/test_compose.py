@@ -2493,18 +2493,36 @@ def test_deep_typeddict_output_refuses_stage_by_name(tmp_path: pathlib.Path) -> 
     deep_input_support.assert_no_generic_report(str(caught.value))
 
 
-@pytest.mark.parametrize("kind", ["parameter", "return", "typeddict"])
+@pytest.mark.parametrize(
+    ("kind", "key", "loader_type"),
+    [
+        pytest.param("parameter", None, loaders.Text, id="parameter"),
+        pytest.param("return", None, loaders.YAML, id="return"),
+        pytest.param("typeddict", "x", loaders.Text, id="typeddict"),
+    ],
+)
 def test_compose_stack_safe_annotations_keep_outputs(
     tmp_path: pathlib.Path,
     kind: str,
+    key: str | None,
+    loader_type: type[loaders.Text] | type[loaders.YAML[object]],
 ) -> None:
+    # Leave 40 frames for module import and output analysis at the base's stack boundary.
     available = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40
     depth = available if kind == "typeddict" else available // 2
     module = helpers.project_module(
         tmp_path, _helper_deep_compose_source(kind, depth), f"safe_compose_{kind}"
     )
     assert module.pipeline.list_stages() == ["p/s"]
-    assert len(module.pipeline.get_stage("p/s")["outs"]) == 1
+    (output,) = module.pipeline.get_stage("p/s")["outs"]
+    assert output.identity == types.ArtifactIdentity(producer="p/s", key=key)
+    assert isinstance(output.format, loader_type)
+    list_depth = depth if kind == "return" else 0
+    inferred_type: object = output.python_type
+    for _ in range(list_depth):
+        assert typing.get_origin(inferred_type) is list
+        (inferred_type,) = typing.get_args(inferred_type)
+    assert inferred_type is str
 
 
 @pytest.mark.parametrize("constructing", [False, True], ids=["after-block", "in-block"])

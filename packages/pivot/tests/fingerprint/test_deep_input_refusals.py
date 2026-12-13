@@ -430,10 +430,12 @@ def test_schema_json_payload_nested_too_deep_refuses_stage_by_name(
     same_stat_project: pathlib.Path,
 ) -> None:
     module = helpers.project_module(same_stat_project, _helper_source("serialized_schema", 15000))
+    before = _helper_snapshot(same_stat_project)
     _helper_assert_refusal(
         functools.partial(fingerprint.get_stage_fingerprint, _helper_func(module)),
         _helper_refusal("serialized_schema", 15000),
     )
+    assert _helper_snapshot(same_stat_project) == before, "Refused schema mutated project files"
 
 
 def test_json_schema_extra_too_deep_refuses_stage_by_name(
@@ -844,6 +846,191 @@ def test_loader_method_deep_source_collects_each_refusal(
     deep_input_support.assert_no_generic_report(message)
 
 
+def test_loader_config_deep_callables_collect_each_refusal_by_field(
+    same_stat_project: pathlib.Path,
+) -> None:
+    terms = " + ".join(["value"] * 1200)
+    source = (
+        "import dataclasses\nimport threading\nfrom typing import Any\n"
+        "from pivot import loaders\n\n"
+        f"def deep_a(value=1):\n    return {terms}\n\n"
+        f"def deep_b(value=1):\n    return {terms}\n\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class ConfigLoader(loaders.Loader[int]):\n"
+        "    first: Any\n    second: Any\n    guard: Any\n\n"
+        "    def load(self, path):\n        return 1\n\n"
+        "    def save(self, data, path):\n        return None\n\n"
+        "LOADER = ConfigLoader(first=deep_a, second=deep_b, guard=threading.Lock())\n"
+    )
+    module = helpers.project_module(same_stat_project, source, name="loader_config_deep")
+    before = _helper_snapshot(same_stat_project)
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.get_loader_fingerprint(vars(module)["LOADER"])
+    message = str(caught.value)
+    refusals = message.split("\n\n")
+    assert (
+        "Source of 'deep_a' is nested too deep to fingerprint\n"
+        "Reached through: config field 'first'."
+    ) in refusals, message
+    assert (
+        "Source of 'deep_b' is nested too deep to fingerprint\n"
+        "Reached through: config field 'second'."
+    ) in refusals, message
+    assert (
+        "bound value 'loader_config_deep.ConfigLoader.guard' keeps state Pivot cannot read "
+        "(type: _thread.lock)."
+    ) in message, message
+    assert "Reached through: config field 'guard'." in message, message
+    deep_input_support.assert_no_generic_report(message)
+    assert _helper_snapshot(same_stat_project) == before, "Refused loader mutated project files"
+
+
+@pytest.mark.parametrize(
+    ("kind", "source", "reach"),
+    [
+        pytest.param(
+            "dataclass",
+            """\
+import dataclasses
+
+@dataclasses.dataclass
+class Cfg:
+    f: Any = (deep_a,)
+
+def target() -> None:
+    _ = BAD
+    _ = Cfg()
+""",
+            "Reached through: global 'Cfg' -> the default of field 'f'.",
+            id="dataclass-default",
+        ),
+        pytest.param(
+            "params_default",
+            """\
+from pivot import StageParams
+
+class P(StageParams):
+    f: Any = None
+
+def target(params: P = P(f=deep_a)) -> None:
+    _ = BAD
+    _ = params.f
+""",
+            "Reached through: the default of parameter 'params'.",
+            id="params-default",
+        ),
+        pytest.param(
+            "model_config",
+            """\
+import pydantic
+
+class M(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(alias_generator=deep_a)
+
+    def cfg(self):
+        return self.model_config
+
+def target() -> None:
+    _ = BAD
+    _ = M().cfg()
+""",
+            "Reached through: global 'M' -> its model_config.",
+            id="model-config",
+        ),
+        pytest.param(
+            "partial",
+            """\
+import functools
+
+def use(func):
+    return func()
+
+BOUND = functools.partial(use, deep_a)
+
+def target() -> None:
+    _ = BAD
+    _ = BOUND()
+""",
+            "Reached through: global 'BOUND'.",
+            id="partial-args",
+        ),
+        pytest.param(
+            "wrapped",
+            """\
+class Holder:
+    def __init__(self):
+        self.func = deep_a
+
+    def __call__(self):
+        return self.func()
+
+def plain():
+    return 1
+
+plain.__wrapped__ = Holder()
+
+def target() -> None:
+    _ = BAD
+    _ = plain()
+""",
+            "Reached through: global 'plain' -> the function it wraps.",
+            id="wrapped-instance",
+        ),
+    ],
+)
+def test_value_root_deep_source_collects_sibling_refusal(
+    same_stat_project: pathlib.Path, kind: str, source: str, reach: str
+) -> None:
+    terms = " + ".join(["value"] * 1200)
+    source = f"""\
+from typing import Any
+
+BAD = [1, 2]
+
+def deep_a(value=1):
+    return {terms}
+
+{source}
+"""
+    module = helpers.project_module(same_stat_project, source, name=f"deep_value_{kind}")
+    before = _helper_snapshot(same_stat_project)
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.get_stage_fingerprint(_helper_func(module))
+    message = str(caught.value)
+    expected = f"Source of 'deep_a' is nested too deep to fingerprint\n{reach}"
+    assert expected in message.split("\n\n"), message
+    assert "captures non-scalar variable 'BAD' (type: list)." in message, message
+    assert "Reached through: global 'BAD'." in message, message
+    deep_input_support.assert_no_generic_report(message)
+    assert _helper_snapshot(same_stat_project) == before, "Refused stage mutated project files"
+
+
+def test_partial_bound_callable_base_boundary_keeps_manifest(
+    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh partial-bound callable at the base's deepest accepted source keeps its manifest."""
+    # Highest passing offset at base 806b3ef, cold, on CPython 3.13.5 and 3.13.18: -26 under
+    # `pytest`, `python -m pytest`, `pytest --cov` and CI's `pytest -n auto --cov` (942 terms at
+    # stack 32). Zero margin, so a frame the head adds to the walk fails it.
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 26
+    terms = " + ".join(["value"] * depth)
+    source = (
+        "import functools\n\n"
+        f"def deep_a(value=1):\n    return {terms}\n\n"
+        "def use(func):\n    return func()\n\n"
+        "BOUND = functools.partial(use, deep_a)\n\n"
+        "def target():\n    return BOUND()\n"
+    )
+    name = f"bound_callable_ok_{depth}"
+    module = helpers.project_module(same_stat_project, source, name=name)
+    monkeypatch.setitem(sys.modules, name, module)
+    manifest = fingerprint.get_stage_fingerprint(_helper_func(module))
+    assert "self:target" in manifest
+    assert f"partial:{name}.BOUND.args" in manifest
+    assert f"func:{name}.deep_a" in manifest
+    assert f"func:{name}.use" in manifest
+
+
 def test_function_source_deep_refusal_not_hidden_across_two_stages(
     same_stat_project: pathlib.Path,
 ) -> None:
@@ -950,21 +1137,29 @@ def test_status_json_deep_fingerprint_refusal_preserves_project(
 
 
 @pytest.mark.parametrize(
-    "kind", ["hint", "schema", "fields", "function", "class", "chain", "extra"]
+    "kind",
+    ["hint", "schema", "serialized_schema", "fields", "function", "class", "chain", "extra"],
 )
 def test_stack_allowed_fingerprint_keeps_manifest(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     """Inputs within Python's stack and pydantic's 254 cap fingerprint and cache cleanly."""
-    depth = {"chain": 30, "extra": 253}.get(
-        kind, sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40
-    )
+    # The payload reaches C JSON's limit. Highest passing offset at base 806b3ef, the same on
+    # CPython 3.13.5 and 3.13.18: +8 under `pytest` and `pytest --cov`, +7 under `python -m pytest`,
+    # +6 under CI's `pytest -n auto --cov`. Offset -4 keeps a margin of 10 below the shallowest.
+    depth = {
+        "chain": 30,
+        "extra": 253,
+        "serialized_schema": (
+            10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 4
+        ),
+    }.get(kind, sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 40)
     module = helpers.project_module(same_stat_project, _helper_source(kind, depth))
     monkeypatch.setitem(sys.modules, module.__name__, module)
     func = _helper_func(module)
     manifest = fingerprint.get_stage_fingerprint(func)
     assert "self:target" in manifest, f"Missing self hash in manifest: {manifest!r}"
-    if kind in ("schema", "fields", "chain", "extra"):
+    if kind in ("schema", "serialized_schema", "fields", "chain", "extra"):
         assert any(k.startswith("schema:") for k in manifest), (
             f"Expected schema entry for {kind}: {manifest!r}"
         )

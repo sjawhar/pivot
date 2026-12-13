@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from pivot import display, exceptions, gc_guard, git, parameters
 from pivot.show import common
 from pivot.types import ChangeType, OutputFormat
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -169,23 +169,6 @@ def _apply_precision(value: ParamValue, precision: int) -> ParamValue:
     return value
 
 
-def _format_json_values(
-    payload: Mapping[str, Any] | list[Any],
-    entries: Iterable[tuple[str, str, ParamValue]],
-) -> str:
-    """Serialize ``payload`` as JSON. If recursion overflows, name the first of ``entries``, the
-    ``(stage, key, value)`` triples ``payload`` holds in order, too deep to serialize alone."""
-    try:
-        with gc_guard.pause_gc():
-            return common.format_json(payload)
-    except RecursionError:
-        for stage, key, value in entries:
-            with _refusing_deep_param(stage, key, "format"):
-                # Same wrappers and frames as ``payload``: a boundary depth names its key.
-                common.format_json({stage: {key: value}})
-        raise exceptions.PivotError("Parameters are nested too deep to format") from None
-
-
 def format_params_table(
     params: Mapping[str, Mapping[str, ParamValue]],
     output_format: OutputFormat | None,
@@ -199,12 +182,15 @@ def format_params_table(
             for key, value in stage_params.items():
                 with _refusing_deep_param(stage, key, "format"):
                     rounded[stage][key] = _apply_precision(value, precision)
-        entries = (
-            (stage, key, value)
-            for stage, stage_params in rounded.items()
-            for key, value in stage_params.items()
-        )
-        return _format_json_values(rounded, entries)
+        try:
+            with gc_guard.pause_gc():
+                return common.format_json(rounded)
+        except RecursionError:
+            for stage, stage_params in rounded.items():
+                for key, value in stage_params.items():
+                    with _refusing_deep_param(stage, key, "format"):
+                        common.format_json({stage: {key: value}})
+            raise exceptions.PivotError("Parameters are nested too deep to format") from None
 
     rows = list[list[str]]()
     for stage, stage_params in sorted(params.items()):
@@ -240,10 +226,14 @@ def format_diff_table(
                     change_type=d["change_type"],
                 )
             )
-        entries = (
-            (d["stage"], d["key"], value) for d in rounded_diffs for value in (d["old"], d["new"])
-        )
-        return _format_json_values(rounded_diffs, entries)
+        try:
+            with gc_guard.pause_gc():
+                return common.format_json(rounded_diffs)
+        except RecursionError:
+            for d in rounded_diffs:
+                with _refusing_deep_param(d["stage"], d["key"], "format"):
+                    common.format_json([d])
+            raise exceptions.PivotError("Parameters are nested too deep to format") from None
 
     rows = list[list[str]]()
     for diff in diffs:

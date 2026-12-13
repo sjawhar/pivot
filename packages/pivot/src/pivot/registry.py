@@ -554,6 +554,10 @@ def instance_outputs(template: MapTemplate, key: str) -> list[types.ArtifactRef]
     ]
 
 
+class InstanceParametersTooDeepError(exceptions.PipelineConfigError):
+    """The parameter copy for a mapped instance exceeds Python's recursion limit."""
+
+
 def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStageInfo:
     """Template ``template``'s stage for one key: named ``<template>@<key>``, its entry reading
     file ``file_key`` of the source directory, each mapped dependency on an upstream template
@@ -586,7 +590,7 @@ def instantiate(template: MapTemplate, key: str, file_key: str) -> RegistryStage
             # Each instance owns its params, as an included stage owns a deep copy of its info
             params = copy.deepcopy(declared["params"])
     except RecursionError:
-        raise exceptions.PipelineConfigError(
+        raise InstanceParametersTooDeepError(
             f"Mapped stage '{declared['name']}' parameters are nested too deep to copy"
         ) from None
     return RegistryStageInfo(

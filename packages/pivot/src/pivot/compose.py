@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import collections.abc
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     from networkx import DiGraph
 
@@ -499,7 +499,8 @@ def _emit_stage_info(
         )
 
     params_arg_name: str | None = None
-    hints = _stage_type_hints(func, qualified_name)
+    with _refusing_deep_annotations(qualified_name):
+        hints = get_type_hints(func, include_extras=True)
     for name, hint in hints.items():
         if name == "return":
             continue
@@ -835,12 +836,13 @@ class Pipeline:
             if existing is not None:
                 _require_same_stage(stage_name, existing, incoming, self._root)
                 continue
-            stage_info = _copy_included(incoming, self._name, "stage", stage_name, other.name)
+            with _refusing_deep_include(self._name, "stage", stage_name, other.name):
+                stage_info = copy.deepcopy(incoming)
             self._included_stages[stage_name] = stage_info
             if not self._constructing:
-                self._registry.add_existing(
-                    _copy_included(stage_info, self._name, "stage", stage_name, other.name)
-                )
+                with _refusing_deep_include(self._name, "stage", stage_name, other.name):
+                    copied_stage = copy.deepcopy(stage_info)
+                self._registry.add_existing(copied_stage)
 
         known_templates = (
             self._included_templates
@@ -857,14 +859,13 @@ class Pipeline:
                     template_name, existing_template, incoming_template, self._root
                 )
                 continue
-            template = _copy_included(
-                incoming_template, self._name, "template", template_name, other.name
-            )
+            with _refusing_deep_include(self._name, "template", template_name, other.name):
+                template = copy.deepcopy(incoming_template)
             self._included_templates[template_name] = template
             if not self._constructing:
-                self._registry.add_template(
-                    _copy_included(template, self._name, "template", template_name, other.name)
-                )
+                with _refusing_deep_include(self._name, "template", template_name, other.name):
+                    copied_template = copy.deepcopy(template)
+                self._registry.add_template(copied_template)
         for name, path in other.input_bindings.items():
             if name in self._inputs:
                 existing_path = self._inputs[name].path
@@ -971,9 +972,9 @@ class Pipeline:
                 )
                 continue
             source = stage_name.rsplit("/", 1)[0]
-            new_registry.add_existing(
-                _copy_included(stage_info, self._name, "stage", stage_name, source)
-            )
+            with _refusing_deep_include(self._name, "stage", stage_name, source):
+                copied_stage = copy.deepcopy(stage_info)
+            new_registry.add_existing(copied_stage)
             materialized_stages.add(stage_name)
         materialized_templates = set(new_registry.list_templates())
         for template_name, template in self._included_templates.items():
@@ -983,9 +984,9 @@ class Pipeline:
                 )
                 continue
             source = template_name.rsplit("/", 1)[0]
-            new_registry.add_template(
-                _copy_included(template, self._name, "template", template_name, source)
-            )
+            with _refusing_deep_include(self._name, "template", template_name, source):
+                copied_template = copy.deepcopy(template)
+            new_registry.add_template(copied_template)
 
         self._check_inputs_against_outputs(new_registry)
 
@@ -1734,22 +1735,26 @@ def _refuse_outputs_named_like_directory_files(specs: list[_OutputSpec], stage_n
                 )
 
 
-def _stage_type_hints(func: Callable[..., object], stage_name: str) -> dict[str, Any]:
-    """Resolve ``func``'s type hints, refusing annotations nested too deep."""
+# The two refusals below are context managers, not wrapper functions: their bodies run in the
+# caller's frame, so a walk inside one accepts the same depth as at the base.
+@contextlib.contextmanager
+def _refusing_deep_annotations(stage_name: str) -> Generator[None]:
+    """Refuse resolving type hints of stage ``stage_name`` that are nested too deep."""
     try:
         with gc_guard.pause_gc():
-            return get_type_hints(func, include_extras=True)
+            yield
     except RecursionError:
         raise exceptions.StageDefinitionError(
             f"Stage '{stage_name}': type annotations are nested too deep"
         ) from None
 
 
-def _copy_included[T](value: T, target: str, kind: str, name: str, source: str) -> T:
-    """Deep-copy included stage or template metadata, refusing structures nested too deep."""
+@contextlib.contextmanager
+def _refusing_deep_include(target: str, kind: str, name: str, source: str) -> Generator[None]:
+    """Refuse deep-copying included stage or template metadata that is nested too deep."""
     try:
         with gc_guard.pause_gc():
-            return copy.deepcopy(value)
+            yield
     except RecursionError:
         raise exceptions.PipelineConfigError(
             f"Pipeline '{target}' cannot include {kind} '{name}' from '{source}': "
@@ -1762,7 +1767,8 @@ def _analyze_return_type(func: Callable[..., object], stage_name: str) -> list[_
 
     ``stage_name`` is the qualified name (``pipeline/function``) messages give the stage.
     """
-    hints = _stage_type_hints(func, stage_name)
+    with _refusing_deep_annotations(stage_name):
+        hints = get_type_hints(func, include_extras=True)
     return_hint = hints.get("return")
     if return_hint is None:
         msg = f"Stage function {func.__name__} must have a return type annotation"

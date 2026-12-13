@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
+import copy
 import functools
 import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import threading
 import types
@@ -546,11 +549,30 @@ def _helper_deep_list(depth: int, leaf: object = 1) -> Any:
     return value
 
 
-def _helper_prepare_w16(_path: pathlib.Path) -> _Call:
-    raw = b"[" * 550 + b"1" + b"]" * 550
-    return functools.partial(
-        import_artifact._parse_remote_lock, raw, ".pivot/stages/bad.lock", "bad"
+def _helper_remote_lock_repo(root: pathlib.Path, content: bytes) -> pathlib.Path:
+    """A git repository whose HEAD holds ``content`` as stage ``bad``'s lock file."""
+    lock_path = root / ".pivot" / "stages" / "bad.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_bytes(content)
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "lock"],
+    ):
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+    return root
+
+
+def _helper_read_remote_lock(repo: pathlib.Path) -> object:
+    return asyncio.run(
+        import_artifact.read_remote_lock_file(str(repo), "bad", "HEAD", None, ".pivot/stages")
     )
+
+
+def _helper_prepare_w16(path: pathlib.Path) -> _Call:
+    raw = b"[" * 550 + b"1" + b"]" * 550
+    repo = _helper_remote_lock_repo(path.with_suffix(".w16"), raw)
+    return functools.partial(_helper_read_remote_lock, repo)
 
 
 def _helper_check_w16(outcome: _Outcome, _path: pathlib.Path) -> None:
@@ -558,21 +580,19 @@ def _helper_check_w16(outcome: _Outcome, _path: pathlib.Path) -> None:
     deep_input_support.assert_no_generic_report(outcome[2])
 
 
-def _helper_error_w16(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
-    return _helper_error(
-        functools.partial(
-            import_artifact._parse_remote_lock, b"[unclosed", ".pivot/stages/bad.lock", "bad"
-        ),
-        (None, None, ""),
-    )
+def _helper_error_w16(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    repo = _helper_remote_lock_repo(path.with_suffix(".w16-error"), b"[unclosed")
+    return _helper_error(functools.partial(_helper_read_remote_lock, repo), (None, None, ""))
 
 
-def _helper_dep_ref(loader: Any) -> pivot_types.ArtifactRef:
+def _helper_dep_ref(
+    loader: Any, *, tag: pivot_types.ArtifactTag = pivot_types.ArtifactTag.INPUT
+) -> pivot_types.ArtifactRef:
     return pivot_types.ArtifactRef(
         identity=pivot_types.ArtifactIdentity(producer="raw", key=None),
         format=loader,
         python_type=object,
-        tag=pivot_types.ArtifactTag.INPUT,
+        tag=tag,
     )
 
 
@@ -625,6 +645,38 @@ def _helper_error_w25_yaml(path: pathlib.Path, _mocker: MockerFixture) -> _Error
     target.write_text("[unclosed\n")
     return (
         functools.partial(worker._load_dep_from_path, _helper_dep_ref(loaders.YAML[Any]()), target),
+        functools.partial(_helper_check_error_type, yaml.parser.ParserError),
+    )
+
+
+def _helper_prepare_w25_directory(path: pathlib.Path) -> _Call:
+    directory = path.with_suffix(".directory")
+    directory.mkdir()
+    member = directory / "member.yaml"
+    member.write_text("[" * 550 + "1" + "]" * 550 + "\n")
+    ref = _helper_dep_ref(loaders.YAML[Any](), tag=pivot_types.ArtifactTag.DIRECTORY)
+    return functools.partial(worker._load_dep_from_path, ref, directory)
+
+
+def _helper_check_w25_directory(outcome: _Outcome, path: pathlib.Path) -> None:
+    member = path.with_suffix(".directory") / "member.yaml"
+    expected = (
+        exceptions.LoaderError,
+        None,
+        f"YAML file {member} is nested too deep to load",
+    )
+    assert outcome == expected, f"Deep directory member refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_error_w25_directory(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    directory = path.with_suffix(".bad.directory")
+    directory.mkdir()
+    member = directory / "member.yaml"
+    member.write_text("[unclosed\n")
+    ref = _helper_dep_ref(loaders.YAML[Any](), tag=pivot_types.ArtifactTag.DIRECTORY)
+    return (
+        functools.partial(worker._load_dep_from_path, ref, directory),
         functools.partial(_helper_check_error_type, yaml.parser.ParserError),
     )
 
@@ -847,6 +899,10 @@ def _helper_storage_snapshot(root: pathlib.Path) -> dict[str, bytes]:
             ):
                 continue
             result[str(relative)] = path.read_bytes()
+    object_root = root / ".pivot" / "cache" / naming.OBJECTS_DIR
+    for path in object_root.glob("*/*"):
+        if cache.is_valid_hash(path.parent.name + path.name):
+            result[str(path.relative_to(root))] = path.read_bytes()
     return result
 
 
@@ -1514,6 +1570,39 @@ def _helper_error_w11_metrics_format(_path: pathlib.Path, _mocker: MockerFixture
     )
 
 
+def _helper_prepare_w11_metrics_format_diff(_path: pathlib.Path) -> _Call:
+    diff = metrics.MetricDiff(
+        path="m.yaml",
+        key="top",
+        old=None,
+        new=_helper_deep_list(15000),
+        change_type=ChangeType.ADDED,
+    )
+    return functools.partial(metrics.format_diff_table, [diff], OutputFormat.JSON, 5)
+
+
+def _helper_check_w11_format_diff(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (metrics.MetricsError, None, "Metric file m.yaml is nested too deep to format")
+    assert outcome == expected, f"Deep metric diff formatting refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_error_w11_metrics_format_diff(
+    _path: pathlib.Path, _mocker: MockerFixture
+) -> _ErrorCase:
+    diff = metrics.MetricDiff(
+        path="m.yaml",
+        key="top",
+        old=None,
+        new=cast("Any", object()),
+        change_type=ChangeType.ADDED,
+    )
+    return _helper_error(
+        functools.partial(metrics.format_diff_table, [diff], OutputFormat.JSON, 5),
+        (TypeError, None, "Object of type object is not JSON serializable"),
+    )
+
+
 def _helper_prepare_w12_data_read_jsonl(path: pathlib.Path) -> _Call:
     jsonl_path = path.with_suffix(".jsonl")
     jsonl_path.write_text('{"val":' + "[" * 15000 + "1" + "]" * 15000 + "}\n")
@@ -1744,14 +1833,14 @@ def _helper_prepare_w14_hints(_path: pathlib.Path) -> _Call:
     ns = {"Hint": hint}
     func = types.FunctionType(_helper_annotation_target.__code__, ns)
     func.__annotations__ = {"return": "Hint"}
-    return functools.partial(compose._stage_type_hints, func, "p/s")
+    return functools.partial(compose._analyze_return_type, func, "p/s")
 
 
 def _helper_error_w14_hints(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     func = types.FunctionType(_helper_annotation_target.__code__, {})
     func.__annotations__ = {"return": "MissingTypeName"}
     return _helper_error(
-        functools.partial(compose._stage_type_hints, func, "p/s"),
+        functools.partial(compose._analyze_return_type, func, "p/s"),
         (NameError, None, "name 'MissingTypeName' is not defined"),
     )
 
@@ -1782,17 +1871,18 @@ def _helper_error_w14_output(_path: pathlib.Path, _mocker: MockerFixture) -> _Er
     )
 
 
+def _helper_copy_included(value: object) -> object:
+    with compose._refusing_deep_include("parent", "stage", "child/s", "child"):
+        return copy.deepcopy(value)
+
+
 def _helper_prepare_w15(_path: pathlib.Path) -> _Call:
-    return functools.partial(
-        compose._copy_included, _helper_deep_list(520), "parent", "stage", "child/s", "child"
-    )
+    return functools.partial(_helper_copy_included, _helper_deep_list(520))
 
 
 def _helper_error_w15(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     return _helper_error(
-        functools.partial(
-            compose._copy_included, threading.Lock(), "parent", "stage", "child/s", "child"
-        ),
+        functools.partial(_helper_copy_included, threading.Lock()),
         (TypeError, None, "cannot pickle '_thread.lock' object"),
     )
 
@@ -1874,11 +1964,17 @@ def _helper_error_w36(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     )
 
 
+def _helper_load_params_yaml(path: pathlib.Path) -> object:
+    with compose.Pipeline("p", root=path.parent) as pipeline:
+        pass
+    return parameters.load_params_yaml(pipeline, path)
+
+
 def _helper_prepare_w27(path: pathlib.Path) -> _Call:
     yaml_path = path.with_name("params_w27.yaml")
     yaml_path.write_text("".join("  " * index + "x:\n" for index in range(550)))
     return functools.partial(
-        _helper_with_safeloader, functools.partial(parameters._parse_params_yaml, yaml_path)
+        _helper_with_safeloader, functools.partial(_helper_load_params_yaml, yaml_path)
     )
 
 
@@ -1893,7 +1989,7 @@ def _helper_error_w27(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     yaml_path.write_text(": [unclosed\n")
     return (
         functools.partial(
-            _helper_with_safeloader, functools.partial(parameters._parse_params_yaml, yaml_path)
+            _helper_with_safeloader, functools.partial(_helper_load_params_yaml, yaml_path)
         ),
         functools.partial(_helper_check_error_w27, yaml_path),
     )
@@ -1970,6 +2066,43 @@ def _helper_error_w03(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
     return _helper_error(
         functools.partial(_helper_schema_parts, _helper_cyclic_model()),
         (ValueError, None, "Circular reference detected (id repeated)"),
+    )
+
+
+class _HelperW03SerializedSchema(pydantic.BaseModel):
+    value: int
+
+    @classmethod
+    @typing.override
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"extra": _helper_deep_list(15000)}
+
+
+class _HelperW03InvalidSchema(_HelperW03SerializedSchema):
+    @classmethod
+    @typing.override
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"extra": object()}
+
+
+def _helper_prepare_w03_serialized(_path: pathlib.Path) -> _Call:
+    return functools.partial(_helper_schema_parts, _HelperW03SerializedSchema)
+
+
+def _helper_check_w03_serialized(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        fingerprint._DeepInputRefusal,
+        None,
+        "Schema of '_HelperW03SerializedSchema' is nested too deep to fingerprint",
+    )
+    assert outcome == expected, f"Deep schema payload refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_error_w03_serialized(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        functools.partial(_helper_schema_parts, _HelperW03InvalidSchema),
+        (TypeError, None, "Object of type object is not JSON serializable"),
     )
 
 
@@ -2184,14 +2317,14 @@ def _helper_check_w11_diff(outcome: _Outcome, _path: pathlib.Path) -> None:
     deep_input_support.assert_no_generic_report(outcome[2])
 
 
-def _helper_check_w12_read_jsonl(outcome: _Outcome, path: pathlib.Path) -> None:
-    expected = (
-        data._DeepDataError,
-        None,
-        f"Data file {path.with_suffix('.jsonl')} is nested too deep to parse (line 1)",
+def _helper_check_w12_read_jsonl(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome[0] is RecursionError, (
+        f"Deep JSONL load must propagate RecursionError, got {outcome!r}"
     )
-    assert outcome == expected, f"Deep JSONL parsing refusal changed: {outcome!r}"
-    deep_input_support.assert_no_generic_report(outcome[2])
+    assert outcome[1] is None, f"Deep JSONL load must not return a frame: {outcome!r}"
+    assert "maximum recursion depth exceeded" in outcome[2], (
+        f"Deep JSONL RecursionError message changed: {outcome!r}"
+    )
 
 
 def _helper_check_w12_diff(outcome: _Outcome, _path: pathlib.Path) -> None:
@@ -2269,7 +2402,7 @@ def _helper_check_w15(outcome: _Outcome, _path: pathlib.Path) -> None:
 
 def _helper_check_w15b(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
-        exceptions.PipelineConfigError,
+        registry.InstanceParametersTooDeepError,
         None,
         "Mapped stage 'p/cut' parameters are nested too deep to copy",
     )
@@ -2527,6 +2660,12 @@ _PLACES = [
         check=functools.partial(_helper_check_load_dep, "YAML", ".yaml"),
     ),
     _helper_place(
+        "W25-worker-load-dep-directory",
+        _helper_prepare_w25_directory,
+        _helper_error_w25_directory,
+        check=_helper_check_w25_directory,
+    ),
+    _helper_place(
         "W25-worker-load-dep-json",
         _helper_prepare_w25_json,
         _helper_error_w25_json,
@@ -2703,6 +2842,13 @@ _PLACES = [
         check=_helper_check_w10,
     ),
     _helper_place(
+        "W11-metrics-format-diff",
+        _helper_prepare_w11_metrics_format_diff,
+        _helper_error_w11_metrics_format_diff,
+        prearm=True,
+        check=_helper_check_w11_format_diff,
+    ),
+    _helper_place(
         "W12-data-read-jsonl",
         _helper_prepare_w12_data_read_jsonl,
         _helper_error_w12_data_read_jsonl,
@@ -2803,6 +2949,14 @@ _PLACES = [
         _helper_error_w03,
         fingerprint_case=True,
         check=_helper_check_w03,
+    ),
+    _helper_place(
+        "W03-schema-json-payload",
+        _helper_prepare_w03_serialized,
+        _helper_error_w03_serialized,
+        fingerprint_case=True,
+        prearm=True,
+        check=_helper_check_w03_serialized,
     ),
     _helper_place(
         "W04-model-field-classes",

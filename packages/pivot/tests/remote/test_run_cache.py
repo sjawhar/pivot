@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sys
 from typing import TYPE_CHECKING
 
@@ -130,7 +131,20 @@ def test_stage_row_stack_allowed_lock_params_keeps_row(tmp_path: pathlib.Path) -
             "params: {}\n", recursion_gc_cases._helper_storage_anchors(depth)
         )
     )
+    canonical = (
+        '{"code_manifest":{},"deps":[],'
+        + '"directories":"listing","files":"isexec","out_specs":[],"params":{"x":'
+        + "[" * depth
+        + "0"
+        + "]" * depth
+        + "}}"
+    )
+    expected_key = hashlib.sha256(canonical.encode()).hexdigest()
+    entry = run_history.RunCacheEntry(run_id="deep-run", output_hashes=[])
+    with state.StateDB(tmp_path) as db:
+        db.put_raw(
+            f"runcache:p/s:{run_history.local_run_cache_key(expected_key)}".encode(),
+            run_history.serialize_to_bytes(entry),
+        )
     result = run_cache.stage_row("p/s", [], [], tmp_path, tmp_path / "cache")
-    assert isinstance(result, run_cache.StageRow)
-    assert len(result.run_key) == 64
-    assert result.entry is None
+    assert result == run_cache.StageRow(expected_key, entry, [], "")

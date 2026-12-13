@@ -48,19 +48,6 @@ _params_merger = deepmerge.merger.Merger(
 ParamsOverrides = dict[str, dict[str, Any]]
 
 
-def _parse_params_yaml(path: pathlib.Path) -> object:
-    """Parse a params YAML file, refusing one nested too deep."""
-    try:
-        with gc_guard.pause_gc(), open(path) as f:
-            return yaml.load(f, Loader=yaml_config.Loader)
-    except RecursionError:
-        raise exceptions.ParamsError(f"Failed to parse {path}: YAML is nested too deep") from None
-    except yaml.YAMLError as e:
-        raise exceptions.ParamsError(f"Failed to parse {path}: {e}") from e
-    except OSError as e:
-        raise exceptions.ParamsError(f"Failed to read {path}: {e}") from e
-
-
 def load_params_yaml(
     pipeline: registry.PipelineLike, path: pathlib.Path | None = None
 ) -> ParamsOverrides:
@@ -89,7 +76,17 @@ def load_params_yaml(
 
     if not path.exists():
         return {}
-    data = _parse_params_yaml(path)
+    # Parsed here, not in a helper function: a frame between this function and the walk would
+    # lower the deepest YAML the base accepts.
+    try:
+        with gc_guard.pause_gc(), open(path) as f:
+            data: object = yaml.load(f, Loader=yaml_config.Loader)
+    except RecursionError:
+        raise exceptions.ParamsError(f"Failed to parse {path}: YAML is nested too deep") from None
+    except yaml.YAMLError as e:
+        raise exceptions.ParamsError(f"Failed to parse {path}: {e}") from e
+    except OSError as e:
+        raise exceptions.ParamsError(f"Failed to read {path}: {e}") from e
 
     if not isinstance(data, dict):
         raise exceptions.ParamsError(f"params.yaml root must be a dict, got {type(data).__name__}")

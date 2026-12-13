@@ -2736,6 +2736,13 @@ def _helper_deep_rpc_value(depth: int, leaf: int = 1) -> object:
     return value
 
 
+def _helper_assert_nested_rpc_value(value: object, depth: int, leaf: int) -> None:
+    for _ in range(depth):
+        assert isinstance(value, list)
+        (value,) = cast("list[object]", value)
+    assert value == leaf
+
+
 def _helper_deep_explanation(stage_name: str, depth: int) -> StageExplanation:
     return StageExplanation(
         stage_name=stage_name,
@@ -2766,6 +2773,14 @@ def _helper_store_cached_data(cache_dir: Path, content: str) -> str:
     shutil.copyfile(source, cached)
     source.unlink()
     return file_hash
+
+
+def _helper_rpc_project_snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and not ({".git", "__pycache__", "locks", "state.lmdb"} & set(path.parts))
+    }
 
 
 @pytest.mark.anyio
@@ -2840,6 +2855,7 @@ with compose.Pipeline("p") as pipeline:
     anchors = "_a0: &a0 [1]\n" + "".join(f"_a{i}: &a{i} [*a{i - 1}]\n" for i in range(1, depth))
     lock_path.write_text(anchors + yaml.safe_dump(document) + f"params:\n  a_deep: *a{depth - 1}\n")
     lock_before = lock_path.read_bytes()
+    before = _helper_rpc_project_snapshot(pipeline_dir)
 
     socket_path = pipeline_dir / "agent.sock"
     async with Engine(pipeline=pipeline) as engine:
@@ -2863,6 +2879,7 @@ with compose.Pipeline("p") as pipeline:
     assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
     assert lock_path.read_bytes() == lock_before
     assert output.read_text() == "ok"
+    assert _helper_rpc_project_snapshot(pipeline_dir) == before
 
 
 @pytest.mark.anyio
@@ -2914,6 +2931,9 @@ async def test_rpc_diff_output_deep_file_returns_named_error_and_keeps_serving(
     monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
     old_hash = _helper_store_cached_data(cache_dir, old_text)
     new_hash = _helper_store_cached_data(cache_dir, new_text)
+    old_cached = cache.get_cache_path(cache_dir / "files", old_hash)
+    new_cached = cache.get_cache_path(cache_dir / "files", new_hash)
+    before = _helper_rpc_project_snapshot(tmp_path)
     socket_path = tmp_path / "agent.sock"
     async with serve_test_support.empty_engine(tmp_path) as engine:
         handler = AgentRpcHandler(engine=engine)
@@ -2942,6 +2962,9 @@ async def test_rpc_diff_output_deep_file_returns_named_error_and_keeps_serving(
     }
     deep_input_support.assert_no_generic_report(cast("dict[str, str]", first["error"])["message"])
     assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
+    assert old_cached.read_bytes() == old_text.encode()
+    assert new_cached.read_bytes() == new_text.encode()
+    assert _helper_rpc_project_snapshot(tmp_path) == before
 
 
 @pytest.mark.anyio
@@ -2994,7 +3017,11 @@ async def test_rpc_wire_and_diff_keep_stack_safe_depths(
     )
     held = rpc_wire.held_events([(1, wire_event)], rpc_wire.MAX_REPLY_SIZE)
     assert len(held) == 1
-    assert json.loads(rpc_wire.wire_text({"events": held}))["events"][0]["version"] == 1
+    wire_reply = json.loads(rpc_wire.wire_text({"events": held}))
+    assert wire_reply["events"][0]["version"] == 1
+    _helper_assert_nested_rpc_value(
+        wire_reply["events"][0]["event"]["explanation"]["param_changes"][0]["old_value"], depth, 1
+    )
     diff_depth = depth // 2
     cache_dir = tmp_path / "cache"
     monkeypatch.setattr(config, "locate_cache_dir", lambda: cache_dir)
@@ -3024,5 +3051,10 @@ async def test_rpc_wire_and_diff_keep_stack_safe_depths(
                 }
             )
             reply = await conn.reply()
-    result = cast("dict[str, object]", reply["result"])
+    result = cast("DataDiffResult", reply["result"])
     assert (result["old_rows"], result["new_rows"], result["reorder_only"]) == (1, 1, False)
+    (change,) = result["row_changes"]
+    assert change["old_values"] is not None
+    assert change["new_values"] is not None
+    _helper_assert_nested_rpc_value(change["old_values"]["val"], diff_depth, 1)
+    _helper_assert_nested_rpc_value(change["new_values"]["val"], diff_depth, 2)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import csv
 import io
 import json
@@ -24,7 +25,7 @@ from pivot.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterator, Mapping
 
     import pandas
 
@@ -165,25 +166,19 @@ def _read_jsonl(path: pathlib.Path, max_rows: int | None = None) -> pandas.DataF
     other line by line with its keys and values as the file holds them (see ``_read_json``),
     at most ``max_rows`` records."""
     records = list[object]()
-    line_num = 0
-    try:
-        with path.open(encoding="utf-8") as f, gc_guard.pause_gc():
-            for line_num, line in enumerate(f, 1):
-                if not line.strip():
-                    continue
-                try:
-                    record = cast("object", json.loads(line))
-                except json.JSONDecodeError as e:
-                    raise ValueError(f"Invalid JSON at {path}:{line_num}: {e}") from e
-                if line_num == 1 and loaders._parse_jsonl_header(record, path) is not None:  # pyright: ignore[reportPrivateUsage] - the loader's own header rule, without changing loaders.py
-                    return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
-                records.append(record)
-                if max_rows is not None and len(records) >= max_rows:
-                    break
-    except RecursionError:
-        raise _DeepDataError(
-            f"Data file {path} is nested too deep to parse (line {line_num})"
-        ) from None
+    with path.open(encoding="utf-8") as f, gc_guard.pause_gc():
+        for line_num, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                record = cast("object", json.loads(line))
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Invalid JSON at {path}:{line_num}: {e}") from e
+            if line_num == 1 and loaders._parse_jsonl_header(record, path) is not None:  # pyright: ignore[reportPrivateUsage] - the loader's own header rule, without changing loaders.py
+                return loaders.DataFrameJSONL().load(path, max_rows=max_rows)
+            records.append(record)
+            if max_rows is not None and len(records) >= max_rows:
+                break
     return _parsed_frame(records)
 
 
@@ -551,17 +546,142 @@ def diff_data_files(
     could not be read, such as a git HEAD object missing from the local cache; that side's
     rows and columns are None.
     """
+    with _refusing_deep_data(path_display):
+        if old_path is None or new_path is None:
+            old_df = None if old_path is None else _diff_read(load_dataframe, old_path, data_format)
+            new_df = None if new_path is None else _diff_read(load_dataframe, new_path, data_format)
+            schema_changes = list[SchemaChange]()
+            if change_type == ChangeType.ADDED and new_df is not None:
+                new_dtypes = {col: str(dtype) for col, dtype in new_df.dtypes.items()}
+                schema_changes = [
+                    SchemaChange(
+                        column=col,
+                        old_dtype=None,
+                        new_dtype=new_dtypes[col],
+                        change_type=ChangeType.ADDED,
+                    )
+                    for col in new_df.columns
+                ]
+            elif change_type == ChangeType.REMOVED and old_df is not None:
+                old_dtypes = {col: str(dtype) for col, dtype in old_df.dtypes.items()}
+                schema_changes = [
+                    SchemaChange(
+                        column=col,
+                        old_dtype=old_dtypes[col],
+                        new_dtype=None,
+                        change_type=ChangeType.REMOVED,
+                    )
+                    for col in old_df.columns
+                ]
+            return DataDiffResult(
+                path=path_display,
+                change_type=change_type,
+                old_rows=None if old_df is None else len(old_df),
+                new_rows=None if new_df is None else len(new_df),
+                old_cols=None if old_df is None else list(old_df.columns),
+                new_cols=None if new_df is None else list(new_df.columns),
+                schema_changes=schema_changes,
+                row_changes=[],
+                reorder_only=False,
+                truncated=False,
+                summary_only=True,
+            )
+
+        # Check file sizes for large file handling - BEFORE loading
+        old_size = old_path.stat().st_size
+        new_size = new_path.stat().st_size
+        total_size = old_size + new_size
+
+        # For large files without key columns, return summary only without loading full data
+        if total_size > _MAX_IN_MEMORY_SIZE and not key_columns:
+            old_dtypes = _diff_read(get_schema, old_path, data_format)
+            new_dtypes = _diff_read(get_schema, new_path, data_format)
+            old_cols = list(old_dtypes.keys())
+            new_cols = list(new_dtypes.keys())
+            schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
+            return DataDiffResult(
+                path=path_display,
+                change_type=change_type,
+                old_rows=_diff_read(get_row_count, old_path, data_format),
+                new_rows=_diff_read(get_row_count, new_path, data_format),
+                old_cols=old_cols,
+                new_cols=new_cols,
+                schema_changes=schema_changes,
+                row_changes=[],
+                reorder_only=False,
+                truncated=False,
+                summary_only=True,
+            )
+
+        # Load dataframes for full comparison
+        old_df = _diff_read(load_dataframe, old_path, data_format)
+        new_df = _diff_read(load_dataframe, new_path, data_format)
+
+        old_cols = [str(col) for col in old_df.columns]
+        new_cols = [str(col) for col in new_df.columns]
+        old_dtypes = {str(col): str(dtype) for col, dtype in old_df.dtypes.items()}
+        new_dtypes = {str(col): str(dtype) for col, dtype in new_df.dtypes.items()}
+
+        # Validate key columns early (before any computation)
+        if key_columns:
+            missing_old = [k for k in key_columns if k not in old_cols]
+            missing_new = [k for k in key_columns if k not in new_cols]
+            if missing_old:
+                raise DataError(f"Key column(s) not in old file: {missing_old}")
+            if missing_new:
+                raise DataError(f"Key column(s) not in new file: {missing_new}")
+
+        # Compute schema changes
+        schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
+
+        # Check for reorder-only case
+        if check_reorder_only(old_df, new_df):
+            return DataDiffResult(
+                path=path_display,
+                change_type=change_type,
+                old_rows=len(old_df),
+                new_rows=len(new_df),
+                old_cols=old_cols,
+                new_cols=new_cols,
+                schema_changes=schema_changes,
+                row_changes=[],
+                reorder_only=not _rows_in_place(old_df, new_df),
+                truncated=False,
+                summary_only=False,
+            )
+
+        # Compute row-level diff
+        common_cols = [c for c in old_cols if c in new_cols]
+
+        if key_columns:
+            row_changes, truncated = _diff_rows_by_key(
+                old_df, new_df, key_columns, common_cols, max_rows
+            )
+        else:
+            row_changes, truncated = _diff_rows_positional(old_df, new_df, common_cols, max_rows)
+
+        return DataDiffResult(
+            path=path_display,
+            change_type=change_type,
+            old_rows=len(old_df),
+            new_rows=len(new_df),
+            old_cols=old_cols,
+            new_cols=new_cols,
+            schema_changes=schema_changes,
+            row_changes=row_changes,
+            reorder_only=False,
+            truncated=truncated,
+            summary_only=False,
+        )
+
+
+@contextlib.contextmanager
+def _refusing_deep_data(path_display: str) -> Generator[None]:
+    """Refuse a data diff whose rows are nested too deep. A context manager, not a wrapper
+    function: the diff's row walks then run in ``diff_data_files``' frame, as deep as the base's."""
     try:
         with gc_guard.pause_gc():
-            return _diff_data_files_inner(
-                old_path,
-                new_path,
-                path_display,
-                data_format=data_format,
-                change_type=change_type,
-                key_columns=key_columns,
-                max_rows=max_rows,
-            )
+            yield
     except (_DeepDataError, RecursionError):
         raise DataError(f"Data file {path_display} is nested too deep to compare") from None
 
@@ -578,144 +698,6 @@ def _diff_read[T](
         if str(e).startswith(_PANDAS_DEPTH_LIMIT_MESSAGE):
             raise _DeepDataError(f"Data file {path} is nested too deep to parse") from None
         raise
-
-
-def _diff_data_files_inner(
-    old_path: pathlib.Path | None,
-    new_path: pathlib.Path | None,
-    path_display: str,
-    *,
-    data_format: DataFileFormat,
-    change_type: ChangeType,
-    key_columns: list[str] | None = None,
-    max_rows: int = 10000,
-) -> DataDiffResult:
-    if old_path is None or new_path is None:
-        old_df = None if old_path is None else _diff_read(load_dataframe, old_path, data_format)
-        new_df = None if new_path is None else _diff_read(load_dataframe, new_path, data_format)
-        schema_changes = list[SchemaChange]()
-        if change_type == ChangeType.ADDED and new_df is not None:
-            new_dtypes = {col: str(dtype) for col, dtype in new_df.dtypes.items()}
-            schema_changes = [
-                SchemaChange(
-                    column=col,
-                    old_dtype=None,
-                    new_dtype=new_dtypes[col],
-                    change_type=ChangeType.ADDED,
-                )
-                for col in new_df.columns
-            ]
-        elif change_type == ChangeType.REMOVED and old_df is not None:
-            old_dtypes = {col: str(dtype) for col, dtype in old_df.dtypes.items()}
-            schema_changes = [
-                SchemaChange(
-                    column=col,
-                    old_dtype=old_dtypes[col],
-                    new_dtype=None,
-                    change_type=ChangeType.REMOVED,
-                )
-                for col in old_df.columns
-            ]
-        return DataDiffResult(
-            path=path_display,
-            change_type=change_type,
-            old_rows=None if old_df is None else len(old_df),
-            new_rows=None if new_df is None else len(new_df),
-            old_cols=None if old_df is None else list(old_df.columns),
-            new_cols=None if new_df is None else list(new_df.columns),
-            schema_changes=schema_changes,
-            row_changes=[],
-            reorder_only=False,
-            truncated=False,
-            summary_only=True,
-        )
-
-    # Check file sizes for large file handling - BEFORE loading
-    old_size = old_path.stat().st_size
-    new_size = new_path.stat().st_size
-    total_size = old_size + new_size
-
-    # For large files without key columns, return summary only without loading full data
-    if total_size > _MAX_IN_MEMORY_SIZE and not key_columns:
-        old_dtypes = _diff_read(get_schema, old_path, data_format)
-        new_dtypes = _diff_read(get_schema, new_path, data_format)
-        old_cols = list(old_dtypes.keys())
-        new_cols = list(new_dtypes.keys())
-        schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
-        return DataDiffResult(
-            path=path_display,
-            change_type=change_type,
-            old_rows=_diff_read(get_row_count, old_path, data_format),
-            new_rows=_diff_read(get_row_count, new_path, data_format),
-            old_cols=old_cols,
-            new_cols=new_cols,
-            schema_changes=schema_changes,
-            row_changes=[],
-            reorder_only=False,
-            truncated=False,
-            summary_only=True,
-        )
-
-    # Load dataframes for full comparison
-    old_df = _diff_read(load_dataframe, old_path, data_format)
-    new_df = _diff_read(load_dataframe, new_path, data_format)
-
-    old_cols = [str(col) for col in old_df.columns]
-    new_cols = [str(col) for col in new_df.columns]
-    old_dtypes = {str(col): str(dtype) for col, dtype in old_df.dtypes.items()}
-    new_dtypes = {str(col): str(dtype) for col, dtype in new_df.dtypes.items()}
-
-    # Validate key columns early (before any computation)
-    if key_columns:
-        missing_old = [k for k in key_columns if k not in old_cols]
-        missing_new = [k for k in key_columns if k not in new_cols]
-        if missing_old:
-            raise DataError(f"Key column(s) not in old file: {missing_old}")
-        if missing_new:
-            raise DataError(f"Key column(s) not in new file: {missing_new}")
-
-    # Compute schema changes
-    schema_changes = _diff_schema(old_cols, new_cols, old_dtypes, new_dtypes)
-
-    # Check for reorder-only case
-    if check_reorder_only(old_df, new_df):
-        return DataDiffResult(
-            path=path_display,
-            change_type=change_type,
-            old_rows=len(old_df),
-            new_rows=len(new_df),
-            old_cols=old_cols,
-            new_cols=new_cols,
-            schema_changes=schema_changes,
-            row_changes=[],
-            reorder_only=not _rows_in_place(old_df, new_df),
-            truncated=False,
-            summary_only=False,
-        )
-
-    # Compute row-level diff
-    common_cols = [c for c in old_cols if c in new_cols]
-
-    if key_columns:
-        row_changes, truncated = _diff_rows_by_key(
-            old_df, new_df, key_columns, common_cols, max_rows
-        )
-    else:
-        row_changes, truncated = _diff_rows_positional(old_df, new_df, common_cols, max_rows)
-
-    return DataDiffResult(
-        path=path_display,
-        change_type=change_type,
-        old_rows=len(old_df),
-        new_rows=len(new_df),
-        old_cols=old_cols,
-        new_cols=new_cols,
-        schema_changes=schema_changes,
-        row_changes=row_changes,
-        reorder_only=False,
-        truncated=truncated,
-        summary_only=False,
-    )
 
 
 def diff_data_hashes(

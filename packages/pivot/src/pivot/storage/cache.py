@@ -472,6 +472,8 @@ def walk_artifact_members(
     dirs: list[str],
     left_out: list[pathlib.Path],
     ignored: ignore.MemberFilter | None = None,
+    *,
+    _root: bool = True,
 ) -> None:
     """Collect every stored file under ``directory`` with its relpath, ``prefix`` + its name.
 
@@ -500,43 +502,47 @@ def walk_artifact_members(
         ignored: Names the entries to leave out, by relpath and whether each is a directory (a
             symlink is not); None leaves out nothing
     """
+    # Pause GC and translate RecursionError at the root call only, without a wrapper frame that
+    # would lower the deepest directory the walk accepts.
+    guard = gc_guard.pause_gc() if _root else None
+    if guard is not None:
+        guard.__enter__()
     try:
-        with gc_guard.pause_gc():
-            _walk_artifact_members(directory, prefix, cache_root, files, dirs, left_out, ignored)
-    except RecursionError:
-        raise exceptions.CacheError(f"Directory '{directory}' is nested too deep to scan") from None
-
-
-def _walk_artifact_members(
-    directory: str,
-    prefix: str,
-    cache_root: CacheRoot | None,
-    files: list[tuple[str, os.DirEntry[str]]],
-    dirs: list[str],
-    left_out: list[pathlib.Path],
-    ignored: ignore.MemberFilter | None,
-) -> None:
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            relpath = prefix + entry.name
-            if entry.is_symlink():
-                if ignored is not None and ignored(relpath, False):
-                    continue
-                if _cache_object_key(entry.path, cache_root) is not None:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relpath = prefix + entry.name
+                if entry.is_symlink():
+                    if ignored is not None and ignored(relpath, False):
+                        continue
+                    if _cache_object_key(entry.path, cache_root) is not None:
+                        files.append((relpath, entry))
+                    else:
+                        left_out.append(pathlib.Path(entry.path))
+                elif entry.is_file():
+                    if ignored is not None and ignored(relpath, False):
+                        continue
                     files.append((relpath, entry))
-                else:
-                    left_out.append(pathlib.Path(entry.path))
-            elif entry.is_file():
-                if ignored is not None and ignored(relpath, False):
-                    continue
-                files.append((relpath, entry))
-            elif entry.is_dir():
-                if ignored is not None and ignored(relpath, True):
-                    continue
-                dirs.append(relpath)
-                _walk_artifact_members(
-                    entry.path, relpath + "/", cache_root, files, dirs, left_out, ignored
-                )
+                elif entry.is_dir():
+                    if ignored is not None and ignored(relpath, True):
+                        continue
+                    dirs.append(relpath)
+                    walk_artifact_members(
+                        entry.path,
+                        relpath + "/",
+                        cache_root,
+                        files,
+                        dirs,
+                        left_out,
+                        ignored,
+                        _root=False,
+                    )
+    except RecursionError:
+        if not _root:
+            raise
+        raise exceptions.CacheError(f"Directory '{directory}' is nested too deep to scan") from None
+    finally:
+        if guard is not None:
+            guard.__exit__(None, None, None)
 
 
 def _parent_dirs(relpaths: Iterable[str]) -> set[str]:

@@ -55,8 +55,8 @@ def _helper_extension(kind: str) -> str:
     )
 
 
-def _helper_input_text(kind: str, depth: int) -> str:
-    value = "[" * depth + "1" + "]" * depth
+def _helper_input_text(kind: str, depth: int, *, leaf: int = 1, first_row: int | None = 0) -> str:
+    value = "[" * depth + str(leaf) + "]" * depth
     match kind:
         case "yaml" | "json":
             return value + "\n"
@@ -65,7 +65,8 @@ def _helper_input_text(kind: str, depth: int) -> str:
         case "dataframe":
             return _HEADER + '{"value":' + value + "}\n"
         case "headerless":
-            return '{"value":0}\n{"value":' + value + "}\n"
+            row0 = 0 if first_row is None else first_row
+            return f'{{"value":{row0}}}\n{{"value":{value}}}\n'
         case _:
             raise AssertionError(kind)
 
@@ -101,6 +102,46 @@ def _helper_consume(data: Any) -> str:
     depth, leaf = _helper_value_depth(data)
     assert leaf == 1
     return str(depth)
+
+
+def _helper_consume_directory(data: dict[str, Any]) -> str:
+    summary = list[dict[str, object]]()
+    for rel_key, item in data.items():
+        first_cell: int | None = None
+        nested_value = item
+        if isinstance(item, pandas.DataFrame):
+            assert list(item.columns) == ["value"]
+            if len(item) == 2:
+                raw_first = item.iloc[0, 0]
+                assert type(raw_first) is int
+                first_cell = raw_first
+                nested_value = item.iloc[1, 0]
+            else:
+                assert len(item) == 1
+                nested_value = item.iloc[0, 0]
+        elif isinstance(item, list):
+            items = cast("list[Any]", item)
+            if isinstance(items[0], dict):
+                assert len(items) == 1
+                nested_value = items[0]["value"]
+        depth, leaf = _helper_value_depth(nested_value)
+        summary.append({"key": rel_key, "depth": depth, "leaf": leaf, "first_cell": first_cell})
+    return json.dumps(summary)
+
+
+def _helper_dep_accepted_depths(stack: int) -> dict[str, int]:
+    # Measured at base (recursionlimit=1000): directory/file YAML dmax=490 at stack=2 (margin 40
+    # frames -> 11 YAML levels below dmax); C JSON decode dmax=9998 (json) / 9997 (jsonl/dataframe)
+    # at stack=2 and 9983 / 9982 under pytest stack=32 (margin stack + 20 stays within ~35 of
+    # CPython's 10,000 limit across pytest/cov/xdist stacks); headerless ujson dmax=1022,
+    # dfail=1023 (margin 2).
+    return {
+        "yaml": (sys.getrecursionlimit() - stack - 40) // 2,
+        "json": 10000 - stack - 20,
+        "jsonl": 10000 - stack - 20,
+        "dataframe": 10000 - stack - 20,
+        "headerless": 1020,
+    }
 
 
 def _helper_save_stage(data: str) -> Any:
@@ -189,16 +230,7 @@ def test_stack_safe_dep_keeps_loaded_value(
     kind: str,
 ) -> None:
     stack = recursion_gc_support._helper_stack_depth()
-    # Measured under pytest (stack=32, recursionlimit=1000): C JSON decode dmax=9983 (json), 9982
-    # (jsonl/dataframe) with dfail=9984/9983; 10000 - stack - 20 stays within ~35 of CPython's
-    # 10,000 C recursion limit across pytest/cov/xdist stacks.
-    depths = {
-        "yaml": (sys.getrecursionlimit() - stack - 40) // 2,
-        "json": 10000 - stack - 20,
-        "jsonl": 10000 - stack - 20,
-        "dataframe": 10000 - stack - 20,
-        "headerless": 1020,
-    }
+    depths = _helper_dep_accepted_depths(stack)
     raw = tmp_path / "data/raw" / f"raw.{_helper_extension(kind)}"
     raw.parent.mkdir(parents=True)
     raw.write_text(_helper_input_text(kind, depths[kind]))
@@ -335,9 +367,17 @@ def test_direct_c_encoder_boundary_keeps_saved_value(tmp_path: pathlib.Path, kin
 
 def test_direct_headerless_boundary_keeps_loaded_value(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "raw.jsonl"
+    # Measured at base: pandas ujson decodes headerless JSONL up to depth 1022 (dfail=1023);
+    # direct boundary control uses margin 0.
     path.write_text(_helper_input_text("headerless", 1022))
+    before = path.read_bytes()
     value = loaders.DataFrameJSONL().load(path)
+    assert list(value.columns) == ["value"]
     assert len(value) == 2
+    first_cell = value.iloc[0, 0]
+    assert type(first_cell) is int and first_cell == 0
+    assert _helper_value_depth(value.iloc[1, 0]) == (1022, 1)
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize(
@@ -378,6 +418,58 @@ def test_deep_directory_dep_fails_stage_without_traceback(
     assert "display_reason" not in result
     assert member.read_bytes() == before
     _helper_assert_unwritten(tmp_path, helpers.worker_output_path(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("kind", "first_rows"),
+    [
+        pytest.param("yaml", (None, None), id="yaml"),
+        pytest.param("json", (None, None), id="json"),
+        pytest.param("jsonl", (None, None), id="jsonl"),
+        pytest.param("dataframe", (None, None), id="dataframe"),
+        pytest.param("headerless", (10, 20), id="headerless"),
+    ],
+)
+def test_stack_safe_directory_dep_keeps_loaded_members(
+    tmp_path: pathlib.Path,
+    worker_env: pathlib.Path,
+    output_queue: mp.Queue[types.OutputMessage],
+    kind: str,
+    first_rows: tuple[int | None, int | None],
+) -> None:
+    stack = recursion_gc_support._helper_stack_depth()
+    depth = _helper_dep_accepted_depths(stack)[kind]
+    ext = _helper_extension(kind)
+    upstream = tmp_path / "data" / "upstream"
+    first = upstream / f"a.{ext}"
+    second = upstream / "nested" / f"b.{ext}"
+    second.parent.mkdir(parents=True)
+    first.write_text(_helper_input_text(kind, depth, leaf=1, first_row=first_rows[0]))
+    second.write_text(_helper_input_text(kind, depth, leaf=2, first_row=first_rows[1]))
+    before = {first: first.read_bytes(), second: second.read_bytes()}
+    ref = helpers.artifact_ref(
+        "upstream", tag=types.ArtifactTag.DIRECTORY, loader=_helper_loader(kind)
+    )
+    info = helpers.worker_stage_info(
+        _helper_consume_directory,
+        tmp_path,
+        worker_env,
+        deps={"data": ref},
+        bindings={},
+        no_commit=False,
+    )
+
+    result = worker.execute_stage(helpers.WORKER_STAGE, info, worker_env, output_queue)
+
+    assert result["status"] == StageStatus.RAN, result["reason"]
+    assert json.loads(helpers.worker_output_path(tmp_path).read_text()) == [
+        {"key": f"a.{ext}", "depth": depth, "leaf": 1, "first_cell": first_rows[0]},
+        {"key": f"nested/b.{ext}", "depth": depth, "leaf": 2, "first_cell": first_rows[1]},
+    ]
+    for path, expected_bytes in before.items():
+        assert path.read_bytes() == expected_bytes
+    assert "lock_written" in result and result["lock_written"] is True
+    assert list((tmp_path / "data").rglob(".pivot-staged*")) == []
 
 
 def _helper_unsupported_kind_jsonl(path: pathlib.Path) -> None:

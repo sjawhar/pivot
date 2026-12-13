@@ -1325,6 +1325,20 @@ def test_describe_validation_error_deep_value_names_stage() -> None:
     assert "private-leaf" not in str(caught.value)
 
 
+def test_describe_validation_error_stack_safe_value_keeps_description() -> None:
+    # Highest passing offset at base 806b3ef, the same on CPython 3.13.5 and 3.13.18: +14 under
+    # `pytest` and `pytest --cov` (stack 32, 9,982 lists), +13 under `python -m pytest`, +12 under
+    # CI's `pytest -n auto --cov`. Offset +2 keeps a margin of 10 below the shallowest.
+    depth = 10 * sys.getrecursionlimit() - recursion_support._helper_stack_depth() + 2
+    params_cls = pydantic.create_model("ValueParams", data=(int, 1))
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        params_cls.model_validate({"data": _helper_deep_value(depth)})
+    shown = "[" * depth + "'private-leaf'" + "]" * depth
+    assert parameters.describe_validation_error(params_cls, invalid.value) == (
+        f"field 'data' value {shown} is invalid for ValueParams: Input should be a valid integer"
+    )
+
+
 def test_holds_secret_stack_safe_annotation_keeps_masked_validation_error() -> None:
     depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40
     params_cls = _helper_alias_params(depth)

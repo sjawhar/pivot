@@ -2644,9 +2644,14 @@ def _expand_function(func: Callable[..., Any]) -> None:
             stage_name = _current_stage_name.get() or "<unknown>"
             with _walking("wr"):
                 if _is_user_class_instance(wrapped) and _mark_decision(wrapped) is None:
-                    form = _form(wrapped)
-                    _entries()[f"default:{binding}"] = xxhash.xxh64(form.text.encode()).hexdigest()
-                    _admit(form, binding, _bound_opaque_message(binding))
+                    try:
+                        form = _form(wrapped)
+                    except _DeepInputRefusal as error:
+                        _record_refusal(str(error), downgradable=False)
+                    else:
+                        digest = xxhash.xxh64(form.text.encode()).hexdigest()
+                        _entries()[f"default:{binding}"] = digest
+                        _admit(form, binding, _bound_opaque_message(binding))
                 else:
                     _process_captured_value(
                         "__wrapped__", binding, wrapped, func, stage_name, chain=None
@@ -2845,7 +2850,11 @@ def _process_dataclass_defaults(cls: type) -> None:
         binding_ref = f"{class_ref}.{name}"
         with _walking(step):
             if field.default is not dataclasses.MISSING:
-                form = _form(field.default)
+                try:
+                    form = _form(field.default)
+                except _DeepInputRefusal as error:
+                    _record_refusal(str(error), downgradable=False)
+                    continue
                 _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
                 message = _field_opaque_message(f"{_definition_ref(cls)}.{name}")
                 _admit(form, binding_ref, message)
@@ -3688,12 +3697,18 @@ def _expand_loader(loader: Any, key: str) -> None:
     with _walking("cls"):
         _add_loader_class(_type_of(loader), key)
     texts = list[str]()
-    for name, form in _loader_config_forms(loader):
-        texts.append(f"{name}={form.text}")
-        if not form.reports:
-            continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
-        binding = f"{key}.{name}"
+    for field in dataclasses.fields(loader):
+        name = field.name
         with _walking(f"cfg:{name}"):
+            try:
+                form = _form(getattr(loader, name))
+            except _DeepInputRefusal as error:
+                _record_refusal(str(error), downgradable=False)
+                continue
+            texts.append(f"{name}={form.text}")
+            if not form.reports:
+                continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
+            binding = f"{key}.{name}"
             _admit(form, binding, _bound_opaque_message(binding))
     if texts:
         _entries()[f"loader:{key}:config"] = xxhash.xxh64(",".join(texts).encode()).hexdigest()
@@ -3744,12 +3759,22 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     # Use each method definition rather than a temporary bound method so the
     # weak AST hash cache retains the entry across loader fingerprint calls.
     methods = cast("Any", loader_type)
+    # Each hash is inline, not in a helper function: a frame between this function and
+    # `hash_function_ast` would lower the deepest source the base accepts.
     if _on_mro(loader_type, loaders.Writer):
-        _hash_loader_method(entries, key, "save", methods.save)
+        try:
+            entries[f"loader:{key}:save"] = hash_function_ast(_method_function(methods.save))
+        except _DeepInputRefusal as error:
+            with _walking("lm:save"):
+                _record_refusal(str(error), downgradable=False)
 
     # Fingerprint load() if this is a Reader
     if _on_mro(loader_type, loaders.Reader):
-        _hash_loader_method(entries, key, "load", methods.load)
+        try:
+            entries[f"loader:{key}:load"] = hash_function_ast(_method_function(methods.load))
+        except _DeepInputRefusal as error:
+            with _walking("lm:load"):
+                _record_refusal(str(error), downgradable=False)
 
         # Only fingerprint empty() if it's overridden in a Loader subclass
         if _on_mro(loader_type, loaders.Loader):
@@ -3759,7 +3784,13 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                     break
                 if "empty" in _class_namespace(cls):
                     # Found override in a subclass
-                    _hash_loader_method(entries, key, "empty", methods.empty)
+                    try:
+                        entries[f"loader:{key}:empty"] = hash_function_ast(
+                            _method_function(methods.empty)
+                        )
+                    except _DeepInputRefusal as error:
+                        with _walking("lm:empty"):
+                            _record_refusal(str(error), downgradable=False)
                     break
     for method_name in _LOADER_METHODS:
         entry = f"loader:{key}:{method_name}"
@@ -3767,18 +3798,6 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             method = _method_function(getattr(methods, method_name))
             if is_user_code(method):
                 _record_code_contribution(entry, method, entries[entry])
-
-
-def _hash_loader_method(
-    entries: dict[str, str], key: str, name: str, method: Callable[..., Any]
-) -> None:
-    """Hash a loader's method `name` as `loader:<key>:<name>`, refusing under `lm:NAME` a source
-    too deep to hash."""
-    try:
-        entries[f"loader:{key}:{name}"] = hash_function_ast(_method_function(method))
-    except _DeepInputRefusal as error:
-        with _walking(f"lm:{name}"):
-            _record_refusal(str(error), downgradable=False)
 
 
 def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
@@ -4294,9 +4313,13 @@ def _process_model_config(cls: type[Any], binding_ref: str) -> None:
         return
     _record_read(cls, "mc")
     with _walking("mc"):
-        form = _form(value)
-        _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
-        _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+        try:
+            form = _form(value)
+        except _DeepInputRefusal as error:
+            _record_refusal(str(error), downgradable=False)
+        else:
+            _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+            _admit(form, binding_ref, _bound_opaque_message(binding_ref))
 
 
 def _class_attribute(cls: type[Any], name: str) -> Any:
@@ -4854,11 +4877,16 @@ def _process_default_values(func: Callable[..., Any]) -> None:
             entries[f"default:{binding_ref}"] = repr(value)
         kind, expression = _classify_default(func, parameter, value, expressions, record=True)
         if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
-            form = _form(value)
-            if not scalar:
-                entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
             with _walking(step):
-                _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+                try:
+                    form = _form(value)
+                except _DeepInputRefusal as error:
+                    _record_refusal(str(error), downgradable=False)
+                else:
+                    if not scalar:
+                        digest = xxhash.xxh64(form.text.encode()).hexdigest()
+                        entries[f"default:{binding_ref}"] = digest
+                    _admit(form, binding_ref, _bound_opaque_message(binding_ref))
             continue
         if kind is not _DefaultKind.OTHER:
             continue
@@ -5152,13 +5180,21 @@ def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     """
     if _read_step(partial_obj, "wr") is not _UNREAD:
         _add_child(partial_obj, _NodeKind.FUNCTION, f"{binding_ref}.<wrapper>")
-    args_form, kwargs_form = _partial_forms(partial_obj)
-    entries = _entries()
-    entries[f"partial:{binding_ref}.args"] = xxhash.xxh64(args_form.text.encode()).hexdigest()
-    entries[f"partial:{binding_ref}.kwargs"] = xxhash.xxh64(kwargs_form.text.encode()).hexdigest()
-    message = _bound_opaque_message(binding_ref)
-    _admit(args_form, binding_ref, message)
-    _admit(kwargs_form, binding_ref, message)
+    # Inline at each value root, not in a helper function: a frame between this function and
+    # the form walk would lower the deepest source the base accepts.
+    try:
+        args_form, kwargs_form = _partial_forms(partial_obj)
+    except _DeepInputRefusal as error:
+        _record_refusal(str(error), downgradable=False)
+    else:
+        entries = _entries()
+        entries[f"partial:{binding_ref}.args"] = xxhash.xxh64(args_form.text.encode()).hexdigest()
+        entries[f"partial:{binding_ref}.kwargs"] = xxhash.xxh64(
+            kwargs_form.text.encode()
+        ).hexdigest()
+        message = _bound_opaque_message(binding_ref)
+        _admit(args_form, binding_ref, message)
+        _admit(kwargs_form, binding_ref, message)
 
     underlying = partial_obj.func
     function_ref = f"{binding_ref}.func"

@@ -50,6 +50,10 @@ Pivot's fingerprinting system:
 
 **Note:** The class AST and callable-member walk cover a class's code and the module values callable members read. Non-callable class attributes are tracked only in the direct and static receiver forms above, plus dataclass and Pydantic field defaults. A value read as `module.NAME` follows the rule it follows as a global: a library function is an `ext:` entry, a `functools.partial` is walked, and a logger is ignored.
 
+A function whose source is nested too deep to hash refuses fingerprinting at the field or binding
+that holds it. Other loader fields, defaults and bound values are still checked, so their refusals
+are reported together. A refused walk is not kept as a cached manifest.
+
 Receiver-attribute analysis reads each Python method body reached through a wrapper chain,
 including cached methods, partialmethod targets and the function beneath a forwarding decorator.
 It stops at a `@fingerprint_by_name` mark.

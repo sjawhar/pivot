@@ -2331,15 +2331,13 @@ def test_select_data_files_head_outs_not_list(
     assert result == {"data/process_data.csv": None}
 
 
-def test_read_jsonl_deep_line_refuses_naming_file(tmp_path: Path) -> None:
-    path = tmp_path / "deep.jsonl"
-    text = '{"val":' + "[" * 15000 + "1" + "]" * 15000 + "}\n"
-    path.write_text(text)
-    with pytest.raises(data.DataError) as refused:
-        data.load_dataframe(path, DataFileFormat.JSONL)
-    assert str(refused.value) == f"Data file {path} is nested too deep to parse (line 1)"
-    deep_input_support.assert_no_generic_report(str(refused.value))
-    assert path.read_text() == text
+def _helper_assert_nested_cell(value: object, depth: int, leaf: int) -> None:
+    for _ in range(depth):
+        assert isinstance(value, list)
+        items = typing.cast("list[object]", value)
+        assert len(items) == 1
+        value = items[0]
+    assert value == leaf
 
 
 def test_read_jsonl_keeps_decoder_boundary(tmp_path: Path) -> None:
@@ -2350,6 +2348,7 @@ def test_read_jsonl_keeps_decoder_boundary(tmp_path: Path) -> None:
     path.write_text('{"val":' + "[" * depth + "1" + "]" * depth + "}\n")
     frame = data.load_dataframe(path, DataFileFormat.JSONL)
     assert (len(frame), list(frame.columns)) == (1, ["val"])
+    _helper_assert_nested_cell(frame.at[0, "val"], depth, 1)
 
 
 @pytest.mark.parametrize("suffix", ["json", "jsonl"])
@@ -2370,6 +2369,11 @@ def test_diff_data_files_keeps_stack_safe_deep_rows(tmp_path: Path, suffix: str)
     )
     assert (result["old_rows"], result["new_rows"], result["reorder_only"]) == (1, 1, False)
     assert [change["change_type"] for change in result["row_changes"]] == [ChangeType.MODIFIED]
+    change = result["row_changes"][0]
+    assert change["old_values"] is not None
+    assert change["new_values"] is not None
+    _helper_assert_nested_cell(change["old_values"]["val"], depth, 1)
+    _helper_assert_nested_cell(change["new_values"]["val"], depth, 2)
 
 
 def test_format_diff_table_deep_value_refuses_naming_file() -> None:

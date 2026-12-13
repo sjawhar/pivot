@@ -1759,29 +1759,8 @@ def test_stage_lock_stack_allowed_yaml_reads_nested_params(
     )
 
 
-def test_record_instance_of_deep_params_warns_and_leaves_lock_unchanged(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    stage_lock = lock.StageLock("p/s", tmp_path)
-    stage_lock.write(_instance_lock_data())
-    before = stage_lock.path.read_bytes()
-    data = stage_lock.read()
-    assert data is not None
-    nested: object = 0
-    for _ in range(350):
-        nested = [nested]
-    data["params"] = {"x": nested}
-    stage_lock.record_instance_of(data, "p/template")
-    assert caplog.messages == [
-        f"Could not record in {stage_lock.path} that 'p/s' is an instance of 'p/template': "
-        + "YAML is nested too deep"
-    ]
-    deep_input_support.assert_no_generic_report(caplog.text)
-    assert stage_lock.path.read_bytes() == before
-
-
 def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Path) -> None:
-    stage_lock = lock.StageLock("p/s", tmp_path)
+    stage_lock = lock.StageLock("p/s@a", tmp_path)
     stage_lock.write(_instance_lock_data())
     data = stage_lock.read()
     assert data is not None
@@ -1790,10 +1769,7 @@ def test_record_instance_of_stack_allowed_params_records_membership(tmp_path: Pa
     for _ in range(depth):
         nested = [nested]
     data["params"] = {"x": nested}
-    stage_lock.record_instance_of(data, "p/template")
+    stage_lock.record_instance_of(data, "p/s")
     restored = stage_lock.read()
-    assert (
-        restored is not None
-        and "instance_of" in restored
-        and restored["instance_of"] == "p/template"
-    )
+    assert restored is not None and "instance_of" in restored and restored["instance_of"] == "p/s"
+    assert restored["params"] == {"x": nested}

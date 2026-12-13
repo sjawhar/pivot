@@ -370,6 +370,45 @@ def _helper_metric_deep_list_yaml(depth: int, leaf: int) -> str:
     return "_anchors:\n" + "".join(items) + f"top: *a{depth - 1}\n"
 
 
+def _helper_metric_single_list_yaml(depth: int, leaf: int) -> str:
+    # Reusing the key retains only the deepest anchor, so formatting stays linear in depth.
+    lines = [f"top: &a0 [{leaf}]\n"]
+    lines.extend(f"top: &a{i} [*a{i - 1}]\n" for i in range(1, depth))
+    return "".join(lines)
+
+
+def _helper_assert_nested_list(value: object, depth: int, leaf: int) -> None:
+    current = value
+    for _ in range(depth):
+        assert isinstance(current, list)
+        items = cast("list[object]", current)
+        assert len(items) == 1
+        current = items[0]
+    assert current == leaf
+
+
+def _helper_expected_table(headers: list[str], row: list[str], *, md: bool) -> str:
+    widths = [max(len(header) + 2, len(cell)) for header, cell in zip(headers, row, strict=True)]
+    if md:
+        header_line = (
+            "|" + "|".join(f" {h:<{w}} " for h, w in zip(headers, widths, strict=True)) + "|"
+        )
+        sep_line = "|" + "|".join("-" * (w + 2) for w in widths) + "|"
+        row_line = "|" + "|".join(f" {c:<{w}} " for c, w in zip(row, widths, strict=True)) + "|"
+        return f"{header_line}\n{sep_line}\n{row_line}\n"
+    header_line = "  ".join(f"{h:<{w}}" for h, w in zip(headers, widths, strict=True)).rstrip()
+    row_line = "  ".join(f"{c:<{w}}" for c, w in zip(row, widths, strict=True)).rstrip()
+    return f"{header_line}\n{row_line}\n"
+
+
+def _helper_assert_single_error_line(stderr: str, message: str) -> None:
+    error_line = f"Error: {message}"
+    lines = stderr.splitlines()
+    assert lines.count(error_line) == 1, stderr
+    assert lines[-1] == error_line, stderr
+    assert [line for line in lines if line.startswith("Error:")] == [error_line], stderr
+
+
 def _helper_metric_snapshot(root: pathlib.Path) -> tuple[dict[str, bytes], list[str]]:
     files = {
         str(path.relative_to(root)): path.read_bytes()
@@ -437,7 +476,7 @@ def test_metrics_show_deep_yaml_and_json_refuse_naming_file(
     else:
         assert result.exit_code == 1
         assert result.stdout == ""
-        assert result.stderr.endswith(f"Error: {refusal}\n"), result.stderr
+        _helper_assert_single_error_line(result.stderr, refusal)
         deep_input_support.assert_no_generic_report(result.stderr)
         assert "Unhandled exception" not in result.stderr
     assert _helper_metric_snapshot(root) == before
@@ -575,7 +614,7 @@ def test_metrics_show_invalid_json_normal_and_verbose_have_no_unexpected_or_trac
     if verbosity == ["--quiet"]:
         assert result.stderr == f"Error: {message}\n"
     else:
-        assert result.stderr.endswith(f"Error: {message}\n"), result.stderr
+        _helper_assert_single_error_line(result.stderr, message)
     deep_input_support.assert_no_generic_report(result.stderr)
     assert "Unhandled exception" not in result.stderr
     assert (pipeline_dir / "m.json").read_text() == "{"
@@ -596,6 +635,124 @@ def test_metrics_show_keeps_stack_safe_deep_values(
     assert result.exit_code == 0, result.stderr
     assert json.loads(result.stdout) == {"m.json": json.loads(text)}
     assert path.read_text() == text
+
+
+def test_metrics_diff_json_keeps_stack_safe_deep_values(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, commit = git_repo
+    _helper_setup_metrics_project(root, monkeypatch)
+    # Base accepts 953 levels at stack 32 (overflows at 954); margin 20 leaves 5 spare frames.
+    depth = sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 20
+    path = root / "m.yaml"
+    path.write_text(_helper_metric_single_list_yaml(depth, 1))
+    commit("nested metric")
+    path.write_text(_helper_metric_single_list_yaml(depth, 2))
+    before = _helper_metric_snapshot(root)
+
+    result = runner.invoke(cli.cli, ["--quiet", "metrics", "diff", "--json", path.name])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == ""
+    parsed = cast("list[dict[str, object]]", json.loads(result.stdout))
+    assert len(parsed) == 1
+    change = parsed[0]
+    assert change["path"] == path.name
+    assert change["key"] == "top"
+    assert change["change_type"] == "modified"
+    _helper_assert_nested_list(change["old"], depth, 1)
+    _helper_assert_nested_list(change["new"], depth, 2)
+    assert _helper_metric_snapshot(root) == before
+
+
+def test_metrics_diff_comparison_keeps_stack_safe_deep_values(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, commit = git_repo
+    _helper_setup_metrics_project(root, monkeypatch)
+    # Base accepts 9977 differing levels (9978 identical) at stack 32; margin 30 leaves 39 spare.
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 30
+    path = root / "m.yaml"
+    path.write_text(_helper_metric_single_list_yaml(depth, 1))
+    commit("nested metric")
+    path.write_text(_helper_metric_single_list_yaml(depth, 2))
+    before = _helper_metric_snapshot(root)
+
+    result = runner.invoke(cli.cli, ["--quiet", "metrics", "diff", path.name])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == ""
+    old_text = "[" * depth + "1" + "]" * depth
+    new_text = "[" * depth + "2" + "]" * depth
+    assert result.stdout == _helper_expected_table(
+        ["Path", "Key", "Old", "New", "Change"],
+        [path.name, "top", old_text, new_text, "modified"],
+        md=False,
+    )
+    assert _helper_metric_snapshot(root) == before
+
+
+@pytest.mark.parametrize("option", [pytest.param([], id="plain"), pytest.param(["--md"], id="md")])
+def test_metrics_show_plain_keeps_stack_safe_deep_values(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+) -> None:
+    root, _ = git_repo
+    _helper_setup_metrics_project(root, monkeypatch)
+    # Base accepts 9977 levels at stack 32 (overflows at 9978); margin 30 leaves 39 spare.
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 30
+    path = root / "m.yaml"
+    path.write_text(_helper_metric_single_list_yaml(depth, 2))
+    before = _helper_metric_snapshot(root)
+
+    result = runner.invoke(cli.cli, ["--quiet", "metrics", "show", *option, path.name])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == ""
+    rendered = "[" * depth + "2" + "]" * depth
+    assert result.stdout == _helper_expected_table(
+        ["Path", "Key", "Value"],
+        [path.name, "top", rendered],
+        md=option == ["--md"],
+    )
+    assert _helper_metric_snapshot(root) == before
+
+
+@pytest.mark.parametrize("option", [pytest.param([], id="plain"), pytest.param(["--md"], id="md")])
+def test_metrics_diff_plain_keeps_stack_safe_deep_values(
+    runner: click.testing.CliRunner,
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    option: list[str],
+) -> None:
+    root, commit = git_repo
+    _helper_setup_metrics_project(root, monkeypatch)
+    # Base accepts 9977 levels at stack 32 (overflows at 9978); margin 30 leaves 39 spare.
+    depth = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 30
+    path = root / "m.yaml"
+    path.write_text("top: 1\n")
+    commit("scalar metric")
+    # Scalar HEAD ends comparison at top level so only format_diff_table walks the depth.
+    path.write_text(_helper_metric_single_list_yaml(depth, 2))
+    before = _helper_metric_snapshot(root)
+
+    result = runner.invoke(cli.cli, ["--quiet", "metrics", "diff", *option, path.name])
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stderr == ""
+    rendered = "[" * depth + "2" + "]" * depth
+    assert result.stdout == _helper_expected_table(
+        ["Path", "Key", "Old", "New", "Change"],
+        [path.name, "top", "1", rendered, "modified"],
+        md=option == ["--md"],
+    )
+    assert _helper_metric_snapshot(root) == before
 
 
 def _helper_metric_stage() -> Annotated[
