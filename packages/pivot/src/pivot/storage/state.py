@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 import contextlib
 import errno
 import fcntl
@@ -776,11 +777,14 @@ class StateDB:
             return None
         return value.decode("ascii")
 
-    def save_ast_hash_many(self, entries: list[AstHashEntry]) -> None:
-        """Batch save AST hash entries; skips entries with invalid keys."""
+    def save_ast_hash_many(self, entries: Iterable[AstHashEntry]) -> None:
+        """Batch save AST hash entries; skips entries with invalid keys.
+
+        A lazy iterable is consumed inside the write transaction, after writer exclusion.
+        """
         self._check_closed()
         self._check_write_allowed()
-        if not entries:
+        if isinstance(entries, collections.abc.Sized) and not entries:
             return
         try:
             with self._write_transaction(timeout=self._write_timeout) as txn:
@@ -848,11 +852,14 @@ class StateDB:
         except lmdb.MapFullError as e:
             raise self._database_full_error() from e
 
-    def put_raw_many(self, entries: list[tuple[bytes, bytes]]) -> None:
-        """Batch put raw key-value pairs atomically."""
+    def put_raw_many(self, entries: Iterable[tuple[bytes, bytes]]) -> None:
+        """Batch put raw key-value pairs atomically.
+
+        A lazy iterable is consumed inside the write transaction, after writer exclusion.
+        """
         self._check_closed()
         self._check_write_allowed()
-        if not entries:
+        if isinstance(entries, collections.abc.Sized) and not entries:
             return
         try:
             with self._write_transaction(timeout=self._write_timeout) as txn:

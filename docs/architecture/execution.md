@@ -1108,13 +1108,37 @@ worker starts with `SIGTERM` and `SIGINT` blocked and unblocks them once its han
 installed, then takes the stop as an idle worker does. The worker's bootstrap goes through a
 file, so a stalled starting worker never blocks Pivot's stop.
 
-Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
+Pivot sends the stop to the warm reusable worker that runs the stage exclusively.
+`worker.terminate` sends SIGTERM to its main thread (`tgkill`, falling back to `os.kill`).
+The handler raises `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, once,
+subject to ordinary Python signal delivery. The stage's `except KeyboardInterrupt` handlers,
+`finally` blocks and context managers run only where ordinary exception unwinding reaches them
+and within the remaining grace.
 
-- The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.
-- The worker exits once the stage has unwound and Pivot has let it go, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Pivot lets a worker go when it takes it out of loky's executor (`WorkerPool.hard_cancel`, before it signals each worker) or when Pivot dies. A `SIGTERM` to the whole process group (systemd, GNU `timeout`) can reach a worker first: the worker then waits, running no further stage, until Pivot takes it out or dies, because loky takes a listed worker that exits for a broken pool and kills every other worker, which would cut off their cleanup. Before exiting, the worker kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
-- Pivot itself (on `Ctrl+C`, a `SIGTERM` that it handles as `Ctrl+C`, or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
+- Nothing a stopped stage produced is committed: no output enters the cache and no lock is
+  written, even if the stage catches the exception or Python discards it and the stage returns.
+- The worker's hard-stop timer starts at the first SIGTERM it takes, or when Pivot dies, and
+  ends the worker `worker.TERMINATION_GRACE_S` (10 s) later. A SIGINT alone raises the
+  exception and starts no timer; Pivot's own stop then sends SIGTERM. Later signals neither
+  raise the exception again nor restart the timer. Forced termination may cut cleanup short.
+- The worker exits once the stage has unwound and Pivot has let it go. Pivot lets a worker go
+  after taking it out of loky's executor (`WorkerPool.hard_cancel`, before permitting its exit
+  and signalling it), or when Pivot dies. A process-group SIGTERM can reach a listed worker
+  first: it waits, running no further stage, until Pivot takes it out or dies. Otherwise loky
+  would treat its exit as a broken pool and kill the other workers during their cleanup.
+- Pivot's own stop waits up to its own 10 s after it signals the workers, then SIGKILLs
+  remaining workers and their descendants. A worker's hard-stop timer also enforces the
+  deadline if Pivot cannot stop it.
+- Before exiting, the worker kills every process still descended from it. Detached processes
+  (double-forked, daemonized, or orphaned when their parent exited) and containers run by the
+  Docker daemon are outside that tree; stopping them needs stage cleanup.
 
-A cleanup that must finish therefore has 10 s: remove a container with `docker rm --force`, which takes about a second, not `docker stop`, which waits 10 s for the container by default.
+CPython may discard the stop exception in a weakref callback or `__del__` finalizer, or defer
+signal handling during a C call. A stop in these cases need not enter user cleanup before the
+deadline. Ordinary delivery cannot return to a protected region that has already ended.
+The hard-stop deadline and output guards still apply. Pivot does not replace or reset monitoring,
+tracing, profiling or unraisable hooks for cancellation. Discarded exceptions keep Python's normal
+reporting.
 
 ## Explain Mode
 

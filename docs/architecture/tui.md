@@ -98,7 +98,11 @@ In run mode (`pivot repro --tui`, `pivot run --tui`), `run_tui_with_engine()` jo
 - An exception from `app.run()`.
 - A `KeyboardInterrupt` while it waits.
 
-To stop the engine, it sets its `threading.Event` `stop_engine`. The engine thread cancels `engine_fn`. The engine then stops its running stages as on Ctrl+C (`WorkerPool.hard_cancel`). Each worker gets SIGTERM, so the stage's cleanup runs. A worker still alive after `worker.TERMINATION_GRACE_S` (10 s) is killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
+To stop the engine, it sets its `threading.Event` `stop_engine`. The engine thread cancels
+`engine_fn`, which stops running stages as on Ctrl+C (`WorkerPool.hard_cancel`). Each worker
+gets SIGTERM; cleanup depends on ordinary Python delivery and unwinding within
+`worker.TERMINATION_GRACE_S` (10 s) of that SIGTERM. Workers still alive at the deadline are
+killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
 
 After a confirmed quit, the command prints `exit_message` on stderr. It then raises the engine's own error if the engine failed, or else `KeyboardInterrupt`. Thus, the command ends as the same command without `--tui` ends on Ctrl+C. It never prints "No stages to run" for that run.
 
@@ -107,6 +111,18 @@ After `q` while no stage runs, the command reports the run if the run ended befo
 A TUI that exits for another reason does not stop the run. It ended on `TuiShutdown`, it crashed, or it ended on its own. The command waits for the run to end.
 
 In watch mode (`pivot repro --watch --tui`, `pivot repro --watch --serve --tui`), on every exit — whether `app.run()` returns normally or raises, or an exception occurs during startup or console-log release — `run_tui_with_engine()` sets `poller_stop` and `stop_engine` to request watch-engine cancellation, joins the poller thread if it started, and calls `FilesystemSource.stop_and_wait()` on the CLI-owned file watcher. Both waits repeat through any further `KeyboardInterrupt` so any active `watchfiles.awatch()` call returns and closes its native `RustNotify` context before process finalization rather than leaving it to interpreter shutdown; a source stopped during startup never opens a watcher later. Watch mode does not join the engine thread: unrelated shielded engine work (such as startup fingerprinting, artifact-lock waits, or worker-pool shutdown) and any abandoned reload import thread may still be running when the command returns.
+
+`PivotApp` uses a private `_PivotHeader` to keep Textual's deferred title callbacks from
+querying widgets after application shutdown. Textual can cancel composition after the Header
+has mounted but before the App mounts; its queued initial title callbacks can then run after
+shutdown removes the Header's children. The callback checks `app.is_running` before the lookup,
+with no intervening await. A missing title while the app is running still raises `NoMatches`;
+only Textual's existing benign `NoScreen` case is ignored.
+
+The Header keeps asynchronous callbacks and all four App/Screen title/subtitle watches.
+Its Mount handler prevents Textual from also registering the inherited, unguarded callbacks,
+then performs generic `Widget` mount initialization once, after registering those watches.
+Other Header behavior and the CLI's shutdown and error handling remain unchanged.
 
 RPC teardown is asynchronous relative to watch-TUI return. `AgentRpcSource.run()` owns the
 adopted `SocketClaim` until its real cleanup finishes and releases it; the CLI wrapper's return

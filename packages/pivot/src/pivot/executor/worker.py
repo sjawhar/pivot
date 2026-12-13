@@ -637,11 +637,13 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
 class WorkerTerminated(KeyboardInterrupt):  # noqa: N818 - names the event, as KeyboardInterrupt does
-    """Raised in a worker's running stage when its run is cancelled or its Pivot process dies.
+    """Stop exception for a worker whose run is cancelled or whose Pivot process dies.
 
-    It is a KeyboardInterrupt, as Ctrl-C raises at a terminal: a stage's ``except Exception``
-    does not stop it, and its ``except KeyboardInterrupt`` cleanup, ``finally`` blocks and
-    context managers run. A stage that catches it and carries on has its result discarded.
+    A stage's ``except Exception`` does not catch it. ``except KeyboardInterrupt`` cleanup,
+    ``finally`` blocks and context managers run only where Python delivery and unwinding reach
+    them, within the remaining ``TERMINATION_GRACE_S`` deadline. Python may discard it in a
+    callback or finalizer, or defer it in a C call; Pivot does not reenter an ended ``try`` block.
+    A stage that catches it and carries on has its result discarded.
     """
 
 
@@ -761,7 +763,8 @@ def terminate(pid: int) -> None:
 
     A stage that keeps SIGTERM blocked on the main thread holds this signal pending until
     ``WorkerPool`` SIGKILLs the worker after the grace; with ``os.kill`` another thread could
-    take it and the worker exit sooner. Its cleanup runs either way, from Ctrl-C's SIGINT.
+    take it and the worker exit sooner. Ctrl-C's SIGINT may still reach Python, but cleanup
+    depends on ordinary Python delivery and unwinding within the remaining grace.
     """
     tgkill = _tgkill()
     if tgkill is None:
@@ -871,7 +874,7 @@ def _start_exit_timer() -> None:
 
 def _interrupt_stage(_signum: int, _frame: object) -> None:
     """SIGINT handler of a worker: Ctrl-C at a terminal, which reaches Pivot and its workers at
-    once. Interrupt the running stage once, so its cleanup runs, and keep the worker up until
+    once. Raise the stop once for ordinary Python unwinding, and keep the worker up until
     Pivot stops it: loky takes a worker that exits on its own for a broken pool and SIGKILLs
     every other worker, cutting their cleanup off."""
     if not _stop.stage_running or _stop.interrupted:

@@ -2671,8 +2671,8 @@ class Engine:
                                 run_id=run_id,
                             )
                 finally:
-                    # The drain thread exits on the sentinel, or on the shutdown event when the
-                    # sentinel cannot be delivered; its own timeout and abandonment back them up.
+                    # The output drain stops on the sentinel, or on the shutdown event when the
+                    # sentinel cannot be delivered; cancellation abandons only its blocking read.
                     if scope.drain is not None:
                         output_queue, shutdown_event = scope.drain
                         shutdown_event.set()
@@ -2810,72 +2810,56 @@ class Engine:
         output_queue: mp.Queue[OutputMessage],
         shutdown_event: threading.Event,
     ) -> None:
-        """Drain output messages from worker processes: emit a LogLine event for each log line,
-        and move a stage's execution state.
+        """Drain worker messages in order until the stopped queue is idle.
 
-        Runs a blocking thread that calls queue.get() without polling.
-        The thread exits when it receives a sentinel (None).
-        Messages are forwarded into the async event loop via anyio.from_thread.run.
+        Only queue reads run in a worker thread. Forwarding belongs to this task, so no
+        from-thread coroutine can outlive the run's task group during cancellation.
         """
+        saw_shutdown = False
+        while True:
+            if shutdown_event.is_set():
+                saw_shutdown = True
 
-        def _blocking_drain() -> None:
-            saw_shutdown = False
-            while True:
-                # If shutdown requested, continue draining until queue is idle.
-                if shutdown_event.is_set():
-                    saw_shutdown = True
-
-                try:
-                    # Use a 1.0s timeout so the thread can exit even if the
-                    # sentinel is never delivered (e.g., put() failed on
-                    # exception path). When shutting down, tighten the timeout
-                    # to drain any remaining messages without blocking forever.
-                    timeout = 0.2 if saw_shutdown else 1.0
-                    msg = output_queue.get(timeout=timeout)
-                except queue.Empty:
-                    if saw_shutdown:
-                        break
-                    continue
-                except (EOFError, OSError):
+            try:
+                msg = await anyio.to_thread.run_sync(
+                    output_queue.get,
+                    True,
+                    0.2 if saw_shutdown else 1.0,
+                    abandon_on_cancel=True,
+                )
+            except queue.Empty:
+                if saw_shutdown:
                     break
+                continue
+            except (EOFError, OSError):
+                break
 
-                if msg is None:
-                    saw_shutdown = True
+            if msg is None:
+                saw_shutdown = True
+                continue
+
+            if msg["kind"] == OutputMessageKind.STATE:
+                if msg["state"] == "waiting_on_lock":
+                    new_state = StageExecutionState.WAITING_ON_LOCK
+                elif msg["state"] == "running":
+                    new_state = StageExecutionState.RUNNING
+                else:
                     continue
-
-                if msg["kind"] == OutputMessageKind.STATE:
-                    try:
-                        if msg["state"] == "waiting_on_lock":
-                            new_state = StageExecutionState.WAITING_ON_LOCK
-                        elif msg["state"] == "running":
-                            new_state = StageExecutionState.RUNNING
-                        else:
-                            continue
-                        # Guard: skip if stage already at or past this state.
-                        # Late-arriving messages from the output queue must not
-                        # rewind a stage that has already completed.
-                        current = self._scheduler.get_state(msg["stage"])
-                        if current >= new_state:
-                            continue
-                        anyio.from_thread.run(self._set_stage_state, msg["stage"], new_state)
-                    except Exception:
-                        break
+                # Late queue messages must not rewind a stage that has already completed.
+                current = self._scheduler.get_state(msg["stage"])
+                if current >= new_state:
                     continue
+                await self._set_stage_state(msg["stage"], new_state)
+                continue
 
-                try:
-                    anyio.from_thread.run(
-                        self.emit,
-                        LogLine(
-                            type="log_line",
-                            stage=msg["stage"],
-                            line=msg["line"],
-                            is_stderr=msg["is_stderr"],
-                        ),
-                    )
-                except Exception:
-                    break
-
-        await anyio.to_thread.run_sync(_blocking_drain, abandon_on_cancel=True)
+            await self.emit(
+                LogLine(
+                    type="log_line",
+                    stage=msg["stage"],
+                    line=msg["line"],
+                    is_stderr=msg["is_stderr"],
+                ),
+            )
 
     def _resolve_stage_resources(
         self,
