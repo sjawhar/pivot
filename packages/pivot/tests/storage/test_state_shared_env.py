@@ -50,8 +50,8 @@ def test_read_transactions_run_concurrently(tmp_path: pathlib.Path) -> None:
     second = threading.Thread(target=second_reader)
     first.start()
     second.start()
-    assert first_entered.wait(5)
     try:
+        assert first_entered.wait(5)
         assert second_entered.wait(0.5)
     finally:
         release_first.set()
