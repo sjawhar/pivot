@@ -1387,8 +1387,9 @@ Persistent `fp:` and `sm:` cache writes queue immutable rows per producing state
 Rows stay visible until a write commits, so exit can persist a batch an abandonable reload
 has not written. A lazy iterable snapshots row references only inside StateDB writer exclusion;
 a delayed flusher therefore cannot replay an older pre-I/O snapshot over a newer commit.
-The short `_pending_writes_lock` protects admissions, pending invalidation, acknowledgments
-and terminal clear, never database I/O, filesystem work, logging or source walks.
+The short `_pending_writes_lock` protects directory counts, row snapshots, admissions,
+pending invalidation, acknowledgments and terminal clear, never database I/O, filesystem work,
+logging or source walks.
 Acknowledgment counts saved admission references, not equal bytes: a fresh, byte-equal row
 can follow an intervening different commit. Snapshots keep their row references alive through
 acknowledgment, and filtering preserves surviving row objects. A late acknowledgment cannot

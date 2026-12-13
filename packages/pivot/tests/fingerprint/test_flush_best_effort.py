@@ -308,14 +308,13 @@ def test_bulk_cache_writes_accept_lazy_iterables(
     read_value: Callable[[pathlib.Path], object],
     prefix: bytes,
 ) -> None:
-    """StateDB bulk cache writers consume lazy iterables inside the transaction and keep empty-list fast paths."""
+    """Bulk writes consume lazy rows inside the transaction and skip empty sized inputs."""
     lock_path = state_dir / "state.lmdb" / "pivot-write.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with state.StateDB(state_dir, write_timeout=0.0) as state_db:
-            # Empty sized lists return before acquiring the write lock.
             if kind == "ast":
                 state_db.save_ast_hash_many([])
             else:
@@ -406,7 +405,7 @@ def test_a_flush_acknowledges_only_its_saved_rows(
     expected_v2: object,
     pending_attr: str,
 ) -> None:
-    """Post-commit acknowledgment removes only exact saved rows and never resurrects cleared queues."""
+    """Acknowledgment removes only saved rows and never resurrects cleared queues."""
     queue_row(state_dir, row_v1)
     lock_path = state_dir / "state.lmdb" / "pivot-write.lock"
     entered, release = threading.Event(), threading.Event()
@@ -434,7 +433,6 @@ def test_a_flush_acknowledges_only_its_saved_rows(
         try:
             assert entered.wait(10), "flusher did not commit before post-commit pause"
             assert read_main(state_dir) == expected_v1
-            # Queue a newer same-key value and a distinct row before the first flusher acknowledges.
             queue_row(state_dir, row_v2)
             queue_row(state_dir, row_other)
             release.set()
@@ -477,7 +475,6 @@ def test_a_flush_acknowledges_only_its_saved_rows(
         worker_clear.start()
         try:
             assert entered_clear.wait(10), "second flusher did not commit before post-commit pause"
-            # Overlap an identical-row flush, then terminally clear before worker_clear acknowledges.
             flush()
             fingerprint.flush_and_close()
             release_clear.set()
@@ -535,7 +532,7 @@ def test_a_late_flusher_cannot_overwrite_an_acknowledged_replacement(
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    """A flusher paused before writer exclusion snapshots inside the transaction and cannot replay v1 over v2."""
+    """A late flusher cannot replay an older snapshot over a replacement commit."""
     lock_path = state_dir / "state.lmdb" / "pivot-write.lock"
     entered, release = threading.Event(), threading.Event()
     thread_ident = list[int]()
@@ -650,7 +647,7 @@ def test_a_late_ack_preserves_a_new_equal_row_after_a_different_commit(
     state_dir: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A late acknowledgment of an old v1 flush must not drop a fresh equal v1 queued after v2 committed."""
+    """A late v1 acknowledgment keeps a fresh equal row admitted after v2 committed."""
     project_root = state_dir.parent
     (project_root / ".git").mkdir(exist_ok=True)
     (project_root / "aba_cfg.py").write_text("VALUE = 'v1'\n")
@@ -736,7 +733,7 @@ with Pipeline("s") as pipeline:
         fingerprint._close_state_db()
 
 
-# CI: forks a child process while a parent thread holds the pending-writes metadata lock.
+# Run externally: a real fork may inherit a lock owned by another parent thread.
 def test_a_fork_child_can_flush_after_the_parent_metadata_lock_was_held(
     state_dir: pathlib.Path,
 ) -> None:

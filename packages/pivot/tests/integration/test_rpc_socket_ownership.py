@@ -1740,8 +1740,14 @@ with pipeline:
 """
 
 
-# The independent naming-lock holder keeps the real RPC commit in flight during watch quit.
-# Reports and barriers stay outside the project so probe traffic cannot trigger a watched run.
+# Runs a pivot command (argv[5:]) in the project argv[1] and tries its socket's lock
+# from a new open file description before engine construction and while status answers.
+# One-shot TUI commands also try it at synchronous return; watch-TUI commands observe
+# AgentRpcSource.run's real cleanup before trying it again, then stay alive until released.
+# The held-worker entry takes native_watcher_probe.py before the CLI arguments. An independent
+# naming-lock holder keeps its real RPC commit in flight during quit. Reports and barriers stay
+# outside the watched project so probe traffic cannot trigger a run. Spawned workers only import
+# this file.
 _CLAIM_PROBE = """\
 import contextlib
 import errno

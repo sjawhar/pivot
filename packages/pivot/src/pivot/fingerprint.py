@@ -264,7 +264,8 @@ _state_db_dir: pathlib.Path | None = None
 _pending_ast_writes = dict[pathlib.Path, list[AstHashEntry]]()
 # Manifest cache values: (key_bytes, value_bytes) tuples.
 _pending_manifest_writes = dict[pathlib.Path, list[tuple[bytes, bytes]]]()
-# Guards pending queue metadata mutations only; never held across StateDB or filesystem I/O.
+# Guards the pending queues. Flushers take it inside StateDB writer exclusion, so never hold it
+# across StateDB or filesystem I/O.
 _pending_writes_lock = threading.Lock()
 
 
