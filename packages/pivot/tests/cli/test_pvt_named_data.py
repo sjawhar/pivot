@@ -11,7 +11,7 @@ import boto3
 import pytest
 import yaml
 
-from pivot import cli, discovery
+from pivot import cli, discovery, project
 from pivot.remote import keys, sync
 from pivot.storage import cache, state, track
 from tests import helpers
@@ -109,6 +109,31 @@ def _helper_committed_stage(runner: click.testing.CliRunner, root: pathlib.Path)
     output.write_text("stage output")
     _helper_ok(runner, "commit", "demo/alive")
     return output
+
+
+@pytest.fixture
+def import_workspace(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    git_repo: tuple[pathlib.Path, Callable[[str], str]],
+    moto_s3_bucket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> gc_project.Workspace:
+    source, commit = git_repo
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"remotes": {"origin": f"s3://{moto_s3_bucket}/cache"}})
+    )
+    _helper_committed_stage(runner, source)
+    _helper_ok(runner, "push", "demo/alive")
+    commit("source output")
+    subprocess.run(
+        ["git", "config", "uploadArchive.allowUnreachable", "true"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+    return gc_project.internal_workspace(tmp_path_factory.mktemp("import-update"), monkeypatch)
 
 
 def _helper_tracked_directory_member(
@@ -345,13 +370,143 @@ def test_invalid_derived_name_update_refuses_literal_target_without_mutation(
     assert "No imports found" in untargeted.stdout
     assert f"Skipping {stray}:" in untargeted.stderr
     assert targeted.exit_code == 1, targeted.output
-    assert any(
-        line.startswith("Cannot read .pvt: ") and str(stray) in line
-        for line in targeted.stderr.splitlines()
-    ), targeted.output
+    assert any(line.endswith(str(stray)) for line in targeted.stderr.splitlines()), targeted.output
     assert "Traceback" not in targeted.output + untargeted.output
     assert "Unexpected ValueError" not in targeted.output + untargeted.output
     assert _helper_workspace_bytes(pipeline_dir) == before
+
+
+@pytest.mark.parametrize("name", _DOT_NAMES)
+def test_invalid_derived_name_update_refuses_missing_literal_target_without_mutation(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
+) -> None:
+    _helper_tracked_payload(runner, pipeline_dir, "x")
+    recorded = track.read_pvt_file(pipeline_dir / "x.pvt")
+    assert recorded is not None
+    object_path = cache.get_cache_path(
+        pipeline_dir / ".pivot" / "cache" / "files", recorded["hash"]
+    )
+    assert object_path.read_bytes() == _PAYLOAD.encode()
+    missing = pipeline_dir / name
+    assert not missing.exists()
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    result = runner.invoke(cli.cli, ["update", name])
+
+    assert result.exit_code == 1, result.output
+    assert any(line.endswith(str(missing)) for line in result.stderr.splitlines()), result.output
+    assert "Traceback" not in result.output
+    assert "Unexpected " not in result.output
+    assert _helper_workspace_bytes(pipeline_dir) == before
+
+
+@pytest.mark.parametrize("name", _DOT_NAMES)
+def test_invalid_derived_name_update_refuses_non_import_literal_record_without_mutation(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
+) -> None:
+    _, sidecar, _ = _helper_exact_pvt_record(runner, pipeline_dir, name)
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    result = runner.invoke(cli.cli, ["update", name])
+
+    assert result.exit_code == 1, result.output
+    assert any(
+        line.startswith("Not an import: ") and line.endswith(str(sidecar))
+        for line in result.stderr.splitlines()
+    ), result.output
+    assert "Traceback" not in result.output
+    assert "Unexpected " not in result.output
+    assert _helper_workspace_bytes(pipeline_dir) == before
+
+
+@pytest.mark.parametrize("name", _DOT_NAMES)
+@pytest.mark.parametrize(
+    "targets",
+    [pytest.param(("{name}",), id="named"), pytest.param((), id="discovered")],
+)
+@pytest.mark.parametrize(
+    "options",
+    [pytest.param((), id="update"), pytest.param(("--dry-run",), id="dry-run")],
+)
+def test_invalid_derived_name_update_refuses_literal_import_without_mutation(
+    runner: click.testing.CliRunner,
+    import_workspace: gc_project.Workspace,
+    git_repo: tuple[pathlib.Path, Callable[[str], str]],
+    name: str,
+    targets: tuple[str, ...],
+    options: tuple[str, ...],
+) -> None:
+    source, _ = git_repo
+    root = import_workspace["root"]
+    _helper_ok(runner, "import", str(source), "demo/alive", "--rev", "HEAD", "--out", "imported")
+    sidecar = (root / "imported.pvt").rename(root / name)
+    assert (root / "imported").read_text() == "stage output"
+    assert not track.get_pvt_path(sidecar).exists()
+    _helper_tracked_payload(runner, root, "control")
+    before = _helper_workspace_bytes(root)
+
+    result = runner.invoke(
+        cli.cli, ["update", *options, *(target.format(name=name) for target in targets)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.stderr
+    assert f"{sidecar}.pvt" not in result.stderr
+    assert "beside its data" in result.stderr
+    assert "name plus '.pvt'" in result.stderr
+    assert result.stdout == ""
+    assert "Traceback" not in result.output
+    assert "Unexpected " not in result.output
+    assert _helper_workspace_bytes(root) == before
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [pytest.param(("..pvt", "other"), id="named"), pytest.param((), id="discovered")],
+)
+def test_invalid_derived_name_import_refusal_keeps_other_import_updating(
+    runner: click.testing.CliRunner,
+    import_workspace: gc_project.Workspace,
+    git_repo: tuple[pathlib.Path, Callable[[str], str]],
+    monkeypatch: pytest.MonkeyPatch,
+    targets: tuple[str, ...],
+) -> None:
+    source, commit = git_repo
+    root = import_workspace["root"]
+    for out in ("blocked", "other"):
+        _helper_ok(runner, "import", str(source), "demo/alive", "--rev", "HEAD", "--out", out)
+    sidecar = (root / "blocked.pvt").rename(root / "..pvt")
+    _helper_tracked_payload(runner, root, "control")
+    with project.bound_root(source), monkeypatch.context() as source_patch:
+        source_patch.chdir(source)
+        output = source / "data" / "demo" / "alive.txt"
+        output.unlink()
+        output.write_text("changed stage output")
+        _helper_ok(runner, "commit", "demo/alive")
+        _helper_ok(runner, "push", "demo/alive")
+        new_head = commit("changed source output")
+    before = _helper_workspace_bytes(root)
+
+    result = runner.invoke(cli.cli, ["update", *targets])
+
+    assert result.exit_code == 1, result.output
+    assert str(sidecar) in result.stderr
+    assert f"{sidecar}.pvt" not in result.stderr
+    assert "beside its data" in result.stderr
+    assert "name plus '.pvt'" in result.stderr
+    assert f"Updated: {root / 'other'}" in result.stdout
+    assert (root / "other").read_text() == "changed stage output"
+    updated = track.read_pvt_file(root / "other.pvt")
+    assert updated is not None and "source" in updated
+    assert updated["source"]["rev_lock"] == new_head
+    assert "Traceback" not in result.output
+    assert "Unexpected " not in result.output
+    permitted = {"other", "other.pvt"}
+    assert {
+        path: content
+        for path, content in _helper_workspace_bytes(root).items()
+        if path not in permitted
+    } == {path: content for path, content in before.items() if path not in permitted}
 
 
 @pytest.mark.parametrize("name", _DOT_NAMES)

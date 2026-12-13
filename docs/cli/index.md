@@ -213,8 +213,13 @@ discovery never parses the payload as metadata. `checkout`, `push`, `fetch` and 
 either `old.pvt` or `old.pvt.pvt`; `update` accepts both for an import. Without its own sidecar,
 these commands remove one `.pvt` ending only when the remaining basename is a usable filename:
 neither empty, `.` (the current directory) nor `..` (the parent directory).
-The literal targets `.pvt`, `..pvt` and `...pvt` are therefore refused without their own
-sidecars. They never select the current or parent directory, including at the project root.
+`checkout`, `push`, `fetch` and `pull` refuse the literal targets `.pvt`, `..pvt` and
+`...pvt` without their own sidecars. They never select the current or parent directory,
+including at the project root.
+`update` reads such a target as the literal record. It refuses an import whose record name
+has no usable data filename, including during untargeted discovery and `--dry-run`, and names
+the record. Move that record beside its data and give it the data's name plus `.pvt`.
+Other valid imports still update; the refused record and its payload stay unchanged.
 If appending another `.pvt` would exceed a filesystem name or path limit, a valid
 tracking sidecar still resolves to the file it tracks.
 Discovery still reads records named `.pvt`, `..pvt` or `...pvt` when they have no own sidecar.
@@ -229,9 +234,9 @@ A valid `.pvt` is skipped, with
 a warning naming it and exit code 0, when its `path:` names no file (`.`, `./` or empty), or
 names a file whose directory really lies outside the project through a symlink.
 `pivot track` and `pivot import` write `path:` as the name of the file beside the `.pvt`, which
-is always restored; any other value is warned about, because `checkout x.pvt`, `get`, `update`
-and `push` take the file beside the
-`.pvt` while `checkout` with no target takes `path:`.
+is always restored. Other values are warned about: for a sidecar with a usable data filename,
+`checkout x.pvt`, `get`, `update` and `push` take the file beside the `.pvt`, while `checkout`
+with no target takes `path:`.
 
 ---
 
