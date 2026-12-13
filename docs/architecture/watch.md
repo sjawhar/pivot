@@ -197,7 +197,7 @@ Without `--tui`, on `Ctrl+C` at the terminal, and on a `SIGTERM` to the `pivot` 
 1. Each running stage's worker receives the stop. Python delivery and unwinding determine
    which handlers and cleanup run; nothing a stopped stage produced is committed (see
    [Stopping mid-stage](./execution.md#stopping-mid-stage)).
-2. Pivot waits within the shared 10 s grace, then kills any workers left with their child processes.
+2. Pivot waits up to 10 s after it signals the workers, then kills any left with their child processes.
 3. FilesystemSource stops watching
 4. Resources are released
 

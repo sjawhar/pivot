@@ -1124,16 +1124,18 @@ and within the remaining grace.
 
 - Nothing a stopped stage produced is committed: no output enters the cache and no lock is
   written, even if the stage catches the exception or Python discards it and the stage returns.
-- All stop paths share one `worker.TERMINATION_GRACE_S` (10 s) grace from the first stop.
-  Later signals neither raise the exception again nor restart the grace. Forced termination
-  may cut cleanup short.
+- The worker's hard-stop timer starts at the first SIGTERM it takes, or when Pivot dies, and
+  ends the worker `worker.TERMINATION_GRACE_S` (10 s) later. A SIGINT alone raises the
+  exception and starts no timer; Pivot's own stop then sends SIGTERM. Later signals neither
+  raise the exception again nor restart the timer. Forced termination may cut cleanup short.
 - The worker exits once the stage has unwound and Pivot has let it go. Pivot lets a worker go
   after taking it out of loky's executor (`WorkerPool.hard_cancel`, before permitting its exit
   and signalling it), or when Pivot dies. A process-group SIGTERM can reach a listed worker
   first: it waits, running no further stage, until Pivot takes it out or dies. Otherwise loky
   would treat its exit as a broken pool and kill the other workers during their cleanup.
-- Pivot's own stop waits within the same grace, then SIGKILLs remaining workers and their
-  descendants. A worker's hard-stop timer also enforces the deadline if Pivot cannot stop it.
+- Pivot's own stop waits up to its own 10 s after it signals the workers, then SIGKILLs
+  remaining workers and their descendants. A worker's hard-stop timer also enforces the
+  deadline if Pivot cannot stop it.
 - Before exiting, the worker kills every process still descended from it. Detached processes
   (double-forked, daemonized, or orphaned when their parent exited) and containers run by the
   Docker daemon are outside that tree; stopping them needs stage cleanup.

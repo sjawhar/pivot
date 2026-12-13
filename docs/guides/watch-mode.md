@@ -12,7 +12,7 @@ Pivot first runs the pipeline once with normal [skip detection](../concepts/cach
 
 Ctrl-C or SIGTERM (a service manager's stop, sent once or several times, to the process or its
 whole process group) stops `pivot repro --watch`. Running stages receive the stop subject to
-ordinary Python delivery and unwinding; cleanup has only the remaining shared 10 s grace
+ordinary Python delivery and unwinding; cleanup has at most 10 s after the worker's SIGTERM
 (see [Stopping mid-stage](../architecture/execution.md#stopping-mid-stage)). Stopped results
 are not committed. Pivot stops the workers, prints `Watch mode stopped.` (unless `--json` or
 `--quiet` is given) and exits 0. During startup discovery, before the watch loop or engine starts

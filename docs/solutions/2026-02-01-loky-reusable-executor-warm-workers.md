@@ -182,10 +182,10 @@ Each warm reusable worker runs one stage at a time; Pivot signals that worker to
 - When the parent pid changes, a thread sends the main thread SIGTERM and exits the worker
   after the same grace itself, in case the stage replaced the handler or is blocked.
 - `WorkerTerminated` is raised into a stage once; later stop signals neither interrupt its
-  cleanup nor restart the grace. All stop paths share one `worker.TERMINATION_GRACE_S` (10 s)
-  grace from the first stop. The worker's hard-stop timer ends it at that deadline even if
-  cleanup has not finished; a worker still listed then breaks the pool, which the next run
-  replaces.
+  cleanup nor restart the grace. The worker's hard-stop timer starts at the first SIGTERM it
+  takes, or when the coordinator dies, and ends it `worker.TERMINATION_GRACE_S` (10 s) later
+  even if cleanup has not finished; a SIGINT alone starts no timer. A worker still listed then
+  breaks the pool, which the next run replaces.
 - `except KeyboardInterrupt` handlers, `finally` blocks and context managers run only where
   ordinary Python unwinding reaches them and within the remaining grace. CPython may discard
   the stop in a weakref callback or `__del__` finalizer, or defer signal handling during a C
