@@ -544,7 +544,7 @@ def _open_memo(mounts: _Mounts, *, write: bool) -> tuple[int | None, _Memo | Non
     """
     try:
         path = _memo_path()
-    except _MEMO_ERRORS as e:
+    except (TypeError, *_MEMO_ERRORS) as e:
         logger.debug(f"Listing every directory: cannot find the .pvt walk memo: {e}")
         return None, None
     try:

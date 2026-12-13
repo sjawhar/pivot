@@ -1,5 +1,3 @@
-"""Discovery must retain every sidecar accepted by the release branch's producers."""
-
 from __future__ import annotations
 
 import json
@@ -8,7 +6,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import boto3
 import click.testing
@@ -388,9 +386,18 @@ def test_warm_memo_rereads_sidecar_contents_and_rejects_missing_data(
 def test_untrusted_memo_cannot_hide_a_new_sidecar(
     memo_root: pathlib.Path, runner: click.testing.CliRunner, damage: str
 ) -> None:
+    data = _helper_track(memo_root, "child/.git/input.txt", runner)
     executor_core.verify_tracked_files(memo_root)
     memo = config.get_state_dir() / "state.lmdb" / f"pvt-memo-{os.geteuid()}"
-    original = memo.read_bytes()
+    recorded = track._unpack_memo(memo.read_bytes())
+    assert recorded is not None
+    directory = data.parent.stat()
+    stamp = track._STAMP.pack(
+        directory.st_dev, directory.st_ino, directory.st_mtime_ns, directory.st_ctime_ns
+    )
+    recorded["dirs"]["child/.git"] = track._pack_listing(stamp, [], [])
+    original = track._pack_memo(recorded["root"], recorded["dirs"])
+    memo.write_bytes(original)
     if damage == "partial":
         memo.write_bytes(original[:-1])
     elif damage == "symlink":
@@ -400,8 +407,9 @@ def test_untrusted_memo_cannot_hide_a_new_sidecar(
         memo.symlink_to(target)
     else:
         memo.chmod(0o644)
-    data = _helper_track(memo_root, "child/.git/input.txt", runner)
-    assert status.get_tracked_files_status(memo_root)[0]["path"] == "child/.git/input.txt"
+    assert [
+        (item["path"], item["status"]) for item in status.get_tracked_files_status(memo_root)
+    ] == [("child/.git/input.txt", types.TrackedFileStatus.CLEAN)]
     data.unlink()
     with pytest.raises(exceptions.TrackedFileMissingError):
         executor_core.verify_tracked_files(memo_root)
@@ -424,3 +432,126 @@ def test_missing_root_and_nested_directory_symlink_do_not_produce_records(
     assert track.discover_pvt_files(outside) == {
         str(outside / "input.txt"): track.PvtData(path="input.txt", hash="a" * 16, size=1)
     }
+
+
+_CONFIG_SIDECARS = ("input.txt", "nested/.pivot/input.txt")
+_NONMAPPING_CONFIGS = [
+    pytest.param("5\n", id="integer"),
+    pytest.param("true\n", id="boolean"),
+    pytest.param("- 1\n", id="sequence"),
+]
+
+
+def _helper_write_config_sidecars(root: pathlib.Path) -> None:
+    for relpath in _CONFIG_SIDECARS:
+        data = root / relpath
+        _helper_write(data, "original")
+        track.write_pvt_file(
+            track.get_pvt_path(data), track.PvtData(path="input.txt", hash="a" * 16, size=8)
+        )
+
+
+@pytest.fixture
+def config_root(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    monkeypatch.setenv("HOME", str(root / "home"))
+    _helper_write_config_sidecars(root)
+    return root
+
+
+def _helper_check_config_independent_consumers(
+    root: pathlib.Path, runner: click.testing.CliRunner
+) -> None:
+    expected = {
+        str(root / relpath): track.PvtData(path="input.txt", hash="a" * 16, size=8)
+        for relpath in _CONFIG_SIDECARS
+    }
+    before = {
+        path: path.read_bytes()
+        for relpath in _CONFIG_SIDECARS
+        for path in (root / relpath, track.get_pvt_path(root / relpath))
+    }
+
+    assert track.discover_pvt_files(root) == expected
+    assert track.discover_pvt_files_and_update_memo(root) == expected
+    assert track.discover_import_pvt_files(root) == {}
+    assert status.get_import_status(root) == []
+    result = runner.invoke(cli.cli, ["update", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("scope", [config.ConfigScope.LOCAL, config.ConfigScope.GLOBAL])
+@pytest.mark.parametrize("content", _NONMAPPING_CONFIGS)
+def test_discovery_ignores_nonmapping_config(
+    config_root: pathlib.Path,
+    runner: click.testing.CliRunner,
+    scope: config.ConfigScope,
+    content: str,
+) -> None:
+    _helper_write(config.get_config_path(scope), content)
+
+    _helper_check_config_independent_consumers(config_root, runner)
+
+
+@pytest.mark.parametrize("content", _NONMAPPING_CONFIGS)
+def test_discovery_uses_explicit_root_with_invalid_cwd_config(
+    config_root: pathlib.Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    runner: click.testing.CliRunner,
+    content: str,
+) -> None:
+    _helper_write(config_root / ".pivot/config.yaml", content)
+    explicit_root = tmp_path_factory.mktemp("explicit-root")
+    _helper_write_config_sidecars(explicit_root)
+
+    _helper_check_config_independent_consumers(explicit_root, runner)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param((None, 0o600), id="absent-config"),
+        pytest.param(("", 0o600), id="empty-config"),
+        pytest.param(("{}", 0o600), id="mapping-config"),
+        pytest.param(("core:\n  state_dir: custom-state\n", 0o600), id="custom-state"),
+        pytest.param(("core: [unclosed\n", 0o600), id="invalid-yaml"),
+        pytest.param(("core:\n  state_dir: [not-a-string]\n", 0o600), id="invalid-state-type"),
+        pytest.param(('core:\n  state_dir: "state\\0dir"\n', 0o600), id="nul-state-path"),
+        pytest.param(("{}", 0o000), id="unreadable-config"),
+    ]
+)
+def configured_root(
+    config_root: pathlib.Path, request: pytest.FixtureRequest
+) -> Iterator[pathlib.Path]:
+    content, mode = cast("tuple[str | None, int]", request.param)
+    path = config_root / ".pivot/config.yaml"
+    if content is not None:
+        path.write_text(content)
+        path.chmod(mode)
+    try:
+        yield config_root
+    finally:
+        if path.exists():
+            path.chmod(0o600)
+
+
+def test_discovery_config_fallback_controls(
+    configured_root: pathlib.Path, runner: click.testing.CliRunner
+) -> None:
+    _helper_check_config_independent_consumers(configured_root, runner)
+
+
+@pytest.mark.parametrize("content", _NONMAPPING_CONFIGS)
+def test_required_config_error_is_not_suppressed(
+    config_root: pathlib.Path, runner: click.testing.CliRunner, content: str
+) -> None:
+    path = config_root / ".pivot/config.yaml"
+    path.write_text(content)
+    _helper_check_config_independent_consumers(config_root, runner)
+
+    result = runner.invoke(cli.cli, ["config", "list", "--json"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, TypeError)
+    with pytest.raises(TypeError):
+        config.get_state_dir()
+    assert path.read_text() == content

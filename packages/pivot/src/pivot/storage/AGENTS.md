@@ -42,7 +42,7 @@ StateDB uses key prefixes for namespacing. Current prefixes in `pivot/storage/st
 
 `track.discover_pvt_files` must find every sidecar that `os.walk(root, followlinks=False)`
 finds. Never prune by directory name or stage output: `track` and `import` accept records
-there. Keep the release branch's sidecar interpretation and validation unchanged.
+there.
 
 - Only `executor/core.py` `verify_tracked_files` calls `discover_pvt_files_and_update_memo`.
   Read-only discovery neither creates the memo nor opens StateDB. The memo writer never

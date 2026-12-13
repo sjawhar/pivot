@@ -298,7 +298,6 @@ directory already exists. Every walk reloads it, stats every directory and rerea
 sidecar. A listing is reused only when its device, inode, mtime and ctime match, both times
 are more than 2 seconds old, fit signed 64-bit nanoseconds and are not both whole seconds,
 and the filesystem is allowlisted. Untrusted, partial or unreadable memos mean a full listing.
-There is no process-global discovery result cache, so subsequent commands see filesystem changes.
 
 
 ### Multi-process safety
