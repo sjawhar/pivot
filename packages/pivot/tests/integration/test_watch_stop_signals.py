@@ -231,8 +231,9 @@ import sys
 
 def _helper_record_unraisable(report) -> None:
     owner = report.object
-    resolved = sys.modules[owner.__module__]
-    for part in owner.__qualname__.split("."):
+    parts = owner.__qualname__.split(".")
+    resolved = report.exc_traceback.tb_frame.f_globals[parts[0]]
+    for part in parts[1:]:
         resolved = getattr(resolved, part)
     with pathlib.Path({gate!r}, "reports.jsonl").open("a") as output:
         output.write(json.dumps(dict(
@@ -918,8 +919,9 @@ _RECORD_PREVIOUS_HOOK = """\
 
     def _helper_record_report(report: "sys.UnraisableHookArgs") -> None:
         owner = report.object
-        resolved = sys.modules[owner.__module__]
-        for part in owner.__qualname__.split("."):
+        parts = owner.__qualname__.split(".")
+        resolved = report.exc_traceback.tb_frame.f_globals[parts[0]]
+        for part in parts[1:]:
             resolved = getattr(resolved, part)
         with (gate / "reports.jsonl").open("a") as output:
             output.write(json.dumps(dict(
