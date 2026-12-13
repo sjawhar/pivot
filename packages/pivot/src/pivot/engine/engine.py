@@ -2518,7 +2518,6 @@ class Engine:
                 pickle_trials=pickle_trials,
             )
 
-            # Only start drain thread and main loop if workers were dispatched in this run.
             if self._worker_pool is not None and self._worker_pool.in_run:
                 output_queue = self._worker_pool.output_queue()
                 shutdown_event = self._worker_pool.shutdown_event()
@@ -2696,14 +2695,11 @@ class Engine:
                                     run_id=run_id,
                                 )
 
-                        # Send sentinel to stop blocking drain thread without blocking event loop.
-                        # Not redundant: this is the primary shutdown signal for the drain thread;
-                        # the finally sentinel below is the fallback for exception paths.
+                        # Normal completion drains to idle; finally also signals exception paths.
                         with contextlib.suppress(queue.Full, OSError, BrokenPipeError):
                             output_queue.put_nowait(None)
 
                     finally:
-                        # Ensure drain thread can exit even on exception path.
                         shutdown_event.set()
                         try:
                             output_queue.put_nowait(None)
