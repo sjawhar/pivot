@@ -370,4 +370,16 @@ if __name__ == "__main__":
     signal.set_wakeup_fd(_stop_signal_write_fd)
     signal.signal(signal.SIGINT, _stop_on_signal)
     signal.signal(signal.SIGTERM, _stop_on_signal)
-    sys.exit(main())
+    status = main()
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                str(pathlib.Path(__file__).with_name("ci_diag") / "phase_b.py"),
+                *sys.argv[1:],
+            ],
+            check=False,
+        )
+    except OSError as exc:
+        print(f"diagnostic did not start: {exc}", file=sys.stderr)
+    sys.exit(status)
