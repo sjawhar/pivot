@@ -429,10 +429,9 @@ on a row read for 60 seconds. This is not a deadline for reading the entire row.
 request up to `remote.retries` times but does not retry a stalled response body. GCS retries
 the whole read (request and body) up to `remote.retries` times.
 
-The worker that finds the remote unreachable sets a shared flag before reporting it. A worker
-that checks the flag after it is set sends no row request, even if its stage was already
-dispatched. A read that already passed the check may still send its first request and wait for
-its retries. If the worker cannot read the flag, it tries the remote anyway.
+The stage's settle that finds the remote unreachable sets a flag for the run before reporting
+it. A settle that checks the flag after it is set sends no row request. A read that already
+passed the check may still send its first request and wait for its retries.
 
 A connection the remote closes without an answer, and an answer that breaks off part-way, are
 failed requests like any other: the stage is named and runs, and the next stage asks the remote

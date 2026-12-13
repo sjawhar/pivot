@@ -2671,8 +2671,9 @@ class Engine:
                                 run_id=run_id,
                             )
                 finally:
-                    # The output drain stops on the sentinel, or on the shutdown event when the
-                    # sentinel cannot be delivered; cancellation abandons only its blocking read.
+                    # The shutdown event and the sentinel tell the output drain to stop once the
+                    # queue is idle; the sentinel wakes a waiting read. Cancellation abandons only
+                    # its blocking read.
                     if scope.drain is not None:
                         output_queue, shutdown_event = scope.drain
                         shutdown_event.set()
