@@ -140,6 +140,14 @@ quotient and root colour are hashed once, and that digest is reused for every re
 Shared equal-content descendants and equal-content copies have the same counting unfolding.
 No additional user value is read.
 
+Refinement uses at most one round per final colour class. With V vertices, E edges and R rounds,
+its bookkeeping grows as R × (V + E), plus outgoing-edge sorting and serialization. Same-code
+chains require rounds proportional to depth D, giving quadratic vertex/edge work. The measured
+chains took D rounds at depths D = 10, 100 and 1,000.
+Build-farm measurements at 1,000 distinct-code functions took 3 rounds and 31 ms of CPU time;
+the same-code chain at depth 1,000 took 4.0 s. Only projections with a `values:` entry pay this
+cost; none of the 3,407 stages in the compatibility corpus computes the relation digest.
+
 Only an eligible key with tied tags chooses its ordinary value deterministically: the least
 final `node.entries[key]` value among contributing nodes, never an overwritten historical write.
 Distinct tags, one holder, a singleton observation union and all-absent observations keep
