@@ -587,7 +587,8 @@ def _helper_hold_callback() -> None:
             time.sleep(0.01)
     finally:
         for signum, handler in stop_handlers.items():
-            signal.signal(signum, handler)
+            if signal.getsignal(signum) is _helper_observe_stop:
+                signal.signal(signum, handler)
         (gate / "callback-complete").write_text("complete")
 
 
@@ -1914,6 +1915,7 @@ def _helper_check_monitor_normal(before: dict[str, Any], after: dict[str, Any]) 
     assert after["tools"] == before["tools"], (
         f"monitoring tool ownership changed across stop: before={before}, after={after}"
     )
+    assert resumed["callbacks_preserved"], resumed
     assert after["callbacks_preserved"], after
     assert after["disabled_locations"] == before["disabled_locations"], after
     assert not after["trace_callback_interrupted"], after
