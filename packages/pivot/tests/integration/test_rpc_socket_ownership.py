@@ -1891,7 +1891,17 @@ def _run_in_place_of_the_tui(_app):
     _paths["release"].touch()
     if _held_worker:
         _report("cache-dir", str(config.get_cache_dir()))
-        _wait_for_release("query")
+        with contextlib.ExitStack() as gates:
+            query = gates.enter_context((_paths["reports"] / "query").open("r+b", buffering=0))
+            abort = gates.enter_context(
+                (_paths["reports"] / "abort-query").open("r+b", buffering=0)
+            )
+            readable, _, _ = select.select([query, abort], [], [], 30)
+            assert readable, "the test neither started nor abandoned its commit query"
+            if abort in readable:
+                assert abort.read(1) == b"x", "invalid commit-query rescue"
+                return
+            assert query.read(1) == b"x", "invalid commit-query release"
         info = naming.naming_lock_paths(config.get_cache_dir())[1].stat()
         _naming_identity = (info.st_dev, info.st_ino)
         request = json.dumps({"jsonrpc": "2.0", "method": "commit", "id": "held"})
@@ -2469,18 +2479,64 @@ def _helper_rpc_worker_observed(reports: pathlib.Path) -> bool:
     ).exists()
 
 
-def _helper_rpc_startup_finished(reports: pathlib.Path) -> bool:
+def _helper_startup_reply(method: str, deadline: float) -> dict[str, object]:
+    request: dict[str, object] = {"jsonrpc": "2.0", "method": method, "id": 1}
+    if method == "events_since":
+        request["params"] = {"version": 0}
+    read_deadline = min(deadline, time.monotonic() + 5)
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(5)
+
+        def bound_operation() -> None:
+            remaining = read_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"the startup {method} read exhausted its budget")
+            client.settimeout(remaining)
+
+        bound_operation()
         client.connect(str(serve_test_support.SOCKET))
-        client.sendall(
-            b'{"jsonrpc": "2.0", "method": "events_since", "params": {"version": 0}, "id": 1}\n'
-        )
-        with client.makefile("rb") as reader:
-            line = reader.readline(serve_test_support.ONE_MIB + 1)
-    assert line.endswith(b"\n"), "the startup events reply was incomplete"
+        bound_operation()
+        client.sendall(json.dumps(request).encode() + b"\n")
+        response = bytearray()
+        while b"\n" not in response:
+            assert len(response) <= serve_test_support.ONE_MIB, "oversized startup RPC reply"
+            bound_operation()
+            part = client.recv(serve_test_support.ONE_MIB + 1 - len(response))
+            assert part, "the startup RPC reply was incomplete"
+            response.extend(part)
+    line = response.partition(b"\n")[0]
+    assert len(line) < serve_test_support.ONE_MIB, "oversized startup RPC reply"
     reply = cast("dict[str, object]", json.loads(line))
-    result = cast("dict[str, object]", reply["result"])
+    assert "error" not in reply, reply
+    result = reply["result"]
+    assert isinstance(result, dict), reply
+    return cast("dict[str, object]", result)
+
+
+def _helper_wait_rpc_startup(command: subprocess.Popen[bytes], reports: pathlib.Path) -> None:
+    for method, timeout in (("status", 30), ("events_since", 15)):
+        deadline = time.monotonic() + timeout
+        while command.poll() is None and time.monotonic() < deadline:
+            try:
+                result = _helper_startup_reply(method, deadline)
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                pass
+            else:
+                assert command.poll() is None, f"pivot exited during startup {method}"
+                assert time.monotonic() < deadline, f"the startup {method} budget expired"
+                if method == "status":
+                    assert isinstance(result["state"], str), result
+                    break
+                if _helper_rpc_startup_finished(reports, result):
+                    assert time.monotonic() < deadline, "the startup events_since budget expired"
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.01, remaining))
+        else:
+            pytest.fail(f"pivot did not finish startup {method} (exit code {command.poll()})")
+
+
+def _helper_rpc_startup_finished(reports: pathlib.Path, result: dict[str, object]) -> bool:
     entries = cast("list[dict[str, object]]", result["events"])
     completed_run: str | None = None
     for entry in entries:
@@ -2641,7 +2697,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
     serve_test_support.create_project(project_root, _COMMIT_PIPELINE)
     reports = tmp_path / "reports"
     reports.mkdir()
-    gate_names = ("query", "quit", "begin-quit", "final-release", "finish")
+    gate_names = ("query", "abort-query", "quit", "begin-quit", "final-release", "finish")
     for name in gate_names:
         os.mkfifo(reports / name)
     launcher = tmp_path / "claim_probe.py"
@@ -2674,11 +2730,9 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
             holder: int | None = None
             naming_path: pathlib.Path | None = None
             released = False
+            query_started = False
             try:
-                _helper_wait_answering(command)
-                assert _helper_wait_probe(
-                    command, functools.partial(_helper_rpc_startup_finished, reports)
-                ), "the real startup stage did not run and become idle in the same run"
+                _helper_wait_rpc_startup(command, reports)
                 assert _helper_wait_probe(command, (reports / "cache-dir").exists), (
                     "the child did not report its configured cache directory"
                 )
@@ -2731,6 +2785,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                     json.dumps({"elapsed": time.monotonic() - setup_started}) + "\n"
                 )
                 gates["query"].write(b"x")
+                query_started = True
                 assert _helper_wait_probe(
                     command, functools.partial(_helper_rpc_worker_observed, reports)
                 ), "the real RPC commit never reached the observed naming-lock operation"
@@ -2816,7 +2871,7 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                 (reports / "pre-rescue.json").write_text(json.dumps(rescue) + "\n")
                 if not (reports / "before-worker-release.json").exists():
                     (reports / "before-worker-release.json").write_text(json.dumps(rescue) + "\n")
-                if not (reports / "worker-release-sent.json").exists():
+                if holder is not None and not (reports / "worker-release-sent.json").exists():
                     (reports / "worker-release-sent.json").write_text(
                         json.dumps({"time": time.monotonic(), "cleanup": True}) + "\n"
                     )
@@ -2824,8 +2879,15 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                     if not released:
                         fcntl.flock(holder, fcntl.LOCK_UN)
                     os.close(holder)
-                for gate in gates.values():
-                    gate.write(b"x")
+                if (reports / "arm").exists():
+                    gates["begin-quit"].write(b"x")
+                    gates["final-release"].write(b"x")
+                if query_started:
+                    gates["quit"].write(b"x")
+                else:
+                    # Returning the TUI substitute requests real cleanup without starting commit.
+                    gates["abort-query"].write(b"x")
+                gates["finish"].write(b"x")
                 exit_code = command.wait(timeout=40)
                 (reports / "process-exit").write_text(str(exit_code))
                 shutil.copyfile(tmp_path / "command" / "stderr", reports / "stderr")
