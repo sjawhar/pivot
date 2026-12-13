@@ -1477,3 +1477,38 @@ def test_cli_deep_param_annotation_refuses_without_leaking_input(
         assert "never-echo-this-secret" not in result.output
         assert _helper_project_files(cwd) == before
         assert _helper_git_snapshot(cwd) == status
+
+
+_INT_PARAM_PIPELINE = """\
+from pivot import Pipeline, StageParams, stage
+
+class P(StageParams):
+    data: int = 1
+
+@stage
+def s(params: P) -> str:
+    return "must not run"
+
+with Pipeline("p") as pipeline:
+    s(params=P())
+"""
+
+
+def test_status_invalid_params_yaml_value_too_deep_to_describe_refuses_naming_key(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path
+) -> None:
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "pipeline.py").write_text(_INT_PARAM_PIPELINE)
+        # An earlier key holds every level, so deepcopy's memo keeps the merge shallow and only
+        # repr() of the invalid value passes CPython's C recursion limit, in linear time.
+        levels = ["&a0 [1]"] + [f"&a{i} [*a{i - 1}]" for i in range(1, 10010)]
+        (cwd / "params.yaml").write_text(
+            "p/s:\n  other: [" + ", ".join(levels) + "]\n  data: *a10009\n"
+        )
+        before = _helper_project_files(cwd)
+        result = runner.invoke(cli.cli, ["--quiet", "status"])
+        deep_input_support.assert_cli_refusal(
+            result,
+            "params.yaml key 'p/s': parameter 'data' of stage 'p/s' has a value nested too deep",
+        )
+        assert _helper_project_files(cwd) == before

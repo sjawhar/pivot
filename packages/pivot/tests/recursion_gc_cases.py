@@ -1680,6 +1680,31 @@ def _helper_error_w06(_path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
     raise AssertionError("Validation must fail")
 
 
+class _HelperBrokenRepr:
+    @typing.override
+    def __repr__(self) -> str:
+        raise RuntimeError("boom")
+
+
+def _helper_describe_invalid_value(value: object) -> _Call:
+    model = pydantic.create_model("W06ValueParams", data=(int, 1))
+    try:
+        model.model_validate({"data": value})
+    except pydantic.ValidationError as exc:
+        return functools.partial(parameters.describe_validation_error, model, exc, stage_name="p/s")
+    raise AssertionError("Validation must fail")
+
+
+def _helper_prepare_w06_value(_path: pathlib.Path) -> _Call:
+    return _helper_describe_invalid_value(_helper_deep_list(15000))
+
+
+def _helper_error_w06_value(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
+    return _helper_error(
+        _helper_describe_invalid_value(_HelperBrokenRepr()), (RuntimeError, None, "boom")
+    )
+
+
 def _helper_prepare_w13_compare(_path: pathlib.Path) -> _Call:
     deep = _helper_deep_list(1100)
     return functools.partial(show_params.diff_params, {"p/s": {"data": deep}}, {"p/s": {"data": 1}})
@@ -2083,6 +2108,16 @@ def _helper_check_w06(outcome: _Outcome, _path: pathlib.Path) -> None:
         "Stage 'p/s': parameter 'data' has an annotation nested too deep",
     )
     assert outcome == expected, f"Deep secret annotation refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w06_value(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PipelineConfigError,
+        None,
+        "Stage 'p/s': parameter 'data' has a value nested too deep",
+    )
+    assert outcome == expected, f"Deep invalid value refusal changed: {outcome!r}"
     deep_input_support.assert_no_generic_report(outcome[2])
 
 
@@ -2701,6 +2736,13 @@ _PLACES = [
     ),
     _helper_place(
         "W06-holds-secret", _helper_prepare_w06, _helper_error_w06, check=_helper_check_w06
+    ),
+    _helper_place(
+        "W06-describe-value",
+        _helper_prepare_w06_value,
+        _helper_error_w06_value,
+        prearm=True,
+        check=_helper_check_w06_value,
     ),
     _helper_place(
         "W13-show-params-compare",
