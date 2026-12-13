@@ -123,7 +123,16 @@ def test_repeated_function_paths_preserve_their_globals_holder_partition(
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
     assert info["func"]() == "1:2:1"
 
@@ -148,12 +157,21 @@ def test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds
     config_route, route, generations, module = _helper_namespaces(same_stat_project, monkeypatch)
     info = module.pipeline.get_stage("probe/result")
     lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
-    correspondence = mocker.spy(fingerprint, "_holder_receiver_matches")
     cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert "values:const:cfg.X" in cold
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
 
     original = generations[0].first
@@ -164,8 +182,7 @@ def test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds
     assert config_route.path.read_bytes() == _CONFIG_SOURCE
     assert route.path.read_bytes() == _PIPELINE_SOURCE
     replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is None, "The receiver split must decline the stored candidate"
-    assert correspondence.spy_return is False, "The decline must be the structural guard"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
     fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert info["func"]() == "1:2:1"
     assert fresh == cold, "Only the intermediate alias changed, not a rendered observation"
@@ -176,8 +193,16 @@ def test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     rebuilt = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The rebuilt unchanged row must be a real hit"
+    assert lookup.spy_return is None, (
+        "A values-bearing rebuilt manifest must miss the manifest cache"
+    )
     assert rebuilt == fresh
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
 
 
 def test_holder_cycles_and_both_views_of_one_loader_class_replay_a_stored_row(
@@ -194,6 +219,7 @@ def test_holder_cycles_and_both_views_of_one_loader_class_replay_a_stored_row(
     assert cold["const:pipeline.Reader.X"] == "1"
     assert cold["default:pipeline._cycle.n"] == "1"
     assert info["func"]() == "1:1:1"
+    assert not any(key.startswith("values:") for key in cold), cold
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
@@ -207,10 +233,12 @@ def test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuild
     monkeypatch: pytest.MonkeyPatch,
     mocker: pytest_mock.MockerFixture,
 ) -> None:
-    _, _, _, module = _helper_namespaces(same_stat_project, monkeypatch)
+    _, _, generations, module = _helper_namespaces(same_stat_project, monkeypatch)
+    monkeypatch.setattr(generations[1], "X", 1)
     info = module.pipeline.get_stage("probe/result")
     lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
     cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(key.startswith("values:") for key in cold), cold
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
@@ -235,7 +263,7 @@ def test_a_persisted_holder_program_with_an_oversized_integer_misses_and_rebuild
     assert lookup.spy_return is None, "An invalid holder program must decline the cached manifest"
     fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert replayed == fresh == cold, "The declined candidate must produce the fully fresh manifest"
-    assert info["func"]() == "1:2:1"
+    assert info["func"]() == "1:1:1"
 
 
 @pytest.mark.parametrize(
@@ -271,14 +299,22 @@ def test_an_alias_change_that_moves_a_holder_tag_preserves_replay(
     assert first_holder is not second_holder
     info = module.pipeline.get_stage("probe/result")
     lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
-    correspondence = mocker.spy(fingerprint, "_holder_receiver_matches")
     cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
     values_key = "values:const:cfg.X"
     assert values_key in cold
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
     assert info["func"]() == "1:2:1"
 
@@ -297,5 +333,127 @@ def test_an_alias_change_that_moves_a_holder_tag_preserves_replay(
         key: value for key, value in fresh.items() if key != values_key
     }, "This changes no other value, ordinary entry or code hash"
     assert replayed == fresh, "Moving a holder's render tag must preserve replay parity"
-    assert lookup.spy_return is None, "The alias change must decline the stored candidate"
-    assert correspondence.spy_return is False, "The decline must be the structural guard"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+
+
+_NO_VALUES_PARTIAL_SOURCE = b"""import functools
+from pivot import Pipeline, stage
+
+
+def _join(a, b):
+    return str(a()) + ":" + str(b())
+
+
+_BOUND = None
+
+
+@stage
+def result() -> str:
+    return _BOUND()
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+_NO_VALUES_REPEATED_SOURCE = b"""from pivot import Pipeline, stage
+
+A = None
+B = None
+
+
+@stage
+def result() -> str:
+    return str(A()) + ":" + str(B())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+def test_no_values_repeated_partial_argument_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "cfg", "project")
+    config_route.write(_CONFIG_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setattr(second, "X", 2)
+    assert fingerprint.function_identity(first.first) == fingerprint.function_identity(second.first)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PARTIAL_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(
+        module, "_BOUND", module.functools.partial(module._join, first.first, first.first)
+    )
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(
+        module, "_BOUND", module.functools.partial(module._join, first.first, second.first)
+    )
+    assert config_route.path.read_bytes() == _CONFIG_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_PARTIAL_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the repeated partial-argument holder split may change the manifest"
+    assert replayed == fresh
+
+
+def test_no_values_repeated_function_path_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "cfg", "project")
+    config_route.write(_CONFIG_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setattr(second, "X", 2)
+    assert fingerprint.function_identity(first.first) == fingerprint.function_identity(second.first)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_REPEATED_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "A", first.first)
+    monkeypatch.setattr(module, "B", first.first)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "B", second.first)
+    assert config_route.path.read_bytes() == _CONFIG_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_REPEATED_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the repeated function-path holder split may change the manifest"
+    assert replayed == fresh

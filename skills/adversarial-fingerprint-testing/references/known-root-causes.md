@@ -70,14 +70,23 @@ reads retain absence, as do declared parameters without defaults and own datacla
 without defaults or factories. Dataclass fields remain a separate producer; skipped reads,
 unreadable paths and refusals gain no extra missing-name members.
 
+Every projection with at least one eligible `values:` key computes one counting-colour-refinement
+relation digest over all root-reachable vertices and includes it in every eligible key's records.
+Every read-caused write attaches to its step in the relation graph: callee code digests,
+contributions and coverage sit on the callee vertex, and library-module (`byname:`), coverage
+(`module:`) and submodule (`submodule:`) writes become step-labelled leaf vertices (`dist:` stays
+post-projection metadata). Manifests containing `values:` are neither stored in nor replayed from
+the manifest cache; rows without `values:` keep holder-program validation to catch transitions into
+`values:`.
+
 Held-loader replay retains the defining owner's MRO position in `lr:INDEX:REF` reads. Without
 that index, same-named bases collapse in a reference-only lookup: a present member can hide
 another base's absence, so adding an equal value wrongly replays the old row. One pass-memoized
 `_owned_loader_member_lookup` indexes present and absent members by `(INDEX, REF)` for O(1)
 replay lookups. The present-pair `_reachable_loader_members` interface stays unchanged.
-D32 holds such a loader in a partial: unchanged states hit; adding an equal member misses and
-removes `values:`; deleting it misses and restores `values:`; each rebuilt replay matches a
-fresh walk.
+D32 holds such a loader in a partial: its unchanged equal-value state hits; deleting a member
+invalidates that no-values row and restores `values:`. Values-bearing states always walk afresh.
+Each cache-enabled result matches a fresh walk.
 
 Value tokens alone also lost the holder partition on manifest replay. An equal-valued own
 class attribute or `model_config` added or removed changes the raw-MRO defining class; an
@@ -103,8 +112,9 @@ Reverse reachability removes blocks without an eligible Observe beneath them. Re
 a bidirectional cold-program/live-receiver correspondence before following references, then
 executes each view once and validates normalized terminal holders against expected labels by
 bijection. A split or merge conservatively misses even with equal terminal holders; fresh
-manifests still decide stage reuse, and rebuilt unchanged rows can hit. Selector tries are local
-to exact receivers. Ambiguous rank/key paths decline rather than conflating occurrences.
+manifests still decide stage reuse, and rebuilt unchanged rows without `values:` can hit.
+Selector tries are local to exact receivers. Ambiguous rank/key paths decline rather than
+conflating occurrences.
 Compilation/pruning is O(C) for the complete input; retained storage and replay bookkeeping are
 O(S), including selector steps, plus existing accessor/token costs. Cycles use back-references.
 
@@ -150,4 +160,11 @@ Regression: `test_shared_key_values.py::test_a_value_change_under_a_shared_key_r
 `::test_equal_loader_mro_holders_keep_replay_equal_to_a_fresh_walk_when_sharing_changes`,
 `::test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk`
 (each in both `split-two-holders-into-three` and `merge-three-holders-into-two` directions),
+`test_shared_key_code_only_context.py::test_code_only_label_context_preserves_value_pairing`,
+`test_shared_key_relations.py::test_library_module_context_preserves_value_pairing`,
+`::test_library_module_bindings_preserve_value_pairing`,
+`::test_callee_code_bindings_preserve_value_pairing`,
+`::test_outside_anchors_preserve_secondary_pairing`,
+`::test_ordered_duplicate_functions_preserve_value_pairing`,
+`::test_values_manifest_is_not_cached_after_code_branch_reordering`,
 and `test_shared_key_corpus.py::test_corpus_manifests_agree_cold_warm_and_replayed`.

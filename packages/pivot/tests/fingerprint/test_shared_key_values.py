@@ -1294,11 +1294,11 @@ def test_a_second_process_on_a_warm_state_gives_the_cold_manifest(
     initial = _helper_repro(tmp_path, case)
     assert helpers.stage_statuses(initial) == {"probe/result": "ran"}, initial
     before = _helper_manifest(root)
+    assert _helper_value_keys(before)
     with state.StateDB(root / ".pivot") as db:
         rows = db.iter_prefix(b"sm:")
-        assert rows, "The cold process must leave a real manifest-cache row"
+        assert rows == [], "A values-bearing cold manifest must leave no manifest-cache row"
         assert db.iter_prefix(b"fp:"), "Only sm: is removed; the persistent AST rows stay warm"
-        db.delete_raw_many([key for key, _ in rows])
     again = _helper_repro(tmp_path, case)
     assert helpers.stage_statuses(again) == {"probe/result": "cached"}, again
     assert _helper_manifest(root) == before
@@ -1373,6 +1373,7 @@ with api.project_scope(root):
     values_key = "values:const:cfg.SCALE" if kind == "module-attribute" else (
         "values:const:pipeline.Config.SCALE"
     )
+    cache_key = fingerprint._make_manifest_cache_key("probe/result", info["func"])
     original = fingerprint._try_manifest_cache_hit
     hits = []
 
@@ -1390,24 +1391,75 @@ with api.project_scope(root):
 
     manifests = []
     with mock.patch.object(fingerprint, "_try_manifest_cache_hit", autospec=True, side_effect=observe):
-        for index in range(3):
-            current = compute(False)
-            fingerprint.flush_ast_hash_cache()
-            fingerprint.flush_manifest_cache()
-            assert compute(True) == current, "Each unchanged state must replay its stored row"
-            manifests.append(current)
-            if index == 0:
-                setattr(owner, attribute, 1)
-            elif index == 1:
-                delattr(owner, attribute)
-    assert manifests[0] != manifests[1], "Binding a missing name must change the full manifest"
-    assert manifests[2] == manifests[0], "Deleting it must restore the original missing state"
-    for index, current in enumerate(manifests):
-        if kind == "global":
-            assert not any(k.startswith("values:") or ":values:" in k for k in current)
-            assert current.get("const:pipeline.MISSING") == ("1" if index == 1 else None)
+        if kind in ("class-read", "instance-attribute"):
+            delattr(module.Config, "SCALE")
+            for index in range(4):
+                current = compute(False)
+                assert (values_key in current) is (index in (1, 3)), current
+                if index in (0, 2):
+                    assert not any(k.startswith("values:") or ":values:" in k for k in current)
+                fingerprint.flush_ast_hash_cache()
+                fingerprint.flush_manifest_cache()
+                if index in (0, 2):
+                    assert compute(True) == current, "An unchanged no-values state must hit"
+                else:
+                    unchanged = compute(False)
+                    fresh = api.stage_fingerprint(
+                        "probe/result", info, use_manifest_cache=False
+                    ).manifest
+                    assert unchanged == current == fresh
+                    fingerprint.flush_manifest_cache()
+                    db = fingerprint._get_state_db()
+                    assert db is not None, "A missing database proves no cache property"
+                    raw = db.get_raw(cache_key)
+                    assert raw is None or not any(
+                        k.startswith("values:") for k in json.loads(raw)["m"]
+                    )
+                manifests.append(current)
+                if index == 0:
+                    setattr(module._FIRST, "SCALE", 1)
+                elif index == 1:
+                    setattr(module.Config, "SCALE", 1)
+                elif index == 2:
+                    delattr(module._FIRST, "SCALE")
+            assert manifests[3] != manifests[2], "Deleting one owner's member must invalidate"
+            assert manifests[1] != manifests[0], "Adding one owner's member must invalidate"
         else:
-            assert (values_key in current) is (index != 1), current
+            for index in range(3):
+                current = compute(False)
+                fingerprint.flush_ast_hash_cache()
+                fingerprint.flush_manifest_cache()
+                if kind == "module-attribute" and index != 1:
+                    unchanged = compute(False)
+                    fresh = api.stage_fingerprint(
+                        "probe/result", info, use_manifest_cache=False
+                    ).manifest
+                    assert unchanged == current == fresh
+                    fingerprint.flush_manifest_cache()
+                    db = fingerprint._get_state_db()
+                    assert db is not None, "A missing database proves no cache property"
+                    raw = db.get_raw(cache_key)
+                    if index == 0:
+                        assert raw is None
+                    else:
+                        assert raw is None or not any(
+                            k.startswith("values:") for k in json.loads(raw)["m"]
+                        )
+                else:
+                    assert compute(True) == current, "Each unchanged state must replay its stored row"
+                manifests.append(current)
+                if index == 0:
+                    setattr(owner, attribute, 1)
+                elif index == 1:
+                    delattr(owner, attribute)
+            assert manifests[0] != manifests[1], "Binding a missing name must change the full manifest"
+            assert manifests[2] == manifests[0], "Deleting it must restore the original missing state"
+            for index, current in enumerate(manifests):
+                if kind == "global":
+                    assert not any(k.startswith("values:") or ":values:" in k for k in current)
+                    assert current.get("const:pipeline.MISSING") == ("1" if index == 1 else None)
+                else:
+                    assert (values_key in current) is (index != 1), current
 print(json.dumps(manifests, sort_keys=True))
 """
 
@@ -1432,6 +1484,7 @@ def test_missing_name_invalidates_manifest_cache(
 
 
 _HELD_LOADER_CACHE_SCRIPT = r"""
+import json
 import pathlib
 import sys
 from unittest import mock
@@ -1485,11 +1538,23 @@ with api.project_scope(root):
             assert db is not None, "A missing database proves no cache property"
             cache_key = fingerprint._make_manifest_cache_key("probe/result", info["func"])
             assert cache_key.startswith(b"sm:")
-            assert db.get_raw(cache_key) is not None, "Every state must have a stored manifest row"
-            replay = compute(True)
-            assert replay == current, "Each unchanged state must replay its stored row"
-            fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-            assert replay == fresh, "A rebuilt row's replay must match a fresh walk"
+            if index == 1:
+                assert db.get_raw(cache_key) is not None, "Every state must have a stored manifest row"
+                replay = compute(True)
+                assert replay == current, "Each unchanged state must replay its stored row"
+                fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+                assert replay == fresh, "A rebuilt row's replay must match a fresh walk"
+            else:
+                raw = db.get_raw(cache_key)
+                if index == 0:
+                    assert raw is None
+                else:
+                    assert raw is None or not any(
+                        k.startswith("values:") for k in json.loads(raw)["m"]
+                    )
+                replay = compute(False)
+                fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+                assert replay == current == fresh
     assert manifests[0] != manifests[1], "Binding the missing owner's member changes the manifest"
     assert manifests[2] == manifests[0], "Deleting the member restores the missing state"
 """
@@ -1886,7 +1951,7 @@ def test_a_manifest_cached_under_schema_47_is_not_replayed(
     same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     route = source_races.Route(same_stat_project, "pipeline", "project")
-    route.write(_CASES["row1-add-default"]["before"].encode())
+    route.write(_CASES["row1-add-default"]["before"].replace("x=2", "x=1").encode())
     module = route.load(monkeypatch)
     pipeline = module.pipeline
     info = pipeline.get_stage("probe/result")
@@ -1894,6 +1959,7 @@ def test_a_manifest_cached_under_schema_47_is_not_replayed(
         with monkeypatch.context() as legacy_version:
             legacy_version.setattr(fingerprint, "_CACHE_SCHEMA_VERSION", version)
             legacy = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+            assert not _helper_value_keys(legacy)
             fingerprint.flush_ast_hash_cache()
             fingerprint.flush_manifest_cache()
             fingerprint._close_state_db()
@@ -1904,23 +1970,15 @@ def test_a_manifest_cached_under_schema_47_is_not_replayed(
                     f"The schema-{version} control must have a real cached row"
                 )
                 row = cast("dict[str, Any]", json.loads(stored))
-                row["m"] = {
-                    key: value
-                    for key, value in row["m"].items()
-                    if not key.startswith("values:") and ":values:" not in key
-                }
+                row["m"]["const:pipeline.STALE_SENTINEL"] = "stale"
                 db.put_raw(legacy_key, json.dumps(row, separators=(",", ":")).encode())
             replay = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-            assert "values:default:pipeline._helper.x" not in replay, (
+            assert "const:pipeline.STALE_SENTINEL" in replay, (
                 f"Schema {version} must replay the planted stale row"
             )
-            assert replay == {
-                key: value
-                for key, value in legacy.items()
-                if not key.startswith("values:") and ":values:" not in key
-            }
+            assert replay == legacy | {"const:pipeline.STALE_SENTINEL": "stale"}
         current = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-        assert "values:default:pipeline._helper.x" in current, (
+        assert "const:pipeline.STALE_SENTINEL" not in current, (
             f"The schema-{version} stale row must not replay under schema 50"
         )
-        _helper_retains_inner_keys(current)
+        assert current == legacy

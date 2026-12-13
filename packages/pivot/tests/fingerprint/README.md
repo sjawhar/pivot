@@ -91,7 +91,7 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   The schema-50 cutover rejects stale rows stored under 47, 48 and 49.
   Includes nested values, loaders, dataclass fields, schema and compatibility controls. D32
   checks owner-indexed `lr:INDEX:REF` replay for a held loader's same-named MRO bases: unchanged
-  states hit; adding or deleting a missing member misses; rebuilt replays match fresh walks.
+  no-values states hit; deleting a member invalidates that row and agrees with a fresh walk.
   The `configured-loader-through-its-own-global` control keeps loader config separate from
   the global binding of its class and adds no `values:` entry.
 - **`test_shared_key_rank_ties.py`** - Same-named inherited loaders keep their ordinary suffixed
@@ -100,29 +100,32 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   separate processes and creation orders; equal singleton observations still add no value entry.
 - **`test_shared_key_cross_owner_ties.py`** - Equal-form helpers keep the association between
   their own labels and values read from separate module namespaces.
+- **`test_shared_key_code_only_context.py`** - Code-only label branches distinguish scalar
+  pairings in tied unordered members.
 - **`test_shared_key_relations.py`** - Tied-tag value swaps through called helpers, multi-report
   members, nested sets, equal-form mapping keys, shared descendants and cycles. Controls cover
   tuple positions, equal singleton observations, shared versus copied equal-content namespaces,
   replay/fresh parity and complete-manifest process determinism with a repeated tied subtree.
+  Library-module branches cover the ordinary `byname:` entries kept in relation labels.
 - **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
-  after a true unchanged stored hit: defining-holder changes cannot replay a stale `values:` digest.
+  preserves fresh-manifest equality. Values-bearing states miss and leave no stored manifest row.
 - **`test_shared_key_partial_owner_replay.py`** - A repeated partial argument that aliases one
-  equal-content default holder splits into a third holder or merges back after a real stored hit.
-  Runtime stays `1:2:1`, only `values:` changes, and replay matches a fresh walk.
+  equal-content default holder splits into a third holder or merges back. Runtime stays `1:2:1`,
+  only `values:` changes, and cache-enabled calls match a fresh walk without storing those states.
 - **`test_shared_key_reach_owner_replay.py`** - Repeated no-default function paths retain their
-  globals holders through namespace splits and merges. An intermediate alias split with the
-  same terminal holders must structurally decline, match fresh bytes and then genuinely hit its
-  rebuilt row. A holder-bearing cycle and both views of one loader class also genuinely replay.
+  globals holders through namespace splits and merges. Values-bearing states always walk afresh.
+  A holder-bearing cycle and both views of one loader class genuinely replay no-values rows.
   A persisted holder program containing an oversized JSON integer must miss and rebuild the
-  fully fresh manifest instead of returning its corrupted cached entries.
+  fully fresh manifest instead of returning its corrupted cached entries. Separate no-values
+  controls require real stored hits before a repeated-path split introduces `values:`.
 - **`test_shared_key_binding_owner_replay.py`** - Same-named module namespace alias merge/split,
   equal-content function default-holder alias merge/split and equal-valued own/inherited
-  `model_config` changes after real stored hits. Separate split/merge cases cover distinct
+  `model_config` changes preserve fresh-manifest equality. Separate split/merge cases cover distinct
   functions sharing actual freshly loaded globals namespaces, loader classes sharing equal
-  same-definition MRO bases, and aliases to the stage root's default holder. Each checks unchanged
-  runtime `1:2:1`, changed `values:`, unchanged ordinary entries and replay/fresh equality.
-  The held-loader boundary starts with equal values and no `values:` entry; deleting one base's
-  value must miss and match a fresh walk.
+  same-definition MRO bases, and aliases to the stage root's default holder. Values-bearing cases
+  check unchanged runtime `1:2:1`, changed `values:`, unchanged ordinary entries and no stored row.
+  No-values controls require a real stored hit before a holder split or deletion introduces
+  `values:` and require the resulting cache-enabled manifest to match a fresh walk.
 - **`test_shared_key_corpus.py`** - Complete project/stage inventory and equal cold, warm,
   replayed and repeated in-process manifests without `values:` additions, preserving expected
   `owner:` code contributions.
@@ -333,6 +336,11 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | The same unordered holder graph is created in separate processes in all six creation orders | No change (complete manifest bytes agree despite different native first holders) | `test_shared_key_rank_ties.py::test_tied_holder_manifests_are_process_deterministic` |
 | Tied helpers swap values read from separate namespaces, directly or through called helpers | Yes (relations cross holder and node boundaries) | `test_shared_key_cross_owner_ties.py::test_cross_owner_value_swaps_change_the_manifest`, `test_shared_key_relations.py::test_transitive_cross_owner_tied_members_preserve_pairing` |
 | A tied member's label and value are separated by two same-code forwarding helpers | Yes (refinement preserves the depth-three association) | `test_shared_key_relations.py::test_depth_three_tied_members_preserve_pairing` |
+| Tied members' labels are distinguished only by code in a separate branch | Yes (code-only context remains in the relation graph) | `test_shared_key_code_only_context.py::test_code_only_label_context_preserves_value_pairing` |
+| Tied members' labels differ only through a library module read as a global | Yes (ordinary `byname:` node labels retain the pairing) | `test_shared_key_relations.py::test_library_module_context_preserves_value_pairing` |
+| Tied members swap library modules across two globals (`A`/`B`) or swap same-qualified-name callees across bindings | Yes (read-caused `byname:` leaf edges and callee own-code vertices retain the binding step) | `test_shared_key_relations.py::test_library_module_bindings_preserve_value_pairing`, `::test_callee_code_bindings_preserve_value_pairing` |
+| Holders also reached through an ordered outside anchor tuple cross pairings inside a set, mapping, or ordered tuple, or a repeated tuple reverses | Yes (every eligible projection includes the relation digest across all raw paths) | `test_shared_key_relations.py::test_outside_anchors_preserve_secondary_pairing`, `::test_ordered_duplicate_functions_preserve_value_pairing` |
+| A stage whose manifest contains `values:` reorders a code-only branch between cache-enabled calls | Replay equals fresh (manifests with `values:` are neither stored nor replayed) | `test_shared_key_relations.py::test_values_manifest_is_not_cached_after_code_branch_reordering` |
 | Equal-form unordered partials swap values while each member reports separate label and value functions | Yes (member occurrences retain the pairing) | `test_shared_key_relations.py::test_multi_report_unordered_members_preserve_pairing` |
 | Nested unordered groups swap values between their label/value pairs | Yes (nested occurrences remain grouped) | `test_shared_key_relations.py::test_nested_unordered_groups_preserve_pairing` |
 | Equal-form callable mapping keys pair with swapped callable or scalar values, including a dict inside a set and a dict holding sets | Yes (entry occurrences retain key/value pairing and scalar form texts) | `test_shared_key_relations.py::test_equal_form_dict_callable_values_preserve_pairing`, `::test_equal_form_dict_scalar_values_preserve_pairing` |

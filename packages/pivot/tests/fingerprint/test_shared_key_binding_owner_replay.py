@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import types
 from typing import TYPE_CHECKING
 
 import pytest
@@ -189,10 +190,20 @@ def test_equal_module_values_keep_replay_equal_to_a_fresh_walk_when_namespace_sh
 
     lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
     cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert "values:const:cfg.X" in cold
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
     assert "values:const:cfg.X" in cold, "The cold walk must record the distinct namespaces"
 
@@ -233,7 +244,16 @@ def test_same_definition_function_value_holders_preserve_replay(
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
     assert info["func"]() == "1:2:1"
 
@@ -281,7 +301,16 @@ def test_equal_model_config_owner_change_keeps_replay_equal_to_a_fresh_walk(
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
 
     change_config_owner(module.C, monkeypatch)
@@ -453,7 +482,16 @@ def test_equal_global_namespaces_keep_replay_equal_to_a_fresh_walk_when_sharing_
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
 
     monkeypatch.setattr(module, "C", generations[replacement].third)
@@ -498,7 +536,16 @@ def test_equal_loader_mro_holders_keep_replay_equal_to_a_fresh_walk_when_sharing
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
 
     original_bases = module.ReadsC.__bases__
@@ -547,7 +594,16 @@ def test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk(
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
 
     monkeypatch.setattr(module, "C", functions[replacement])
@@ -561,3 +617,450 @@ def test_root_function_holder_alias_keeps_replay_equal_to_a_fresh_walk(
         key: value for key, value in fresh.items() if not key.startswith("values:")
     }, "This case changes no ordinary entry or code hash"
     assert replayed == fresh, "Incoming edges alone do not anchor the root's value-holder identity"
+
+
+_NO_VALUES_PAIR_SOURCE = b"""from pivot import Pipeline, stage
+
+FIRST = None
+SECOND = None
+
+
+@stage
+def result() -> str:
+    return str(FIRST()) + ":" + str(SECOND())
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+_NO_VALUES_GLOBAL_SOURCE = b"""X = 1
+
+
+def helper():
+    return X
+"""
+
+_NO_VALUES_MODULE_SOURCE = b"""import types
+
+MOD = types.ModuleType("cfg")
+MOD.X = 1
+
+
+def helper():
+    return MOD.X
+"""
+
+_NO_VALUES_CLASS_SOURCE = b"""class C:
+    X = 1
+
+
+def helper():
+    return C.X
+"""
+
+_NO_VALUES_MODEL_SOURCE = b"""import pydantic
+
+
+class M(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(title="1")
+
+    def show(self) -> str:
+        return str(self.model_config.get("title"))
+
+
+def helper():
+    return M().show()
+"""
+
+_NO_VALUES_LOADER_SOURCE = b"""import functools
+import pathlib
+from pivot import loaders
+
+
+class Base(loaders.Reader[str]):
+    X = 1
+
+    def load(self, path: pathlib.Path) -> str:
+        return str(self.X)
+
+
+_FIRST_BASE = Base
+
+
+class Base(loaders.Reader[str]):
+    X = 2
+
+    def load(self, path: pathlib.Path) -> str:
+        return str(self.X)
+
+
+class ReaderA(_FIRST_BASE):
+    pass
+
+
+class ReaderC(_FIRST_BASE):
+    pass
+
+
+def _read(reader):
+    return reader.load(pathlib.Path("unused"))
+
+
+FIRST = functools.partial(_read, ReaderA())
+SECOND = functools.partial(_read, ReaderC())
+"""
+
+_NO_VALUES_WRAPPER_SOURCE = b"""class Box:
+    def __init__(self, v):
+        self.v = v
+
+    def __call__(self):
+        return self.v
+
+
+def helper():
+    return helper.__wrapped__()
+
+
+helper.__wrapped__ = Box(1)
+
+
+def call_helper():
+    return helper()
+"""
+
+_NO_VALUES_ROOT_SOURCE = b"""from pivot import Pipeline, stage
+
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+    def __call__(self):
+        return str(self.v)
+
+
+def _wrapped_value(func):
+    return func.__wrapped__()
+
+
+def result(step: int = 0) -> str:
+    return _wrapped_value(SECOND) if step else SECOND(1)
+
+
+result.__qualname__ = "SECOND.<wrapper>"
+result.__wrapped__ = Box(1)
+SECOND = result
+result = stage(result)
+
+
+with Pipeline("probe") as pipeline:
+    result()
+"""
+
+
+def test_no_values_global_namespace_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "cfg", "project")
+    config_route.write(_NO_VALUES_GLOBAL_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setattr(second, "X", 2)
+    assert fingerprint.function_identity(first.helper) == fingerprint.function_identity(
+        second.helper
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PAIR_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "FIRST", first.helper)
+    monkeypatch.setattr(module, "SECOND", first.helper)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "SECOND", second.helper)
+    assert config_route.path.read_bytes() == _NO_VALUES_GLOBAL_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_PAIR_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the globals-holder split may change the manifest"
+    assert replayed == fresh
+
+
+def test_no_values_module_attribute_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "held_module", "project")
+    config_route.write(_NO_VALUES_MODULE_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setattr(second.MOD, "X", 2)
+    assert fingerprint.function_identity(first.helper) == fingerprint.function_identity(
+        second.helper
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PAIR_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "FIRST", first.helper)
+    monkeypatch.setattr(module, "SECOND", first.helper)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "SECOND", second.helper)
+    assert config_route.path.read_bytes() == _NO_VALUES_MODULE_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_PAIR_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:const:cfg.X"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the module-attribute holder split may change the manifest"
+    assert replayed == fresh
+
+
+def test_no_values_class_attribute_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "held_cls", "project")
+    config_route.write(_NO_VALUES_CLASS_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setattr(second.C, "X", 2)
+    assert fingerprint.function_identity(first.helper) == fingerprint.function_identity(
+        second.helper
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PAIR_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "FIRST", first.helper)
+    monkeypatch.setattr(module, "SECOND", first.helper)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "SECOND", second.helper)
+    assert config_route.path.read_bytes() == _NO_VALUES_CLASS_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_PAIR_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:const:held_cls.C.X"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the class-attribute holder split may change the manifest"
+    assert replayed == fresh
+
+
+def test_no_values_model_config_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "held_model", "project")
+    config_route.write(_NO_VALUES_MODEL_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setitem(second.M.model_config, "title", "2")
+    assert fingerprint.function_identity(first.helper) == fingerprint.function_identity(
+        second.helper
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PAIR_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "FIRST", first.helper)
+    monkeypatch.setattr(module, "SECOND", first.helper)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "SECOND", second.helper)
+    assert config_route.path.read_bytes() == _NO_VALUES_MODEL_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_PAIR_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:default:held_model.M.model_config"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the model-config holder split may change the manifest"
+    assert replayed == fresh
+
+
+def test_no_values_loader_mro_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "held_loader", "project")
+    config_route.write(_NO_VALUES_LOADER_SOURCE)
+    held = config_route.load(monkeypatch)
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PAIR_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "FIRST", held.FIRST)
+    monkeypatch.setattr(module, "SECOND", held.SECOND)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    original_bases = held.ReaderC.__bases__
+    try:
+        held.ReaderC.__bases__ = (held.Base,)
+        assert config_route.path.read_bytes() == _NO_VALUES_LOADER_SOURCE
+        assert route.path.read_bytes() == _NO_VALUES_PAIR_SOURCE
+        assert info["func"]() == "1:2"
+        replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+        fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+        values_key = "values:const:held_loader.Base.X"
+        assert values_key not in cold
+        assert values_key in fresh
+        assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+            k: v for k, v in fresh.items() if not k.startswith("values:")
+        }, "Only the loader-MRO holder split may change the manifest"
+        assert replayed == fresh
+    finally:
+        held.ReaderC.__bases__ = original_bases
+
+
+def test_no_values_function_wrapper_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    config_route = source_races.Route(same_stat_project, "held_wrap", "project")
+    config_route.write(_NO_VALUES_WRAPPER_SOURCE)
+    first = config_route.load(monkeypatch)
+    second = config_route.load(monkeypatch)
+    monkeypatch.setattr(second.helper, "__wrapped__", first.Box(2))
+    assert fingerprint.function_identity(first.call_helper) == fingerprint.function_identity(
+        second.call_helper
+    )
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_PAIR_SOURCE)
+    module = route.load(monkeypatch)
+    monkeypatch.setattr(module, "FIRST", first.call_helper)
+    monkeypatch.setattr(module, "SECOND", first.call_helper)
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == "1:1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "SECOND", second.call_helper)
+    assert config_route.path.read_bytes() == _NO_VALUES_WRAPPER_SOURCE
+    assert route.path.read_bytes() == _NO_VALUES_PAIR_SOURCE
+    assert info["func"]() == "1:2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:default:held_wrap.helper.<wrapper>.__wrapped__"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the function-wrapper holder split may change the manifest"
+    assert replayed == fresh
+
+
+def test_no_values_root_wrapper_split_invalidates_stored_row(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    route = source_races.Route(same_stat_project, "pipeline", "project")
+    route.write(_NO_VALUES_ROOT_SOURCE)
+    module = route.load(monkeypatch)
+    info = module.pipeline.get_stage("probe/result")
+    original = info["func"]
+    assert isinstance(original, types.FunctionType)
+    separate = types.FunctionType(
+        original.__code__, original.__globals__, original.__name__, original.__defaults__
+    )
+    separate.__annotations__ = original.__annotations__.copy()
+    separate.__qualname__ = original.__qualname__
+    monkeypatch.setattr(separate, "__wrapped__", module.Box(2), raising=False)
+    assert fingerprint.function_identity(original) == fingerprint.function_identity(separate)
+    assert module.SECOND is original
+    assert original() == "1"
+    lookup = mocker.spy(fingerprint, "_try_manifest_cache_hit")
+    cold = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert not any(k.startswith("values:") or ":values:" in k for k in cold), cold
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert lookup.spy_return is not None, "The no-values control must replay a real stored row"
+    assert unchanged == cold
+
+    monkeypatch.setattr(module, "SECOND", separate)
+    assert route.path.read_bytes() == _NO_VALUES_ROOT_SOURCE
+    assert original() == "2"
+    replayed = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    values_key = "values:default:pipeline.SECOND.<wrapper>.__wrapped__"
+    assert values_key not in cold
+    assert values_key in fresh
+    assert {k: v for k, v in cold.items() if not k.startswith("values:")} == {
+        k: v for k, v in fresh.items() if not k.startswith("values:")
+    }, "Only the root-wrapper holder split may change the manifest"
+    assert replayed == fresh

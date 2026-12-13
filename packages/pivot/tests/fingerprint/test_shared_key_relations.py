@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import cmath
 import functools
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -12,6 +14,7 @@ import pytest
 from tests.fingerprint import source_races
 
 from pivot import api, fingerprint
+from pivot.storage import state as state_mod
 
 if TYPE_CHECKING:
     import types
@@ -46,6 +49,47 @@ _LABEL_SOURCE = b"""LABEL = "a"
 def helper():
     return LABEL
 """
+_LIBRARY_LABEL_SOURCE = b"""LIB = None
+
+
+def helper():
+    return repr(LIB.sqrt(4))
+"""
+_LIBRARY_BINDING_LABEL_SOURCE = b"""A = None
+B = None
+
+
+def helper():
+    return repr(A.sqrt(4)), repr(B.sqrt(4))
+"""
+_CALLEE_LABEL_SOURCE = b"""def label():
+    return "x"
+
+
+X = label
+
+
+def label():
+    return "y"
+
+
+Y = label
+
+
+def label():
+    return "z"
+
+
+Z = label
+"""
+_CALLEE_BINDING_LABEL_SOURCE = b"""A = None
+B = None
+C = None
+
+
+def helper():
+    return A(), B(), C()
+"""
 _KEY_SOURCE = (
     _LABEL_SOURCE
     + b"""
@@ -67,6 +111,18 @@ _VALUE_SOURCE = b"""VALUE = 1
 
 def helper():
     return VALUE
+"""
+_ORDERED_VALUE_SOURCE = b"""VALUE = 1
+
+
+def read():
+    return VALUE
+"""
+_ORDERED_LIBRARY_SOURCE = b"""LIB = None
+
+
+def read():
+    return repr(LIB.sqrt(4))
 """
 _CALLED_VALUE_SOURCE = b"""CFG = None
 
@@ -181,6 +237,24 @@ def _helper_collect_ring(items):
 
 def _helper_collect_repeated(items):
     return sorted((marker(), sorted(member() for member in shared)) for shared, marker in items)
+
+
+def _helper_collect_pairs(pairs):
+    return sorted((label(), value()) for label, value in pairs)
+
+
+def _helper_collect_anchored(_ANCHORS, _BOUND):
+    for anchor in _ANCHORS:
+        anchor()
+    return _BOUND()
+
+
+def _helper_collect_ordered(first, second):
+    return [tuple(read() for read in first), tuple(read() for read in second)]
+
+
+def _helper_collect_value_and_orders(values, first, second):
+    return [tuple(read() for read in values), *_helper_collect_ordered(first, second)]
 
 
 @stage
@@ -593,6 +667,44 @@ def test_multi_report_unordered_members_preserve_pairing(
     assert after_output == list(zip("abc", after_values, strict=True))
     after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     _helper_assert_swap(before_output, after_output, before, after, _SPLIT_KEYS)
+
+
+@pytest.mark.parametrize("container", _CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+def test_library_module_context_preserves_value_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    info, labels, values = _helper_label_context(
+        same_stat_project, monkeypatch, container, _LIBRARY_LABEL_SOURCE
+    )
+    for library, label in zip((math, math, cmath), labels, strict=True):
+        monkeypatch.setattr(label, "LIB", library)
+    _helper_values(values, before_values, monkeypatch)
+    before_output = info["func"]()
+    assert before_output == [
+        ("(2+0j)", before_values[2]),
+        ("2.0", before_values[0]),
+        ("2.0", before_values[1]),
+    ]
+    _helper_assert_library_context(info)
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+    _helper_values(values, after_values, monkeypatch)
+    after_output = info["func"]()
+    assert after_output == [
+        ("(2+0j)", after_values[2]),
+        ("2.0", after_values[0]),
+        ("2.0", after_values[1]),
+    ]
+    _helper_assert_library_context(info)
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    _helper_assert_swap(
+        before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+    )
 
 
 @pytest.mark.parametrize("container", _CONTAINERS)
@@ -1062,3 +1174,331 @@ def test_tied_relation_cached_replay_matches_fresh_walk(
     fresh_after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert replayed_after == fresh_after
     _helper_assert_swap(before_output, after_output, before, fresh_after, keys)
+
+
+def _helper_label_context(
+    root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    label_source: bytes,
+) -> tuple[api.RegistryStageInfo, list[types.ModuleType], list[types.ModuleType]]:
+    labels = _helper_modules(root, monkeypatch, "held_label", label_source)
+    values = _helper_modules(root, monkeypatch, "held_value", _VALUE_SOURCE)
+    members = _helper_modules(root, monkeypatch, "held", _INTERMEDIATE_SOURCE)
+    for label, value, member in zip(labels, values, members, strict=True):
+        monkeypatch.setattr(member, "LABEL_FN", label.helper)
+        monkeypatch.setattr(member, "VALUE_FN", value.helper)
+    module, info = _helper_pipeline(root, monkeypatch)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect,
+            _helper_container(container, (member.helper for member in members)),
+        ),
+    )
+    return info, labels, values
+
+
+def _helper_assert_library_context(info: api.RegistryStageInfo) -> None:
+    manifest = fingerprint.get_stage_fingerprint(info["func"])
+    assert {"math", "cmath"} <= fingerprint.by_name_modules(manifest, ()), manifest
+    assert not any(key.startswith(("ext:", "values:ext:")) for key in manifest), (
+        "Library context must be a byname node label, not an external callable holder"
+    )
+
+
+def _helper_bind_anchored_pairing(
+    module: types.ModuleType,
+    labels: Sequence[types.ModuleType],
+    values: Sequence[types.ModuleType],
+    anchors: tuple[Callable[[], object], ...],
+    indices: tuple[int, ...],
+    container: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired_values = [values[index - 1] for index in indices]
+    match container:
+        case "set" | "frozenset" | "tuple":
+            _helper_bind_members(module, labels, paired_values, container, monkeypatch)
+            bound = module._BOUND
+        case "dict":
+            bound = functools.partial(
+                module._helper_collect_dict,
+                {
+                    label.helper: value.helper
+                    for label, value in zip(labels, paired_values, strict=True)
+                },
+            )
+        case "ordered-pairs":
+            bound = functools.partial(
+                module._helper_collect_pairs,
+                tuple(
+                    (label.helper, value.helper)
+                    for label, value in zip(labels, paired_values, strict=True)
+                ),
+            )
+        case _:
+            raise AssertionError(container)
+    monkeypatch.setattr(
+        module, "_BOUND", functools.partial(module._helper_collect_anchored, anchors, bound)
+    )
+
+
+@pytest.mark.parametrize("container", _CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+def test_library_module_bindings_preserve_value_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    info, labels, values = _helper_label_context(
+        same_stat_project, monkeypatch, container, _LIBRARY_BINDING_LABEL_SOURCE
+    )
+    for label, (first, second) in zip(
+        labels, ((math, cmath), (math, cmath), (cmath, math)), strict=True
+    ):
+        monkeypatch.setattr(label, "A", first)
+        monkeypatch.setattr(label, "B", second)
+    _helper_values(values, before_values, monkeypatch)
+    before_output = info["func"]()
+    assert before_output == [
+        (("(2+0j)", "2.0"), before_values[2]),
+        (("2.0", "(2+0j)"), before_values[0]),
+        (("2.0", "(2+0j)"), before_values[1]),
+    ]
+    _helper_assert_library_context(info)
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+    _helper_values(values, after_values, monkeypatch)
+    after_output = info["func"]()
+    assert after_output == [
+        (("(2+0j)", "2.0"), after_values[2]),
+        (("2.0", "(2+0j)"), after_values[0]),
+        (("2.0", "(2+0j)"), after_values[1]),
+    ]
+    _helper_assert_library_context(info)
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    _helper_assert_swap(
+        before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+    )
+
+
+@pytest.mark.parametrize("container", _CONTAINERS)
+@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+def test_callee_code_bindings_preserve_value_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    leaves = _helper_modules(same_stat_project, monkeypatch, "labels", _CALLEE_LABEL_SOURCE, 1)[0]
+    info, labels, values = _helper_label_context(
+        same_stat_project, monkeypatch, container, _CALLEE_BINDING_LABEL_SOURCE
+    )
+    for label, (first, second) in zip(
+        labels, ((leaves.X, leaves.Y), (leaves.X, leaves.Y), (leaves.Y, leaves.X)), strict=True
+    ):
+        monkeypatch.setattr(label, "A", first)
+        monkeypatch.setattr(label, "B", second)
+        monkeypatch.setattr(label, "C", leaves.Z)
+    _helper_values(values, before_values, monkeypatch)
+    before_output = info["func"]()
+    assert before_output == [
+        (("x", "y", "z"), before_values[0]),
+        (("x", "y", "z"), before_values[1]),
+        (("y", "x", "z"), before_values[2]),
+    ]
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+    _helper_values(values, after_values, monkeypatch)
+    after_output = info["func"]()
+    assert after_output == [
+        (("x", "y", "z"), after_values[0]),
+        (("x", "y", "z"), after_values[1]),
+        (("y", "x", "z"), after_values[2]),
+    ]
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    _helper_assert_swap(
+        before_output, after_output, before, after, ("values:const:held_value.VALUE",)
+    )
+
+
+@pytest.mark.parametrize(
+    "container",
+    [
+        *_CONTAINERS,
+        pytest.param("dict", id="equal-form-mapping"),
+        pytest.param("ordered-pairs", id="ordered-pairs-control"),
+    ],
+)
+@pytest.mark.parametrize(("before_values", "after_values"), _DIRECTIONS)
+def test_outside_anchors_preserve_secondary_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+    before_values: tuple[int, ...],
+    after_values: tuple[int, ...],
+) -> None:
+    labels, values = _helper_split_holders(same_stat_project, monkeypatch)
+    _helper_values(values, (1, 2, 3), monkeypatch)
+    anchors = tuple(
+        function
+        for label, value in zip(labels, values, strict=True)
+        for function in (label.helper, value.helper)
+    )
+    module, info = _helper_pipeline(same_stat_project, monkeypatch)
+    _helper_bind_anchored_pairing(
+        module, labels, values, anchors, before_values, container, monkeypatch
+    )
+    before_output = info["func"]()
+    assert before_output == list(zip("abc", before_values, strict=True))
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+    _helper_bind_anchored_pairing(
+        module, labels, values, anchors, after_values, container, monkeypatch
+    )
+    after_output = info["func"]()
+    assert after_output == list(zip("abc", after_values, strict=True))
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    _helper_assert_swap(before_output, after_output, before, after, _SPLIT_KEYS)
+
+
+def _helper_manifest_cache_rows(root: pathlib.Path) -> list[tuple[bytes, bytes]]:
+    fingerprint.flush_ast_hash_cache()
+    fingerprint.flush_manifest_cache()
+    with state_mod.StateDB(root / ".pivot", readonly=True) as db:
+        assert db.iter_prefix(b"fp:"), "The walk must flush real AST rows to the fixture's database"
+        return db.iter_prefix(b"sm:probe/result\x00")
+
+
+@pytest.mark.parametrize(
+    "second_indices",
+    [
+        pytest.param((0, 1), id="repeated-functions"),
+        pytest.param((2, 3), id="separate-functions-control"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("before_order", "after_order", "before_second", "after_second"),
+    [
+        pytest.param((0, 1), (1, 0), (1, 2), (2, 1), id="forward"),
+        pytest.param((1, 0), (0, 1), (2, 1), (1, 2), id="reverse"),
+    ],
+)
+def test_ordered_duplicate_functions_preserve_value_pairing(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    second_indices: tuple[int, ...],
+    before_order: tuple[int, ...],
+    after_order: tuple[int, ...],
+    before_second: tuple[int, ...],
+    after_second: tuple[int, ...],
+) -> None:
+    readers = _helper_modules(
+        same_stat_project, monkeypatch, "held", _ORDERED_VALUE_SOURCE, max(second_indices) + 1
+    )
+    _helper_values(readers, (1, 2, 1, 2)[: len(readers)], monkeypatch)
+    first = tuple(reader.read for reader in readers[:2])
+    second = tuple(readers[index].read for index in second_indices)
+    module, info = _helper_pipeline(same_stat_project, monkeypatch)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect_ordered, first, tuple(second[index] for index in before_order)
+        ),
+    )
+    before_output = info["func"]()
+    assert before_output == [(1, 2), before_second]
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect_ordered, first, tuple(second[index] for index in after_order)
+        ),
+    )
+    after_output = info["func"]()
+    assert after_output == [(1, 2), after_second]
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    _helper_assert_swap(before_output, after_output, before, after, ("values:const:held.VALUE",))
+
+
+@pytest.mark.parametrize(
+    ("before_order", "after_order", "before_second", "after_second"),
+    [
+        pytest.param((0, 1), (1, 0), ("2.0", "(2+0j)"), ("(2+0j)", "2.0"), id="forward"),
+        pytest.param((1, 0), (0, 1), ("(2+0j)", "2.0"), ("2.0", "(2+0j)"), id="reverse"),
+    ],
+)
+def test_values_manifest_is_not_cached_after_code_branch_reordering(
+    same_stat_project: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before_order: tuple[int, ...],
+    after_order: tuple[int, ...],
+    before_second: tuple[str, ...],
+    after_second: tuple[str, ...],
+) -> None:
+    values = _helper_modules(same_stat_project, monkeypatch, "held_value", _ORDERED_VALUE_SOURCE, 2)
+    _helper_values(values, (1, 2), monkeypatch)
+    labels = _helper_modules(
+        same_stat_project, monkeypatch, "held_label", _ORDERED_LIBRARY_SOURCE, 2
+    )
+    for label, library in zip(labels, (math, cmath), strict=True):
+        monkeypatch.setattr(label, "LIB", library)
+    value_functions = tuple(value.read for value in values)
+    label_functions = tuple(label.read for label in labels)
+    module, info = _helper_pipeline(same_stat_project, monkeypatch)
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect_value_and_orders,
+            value_functions,
+            label_functions,
+            tuple(label_functions[index] for index in before_order),
+        ),
+    )
+    before_output = info["func"]()
+    assert before_output == [(1, 2), ("2.0", "(2+0j)"), before_second]
+    _helper_assert_library_context(info)
+    before = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh_before = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert before == fresh_before
+    assert "values:const:held_value.VALUE" in before
+    cold_rows = _helper_manifest_cache_rows(same_stat_project)
+
+    second = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    assert second == fresh_before, "A second values-bearing call must equal a fresh walk"
+    unchanged_rows = _helper_manifest_cache_rows(same_stat_project)
+
+    monkeypatch.setattr(
+        module,
+        "_BOUND",
+        functools.partial(
+            module._helper_collect_value_and_orders,
+            value_functions,
+            label_functions,
+            tuple(label_functions[index] for index in after_order),
+        ),
+    )
+    after_output = info["func"]()
+    assert after_output == [(1, 2), ("2.0", "(2+0j)"), after_second]
+    _helper_assert_library_context(info)
+    after = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
+    fresh_after = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert after == fresh_after, (
+        "A reordered code-only branch must not reuse a stale values manifest"
+    )
+    reordered_rows = _helper_manifest_cache_rows(same_stat_project)
+    _helper_assert_swap(
+        before_output, after_output, before, fresh_after, ("values:const:held_value.VALUE",)
+    )
+    assert cold_rows == unchanged_rows == reordered_rows == [], (
+        "Values-bearing calls must not store manifest-cache rows"
+    )

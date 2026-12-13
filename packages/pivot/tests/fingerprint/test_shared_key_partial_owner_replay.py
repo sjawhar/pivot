@@ -69,7 +69,16 @@ def test_a_partial_function_holder_alias_keeps_replay_equal_to_a_fresh_walk(
     fingerprint.flush_ast_hash_cache()
     fingerprint.flush_manifest_cache()
     unchanged = api.stage_fingerprint("probe/result", info, use_manifest_cache=True).manifest
-    assert lookup.spy_return is not None, "The unchanged control must replay a real stored row"
+    assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
+    assert (
+        unchanged == api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    )
+    fingerprint.flush_manifest_cache()
+    db = fingerprint._get_state_db()
+    assert db is not None, "A missing database proves no cache property"
+    assert db.get_raw(fingerprint._make_manifest_cache_key("probe/result", info["func"])) is None, (
+        "A values-bearing manifest must not have a stored row"
+    )
     assert unchanged == cold
     assert info["func"]() == "1:2:1"
 

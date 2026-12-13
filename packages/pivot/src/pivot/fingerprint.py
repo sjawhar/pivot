@@ -777,14 +777,20 @@ class _Node:
     `children` each edge, `refusals` what its edges refused, and `sources` the files it hashed.
     `members` keeps each considered binding's owner by identity, render tag, owner lens and
     ordered writes, including empty observations. `reaches` keeps every form-report path to a
-    child view, including occurrences `_admit` did not expand again. `occurrences` groups
-    ambiguous reports without changing those flat paths; `form_children` identifies ordinary
-    edges already represented by their raw report occurrences."""
+    child view for replay. Relation labels use only `own_entries` and `own_contributions`, so
+    callee code stays on its own vertex; `read_edges` and `relation_reaches` retain non-callable
+    reads too. `occurrences` groups the latter without changing replay paths; `form_children`
+    identifies ordinary edges already represented by their raw report occurrences."""
 
     obj: Any  # held, so its id is not reused while the walk lives
     kind: _NodeKind
     key: str  # the reference its entries and its children's bindings are keyed by
     entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    own_entries: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    own_contributions: CodeContributions = dataclasses.field(default_factory=dict)
+    read_edges: list[tuple[tuple[str, ...], str]] = dataclasses.field(
+        default_factory=list[tuple[tuple[str, ...], str]]
+    )
     members: list[_BindingMember] = dataclasses.field(default_factory=list[_BindingMember])
     reads: list[tuple[tuple[str, ...], Any, str]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], Any, str]]
@@ -794,6 +800,9 @@ class _Node:
     )
     reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], "_Node"]]
+    )
+    relation_reaches: list[tuple[tuple[str, ...], "_Node | str"]] = dataclasses.field(
+        default_factory=list[tuple[tuple[str, ...], "_Node | str"]]
     )
     form_children: set[int] = dataclasses.field(default_factory=set[int])
     occurrences: list["_FormOccurrence"] = dataclasses.field(
@@ -1238,6 +1247,10 @@ def _try_manifest_cache_hit(stage_name: str, func: Callable[..., Any]) -> dict[s
     return result
 
 
+def _has_values_entries(manifest: Mapping[str, str]) -> bool:
+    return any(key.startswith("values:") or ":values:" in key for key in manifest)
+
+
 def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str, str] | None:
     """Try to load a cached manifest; returns None on miss.
 
@@ -1288,6 +1301,8 @@ def _read_manifest_cache(stage_name: str, func: Callable[..., Any]) -> dict[str,
 
     # Narrow types after validation: manifest is {str: str}, sources is {str: digest}
     manifest = cast("dict[str, str]", manifest_raw)
+    if _has_values_entries(manifest):
+        return None
     sources = cast("dict[str, object]", sources_raw)
 
     # If no source files were tracked, we have nothing to validate against.
@@ -1690,6 +1705,10 @@ def _value_part(owner: Any, kind: str, arg: str, *, unambiguous: bool = False) -
             return _class_namespace(owner)[arg]
         case "sd":
             return owner.model_fields[arg].default
+        case "re":
+            return owner.pattern
+        case "tg":
+            return owner.__reduce__()[1][1]
         case _:
             return _UNREAD
 
@@ -1717,7 +1736,7 @@ def _read_token(owner: Any, step: str) -> str:
         return _note_source(owner).token
     if step == "hints":
         parts = _hint_parts(owner)
-        library = (f"byname:{name}" for name in parts.modules)
+        library = (f"byname:{name}" for _, name in parts.module_paths)
         return "|".join([*(_value_token(cls) for cls in parts.classes), *library])
     if step == "schema":
         if not hasattr(owner, "model_json_schema"):
@@ -2326,7 +2345,7 @@ def _relation_edges(
     children: Sequence[int],
     span: tuple[int, int],
     prefix: tuple[str, ...],
-    node_indices: dict[_Node, int],
+    node_indices: dict[_Node | str, int],
     occurrence_offset: int,
 ) -> list[tuple[str, int]]:
     """Replace grouped report spans with occurrence edges, keeping every reach exactly once."""
@@ -2335,13 +2354,17 @@ def _relation_edges(
     base = len(prefix)
     for child in children:
         occurrence = node.occurrences[child]
-        edges.extend(
-            (
-                json.dumps(("reach", node.reaches[index][0][base:]), separators=(",", ":")),
-                node_indices[node.reaches[index][1]],
+        for index in range(cursor, occurrence.start):
+            path, target = node.relation_reaches[index]
+            edges.append(
+                (
+                    json.dumps(
+                        ("read" if isinstance(target, str) else "reach", path[base:]),
+                        separators=(",", ":"),
+                    ),
+                    node_indices[target],
+                )
             )
-            for index in range(cursor, occurrence.start)
-        )
         edges.append(
             (
                 json.dumps(("reach", occurrence.path[base:]), separators=(",", ":")),
@@ -2349,13 +2372,17 @@ def _relation_edges(
             )
         )
         cursor = occurrence.end
-    edges.extend(
-        (
-            json.dumps(("reach", node.reaches[index][0][base:]), separators=(",", ":")),
-            node_indices[node.reaches[index][1]],
+    for index in range(cursor, end):
+        path, target = node.relation_reaches[index]
+        edges.append(
+            (
+                json.dumps(
+                    ("read" if isinstance(target, str) else "reach", path[base:]),
+                    separators=(",", ":"),
+                ),
+                node_indices[target],
+            )
         )
-        for index in range(cursor, end)
-    )
     return edges
 
 
@@ -2364,22 +2391,18 @@ def _relation_digest(
     holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]],
     families: dict[str, set[str]],
 ) -> str:
-    """Hash the pruned counting unfolding once, without copying transitive observation sets."""
-    node_indices = {node: index for index, node in enumerate(nodes)}
+    """Hash the root's full counting unfolding without copying transitive observation sets."""
+    node_indices = dict[_Node | str, int]((node, index) for index, node in enumerate(nodes))
     local = list[str]()
     edges = list[list[tuple[str, int]]]()
     for node in nodes:
-        # Library loader method hashes can lack source-backed code contributions.
-        value_keys = {key for member in node.members for key, _ in member.written}
         local.append(
             json.dumps(
                 (
                     "node",
                     node.kind.value,
-                    sorted(
-                        (key, value) for key, value in node.entries.items() if key not in value_keys
-                    ),
-                    _serialized_contributions(node.contributions),
+                    sorted(node.own_entries.items()),
+                    _serialized_contributions(node.own_contributions),
                 ),
                 separators=(",", ":"),
             )
@@ -2391,6 +2414,13 @@ def _relation_digest(
                 if index not in node.form_children
             ]
         )
+    for node in nodes:
+        for reaches in (node.read_edges, node.relation_reaches):
+            for _, target in reaches:
+                if isinstance(target, str) and target not in node_indices:
+                    node_indices[target] = len(local)
+                    local.append(json.dumps(("entry", target), separators=(",", ":")))
+                    edges.append([])
     records = dict[int, list[tuple[str, list[str | None]]]]()
     for key in sorted(holders):
         for identity, (_, values) in holders[key].items():
@@ -2405,6 +2435,10 @@ def _relation_digest(
         edges.append([])
     for node in nodes:
         index = node_indices[node]
+        edges[index].extend(
+            (json.dumps(("read", path), separators=(",", ":")), node_indices[entry])
+            for path, entry in node.read_edges
+        )
         for member in node.members:
             if families[member.binding_ref]:
                 edges[index].append(
@@ -2423,7 +2457,7 @@ def _relation_digest(
             _relation_edges(
                 node,
                 node.occurrence_roots,
-                (0, len(node.reaches)),
+                (0, len(node.relation_reaches)),
                 (),
                 node_indices,
                 occurrence_offset,
@@ -2438,18 +2472,8 @@ def _relation_digest(
                 node_indices,
                 occurrence_offset,
             )
-    parents = dict[int, list[int]]()
-    for index, outgoing in enumerate(edges):
-        for _, child in outgoing:
-            parents.setdefault(child, []).append(index)
-    retained = set(holder_indices.values())
-    pending = collections.deque(retained)
-    while pending:
-        for parent in parents.get(pending.popleft(), ()):
-            if parent not in retained:
-                retained.add(parent)
-                pending.append(parent)
-    colours = {index: xxhash.xxh64(local[index].encode()).hexdigest() for index in retained}
+    # Code-only branches can distinguish where value observations belong.
+    colours = {index: xxhash.xxh64(text.encode()).hexdigest() for index, text in enumerate(local)}
     count = len(set(colours.values()))
     while True:
         refined = {
@@ -2457,11 +2481,7 @@ def _relation_digest(
                 json.dumps(
                     (
                         colour,
-                        sorted(
-                            (label, colours[child])
-                            for label, child in edges[index]
-                            if child in retained
-                        ),
+                        sorted((label, colours[child]) for label, child in edges[index]),
                     ),
                     separators=(",", ":"),
                 ).encode()
@@ -2478,7 +2498,7 @@ def _relation_digest(
         if colour in classes:
             continue
         multiplicities = collections.Counter(
-            (label, colours[child]) for label, child in edges[index] if child in retained
+            (label, colours[child]) for label, child in edges[index]
         )
         classes[colour] = (
             local[index],
@@ -2499,15 +2519,15 @@ def _project(
     that key uses the least final node value. Binding members retain every write and absence
     across producer sites, grouped by binding and owner identity. Only a key with at least two
     holders and at least two distinct observations gains `values:<key>`, hashed with stable
-    first-reach tags and one projection-wide relation digest for tied tags, never owner addresses.
+    first-reach tags and one projection-wide relation digest, never owner addresses.
     Code contributions stay separate. Refusals and, with `recording`, reads use each node's
     first-reach path as before.
 
-    The recording projection also compiles the renderer's eligible members and all incoming
-    occurrences into a shared holder program. Object programs retain separate node views;
-    Follow instructions compose their relative lenses beneath repeated receivers without
-    copying descendant sets. Structural replay declines are cache misses, never holder labels
-    or a separate stage-skip decision.
+    A recording projection without eligible keys also compiles the renderer's members and all
+    incoming occurrences into a shared holder program. Manifests with `values:` entries are not
+    cached. Object programs retain separate node views; follow instructions compose their relative
+    lenses beneath repeated receivers without copying descendant sets. Structural replay declines
+    are cache misses, never holder labels or a separate stage-skip decision.
     """
     reads = list[tuple[tuple[str, ...], str]]()
     queue = collections.deque([(root, tuple[str, ...]())])
@@ -2610,7 +2630,7 @@ def _project(
         tag_counts = collections.Counter(tag for tag, _ in observations)
         tied_tags = {tag for tag, count in tag_counts.items() if count > 1}
         eligible[key] = tied_tags
-    relation_digest = _relation_digest(nodes, holders, families) if any(eligible.values()) else None
+    relation_digest = _relation_digest(nodes, holders, families) if eligible else None
     for key, tied_tags in eligible.items():
         records = list[str]()
         for tag, values in holders[key].values():
@@ -2618,16 +2638,15 @@ def _project(
             record: list[object] = [
                 tag,
                 sorted(observed_values, key=lambda value: json.dumps(value)),
+                relation_digest,
             ]
-            if tag in tied_tags:
-                record.append(relation_digest)
             records.append(json.dumps(record, separators=(",", ":")))
         if tied_tags:
             manifest[key] = representatives[key]
         manifest[f"values:{key}"] = xxhash.xxh64(
             json.dumps(sorted(records), separators=(",", ":")).encode()
         ).hexdigest()
-    if recording:
+    if recording and not eligible:
         program = _compile_holder_program(nodes, edges, holder_observations, labels)
         reads.append((("holder-program",), json.dumps(program, separators=(",", ":"))))
     return reads
@@ -2880,7 +2899,12 @@ def _cached_stage_manifest(stage_name: str, func: Callable[..., Any]) -> dict[st
             refused = errors is not None and len(errors) > errors_before
             state_dir = (
                 None
-                if _unsafe_capture_warning.get() or refused or _active_evidence_invalid()
+                if (
+                    _unsafe_capture_warning.get()
+                    or refused
+                    or _active_evidence_invalid()
+                    or _has_values_entries(manifest)
+                )
                 else _producing_state_dir()
             )
             if state_dir is not None:
@@ -3108,19 +3132,21 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
         key = _callable_ref(value, binding_ref)
         module_name = getattr(value, "__module__", None)
     entries = _entries()
-    if isinstance(module_name, str):
-        _mark_module_covered(module_name, entries)
+    covered = _mark_module_covered(module_name, entries) if isinstance(module_name, str) else ()
     child = _add_child(value, kind, key)
     entry = f"{prefix}:{child.key}"
     digest = hash_function_ast(value)
     entries[entry] = digest
-    _record_code_contribution(entry, value, digest)
+    child.own_entries[entry] = digest
+    child.own_entries.update((name, "") for name in covered)
+    _record_code_contribution(entry, value, digest, own=child.own_contributions)
 
 
-def _record_code_contribution(key: str, obj: Any, digest: str) -> None:
+def _record_code_contribution(key: str, obj: Any, digest: str, *, own: CodeContributions) -> None:
     witness = _note_source(obj).witness
     owner = None if witness is None or witness.loaded.digest is None else witness.loaded.module
     _current_node().contributions.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
+    own.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
 
 
 def _add_loader_class(loader_type: type, key: str) -> None:
@@ -3350,7 +3376,8 @@ def _class_edge(target: type, step: str, *, in_value: bool = False) -> None:
     code it runs is recorded by name (`_reached_library_module`); a user class is walked under
     `step` (`_add_callable`, keyed inside a value when `in_value`)."""
     if not is_user_code(target):
-        _mark_by_name(_reached_library_module(target), _entries())
+        if (entry := _mark_by_name(_reached_library_module(target), _entries())) is not None:
+            _current_node().read_edges.append(((step,), entry))
         return
     with _walking(step):
         _add_callable(target, in_value=in_value)
@@ -3685,17 +3712,21 @@ def _module_spec_without_import(name: str) -> importlib.machinery.ModuleSpec | N
     return spec
 
 
-def _mark_module_covered(module_name: str, manifest: dict[str, str]) -> None:
+def _mark_module_covered(module_name: str, manifest: dict[str, str]) -> list[str]:
     """Record that this manifest covers user module `module_name` and its user packages.
 
     The worker compares the user modules a stage imports with these entries.
     """
+    covered = list[str]()
     parts = module_name.split(".")
     for index in range(1, len(parts) + 1):
         name = ".".join(parts[:index])
         module = sys.modules.get(name)
         if isinstance(module, types.ModuleType) and is_user_code(module):
-            manifest.setdefault(f"module:{name}", "")
+            entry = f"module:{name}"
+            manifest.setdefault(entry, "")
+            covered.append(entry)
+    return covered
 
 
 def _loader_entry(key: str, outputs: Collection[str]) -> str | None:
@@ -3762,7 +3793,7 @@ def _add_submodule_read(entries: dict[str, str], name: str) -> None:
     entries.setdefault(f"submodule:{name}", "")
 
 
-def _mark_by_name(module_name: object, manifest: dict[str, str]) -> None:
+def _mark_by_name(module_name: object, manifest: dict[str, str]) -> str | None:
     """Record that a stage's worker imports module `module_name` by name to run code the walk
     does not hash: a library module read as a global or imported in a function body, the module
     that defines a callable recorded by name (`ext:`), or a library module the stage reaches by a
@@ -3771,7 +3802,10 @@ def _mark_by_name(module_name: object, manifest: dict[str, str]) -> None:
     and the manifest cache re-checks where each resolves (`_try_manifest_cache_hit`). A lock does
     not record these entries (`as_locked`)."""
     if isinstance(module_name, str) and module_name:
-        manifest.setdefault(f"byname:{module_name}", "")
+        entry = f"byname:{module_name}"
+        manifest.setdefault(entry, "")
+        return entry
+    return None
 
 
 def _reached_library_module(value: object) -> str | None:
@@ -4029,10 +4063,12 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
                 error = _unloaded_body_import_error(func, body_import.module)
                 _record_refusal(display.text_of(error), downgradable=False)
                 continue
-            _mark_by_name(body_import.module, entries)
+            if (entry := _mark_by_name(body_import.module, entries)) is not None:
+                _current_node().read_edges.append(((f"bi:{body_import.module}",), entry))
             continue
-        _mark_module_covered(body_import.module, entries)
+        covered = _mark_module_covered(body_import.module, entries)
         imported = f"bi:{body_import.module}"
+        _current_node().read_edges.extend(((imported,), entry) for entry in covered)
         _record_read(func, imported)
         attribute = body_import.attribute
         if attribute is not None and not _names_submodule(module, attribute):
@@ -4056,7 +4092,8 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
                 error = _unloaded_body_import_error(func, body_import.target)
                 _record_refusal(display.text_of(error), downgradable=False)
                 continue
-            _mark_by_name(body_import.target, entries)
+            if (entry := _mark_by_name(body_import.target, entries)) is not None:
+                _current_node().read_edges.append(((f"bi:{body_import.target}",), entry))
             continue
         step = f"bi:{body_import.target}"
         if step != imported:
@@ -4311,7 +4348,8 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                 )
 
     entries = _entries()
-    for klass in mro:
+    node = _current_node()
+    for index, klass in enumerate(mro):
         # A class whose plain metadata (a `str` label naming a loaded plain module whose
         # `__file__` is a `str` or absent) already makes `_reached_library_module` drop its entry
         # (the standard library, pivot's own packages) gets no entry whatever classifying it
@@ -4325,8 +4363,11 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             and _reached_library_module(klass) is None
         ):
             continue
-        if not is_user_code(klass):
-            _mark_by_name(_reached_library_module(klass), entries)
+        if (
+            not is_user_code(klass)
+            and (entry := _mark_by_name(_reached_library_module(klass), entries)) is not None
+        ):
+            node.read_edges.append(((f"mro:{index}",), entry))
 
     # Use each method definition rather than a temporary bound method so the
     # weak AST hash cache retains the entry across loader fingerprint calls.
@@ -4334,18 +4375,14 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     if _on_mro(loader_type, loaders.Writer):
         entries[f"loader:{key}:save"] = hash_function_ast(_method_function(methods.save))
 
-    # Fingerprint load() if this is a Reader
     if _on_mro(loader_type, loaders.Reader):
         entries[f"loader:{key}:load"] = hash_function_ast(_method_function(methods.load))
 
-        # Only fingerprint empty() if it's overridden in a Loader subclass
         if _on_mro(loader_type, loaders.Loader):
             for cls in _class_mro(loader_type):
                 if cls is loaders.Loader:
-                    # Reached Loader base class without finding override
                     break
                 if "empty" in _class_namespace(cls):
-                    # Found override in a subclass
                     entries[f"loader:{key}:empty"] = hash_function_ast(
                         _method_function(methods.empty)
                     )
@@ -4353,9 +4390,10 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
     for method_name in _LOADER_METHODS:
         entry = f"loader:{key}:{method_name}"
         if entry in entries:
+            node.own_entries[entry] = entries[entry]
             method = _method_function(getattr(methods, method_name))
             if is_user_code(method):
-                _record_code_contribution(entry, method, entries[entry])
+                _record_code_contribution(entry, method, entries[entry], own=node.own_contributions)
 
 
 def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
@@ -5318,8 +5356,8 @@ def _process_captured_value(
                 _process_class_reads(chain, value, func, stage_name)
         case _ValueKind.MODULE:
             if not is_user_code(value):
-                # Its code is library code, not hashed; a worker imports it by name.
-                _mark_by_name(value.__name__, entries)
+                if (entry := _mark_by_name(value.__name__, entries)) is not None:
+                    _current_node().read_edges.append((_walk_path.get(), entry))
                 if chain is not None:
                     _process_user_submodules(chain, value, func, stage_name)
             elif chain is not None:
@@ -5333,12 +5371,13 @@ def _process_captured_value(
         case _ValueKind.CLASS_ABOVE_MARK:
             _refuse_class_above_mark(value)
         case _ValueKind.EXTERNAL:
-            # A library function or class is named by where it is defined; its code is not
-            # hashed, but rebinding the name to another one must change the manifest.
+            # Rebinding a library callable must change its value even though its code is not hashed.
             _put_value(f"ext:{binding_ref}", _library_name(value))
             module_name = getattr(value, "__module__", None)
             accepted = module_name if isinstance(module_name, str) else None
-            _mark_by_name(_library_callable_module(value, accepted), entries)
+            module = _library_callable_module(value, accepted)
+            if (entry := _mark_by_name(module, entries)) is not None:
+                _current_node().read_edges.append((_walk_path.get(), entry))
         case _ValueKind.LOGGER:
             return
         case _ValueKind.HOOKED:
@@ -5910,10 +5949,8 @@ def _resolved_type_hints(func: Callable[..., Any]) -> dict[str, Any]:
 class _HintParts(typing.NamedTuple):
     """What a function's type hints name (`_hint_parts`)."""
 
-    # Each user class in them, the origin of a generic (`MyContainer[int]`) included.
     classes: list[type]
-    # The module of each library class in them that the walk records by name.
-    modules: list[str]
+    module_paths: list[tuple[tuple[str, ...], str]]
 
 
 def _hint_parts(func: Callable[..., Any]) -> _HintParts:
@@ -5922,40 +5959,35 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
     function's hints are collected once."""
 
     def collect() -> _HintParts:
-        parts = _HintParts(classes=[], modules=[])
-        for hint in _resolved_type_hints(func).values():
-            _collect_hint_classes(hint, parts)
+        parts = _HintParts(classes=list[type](), module_paths=list[tuple[tuple[str, ...], str]]())
+        for parameter, hint in _resolved_type_hints(func).items():
+            _collect_hint_classes(hint, parts, (f"hm:{parameter}",))
         return parts
 
     return _memoized("hints", func, collect)
 
 
-def _collect_hint_classes(hint: Any, parts: _HintParts) -> None:
-    """Add the user classes in one type hint to `parts.classes`, and the module of each library
-    class in it to `parts.modules` unless the walk does not record it (`_reached_library_module`),
-    recursing into generics. A class is decided on its real type first, so no metaclass attribute
-    hook runs (`typing.get_origin` would read its `__class__`)."""
+def _collect_hint_classes(hint: Any, parts: _HintParts, route: tuple[str, ...]) -> None:
+    """Keep library-class routes because exchanging two hint positions must change the relation."""
     if hint is type(None):
         return
     if issubclass(type(hint), type):
-        _collect_hint_class(hint, parts)
+        _collect_hint_class(hint, parts, route)
         return
     origin = typing.get_origin(hint)
     if origin is not None:
-        # A generic's origin is a class of the hint too (MyGeneric[int] -> MyGeneric)
         if issubclass(type(origin), type):
-            _collect_hint_class(origin, parts)
-        for arg in typing.get_args(hint):
-            _collect_hint_classes(arg, parts)
+            _collect_hint_class(origin, parts, (*route, "o"))
+        for index, arg in enumerate(typing.get_args(hint)):
+            _collect_hint_classes(arg, parts, (*route, f"a:{index}"))
 
 
-def _collect_hint_class(cls: type[Any], parts: _HintParts) -> None:
-    """Add class `cls` of a type hint to `parts.classes` when it is user code, else its module to
-    `parts.modules` when the walk records it (`_collect_hint_classes`)."""
+def _collect_hint_class(cls: type[Any], parts: _HintParts, route: tuple[str, ...]) -> None:
+    """Keep user classes for code traversal and library modules at their hint positions."""
     if is_user_code(cls):
         parts.classes.append(cls)
     elif (name := _reached_library_module(cls)) is not None:
-        parts.modules.append(name)
+        parts.module_paths.append((route, name))
 
 
 def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
@@ -5968,8 +6000,9 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
         with _walking(f"hc:{index}"):
             _add_callable(hint_class)
     entries = _entries()
-    for module_name in parts.modules:
-        _mark_by_name(module_name, entries)
+    for route, module_name in parts.module_paths:
+        if (entry := _mark_by_name(module_name, entries)) is not None:
+            _current_node().read_edges.append((route, entry))
 
 
 def _strip_schema_metadata(schema: dict[str, Any]) -> dict[str, Any]:
@@ -6553,7 +6586,11 @@ class _FormBuilder:
         return self.opaque(value)
 
     def pattern(self, value: re.Pattern[Any]) -> Any:
-        return ["re.Pattern", self.build(value.pattern), value.flags]
+        self.path.append("re")
+        try:
+            return ["re.Pattern", self.build(value.pattern), value.flags]
+        finally:
+            self.path.pop()
 
     def class_label(self, cls: type[Any]) -> Any:
         """A class: a user class by its key (`label`), reported for its class node, or, when its
@@ -6580,7 +6617,11 @@ class _FormBuilder:
     def tuplegetter(self, value: Any) -> Any:
         """A namedtuple's field accessor, by its index and doc, its C `__reduce__` arguments."""
         index, doc = value.__reduce__()[1]
-        return ["tuplegetter", index, self.build(doc)]
+        self.path.append("tg")
+        try:
+            return ["tuplegetter", index, self.build(doc)]
+        finally:
+            self.path.pop()
 
     def type_name(self, value: Any) -> Any:
         """A `TypeVar`, `ParamSpec`, `TypeVarTuple` or `type` statement alias, by its kind and its
@@ -7831,14 +7872,16 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     node = _current_node()
     prefix = _walk_path.get()
     targets = dict[tuple[_ReportKind, object], _Node]()
+    entry_targets = dict[tuple[_ReportKind, object], list[str]]()
     first = dict[tuple[_ReportKind, object], _Report]()
     for report in form.reports:
         path, kind, obj = report
-        key = (kind, obj if type(obj) is str else id(obj))
+        key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
         found = first.get(key)
         if found is None or path < found[0]:
             first[key] = report
     for path, kind, obj in sorted(first.values(), key=lambda report: report[0]):
+        key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
         start = len(node.children)
         with _walking(*path):
             match kind:
@@ -7853,9 +7896,10 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                 case _ReportKind.LOADER:
                     _add_loader_class(obj, _class_key(obj, in_value=True))
                 case _ReportKind.MODULE:
-                    _mark_module_covered(obj, _entries())
+                    entry_targets[key] = _mark_module_covered(obj, _entries())
                 case _ReportKind.EXTERNAL:
-                    _mark_by_name(obj, _entries())
+                    if (entry := _mark_by_name(obj, _entries())) is not None:
+                        entry_targets[key] = [entry]
                 case _ReportKind.OPAQUE:
                     _record_refusal(opaque(path, obj), downgradable=True)
                 case _ReportKind.MARK:
@@ -7872,14 +7916,18 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
             steps, child = node.children[index]
             if child.obj is obj and steps == (*prefix, *path):
                 node.form_children.add(index)
-                targets[(kind, obj if type(obj) is str else id(obj))] = child
-    positions = [len(node.reaches)] if form.occurrences else None
+                targets[key] = child
+    positions = [len(node.relation_reaches)] if form.occurrences else None
     for path, kind, obj in form.reports:
-        child = targets.get((kind, obj if type(obj) is str else id(obj)))
+        key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
+        steps = (*prefix, *path)
+        child = targets.get(key)
         if child is not None:
-            node.reaches.append(((*prefix, *path), child))
+            node.reaches.append((steps, child))
+            node.relation_reaches.append((steps, child))
+        node.relation_reaches.extend((steps, entry) for entry in entry_targets.get(key, ()))
         if positions is not None:
-            positions.append(len(node.reaches))
+            positions.append(len(node.relation_reaches))
     if positions is not None:
         occurrence_offset = len(node.occurrences)
         for occurrence in form.occurrences:
@@ -8313,7 +8361,8 @@ def _process_module_dependency(
     holds an address; the module is recorded by name (`_process_captured_value`), and only a
     submodule of it through which user code is reached is followed (`_process_user_submodules`).
     """
-    _mark_module_covered(module.__name__, _entries())
+    covered = _mark_module_covered(module.__name__, _entries())
+    _current_node().read_edges.extend((_walk_path.get(), entry) for entry in covered)
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     for attribute in _attributes_read(func, chain):
         step = f"a:{attribute}"
@@ -8355,6 +8404,7 @@ def _process_user_submodules(
         _record_read(package, step)
         binding_ref = f"{package.__name__}.{attribute}"
         _add_submodule_read(entries, binding_ref)
+        _current_node().read_edges.append(((*_walk_path.get(), step), f"submodule:{binding_ref}"))
         with _walking(step):
             _process_captured_value(
                 binding_ref,

@@ -116,35 +116,42 @@ loader-member tag also includes `mro:<i>`, the defining class's index on the que
 class's method resolution order (MRO), to distinguish same-named bases. Sorting the records
 before hashing makes the digest independent of object addresses and process identity.
 
-Equal-form set members and equal-form mapping keys can share one reach tag. Sorting each key's
-observations, or joining only observations on one holder, loses relations between separate
-holders. Each tied record therefore includes one relation digest for the projection. Distinct-tag
-records keep their existing encoding.
+Equal-form set members, equal-form mapping keys, and repeated objects across ordered or anchored
+paths can lose cross-holder relationships if only per-key holder tags are hashed. Every projection
+with at least one eligible `values:` key therefore computes one relation digest and includes it in
+every eligible key's records (both distinct-tag and tied-tag records). Projections with no eligible
+key compute no relation digest and keep their manifests byte for byte.
 
-The relation graph retains walk-node views, binding holders and ambiguous member or mapping-entry
-occurrences. An occurrence groups all reports from one member or entry, including nested groups;
-an entry also keeps its key and value form texts, so scalar values need no report of their own.
-Memoized subtrees re-emit those boundaries with their reports. Edges retain selector labels,
-holder lenses and reach multiplicities, without addresses or native iteration positions.
+The relation graph retains every vertex reachable from the projection root: walk-node views,
+binding holders, ambiguous member or mapping-entry occurrences, and read-caused leaf vertices
+(`byname:`, `module:`, `submodule:`). Every write caused by a read attaches to the step that read
+it: each callable's code digest, contribution and coverage sit on the callee vertex, and each
+library-module, module-coverage or submodule write is a leaf vertex reached by its step label
+(`dist:` remains post-projection metadata outside the graph). An occurrence groups all reports from
+one member or entry, including nested groups; an entry also keeps its key and value form texts, so
+scalar values need no report of their own. Memoized subtrees re-emit those boundaries with their
+reports. Edges retain selector labels, holder lenses and reach multiplicities, without addresses or
+native iteration positions.
 
-Only projections with an eligible tied key compute the digest. The graph is pruned to root-reachable
-vertices with an observation-bearing holder beneath them. Counting colour refinement starts from
-the recorded code, observations and occurrence labels, then hashes each colour with its sorted
-labelled child-colour multiset until the number of classes stops growing. The sorted stable
-quotient and root colour are hashed once, and that digest is reused for every tied record.
+Counting colour refinement starts from each vertex's local label (own node code/contributions,
+holder observations, occurrence labels, or leaf entry labels), then hashes each colour with its
+sorted labelled child-colour multiset until the number of classes stops growing. The sorted stable
+quotient and root colour are hashed once, and that digest is reused for every rendered record.
 Shared equal-content descendants and equal-content copies have the same counting unfolding.
-No additional user value is read, and ambiguous replay selectors still decline the cached row.
+No additional user value is read.
 
 Only an eligible key with tied tags chooses its ordinary value deterministically: the least
 final `node.entries[key]` value among contributing nodes, never an overwritten historical write.
 Distinct tags, one holder, a singleton observation union and all-absent observations keep
 first-reached ordinary selection. This exception cannot add a rerun to stages without `values:`.
 
-Manifest-cache replay preserves that holder partition as well as each read's value token. The
-recording projection compiles a validation-only graph from the renderer's own binding members
-and incoming occurrences. Each exact object has one shared program with separate blocks for its
-root-reachable node views: a loader class can have both `CLASS` and `LOADER_CLASS` blocks.
-Ordinary nodes, entries and render tags stay unchanged.
+The manifest cache neither stores nor replays a row whose manifest contains a `values:` entry;
+such stages always take a fresh walk. Rows without `values:` keep manifest-cache replay and
+holder-program validation, which detects a live change that would create `values:`. The recording
+projection compiles that validation-only graph from the renderer's own binding members and incoming
+occurrences. Each exact object has one shared program with separate blocks for its root-reachable
+node views: a loader class can have both `CLASS` and `LOADER_CLASS` blocks. Ordinary nodes, entries
+and render tags stay unchanged.
 
 The graph has two instructions:
 
@@ -179,7 +186,7 @@ live holders. Independently, each retained cold object program must have exactly
 receiver, and each receiver exactly one program. These structural assignments happen before
 following references, so cycles terminate and each view block executes once. A split or merge
 returns a normal manifest-cache miss even if the terminal holders still happen to be equal.
-The fresh manifest still decides whether a stage runs, and its rebuilt row can hit next time.
+The fresh manifest still decides whether a stage runs; its rebuilt row can hit if it has no `values:`.
 Program addresses are not holder labels and never add manifest contributions.
 
 Path-resolution tries belong to exact receivers and share selector results without copying
@@ -194,10 +201,10 @@ likewise change which raw globals namespace they share, and distinct loader clas
 or split equal same-definition MRO bases. An equal-content function alias can split or merge
 default holders, including the stage root, changing only `values:`.
 
-A repeated partial argument that splits into a third equal-content default holder must miss.
-So must an alias to a no-default function that splits into another equal-content function whose
-globals form a separate holder. Follow instructions compose the same relative owner lenses
-below every occurrence; they do not stop at an intermediate that owns no value itself.
+A repeated partial argument that splits into a third equal-content default holder must match a
+fresh walk. No-values cached states must also detect a split into a separate holder that creates
+`values:`. Follow instructions compose the same relative owner lenses below every occurrence;
+they do not stop at an intermediate that owns no value itself.
 `_value_token` and `function_identity` describe content, not runtime alias identity. A difference
 confined to `values:` is a holder-replay defect; ordinary-entry or code-hash differences concern
 code-node replay, which this trace does not replace.
