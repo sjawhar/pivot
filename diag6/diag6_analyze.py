@@ -114,9 +114,9 @@ PREDICTIONS: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
 }
-# plan.md part 3, added in version 7 before any result: the chance that a scenario gives at least
-# one claim-valid bucket under the residual protection.
-ANY_CLAIM_ROBUST = {"diamond-100": 0.15, "fan-100": 0.10}
+# plan.md part 3, added in version 7 before any result: the chance that a scenario gives a
+# claim-valid decisive bucket ("accounts" or "falsified") under the residual protection.
+DECISIVE_CLAIM_ROBUST = {"diamond-100": 0.15, "fan-100": 0.10}
 FAN_FIELDS = (
     "t_submit_ms", "admission_ms", "prep_wall_ms", "decision_wall_ms", "lock_wait_ms", "own_work_ms",
     "path_ms", "path_less_pool_start_ms", "pool_start_wall_ms", "execution_ms", "tail_ms", "completion_tail_ms",
@@ -1187,8 +1187,8 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
                 "robust": robust,
                 "claim_valid": robust and not global_failures and not scenario_failures[project],
             }
-        entry["robust"] = entry["scan"]["robust"] and entry["pd"]["robust"]
-        entry["claim_valid"] = entry["scan"]["claim_valid"] and entry["pd"]["claim_valid"]
+        entry["both_buckets_robust"] = entry["scan"]["robust"] and entry["pd"]["robust"]
+        entry["both_buckets_claim_valid"] = entry["scan"]["claim_valid"] and entry["pd"]["claim_valid"]
         robustness[project] = entry
     result["robustness"] = robustness
 
@@ -1227,14 +1227,25 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
             }
             for reps, keep in (("all", lambda rep: True), ("without the first pair", lambda rep: rep not in (0, 1)))
         }
+        # Rule 3 holds in every branch: a coarse branch, raw or widened, in which both buckets
+        # account gives no single target, so it blocks the target here too.
+        both_account = sum(
+            1
+            for b in branches if b["project"] == project and b["level"] == "coarse"
+            for p in (b["rule_parts"], b["rule_widened_parts"])
+            if p is not None and p["limit"] and p["scan"] == p["pd"] == "accounts"
+        )
         target = "remaining attribution limit"
         parts = row["rule_parts"]
-        if parts["limit"] is False:
+        if parts["limit"] is False and both_account == 0:
             if parts["scan"] == "accounts" and robustness[project]["scan"]["claim_valid"]:
                 target = "readiness scanning"
             elif parts["pd"] == "accounts" and robustness[project]["pd"]["claim_valid"]:
                 target = "preparation and decision"
-        repair_targets[project] = {"target": target, "part_differences_context": parts_by_branch}
+        repair_targets[project] = {
+            "target": target, "both_account_coarse_rules": both_account,
+            "part_differences_context": parts_by_branch,
+        }
     result["repair_target"] = repair_targets
 
     strata = {}
@@ -1340,10 +1351,14 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     result["fan_edit_timeline"] = fan
     scores = score_predictions(primary, all_passes, fan)
     for project, score in scores.items():
-        p = ANY_CLAIM_ROBUST[project]
-        robust_any = robustness[project]["scan"]["claim_valid"] or robustness[project]["pd"]["claim_valid"]
-        score["probabilities"]["any claim robust"] = {
-            "p": p, "happened": robust_any, "brier": (p - (1.0 if robust_any else 0.0)) ** 2,
+        p = DECISIVE_CLAIM_ROBUST[project]
+        # The forecast is about decisive claims: a robust window limit or "inconclusive" is not one.
+        decisive = any(
+            robustness[project][bucket]["claim_valid"] and robustness[project][bucket]["claim"] in ("accounts", "falsified")
+            for bucket in ("scan", "pd")
+        )
+        score["probabilities"]["a decisive claim robust"] = {
+            "p": p, "happened": decisive, "brier": (p - (1.0 if decisive else 0.0)) ** 2,
         }
     for project, score in scores.items():
         if global_failures or scenario_failures[project]:
@@ -1402,8 +1417,10 @@ def analyse_main(out: pathlib.Path, result_path: pathlib.Path, hook_path: pathli
     for project, row in primary.items():
         lines.append(
             f"PRIMARY {project}: {row['rule']}; rule_widened {row['rule_widened']}; "
-            f"scan robust {robustness[project]['scan']['robust']} (claim_valid {robustness[project]['scan']['claim_valid']}); "
-            f"preparation and decision robust {robustness[project]['pd']['robust']} (claim_valid {robustness[project]['pd']['claim_valid']})"
+            f"scan claim {robustness[project]['scan']['claim']} robust {robustness[project]['scan']['robust']} "
+            f"(claim_valid {robustness[project]['scan']['claim_valid']}); "
+            f"preparation and decision claim {robustness[project]['pd']['claim']} robust {robustness[project]['pd']['robust']} "
+            f"(claim_valid {robustness[project]['pd']['claim_valid']})"
         )
         lines.append(f"  scan share {row['scan_share']}")
         lines.append(f"  prep+decision share {row['prep_decision_share']}")
