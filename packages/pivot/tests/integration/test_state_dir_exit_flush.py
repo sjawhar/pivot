@@ -915,6 +915,7 @@ def test_refused_config_reload_preserves_completed_manifest_candidates(
     evidence = _helper_run_manifest_reload(tmp_path, home, root, ["config-refused", storage, ""])
 
     assert len(evidence["reloads"]) == 1, evidence["reloads"]
+    assert evidence["reloads"][0]["stages"] == ["test/process"], evidence["reloads"]
     error = evidence["reloads"][0]["error"]
     assert error is not None, evidence["reloads"]
     assert str(root / ".pivot" / "config.yaml") in error, error
