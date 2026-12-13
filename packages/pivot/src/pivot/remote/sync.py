@@ -238,9 +238,10 @@ def _mapped_source_listing(
 def _relative_target(target: str, proj_root: pathlib.Path) -> tuple[str, str]:
     """The data target in its original spelling and relative to ``proj_root``."""
     target_path = project.normalize_path(target, base=proj_root)
-    if track.data_path_for(target_path) != target_path:
+    data_path = track.data_path_for(target_path)
+    if data_path is not None and data_path != target_path:
         original = pathlib.Path(target)
-        target = str(original.parent / original.name.removesuffix(".pvt"))
+        target = str(original.with_name(data_path.name))
     return target, project.to_relative_path(
         project.normalize_path(target, base=proj_root), proj_root
     )

@@ -116,8 +116,12 @@ def _dedupe_targets(targets: tuple[str, ...], failed: Collection[pathlib.Path] =
         target_path = pathlib.Path(target)
         if target_path.name.endswith(".pvt"):
             normalized = project.normalize_path(target_path)
-            if normalized not in failed and track.data_path_for(normalized) != normalized:
-                target = str(target_path.parent / target_path.name.removesuffix(".pvt"))
+            if (
+                normalized not in failed
+                and (data_path := track.data_path_for(normalized)) is not None
+                and data_path != normalized
+            ):
+                target = str(target_path.with_name(data_path.name))
 
         resolved = cli_targets.resolve_cli_target(target, all_stages)
         if resolved is not None:

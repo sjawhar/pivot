@@ -211,11 +211,13 @@ A file or directory may itself end in `.pvt`: `old.pvt.pvt` tracks `old.pvt`. Wh
 even when its own sidecar is corrupt, unreadable, a dangling symlink or another entry kind:
 discovery never parses the payload as metadata. `checkout`, `push`, `fetch` and `pull` accept
 either `old.pvt` or `old.pvt.pvt`; `update` accepts both for an import. Without its own sidecar,
-these commands remove one `.pvt` suffix to find the data path.
+these commands remove one `.pvt` ending to find the data path only when a filename remains.
+A literal `.pvt` target without its own `.pvt.pvt` is refused.
+It never selects its containing directory, including at the project root.
 If appending another `.pvt` would exceed a filesystem name or path limit, a valid
 tracking sidecar still resolves to the file it tracks.
-Discovery also reads a file named exactly `.pvt` as metadata when no `.pvt.pvt` entry exists;
-collection keeps the objects that a valid record names.
+Discovery also reads a file named exactly `.pvt` as metadata when no `.pvt.pvt` entry exists.
+It uses the record's `path:` field, and collection keeps the objects that a valid record names.
 A `.pvt` member listed by a tracked directory or stage output is also data, not a tracking
 sidecar. Ownership checks still refuse to overwrite a user's sidecar.
 A valid `.pvt` is skipped, with

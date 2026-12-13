@@ -323,8 +323,11 @@ def get_data_path(pvt_path: pathlib.Path) -> pathlib.Path:
     return pvt_path.with_suffix("")
 
 
-def data_path_for(path: pathlib.Path) -> pathlib.Path:
-    """Resolve a data-or-sidecar path; an entry at its own sidecar makes it data."""
+def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
+    """Resolve data or sidecar; None when a sidecar has no data filename.
+
+    An entry at the path's own sidecar makes it data, regardless of the entry's kind.
+    """
     if not path.name.endswith(".pvt"):
         return path
     try:
@@ -333,7 +336,8 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path:
         # Another suffix can exceed a filesystem limit on an otherwise valid sidecar.
         if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
             raise
-        return path.parent / path.name.removesuffix(".pvt")
+        data_name = path.name.removesuffix(".pvt")
+        return path.with_name(data_name) if data_name else None
     return path
 
 
@@ -411,8 +415,8 @@ def restore_target(
       directory holding the .pvt, which a restore would replace with the file;
     - the file's directory really lies outside the project, through a symlink or because it
       cannot be resolved: skipped, because a .pvt restores its file only inside the project;
-    - any other value: the file it names, with a warning that it is not the .pvt's own name, as
-      the commands that take a target use the name instead.
+    - any other value: the file it names, with a warning that the sidecar's name does not
+      identify that file. A name of exactly ``.pvt`` gives targeted commands no data filename.
 
     An absolute or ``..`` value never reaches here: ``read_pvt_file`` refuses that .pvt.
     """
@@ -437,6 +441,16 @@ def restore_target(
             + f"'{outside / data_path.name}', outside the project root '{resolved_root}'. "
             + "A .pvt restores its file only inside the project; move it beside its data and "
             + "set path: to the data's name.",
+        )
+    if not own_name:
+        return RestoreTarget(
+            data_path,
+            f"{display}: its path {data_path_value!r} is restored by 'pivot checkout' with no "
+            + "target, 'pivot pull' and 'pivot repro --checkout-missing'. "
+            + f"The name {display!r} has no data filename before '.pvt', so 'pivot checkout', "
+            + "'pivot push', 'pivot fetch', 'pivot pull' and 'pivot update' refuse it as a target. "
+            + "Move the .pvt beside its data and give it the data's name plus '.pvt'. "
+            + "Set path: to the data's name.",
         )
     mismatch = (
         f"{display}: its path {data_path_value!r} is not the .pvt's own name {own_name!r}. "

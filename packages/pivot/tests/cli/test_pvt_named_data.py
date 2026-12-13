@@ -13,7 +13,7 @@ import yaml
 
 from pivot import cli, discovery
 from pivot.remote import keys, sync
-from pivot.storage import cache, state, track
+from pivot.storage import cache, ownership, state, track
 from tests.cli import gc_project
 
 if TYPE_CHECKING:
@@ -35,10 +35,30 @@ def alive() -> str:
 with Pipeline("demo") as pipeline:
     alive()
 """
+_DIRECTORY_PIPELINE = """\
+import pathlib
+import tempfile
+
+from pivot import Pipeline, stage
+
+
+@stage
+def bundle() -> pathlib.Path:
+    output = pathlib.Path(tempfile.mkdtemp())
+    (output / ".pvt").write_text("directory member")
+    (output / "other.txt").write_text("recorded sibling")
+    return output
+
+
+with Pipeline("demo") as pipeline:
+    bundle()
+"""
 
 
 class _S3Client(Protocol):
     def list_objects_v2(self, **kwargs: object) -> dict[str, Any]: ...
+
+    def put_object(self, **kwargs: object) -> dict[str, Any]: ...
 
 
 def _helper_ok(runner: click.testing.CliRunner, *args: str) -> click.testing.Result:
@@ -79,6 +99,54 @@ def _helper_committed_stage(runner: click.testing.CliRunner, root: pathlib.Path)
     output.write_text("stage output")
     _helper_ok(runner, "commit", "demo/alive")
     return output
+
+
+def _helper_tracked_directory_member(
+    runner: click.testing.CliRunner, root: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    directory = root / "tracked"
+    directory.mkdir()
+    member = directory / ".pvt"
+    member.write_text("directory member")
+    sibling = directory / "other.txt"
+    sibling.write_text("recorded sibling")
+    _helper_ok(runner, "track", "tracked")
+    return member, sibling
+
+
+def _helper_stage_directory_member(
+    runner: click.testing.CliRunner, root: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    (root / "pipeline.py").write_text(_DIRECTORY_PIPELINE)
+    directory = root / "data" / "demo" / "bundle.dat"
+    directory.mkdir(parents=True)
+    member = directory / ".pvt"
+    member.write_text("directory member")
+    sibling = directory / "other.txt"
+    sibling.write_text("recorded sibling")
+    ownership.record_members(
+        root,
+        root / ".pivot",
+        "demo/bundle",
+        {member: cache.hash_file(member)[0]},
+    )
+    _helper_ok(runner, "commit", "demo/bundle")
+    return member, sibling
+
+
+def _helper_root_pvt_target(
+    runner: click.testing.CliRunner, root: pathlib.Path
+) -> tuple[pathlib.Path, pathlib.Path]:
+    data, sidecar, _ = _helper_exact_pvt_record(runner, root)
+    return sidecar, data
+
+
+def _helper_workspace_bytes(root: pathlib.Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and path.relative_to(root).parts[0] not in {".pivot", ".git"}
+    }
 
 
 def _helper_name_boundary_file(
@@ -574,6 +642,80 @@ def test_missing_pvt_target_keeps_unknown_target_failure(
     assert not (pipeline_dir / "old").exists()
     assert not (pipeline_dir / "old.pvt").exists()
     assert not (pipeline_dir / "old.pvt.pvt").exists()
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param(_helper_tracked_directory_member, id="tracked-directory"),
+        pytest.param(_helper_stage_directory_member, id="stage-directory"),
+        pytest.param(_helper_root_pvt_target, id="project-root"),
+    ],
+)
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["checkout", "--force"], id="checkout"),
+        pytest.param(["push", "--remote-run-cache"], id="push"),
+    ],
+)
+def test_literal_pvt_target_refuses_without_broadening(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    moto_s3_bucket: str,
+    setup: Callable[[click.testing.CliRunner, pathlib.Path], tuple[pathlib.Path, pathlib.Path]],
+    command: list[str],
+) -> None:
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "cache": {"checkout_mode": ["copy"]},
+                "remotes": {"origin": f"s3://{moto_s3_bucket}/cache"},
+            }
+        )
+    )
+    member, sibling = setup(runner, pipeline_dir)
+    target = member.relative_to(pipeline_dir).as_posix()
+    assert not track.get_pvt_path(member).exists()
+    sibling.unlink()
+    sibling.write_bytes(b"unrelated local edit")
+    before = _helper_workspace_bytes(pipeline_dir)
+    client = cast("_S3Client", boto3.Session(region_name="us-east-1").client("s3"))
+    client.put_object(Bucket=moto_s3_bucket, Key="cache/unrelated", Body=b"remote sentinel")
+    remote_before = client.list_objects_v2(Bucket=moto_s3_bucket, Prefix="cache/")
+    keys_before = {entry["Key"] for entry in remote_before.get("Contents", [])}
+    assert keys_before == {"cache/unrelated"}
+
+    result = runner.invoke(cli.cli, [*command, target])
+
+    assert result.exit_code == 1, result.output
+    assert any(
+        line.startswith("Error: ") and f"'{target}'" in line for line in result.stderr.splitlines()
+    ), result.output
+    assert sibling.read_bytes() == b"unrelated local edit"
+    assert _helper_workspace_bytes(pipeline_dir) == before
+    remote_after = client.list_objects_v2(Bucket=moto_s3_bucket, Prefix="cache/")
+    assert {entry["Key"] for entry in remote_after.get("Contents", [])} == keys_before
+
+
+def test_literal_pvt_member_does_not_select_stage_run_cache_row(
+    runner: click.testing.CliRunner, pipeline_dir: pathlib.Path
+) -> None:
+    (pipeline_dir / ".pivot" / "config.yaml").write_text(
+        yaml.safe_dump({"cache": {"checkout_mode": ["copy"]}})
+    )
+    member, sibling = _helper_stage_directory_member(runner, pipeline_dir)
+    pipeline = discovery.discover_pipeline(pipeline_dir)
+    assert pipeline is not None
+    stages = {stage: pipeline.get_stage(stage) for stage in pipeline.list_stages()}
+    with state.StateDB(pipeline_dir / ".pivot", readonly=True) as db:
+        assert len(db.list_run_cache_rows()) == 1
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    assert sync.target_row_stages([member.relative_to(pipeline_dir).as_posix()], stages) == [None]
+
+    assert sibling.read_text() == "recorded sibling"
+    assert _helper_workspace_bytes(pipeline_dir) == before
 
 
 @pytest.mark.parametrize("target", ["old.pvt", "old.pvt.pvt"], ids=["data", "sidecar"])

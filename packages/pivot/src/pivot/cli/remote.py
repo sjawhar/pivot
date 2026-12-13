@@ -524,7 +524,10 @@ def _normalize_cli_targets(
                 continue
 
         target_path = project.normalize_path(target, base=pathlib.Path.cwd())
-        relative = project.relative_within(track.data_path_for(target_path), project_root)
+        data_path = track.data_path_for(target_path)
+        relative = project.relative_within(
+            data_path if data_path is not None else target_path, project_root
+        )
         if relative is None:
             raise click.ClickException(f"Target '{target}' resolves outside project root")
 
