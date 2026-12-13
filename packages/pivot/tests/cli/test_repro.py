@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import decimal
+import errno
 import functools
 import io
 import json
@@ -3008,6 +3009,65 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
         release.unlink()
 
 
+def test_repro_watch_tui_quit_exits_while_a_reload_import_hangs(tmp_path: pathlib.Path) -> None:
+    project = _helper_one_stage_project(tmp_path)
+    pipeline_py = project / "pipeline.py"
+    source = pipeline_py.read_text()
+    importing = tmp_path / "importing"
+    release = tmp_path / "release"
+    os.mkfifo(release)
+    logs = [tmp_path / "watch.stdout", tmp_path / "watch.stderr"]
+    env = helpers.cli_env(tmp_path / "home", TERM="xterm-256color")
+    with logs[0].open("wb") as stdout_file, logs[1].open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            [helpers.PIVOT, "repro", "--watch", "--tui", "--debounce", "50"],
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+        )
+    try:
+        _helper_wait_for(
+            (project / "data" / "test" / "process.txt").exists,
+            "The startup run did not finish",
+            logs,
+        )
+        helpers.publish_file(
+            pipeline_py,
+            source
+            + f"\npathlib.Path({str(importing)!r}).write_text('importing')\n"
+            + f"pathlib.Path({str(release)!r}).read_text()\n",
+            staging=tmp_path,
+        )
+        _helper_wait_for(importing.exists, "The reload did not enter its blocked import", logs)
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                "watch TUI did not exit while the reload import was still blocked:\n"
+                + "\n".join(path.read_text(errors="replace") for path in logs)
+            )
+        output = "\n".join(path.read_text(errors="replace") for path in logs)
+        assert proc.returncode == 0, output
+        assert "Watch mode stopped." in output, output
+        assert (project / "data" / "test" / "process.txt").read_text() == "data"
+    finally:
+        # Even a failing run is reaped before a writer can unblock the import.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        try:
+            writer = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != errno.ENXIO:
+                raise
+        else:
+            os.close(writer)
+        release.unlink()
+
+
 def _watch_missing_input_pipeline(*, missing: bool) -> str:
     late = (
         """\
@@ -3034,10 +3094,22 @@ with Pipeline("reload") as pipeline:
 
 
 def _start_watch_jsonl(
-    project: pathlib.Path, *targets: str, debounce_ms: int = 50
+    project: pathlib.Path,
+    *targets: str,
+    debounce_ms: int = 50,
+    extra_flags: tuple[str, ...] = (),
 ) -> tuple[subprocess.Popen[str], queue.Queue[str]]:
     process = subprocess.Popen(
-        [helpers.PIVOT, "repro", "--watch", "--jsonl", "--debounce", str(debounce_ms), *targets],
+        [
+            helpers.PIVOT,
+            "repro",
+            "--watch",
+            "--jsonl",
+            "--debounce",
+            str(debounce_ms),
+            *extra_flags,
+            *targets,
+        ],
         cwd=project,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -3080,6 +3152,33 @@ def _wait_for_watch_event(
         if predicate(typed_event):
             return typed_event
     pytest.fail(f"timed out waiting for event: {''.join(seen)}")
+
+
+@pytest.mark.parametrize(
+    ("extra_flags", "expected_status"),
+    [
+        pytest.param(("--force",), "ran", id="forced"),
+        pytest.param((), "cached", id="unforced"),
+    ],
+)
+def test_repro_watch_force_reruns_a_cached_stage_at_startup(
+    tmp_path: pathlib.Path, extra_flags: tuple[str, ...], expected_status: str
+) -> None:
+    project = _helper_one_stage_project(tmp_path)
+    cached = helpers.run_pivot(project, tmp_path / "home", "repro")
+    assert cached.returncode == 0, cached.stdout + cached.stderr
+    output = project / "data" / "test" / "process.txt"
+    original_bytes = output.read_bytes()
+    original_mtime = output.stat().st_mtime_ns
+    assert original_bytes == b"data"
+    process, messages = _start_watch_jsonl(project, extra_flags=extra_flags)
+    try:
+        event = _wait_for_watch_event(process, messages, _helper_completed("test/process"))
+        assert event["status"] == expected_status, event
+        _wait_for_watch_event(process, messages, _helper_idle)
+        assert output.read_bytes() == original_bytes, (event, original_mtime)
+    finally:
+        _helper_stop_watch(process)
 
 
 def test_repro_watch_reload_with_missing_input_stays_alive_and_recovers(

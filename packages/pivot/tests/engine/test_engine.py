@@ -23,7 +23,7 @@ import loky.process_executor
 import networkx as nx
 import pytest
 
-from pivot import config, exceptions, fingerprint, loaders, parameters, project, state_dir, types
+from pivot import config, exceptions, loaders, parameters, project, types
 from pivot.compose import Pipeline, stage
 from pivot.engine import engine as engine_mod
 from pivot.engine import graph as engine_graph
@@ -1849,7 +1849,7 @@ async def test_engine_good_reload_keeps_a_stopped_request_with_other_options(
         )
         engine._pipeline_error = "input missing"
 
-        await engine._reload_registry([])
+        await engine._reload_registry()
 
         assert engine.pipeline_error is None, "the good reload should clear the stop"
         assert engine._restart_pending == ([engine_mod._WaitingRequest(stopped)] if queued else [])
@@ -1883,7 +1883,7 @@ async def test_engine_good_reload_in_a_targeted_session_keeps_a_stopped_request(
         )
         engine._pipeline_error = "input missing"
 
-        await engine._reload_registry([])
+        await engine._reload_registry()
 
         assert engine.pipeline_error is None, "the good reload should clear the stop"
         assert engine._restart_pending == [engine_mod._WaitingRequest(stopped)]
@@ -1914,11 +1914,7 @@ async def test_reload_prunes_the_queue_before_its_first_await() -> None:
 
         engine._emit_reload_event = emit_reload  # pyright: ignore[reportAttributeAccessIssue] - test mock
         with pytest.raises(_StopReloadError):
-            await engine._reload_and_rerun(
-                CodeOrConfigChanged(
-                    type="code_or_config_changed", paths=["pipeline.py"], data_paths=[]
-                )
-            )
+            await engine._reload_and_rerun()
 
     assert seen == [[]], "the queue should be pruned before the reload's first await"
 
@@ -1966,12 +1962,12 @@ async def test_engine_aexit_closes_sinks_when_source_raises() -> None:
 # =============================================================================
 
 
-async def _helper_reload_ok(changed_paths: list[str]) -> dict[str, RegistryStageInfo]:
+async def _helper_reload_ok() -> dict[str, RegistryStageInfo]:
     """Stand-in for Engine._reload_registry: a reload that succeeded with no old stages."""
     return {}
 
 
-async def _helper_reload_failed(changed_paths: list[str]) -> str:
+async def _helper_reload_failed() -> str:
     """Stand-in for Engine._reload_registry: a reload that found the pipeline invalid."""
     return "Failed to load pipeline.py"
 
@@ -2885,75 +2881,9 @@ async def test_reload_propagates_unexpected_config_loader_failure(
 
     async with Engine(pipeline=pipeline, parallel=False) as engine:
         with pytest.raises(RuntimeError) as caught:
-            await engine._reload_registry([])
+            await engine._reload_registry()
 
         assert caught.value is _CONFIG_LOADER_FAILURE, f"the reload raised {caught.value!r}"
         assert engine._require_pipeline() is pipeline, "the reload replaced the pipeline"
         assert engine.pipeline_error is None, "the reload was rejected"
     assert config.get_merged_config() is previous_config, "the merged config changed"
-
-
-def _helper_manifest_owner() -> str:
-    """The function a seeded manifest entry is keyed by."""
-    return "owner"
-
-
-# A stored manifest of a helper the reload does not fingerprint again, which reads unused.py
-_UNUSED_MANIFEST = b'{"m":{"self:unused":"hash"},"s":{"unused.py":"0123456789abcdef"}}'
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("candidate", "kept", "other", "rejected"),
-    [
-        pytest.param("core:\n  state_dir: new\n", "new", "old", False, id="moved-state-dir"),
-        pytest.param("core: [\n", "old", "new", True, id="refused"),
-    ],
-)
-async def test_reload_invalidates_manifests_in_the_state_dir_it_keeps(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    candidate: str,
-    kept: str,
-    other: str,
-    rejected: bool,
-) -> None:
-    """A reload of an edit of unused.py drops the stored manifests that read it in the state
-    directory its config decision keeps: the edited config's directory when it is accepted, the
-    last good one when it is refused. The other directory keeps its entry."""
-    pipeline = helpers.discover_project(
-        tmp_path.resolve(),
-        monkeypatch,
-        {
-            ".pivot/config.yaml": "core:\n  state_dir: old\n",
-            "unused.py": "def unused():\n    return 'old helper'\n",
-        },
-        "from pivot import Pipeline, stage\n\n\n"
-        + "@stage\ndef kept() -> str:\n    return 'kept'\n\n\n"
-        + "with Pipeline('p') as pipeline:\n    kept()\n",
-    )
-    root = project.get_project_root()
-    key = fingerprint._make_manifest_cache_key("unused", _helper_manifest_owner)
-    for name in ("old", "new"):
-        (root / name).mkdir()
-        with state_mod.StateDB(root / name) as db:
-            db.put_raw(key, _UNUSED_MANIFEST)
-
-    token = state_dir.begin_invocation(report=True)
-    try:
-        config.get_merged_config()
-        assert state_dir.locate_state_dir(root) == root / "old"
-        (root / ".pivot" / "config.yaml").write_text(candidate)
-        (root / "unused.py").write_text("def unused():\n    return 'changed helper'\n")
-        async with Engine(pipeline=pipeline, parallel=False) as engine:
-            result = await engine._reload_registry([str(root / "unused.py")])
-        fingerprint.flush_and_close()
-
-        assert isinstance(result, str) is rejected, f"the reload returned {result!r}"
-        assert state_dir.locate_state_dir(root) == root / kept
-        with state_mod.StateDB(root / kept, readonly=True) as db:
-            assert db.get_raw(key) is None, f"{kept} kept the stale manifest"
-        with state_mod.StateDB(root / other, readonly=True) as db:
-            assert db.get_raw(key) == _UNUSED_MANIFEST, f"{other} lost its manifest"
-    finally:
-        state_dir.end_invocation(token)

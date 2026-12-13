@@ -4437,7 +4437,7 @@ class Engine:
 
         self._reload_done = anyio.Event()
         try:
-            reran = await self._reload_and_rerun(event)
+            reran = await self._reload_and_rerun()
         finally:
             self._reload_done.set()
         await self._replay_restarts()
@@ -4450,7 +4450,7 @@ class Engine:
             DataArtifactChanged(type="data_artifact_changed", paths=event["data_paths"])
         )
 
-    async def _reload_and_rerun(self, event: CodeOrConfigChanged) -> bool:
+    async def _reload_and_rerun(self) -> bool:
         """Reload the edited pipeline off the event loop, then re-run every stage, or the
         targets the session was started with (``targets``).
 
@@ -4469,7 +4469,7 @@ class Engine:
             # Invalidate caches
             self._invalidate_caches()
             # Reload registry - returns the old stages on success, the error message on failure
-            reload_result = await self._reload_registry(event["paths"])
+            reload_result = await self._reload_registry()
             # Before any other await and before the re-run starts: queued requests lose the
             # stages the reload removed, and a request left with none ends its named id. The
             # cancelled run's request stays apart until it is queued, when it loses them too
@@ -4704,9 +4704,7 @@ class Engine:
         if self._pipeline is not None:
             self._pipeline.invalidate_dag_cache()
 
-    async def _reload_registry(
-        self, changed_paths: list[str]
-    ) -> dict[str, RegistryStageInfo] | str:
+    async def _reload_registry(self) -> dict[str, RegistryStageInfo] | str:
         """Reload configuration and re-import the pipeline definition.
 
         Returns the old pipeline's stages if reload succeeded, or the error message if the
@@ -4744,8 +4742,8 @@ class Engine:
             await _run_in_daemon_thread(config_io.reload_config)
         except exceptions.ConfigError as e:
             config_error = display.text_of(e)
-        # The config decision keeps either the new state directory or the last good one.
-        fingerprint.invalidate_manifests_for_paths(changed_paths)
+        # reload_config installs the accepted producing directory before user imports.
+        # Keep completed manifest candidates; cache lookups validate their source evidence.
         if config_error is not None:
             return self._reject_reload(old_pipeline, [config_error])
         try:
