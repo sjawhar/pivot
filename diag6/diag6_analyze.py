@@ -779,9 +779,10 @@ def share(pairs: list[tuple[float, float]], statistic: str) -> dict[str, Any]:
     mean_den = statistics.fmean(pair[1] for pair in pairs)
     se_delta = None
     if statistic == "ratio of sums" and len(pairs) > 1 and mean_den != 0 and estimate is not None:
+        # A standard error is a magnitude: a negative reference difference must not flip its sign.
         se_delta = math.sqrt(
             sum((num - estimate * den) ** 2 for num, den in pairs) / (len(pairs) * (len(pairs) - 1))
-        ) / mean_den
+        ) / abs(mean_den)
     return {
         "n": len(pairs), "estimate": estimate, "ci90": [lo, hi], "half_width": half,
         "undefined_draws": undefined, "window_estimate": window(pairs), "window_ci90": [w_lo, w_hi],
