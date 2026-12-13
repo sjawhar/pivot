@@ -1311,6 +1311,20 @@ def test_describe_validation_error_deep_annotation_names_stage() -> None:
     deep_input_support.assert_no_generic_report(str(caught.value))
 
 
+def test_describe_validation_error_deep_value_names_stage() -> None:
+    params_cls = pydantic.create_model("ValueParams", data=(int, 1))
+    with pytest.raises(pydantic.ValidationError) as invalid:
+        params_cls.model_validate({"data": _helper_deep_value(15000)})
+    with pytest.raises(exceptions.PipelineConfigError) as unnamed:
+        parameters.describe_validation_error(params_cls, invalid.value)
+    assert str(unnamed.value) == "Stage 'ValueParams': parameter 'data' has a value nested too deep"
+    with pytest.raises(exceptions.PipelineConfigError) as caught:
+        parameters.describe_validation_error(params_cls, invalid.value, stage_name="p/s")
+    assert str(caught.value) == "Stage 'p/s': parameter 'data' has a value nested too deep"
+    deep_input_support.assert_no_generic_report(str(caught.value))
+    assert "private-leaf" not in str(caught.value)
+
+
 def test_holds_secret_stack_safe_annotation_keeps_masked_validation_error() -> None:
     depth = sys.getrecursionlimit() - recursion_support._helper_stack_depth() - 40
     params_cls = _helper_alias_params(depth)

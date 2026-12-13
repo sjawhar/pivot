@@ -1057,13 +1057,22 @@ def test_params_show_deep_stage_params_refuses_by_stage_name(
 def test_repro_deep_stage_params_refuses_before_writing(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path, option: list[str]
 ) -> None:
+    refusal = "Parameters for stage 'p/s' are nested too deep to serialize"
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE.replace("VALUE", "deep(255)"))
         before = _helper_project_files(cwd)
         result = runner.invoke(cli.cli, ["--quiet", "repro", *option])
         deep_input_support.assert_no_generic_report(result.output)
         assert result.exit_code == 1
-        assert "Parameters for stage 'p/s' are nested too deep to serialize" in result.output
+        if "--json" in option:
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            completed = {
+                event["stage"]: event for event in events if event["type"] == "stage_complete"
+            }
+            assert completed["p/s"]["status"] == "failed"
+            assert completed["p/s"]["reason"] == refusal
+        else:
+            assert refusal in result.output
         assert _helper_project_files(cwd) == before
 
 

@@ -508,8 +508,15 @@ def test_metrics_show_plain_deep_list_refuses_naming_file(
     assert _helper_metric_snapshot(root) == before
 
 
-@pytest.mark.parametrize("option", [pytest.param([], id="plain"), pytest.param(["--md"], id="md")])
-def test_metrics_diff_plain_deep_list_refuses_naming_file(
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param([], id="plain"),
+        pytest.param(["--md"], id="md"),
+        pytest.param(["--json"], id="json"),
+    ],
+)
+def test_metrics_diff_deep_list_refuses_naming_file_in_each_format(
     runner: click.testing.CliRunner,
     git_repo: GitRepo,
     monkeypatch: pytest.MonkeyPatch,
@@ -519,11 +526,31 @@ def test_metrics_diff_plain_deep_list_refuses_naming_file(
     _helper_setup_metrics_project(root, monkeypatch)
     (root / "m.yaml").write_text("top: 1\n")
     commit("scalar metric")
-    # Against HEAD's scalar the comparison ends at once, so only the table's str() overflows.
+    # Against HEAD's scalar the comparison ends at once, so only the formatter overflows.
     (root / "m.yaml").write_text(_helper_metric_yaml(10005, lists=True))
     before = _helper_metric_snapshot(root)
     result = runner.invoke(cli.cli, ["--quiet", "metrics", "diff", *option, "m.yaml"])
     deep_input_support.assert_cli_refusal(result, "Metric file m.yaml is nested too deep to format")
+    assert _helper_metric_snapshot(root) == before
+
+
+def test_metrics_diff_skips_deep_head_metric_as_absent(
+    runner: click.testing.CliRunner, git_repo: GitRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A HEAD metric too deep to parse takes the malformed-HEAD outcome: it is skipped, so the
+    workspace metric shows as added."""
+    root, commit = git_repo
+    _helper_setup_metrics_project(root, monkeypatch)
+    (root / "m.yaml").write_text(_helper_metric_yaml(1000))
+    commit("deep metric")
+    (root / "m.yaml").write_text("top: 2\n")
+    before = _helper_metric_snapshot(root)
+    result = runner.invoke(cli.cli, ["--quiet", "metrics", "diff", "--json", "m.yaml"])
+    assert result.exit_code == 0, result.output
+    assert result.stderr == "", result.stderr
+    assert json.loads(result.stdout) == [
+        {"path": "m.yaml", "key": "top", "old": None, "new": 2, "change_type": "added"}
+    ]
     assert _helper_metric_snapshot(root) == before
 
 

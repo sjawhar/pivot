@@ -18,10 +18,11 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import anyio.to_thread
 import pytest
+import yaml
 
-from pivot import compose, config, executor, loaders
+from pivot import compose, config, discovery, executor, loaders
 from pivot.compose import Pipeline
-from pivot.engine import rpc_wire, sources, stage_queries
+from pivot.engine import rpc_wire, sources
 from pivot.engine.agent_rpc import (
     AgentRpcHandler,
     AgentRpcSource,
@@ -33,6 +34,7 @@ from pivot.engine.agent_rpc import (
 )
 from pivot.engine.engine import Engine
 from pivot.engine.types import EventSource, InputEvent, RunRequested, StageStarted
+from pivot.executor import commit
 from pivot.storage import cache, state
 from pivot.types import (
     ChangeType,
@@ -2807,19 +2809,40 @@ async def test_rpc_events_since_deep_event_returns_named_error_and_keeps_serving
     assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
 
 
-async def _helper_deep_explain_query(
-    _engine: object, _pipeline: object, stage: str
-) -> StageExplanation:
-    return _helper_deep_explanation(stage, 1000)
-
-
 @pytest.mark.anyio
 async def test_rpc_explain_deep_reply_returns_named_error_on_same_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pipeline_dir: Path,
 ) -> None:
-    monkeypatch.setattr(stage_queries, "explain", _helper_deep_explain_query)
-    socket_path = tmp_path / "agent.sock"
-    async with serve_test_support.empty_engine(tmp_path) as engine:
+    (pipeline_dir / ".git").mkdir()
+    (pipeline_dir / "pipeline.py").write_text(
+        """\
+from pivot import compose
+
+@compose.stage
+def s() -> str:
+    return "ok"
+
+with compose.Pipeline("p") as pipeline:
+    s()
+"""
+    )
+    pipeline = discovery.load_pipeline_from_path(pipeline_dir / "pipeline.py", strict=True)
+    assert pipeline is not None
+    output = pipeline_dir / "data" / "p" / "s.txt"
+    output.parent.mkdir(parents=True)
+    output.write_text("ok")
+    assert commit.commit_stages(pipeline) == (["p/s"], [])
+
+    lock_path = pipeline_dir / ".pivot" / "stages" / "p" / "s.lock"
+    document = cast("dict[str, object]", yaml.safe_load(lock_path.read_text()))
+    del document["params"]
+    depth = 1000
+    anchors = "_a0: &a0 [1]\n" + "".join(f"_a{i}: &a{i} [*a{i - 1}]\n" for i in range(1, depth))
+    lock_path.write_text(anchors + yaml.safe_dump(document) + f"params:\n  a_deep: *a{depth - 1}\n")
+    lock_before = lock_path.read_bytes()
+
+    socket_path = pipeline_dir / "agent.sock"
+    async with Engine(pipeline=pipeline) as engine:
         handler = AgentRpcHandler(engine=engine)
         async with (
             serve_test_support.serving(socket_path, handler=handler),
@@ -2838,6 +2861,8 @@ async def test_rpc_explain_deep_reply_returns_named_error_on_same_connection(
     }
     deep_input_support.assert_no_generic_report(cast("dict[str, str]", first["error"])["message"])
     assert second == {"jsonrpc": "2.0", "result": serve_test_support.IDLE_STATUS, "id": 2}
+    assert lock_path.read_bytes() == lock_before
+    assert output.read_text() == "ok"
 
 
 @pytest.mark.anyio

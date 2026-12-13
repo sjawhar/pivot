@@ -71,6 +71,21 @@ class DeepSchema(pydantic.BaseModel):
 target.__annotations__["return"] = DeepSchema
 """
 
+_SERIALIZED_SCHEMA = """\
+class SerializedSchema(pydantic.BaseModel):
+    value: int
+
+    @classmethod
+    def model_json_schema(cls, **kwargs: Any) -> dict[str, Any]:
+        extra: Any = 1
+        for _ in range({depth}):
+            extra = [extra]
+        return {{"extra": extra}}
+
+
+target.__annotations__["return"] = SerializedSchema
+"""
+
 _FIELDS = """\
 class Model(pydantic.BaseModel):
     value: int
@@ -121,6 +136,13 @@ def _helper_source(kind: str, depth: int) -> str:
             f"class DeepClass:\n    value: {annotation}\n\n"
             "def target() -> None:\n    _ = DeepClass()\n"
         )
+    if kind == "dynamic_class":
+        terms = " + ".join(["value"] * depth)
+        return (
+            f"def deep_method(self, value: int = 1) -> int:\n    return {terms}\n\n"
+            'Dynamic = type("Dynamic", (), {"method": deep_method})\n\n'
+            "def target() -> None:\n    _ = Dynamic()\n"
+        )
     if kind == "helper":
         terms = " + ".join(["value"] * depth)
         return (
@@ -142,6 +164,7 @@ def _helper_source(kind: str, depth: int) -> str:
     templates = {
         "hint": _HINT,
         "schema": _SCHEMA,
+        "serialized_schema": _SERIALIZED_SCHEMA,
         "fields": _FIELDS,
         "extra": _EXTRA,
         "chain": _CHAIN,
@@ -164,6 +187,10 @@ def _helper_refusal(kind: str, depth: int) -> str:
             "Schema of 'DeepSchema' is nested too deep to fingerprint\n"
             "Reached through: class 0 of its type hints."
         ),
+        "serialized_schema": (
+            "Schema of 'SerializedSchema' is nested too deep to fingerprint\n"
+            "Reached through: class 0 of its type hints."
+        ),
         "fields": (
             "Field annotations on 'Model' are nested too deep to fingerprint\n"
             "Reached through: class 0 of its type hints."
@@ -180,6 +207,10 @@ def _helper_refusal(kind: str, depth: int) -> str:
         "class": (
             "Source of 'DeepClass' is nested too deep to fingerprint\n"
             "Reached through: global 'DeepClass'."
+        ),
+        "dynamic_class": (
+            "Source of 'deep_method' is nested too deep to fingerprint\n"
+            "Reached through: global 'Dynamic'."
         ),
         "helper": (
             "Source of 'deep_helper' is nested too deep to fingerprint\n"
@@ -392,6 +423,16 @@ def test_nested_model_chain_too_deep_for_schema_refuses_stage_by_name(
     _helper_assert_refusal(
         functools.partial(fingerprint.get_stage_fingerprint, _helper_func(module)),
         _helper_refusal("chain", depth),
+    )
+
+
+def test_schema_json_payload_nested_too_deep_refuses_stage_by_name(
+    same_stat_project: pathlib.Path,
+) -> None:
+    module = helpers.project_module(same_stat_project, _helper_source("serialized_schema", 15000))
+    _helper_assert_refusal(
+        functools.partial(fingerprint.get_stage_fingerprint, _helper_func(module)),
+        _helper_refusal("serialized_schema", 15000),
     )
 
 
@@ -698,6 +739,7 @@ def test_model_field_annotation_deep_refusal_not_hidden_by_pass_memo(
         pytest.param("function", "target", False, id="function-strict"),
         pytest.param("function", "target", True, id="function-unsafe"),
         pytest.param("class", "DeepClass", False, id="class"),
+        pytest.param("dynamic_class", "deep_method", False, id="dynamic-class"),
         pytest.param("helper", "deep_helper", False, id="helper"),
         pytest.param("default_factory", "deep_factory", False, id="default-factory"),
     ],
@@ -735,17 +777,23 @@ def test_function_source_nested_too_deep_refuses_stage_by_name(
     )
 
 
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
 def test_function_source_deep_refusal_collected_with_sibling_refusals(
-    same_stat_project: pathlib.Path,
+    same_stat_project: pathlib.Path, cached: bool
 ) -> None:
     """Deep source refusals collect with sibling refusals on self and across helpers."""
     terms = " + ".join(["value"] * 1200)
+    compute = (
+        functools.partial(fingerprint.get_stage_fingerprint_cached, "measure/target")
+        if cached
+        else fingerprint.get_stage_fingerprint
+    )
     self_sibling_source = (
         f"BAD = [1, 2]\n\ndef target() -> None:\n    _ = BAD\n    value = 1\n    _ = {terms}\n"
     )
     mod1 = helpers.project_module(same_stat_project, self_sibling_source, name="self_sib_mod")
     with pytest.raises(exceptions.StageDefinitionError) as caught1:
-        fingerprint.get_stage_fingerprint(_helper_func(mod1))
+        compute(_helper_func(mod1))
     msg1 = str(caught1.value)
     assert "\n\n" in msg1, f"Expected both self and sibling refusals: {msg1!r}"
     assert "non-scalar variable 'BAD'" in msg1, f"Missing sibling refusal: {msg1!r}"
@@ -763,7 +811,7 @@ def test_function_source_deep_refusal_collected_with_sibling_refusals(
     )
     mod2 = helpers.project_module(same_stat_project, two_helpers_source, name="two_helpers_mod")
     with pytest.raises(exceptions.StageDefinitionError) as caught2:
-        fingerprint.get_stage_fingerprint(_helper_func(mod2))
+        compute(_helper_func(mod2))
     msg2 = str(caught2.value)
     assert "\n\n" in msg2, f"Expected both helper refusals: {msg2!r}"
     assert "Source of 'helper_a' is nested too deep to fingerprint" in msg2, (
@@ -773,6 +821,27 @@ def test_function_source_deep_refusal_collected_with_sibling_refusals(
         f"Missing helper_b refusal: {msg2!r}"
     )
     deep_input_support.assert_no_generic_report(msg2)
+
+
+def test_loader_method_deep_source_collects_each_refusal(
+    same_stat_project: pathlib.Path,
+) -> None:
+    terms = " + ".join(["value"] * 1200)
+    source = (
+        "import dataclasses\nfrom pivot import loaders\n\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class DeepLoader(loaders.Loader[int]):\n"
+        f"    def load(self, path):\n        value = 1\n        return {terms}\n\n"
+        f"    def save(self, data, path):\n        value = 1\n        return {terms}\n"
+    )
+    module = helpers.project_module(same_stat_project, source)
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.get_loader_fingerprint(vars(module)["DeepLoader"]())
+    message = str(caught.value)
+    assert "Source of 'DeepLoader.load' is nested too deep to fingerprint" in message
+    assert "Source of 'DeepLoader.save' is nested too deep to fingerprint" in message
+    assert "\n\n" in message
+    deep_input_support.assert_no_generic_report(message)
 
 
 def test_function_source_deep_refusal_not_hidden_across_two_stages(

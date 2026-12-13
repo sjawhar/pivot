@@ -89,7 +89,7 @@ class Place(TypedDict):
     fingerprint_case: bool
     prearm: bool
     gate: types.CodeType | None
-    checks: tuple[Callable[[_Outcome], None], ...]
+    checks: tuple[Callable[[_Outcome, pathlib.Path], None], ...]
 
 
 def _helper_tuple(depth: int) -> tuple[object, ...]:
@@ -111,7 +111,7 @@ def _helper_key(path: pathlib.Path) -> Any:
     return next(iter(parsed["k1000"]))
 
 
-def _helper_check_p06b(outcome: _Outcome) -> None:
+def _helper_check_p06b(outcome: _Outcome, _path: pathlib.Path) -> None:
     assert outcome == (None, True, ""), "Boundary literal must evaluate and match successfully"
 
 
@@ -264,7 +264,7 @@ def _helper_prepare_c01(path: pathlib.Path) -> _Call:
     return functools.partial(anyio.run, call)
 
 
-def _helper_check_c01(outcome: _Outcome) -> None:
+def _helper_check_c01(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
         [
             {"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error"}, "id": None},
@@ -281,7 +281,7 @@ def _helper_prepare_c02(_path: pathlib.Path) -> _Call:
     return functools.partial(installed_distributions.classify, b"[" * 15000 + b"]" * 15000)
 
 
-def _helper_check_c02(outcome: _Outcome) -> None:
+def _helper_check_c02(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = installed_distributions.Classification(
         installed_distributions.InstallForm.UNCLASSIFIED,
         "its direct_url.json is nested too deeply to parse "
@@ -294,7 +294,7 @@ def _helper_prepare_c03(_path: pathlib.Path) -> _Call:
     return functools.partial(run_cache.parse_row, b"[" * 15000 + b"]" * 15000)
 
 
-def _helper_check_c03(outcome: _Outcome) -> None:
+def _helper_check_c03(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = run_cache.RowMiss(
         "unreadable",
         "the row cannot be read: maximum recursion depth exceeded "
@@ -311,7 +311,7 @@ def _helper_prepare_c04(path: pathlib.Path) -> _Call:
     return functools.partial(data.load_dataframe, path, DataFileFormat.JSON)
 
 
-def _helper_check_c04(outcome: _Outcome) -> None:
+def _helper_check_c04(outcome: _Outcome, _path: pathlib.Path) -> None:
     assert outcome[0] is ValueError, (
         "Deep JSON must reach pandas' ValueError fallback, not return a frame"
     )
@@ -485,7 +485,7 @@ def _helper_error_p14(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
 
 def _helper_error_c01(path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
     call = functools.partial(_helper_rpc, path.with_suffix(".sock"), b"{not json")
-    return functools.partial(anyio.run, call), _helper_check_c01
+    return functools.partial(anyio.run, call), functools.partial(_helper_check_c01, _path=path)
 
 
 def _helper_error_c02(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -525,7 +525,7 @@ def _helper_place(
     fingerprint_case: bool = False,
     prearm: bool = False,
     gate: types.CodeType | None = None,
-    check: Callable[[_Outcome], None] | None = None,
+    check: Callable[[_Outcome, pathlib.Path], None] | None = None,
 ) -> Place:
     checks = () if check is None else (check,)
     return Place(
@@ -553,8 +553,9 @@ def _helper_prepare_w16(_path: pathlib.Path) -> _Call:
     )
 
 
-def _helper_check_w16(outcome: _Outcome) -> None:
+def _helper_check_w16(outcome: _Outcome, _path: pathlib.Path) -> None:
     assert outcome == (None, None, ""), f"Deep remote lock must return None, got {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w16(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -584,9 +585,27 @@ def _helper_out_ref(loader: Any) -> pivot_types.ArtifactRef:
     )
 
 
-def _helper_check_loader_error(expected_fragment: str, outcome: _Outcome) -> None:
-    assert outcome[0] is exceptions.LoaderError, f"Expected LoaderError, got {outcome!r}"
-    assert expected_fragment in outcome[2], f"Expected {expected_fragment!r} in {outcome[2]!r}"
+def _helper_check_load_dep(loader: str, suffix: str, outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        exceptions.LoaderError,
+        None,
+        f"{loader} file {path.with_suffix(suffix)} is nested too deep to load",
+    )
+    assert outcome == expected, f"Deep dependency must keep its loading refusal: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_write_staged(
+    loader: str, suffix: str, outcome: _Outcome, path: pathlib.Path
+) -> None:
+    expected = (
+        exceptions.LoaderError,
+        None,
+        f"Stage 'p/s' cannot write its {loader} output ({path.with_suffix(suffix)}): "
+        + "output is nested too deep to save",
+    )
+    assert outcome == expected, f"Deep output must keep its writing refusal: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_prepare_w25_yaml(path: pathlib.Path) -> _Call:
@@ -948,14 +967,6 @@ def _helper_error_w19(path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
     return _helper_error(
         functools.partial(_helper_run_w19, repo_dir, rel_path), (OSError, None, "bad pack")
     )
-
-
-def _helper_prepare_w20(_path: pathlib.Path) -> _Call:
-    return functools.partial(state._json_object, b"[" * 15000 + b"]" * 15000)
-
-
-def _helper_error_w20(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
-    return _helper_error(functools.partial(state._json_object, b"{bad"), (None, None, ""))
 
 
 def _helper_prepare_w21(path: pathlib.Path) -> _Call:
@@ -1811,15 +1822,29 @@ class _HelperBadSecretStr:
         raise RuntimeError("boom")
 
 
+class _HelperW36Params(pydantic.BaseModel):
+    data: pydantic.Secret[Any]
+
+
 def _helper_prepare_w36(_path: pathlib.Path) -> _Call:
-    secret = pydantic.Secret(_helper_deep_list(10005))
-    return functools.partial(parameters._secret_digest, b"\xab" * 32, secret)
+    params = _HelperW36Params(data=pydantic.Secret(_helper_deep_list(10005)))
+    return functools.partial(parameters.encode_params, params, stage_name="p/s")
+
+
+def _helper_check_w36(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PipelineConfigError,
+        None,
+        "Secret parameter for stage 'p/s' is nested too deep to hash",
+    )
+    assert outcome == expected, f"Deep secret hashing refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w36(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
-    secret = pydantic.Secret(_HelperBadSecretStr())
+    params = _HelperW36Params(data=pydantic.Secret(_HelperBadSecretStr()))
     return _helper_error(
-        functools.partial(parameters._secret_digest, b"\xab" * 32, secret),
+        functools.partial(parameters.encode_params, params, stage_name="p/s"),
         (RuntimeError, None, "boom"),
     )
 
@@ -1866,13 +1891,14 @@ def _helper_prepare_w02(_path: pathlib.Path) -> _Call:
     return functools.partial(_helper_w02_call, _helper_deep_list_hint(1100))
 
 
-def _helper_check_w02(outcome: _Outcome) -> None:
+def _helper_check_w02(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
         fingerprint._DeepInputRefusal,
         None,
         "Type hint on '_helper_annotation_target' is nested too deep to fingerprint",
     )
     assert outcome == expected, f"Deep hint refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w02(_path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
@@ -1905,13 +1931,14 @@ def _helper_prepare_w03(_path: pathlib.Path) -> _Call:
     return functools.partial(_helper_schema_parts, _helper_model_chain(100))
 
 
-def _helper_check_w03(outcome: _Outcome) -> None:
+def _helper_check_w03(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
         fingerprint._DeepInputRefusal,
         None,
         "Schema of 'W03Level99' is nested too deep to fingerprint",
     )
     assert outcome == expected, f"Deep schema refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w03(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -1936,13 +1963,14 @@ def _helper_prepare_w04(_path: pathlib.Path) -> _Call:
     return functools.partial(fingerprint._model_field_classes, _W04DeepModel)
 
 
-def _helper_check_w04(outcome: _Outcome) -> None:
+def _helper_check_w04(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
         fingerprint._DeepInputRefusal,
         None,
         "Field annotations on '_W04DeepModel' are nested too deep to fingerprint",
     )
     assert outcome == expected, f"Deep field-annotation refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w04(_path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
@@ -1972,13 +2000,14 @@ def _helper_prepare_w05(path: pathlib.Path) -> _Call:
     )
 
 
-def _helper_check_w05(outcome: _Outcome) -> None:
+def _helper_check_w05(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
         fingerprint._DeepInputRefusal,
         None,
         "Source of 'target' is nested too deep to fingerprint",
     )
     assert outcome == expected, f"Deep source refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w05(path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
@@ -1995,8 +2024,9 @@ def _helper_prepare_w35a(_path: pathlib.Path) -> _Call:
     return functools.partial(fingerprint._manifest_row, raw)
 
 
-def _helper_check_w35a(outcome: _Outcome) -> None:
+def _helper_check_w35a(outcome: _Outcome, _path: pathlib.Path) -> None:
     assert outcome == (None, None, ""), f"Deep sm: row must decode to None: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w35a(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -2008,8 +2038,9 @@ def _helper_prepare_w35b(_path: pathlib.Path) -> _Call:
     return functools.partial(fingerprint._manifest_references_paths, raw, {"helpers.py"})
 
 
-def _helper_check_w35b(outcome: _Outcome) -> None:
+def _helper_check_w35b(outcome: _Outcome, _path: pathlib.Path) -> None:
     assert outcome == (None, False, ""), f"Deep sm: scan must return False: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w35b(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -2028,7 +2059,7 @@ def _helper_prepare_w37(_path: pathlib.Path) -> _Call:
     return functools.partial(_helper_send_stage_task, _helper_deep_list(10005, "private-leaf"))
 
 
-def _helper_check_w37(outcome: _Outcome) -> None:
+def _helper_check_w37(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
         exceptions.UnsendableValueError,
         None,
@@ -2043,6 +2074,342 @@ def _helper_error_w37(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase
         functools.partial(_helper_send_stage_task, threading.Lock()),
         (TypeError, None, "cannot pickle '_thread.lock' object"),
     )
+
+
+def _helper_check_w06(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PipelineConfigError,
+        None,
+        "Stage 'p/s': parameter 'data' has an annotation nested too deep",
+    )
+    assert outcome == expected, f"Deep secret annotation refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w09_wire_text(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (rpc_wire.WireNestingError, None, "RPC reply is nested too deep to encode")
+    assert outcome == expected, f"Deep RPC reply refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w09_held_events(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        rpc_wire.WireNestingError,
+        None,
+        "RPC 'events_since' reply is nested too deep to encode",
+    )
+    assert outcome == expected, f"Deep held-events refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w10(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PivotError,
+        None,
+        "Metric file m.yaml is nested too deep to encode as JSON",
+    )
+    assert outcome == expected, f"Deep metric encoding refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w10b(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PivotError,
+        None,
+        "Parameter 'a_deep' of stage 'p/s' is nested too deep to encode as JSON",
+    )
+    assert outcome == expected, f"Deep explanation encoding refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w10c(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, False, ""), f"Deep params must compare unequal: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w11_parse_file(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        metrics.MetricsError,
+        None,
+        f"Metric file {path.with_suffix('.yaml')} is nested too deep to parse",
+    )
+    assert outcome == expected, f"Deep metric file parsing refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w11_parse_content(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (metrics.MetricsError, None, "Metric file m.yaml is nested too deep to parse")
+    assert outcome == expected, f"Deep metric content parsing refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w11_diff(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (metrics.MetricsError, None, "Metric file m.yaml is nested too deep to compare")
+    assert outcome == expected, f"Deep metric comparison refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w12_read_jsonl(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        data._DeepDataError,
+        None,
+        f"Data file {path.with_suffix('.jsonl')} is nested too deep to parse (line 1)",
+    )
+    assert outcome == expected, f"Deep JSONL parsing refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w12_diff(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        data.DataError,
+        None,
+        "Data file data/p/make_data.json is nested too deep to compare",
+    )
+    assert outcome == expected, f"Deep data comparison refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w12_format(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (data.DataError, None, "Data file data/p/deep.json is nested too deep to format")
+    assert outcome == expected, f"Deep data formatting refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w12b(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, {"p/s": None}, ""), (
+        f"Deep historical lock must be skipped: {outcome!r}"
+    )
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w13_compare(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PivotError,
+        None,
+        "Parameter 'data' of stage 'p/s' is nested too deep to compare",
+    )
+    assert outcome == expected, f"Deep parameter comparison refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w13_format(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PivotError,
+        None,
+        "Parameter 'data' of stage 'p/s' is nested too deep to format",
+    )
+    assert outcome == expected, f"Deep parameter formatting refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w14_hints(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.StageDefinitionError,
+        None,
+        "Stage 'p/s': type annotations are nested too deep",
+    )
+    assert outcome == expected, f"Deep stage annotation refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w14_output(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.StageDefinitionError,
+        None,
+        "Stage 'p/s': output type annotation is nested too deep",
+    )
+    assert outcome == expected, f"Deep output annotation refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w15(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PipelineConfigError,
+        None,
+        "Pipeline 'parent' cannot include stage 'child/s' from 'child': metadata is nested too deep",
+    )
+    assert outcome == expected, f"Deep include refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w15b(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PipelineConfigError,
+        None,
+        "Mapped stage 'p/cut' parameters are nested too deep to copy",
+    )
+    assert outcome == expected, f"Deep mapped-stage refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w17(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        exceptions.CacheError,
+        None,
+        f"Directory '{path.with_suffix('.w17')}' is nested too deep to scan",
+    )
+    assert outcome == expected, f"Deep artifact walk refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w18(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        exceptions.CacheError,
+        None,
+        f"Directory '{path.with_suffix('.w18')}' is nested too deep to scan",
+    )
+    assert outcome == expected, f"Deep directory scan refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w19(outcome: _Outcome, _path: pathlib.Path) -> None:
+    rel_path = "a/" * 1200 + "leaf.txt"
+    expected = (
+        exceptions.PivotError,
+        None,
+        f"Git path '{rel_path}' is nested too deep to read",
+    )
+    assert outcome == expected, f"Deep git path refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w21(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, None, ""), f"Deep naming entry must be skipped: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w22(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (ValueError, None, "JSON is nested too deep to parse")
+    assert outcome == expected, f"Deep GC entry refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w23(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        gc._UninterpretableRecordError,
+        None,
+        f"cannot fully read the run-cache row {path.with_suffix('.w23') / 'state.lmdb'} p/s:h: "
+        + "it is nested too deep to parse as JSON",
+    )
+    assert outcome == expected, f"Deep GC run-cache row refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w24(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (ValueError, None, "run-cache entry is nested too deep to parse")
+    assert outcome == expected, f"Deep run-cache entry refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w27(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        exceptions.ParamsError,
+        None,
+        f"Failed to parse {path.with_name('params_w27.yaml')}: YAML is nested too deep",
+    )
+    assert outcome == expected, f"Deep parameter YAML refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w28a(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, None, ""), f"Deep stage lock must remain a cache miss: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w28b(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, None, ""), f"Deep committed lock must remain a cache miss: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w28c(outcome: _Outcome, path: pathlib.Path) -> None:
+    detail = (
+        f"the lock {path.with_suffix('.w28c.lock')} does not parse as YAML: YAML is nested too deep"
+    )
+    assert outcome == (None, detail, ""), f"Deep lock must keep its unreadable detail: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+    deep_input_support.assert_no_generic_report(detail)
+
+
+def _helper_check_w29(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, None, ""), f"Deep instance metadata must be skipped: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w30a(outcome: _Outcome, _path: pathlib.Path) -> None:
+    detail = "YAML is nested too deep"
+    assert outcome == (None, detail, ""), f"Deep .pvt must keep its unreadable detail: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+    deep_input_support.assert_no_generic_report(detail)
+
+
+def _helper_check_w30b(outcome: _Outcome, path: pathlib.Path) -> None:
+    target = path.with_suffix(".w30b.pvt")
+    expected = (
+        exceptions.ValidationError,
+        None,
+        f"Cannot read .pvt file {target}: YAML is nested too deep; "
+        + "restore the sidecar from version control or run "
+        + f"`pivot track --force {target.with_suffix('')}` to repair it",
+    )
+    assert outcome == expected, f"Deep .pvt repair refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w31a(outcome: _Outcome, _path: pathlib.Path) -> None:
+    assert outcome == (None, None, ""), f"Deep historical lock must be skipped: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w31b(outcome: _Outcome, _path: pathlib.Path) -> None:
+    detail = "YAML is nested too deep"
+    assert outcome == (None, detail, ""), (
+        f"Deep historical .pvt must keep its unreadable detail: {outcome!r}"
+    )
+    deep_input_support.assert_no_generic_report(outcome[2])
+    deep_input_support.assert_no_generic_report(detail)
+
+
+def _helper_check_w32a(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        gc._UninterpretableRecordError,
+        None,
+        f"cannot fully read the stage lock {path.with_suffix('.w32a.lock')}: "
+        + "it is nested too deep to parse as YAML",
+    )
+    assert outcome == expected, f"Deep GC lock refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w32b(outcome: _Outcome, path: pathlib.Path) -> None:
+    expected = (
+        gc._UninterpretableRecordError,
+        None,
+        f"cannot fully read the tracked-file record {path.with_suffix('.w32b.pvt')}: "
+        + "it is nested too deep to parse as YAML",
+    )
+    assert outcome == expected, f"Deep GC tracked-file refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+
+
+def _helper_check_w33(outcome: _Outcome, path: pathlib.Path) -> None:
+    detail = (
+        f"the lock {path.with_suffix('.w33') / 'stages/p/s.lock'} for stage 'p/s' "
+        + "has parameters nested too deep to hash"
+    )
+    expected = (None, run_cache.RowPush("failed", 0, detail), "")
+    assert outcome == expected, f"Deep stage lock must keep its failed push detail: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
+    deep_input_support.assert_no_generic_report(detail)
+
+
+def _helper_check_w34(outcome: _Outcome, _path: pathlib.Path) -> None:
+    expected = (
+        exceptions.PivotError,
+        None,
+        "Parameter 'a_deep' of stage 'p/s' is nested too deep to display",
+    )
+    assert outcome == expected, f"Deep console parameter refusal changed: {outcome!r}"
+    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 _PLACES = [
@@ -2122,150 +2489,265 @@ _PLACES = [
         "W25-worker-load-dep-yaml",
         _helper_prepare_w25_yaml,
         _helper_error_w25_yaml,
-        check=functools.partial(_helper_check_loader_error, "is nested too deep to load"),
+        check=functools.partial(_helper_check_load_dep, "YAML", ".yaml"),
     ),
     _helper_place(
         "W25-worker-load-dep-json",
         _helper_prepare_w25_json,
         _helper_error_w25_json,
         prearm=True,
-        check=functools.partial(_helper_check_loader_error, "is nested too deep to load"),
+        check=functools.partial(_helper_check_load_dep, "JSON", ".json"),
     ),
     _helper_place(
         "W25-worker-load-dep-headerless-jsonl",
         _helper_prepare_w25_headerless,
         _helper_error_w25_headerless,
         prearm=True,
-        check=functools.partial(_helper_check_loader_error, "is nested too deep to load"),
+        check=functools.partial(_helper_check_load_dep, "DataFrameJSONL", ".jsonl"),
     ),
     _helper_place(
         "W26-worker-write-staged-yaml",
         _helper_prepare_w26_yaml,
         _helper_error_w26_yaml,
-        check=functools.partial(_helper_check_loader_error, "output is nested too deep to save"),
+        check=functools.partial(_helper_check_write_staged, "YAML", ".yaml"),
     ),
     _helper_place(
         "W26-worker-write-staged-jsonl",
         _helper_prepare_w26_jsonl,
         _helper_error_w26_jsonl,
         prearm=True,
-        check=functools.partial(_helper_check_loader_error, "output is nested too deep to save"),
+        check=functools.partial(_helper_check_write_staged, "JSONL", ".dat"),
     ),
     _helper_place(
         "W26-worker-write-staged-pickle",
         _helper_prepare_w26_pickle,
         _helper_error_w26_pickle,
         prearm=True,
-        check=functools.partial(_helper_check_loader_error, "output is nested too deep to save"),
+        check=functools.partial(_helper_check_write_staged, "Pickle", ".pkl"),
     ),
-    _helper_place("W17-walk-artifact-members", _helper_prepare_w17, _helper_error_w17),
-    _helper_place("W18-scan-entries", _helper_prepare_w18, _helper_error_w18),
-    _helper_place("W19-git-read-blobs", _helper_prepare_w19, _helper_error_w19),
-    _helper_place("W20-state-json-object", _helper_prepare_w20, _helper_error_w20, prearm=True),
     _helper_place(
-        "W21-naming-entry-from-file", _helper_prepare_w21, _helper_error_w21, prearm=True
+        "W17-walk-artifact-members", _helper_prepare_w17, _helper_error_w17, check=_helper_check_w17
     ),
-    _helper_place("W22-gc-project-from-entry", _helper_prepare_w22, _helper_error_w22, prearm=True),
-    _helper_place("W23-gc-run-cache-keys", _helper_prepare_w23, _helper_error_w23, prearm=True),
     _helper_place(
-        "W24-deserialize-run-cache-entry", _helper_prepare_w24, _helper_error_w24, prearm=True
+        "W18-scan-entries", _helper_prepare_w18, _helper_error_w18, check=_helper_check_w18
     ),
-    _helper_place("W28a-stage-lock-load", _helper_prepare_w28a, _helper_error_w28a),
-    _helper_place("W28b-lock-file-committed", _helper_prepare_w28b, _helper_error_w28b),
-    _helper_place("W28c-unreadable-lock", _helper_prepare_w28c, _helper_error_w28c),
-    _helper_place("W29-write-instance-of", _helper_prepare_w29, _helper_error_w29),
-    _helper_place("W30a-track-load-pvt", _helper_prepare_w30a, _helper_error_w30a),
-    _helper_place("W30b-track-refuse-unreadable-pvt", _helper_prepare_w30b, _helper_error_w30b),
-    _helper_place("W31a-restore-parse-lock-bytes", _helper_prepare_w31a, _helper_error_w31a),
-    _helper_place("W31b-restore-parse-pvt-bytes", _helper_prepare_w31b, _helper_error_w31b),
-    _helper_place("W32a-gc-lock-keys", _helper_prepare_w32a, _helper_error_w32a),
-    _helper_place("W32b-gc-pvt-keys", _helper_prepare_w32b, _helper_error_w32b),
-    _helper_place("W33-stage-row-run-key", _helper_prepare_w33, _helper_error_w33, prearm=True),
+    _helper_place(
+        "W19-git-read-blobs", _helper_prepare_w19, _helper_error_w19, check=_helper_check_w19
+    ),
+    _helper_place(
+        "W21-naming-entry-from-file",
+        _helper_prepare_w21,
+        _helper_error_w21,
+        prearm=True,
+        check=_helper_check_w21,
+    ),
+    _helper_place(
+        "W22-gc-project-from-entry",
+        _helper_prepare_w22,
+        _helper_error_w22,
+        prearm=True,
+        check=_helper_check_w22,
+    ),
+    _helper_place(
+        "W23-gc-run-cache-keys",
+        _helper_prepare_w23,
+        _helper_error_w23,
+        prearm=True,
+        check=_helper_check_w23,
+    ),
+    _helper_place(
+        "W24-deserialize-run-cache-entry",
+        _helper_prepare_w24,
+        _helper_error_w24,
+        prearm=True,
+        check=_helper_check_w24,
+    ),
+    _helper_place(
+        "W28a-stage-lock-load", _helper_prepare_w28a, _helper_error_w28a, check=_helper_check_w28a
+    ),
+    _helper_place(
+        "W28b-lock-file-committed",
+        _helper_prepare_w28b,
+        _helper_error_w28b,
+        check=_helper_check_w28b,
+    ),
+    _helper_place(
+        "W28c-unreadable-lock", _helper_prepare_w28c, _helper_error_w28c, check=_helper_check_w28c
+    ),
+    _helper_place(
+        "W29-write-instance-of", _helper_prepare_w29, _helper_error_w29, check=_helper_check_w29
+    ),
+    _helper_place(
+        "W30a-track-load-pvt", _helper_prepare_w30a, _helper_error_w30a, check=_helper_check_w30a
+    ),
+    _helper_place(
+        "W30b-track-refuse-unreadable-pvt",
+        _helper_prepare_w30b,
+        _helper_error_w30b,
+        check=_helper_check_w30b,
+    ),
+    _helper_place(
+        "W31a-restore-parse-lock-bytes",
+        _helper_prepare_w31a,
+        _helper_error_w31a,
+        check=_helper_check_w31a,
+    ),
+    _helper_place(
+        "W31b-restore-parse-pvt-bytes",
+        _helper_prepare_w31b,
+        _helper_error_w31b,
+        check=_helper_check_w31b,
+    ),
+    _helper_place(
+        "W32a-gc-lock-keys", _helper_prepare_w32a, _helper_error_w32a, check=_helper_check_w32a
+    ),
+    _helper_place(
+        "W32b-gc-pvt-keys", _helper_prepare_w32b, _helper_error_w32b, check=_helper_check_w32b
+    ),
+    _helper_place(
+        "W33-stage-row-run-key",
+        _helper_prepare_w33,
+        _helper_error_w33,
+        prearm=True,
+        check=_helper_check_w33,
+    ),
     _helper_place(
         "W09-rpc-wire-text",
         _helper_prepare_w09_wire_text,
         _helper_error_w09_wire_text,
+        check=_helper_check_w09_wire_text,
     ),
     _helper_place(
         "W09-rpc-held-events",
         _helper_prepare_w09_held_events,
         _helper_error_w09_held_events,
+        check=_helper_check_w09_held_events,
     ),
     _helper_place(
         "W10-display-to-json",
         _helper_prepare_w10_display_to_json,
         _helper_error_w10_display_to_json,
+        check=_helper_check_w10,
     ),
     _helper_place(
         "W10b-status-explain-json",
         _helper_prepare_w10b_status_explain_json,
         _helper_error_w10b_status_explain_json,
+        check=_helper_check_w10b,
     ),
     _helper_place(
         "W10c-skip-params-equal",
         _helper_prepare_w10c_skip_params_equal,
         _helper_error_w10c_skip_params_equal,
         prearm=True,
+        check=_helper_check_w10c,
     ),
     _helper_place(
         "W11-metrics-parse-file",
         _helper_prepare_w11_metrics_parse_file,
         _helper_error_w11_metrics_parse_file,
+        check=_helper_check_w11_parse_file,
     ),
     _helper_place(
         "W11-metrics-parse-content",
         _helper_prepare_w11_metrics_parse_content,
         _helper_error_w11_metrics_parse_content,
+        check=_helper_check_w11_parse_content,
     ),
     _helper_place(
         "W11-metrics-diff",
         _helper_prepare_w11_metrics_diff,
         _helper_error_w11_metrics_diff,
         prearm=True,
+        check=_helper_check_w11_diff,
     ),
     _helper_place(
         "W11-metrics-format",
         _helper_prepare_w11_metrics_format,
         _helper_error_w11_metrics_format,
+        check=_helper_check_w10,
     ),
     _helper_place(
         "W12-data-read-jsonl",
         _helper_prepare_w12_data_read_jsonl,
         _helper_error_w12_data_read_jsonl,
         prearm=True,
+        check=_helper_check_w12_read_jsonl,
     ),
     _helper_place(
         "W12-data-diff-files",
         _helper_prepare_w12_data_diff_files,
         _helper_error_w12_data_diff_files,
+        check=_helper_check_w12_diff,
     ),
     _helper_place(
         "W12-data-format-diff-table",
         _helper_prepare_w12_data_format_diff_table,
         _helper_error_w12_data_format_diff_table,
+        check=_helper_check_w12_format,
     ),
     _helper_place(
         "W12b-common-parse-lock",
         _helper_prepare_w12b_parse_lock_contents,
         _helper_error_w12b_parse_lock_contents,
+        check=_helper_check_w12b,
     ),
     _helper_place(
         "W34-console-print-changes",
         _helper_prepare_w34_console_print_changes,
         _helper_error_w34_console_print_changes,
         prearm=True,
+        check=_helper_check_w34,
     ),
-    _helper_place("W06-holds-secret", _helper_prepare_w06, _helper_error_w06),
     _helper_place(
-        "W13-show-params-compare", _helper_prepare_w13_compare, _helper_error_w13_compare
+        "W06-holds-secret", _helper_prepare_w06, _helper_error_w06, check=_helper_check_w06
     ),
-    _helper_place("W13-show-params-format", _helper_prepare_w13_format, _helper_error_w13_format),
-    _helper_place("W14-compose-type-hints", _helper_prepare_w14_hints, _helper_error_w14_hints),
-    _helper_place("W14-compose-output-type", _helper_prepare_w14_output, _helper_error_w14_output),
-    _helper_place("W15-compose-include-copy", _helper_prepare_w15, _helper_error_w15),
-    _helper_place("W15b-registry-instantiate", _helper_prepare_w15b, _helper_error_w15b),
-    _helper_place("W27-load-params-yaml-safeloader", _helper_prepare_w27, _helper_error_w27),
-    _helper_place("W36-secret-digest", _helper_prepare_w36, _helper_error_w36, prearm=True),
+    _helper_place(
+        "W13-show-params-compare",
+        _helper_prepare_w13_compare,
+        _helper_error_w13_compare,
+        check=_helper_check_w13_compare,
+    ),
+    _helper_place(
+        "W13-show-params-format",
+        _helper_prepare_w13_format,
+        _helper_error_w13_format,
+        check=_helper_check_w13_format,
+    ),
+    _helper_place(
+        "W14-compose-type-hints",
+        _helper_prepare_w14_hints,
+        _helper_error_w14_hints,
+        check=_helper_check_w14_hints,
+    ),
+    _helper_place(
+        "W14-compose-output-type",
+        _helper_prepare_w14_output,
+        _helper_error_w14_output,
+        check=_helper_check_w14_output,
+    ),
+    _helper_place(
+        "W15-compose-include-copy", _helper_prepare_w15, _helper_error_w15, check=_helper_check_w15
+    ),
+    _helper_place(
+        "W15b-registry-instantiate",
+        _helper_prepare_w15b,
+        _helper_error_w15b,
+        check=_helper_check_w15b,
+    ),
+    _helper_place(
+        "W27-load-params-yaml-safeloader",
+        _helper_prepare_w27,
+        _helper_error_w27,
+        check=_helper_check_w27,
+    ),
+    _helper_place(
+        "W36-secret-digest",
+        _helper_prepare_w36,
+        _helper_error_w36,
+        prearm=True,
+        check=_helper_check_w36,
+    ),
     _helper_place(
         "W02-hint-parts",
         _helper_prepare_w02,
@@ -2332,8 +2814,8 @@ def assert_row2(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, place:
     clean = support._helper_run(call, armed=False)
     armed = support._helper_run(call, armed=True, prearm=place["prearm"], gate=place["gate"])
     for check in place["checks"]:
-        check(clean["outcome"])
-        check(armed["outcome"])
+        check(clean["outcome"], tmp_path / "config.yaml")
+        check(armed["outcome"], tmp_path / "config.yaml")
     assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"
     support._helper_assert_row2(clean, armed)
 
@@ -2343,8 +2825,8 @@ def assert_row3(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, place:
     clean = support._helper_run(call, armed=False)
     disabled = support._helper_run_state(call, enabled=False)
     for check in place["checks"]:
-        check(clean["outcome"])
-        check(disabled["outcome"])
+        check(clean["outcome"], tmp_path / "config.yaml")
+        check(disabled["outcome"], tmp_path / "config.yaml")
     assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"
     support._helper_assert_row2(clean, disabled)
 
@@ -2371,9 +2853,10 @@ def assert_row6(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, place:
         place["prepare"](tmp_path / "thread-b.yaml"),
     )
     clean, armed = support._helper_run_threads(calls, prearm=place["prearm"], gate=place["gate"])
-    for baseline, observation in zip(clean, armed, strict=True):
+    paths = (tmp_path / "thread-a.yaml", tmp_path / "thread-b.yaml")
+    for path, baseline, observation in zip(paths, clean, armed, strict=True):
         for check in place["checks"]:
-            check(baseline["outcome"])
-            check(observation["outcome"])
+            check(baseline["outcome"], path)
+            check(observation["outcome"], path)
         support._helper_assert_row2(baseline, observation)
     assert serve_test_support.logged_errors(caplog) == [], "RPC server logged an error"

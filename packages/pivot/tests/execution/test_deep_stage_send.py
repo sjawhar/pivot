@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import functools
 import io
 import pickle
-from typing import Any
+from typing import Any, override
 
 import loky.process_executor
 import pytest
@@ -21,6 +22,40 @@ def _helper_deep_list(depth: int) -> Any:
     for _ in range(depth):
         value = [value]
     return value
+
+
+def _helper_recursive_reduction(depth: int) -> tuple[type[int], tuple[int]]:
+    if depth:
+        # Each frame allocates, so automatic garbage collection can run in the deepest frames.
+        remaining = [depth - 1]
+        return _helper_recursive_reduction(remaining[0])
+    return int, (1,)
+
+
+class _HelperDeepReduction:
+    @override
+    def __reduce__(self) -> tuple[type[int], tuple[int]]:
+        return _helper_recursive_reduction(1100)
+
+
+def _helper_dump_stage_task(value: object) -> None:
+    item = loky.process_executor._CallItem(0, core.StageCall(), ("p/s", value, None, None), {})
+    core.Pickler(io.BytesIO()).dump(item)
+
+
+def test_stage_task_reducer_depth_keeps_finalizers_working() -> None:
+    recursion_gc_support.initialize_hypothesis_gc_timing()
+    call = functools.partial(_helper_dump_stage_task, _HelperDeepReduction())
+    clean = recursion_gc_support._helper_run(call, armed=False)
+    armed = recursion_gc_support._helper_run(call, armed=True)
+
+    assert clean["outcome"] == (
+        pickle.PicklingError,
+        None,
+        "Could not pickle object as excessively deep recursion required.",
+    )
+    assert armed["armed_codes"], "The reducer must reach the armed Python stack depth"
+    recursion_gc_support._helper_assert_row2(clean, armed)
 
 
 def test_deep_stage_task_refuses_without_leaking_value() -> None:
