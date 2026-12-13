@@ -54,6 +54,17 @@ def directory_member(row: Any) -> None:
     row.check(member.read_bytes() == before, "directory member was not restored")
 
 
+def missing_cache_current_disk(row: Any) -> None:
+    root = d.base_seeded(row)
+    output = root / d.PRODUCE_FILE
+    original = output.read_bytes()
+    record = row.tool(root, "lock", stage=d.PRODUCE)["outputs"]["file"]
+    d.cache_object(root, record["hash"]).unlink()
+    predicted, actual = d.normal(row, root)
+    d.expect(row, predicted, dict.fromkeys(d.BASE_STAGES, "skip"), ran=actual, exact=True)
+    row.check(output.read_bytes() == original, "cache loss changed the current workspace output")
+
+
 HELD = """import importlib, json, os, pathlib, sys
 root, module_root, module_name, damage = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 os.chdir(root)
@@ -159,6 +170,17 @@ cases = [
         "restore original bytes",
         False,
         directory_member,
+    ),
+    d.Case(
+        "attack-cache-current",
+        "",
+        "cache object absent while workspace output matches",
+        "base",
+        "",
+        "unlink cached file object only",
+        "matching workspace stays skip",
+        False,
+        missing_cache_current_disk,
     ),
 ]
 for source in ("local_stage", "external_stage", "external_helper"):
