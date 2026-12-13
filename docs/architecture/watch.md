@@ -194,8 +194,10 @@ Syntax errors or circular dependencies are reported and the Engine waits for a f
 
 Without `--tui`, on `Ctrl+C` at the terminal, and on a `SIGTERM` to the `pivot` command's plain watch or serve mode (once or several times, to the process or its process group), Pivot takes the same steps:
 
-1. Running stages are interrupted mid-stage: each gets `WorkerTerminated` (a `KeyboardInterrupt`), its cleanup runs, and nothing it produced is committed (see [Stopping mid-stage](./execution.md#stopping-mid-stage))
-2. Pivot waits up to 10 s for the workers to exit, then kills any left with their child processes
+1. Each running stage's worker receives the stop. Python delivery and unwinding determine
+   which handlers and cleanup run; nothing a stopped stage produced is committed (see
+   [Stopping mid-stage](./execution.md#stopping-mid-stage)).
+2. Pivot waits within the shared 10 s grace, then kills any workers left with their child processes.
 3. FilesystemSource stops watching
 4. Resources are released
 

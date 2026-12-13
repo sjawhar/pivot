@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import pathlib
@@ -41,10 +42,7 @@ _OBSERVER_PRE_AUDIT_SETUP = """\
     def _helper_refuse_pivot_callbacks(event: str, args: tuple[object, ...]) -> None:
         if event != "sys.monitoring.register_callback" or not args:
             return
-        if getattr(args[-1], "__module__", None) in (
-            "pivot.executor.worker",
-            "pivot.executor._stop_recovery",
-        ):
+        if getattr(args[-1], "__module__", None) == "pivot.executor.worker":
             (gate / "startup-audit-fired").write_text("fired")
             raise PermissionError("startup-register-callback-refused")
 
@@ -71,55 +69,6 @@ _SIMPLE_CALLBACK_HOOK = (
 {pre_setup}
 """
 )
-
-_LEAF_WEAKREF_PIPELINE = """\
-import gc
-import json
-import pathlib
-import subprocess
-import time
-import weakref
-
-from pivot.compose import Pipeline, stage
-
-
-class _LeafToken:
-    pass
-
-
-def _helper_leaf(gate: pathlib.Path, refs: list[weakref.ReferenceType[_LeafToken]]) -> None:
-    token = _LeafToken()
-    refs.append(weakref.ref(token))
-    (gate / "started").write_text("started")
-    time.sleep(600)
-
-
-def _helper_catch_stop(gate: pathlib.Path, refs: list[weakref.ReferenceType[_LeafToken]]) -> str:
-    try:
-        _helper_leaf(gate, refs)
-    except KeyboardInterrupt:
-        return "caught"
-    return "unreached"
-
-
-@stage
-def leaf_pin() -> str:
-    child = subprocess.Popen(["sleep", "600"])
-    pathlib.Path({child_pid!r}).write_text(str(child.pid))
-    gate = pathlib.Path({gate!r})
-    refs: list[weakref.ReferenceType[_LeafToken]] = []
-    outcome = _helper_catch_stop(gate, refs)
-    gc.collect()
-    (gate / "leaf-weakref.json").write_text(json.dumps(dict(
-        outcome=outcome,
-        leaf_alive=refs[0]() is not None,
-    )))
-    return "done"
-
-
-with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
-    leaf_pin()
-"""
 
 _PARENT_DEATH_PIPELINE = """\
 import json
@@ -187,6 +136,7 @@ class _HeldFinalizer:
 
     def __del__(self) -> None:
         self.effects["del_calls"] += 1
+        pathlib.Path({gate!r}, "effects.json").write_text(json.dumps(self.effects))
         sys.modules["sitecustomize"]._helper_hold_callback()
 
 
@@ -269,6 +219,7 @@ class _HeldFinalizer:
 
     def __del__(self) -> None:
         self.effects["del_calls"] += 1
+        pathlib.Path({gate!r}, "effects.json").write_text(json.dumps(self.effects))
         sys.modules["sitecustomize"]._helper_hold_callback()
 
 
@@ -288,6 +239,7 @@ with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
 """
 
 _OBSERVER_IMM_RETURN_PIPELINE = """\
+import gc
 import json
 import pathlib
 import subprocess
@@ -299,8 +251,30 @@ from pivot.compose import Pipeline, stage
 
 def _helper_tick(effects: dict[str, int]) -> int:
     effects["tick_calls"] += 1
+    observer = sys.modules["sitecustomize"]
+    if observer.raised_exception is not None:
+        # The original report is recorded before this body resumes. Keeping its exception
+        # would pin this frame and prevent the caller's return sentinel from being released.
+        observer.raised_exception = None
+        gc.collect()
     value = 1
     return value + 1
+
+
+class _ObserverReturnSamples:
+    def __init__(self, gate: pathlib.Path, effects: dict[str, int]) -> None:
+        self.gate = gate
+        self.effects = effects
+
+    def __del__(self) -> None:
+        if (self.gate / "cleanup-started").exists():
+            return
+        (self.gate / "effects.json").write_text(json.dumps(self.effects))
+        observer = sys.modules["sitecustomize"]
+        observer._helper_record_observer_snapshot("observer-resumed")
+        for _ in range(5):
+            _helper_tick(self.effects)
+        observer._helper_record_observer_snapshot("observer-after")
 
 
 @stage
@@ -314,6 +288,7 @@ def observer_imm_return() -> str:
     for _ in range(3):
         _helper_tick(effects)
     effects["tick_calls"] = 0
+    _return_samples = _ObserverReturnSamples(gate, effects)
     (gate / "started").write_text("started")
     observer._helper_arm_observer()
     try:
@@ -335,47 +310,6 @@ def observer_imm_return() -> str:
 with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
     observer_imm_return()
 """
-
-
-def test_plain_watch_acknowledged_stop_releases_unwound_leaf_locals_before_stage_ends(
-    tmp_path: pathlib.Path, private_tmp: pathlib.Path
-) -> None:
-    """When a helper catches the stop and returns normally, no recovery reference keeps unwound
-    leaf locals alive after stop acknowledgement and garbage collection."""
-    project = tmp_path / "project"
-    child_pid = tmp_path / "child.pid"
-    gate = tmp_path / "gate"
-    gate.mkdir()
-    watch_signals._helper_create_project(
-        project,
-        _LEAF_WEAKREF_PIPELINE.format(child_pid=str(child_pid), gate=str(gate)),
-    )
-    proc = watch_signals._helper_start_watch(project, tmp_path, private_tmp)
-    described = "coordinator SIGTERM while leaf helper sleeps"
-    try:
-        watch_signals._helper_wait_until_ready(proc, tmp_path, gate / "started", private_tmp)
-        child = int(child_pid.read_text())
-        proc.send_signal(signal.SIGTERM)
-        exit_code = watch_signals._helper_wait_for_exit(proc, 30, described, tmp_path)
-        watch_signals._helper_assert_stopped_cleanly(
-            proc.pid,
-            exit_code,
-            described,
-            tmp_path,
-            private_tmp,
-            watch_signals._helper_check_human_stdout,
-        )
-        assert not watch_signals._helper_is_live(child), (
-            f"the stage's child {child} outlived {described}"
-        )
-        watch_signals._helper_assert_stage_not_committed(project, "leaf_pin", described)
-        report: dict[str, Any] = json.loads((gate / "leaf-weakref.json").read_text())
-        assert report["outcome"] == "caught", f"helper did not catch the stop: {report}"
-        assert not report["leaf_alive"], (
-            f"unwound leaf local stayed pinned after stop acknowledgement and gc: {report}"
-        )
-    finally:
-        watch_signals._helper_kill_session(proc)
 
 
 def test_plain_watch_parent_death_with_all_monitoring_ids_occupied_forwards_discarded_report(
@@ -438,20 +372,24 @@ def test_plain_watch_parent_death_with_all_monitoring_ids_occupied_forwards_disc
         assert reports[0]["callback"] == "_HeldFinalizer.__del__", reports
         assert reports[0]["traceback"] is True, reports
         assert reports[0]["err_msg"] is None, reports
+        watch_signals._helper_assert_original_stop_report(gate, "_HeldFinalizer.__del__")
+        members, listing = watch_signals._helper_wait_for_nothing_left(proc.pid, private_tmp)
+        assert not members and not any(name.startswith("pymp-") for name in listing), (
+            f"parent-death shutdown left session processes {members} or TMPDIR entries {listing}"
+        )
         watch_signals._helper_assert_stage_not_committed(project, "parent_death", described)
     finally:
         watch_signals._helper_kill_session(proc)
 
 
-@pytest.mark.parametrize(("pre_setup", "expects_audit"), _FOUR_ENVIRONMENTS)
-def test_plain_watch_short_try_cleanup_before_escaping(
+@pytest.mark.parametrize(("pre_setup", "audit_refuses_callbacks"), _FOUR_ENVIRONMENTS)
+def test_plain_watch_short_try_discard_does_not_reenter_ended_handler(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     pre_setup: str,
-    expects_audit: bool,
+    audit_refuses_callbacks: bool,
 ) -> None:
-    """A short non-loop try block still delivers the recovered stop to its except KeyboardInterrupt
-    cleanup before control escapes outside the try block."""
+    """A discarded stop cannot jump back into a protected region that already ended."""
     project = tmp_path / "project"
     child_pid = tmp_path / "child.pid"
     gate = tmp_path / "gate"
@@ -476,16 +414,17 @@ def test_plain_watch_short_try_cleanup_before_escaping(
         child = int(child_pid.read_text())
         signalled = time.monotonic()
         proc.send_signal(signal.SIGTERM)
-        exit_code = watch_signals._helper_wait_for_exit(proc, 30, described, tmp_path)
-        took = time.monotonic() - signalled
-        if expects_audit:
-            assert (gate / "startup-audit-fired").exists(), (
-                f"startup audit hook did not fire\n{watch_signals._helper_logs(tmp_path)}"
-            )
-        assert not (gate / "left-try-without-stop").exists(), (
-            "control escaped the short try block before stop recovery fired\n"
-            + watch_signals._helper_logs(tmp_path)
+        watch_signals._helper_wait_for_worker_exit(
+            int((gate / "worker.pid").read_text()), signalled, tmp_path, at_grace=True
         )
+        exit_code = watch_signals._helper_wait_for_exit(
+            proc, max(0.1, 20 - (time.monotonic() - signalled)), described, tmp_path
+        )
+        took = time.monotonic() - signalled
+        assert (gate / "left-try-without-stop").read_text() == "2", watch_signals._helper_logs(
+            tmp_path
+        )
+        assert not (gate / "cleanup-started").exists(), watch_signals._helper_logs(tmp_path)
         watch_signals._helper_assert_callback_stage_stopped(
             session=proc.pid,
             exit_code=exit_code,
@@ -501,9 +440,11 @@ def test_plain_watch_short_try_cleanup_before_escaping(
         )
         effects: dict[str, int] = json.loads((gate / "effects.json").read_text())
         assert effects["del_calls"] == 1, f"finalizer ran more than once: {effects}"
-        assert not watch_signals._helper_read_jsonl(gate / "reports.jsonl"), (
-            watch_signals._helper_logs(tmp_path)
-        )
+        watch_signals._helper_assert_original_stop_report(gate, "_HeldFinalizer.__del__")
+        if audit_refuses_callbacks:
+            assert not (gate / "startup-audit-fired").exists(), (
+                "cancellation attempted to register a monitoring callback"
+            )
     finally:
         watch_signals._helper_kill_session(proc)
 
@@ -516,16 +457,15 @@ def test_plain_watch_short_try_cleanup_before_escaping(
         pytest.param(_IMM_RETURN_BARE_END_BODY, id="bare-end-of-function"),
     ],
 )
-@pytest.mark.parametrize(("pre_setup", "expects_audit"), _FOUR_ENVIRONMENTS)
-def test_plain_watch_immediate_return_try_cleanup(
+@pytest.mark.parametrize(("pre_setup", "audit_refuses_callbacks"), _FOUR_ENVIRONMENTS)
+def test_plain_watch_immediate_return_never_commits_after_discard(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     try_body: str,
     pre_setup: str,
-    expects_audit: bool,
+    audit_refuses_callbacks: bool,
 ) -> None:
-    """A catch-only try block whose finalizer precedes an immediate or implicit return still
-    delivers the recovered stop to except KeyboardInterrupt without repeating del."""
+    """Final DELETE_FAST and immediate or implicit return cannot commit cancelled output."""
     project = tmp_path / "project"
     child_pid = tmp_path / "child.pid"
     gate = tmp_path / "gate"
@@ -550,12 +490,14 @@ def test_plain_watch_immediate_return_try_cleanup(
         child = int(child_pid.read_text())
         signalled = time.monotonic()
         proc.send_signal(signal.SIGTERM)
-        exit_code = watch_signals._helper_wait_for_exit(proc, 30, described, tmp_path)
+        watch_signals._helper_wait_for_worker_exit(
+            int((gate / "worker.pid").read_text()), signalled, tmp_path
+        )
+        exit_code = watch_signals._helper_wait_for_exit(
+            proc, max(0.1, 20 - (time.monotonic() - signalled)), described, tmp_path
+        )
         took = time.monotonic() - signalled
-        if expects_audit:
-            assert (gate / "startup-audit-fired").exists(), (
-                f"startup audit hook did not fire\n{watch_signals._helper_logs(tmp_path)}"
-            )
+        assert not (gate / "cleanup-started").exists(), watch_signals._helper_logs(tmp_path)
         watch_signals._helper_assert_callback_stage_stopped(
             session=proc.pid,
             exit_code=exit_code,
@@ -574,9 +516,11 @@ def test_plain_watch_immediate_return_try_cleanup(
         )
         effects: dict[str, int] = json.loads((gate / "effects.json").read_text())
         assert effects["del_calls"] == 1, f"del finalizer ran more than once: {effects}"
-        assert not watch_signals._helper_read_jsonl(gate / "reports.jsonl"), (
-            watch_signals._helper_logs(tmp_path)
-        )
+        watch_signals._helper_assert_original_stop_report(gate, "_HeldFinalizer.__del__")
+        if audit_refuses_callbacks:
+            assert not (gate / "startup-audit-fired").exists(), (
+                "cancellation attempted to register a monitoring callback"
+            )
     finally:
         watch_signals._helper_kill_session(proc)
 
@@ -588,17 +532,16 @@ def test_plain_watch_immediate_return_try_cleanup(
         pytest.param("trace", watch_signals._helper_check_trace_normal, id="trace"),
     ],
 )
-@pytest.mark.parametrize(("pre_setup", "expects_audit"), _OBSERVER_ENVIRONMENTS)
-def test_plain_watch_observer_immediate_return_try_cleanup(
+@pytest.mark.parametrize(("pre_setup", "audit_refuses_callbacks"), _OBSERVER_ENVIRONMENTS)
+def test_plain_watch_observer_immediate_return_preserves_events_without_reentry(
     tmp_path: pathlib.Path,
     private_tmp: pathlib.Path,
     observer_kind: str,
     check_observer: Callable[[dict[str, Any], dict[str, Any]], None],
     pre_setup: str,
-    expects_audit: bool,
+    audit_refuses_callbacks: bool,
 ) -> None:
-    """An observer callback dropping a finalizer during `try: tick(); return` still runs
-    except KeyboardInterrupt cleanup, preserves observer events, and does not repeat tick()."""
+    """Normal return after a discarded observer stop preserves events without reentering except."""
     project = tmp_path / "project"
     child_pid = tmp_path / "child.pid"
     gate = tmp_path / "gate"
@@ -625,12 +568,14 @@ def test_plain_watch_observer_immediate_return_try_cleanup(
         child = int(child_pid.read_text())
         signalled = time.monotonic()
         proc.send_signal(signal.SIGTERM)
-        exit_code = watch_signals._helper_wait_for_exit(proc, 30, described, tmp_path)
+        watch_signals._helper_wait_for_worker_exit(
+            int((gate / "worker.pid").read_text()), signalled, tmp_path
+        )
+        exit_code = watch_signals._helper_wait_for_exit(
+            proc, max(0.1, 20 - (time.monotonic() - signalled)), described, tmp_path
+        )
         took = time.monotonic() - signalled
-        if expects_audit:
-            assert (gate / "startup-audit-fired").exists(), (
-                f"startup audit hook did not fire\n{watch_signals._helper_logs(tmp_path)}"
-            )
+        assert not (gate / "cleanup-started").exists(), watch_signals._helper_logs(tmp_path)
         watch_signals._helper_assert_callback_stage_stopped(
             session=proc.pid,
             exit_code=exit_code,
@@ -645,14 +590,106 @@ def test_plain_watch_observer_immediate_return_try_cleanup(
             child_pid=child,
         )
         effects: dict[str, int] = json.loads((gate / "effects.json").read_text())
-        assert effects["try_entries"] == 1, f"try body ran more than once before cleanup: {effects}"
-        assert effects["tick_calls"] <= 1, f"tick() ran more than once before cleanup: {effects}"
+        assert effects["try_entries"] == 1, f"try body ran more than once: {effects}"
+        assert effects["tick_calls"] <= 1, f"tick() ran more than once before return: {effects}"
         before = json.loads((gate / "observer-before.json").read_text())
         after = json.loads((gate / "observer-after.json").read_text())
         after["resumed"] = json.loads((gate / "observer-resumed.json").read_text())
         check_observer(before, after)
-        assert not watch_signals._helper_read_jsonl(gate / "reports.jsonl"), (
-            watch_signals._helper_logs(tmp_path)
+        watch_signals._helper_assert_original_stop_report(gate, "_HeldFinalizer.__del__")
+        if audit_refuses_callbacks:
+            assert not (gate / "startup-audit-fired").exists(), (
+                "cancellation attempted to replace a stage monitoring callback"
+            )
+    finally:
+        watch_signals._helper_kill_session(proc)
+
+
+_BLOCKING_C_PIPELINE = """\
+import ctypes
+import os
+import pathlib
+import signal
+import subprocess
+
+from pivot.compose import Pipeline, stage
+
+
+@stage
+def blocking_c() -> str:
+    child = subprocess.Popen(["sleep", "600"])
+    pathlib.Path({child_pid!r}).write_text(str(child.pid))
+    gate = pathlib.Path({gate!r})
+    read_fd, write_fd = os.pipe()
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.read.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+    libc.read.restype = ctypes.c_ssize_t
+    buffer = ctypes.create_string_buffer(1)
+    signal.siginterrupt(signal.SIGTERM, False)
+    signal.siginterrupt(signal.SIGINT, False)
+    (gate / "worker.pid").write_text(str(os.getpid()))
+    (gate / "started").write_text("started")
+    try:
+        libc.read(read_fd, buffer, 1)
+        (gate / "c-returned").write_text("returned")
+    except KeyboardInterrupt:
+        (gate / "cleanup-started").write_text("interrupted")
+        raise
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    return "done"
+
+
+with Pipeline("test", root=pathlib.Path(__file__).parent) as pipeline:
+    blocking_c()
+"""
+
+
+def _helper_worker_blocks_in_pipe_read(worker_pid: int) -> bool:
+    return pathlib.Path(f"/proc/{worker_pid}/wchan").read_text().strip().endswith("pipe_read")
+
+
+def test_plain_watch_c_call_past_grace_is_killed_without_committing(
+    tmp_path: pathlib.Path, private_tmp: pathlib.Path
+) -> None:
+    """A real restarting libc read defers Python delivery until the supervisor's hard deadline."""
+    project = tmp_path / "project"
+    child_pid = tmp_path / "child.pid"
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    watch_signals._helper_create_project(
+        project, _BLOCKING_C_PIPELINE.format(child_pid=str(child_pid), gate=str(gate))
+    )
+    proc = watch_signals._helper_start_watch(project, tmp_path, private_tmp)
+    described = "coordinator SIGTERM while a real libc read stays blocked"
+    try:
+        watch_signals._helper_wait_until_ready(proc, tmp_path, gate / "started", private_tmp)
+        worker_pid = int((gate / "worker.pid").read_text())
+        child = int(child_pid.read_text())
+        watch_signals._helper_wait_until(
+            proc,
+            tmp_path,
+            "worker entered the blocking C read",
+            functools.partial(_helper_worker_blocks_in_pipe_read, worker_pid),
         )
+        signalled = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        watch_signals._helper_wait_for_worker_exit(worker_pid, signalled, tmp_path, at_grace=True)
+        exit_code = watch_signals._helper_wait_for_exit(
+            proc, max(0.1, 20 - (time.monotonic() - signalled)), described, tmp_path
+        )
+        watch_signals._helper_assert_stopped_cleanly(
+            proc.pid,
+            exit_code,
+            described,
+            tmp_path,
+            private_tmp,
+            watch_signals._helper_check_human_stdout,
+        )
+        assert not (gate / "c-returned").exists(), watch_signals._helper_logs(tmp_path)
+        assert not (gate / "cleanup-started").exists(), watch_signals._helper_logs(tmp_path)
+        assert not watch_signals._helper_is_live(child), f"stage child {child} outlived {described}"
+        watch_signals._helper_assert_stage_not_committed(project, "blocking_c", described)
     finally:
         watch_signals._helper_kill_session(proc)

@@ -35,7 +35,6 @@ import termios
 import textwrap
 import threading
 import time
-import types as stdlib_types
 import weakref
 import zipfile
 import zipimport
@@ -67,7 +66,7 @@ from tests import helpers
 if TYPE_CHECKING:
     import multiprocessing as mp
     from collections.abc import Callable, Mapping
-    from types import FrameType, ModuleType
+    from types import ModuleType
 
 
 def _drain(output_queue: mp.Queue[OutputMessage]) -> list[OutputMessage]:
@@ -3130,7 +3129,7 @@ class _DiscardingStopFinalizer:
 
     def __del__(self) -> None:
         try:
-            worker._raise_stop(sys._getframe(0))
+            worker._interrupt_stage(signal.SIGINT, None)
         except worker.WorkerTerminated as exc:
             self.raised.append(exc)
             raise
@@ -3140,19 +3139,16 @@ _UNRECOVERABLE_RAISED: list[worker.WorkerTerminated] = []
 _UNRECOVERABLE_OBSERVED: list[str] = []
 
 
-def _helper_unrecoverable_discard(data: str) -> str:
-    worker._stop.stop_requested = True
+def _helper_discarded_stop(data: str) -> str:
     subject = _DiscardingStopFinalizer(_UNRECOVERABLE_RAISED)
     del subject
     _UNRECOVERABLE_OBSERVED.append("discard returned")
-    try:
-        worker._interrupt_stage(signal.SIGINT, sys._getframe(0))
-    except worker.WorkerTerminated:
-        _UNRECOVERABLE_OBSERVED.append("next stop delivered")
+    worker._interrupt_stage(signal.SIGINT, None)
+    _UNRECOVERABLE_OBSERVED.append("next stop returned")
     return data
 
 
-def test_recover_discarded_stop_forwards_report_and_clears_latch_when_no_recovery_channel_is_available(
+def test_discarded_stop_reaches_unraisablehook_without_reinterrupting_or_committing(
     monkeypatch: pytest.MonkeyPatch,
     project: pathlib.Path,
     worker_env: pathlib.Path,
@@ -3164,20 +3160,17 @@ def test_recover_discarded_stop_forwards_report_and_clears_latch_when_no_recover
     monkeypatch.setattr(sys.modules[__name__], "_UNRECOVERABLE_RAISED", raised)
     monkeypatch.setattr(sys.modules[__name__], "_UNRECOVERABLE_OBSERVED", observed)
     stop = worker._StopState()
-    stop.recovery.previous_unraisablehook = forwarded.append
     monkeypatch.setattr(worker, "_stop", stop)
-    monkeypatch.setattr(sys, "unraisablehook", worker._recover_discarded_stop)
+    monkeypatch.setattr(sys, "unraisablehook", forwarded.append)
     result = worker.execute_stage(
         helpers.WORKER_STAGE,
-        helpers.worker_stage_info(
-            _helper_unrecoverable_discard, project, worker_env, no_commit=False
-        ),
+        helpers.worker_stage_info(_helper_discarded_stop, project, worker_env, no_commit=False),
         worker_env,
         output_queue,
     )
 
     assert result["status"] == StageStatus.FAILED, result["reason"]
-    assert observed == ["discard returned", "next stop delivered"], observed
+    assert observed == ["discard returned", "next stop returned"], observed
     assert not helpers.worker_output_path(project).exists(), "a cancelled result writes no output"
     stage_lock = lock.StageLock(helpers.WORKER_STAGE, lock.get_stages_dir(project / ".pivot"))
     assert not stage_lock.path.exists(), "a cancelled result commits no lock"
@@ -3189,138 +3182,24 @@ def test_recover_discarded_stop_forwards_report_and_clears_latch_when_no_recover
     assert forwarded[0].err_msg is None
 
 
-def _helper_traced_target() -> None:
-    _ = 1
-
-
-def _helper_local_trace(observed: list[bool], frame: FrameType, event: str, _arg: Any) -> Any:
-    if frame.f_code is _helper_traced_target.__code__ and event == "line":
-        observed.append(worker._in_active_trace_callback(sys._getframe(0)))
-    return frame.f_trace
-
-
-class _LocalTraceObserver:
-    observed: list[bool]
-
-    def __init__(self, observed: list[bool]) -> None:
-        self.observed = observed
-
-    def trace(self, frame: FrameType, event: str, arg: Any) -> Any:
-        return _helper_local_trace(self.observed, frame, event, arg)
-
-    def __call__(self, frame: FrameType, event: str, arg: Any) -> Any:
-        return _helper_local_trace(self.observed, frame, event, arg)
-
-
-def _helper_function_local_trace(frame: FrameType, event: str, _arg: Any) -> Any:
-    if frame.f_code is _helper_traced_target.__code__ and event == "line":
-        trace = cast("stdlib_types.FunctionType", frame.f_trace)
-        observed = cast("list[bool]", trace.__dict__["observed"])
-        observed.append(worker._in_active_trace_callback(sys._getframe(0)))
-    return frame.f_trace
-
-
-def _helper_global_trace(local_trace: Any, frame: FrameType, _event: str, _arg: Any) -> Any:
-    if frame.f_code is _helper_traced_target.__code__:
-        return local_trace
-    return None
-
-
-@pytest.mark.parametrize("form", ["function", "bound-method", "callable", "partial"])
-def test_delegated_local_trace_callback_is_recognized_without_replacing_observers(
-    form: str,
-) -> None:
-    observed = list[bool]()
-    observer = _LocalTraceObserver(observed)
-    function_trace = stdlib_types.FunctionType(
-        _helper_function_local_trace.__code__, _helper_function_local_trace.__globals__
-    )
-    function_trace.__dict__["observed"] = observed
-    tracers = {
-        "function": function_trace,
-        "bound-method": observer.trace,
-        "callable": observer,
-        "partial": functools.partial(_helper_local_trace, observed),
-    }
-    global_trace = functools.partial(_helper_global_trace, tracers[form])
-    previous = sys.gettrace()
-    try:
-        sys.settrace(global_trace)
-        _helper_traced_target()
-        assert sys.gettrace() is global_trace, (
-            "callback detection must leave the observer installed"
-        )
-    finally:
-        sys.settrace(previous)
-
-    assert observed and all(observed), (
-        "a delegated local callback is still an active trace callback"
-    )
-
-
-def _helper_local_trace_helper(
-    observed: list[bool], frame: FrameType, event: str, _arg: Any
-) -> Any:
-    if frame.f_code is _helper_traced_target.__code__ and event == "line":
-        observed.append(worker._in_active_trace_callback(sys._getframe(0)))
-    return frame.f_trace
-
-
-def _helper_nested_local_trace(observed: list[bool], frame: FrameType, event: str, arg: Any) -> Any:
-    return _helper_local_trace_helper(observed, frame, event, arg)
-
-
-def test_helper_called_inside_delegated_local_trace_callback_is_recognized() -> None:
-    observed = list[bool]()
-    local_trace = functools.partial(_helper_nested_local_trace, observed)
-    global_trace = functools.partial(_helper_global_trace, local_trace)
-    previous = sys.gettrace()
-    try:
-        sys.settrace(global_trace)
-        _helper_traced_target()
-    finally:
-        sys.settrace(previous)
-
-    assert observed and all(observed), (
-        "nested helpers inside a local tracer are still in the callback"
-    )
-
-
-def _helper_raise_stop_holding_local(
-    references: list[weakref.ReferenceType[_Big]], origin: FrameType
-) -> None:
+def _helper_raise_stop_holding_local(references: list[weakref.ReferenceType[_Big]]) -> None:
     value = _Big()
     references.append(weakref.ref(value))
-    exc = worker.WorkerTerminated()
-    worker._stop.recovery.begin(exc, sys._getframe(0), (origin,))
-    raise exc
+    worker._interrupt_stage(signal.SIGINT, None)
 
 
-def _helper_acknowledge_stop(
-    references: list[weakref.ReferenceType[_Big]], acknowledgement: str
+def test_stopped_stage_releases_unwound_leaf_locals_without_uncancelling(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    frame = sys._getframe(0)
-    with contextlib.suppress(worker.WorkerTerminated):
-        _helper_raise_stop_holding_local(references, frame)
-    worker._stop.recovery.mode = "tracking"
-    if acknowledgement == "return":
-        worker._on_track_return(frame.f_code, 0, None)
-        return
-    worker._on_track_instruction(frame.f_code, 0, frame)
-
-
-@pytest.mark.parametrize("acknowledgement", ["return", "instruction"])
-def test_acknowledged_stop_releases_unwound_leaf_locals_without_uncancelling(
-    monkeypatch: pytest.MonkeyPatch, acknowledgement: str
-) -> None:
-    stop = worker._StopState(stop_requested=True, exit_requested=True)
+    stop = worker._StopState(stage_running=True, exit_requested=True)
     monkeypatch.setattr(worker, "_stop", stop)
     references = list[weakref.ReferenceType[_Big]]()
-    _helper_acknowledge_stop(references, acknowledgement)
+    with contextlib.suppress(worker.WorkerTerminated):
+        _helper_raise_stop_holding_local(references)
     gc.collect()
 
     assert len(references) == 1 and references[0]() is None, (
-        "acknowledgement pins unwound leaf locals"
+        "a stopped stage must not pin unwound leaf locals"
     )
     with pytest.raises(worker.WorkerTerminated):
         worker._raise_if_stopped()

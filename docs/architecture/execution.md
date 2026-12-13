@@ -1115,55 +1115,35 @@ worker starts with `SIGTERM` and `SIGINT` blocked and unblocks them once its han
 installed, then takes the stop as an idle worker does. The worker's bootstrap goes through a
 file, so a stalled starting worker never blocks Pivot's stop.
 
-Each running stage gets `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, raised where it is, so its `except KeyboardInterrupt` cleanup, `finally` blocks and context managers run, as they would for `Ctrl+C` in a plain Python program. Then:
+Pivot sends the stop to the warm reusable worker that runs the stage exclusively.
+`worker.terminate` sends SIGTERM to its main thread (`tgkill`, falling back to `os.kill`).
+The handler raises `pivot.executor.worker.WorkerTerminated`, a `KeyboardInterrupt`, once,
+subject to ordinary Python signal delivery. The stage's `except KeyboardInterrupt` handlers,
+`finally` blocks and context managers run only where ordinary exception unwinding reaches them
+and within the remaining grace.
 
-- The stage fails and nothing it produced is committed: no output enters the cache and no lock is written, even if the stage caught the exception and returned a value.
-- The worker exits once the stage has unwound and Pivot has let it go, and no later than `worker.TERMINATION_GRACE_S` (10 s) after it was told to stop, whatever the stage does. Pivot lets a worker go when it takes it out of loky's executor (`WorkerPool.hard_cancel`, before it signals each worker) or when Pivot dies. A `SIGTERM` to the whole process group (systemd, GNU `timeout`) can reach a worker first: the worker then waits, running no further stage, until Pivot takes it out or dies, because loky takes a listed worker that exits for a broken pool and kills every other worker, which would cut off their cleanup. Before exiting, the worker kills every process still descended from it. A process that detached (double-forked, a daemon, or orphaned when its parent exited) is not reached; the stage's cleanup must stop it, as it must stop a container, which the Docker daemon runs.
-- Pivot itself (on `Ctrl+C`, a `SIGTERM` that it handles as `Ctrl+C`, or a confirmed quit of the TUI in run mode) waits up to the same 10 s for its workers, then kills any left with their child processes.
+- Nothing a stopped stage produced is committed: no output enters the cache and no lock is
+  written, even if the stage catches the exception or Python discards it and the stage returns.
+- All stop paths share one `worker.TERMINATION_GRACE_S` (10 s) grace from the first stop.
+  Later signals neither raise the exception again nor restart the grace. Forced termination
+  may cut cleanup short.
+- The worker exits once the stage has unwound and Pivot has let it go. Pivot lets a worker go
+  after taking it out of loky's executor (`WorkerPool.hard_cancel`, before permitting its exit
+  and signalling it), or when Pivot dies. A process-group SIGTERM can reach a listed worker
+  first: it waits, running no further stage, until Pivot takes it out or dies. Otherwise loky
+  would treat its exit as a broken pool and kill the other workers during their cleanup.
+- Pivot's own stop waits within the same grace, then SIGKILLs remaining workers and their
+  descendants. A worker's hard-stop timer also enforces the deadline if Pivot cannot stop it.
+- Before exiting, the worker kills every process still descended from it. Detached processes
+  (double-forked, daemonized, or orphaned when their parent exited) and containers run by the
+  Docker daemon are outside that tree; stopping them needs stage cleanup.
 
-At worker startup, Pivot reserves one `sys.monitoring` tool ID for the worker's lifetime (ID `4`,
-else `3`, else `5`, leaving debugger `0`, coverage `1`, and profiler `2` free) and registers its
-recovery callbacks once with zero event masks enabled while idle, so a later
-`sys.monitoring.register_callback` audit hook does not block recovery. When a stop raises
-`WorkerTerminated`, Pivot tracks live delivery on the interrupted stage frames so it distinguishes
-an unresumed raise discarded at a C boundary from a delivered stop replayed during cleanup. If
-Python discards that exact `WorkerTerminated` instance inside a weakref callback, `__del__`
-finalizer, or a `sys.monitoring`/`sys.settrace` callback's finalizer, or if a stop arrives while
-Pivot's chained `sys.unraisablehook` is running, Pivot shields the hook chain and arms a bounded
-ancestor continuation that redelivers the stop on the next non-`NOP` instruction or unwind of an
-enclosing stage frame down to `execute_stage`. Each code object whose local `INSTRUCTION` events
-Pivot clears still has an origin, continuation, live or retiring frame available to restoration.
-Pivot restores `f_trace_opcodes` through those frames before releasing them, including when traced
-frames from earlier calls to the same function have already been freed. It does not call
-`sys.monitoring.restart_events()`, leaving other monitoring tools' `DISABLE`d locations intact.
-Recovery never extends the 10 s grace. Every non-discard unraisable report (as well as any discard
-report for which continuation cannot be armed) is forwarded unchanged to the previous hook. The
-reserved ID is unavailable to stage tools: requesting that ID raises CPython's `ValueError`.
-
-Startup registration is attempted only once. If a later callback registration fails, Pivot
-removes the callbacks already installed before releasing the ID. If an audit hook refuses removal
-of an installed callback, Pivot keeps the ID owned with zero local and global event masks, but
-never uses the incomplete registration for recovery. Repeated initialization neither retries the
-registration nor consumes another slot. An ID is released only when no Pivot callback remains.
-
-When no `sys.monitoring` continuation can be armed (for example because IDs 3, 4, and 5 are
-already occupied before worker startup, an audit hook already refuses
-`sys.monitoring.register_callback` at startup, or a monitoring call fails mid-arming), Pivot
-leaves every existing monitoring and tracing tool untouched and falls back to deferred
-main-thread signal redelivery from the worker's watchdog thread (`tgkill`, falling back to `os.kill`
-when `tgkill` is unavailable, and to `pthread_kill` only if that raises). The watchdog shields
-`sys.unraisablehook` and active `sys.settrace` callbacks (including delegated local tracers),
-then redelivers the stop signal once execution leaves them so the stage's `KeyboardInterrupt`
-cleanup runs within the original 10 s grace. If neither monitoring nor the watchdog can arm
-recovery, the discarded report is forwarded unchanged and `interrupted` is cleared so a later
-signal can still interrupt.
-
-A stage that replaces `sys.unraisablehook`, rewrites `exc.__traceback__` (for example with
-`with_traceback(None)`), clears exceptions in native code without reporting, or runs an observer
-that catches and swallows the stop itself can bypass recovery. Any report Pivot receives but
-cannot recover is forwarded unchanged; the 10 s grace still bounds a swallowed stop.
-
-A cleanup that must finish therefore has 10 s: remove a container with `docker rm --force`, which takes about a second, not `docker stop`, which waits 10 s for the container by default.
+CPython may discard the stop exception in a weakref callback or `__del__` finalizer, or defer
+signal handling during a C call. A stop in these cases need not enter user cleanup before the
+deadline. Ordinary delivery cannot return to a protected region that has already ended.
+The hard-stop deadline and output guards still apply. Pivot does not replace or reset monitoring,
+tracing, profiling or unraisable hooks for cancellation. Discarded exceptions keep Python's normal
+reporting.
 
 ## Explain Mode
 
