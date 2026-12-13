@@ -169,8 +169,7 @@ error names the first difference and the source files. A pipeline cannot include
 itself.
 
 Included stage or template metadata nested too deep for Python's stack is refused with an error
-naming both pipelines and the stage or template, and `include()` rolls back. Non-strict `--all`
-discovery skips the failing pipeline and keeps its valid siblings.
+naming both pipelines and the stage or template, and `include()` rolls back.
 
 A pipeline resolves `core.state_dir` when it loads, and its stages and caches
 use that directory. That includes the fallback to `.pivot` when the value, or

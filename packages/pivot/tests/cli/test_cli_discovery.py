@@ -194,26 +194,73 @@ def test_all_nonstrict_skips_deep_compose_pipeline_and_keeps_valid(
         assert _helper_git_status(cwd) == status
 
 
-def test_all_nonstrict_skips_deep_included_pipeline_and_keeps_valid(
+def test_all_refuses_pipeline_too_deep_to_combine(
     runner: click.testing.CliRunner, tmp_path: pathlib.Path
 ) -> None:
+    """Combining the pipelines of `--all` has no per-pipeline fallback: a pipeline too deep to
+    include refuses the command, as any other include conflict does."""
     with isolated_pivot_dir(runner, tmp_path) as cwd:
         (cwd / "good").mkdir()
         (cwd / "good" / "pipeline.py").write_text(_GOOD_PIPELINE)
         (cwd / "broken").mkdir()
-        broken_file = cwd / "broken" / "pipeline.py"
-        broken_file.write_text(_DEEP_PARAMS_PIPELINE)
+        (cwd / "broken" / "pipeline.py").write_text(_DEEP_PARAMS_PIPELINE)
         _helper_init_git(cwd)
         before = _helper_project_files(cwd)
         status = _helper_git_status(cwd)
-        result = runner.invoke(cli.cli, ["list", "--all", "--json"])
-        assert result.exit_code == 1, result.output
-        assert [stage["name"] for stage in json.loads(result.stdout)["stages"]] == ["good/kept"]
-        deep_input_support.assert_no_generic_report(result.stderr)
-        assert (
-            f"--all: failed to load pipeline from {broken_file}, skipping "
-            + "(Pipeline 'all' cannot include stage 'broken/bad' from 'broken': "
-            + "metadata is nested too deep)"
-        ) in result.stderr, result.stderr
+        result = runner.invoke(cli.cli, ["--quiet", "list", "--all", "--json"])
+        deep_input_support.assert_cli_refusal(
+            result,
+            "Pipeline 'all' cannot include stage 'broken/bad' from 'broken': "
+            + "metadata is nested too deep",
+        )
         assert _helper_project_files(cwd) == before
         assert _helper_git_status(cwd) == status
+
+
+_BINDING_PIPELINE = """\
+import pathlib
+from typing import Annotated
+from pivot import Pipeline, loaders, stage
+
+with Pipeline("NAME") as pipeline:
+    raw = pipeline.input("raw", path="data/raw/FILE.txt")
+
+    @stage
+    def s_NAME(src: Annotated[pathlib.Path, loaders.PathOnly()]) -> Annotated[str, loaders.Text()]:
+        return src.read_text()
+
+    s_NAME(src=raw)
+"""
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(["--quiet", "list", "--all"], id="list-all-nonstrict"),
+        pytest.param(["--quiet", "repro", "--all", "--dry-run"], id="repro-all-dry-run-nonstrict"),
+        pytest.param(["--quiet", "track", "data/other.txt"], id="track-strict"),
+    ],
+)
+def test_all_discovery_keeps_include_conflict_refusal(
+    runner: click.testing.CliRunner, tmp_path: pathlib.Path, argv: list[str]
+) -> None:
+    """Combining pipelines refuses conflicts before producing a partial list or plan, in both
+    strict and non-strict discovery."""
+    conflict = (
+        "Input binding conflict: input 'raw' is bound to 'data/raw/x1.txt' and "
+        + "'data/raw/x2.txt' in different pipelines."
+    )
+    with isolated_pivot_dir(runner, tmp_path) as cwd:
+        (cwd / "data" / "raw").mkdir(parents=True)
+        (cwd / "data" / "other.txt").write_text("other")
+        for name, data_file in (("a", "x1"), ("b", "x2")):
+            (cwd / "data" / "raw" / f"{data_file}.txt").write_text(name)
+            (cwd / name).mkdir()
+            (cwd / name / "pipeline.py").write_text(
+                _BINDING_PIPELINE.replace("NAME", name).replace("FILE", data_file)
+            )
+        result = runner.invoke(cli.cli, argv)
+        assert result.exit_code == 1, result.output
+        assert result.stdout == "", result.stdout
+        assert result.stderr == f"Error: {conflict}\n", result.stderr
+        assert not (cwd / "data" / "other.txt.pvt").exists()
