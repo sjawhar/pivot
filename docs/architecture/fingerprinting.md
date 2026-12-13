@@ -123,30 +123,44 @@ every eligible key's records (both distinct-tag and tied-tag records). Projectio
 key compute no relation digest and keep their manifests byte for byte.
 
 The relation graph retains every vertex reachable from the projection root: walk-node views,
-binding holders, ambiguous member or mapping-entry occurrences, and read-caused leaf vertices
-(`byname:`, `module:`, `submodule:`). Every write caused by a read attaches to the step that read
-it: each callable's code digest, contribution and coverage sit on the callee vertex, and each
-library-module, module-coverage or submodule write is a leaf vertex reached by its step label
-(`dist:` remains post-projection metadata outside the graph). An occurrence groups all reports from
-one member or entry, including nested groups; an entry also keeps its key and value form texts, so
-scalar values need no report of their own. Memoized subtrees re-emit those boundaries with their
-reports. Edges retain selector labels, holder lenses and reach multiplicities, without addresses or
-native iteration positions.
+binding holders, identity hubs, ambiguous member or mapping-entry occurrences, and read-caused leaf
+vertices (`byname:`, `module:`, `submodule:`). Each callable's code, contributions and coverage
+belong to its own vertex; module coverage stays on the step that read it. `dist:` remains
+post-projection metadata outside the graph.
 
-Counting colour refinement starts from each vertex's local label (own node code/contributions,
-holder observations, occurrence labels, or leaf entry labels), then hashes each colour with its
-sorted labelled child-colour multiset until the number of classes stops growing. The sorted stable
-quotient and root colour are hashed once, and that digest is reused for every rendered record.
-Shared equal-content descendants and equal-content copies have the same counting unfolding.
-No additional user value is read.
+References to reached user objects target their actual identity hubs, not only their qualified
+names. A hub joins every view and binding holder of one object, including the class and loader
+views of one class and a user module's namespace holders. Registrations retain an incidence
+linking the implementation and registered type; slot and loader-member references retain the
+declaring class. Library objects and modules keep their by-name boundary.
 
-Refinement uses at most one round per final colour class. With V vertices, E edges and R rounds,
-its bookkeeping grows as R × (V + E), plus outgoing-edge sorting and serialization. Same-code
-chains require rounds proportional to depth D, giving quadratic vertex/edge work. The measured
-chains took D rounds at depths D = 10, 100 and 1,000.
-Build-farm measurements at 1,000 distinct-code functions took 3 rounds and 31 ms of CPU time;
-the same-code chain at depth 1,000 took 4.0 s. Only projections with a `values:` entry pay this
-cost; none of the 3,407 stages in the compatibility corpus computes the relation digest.
+Non-admitting identity reports share the form's report stream and occurrence boundaries.
+Occurrences group the reports from one unordered member or mapping entry; entries also retain
+key and value form texts. Memoized forms replay the same paths, multiplicities and nested groups.
+Quiet class metadata retains field and private-attribute names and positional roles, not a flat
+set of referenced objects. Its full relation form is cached only for the current fingerprint
+pass, independently of an ordinary AST-digest cache hit. This adds no user-value read, code
+walk, admission or refusal.
+
+Two-way colour refinement starts with the root distinguished and uses exact integer ranks for
+each vertex's local label and its labelled incoming and outgoing colour multisets. Refinement
+is an accelerator, not a graph-equivalence test. When a colour class still contains several
+vertices, an invariant rule chooses a class and the search individualizes each candidate.
+Each discrete leaf orders the original local labels, the complete directed labelled adjacency
+with multiplicities and self-loops, and the root's position. The least full certificate is
+hashed once and reused for every eligible key's records.
+
+Equal full leaf certificates establish automorphisms. Pruning uses their orbit closure only
+when they fix the current ordered prefix point by point and map a branch to one already
+explored. Matching colours or partial hashes never justify pruning. There is no quotient
+fallback, address-based tie-break or size/depth/time cutoff.
+
+For V vertices, E directed edges and R rounds, refinement bookkeeping is proportional to
+R × (V + 2E), plus multiset sorting. Same-code chains can require rounds proportional to their
+depth. Exact search can require exponentially many branches; discovered automorphisms avoid
+repeating equivalent branches. Sharing and equal-content copies can therefore have different
+manifests when `values:` is present. Projections without an eligible `values:` key perform
+neither refinement nor search and retain their existing manifests.
 
 Only an eligible key with tied tags chooses its ordinary value deterministically: the least
 final `node.entries[key]` value among contributing nodes, never an overwritten historical write.

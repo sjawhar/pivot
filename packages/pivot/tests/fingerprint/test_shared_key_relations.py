@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import cmath
 import functools
-import json
 import math
 import os
 import pathlib
@@ -349,6 +348,42 @@ with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
     print(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
     print("first-formed:" + first_formed, file=sys.stderr)
     print("executed-output:" + json.dumps(output, separators=(",", ":")), file=sys.stderr)
+"""
+
+_NAMESPACE_PROCESS_MANIFEST = """import functools
+import json
+import pathlib
+import sys
+
+import pytest
+from tests.fingerprint import source_races
+
+from pivot import api
+
+
+root = pathlib.Path(sys.argv[1])
+container = {"set": set, "frozenset": frozenset}[sys.argv[2]]
+namespace_count = int(sys.argv[3])
+with api.project_scope(root), pytest.MonkeyPatch.context() as patch:
+    config_route = source_races.Route(root, "cfg", "project")
+    configs = [config_route.load(patch) for _ in range(namespace_count)]
+    helper_route = source_races.Route(root, "held", "project")
+    helpers = []
+    for label in sys.argv[4]:
+        helper = helper_route.load(patch)
+        patch.setattr(helper, "LABEL", label)
+        patch.setattr(helper, "CFG", configs["abc".index(label) % namespace_count])
+        helpers.append(helper.helper)
+    module = source_races.Route(root, "pipeline", "project").load(patch)
+    patch.setattr(module, "_BOUND", functools.partial(module._helper_collect, container(helpers)))
+    info = module.pipeline.get_stage("probe/result")
+    assert info["func"]() == [("a", 1), ("b", 1), ("c", 1)]
+    manifest = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
+    assert not any(key.startswith("unreadable-source:") for key in manifest), manifest
+    assert "values:const:held.LABEL" in manifest
+    assert "values:const:cfg.VALUE" not in manifest
+    assert manifest["const:cfg.VALUE"] == "1"
+    print(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
 """
 
 
@@ -1036,39 +1071,47 @@ def test_repeated_subtree_holding_tied_set_is_process_deterministic(
 
 
 @pytest.mark.parametrize("container", ["set", "frozenset"])
-def test_shared_and_copied_equal_namespaces_give_equal_manifests(
-    same_stat_project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, container: str
+@pytest.mark.parametrize(
+    "namespace_count",
+    [pytest.param(1, id="shared"), pytest.param(3, id="copied")],
+)
+def test_equal_namespace_layout_is_process_deterministic(
+    same_stat_project: pathlib.Path, container: str, namespace_count: int
 ) -> None:
-    helpers, configs = _helper_cross_owner(same_stat_project, monkeypatch)
-    module, info = _helper_pipeline(same_stat_project, monkeypatch)
-    monkeypatch.setattr(
-        module,
-        "_BOUND",
-        functools.partial(
-            module._helper_collect,
-            _helper_container(container, (helper.helper for helper in helpers)),
-        ),
+    for name, source in (
+        ("cfg", _CONFIG_SOURCE),
+        ("held", _HELD_SOURCE),
+        ("pipeline", _PIPELINE_SOURCE),
+    ):
+        source_races.Route(same_stat_project, name, "project").write(source)
+    manifests = list[bytes]()
+    tests_path = str(pathlib.Path(source_races.__file__).resolve().parents[2])
+    for order, seed in (("abc", "1"), ("cba", "2")):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _NAMESPACE_PROCESS_MANIFEST,
+                str(same_stat_project),
+                container,
+                str(namespace_count),
+                order,
+            ],
+            cwd=same_stat_project,
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join((tests_path, *sys.path)),
+                "PYTHONHASHSEED": seed,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        manifests.append(result.stdout)
+    assert manifests[0] == manifests[1], (
+        "Each namespace-sharing layout must keep complete manifest bytes across processes"
     )
-    for helper in helpers:
-        monkeypatch.setattr(helper, "CFG", configs[0])
-    shared_output = info["func"]()
-    assert shared_output == [("a", 1), ("b", 1), ("c", 1)]
-    shared = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-
-    for helper, config in zip(helpers, configs, strict=True):
-        monkeypatch.setattr(helper, "CFG", config)
-    copied_output = info["func"]()
-    assert copied_output == shared_output
-    copied = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
-    for manifest in (shared, copied):
-        assert not any(key.startswith("unreadable-source:") for key in manifest), manifest
-        assert "values:const:held.LABEL" in manifest
-        assert "values:const:cfg.VALUE" not in manifest
-        assert manifest["const:cfg.VALUE"] == "1"
-    assert (
-        json.dumps(shared, sort_keys=True, separators=(",", ":")).encode()
-        == json.dumps(copied, sort_keys=True, separators=(",", ":")).encode()
-    ), "Namespace aliasing alone must not change complete fresh manifest bytes"
 
 
 def _helper_replay_graph(

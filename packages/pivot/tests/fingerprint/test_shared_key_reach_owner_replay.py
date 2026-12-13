@@ -185,7 +185,12 @@ def test_an_intermediate_alias_split_with_the_same_holders_declines_and_rebuilds
     assert lookup.spy_return is None, "A values-bearing manifest must miss the manifest cache"
     fresh = api.stage_fingerprint("probe/result", info, use_manifest_cache=False).manifest
     assert info["func"]() == "1:2:1"
-    assert fresh == cold, "Only the intermediate alias changed, not a rendered observation"
+    assert {key: value for key, value in fresh.items() if not key.startswith("values:")} == {
+        key: value for key, value in cold.items() if not key.startswith("values:")
+    }, "Ordinary non-values entries must remain unchanged when an intermediate alias splits"
+    assert fresh["values:const:cfg.X"] != cold["values:const:cfg.X"], (
+        "Two-way relation refinement makes intermediate function sharing visible on values: stages"
+    )
     assert (
         json.dumps(replayed, sort_keys=True).encode() == json.dumps(fresh, sort_keys=True).encode()
     )

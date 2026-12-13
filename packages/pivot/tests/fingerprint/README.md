@@ -102,12 +102,19 @@ controls stay unrecorded; the test-package bootstrap does not authorize temporar
   separate processes and creation orders; equal singleton observations still add no value entry.
 - **`test_shared_key_cross_owner_ties.py`** - Equal-form helpers keep the association between
   their own labels and values read from separate module namespaces.
+- **`test_shared_key_dispatch_type_bindings.py`** - Distinct same-named dispatch types retain
+  their registered implementation/default pairing, with a distinct-type control.
+- **`test_shared_key_identity_relations.py`** - Identity-sensitive enum, loader, slot, module,
+  external-receiver, schema and hint references, including structured quiet private metadata
+  and cold/warm/second-process class-identity controls.
+- **`test_shared_key_canonical_relations.py`** - Undirected prism/K3,3 marker pairings and
+  complete-manifest process determinism with opposite regular-component creation orders.
 - **`test_shared_key_code_only_context.py`** - Code-only label branches distinguish scalar
   pairings in tied unordered members.
 - **`test_shared_key_relations.py`** - Tied-tag value swaps through called helpers, multi-report
   members, nested sets, equal-form mapping keys, shared descendants and cycles. Controls cover
-  tuple positions, equal singleton observations, shared versus copied equal-content namespaces,
-  replay/fresh parity and complete-manifest process determinism with a repeated tied subtree.
+  tuple positions, equal singleton observations, process determinism for shared and copied
+  equal-content namespaces, and replay/fresh parity with a repeated tied subtree.
   Library-module branches cover the ordinary `byname:` entries kept in relation labels.
 - **`test_shared_key_owner_replay.py`** - Adding or removing an equal-valued own class attribute
   preserves fresh-manifest equality. Values-bearing states miss and leave no stored manifest row.
@@ -349,7 +356,7 @@ These rows cover distinct holders of a shared value key. Ordinary entries remain
 | Rebuilt unordered members change which labelled path reaches a shared value function | Yes (all incoming occurrences remain) | `test_shared_key_relations.py::test_shared_descendant_unordered_members_preserve_pairing` |
 | Value swaps change depth-three results around a six-node dependency cycle or beneath a value-form cycle back to its enclosing set | Yes (refinement follows cycles without unrolling them) | `test_shared_key_relations.py::test_cyclic_six_ring_tied_members_preserve_pairing`, `::test_value_form_cycle_back_to_set_preserves_pairing` |
 | A repeated subtree holding a tied set is formed beneath different outer members first in separate processes | No change (memo replay retains boundaries and complete manifest bytes) | `test_shared_key_relations.py::test_repeated_subtree_holding_tied_set_is_process_deterministic` |
-| Helpers reading one shared equal-valued namespace instead read equal-content copies | No change (equal counting unfoldings; no VALUE aggregate) | `test_shared_key_relations.py::test_shared_and_copied_equal_namespaces_give_equal_manifests` |
+| Helpers read one shared equal-valued namespace, or equal-content copies, in separate processes and creation orders | Each layout keeps one complete manifest; sharing and copying need not match | `test_shared_key_relations.py::test_equal_namespace_layout_is_process_deterministic` |
 | Tied relation graphs are fingerprinted through the manifest cache before and after a value swap | Replay equals the fresh manifest (an ambiguous candidate may miss) | `test_shared_key_relations.py::test_tied_relation_cached_replay_matches_fresh_walk` |
 | Distinct-tag tuple holders swap non-first values while their first ordinary value is not the minimum | Yes (ordinary first value retained) | `test_shared_key_rank_ties.py::test_tuple_holder_swaps_change_the_manifest` |
 | Equal VALUE observations share tied tags beside differing LABEL observations | No VALUE aggregate (eligibility remains per key) | `test_shared_key_rank_ties.py::test_tied_holder_equal_observations_add_no_value_entry` |

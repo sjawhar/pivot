@@ -770,6 +770,12 @@ _active_binding: contextvars.ContextVar[_BindingMember | None] = contextvars.Con
 )
 
 
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class _IdentityTarget:
+    obj: object
+    form: "_Form | None" = None
+
+
 @dataclasses.dataclass(slots=True, eq=False)
 class _Node:
     """One code object of a `_Walk` and what its own edges found. Paths are relative to the node:
@@ -801,14 +807,18 @@ class _Node:
     reaches: list[tuple[tuple[str, ...], "_Node"]] = dataclasses.field(
         default_factory=list[tuple[tuple[str, ...], "_Node"]]
     )
-    relation_reaches: list[tuple[tuple[str, ...], "_Node | str"]] = dataclasses.field(
-        default_factory=list[tuple[tuple[str, ...], "_Node | str"]]
+    relation_reaches: list[tuple[tuple[str, ...], "_Node | str | _IdentityTarget"]] = (
+        dataclasses.field(
+            default_factory=list[tuple[tuple[str, ...], "_Node | str | _IdentityTarget"]]
+        )
     )
     form_children: set[int] = dataclasses.field(default_factory=set[int])
     occurrences: list["_FormOccurrence"] = dataclasses.field(
         default_factory=list["_FormOccurrence"]
     )
     occurrence_roots: list[int] = dataclasses.field(default_factory=list[int])
+    namespaces: list[object] = dataclasses.field(default_factory=list[object])
+    identity_forms: list["_Form"] = dataclasses.field(default_factory=list["_Form"])
     refusals: list[_Refusal] = dataclasses.field(default_factory=list[_Refusal])
     sources: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     contributions: CodeContributions = dataclasses.field(default_factory=dict)
@@ -1602,7 +1612,7 @@ def _read_step(
                 namespace = vars(sys.modules[owner.__module__])
                 return _resolve_dotted_path(tuple(arg.split(".")), namespace)
             case "m":
-                return dict(_user_methods(owner)).get(arg, _UNREAD)
+                return {label: value for label, value, _ in _user_methods(owner)}.get(arg, _UNREAD)
             case "b":
                 return _class_bases(owner)[int(arg)]
             case "ob":
@@ -1664,7 +1674,7 @@ def _value_part(owner: Any, kind: str, arg: str, *, unambiguous: bool = False) -
         case "at":
             return cast("dict[str, Any]", _instance_dict(_type_of(owner), owner))[arg]
         case "sl":
-            return dict(_slot_values(_type_of(owner), owner))[arg]
+            return {label: value for label, value, _ in _slot_values(_type_of(owner), owner)}[arg]
         case "bv":
             return _builtin_value(owner)
         case "ea":
@@ -1770,6 +1780,18 @@ def _binding_owner(owner: object) -> object:
     if issubclass(type(owner), types.ModuleType):
         return _module_namespace(cast("types.ModuleType", owner))
     return owner
+
+
+def _identity_target(obj: object, form: "_Form | None" = None) -> _IdentityTarget:
+    return _IdentityTarget(_binding_owner(obj), form)
+
+
+def _record_identity(obj: object, *steps: str, namespace: bool = False) -> None:
+    node = _current_node()
+    target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
+    if namespace:
+        node.namespaces.append(target.obj)
+    node.relation_reaches.append(((*_walk_path.get(), *steps), target))
 
 
 type _HolderObserve = tuple[str, tuple[str, ...], str]
@@ -2341,30 +2363,32 @@ def _compile_holder_program(
 
 
 def _relation_edges(
-    node: _Node,
+    reaches: Sequence[tuple[tuple[str, ...], _Node | str | _IdentityTarget]],
+    occurrences: "Sequence[_FormOccurrence]",
     children: Sequence[int],
     span: tuple[int, int],
     prefix: tuple[str, ...],
-    node_indices: dict[_Node | str, int],
+    indices: dict[_Node | str | _IdentityTarget, int],
     occurrence_offset: int,
 ) -> list[tuple[str, int]]:
-    """Replace grouped report spans with occurrence edges, keeping every reach exactly once."""
+    """Keep each reach in its original member or entry incidence."""
     edges = list[tuple[str, int]]()
     cursor, end = span
     base = len(prefix)
     for child in children:
-        occurrence = node.occurrences[child]
-        for index in range(cursor, occurrence.start):
-            path, target = node.relation_reaches[index]
-            edges.append(
-                (
-                    json.dumps(
-                        ("read" if isinstance(target, str) else "reach", path[base:]),
-                        separators=(",", ":"),
-                    ),
-                    node_indices[target],
+        occurrence = occurrences[child]
+        for position in range(cursor, occurrence.start):
+            path, target = reaches[position]
+            index = indices.get(target)
+            if index is not None:
+                kind = (
+                    "read"
+                    if isinstance(target, str)
+                    else "identity"
+                    if type(target) is _IdentityTarget
+                    else "reach"
                 )
-            )
+                edges.append((json.dumps((kind, path[base:]), separators=(",", ":")), index))
         edges.append(
             (
                 json.dumps(("reach", occurrence.path[base:]), separators=(",", ":")),
@@ -2372,18 +2396,62 @@ def _relation_edges(
             )
         )
         cursor = occurrence.end
-    for index in range(cursor, end):
-        path, target = node.relation_reaches[index]
-        edges.append(
-            (
-                json.dumps(
-                    ("read" if isinstance(target, str) else "reach", path[base:]),
-                    separators=(",", ":"),
-                ),
-                node_indices[target],
+    for position in range(cursor, end):
+        path, target = reaches[position]
+        index = indices.get(target)
+        if index is not None:
+            kind = (
+                "read"
+                if isinstance(target, str)
+                else "identity"
+                if type(target) is _IdentityTarget
+                else "reach"
             )
-        )
+            edges.append((json.dumps((kind, path[base:]), separators=(",", ":")), index))
     return edges
+
+
+def _relation_occurrences(
+    reaches: Sequence[tuple[tuple[str, ...], _Node | str | _IdentityTarget]],
+    occurrences: "Sequence[_FormOccurrence]",
+    roots: Sequence[int],
+    source: int,
+    indices: dict[_Node | str | _IdentityTarget, int],
+    local: list[str],
+    edges: list[list[tuple[str, int]]],
+) -> None:
+    offset = len(local)
+    for occurrence in occurrences:
+        local.append(
+            json.dumps(("occurrence", occurrence.kind, occurrence.texts), separators=(",", ":"))
+        )
+        edges.append([])
+    edges[source].extend(
+        _relation_edges(reaches, occurrences, roots, (0, len(reaches)), (), indices, offset)
+    )
+    for position, occurrence in enumerate(occurrences):
+        edges[offset + position] = _relation_edges(
+            reaches,
+            occurrences,
+            occurrence.children,
+            (occurrence.start, occurrence.end),
+            occurrence.path,
+            indices,
+            offset,
+        )
+
+
+def _index_identity_target(
+    target: _IdentityTarget,
+    indices: dict[_Node | str | _IdentityTarget, int],
+    objects: dict[int, int],
+    pending: "collections.deque[tuple[int, _Form]]",
+) -> None:
+    index = objects.get(id(target.obj))
+    if index is not None:
+        indices[target] = index
+        if target.form is not None:
+            pending.append((index, target.form))
 
 
 def _relation_digest(
@@ -2391,10 +2459,13 @@ def _relation_digest(
     holders: dict[str, dict[int, tuple[tuple[str, ...], set[str]]]],
     families: dict[str, set[str]],
 ) -> str:
-    """Hash the root's full counting unfolding without copying transitive observation sets."""
-    node_indices = dict[_Node | str, int]((node, index) for index, node in enumerate(nodes))
+    """Hash the full root-individualized, two-way counting quotient."""
+    indices = dict[_Node | str | _IdentityTarget, int](
+        (node, index) for index, node in enumerate(nodes)
+    )
     local = list[str]()
     edges = list[list[tuple[str, int]]]()
+    objects = dict[int, object]()
     for node in nodes:
         local.append(
             json.dumps(
@@ -2409,16 +2480,22 @@ def _relation_digest(
         )
         edges.append(
             [
-                (json.dumps(("reach", path), separators=(",", ":")), node_indices[child])
-                for index, (path, child) in enumerate(node.children)
-                if index not in node.form_children
+                (json.dumps(("reach", path), separators=(",", ":")), indices[child])
+                for position, (path, child) in enumerate(node.children)
+                if position not in node.form_children
             ]
         )
+        obj = _binding_owner(node.obj)
+        objects[id(obj)] = obj
+        for member in node.members:
+            objects[id(member.owner)] = member.owner
+        for namespace in node.namespaces:
+            objects[id(namespace)] = namespace
     for node in nodes:
         for reaches in (node.read_edges, node.relation_reaches):
             for _, target in reaches:
-                if isinstance(target, str) and target not in node_indices:
-                    node_indices[target] = len(local)
+                if isinstance(target, str) and target not in indices:
+                    indices[target] = len(local)
                     local.append(json.dumps(("entry", target), separators=(",", ":")))
                     edges.append([])
     records = dict[int, list[tuple[str, list[str | None]]]]()
@@ -2433,10 +2510,21 @@ def _relation_digest(
         holder_indices[identity] = len(local)
         local.append(json.dumps(("holder", record), separators=(",", ":")))
         edges.append([])
+    object_indices = dict[int, int]()
+    for identity in objects:
+        object_indices[identity] = len(local)
+        local.append('["object"]')
+        edges.append([])
+    for identity, index in holder_indices.items():
+        edges[index].append(('["holder-of"]', object_indices[identity]))
+    pending = collections.deque[tuple[int, _Form]]()
     for node in nodes:
-        index = node_indices[node]
+        index = indices[node]
+        hub = object_indices[id(_binding_owner(node.obj))]
+        edges[index].append((json.dumps(("view", node.kind.value), separators=(",", ":")), hub))
+        pending.extend((hub, form) for form in node.identity_forms)
         edges[index].extend(
-            (json.dumps(("read", path), separators=(",", ":")), node_indices[entry])
+            (json.dumps(("read", path), separators=(",", ":")), indices[entry])
             for path, entry in node.read_edges
         )
         for member in node.members:
@@ -2447,62 +2535,76 @@ def _relation_digest(
                         holder_indices[id(member.owner)],
                     )
                 )
-        occurrence_offset = len(local)
-        for occurrence in node.occurrences:
-            local.append(
-                json.dumps(("occurrence", occurrence.kind, occurrence.texts), separators=(",", ":"))
-            )
-            edges.append([])
-        edges[index].extend(
-            _relation_edges(
-                node,
-                node.occurrence_roots,
-                (0, len(node.relation_reaches)),
-                (),
-                node_indices,
-                occurrence_offset,
-            )
+        for _, target in node.relation_reaches:
+            if type(target) is _IdentityTarget:
+                _index_identity_target(target, indices, object_indices, pending)
+    seen_forms = set[tuple[int, int]]()
+    while pending:
+        hub, original = pending.popleft()
+        key = (hub, id(original))
+        if key in seen_forms:
+            continue
+        seen_forms.add(key)
+        form = _identity_form(original)
+        index = len(local)
+        local.append(json.dumps(("metadata", form.text), separators=(",", ":")))
+        edges.append([])
+        edges[hub].append(('["metadata"]', index))
+        reaches = list[tuple[tuple[str, ...], _Node | str | _IdentityTarget]]()
+        for path, _, target in form.reports:
+            identity_target = cast("_IdentityTarget", target)
+            _index_identity_target(identity_target, indices, object_indices, pending)
+            reaches.append((path, identity_target))
+        _relation_occurrences(reaches, form.occurrences, form.roots, index, indices, local, edges)
+    for node in nodes:
+        _relation_occurrences(
+            node.relation_reaches,
+            node.occurrences,
+            node.occurrence_roots,
+            indices[node],
+            indices,
+            local,
+            edges,
         )
-        for offset, occurrence in enumerate(node.occurrences):
-            edges[occurrence_offset + offset] = _relation_edges(
-                node,
-                occurrence.children,
-                (occurrence.start, occurrence.end),
-                occurrence.path,
-                node_indices,
-                occurrence_offset,
-            )
-    # Code-only branches can distinguish where value observations belong.
-    colours = {index: xxhash.xxh64(text.encode()).hexdigest() for index, text in enumerate(local)}
-    count = len(set(colours.values()))
+    incoming = [list[tuple[str, int]]() for _ in local]
+    for source, outgoing in enumerate(edges):
+        for label, target in outgoing:
+            incoming[target].append((label, source))
+    initial = [(text, index == 0) for index, text in enumerate(local)]
+    ranks = {signature: rank for rank, signature in enumerate(sorted(set(initial)))}
+    colours = [ranks[signature] for signature in initial]
+    count = len(ranks)
     while True:
-        refined = {
-            index: xxhash.xxh64(
-                json.dumps(
-                    (
-                        colour,
-                        sorted((label, colours[child]) for label, child in edges[index]),
-                    ),
-                    separators=(",", ":"),
-                ).encode()
-            ).hexdigest()
-            for index, colour in colours.items()
-        }
-        next_count = len(set(refined.values()))
-        colours = refined
+        signatures = [
+            (
+                colour,
+                tuple(sorted((label, colours[target]) for label, target in edges[index])),
+                tuple(sorted((label, colours[source]) for label, source in incoming[index])),
+            )
+            for index, colour in enumerate(colours)
+        ]
+        refined_ranks = {signature: rank for rank, signature in enumerate(sorted(set(signatures)))}
+        colours = [refined_ranks[signature] for signature in signatures]
+        next_count = len(refined_ranks)
         if next_count == count:
             break
         count = next_count
-    classes = dict[str, tuple[str, list[tuple[str, str, int]]]]()
-    for index, colour in colours.items():
+    sizes = collections.Counter(colours)
+    classes = dict[int, tuple[str, list[tuple[str, int, int]], list[tuple[str, int, int]], int]]()
+    for index, colour in enumerate(colours):
         if colour in classes:
             continue
-        multiplicities = collections.Counter(
-            (label, colours[child]) for label, child in edges[index]
+        outgoing_counts = collections.Counter(
+            (label, colours[target]) for label, target in edges[index]
+        )
+        incoming_counts = collections.Counter(
+            (label, colours[source]) for label, source in incoming[index]
         )
         classes[colour] = (
             local[index],
-            sorted((label, child, amount) for (label, child), amount in multiplicities.items()),
+            sorted((label, target, amount) for (label, target), amount in outgoing_counts.items()),
+            sorted((label, source, amount) for (label, source), amount in incoming_counts.items()),
+            sizes[colour],
         )
     quotient = [(colour, *classes[colour]) for colour in sorted(classes)]
     return xxhash.xxh64(
@@ -3121,11 +3223,13 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     through (`binding_ref`), a class by `_class_key`; a node keeps the key it was made with. A
     class whose metaclass answers attribute reads with user code (`_attribute_hook`) is refused
     instead, before anything of it is read."""
+    identity_forms = list[_Form]()
     if issubclass(type(value), type):
         if _attribute_hook(value) is not None:
             _record_refusal(_hooked_class_message(value), downgradable=True)
             return
-        prefix, kind, key = "class", _NodeKind.CLASS, _class_key(value, in_value=in_value)
+        prefix, kind = "class", _NodeKind.CLASS
+        key = _class_key(value, in_value=in_value, identity_forms=identity_forms)
         module_name = _class_module(value)
     else:
         prefix, kind = "func", _NodeKind.FUNCTION
@@ -3134,8 +3238,9 @@ def _add_callable(value: Any, binding_ref: str = "", *, in_value: bool = False) 
     entries = _entries()
     covered = _mark_module_covered(module_name, entries) if isinstance(module_name, str) else ()
     child = _add_child(value, kind, key)
+    child.identity_forms.extend(identity_forms)
     entry = f"{prefix}:{child.key}"
-    digest = hash_function_ast(value)
+    digest = hash_function_ast(value, identity_forms=child.identity_forms)
     entries[entry] = digest
     child.own_entries[entry] = digest
     child.own_entries.update((name, "") for name in covered)
@@ -3149,11 +3254,11 @@ def _record_code_contribution(key: str, obj: Any, digest: str, *, own: CodeContr
     own.setdefault(key, {}).setdefault(owner, set[str]()).add(digest)
 
 
-def _add_loader_class(loader_type: type, key: str) -> None:
+def _add_loader_class(loader_type: type, key: str) -> _Node:
     """Add an edge from the node being expanded to the node of pivot loader class `loader_type`
     (made with `key` when new), whose own entries are its `load`, `save` and `empty`
     (`_expand_loader_class`)."""
-    _add_child(loader_type, _NodeKind.LOADER_CLASS, key)
+    return _add_child(loader_type, _NodeKind.LOADER_CLASS, key)
 
 
 def _check_dynamic_access(obj: Any, tree: ast.Module) -> None:
@@ -3383,16 +3488,30 @@ def _class_edge(target: type, step: str, *, in_value: bool = False) -> None:
         _add_callable(target, in_value=in_value)
 
 
+def _record_registration(owner: type, implementation: Any, registered_type: type) -> None:
+    node = _current_node()
+    start = len(node.relation_reaches)
+    _record_identity(owner, "owner")
+    _record_identity(implementation, "implementation")
+    _record_identity(registered_type, "registered-type")
+    node.occurrence_roots.append(len(node.occurrences))
+    node.occurrences.append(
+        _FormOccurrence("registration", _walk_path.get(), (), start, len(node.relation_reaches), ())
+    )
+
+
 def _process_user_methods(cls: type) -> None:
     """Walk each callable member of user class `cls`'s own namespace as a stage helper
     (`_user_methods`), or refuse it as opaque state, keyed under the class's node."""
     class_ref = _current_node().key
     stage_name = _current_stage_name.get() or _class_qualname(cls)
-    for label, member in _user_methods(cls):
+    for label, member, registered_type in _user_methods(cls):
         step = f"m:{label}"
         _record_read(cls, step)
         binding_ref = f"{class_ref}.{label}"
         with _binding_scope("class-member", binding_ref, step, cls), _walking(step):
+            if registered_type is not None:
+                _record_registration(cls, member, registered_type)
             _process_captured_value(binding_ref, binding_ref, member, cls, stage_name, chain=None)
 
 
@@ -3463,18 +3582,25 @@ def _process_dataclass_defaults(cls: type) -> None:
                 )
 
 
-def _class_member_parts(name: str, raw: Any) -> list[tuple[str, Any]]:
-    """Return the concrete callable values one class-dict member can execute, decided on the
-    member's real type, so no `__class__` it defines is read."""
+type _ClassMember = tuple[str, Any, type | None]
+type _LoaderMember = tuple[type, str, Any, type | None]
+
+
+def _class_member_parts(name: str, raw: Any) -> list[_ClassMember]:
+    """Keep a registration's type beside the concrete callable it selects."""
     raw_type: type[Any] = type(raw)  # pyright: ignore[reportUnknownVariableType] - any class
     if raw_type is types.FunctionType:
-        return [(name, raw)]
+        return [(name, raw, None)]
     if issubclass(raw_type, property) or raw_type is enum.property:
-        return [(name, raw.fget), (f"{name}.fset", raw.fset), (f"{name}.fdel", raw.fdel)]
+        return [
+            (name, raw.fget, None),
+            (f"{name}.fset", raw.fset, None),
+            (f"{name}.fdel", raw.fdel, None),
+        ]
     if issubclass(raw_type, functools.cached_property):
-        return [(name, cast("functools.cached_property[Any]", raw).func)]
+        return [(name, cast("functools.cached_property[Any]", raw).func, None)]
     if issubclass(raw_type, (classmethod, staticmethod)):
-        return [(name, raw.__func__)]
+        return [(name, raw.__func__, None)]
     if issubclass(raw_type, functools.partialmethod):
         return [
             (
@@ -3482,18 +3608,19 @@ def _class_member_parts(name: str, raw: Any) -> list[tuple[str, Any]]:
                 functools.partial(
                     cast("Callable[..., Any]", raw.func), *raw.args, **(raw.keywords or {})
                 ),
+                None,
             )
         ]
     if issubclass(raw_type, functools.singledispatchmethod):
         dispatcher = raw.dispatcher
-        members = [(name, raw.func)]
+        members: list[_ClassMember] = [(name, raw.func, None)]
         for registered_type, function in cast("Mapping[type, Any]", dispatcher.registry).items():
             if registered_type is object:
                 continue
             label = f"{name}.register:{registered_type.__module__}.{registered_type.__qualname__}"
-            members.append((label, function))
+            members.append((label, function, registered_type))
         return members
-    return [(name, raw)]
+    return [(name, raw, None)]
 
 
 @functools.lru_cache(maxsize=4096)
@@ -3611,26 +3738,26 @@ def _type_defines(cls: type[Any], name: str) -> bool:
     return any(name in _class_namespace(klass) for klass in _class_mro(cls))
 
 
-def _user_methods(cls: type) -> list[tuple[str, Any]]:
+def _user_methods(cls: type) -> list[_ClassMember]:
     """Trackable or refused callable members of user class `cls`'s own namespace, labelled for
     cache replay. A member `cls` inherits is its base's, walked under the base's node
     (`_expand_class`). The namespace is read through `type`'s own descriptor, so no code of the
     class's metaclass runs."""
 
-    def collect() -> list[tuple[str, Any]]:
-        found = list[tuple[str, Any]]()
+    def collect() -> list[_ClassMember]:
+        found = list[_ClassMember]()
         if not is_user_code(cls):
             return found
         # A snapshot, which `tuple` builds in C under the GIL: another thread (a pickle writes
         # `__slotnames__`) or a read the loop makes (`cls.__annotations__`) can add an entry
         # meanwhile.
         for name, raw in tuple(_class_namespace(cls).items()):
-            for label, member in _class_member_parts(name, raw):
+            for label, member, registered_type in _class_member_parts(name, raw):
                 if member is None:
                     continue
                 value = _user_member_value(member)
                 if value is not _UNREAD:
-                    found.append((label, value))
+                    found.append((label, value, registered_type))
         return found
 
     return _memoized("members", cls, collect)
@@ -4068,6 +4195,8 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
             continue
         covered = _mark_module_covered(body_import.module, entries)
         imported = f"bi:{body_import.module}"
+        with _walking(imported):
+            _record_identity(module, namespace=True)
         _current_node().read_edges.extend(((imported,), entry) for entry in covered)
         _record_read(func, imported)
         attribute = body_import.attribute
@@ -4096,6 +4225,8 @@ def _process_body_imports(func: Callable[..., Any], tree: ast.Module) -> None:
                 _current_node().read_edges.append(((f"bi:{body_import.target}",), entry))
             continue
         step = f"bi:{body_import.target}"
+        with _walking(step):
+            _record_identity(target, namespace=True)
         if step != imported:
             _record_read(func, step)
         binding_ref = f"{owner}.{body_import.bound}"
@@ -4337,11 +4468,14 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
             _record_read(loader_type, step)
             with _walking(step):
                 _add_callable(method, f"{key}.{method_name}")
-    for owner, ref, member in _owned_loader_members(loader_type):
+    for owner, ref, member, registered_type in _owned_loader_members(loader_type):
         step = f"lr:{_mro_index(mro, owner)}:{ref}"
         binding = f"{key}.{ref.removeprefix(own)}" if ref.startswith(own) else ref
         _record_read(loader_type, step)
         with _binding_scope("loader-member", binding, step, owner), _walking(step):
+            _record_identity(owner, "declaring-owner")
+            if registered_type is not None:
+                _record_registration(owner, member, registered_type)
             if member is not _UNREAD:
                 _process_captured_value(
                     binding, binding, member, loader_type, stage_name, chain=None
@@ -4474,7 +4608,7 @@ def _is_user_class(cls: type[Any]) -> bool:
                 if cached or (hasattr(raw, "__wrapped__") and _wraps_user_function(raw)):
                     return True
                 continue
-            for _, member in _class_member_parts(label, raw):
+            for _, member, _ in _class_member_parts(label, raw):
                 if type(member) is types.FunctionType:
                     # The wrapper follower's first test, made without its generators. A function
                     # that is not user code needs the follower only when it wraps another, read
@@ -4528,7 +4662,7 @@ def _reachable_loader_members(  # pyright: ignore[reportUnusedFunction] - Used b
     """The present-member pair view of the shared owner-aware loader traversal."""
     return [
         (reference, value)
-        for _, reference, value in _owned_loader_members(loader_type)
+        for _, reference, value, _ in _owned_loader_members(loader_type)
         if value is not _UNREAD
     ]
 
@@ -4540,13 +4674,13 @@ def _owned_loader_member_lookup(loader_type: type) -> dict[tuple[int, str], Any]
         mro = _class_mro(loader_type)
         return {
             (_mro_index(mro, owner), reference): value
-            for owner, reference, value in _owned_loader_members(loader_type)
+            for owner, reference, value, _ in _owned_loader_members(loader_type)
         }
 
     return _memoized("loader-member-lookup", loader_type, collect)
 
 
-def _owned_loader_members(loader_type: type) -> list[tuple[type, str, Any]]:
+def _owned_loader_members(loader_type: type) -> list[_LoaderMember]:
     """The user members of a loader class that its user-defined `load`, `save` and `empty`
     reach, each with its defining owner and manifest reference, or `_UNREAD` for a missing name.
 
@@ -4569,11 +4703,11 @@ def _owned_loader_members(loader_type: type) -> list[tuple[type, str, Any]]:
     A `__wrapped__` chain that loops is refused by its function node before code expansion.
     """
 
-    def collect() -> list[tuple[type, str, Any]]:
+    def collect() -> list[_LoaderMember]:
         mro = _class_mro(loader_type)
         fields = _dataclass_field_names(loader_type)
         user_classes = dict[int, bool]()
-        found = list[tuple[type, str, Any]]()
+        found = list[_LoaderMember]()
         seen = set[tuple[int, str]]()
         work = list[tuple[Any, type, bool]]()  # a function, its class, whether it takes self
         for name in _LOADER_METHODS:
@@ -4605,15 +4739,15 @@ def _owned_loader_members(loader_type: type) -> list[tuple[type, str, Any]]:
                             if identity in seen or not _is_user_loader_class(klass, user_classes):
                                 continue
                             seen.add(identity)
-                            found.append((klass, f"{_definition_ref(klass)}.{name}", _UNREAD))
+                            found.append((klass, f"{_definition_ref(klass)}.{name}", _UNREAD, None))
                     continue
                 owner, raw = resolved
                 if (id(owner), name) in seen:
                     continue
                 seen.add((id(owner), name))
                 owner_ref = _definition_ref(owner)
-                for label, value in _member_values(name, raw):
-                    found.append((owner, f"{owner_ref}.{label}", value))
+                for label, value, registered_type in _member_values(name, raw):
+                    found.append((owner, f"{owner_ref}.{label}", value, registered_type))
                     if inspect.isfunction(value):
                         work.extend(_member_functions(value, owner, raw))
         return found
@@ -4628,20 +4762,20 @@ def _dataclass_field_names(cls: type) -> set[str]:
     return {field.name for field in dataclasses.fields(cls)}
 
 
-def _member_values(name: str, raw: Any) -> list[tuple[str, Any]]:
+def _member_values(name: str, raw: Any) -> list[_ClassMember]:
     """The values of one class-dict member the walk records: each callable part it can run
     that user code owns (`_class_member_parts`, `_user_member_value`), or the member itself
     when it is a plain value (a class constant), which the walk records or refuses as it does
     a global (`_process_captured_value`)."""
-    values = list[tuple[str, Any]]()
-    for label, member in _class_member_parts(name, raw):
+    values = list[_ClassMember]()
+    for label, member, registered_type in _class_member_parts(name, raw):
         if member is None:
             continue
         value = _user_member_value(member)
         if value is not _UNREAD:
-            values.append((label, value))
+            values.append((label, value, registered_type))
         elif not callable(member) and not _type_defines(_type_of(member), "__get__"):
-            values.append((label, member))
+            values.append((label, member, registered_type))
     return values
 
 
@@ -4685,14 +4819,14 @@ def _is_user_loader_class(klass: type, user_classes: dict[int, bool]) -> bool:
 
 def _all_loader_members(
     loader_type: type, fields: set[str], user_classes: dict[int, bool]
-) -> list[tuple[type, str, Any]]:
+) -> list[_LoaderMember]:
     """Every user member of a loader class but `load`, `save` and `empty` (which the loader's
     walk hashes itself) and its dataclass fields: each callable part user code owns and each
     plain value (`_member_values`) that a user class on the MRO defines and no earlier class
     overrides, under its defining class. Dunder values (`__module__`, `__dataclass_fields__`)
     and the ABC machinery's cache (`_abc_impl`) are the class machinery's, not members;
     user-defined dunder methods are members."""
-    found = list[tuple[type, str, Any]]()
+    found = list[_LoaderMember]()
     seen = set[str]()
     for klass in _class_mro(loader_type):
         # A snapshot, as in `_user_methods`, so each name keeps the value read with it: another
@@ -4707,10 +4841,10 @@ def _all_loader_members(
         for name, raw in members:
             if name in _LOADER_METHODS or name in fields or name == "_abc_impl":
                 continue
-            for label, value in _member_values(name, raw):
+            for label, value, registered_type in _member_values(name, raw):
                 if name.startswith("__") and name.endswith("__") and not callable(value):
                     continue
-                found.append((klass, f"{owner_ref}.{label}", value))
+                found.append((klass, f"{owner_ref}.{label}", value, registered_type))
     return found
 
 
@@ -4880,7 +5014,7 @@ def _process_instance_class_attributes(cls: type) -> None:
     fields = _dataclass_field_names(cls)
     namespace = _class_namespace(cls)
     seen = set[str]()
-    for label, member in _user_methods(cls):
+    for label, member, _ in _user_methods(cls):
         if type(member) is types.MethodType:
             if member.__self__ is not cls:
                 continue
@@ -4922,7 +5056,7 @@ def _process_instance_class_attributes(cls: type) -> None:
                 _record_read(cls, step)
                 with _binding_scope("instance-attribute", binding_ref, step, owner), _walking(step):
                     if _is_user_enum_member(value):
-                        _put_value(f"const:{binding_ref}", _enum_member_text(value))
+                        _put_value(f"const:{binding_ref}", _enum_member_text(value, relating=True))
                     else:
                         _process_captured_value(
                             binding_ref, binding_ref, value, body, stage_name, chain=None
@@ -5231,6 +5365,15 @@ def _library_module(value: Any) -> types.ModuleType | None:
     return None
 
 
+def _external_receiver(value: Any) -> object | None:
+    bound = _attribute_or_none(value, "__self__")
+    if bound is None and type(value) is _LRU_CACHE_TYPE:
+        bound = _attribute_or_none(_attribute_or_none(value, "__wrapped__"), "__self__")
+    if issubclass(type(bound), (type, types.ModuleType)) and is_user_code(bound):
+        return bound
+    return None
+
+
 def _library_name(value: Any) -> str:
     """Name a library callable by where it is defined: `<module>.<qualname>`.
 
@@ -5360,8 +5503,10 @@ def _process_captured_value(
                     _current_node().read_edges.append((_walk_path.get(), entry))
                 if chain is not None:
                     _process_user_submodules(chain, value, func, stage_name)
-            elif chain is not None:
-                _process_module_dependency(chain, value, func)
+            else:
+                _record_identity(value, namespace=True)
+                if chain is not None:
+                    _process_module_dependency(chain, value, func)
         case _ValueKind.SCALAR:
             text = _immutable_value_text(value)
             assert text is not None
@@ -5373,6 +5518,8 @@ def _process_captured_value(
         case _ValueKind.EXTERNAL:
             # Rebinding a library callable must change its value even though its code is not hashed.
             _put_value(f"ext:{binding_ref}", _library_name(value))
+            if (receiver := _external_receiver(value)) is not None:
+                _record_identity(receiver, "receiver")
             module_name = getattr(value, "__module__", None)
             accepted = module_name if isinstance(module_name, str) else None
             module = _library_callable_module(value, accepted)
@@ -5442,7 +5589,7 @@ def _process_class_reads(chain: str, cls: type, func: Callable[..., Any], stage_
             continue
         with _binding_scope("class-read", binding_ref, step, owner), _walking(step):
             if _is_user_enum_member(value):
-                _put_value(f"const:{binding_ref}", _enum_member_text(value))
+                _put_value(f"const:{binding_ref}", _enum_member_text(value, relating=True))
             else:
                 _process_captured_value(
                     binding_ref, binding_ref, value, func, stage_name, chain=None
@@ -5482,9 +5629,15 @@ def _is_user_enum_member(value: Any) -> bool:
     return _on_mro(value_type, enum.Enum) and is_user_code(value_type)
 
 
-def _enum_member_text(member: enum.Enum) -> str:
-    """An Enum member as its class, name and value form: constants of the class body."""
-    return f"{type(member).__qualname__}.{member.name}={_form(member.value).text}"
+def _enum_member_text(member: enum.Enum, *, relating: bool = False) -> str:
+    """Keep enum identity relations beside the already-computed constant text."""
+    form = _form(member.value)
+    text = f"{type(member).__qualname__}.{member.name}={form.text}"
+    if relating:
+        _record_identity(type(member), "enum-class")
+        with _walking("enum-value"):
+            _attach_form(_identity_form(form), {}, {}, admitted=False)
+    return text
 
 
 def _process_default_values(func: Callable[..., Any]) -> None:
@@ -5951,6 +6104,7 @@ class _HintParts(typing.NamedTuple):
 
     classes: list[type]
     module_paths: list[tuple[tuple[str, ...], str]]
+    identities: list[tuple[tuple[str, ...], object]]
 
 
 def _hint_parts(func: Callable[..., Any]) -> _HintParts:
@@ -5959,7 +6113,11 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
     function's hints are collected once."""
 
     def collect() -> _HintParts:
-        parts = _HintParts(classes=list[type](), module_paths=list[tuple[tuple[str, ...], str]]())
+        parts = _HintParts(
+            classes=list[type](),
+            module_paths=list[tuple[tuple[str, ...], str]](),
+            identities=list[tuple[tuple[str, ...], object]](),
+        )
         for parameter, hint in _resolved_type_hints(func).items():
             _collect_hint_classes(hint, parts, (f"hm:{parameter}",))
         return parts
@@ -5967,19 +6125,34 @@ def _hint_parts(func: Callable[..., Any]) -> _HintParts:
     return _memoized("hints", func, collect)
 
 
-def _collect_hint_classes(hint: Any, parts: _HintParts, route: tuple[str, ...]) -> None:
-    """Keep library-class routes because exchanging two hint positions must change the relation."""
+def _collect_hint_classes(
+    hint: Any, parts: _HintParts, route: tuple[str, ...], *, walk: bool = True
+) -> None:
+    """Preserve existing walks while retaining identity-only annotation roles."""
     if hint is type(None):
         return
     if issubclass(type(hint), type):
-        _collect_hint_class(hint, parts, route)
+        if walk:
+            _collect_hint_class(hint, parts, route)
+        elif is_user_code(hint):
+            parts.identities.append((route, hint))
+        return
+    if type(hint) is list:
+        for index, arg in enumerate(cast("list[Any]", hint)):
+            _collect_hint_classes(arg, parts, (*route, f"a:{index}"), walk=False)
+        return
+    if _is_user_enum_member(hint):
+        parts.identities.append(((*route, "enum-class"), _type_of(hint)))
         return
     origin = typing.get_origin(hint)
     if origin is not None:
         if issubclass(type(origin), type):
-            _collect_hint_class(origin, parts, (*route, "o"))
+            if walk:
+                _collect_hint_class(origin, parts, (*route, "o"))
+            elif is_user_code(origin):
+                parts.identities.append(((*route, "o"), origin))
         for index, arg in enumerate(typing.get_args(hint)):
-            _collect_hint_classes(arg, parts, (*route, f"a:{index}"))
+            _collect_hint_classes(arg, parts, (*route, f"a:{index}"), walk=walk)
 
 
 def _collect_hint_class(cls: type[Any], parts: _HintParts, route: tuple[str, ...]) -> None:
@@ -5999,6 +6172,8 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     for index, hint_class in enumerate(parts.classes):
         with _walking(f"hc:{index}"):
             _add_callable(hint_class)
+    for route, target in parts.identities:
+        _record_identity(target, *route)
     entries = _entries()
     for route, module_name in parts.module_paths:
         if (entry := _mark_by_name(module_name, entries)) is not None:
@@ -6052,15 +6227,20 @@ def _process_model_schema(model: type) -> None:
     included (`schema`)."""
     _record_read(model, "schema")
     key = _current_node().key
-    for index, field_class in enumerate(_model_field_classes(model)):
+    identities = list[tuple[tuple[str, ...], object]]()
+    for index, field_class in enumerate(_model_field_classes(model, identities)):
         with _walking(f"fc:{index}"):
             _add_callable(field_class)
+    for route, target in identities:
+        _record_identity(target, *route)
     # `<key>` alone is also the binding of the global, module attribute or import that names the
     # model, whose holder (a module) records nothing for it; that holder must not hold the schema.
     with _binding_scope("schema", f"{key}:schema", "schema", model):
-        schema_hash, defaults = _schema_parts(cast("type[_PydanticModelProtocol]", model))
-        _put_value(f"schema:{key}", schema_hash)
-        for name, form in defaults:
+        parts = _schema_parts(cast("type[_PydanticModelProtocol]", model))
+        _put_value(f"schema:{key}", parts.text)
+        for route, target in parts.identities:
+            _record_identity(target, *route)
+        for name, form in parts.defaults:
             binding = f"{key}.{name}"
             with _walking(f"sd:{name}"):
                 _admit(form, binding, _field_opaque_message(f"{_definition_ref(model)}.{name}"))
@@ -6068,12 +6248,18 @@ def _process_model_schema(model: type) -> None:
 
 def _schema_hash(model: type[_PydanticModelProtocol]) -> str:
     """Hash a pydantic model's JSON schema and field defaults (`_schema_parts`)."""
-    return _schema_parts(model)[0]
+    return _schema_parts(model).text
+
+
+class _SchemaParts(typing.NamedTuple):
+    text: str
+    defaults: "list[tuple[str, _Form]]"
+    identities: list[tuple[tuple[str, ...], object]]
 
 
 def _schema_parts(
     model: type[_PydanticModelProtocol],
-) -> tuple[str, list[tuple[str, "_Form"]]]:
+) -> _SchemaParts:
     """The model's schema and live default forms, reused only within this fingerprint pass.
 
     Validators and default reports can retain model classes, so none outlives the pass. The next
@@ -6084,7 +6270,7 @@ def _schema_parts(
 
 def _compute_schema_parts(
     model: type[_PydanticModelProtocol],
-) -> tuple[str, list[tuple[str, "_Form"]]]:
+) -> _SchemaParts:
     from pivot import parameters
 
     schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
@@ -6092,39 +6278,74 @@ def _compute_schema_parts(
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     default_hashes = dict[str, str]()
     defaults = list[tuple[str, _Form]]()
+    identities = list[tuple[tuple[str, ...], object]]()
     for field_name, field_info in model_fields.items():
         default = getattr(field_info, "default", None)
         default_factory = getattr(field_info, "default_factory", None)
         if type(default).__name__ == "PydanticUndefinedType":
             if default_factory is not None and callable(default_factory):
                 default_hashes[field_name] = hash_function_ast(default_factory)
+                if is_user_code(default_factory):
+                    identities.append(((f"sf:{field_name}",), default_factory))
             continue
         form = _form(default)
         defaults.append((field_name, form))
         default_hashes[field_name] = xxhash.xxh64(form.text.encode()).hexdigest()
 
     payload = {"schema": schema, "defaults": default_hashes}
-    return (xxhash.xxh64(json.dumps(payload, sort_keys=True).encode()).hexdigest(), defaults)
+    return _SchemaParts(
+        xxhash.xxh64(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+        defaults,
+        identities,
+    )
 
 
-def _model_field_classes(model: Any) -> list[type]:
+def _model_field_classes(
+    model: Any, identities: list[tuple[tuple[str, ...], object]] | None = None
+) -> list[type]:
     """Return each user class in a pydantic model's field annotations, in field order."""
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     found = list[type]()
-    for field_info in model_fields.values():
+    for name, field_info in model_fields.items():
         annotation = getattr(field_info, "annotation", None)
         if annotation is not None:
-            found.extend(_annotation_classes(annotation))
+            found.extend(_annotation_classes(annotation, identities, (f"field:{name}",)))
     return found
 
 
-def _annotation_classes(annotation: Any) -> list[type]:
-    """Return the user classes in a field annotation, recursing into generic arguments; a class
-    is decided on its real type first (`_collect_hint_classes`)."""
+def _annotation_classes(
+    annotation: Any,
+    identities: list[tuple[tuple[str, ...], object]] | None = None,
+    route: tuple[str, ...] = (),
+    *,
+    walk: bool = True,
+) -> list[type]:
+    """Keep the old field-class walk separate from newly retained identity-only references."""
     if issubclass(type(annotation), type):
-        return [cast("type[Any]", annotation)] if is_user_code(annotation) else []
-    if typing.get_origin(annotation) is not None:
-        return [cls for arg in typing.get_args(annotation) for cls in _annotation_classes(arg)]
+        if not is_user_code(annotation):
+            return []
+        if walk:
+            return [cast("type[Any]", annotation)]
+        if identities is not None:
+            identities.append((route, annotation))
+        return []
+    if type(annotation) is list:
+        for index, arg in enumerate(cast("list[Any]", annotation)):
+            _annotation_classes(arg, identities, (*route, f"a:{index}"), walk=False)
+        return []
+    if _is_user_enum_member(annotation):
+        if identities is not None:
+            identities.append(((*route, "enum-class"), _type_of(annotation)))
+        return []
+    origin = typing.get_origin(annotation)
+    if origin is not None:
+        if identities is not None and issubclass(type(origin), type) and is_user_code(origin):
+            identities.append(((*route, "origin"), origin))
+        return [
+            cls
+            for index, arg in enumerate(typing.get_args(annotation))
+            for cls in _annotation_classes(arg, identities, (*route, f"a:{index}"), walk=walk)
+        ]
     return []
 
 
@@ -6141,6 +6362,7 @@ class _ReportKind(enum.Enum):
     LOADER = "loader"  # the class of a pivot loader: a loader-class node
     MODULE = "module"  # a user module, by name: the manifest covers it
     EXTERNAL = "external"  # a library module, by name: a worker imports it by name
+    IDENTITY = "identity"
     OPAQUE = "opaque"  # a value whose state no row reads: the stage is refused
     MARK = "mark"  # a user class instance above a by-name mark: the stage is refused
     # A pivot loader whose class defines `__call__`: its loader-class node walks `load`, `save`
@@ -6180,6 +6402,44 @@ class _Form:
     reports: tuple[_Report, ...]
     occurrences: tuple[_FormOccurrence, ...] = ()
     roots: tuple[int, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _IdentityResult:
+    text: str
+    form: _Form | None = None
+
+
+def _identity_form(form: _Form) -> _Form:
+    """Keep the original incidence and text without admitting the objects its reports name."""
+    reports = list[_Report]()
+    positions = [0]
+    for path, kind, obj in form.reports:
+        if kind in (
+            _ReportKind.FUNCTION,
+            _ReportKind.CLASS,
+            _ReportKind.LOADER,
+            _ReportKind.IDENTITY,
+        ):
+            target = obj if type(obj) is _IdentityTarget else _identity_target(obj)
+            reports.append((path, _ReportKind.IDENTITY, target))
+        positions.append(len(reports))
+    return _Form(
+        form.text,
+        tuple(reports),
+        tuple(
+            _FormOccurrence(
+                occurrence.kind,
+                occurrence.path,
+                occurrence.texts,
+                positions[occurrence.start],
+                positions[occurrence.end],
+                occurrence.children,
+            )
+            for occurrence in form.occurrences
+        ),
+        form.roots,
+    )
 
 
 def _form(value: Any) -> _Form:
@@ -6292,9 +6552,9 @@ class _FormBuilder:
 
     `active` maps the id of each object on the path being formed to its depth: one met again is
     `["cycle", N]`, N steps up. `path` holds the steps from the value to the object being formed,
-    and `reports` what the form reports, each at its path. While `quiet` is set, inside a
-    function's identity (whose cells and defaults the function's own node walks: `_admit`),
-    nothing is reported. `memo` keeps, by id (the object held, so its id is not reused), the
+    and `reports` what the form reports, each at its path. While `quiet` is set, only identity
+    reports are retained; admission and refusal remain the function node's responsibility.
+    `memo` keeps, by id (the object held, so its id is not reused), the
     form of each subtree met whose cycles all point below its root, with its reports and
     occurrence boundaries relative to it: no object in it then reaches its root, so none can be
     on the path where it is met again, and its text is the same wherever it is met. A subtree
@@ -6336,8 +6596,8 @@ class _FormBuilder:
         self.roots = list[int]()
         self.quiet = 0
         self.low = _NO_CYCLE
-        self.memo = dict[int, tuple[Any, Any, int, int, int, int, int]]()
-        self.labels = dict[int, str]()
+        self.memo = dict[tuple[bool, int], tuple[Any, Any, int, int, int, int, int]]()
+        self.labels = dict[int, tuple[str, tuple[_Form, ...]]]()
         self.layouts = dict[int, _Layout]()
         self.routes = dict[int, Callable[[_FormBuilder, Any, type[Any]], Any]]()
 
@@ -6347,8 +6607,30 @@ class _FormBuilder:
         )
 
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
-        if not self.quiet:
-            self.reports.append(((*self.path, *steps), kind, obj))
+        if self.quiet and kind is not _ReportKind.IDENTITY:
+            if kind not in (_ReportKind.FUNCTION, _ReportKind.CLASS, _ReportKind.LOADER):
+                return
+            kind = _ReportKind.IDENTITY
+        self.reports.append(((*self.path, *steps), kind, obj))
+
+    def include(self, form: _Form, *steps: str) -> None:
+        form = _identity_form(form)
+        prefix = (*self.path, *steps)
+        report_offset = len(self.reports)
+        occurrence_offset = len(self.occurrences)
+        self.reports.extend(((*prefix, *path), kind, obj) for path, kind, obj in form.reports)
+        self.occurrences.extend(
+            _FormOccurrence(
+                occurrence.kind,
+                (*prefix, *occurrence.path),
+                occurrence.texts,
+                occurrence.start + report_offset,
+                occurrence.end + report_offset,
+                tuple(child + occurrence_offset for child in occurrence.children),
+            )
+            for occurrence in form.occurrences
+        )
+        self.roots.extend(child + occurrence_offset for child in form.roots)
 
     # -- the stack -------------------------------------------------------------------------------
 
@@ -6411,7 +6693,7 @@ class _FormBuilder:
         leaf = _LEAF_ROWS.get(id(value_type))
         if leaf is not None:
             return leaf(self, value)
-        known = None if self.quiet else self.memo.get(key)
+        known = self.memo.get((bool(self.quiet), key))
         if known is not None:
             _, built, start, end, base, occurrence_start, occurrence_end = known
             if end > start:
@@ -6468,10 +6750,10 @@ class _FormBuilder:
         del self.active[frame.key]
         low = self.low
         self.low = min(frame.low, low)
-        if not self.quiet and low > frame.depth:
+        if low > frame.depth:
             # Its reports stay where they are, with where its own steps start in their paths: a
             # set's or dict's `settle` rewrites a step above it only.
-            self.memo[frame.key] = (
+            self.memo[(bool(self.quiet), frame.key)] = (
                 frame.value,
                 built,
                 frame.mark,
@@ -6505,6 +6787,8 @@ class _FormBuilder:
         """A library callable, by where it is defined (`_library_name`), its module reported
         (`callable_module`)."""
         self.callable_module(value)
+        if (receiver := _external_receiver(value)) is not None:
+            self.report(_ReportKind.IDENTITY, receiver, "receiver")
         return ["external", _library_name(value)]
 
     def callable_module(self, value: Any) -> None:
@@ -6535,11 +6819,15 @@ class _FormBuilder:
         return ["hooked", _definition_ref(cls)]
 
     def label(self, cls: type[Any]) -> str:
-        """`cls`'s key inside a value (`_class_key`)."""
+        """Keep class metadata on the class identity, not on a flattened list of its targets."""
         found = self.labels.get(id(cls))
         if found is None:
-            found = self.labels[id(cls)] = _class_key(cls, in_value=True)
-        return found
+            forms = list[_Form]()
+            text = _class_key(cls, in_value=True, identity_forms=forms)
+            found = self.labels[id(cls)] = (text, tuple(forms))
+        for form in found[1]:
+            self.report(_ReportKind.IDENTITY, _identity_target(cls, form), "identity")
+        return found[0]
 
     def layout(self, cls: type[Any]) -> "_Layout":
         found = self.layouts.get(id(cls))
@@ -6609,8 +6897,11 @@ class _FormBuilder:
         """A module, by its name: a user module is reported for the manifest's coverage, a library
         one for the worker's import by name."""
         name = _module_namespace(module).get("__name__")
+        user = is_user_code(module)
+        if user:
+            self.report(_ReportKind.IDENTITY, module)
         if type(name) is str:
-            kind = _ReportKind.MODULE if is_user_code(module) else _ReportKind.EXTERNAL
+            kind = _ReportKind.MODULE if user else _ReportKind.EXTERNAL
             self.report(kind, name)
         return ["module", name]
 
@@ -6643,7 +6934,7 @@ class _FormBuilder:
     def identity(self, func: Any) -> FunctionIdentity:
         """`function_identity(func)`, its values formed in this call (`binding`), so a cell that
         holds what holds `func` is a cycle. A function being named already is named without its
-        code. Nothing in it is reported: the function's node walks its cells and defaults."""
+        code. Only identity relations are reported; the function node walks cells and defaults."""
         file = _project_file(func)
         if file is not None and pathlib.PurePath(file).is_absolute():
             file = None
@@ -6670,18 +6961,19 @@ class _FormBuilder:
             closure: tuple[types.CellType, ...] = getattr(func, "__closure__", None) or ()
             if isinstance(code, types.CodeType):
                 identity["cells"] = [
-                    (name, self.binding(_cell_value(cell)))
+                    (name, self.binding(_cell_value(cell), f"cell:{name}"))
                     for name, cell in zip(code.co_freevars, closure, strict=True)
                 ]
             identity["defaults"] = [
-                (parameter, self.binding(value)) for parameter, value in _function_defaults(func)
+                (parameter, self.binding(value, f"default:{parameter}"))
+                for parameter, value in _function_defaults(func)
             ]
         finally:
             self.quiet -= 1
             del self.active[key]
         return identity
 
-    def binding(self, value: Any) -> Any:
+    def binding(self, value: Any, *steps: str) -> Any:
         """The form of a closure cell or default value in a function identity."""
         from pivot import compose
 
@@ -6689,7 +6981,12 @@ class _FormBuilder:
             return ["empty"]
         if _is_artifact_handles(value, compose.ArtifactHandle):
             return ["handle"]
-        return self.build(value)
+        depth = len(self.path)
+        self.path.extend(steps)
+        try:
+            return self.build(value)
+        finally:
+            del self.path[depth:]
 
     # -- composite rows: their state is formed, one step per part --------------------------------
     # A row returns the value's form when it forms no part, else the generator that forms them.
@@ -6724,11 +7021,6 @@ class _FormBuilder:
         """Each member's form, at `_PENDING_STEP` until all are formed, then sorted by text, its
         reports settled at `s:RANK` (`_ranked`)."""
         forms = list[Any]()
-        if self.quiet:
-            for member in members:
-                forms.append((yield (_PENDING_STEP, member)))
-            order, _ = _ranked([json.dumps(form) for form in forms])
-            return [name, [forms[index] for index in order]]
         spans = list[tuple[int, int, int, int, tuple[int, ...]]]()
         for member in members:
             start = len(self.reports)
@@ -6779,12 +7071,6 @@ class _FormBuilder:
         """Each entry's `[key form, value form]`: its key's reports settled at `kk:<key text>`, its
         value formed at `k:<key text>`; sorted by their texts unless `ordered`."""
         entries = list[Any]()
-        if self.quiet:
-            for key, item in items:
-                key_form = yield (_PENDING_STEP, key)
-                key_text = json.dumps(key_form)
-                entries.append([key_form, (yield (f"k:{key_text}", item))])
-            return [tag, _sorted_entries(entries, ordered)]
         keys = list[str]()
         spans = list[tuple[int, int, tuple[int, ...]]]()
         for key, item in items:
@@ -6957,6 +7243,8 @@ class _FormBuilder:
             accepted = declared if type(declared) is str else None
             if (module := _library_callable_module(value, accepted)) is not None:
                 self.report(_ReportKind.EXTERNAL, module)
+            if (receiver := _external_receiver(value)) is not None:
+                self.report(_ReportKind.IDENTITY, receiver, "receiver")
             return ["external", _library_name(value)]
         self.report(_ReportKind.FUNCTION, value)
         attributes = _instance_dict(_type_of(value), value) or {}
@@ -7104,7 +7392,8 @@ class _FormBuilder:
         if attributes:
             state["d"] = attributes
         slots = list[Any]()
-        for label, item in _slot_values(value_type, value):
+        for label, item, owner in _slot_values(value_type, value):
+            self.report(_ReportKind.IDENTITY, owner, f"sl:{label}", "slot-owner")
             slots.append([label, (yield (f"sl:{label}", item))])
         if slots:
             state["s"] = slots
@@ -7253,7 +7542,8 @@ class _FormBuilder:
         if attributes is None:
             return self.opaque(value)
         slots = list[Any]()
-        for label, item in _slot_values(value_type, value):
+        for label, item, owner in _slot_values(value_type, value):
+            self.report(_ReportKind.IDENTITY, owner, f"sl:{label}", "slot-owner")
             slots.append([label, (yield (f"sl:{label}", item))])
         self.report(_ReportKind.CLASS, value_type, "cls")
         return ["np", self.label(value_type), descr, data, attributes, slots]
@@ -7616,12 +7906,12 @@ class _Layout:
     """How `_form` reads an instance of one class (`_layout`): whether its layout holds only state
     its descriptors show (`readable`), its nearest built-in base type on its real MRO
     (`solid`; `object` when none), the member descriptors of the slots its classes above that
-    declare, each with its label (`<mro index>:<qualname>.<slot>`), and the C descriptor of its
-    instances' `__dict__` (None when they have none)."""
+    declare, each with its label (`<mro index>:<qualname>.<slot>`) and namespace owner, and the C
+    descriptor of its instances' `__dict__` (None when they have none)."""
 
     readable: bool
     solid: type
-    slots: tuple[tuple[str, Any], ...]
+    slots: tuple[tuple[str, Any, type], ...]
     dict_descriptor: Any
 
 
@@ -7712,14 +8002,14 @@ def _read_layout(cls: type[Any]) -> _Layout:
         ):
             solid = klass
             break
-    slots = list[tuple[str, Any]]()
+    slots = list[tuple[str, Any, type]]()
     for index, klass in enumerate(mro):
         if klass is solid:
             break
         # A snapshot, as in `_user_methods`: another thread can add an entry meanwhile.
         for name, raw in tuple(_class_namespace(klass).items()):
             if type(raw) is _MEMBER_DESCRIPTOR and name not in ("__dict__", "__weakref__"):
-                slots.append((f"{index}:{_class_qualname(klass)}.{name}", raw))
+                slots.append((f"{index}:{_class_qualname(klass)}.{name}", raw, klass))
     size = _class_basicsize(solid) + _POINTER_SIZE * len(slots)
     if _class_dictoffset(cls) > 0 and _class_dictoffset(solid) <= 0:
         size += _POINTER_SIZE
@@ -7793,14 +8083,14 @@ def _instance_dict(cls: type[Any], value: Any) -> dict[str, Any] | None:
     return {key: item for key, item in items if key != _BY_NAME_MARK}
 
 
-def _slot_values(cls: type[Any], value: Any) -> list[tuple[str, Any]]:
+def _slot_values(cls: type[Any], value: Any) -> list[tuple[str, Any, type]]:
     """The values in the slots of `value`, an instance of `cls`, each with its label
     (`_Layout.slots`); an unset slot is left out. Each is read through its slot's own descriptor,
     so no code of `cls` runs."""
-    found = list[tuple[str, Any]]()
-    for label, descriptor in _layout(cls).slots:
+    found = list[tuple[str, Any, type]]()
+    for label, descriptor, owner in _layout(cls).slots:
         try:
-            found.append((label, descriptor.__get__(value, cls)))
+            found.append((label, descriptor.__get__(value, cls), owner))
         except AttributeError:  # an unset slot
             continue
     return found
@@ -7876,6 +8166,8 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
     first = dict[tuple[_ReportKind, object], _Report]()
     for report in form.reports:
         path, kind, obj = report
+        if kind is _ReportKind.IDENTITY:
+            continue
         key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
         found = first.get(key)
         if found is None or path < found[0]:
@@ -7894,7 +8186,10 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                 case _ReportKind.CLASS:
                     _add_callable(obj, in_value=True)
                 case _ReportKind.LOADER:
-                    _add_loader_class(obj, _class_key(obj, in_value=True))
+                    forms = list[_Form]()
+                    class_key = _class_key(obj, in_value=True, identity_forms=forms)
+                    child = _add_loader_class(obj, class_key)
+                    child.identity_forms.extend(forms)
                 case _ReportKind.MODULE:
                     entry_targets[key] = _mark_module_covered(obj, _entries())
                 case _ReportKind.EXTERNAL:
@@ -7912,20 +8207,43 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                     _record_refusal(message, downgradable=True)
                 case _ReportKind.HOOKED:
                     _record_refusal(_hooked_class_message(obj), downgradable=True)
+                case _ReportKind.IDENTITY:
+                    pass
         for index in range(start, len(node.children)):
             steps, child = node.children[index]
             if child.obj is obj and steps == (*prefix, *path):
                 node.form_children.add(index)
                 targets[key] = child
+    _attach_form(form, targets, entry_targets)
+
+
+def _attach_form(
+    form: _Form,
+    targets: dict[tuple[_ReportKind, object], _Node],
+    entry_targets: dict[tuple[_ReportKind, object], list[str]],
+    *,
+    admitted: bool = True,
+) -> None:
+    node = _current_node()
+    prefix = _walk_path.get()
     positions = [len(node.relation_reaches)] if form.occurrences else None
     for path, kind, obj in form.reports:
-        key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
         steps = (*prefix, *path)
-        child = targets.get(key)
-        if child is not None:
-            node.reaches.append((steps, child))
-            node.relation_reaches.append((steps, child))
-        node.relation_reaches.extend((steps, entry) for entry in entry_targets.get(key, ()))
+        if kind is _ReportKind.IDENTITY:
+            if type(obj) is _IdentityTarget:
+                target = obj
+            else:
+                target = _identity_target(obj)
+                if admitted and issubclass(type(obj), types.ModuleType):
+                    node.namespaces.append(target.obj)
+            node.relation_reaches.append((steps, target))
+        else:
+            key = (kind, obj if kind in (_ReportKind.MODULE, _ReportKind.EXTERNAL) else id(obj))
+            child = targets.get(key)
+            if child is not None:
+                node.reaches.append((steps, child))
+                node.relation_reaches.append((steps, child))
+            node.relation_reaches.extend((steps, entry) for entry in entry_targets.get(key, ()))
         if positions is not None:
             positions.append(len(node.relation_reaches))
     if positions is not None:
@@ -8084,7 +8402,9 @@ def _exact_str_entries(klass: type[Any]) -> tuple[tuple[str, Any], ...] | None:
     return entries
 
 
-def _class_key(cls: type[Any], *, in_value: bool = False) -> str:
+def _class_key(
+    cls: type[Any], *, in_value: bool = False, identity_forms: list[_Form] | None = None
+) -> str:
     """The key a class node's entries take, and the label a form gives the class: its definition
     name (`_definition_ref`).
 
@@ -8098,10 +8418,15 @@ def _class_key(cls: type[Any], *, in_value: bool = False) -> str:
     ref = _definition_ref(cls)
     no_source = _has_no_source(cls)
     if not in_value:
-        return f"{ref}@{hash_function_ast(cls)}" if no_source else ref
+        return (
+            f"{ref}@{hash_function_ast(cls, identity_forms=identity_forms)}" if no_source else ref
+        )
     if not no_source and _resolves_by_name(cls):
         return ref
-    return f"{ref}@{_class_identity(cls)[:8]}"
+    result = _class_identity_result(cls)
+    if identity_forms is not None and result.form is not None:
+        identity_forms.append(result.form)
+    return f"{ref}@{result.text[:8]}"
 
 
 def _resolves_by_name(cls: type[Any]) -> bool:
@@ -8182,13 +8507,8 @@ _IDENTITY_NOISE = frozenset(
 )
 
 
-def _class_identity(cls: type[Any]) -> str:
-    """What makes two class objects the same class, as a hex digest: its definition name, its
-    code hash (`hash_function_ast`: its statement's AST, or for a class with no source what
-    defines it), the keys of its bases, and the form of each entry of its own namespace (`_form`:
-    a function by its identity, cells and defaults included; a value by its state; a value no row
-    reads by its type), so it never refuses. Two classes one factory made differ in it wherever
-    what each was built with differs.
+def _class_identity_result(cls: type[Any]) -> _IdentityResult:
+    """Compute and memoize one class identity digest with its structured relation form.
 
     A class whose identity is being computed (`_identity_active`), met again, is `^N`, N steps
     up, so classes that reach each other end. Within one `fingerprint_pass()` a class's identity
@@ -8200,25 +8520,33 @@ def _class_identity(cls: type[Any]) -> str:
     key = id(cls)
     if not active:
         return _memoized(
-            "class-identity", cls, lambda: _identifying(lambda: _computed_class_identity(cls))
+            "class-identity", cls, lambda: _identifying(lambda: _compute_identity_result(cls))
         )
     scope = cast("_IdentityScope", _identity_scope.get())
     if key in active:
         index = active.index(key)
         scope.lows[-1] = min(scope.lows[-1], index)
-        return f"^{len(active) - index}"
+        return _IdentityResult(f"^{len(active) - index}")
     known = scope.free.get(key)
     if known is None and (memo := _pass_memo.get()) is not None:
         known = memo.get(("free-class-identity", key))
     if known is not None:
-        return cast("tuple[type[Any], str]", known)[1]
+        return cast("tuple[type[Any], _IdentityResult]", known)[1]
     contextual = scope.contextual.get((key, active))
     if contextual is not None:
         scope.lows[-1] = min(scope.lows[-1], contextual[2])
         return contextual[1]
     if len(active) - scope.base_depth >= _IDENTITY_DEPTH:
         raise _IdentityTooDeepError(cls)
-    return _computed_class_identity(cls)
+    return _compute_identity_result(cls)
+
+
+def _compute_identity_result(cls: type[Any]) -> _IdentityResult:
+    active = _identity_active.get()
+    text = _computed_class_identity(cls)
+    scope = cast("_IdentityScope", _identity_scope.get())
+    contextual = scope.contextual.get((id(cls), active))
+    return _IdentityResult(text) if contextual is None else contextual[1]
 
 
 def _computed_class_identity(cls: type[Any]) -> str:
@@ -8228,27 +8556,48 @@ def _computed_class_identity(cls: type[Any]) -> str:
     try:
         namespace = _class_namespace(cls)
         pydantic = "__pydantic_fields__" in namespace
-        bases = [
-            _class_key(base, in_value=True) if is_user_code(base) else _definition_ref(base)
-            for base in _class_bases(cls)
-        ]
+        builder = _FormBuilder()
+        bases = list[str]()
+        for index, base in enumerate(_class_bases(cls)):
+            forms = list[_Form]()
+            bases.append(
+                _class_key(base, in_value=True, identity_forms=forms)
+                if is_user_code(base)
+                else _definition_ref(base)
+            )
+            if forms:
+                for form in forms:
+                    builder.report(
+                        _ReportKind.IDENTITY, _identity_target(base, form), f"base:{index}"
+                    )
+            else:
+                builder.report(_ReportKind.IDENTITY, base, f"base:{index}")
         # A snapshot, as in `_user_methods`, so each name keeps the value read with it: a form
         # below or another thread can add or delete an entry meanwhile.
         items = sorted(
             ((name, value) for name, value in tuple(namespace.items()) if type(name) is str),
             key=operator.itemgetter(0),
         )
-        entries = [
-            [name, _form(value).text]
-            for name, value in items
-            if name not in _IDENTITY_NOISE
-            and not _is_lazy_class_cache(cls, name, value)
-            and not (pydantic and name.startswith("__pydantic_") and name != "__pydantic_fields__")
-        ]
-        parts = [_definition_ref(cls), hash_function_ast(cls), bases, entries]
+        entries = list[list[str]]()
+        for name, value in items:
+            if (
+                name in _IDENTITY_NOISE
+                or _is_lazy_class_cache(cls, name, value)
+                or (pydantic and name.startswith("__pydantic_") and name != "__pydantic_fields__")
+            ):
+                continue
+            form = _form(value)
+            entries.append([name, form.text])
+            builder.include(form, f"namespace:{name}")
+        hash_forms = list[_Form]()
+        code = hash_function_ast(cls, identity_forms=hash_forms)
+        for form in hash_forms:
+            builder.include(form, "class-hash")
+        parts = [_definition_ref(cls), code, bases, entries]
     finally:
         low = _leave_identity(token)
-    identity = xxhash.xxh64(json.dumps(parts).encode()).hexdigest()
+    text = xxhash.xxh64(json.dumps(parts).encode()).hexdigest()
+    identity = _IdentityResult(text, _identity_form(builder.finish(parts)))
     scope = cast("_IdentityScope", _identity_scope.get())
     scope.contextual[(id(cls), active)] = (cls, identity, low)
     if low > depth:
@@ -8258,7 +8607,7 @@ def _computed_class_identity(cls: type[Any]) -> str:
             memo.setdefault(
                 ("class-identity", id(cls)), (cls, loaded_source.cache_entry(cls, identity))
             )
-    return identity
+    return text
 
 
 # How many class identities may nest on the Python stack before the worklist computes a
@@ -8284,11 +8633,15 @@ class _IdentityScope:
     stack, so cyclic and acyclic dependencies share the same hard stack-depth bound."""
 
     lows: list[int] = dataclasses.field(default_factory=list[int])
-    free: dict[int, tuple[type[Any], str]] = dataclasses.field(
-        default_factory=dict[int, tuple[type[Any], str]]
+    free: dict[int, tuple[type[Any], _IdentityResult]] = dataclasses.field(
+        default_factory=dict[int, tuple[type[Any], _IdentityResult]]
     )
-    contextual: dict[tuple[int, tuple[int, ...]], tuple[type[Any], str, int]] = dataclasses.field(
-        default_factory=dict[tuple[int, tuple[int, ...]], tuple[type[Any], str, int]]
+    contextual: dict[tuple[int, tuple[int, ...]], tuple[type[Any], _IdentityResult, int]] = (
+        dataclasses.field(
+            default_factory=dict[
+                tuple[int, tuple[int, ...]], tuple[type[Any], _IdentityResult, int]
+            ]
+        )
     )
     base_depth: int = 0
 
@@ -8299,7 +8652,7 @@ _identity_scope: contextvars.ContextVar[_IdentityScope | None] = contextvars.Con
 )
 
 
-def _identifying(compute: Callable[[], str]) -> str:
+def _identifying[T](compute: Callable[[], T]) -> T:
     """Run `compute`, suspending deep identity dependencies on an explicit worklist.
 
     A suspended dependency keeps its logical ancestors: its cycle distances and lowest
@@ -8363,6 +8716,7 @@ def _process_module_dependency(
     """
     covered = _mark_module_covered(module.__name__, _entries())
     _current_node().read_edges.extend((_walk_path.get(), entry) for entry in covered)
+    _record_identity(module, namespace=True)
     stage_name = _current_stage_name.get() or getattr(func, "__name__", "<unknown>")
     for attribute in _attributes_read(func, chain):
         step = f"a:{attribute}"
@@ -8406,6 +8760,8 @@ def _process_user_submodules(
         _add_submodule_read(entries, binding_ref)
         _current_node().read_edges.append(((*_walk_path.get(), step), f"submodule:{binding_ref}"))
         with _walking(step):
+            if is_user_code(submodule):
+                _record_identity(submodule, namespace=True)
             _process_captured_value(
                 binding_ref,
                 binding_ref,
@@ -8612,7 +8968,15 @@ def _has_no_source(obj: Any) -> bool:
     return issubclass(type(obj), type) and "__firstlineno__" not in _class_namespace(obj)
 
 
-def hash_function_ast(func: Callable[..., Any]) -> str:
+def _sourcefree_hash_result(func: Callable[..., Any]) -> _IdentityResult:
+    forms = list[_Form]()
+    text = _compute_function_hash(func, identity_forms=forms)
+    return _IdentityResult(text, forms[0] if forms else None)
+
+
+def hash_function_ast(
+    func: Callable[..., Any], *, identity_forms: list[_Form] | None = None
+) -> str:
     """Hash function AST (ignores whitespace, comments, docstrings).
 
     Uses persistent cache in StateDB when available, keyed by
@@ -8650,16 +9014,21 @@ def hash_function_ast(func: Callable[..., Any]) -> str:
         observation = _note_source(func) if observation is None else observation
         admission = observation.token
         check = observation.check
+        if _has_no_source(func):
+            # These hashes read live metadata, so neither text nor references outlive a pass.
+            result = (
+                _sourcefree_hash_result(func)
+                if _identity_active.get()
+                else _memoized("sourcefree-hash", func, lambda: _sourcefree_hash_result(func))
+            )
+            if identity_forms is not None and result.form is not None:
+                identity_forms.append(result.form)
+            return result.text
 
         # 1. Check in-memory WeakKeyDictionary cache first (fastest)
         # WeakKeyDictionary raises TypeError for non-weakly-referenceable functions (builtins).
-        # A class whose metaclass defines `__hash__` or `__eq__` is not a key: the lookup would
-        # run them. Nor is the hash of a class with no source computed inside a class identity
-        # (`_identity_active`): it names a class being identified by its step up (`^N`), not by
-        # its key, so it differs from the hash the class gets alone.
-        if isinstance(func, type) and (
-            not _hashes_by_identity(func) or (_identity_active.get() and _has_no_source(func))
-        ):
+        # A metaclass's hash/equality hooks must not run during a cache lookup.
+        if isinstance(func, type) and not _hashes_by_identity(func):
             return _compute_function_hash(func)
         try:
             if (
@@ -8791,7 +9160,9 @@ def _strip_stage_decorator(tree: ast.Module, globals_dict: dict[str, Any]) -> No
     ]
 
 
-def _compute_function_hash(func: Callable[..., Any]) -> str:
+def _compute_function_hash(
+    func: Callable[..., Any], *, identity_forms: list[_Form] | None = None
+) -> str:
     """Compute hash for a function (uncached implementation)."""
     _t = metrics.start()
     try:
@@ -8824,7 +9195,7 @@ def _compute_function_hash(func: Callable[..., Any]) -> str:
                 # differ. Remove embedded source paths before hashing to keep it portable.
                 return _hash_code_object(func.__code__)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType] - hasattr guards access
             if isinstance(func, type):
-                return _sourceless_class_hash(func)
+                return _sourceless_class_hash(func, identity_forms=identity_forms)
             if is_user_code(func):
                 message = (
                     "Cannot get source for '%s'. Using non-deterministic fallback — "
@@ -8873,7 +9244,7 @@ _PYDANTIC_GENERATED = frozenset(
 )
 
 
-def _sourceless_class_hash(cls: type) -> str:
+def _sourceless_class_hash(cls: type, *, identity_forms: list[_Form] | None = None) -> str:
     """The hash of a class with no source of its own (`collections.namedtuple`,
     `dataclasses.make_dataclass`, a functional `enum.Enum`, `type(...)`, `pydantic.create_model`):
     what defines it (`_sourceless_parts`). It is the same in every process, and it changes when
@@ -8887,29 +9258,35 @@ def _sourceless_class_hash(cls: type) -> str:
     itself on `_identity_active`, so a value that names it (an Enum member) names it by its step
     up (`^N`) in any order the hashes are asked for."""
     if _identity_scope.get() is None:
-        return _identifying(lambda: _sourceless_class_hash(cls))
+        return _identifying(lambda: _sourceless_class_hash(cls, identity_forms=identity_forms))
     if id(cls) in _identity_active.get():
-        return xxhash.xxh64(json.dumps(_sourceless_parts(cls)).encode()).hexdigest()
-    token = _enter_identity(cls)
-    try:
-        parts = _sourceless_parts(cls)
-    finally:
-        _leave_identity(token)
-    return xxhash.xxh64(json.dumps(parts).encode()).hexdigest()
+        form = _sourceless_parts(cls)
+    else:
+        token = _enter_identity(cls)
+        try:
+            form = _sourceless_parts(cls)
+        finally:
+            _leave_identity(token)
+    if identity_forms is not None:
+        identity_forms.append(_identity_form(form))
+    return xxhash.xxh64(form.text.encode()).hexdigest()
 
 
-def _sourceless_parts(cls: type) -> list[Any]:
+def _sourceless_parts(cls: type) -> _Form:
     """What defines a class with no source: its module, name and bases, then, for a pydantic
     model, `_pydantic_model_parts`, and for any other class each entry of its own namespace
     (`_sourceless_form`). A form holds no memory address, and no text in it is rewritten."""
     builder = _FormBuilder()
-    builder.quiet += 1  # the hash is all this form is for: nothing in it is acted on
+    builder.quiet += 1
+    bases = _class_bases(cls)
     parts: list[Any] = [
         "class",
         _class_module(cls),
         _class_qualname(cls),
-        [_definition_ref(base) for base in _class_bases(cls)],
+        [_definition_ref(base) for base in bases],
     ]
+    for index, base in enumerate(bases):
+        builder.report(_ReportKind.IDENTITY, base, f"base:{index}")
     namespace = _class_namespace(cls)
     if "__pydantic_fields__" in namespace and "__pydantic_decorators__" in namespace:
         parts.extend(_pydantic_model_parts(cls, builder))
@@ -8917,8 +9294,8 @@ def _sourceless_parts(cls: type) -> list[Any]:
         for name in sorted(namespace):
             value = namespace[name]
             if name not in _CLASS_NAMESPACE_NOISE and not _is_lazy_class_cache(cls, name, value):
-                parts.append([name, _sourceless_form(value, builder)])
-    return parts
+                parts.append([name, _sourceless_form(value, builder, f"namespace:{name}")])
+    return builder.finish(parts)
 
 
 def _process_sourceless_namespace(cls: type) -> None:
@@ -8969,7 +9346,13 @@ def _pydantic_model_parts(cls: type, builder: _FormBuilder) -> list[Any]:
         slot_names = cast("tuple[str, ...]", getattr(type(cast("object", info)), "__slots__", ()))
         slots = [slot for slot in slot_names if not slot.startswith("_")]
         field_forms.append(
-            [name, [[slot, _sourceless_form(getattr(info, slot), builder)] for slot in slots]]
+            [
+                name,
+                [
+                    [slot, _sourceless_form(getattr(info, slot), builder, f"field:{name}:{slot}")]
+                    for slot in slots
+                ],
+            ]
         )
     decorators = namespace["__pydantic_decorators__"]
     decorator_forms = list[Any]()
@@ -8982,21 +9365,23 @@ def _pydantic_model_parts(cls: type, builder: _FormBuilder) -> list[Any]:
                 [
                     group.name,
                     name,
-                    _sourceless_form(function, builder),
-                    _decorator_info_form(decorator.info, builder),
+                    _sourceless_form(function, builder, f"decorator:{group.name}:{name}:function"),
+                    _decorator_info_form(
+                        decorator.info, builder, f"decorator:{group.name}:{name}:info"
+                    ),
                 ]
             )
     private = cast("dict[str, Any]", namespace.get("__private_attributes__", {}))
     private_forms = [
         [
             name,
-            _sourceless_form(attr.default, builder),
-            _sourceless_form(attr.default_factory, builder),
+            _sourceless_form(attr.default, builder, f"private:{name}:default"),
+            _sourceless_form(attr.default_factory, builder, f"private:{name}:factory"),
         ]
         for name, attr in private.items()
     ]
     rest = [
-        [name, _sourceless_form(value, builder)]
+        [name, _sourceless_form(value, builder, f"namespace:{name}")]
         for name in sorted(namespace)
         if name not in _CLASS_NAMESPACE_NOISE
         and name not in _PYDANTIC_GENERATED
@@ -9007,7 +9392,7 @@ def _pydantic_model_parts(cls: type, builder: _FormBuilder) -> list[Any]:
     ]
     return [
         ["fields", field_forms],
-        ["config", _sourceless_form(dict(model.model_config), builder)],
+        ["config", _sourceless_form(dict(model.model_config), builder, "config")],
         ["decorators", decorator_forms],
         ["private", private_forms],
         ["class-vars", sorted(cast("set[str]", namespace.get("__class_vars__", set[str]())))],
@@ -9015,42 +9400,58 @@ def _pydantic_model_parts(cls: type, builder: _FormBuilder) -> list[Any]:
     ]
 
 
-def _decorator_info_form(info: Any, builder: _FormBuilder) -> Any:
+def _decorator_info_form(info: Any, builder: _FormBuilder, route: str) -> Any:
     """The settings of a pydantic validator, serializer or computed field (a dataclass such as
     `FieldValidatorDecoratorInfo`), field by field (`_sourceless_form`), so a property or
     function in it is recorded by its code."""
     if not dataclasses.is_dataclass(info) or isinstance(info, type):
-        return _sourceless_form(info, builder)
+        return _sourceless_form(info, builder, route)
+    builder.report(_ReportKind.IDENTITY, type(cast("object", info)), route, "type")
     return [
         _definition_ref(type(cast("object", info))),
         [
-            [field.name, _sourceless_form(getattr(info, field.name), builder)]
+            [field.name, _sourceless_form(getattr(info, field.name), builder, route, field.name)]
             for field in dataclasses.fields(info)
         ],
     ]
 
 
-def _sourceless_form(value: Any, builder: _FormBuilder) -> Any:
+def _sourceless_form(value: Any, builder: _FormBuilder, *steps: str) -> Any:
     """A form of one namespace entry of a class with no source (`_sourceless_class_hash`): a
     function by its code (`_sourceless_function_form`), a class by its name, a dataclass's fields
     by their names, types and defaults, and any other value by its form in `builder`."""
+    if steps:
+        depth = len(builder.path)
+        builder.path.extend(steps)
+        try:
+            return _sourceless_form(value, builder)
+        finally:
+            del builder.path[depth:]
     if isinstance(value, (staticmethod, classmethod)):
         wrapper = cast("staticmethod[..., Any] | classmethod[Any, ..., Any]", value)
-        return [type(wrapper).__name__, _sourceless_form(cast("Any", wrapper).__func__, builder)]
+        return [
+            type(wrapper).__name__,
+            _sourceless_form(cast("Any", wrapper).__func__, builder, "function"),
+        ]
     if isinstance(value, property):
-        return ["property", *(_sourceless_form(part, builder) for part in (value.fget, value.fset))]
+        return [
+            "property",
+            _sourceless_form(value.fget, builder, "getter"),
+            _sourceless_form(value.fset, builder, "setter"),
+        ]
     if inspect.isfunction(value):
         return _sourceless_function_form(value, builder)
     if isinstance(value, type):
+        builder.report(_ReportKind.IDENTITY, value)
         return ["class", _definition_ref(value)]
     if isinstance(value, dataclasses.Field):
         field = cast("dataclasses.Field[Any]", value)
         return [
             "field",
             field.name,
-            _sourceless_form(field.type, builder),
-            _sourceless_form(field.default, builder),
-            _sourceless_form(field.default_factory, builder),
+            _sourceless_form(field.type, builder, "annotation"),
+            _sourceless_form(field.default, builder, "default"),
+            _sourceless_form(field.default_factory, builder, "factory"),
         ]
     if value is dataclasses.MISSING:
         return ["missing"]
@@ -9060,7 +9461,10 @@ def _sourceless_form(value: Any, builder: _FormBuilder) -> Any:
         mapping = cast("dict[str, Any]", value)
         return [
             "fields",
-            [[name, _sourceless_form(item, builder)] for name, item in mapping.items()],
+            [
+                [name, _sourceless_form(item, builder, f"field:{name}")]
+                for name, item in mapping.items()
+            ],
         ]
     return builder.build(value)
 
@@ -9072,28 +9476,42 @@ def _sourceless_function_form(function: types.FunctionType, builder: _FormBuilde
     and defaults."""
     filename = function.__code__.co_filename
     if _written_in_user_source(function):
+        builder.report(_ReportKind.IDENTITY, function)
         return ["function", builder.identity(function)]
     if os.path.isfile(filename):
         return ["external", f"{function.__module__}.{function.__qualname__}"]
     return [
         "code",
         _code_form(function.__code__, builder),
-        _sourceless_form(function.__defaults__, builder),
-        _sourceless_form(function.__kwdefaults__, builder),
+        _sourceless_form(function.__defaults__, builder, "defaults"),
+        _sourceless_form(function.__kwdefaults__, builder, "keyword-defaults"),
     ]
 
 
-def _code_form(code: types.CodeType, builder: _FormBuilder) -> list[Any]:
+def _code_form(code: types.CodeType, builder: _FormBuilder, *steps: str) -> list[Any]:
     """The parts of a code object that decide what it does, without its file name or line
     numbers; constants by their form, so a frozenset constant is not in hash-seed order."""
+    if steps:
+        depth = len(builder.path)
+        builder.path.extend(steps)
+        try:
+            return _code_form(code, builder)
+        finally:
+            del builder.path[depth:]
+    constants = list[Any]()
+    for index, constant in enumerate(code.co_consts):
+        step = f"const:{index}"
+        if isinstance(constant, types.CodeType):
+            constants.append(_code_form(constant, builder, step))
+        else:
+            builder.path.append(step)
+            try:
+                constants.append(builder.build(constant))
+            finally:
+                builder.path.pop()
     return [
         code.co_code.hex(),
-        [
-            _code_form(constant, builder)
-            if isinstance(constant, types.CodeType)
-            else builder.build(constant)
-            for constant in code.co_consts
-        ],
+        constants,
         list(code.co_names),
         list(code.co_varnames),
         list(code.co_freevars),
