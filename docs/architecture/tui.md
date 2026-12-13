@@ -98,7 +98,11 @@ In run mode (`pivot repro --tui`, `pivot run --tui`), `run_tui_with_engine()` jo
 - An exception from `app.run()`.
 - A `KeyboardInterrupt` while it waits.
 
-To stop the engine, it sets its `threading.Event` `stop_engine`. The engine thread cancels `engine_fn`. The engine then stops its running stages as on Ctrl+C (`WorkerPool.hard_cancel`). Each worker gets SIGTERM, so the stage's cleanup runs. A worker still alive after `worker.TERMINATION_GRACE_S` (10 s) is killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
+To stop the engine, it sets its `threading.Event` `stop_engine`. The engine thread cancels
+`engine_fn`, which stops running stages as on Ctrl+C (`WorkerPool.hard_cancel`). Each worker
+gets SIGTERM; cleanup depends on ordinary Python delivery and unwinding within
+`worker.TERMINATION_GRACE_S` (10 s) of that SIGTERM. Workers still alive at the deadline are
+killed. See [Stopping mid-stage](execution.md#stopping-mid-stage).
 
 After a confirmed quit, the command prints `exit_message` on stderr. It then raises the engine's own error if the engine failed, or else `KeyboardInterrupt`. Thus, the command ends as the same command without `--tui` ends on Ctrl+C. It never prints "No stages to run" for that run.
 

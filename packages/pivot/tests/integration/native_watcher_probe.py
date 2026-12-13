@@ -16,9 +16,12 @@ from unittest import mock
 import watchfiles.main
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from types import TracebackType
 
     from watchfiles._rust_notify import RustNotify
+
+    from pivot_tui.run import PivotApp
 
 
 class _StopEvent(Protocol):
@@ -185,6 +188,18 @@ class _NativeWatch:
                 self.probe._record_locked("native_return", call=call, context=self.context)
 
 
+def _helper_record_ui_ready(app: PivotApp, probe: _Probe) -> None:
+    app.query_one("Header HeaderTitle")
+    probe.record("ui_ready")
+
+
+async def _helper_on_mount(
+    app: PivotApp, probe: _Probe, original: Callable[[PivotApp], Awaitable[None]]
+) -> None:
+    await original(app)
+    app.call_after_refresh(_helper_record_ui_ready, app, probe)
+
+
 def _main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=pathlib.Path)
@@ -195,7 +210,16 @@ def _main() -> None:
     atexit.register(probe.report)
     sys.argv = [arguments.entrypoint, "repro", "--watch", "--tui", "--debounce", "50"]
     sys.path[0] = str(pathlib.Path(arguments.entrypoint).parent)
-    with mock.patch.object(watchfiles.main, "RustNotify", functools.partial(_NativeWatch, probe)):
+    import pivot_tui.run
+
+    with (
+        mock.patch.object(watchfiles.main, "RustNotify", functools.partial(_NativeWatch, probe)),
+        mock.patch.object(
+            pivot_tui.run.PivotApp,
+            "on_mount",
+            functools.partialmethod(_helper_on_mount, probe, pivot_tui.run.PivotApp.on_mount),
+        ),
+    ):
         runpy.run_path(arguments.entrypoint, run_name="__main__")
 
 
