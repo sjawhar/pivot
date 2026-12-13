@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
+import pwd
 import shutil
 import subprocess
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Never, cast
 
 import boto3
 import click.testing
@@ -398,11 +400,13 @@ def test_untrusted_memo_cannot_hide_a_new_sidecar(
     recorded["dirs"]["child/.git"] = track._pack_listing(stamp, [], [])
     original = track._pack_memo(recorded["root"], recorded["dirs"])
     memo.write_bytes(original)
+    assert status.get_tracked_files_status(memo_root) == []
     if damage == "partial":
         memo.write_bytes(original[:-1])
     elif damage == "symlink":
         target = memo.with_name("other")
         target.write_bytes(original)
+        target.chmod(0o600)
         memo.unlink()
         memo.symlink_to(target)
     else:
@@ -547,11 +551,55 @@ def test_required_config_error_is_not_suppressed(
     path = config_root / ".pivot/config.yaml"
     path.write_text(content)
     _helper_check_config_independent_consumers(config_root, runner)
+    before = {
+        file: file.read_bytes()
+        for relpath in _CONFIG_SIDECARS
+        for file in (config_root / relpath, track.get_pvt_path(config_root / relpath))
+    }
 
     result = runner.invoke(cli.cli, ["config", "list", "--json"])
 
     assert result.exit_code == 1, result.output
-    assert isinstance(result.exception, TypeError)
-    with pytest.raises(TypeError):
-        config.get_state_dir()
     assert path.read_text() == content
+    assert {file: file.read_bytes() for file in before} == before
+
+
+def _helper_missing_passwd(_uid: int) -> Never:
+    raise KeyError
+
+
+def test_discovery_survives_missing_home(
+    config_root: pathlib.Path,
+    runner: click.testing.CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.delenv("HOME", raising=False)
+        patch.setattr(pwd, "getpwuid", _helper_missing_passwd)
+
+        _helper_check_config_independent_consumers(config_root, runner)
+
+
+def _helper_lookup_control_flow(control: type[BaseException], _uid: int) -> Never:
+    raise control
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        pytest.param(KeyboardInterrupt, id="keyboard-interrupt"),
+        pytest.param(SystemExit, id="system-exit"),
+    ],
+)
+def test_memo_lookup_preserves_control_flow(
+    config_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    control: type[BaseException],
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.delenv("HOME", raising=False)
+        patch.setattr(pwd, "getpwuid", functools.partial(_helper_lookup_control_flow, control))
+
+        for discover in (track.discover_pvt_files, track.discover_pvt_files_and_update_memo):
+            with pytest.raises(control):
+                discover(config_root)

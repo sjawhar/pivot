@@ -542,10 +542,11 @@ def _open_memo(mounts: _Mounts, *, write: bool) -> tuple[int | None, _Memo | Non
     FIFO there is not waited on. The memo is None when the file holds no whole memo. Any failure
     means no memo: every directory is listed, as main does.
     """
+    # Optional memo lookup must not add config failure paths to sidecar discovery.
     try:
         path = _memo_path()
-    except (TypeError, *_MEMO_ERRORS) as e:
-        logger.debug(f"Listing every directory: cannot find the .pvt walk memo: {e}")
+    except Exception:
+        logger.debug("Listing every directory: cannot locate the optional .pvt walk memo")
         return None, None
     try:
         fd = os.open(path, (os.O_RDWR if write else os.O_RDONLY) | _MEMO_OPEN)
