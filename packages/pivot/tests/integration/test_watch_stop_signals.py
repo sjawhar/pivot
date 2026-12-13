@@ -1043,10 +1043,10 @@ def observe() -> str:
             sys.stderr.flush()
             # Worker stage execution captures sys.stderr into _QueueWriter rather than the
             # coordinator's stderr, so snapshot the captured stage stderr lines here.
-            captured = "\n".join(
+            captured = "\\n".join(
                 line for line, is_err in sys.stderr._ring_buffer.snapshot() if is_err
             )
-            (gate / "stage-stderr.txt").write_text(captured + ("\n" if captured else ""))
+            (gate / "stage-stderr.txt").write_text(captured + ("\\n" if captured else ""))
         try:
             while True:
                 _helper_tick()
