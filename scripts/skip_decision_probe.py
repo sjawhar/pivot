@@ -128,6 +128,7 @@ def held(row: Any, source: str, damage: str) -> None:
             fresh.code == 0
             and seen is not None
             and seen.outcome == "run"
+            and seen.raw["status"] == "stale"
             and "Code changed" in seen.reason,
             "new process did not detect edited source: " + fresh.stdout + fresh.stderr,
         )
