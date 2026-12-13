@@ -68,6 +68,7 @@ from pivot_tui.widgets import (
     DebugPanel,
     FooterContext,
     PivotFooter,
+    PivotHeader,
     StageListPanel,
     StageLogPanel,
     TabbedDetailPanel,
@@ -419,7 +420,7 @@ class PivotApp(textual.app.App[None]):
 
     @override
     def compose(self) -> textual.app.ComposeResult:  # pragma: no cover
-        yield textual.widgets.Header()
+        yield PivotHeader()
         yield textual.widgets.Static(id="pipeline-error", markup=False)
 
         with textual.containers.Horizontal(id="main-split"):

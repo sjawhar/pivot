@@ -5,6 +5,7 @@ import functools
 import json
 import pathlib
 import re
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -41,8 +42,6 @@ from pivot_tui.widgets import (
 from pivot_tui.widgets import status as tui_status
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from pytest_mock import MockerFixture
     from textual.pilot import Pilot
 
@@ -1884,3 +1883,50 @@ async def test_failed_template_reason_from_rpc_keeps_full_log_rendering(
         assert shown == [fixture["tui_logs"]]
 
     await _helper_show_raw_reason(tmp_path / "raw-template.sock", server, "demo/cut", 600, check)
+
+
+@pytest.mark.asyncio
+async def test_header_preserves_app_and_screen_title_and_subtitle_updates() -> None:
+    app = run_tui.PivotApp(stage_names=["stage"], watch_mode=True)
+    async with app.run_test() as pilot:
+        header = app.query_one(textual.widgets.Header)
+        title = header.query_one(textual.widgets.Static)
+        app.title = "App title"
+        app.sub_title = "App subtitle"
+        await pilot.pause()
+        assert str(title.content) == "App title — App subtitle"
+
+        app.screen.title = "Screen title"
+        app.screen.sub_title = "Screen subtitle"
+        await pilot.pause()
+        assert str(title.content) == "Screen title — Screen subtitle"
+
+        app.screen.title = None
+        app.screen.sub_title = None
+        await pilot.pause()
+        assert str(title.content) == "App title — App subtitle"
+
+
+@pytest.mark.asyncio
+async def test_header_title_update_queued_before_teardown_does_not_touch_removed_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = run_tui.PivotApp(stage_names=["stage"], watch_mode=True)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        header = app.query_one(textual.widgets.Header)
+        title = header.query_one(textual.widgets.Static)
+        previous = str(title.content)
+        queued = list[Callable[[], Awaitable[None]]]()
+        with monkeypatch.context() as scheduling:
+            scheduling.setattr(header, "call_next", queued.append)
+            app.title = "Queued before removal"
+
+        await header.remove()
+        for callback in queued:
+            await callback()
+
+        assert not title.is_attached
+        assert str(title.content) == previous
+        app.title = "Changed after removal"
+        await pilot.pause()

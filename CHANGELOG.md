@@ -11,3 +11,8 @@ https://github.com/sjawhar/pivot/releases
   `dist:` keys, using the same hashing and RECORD refusals as version-control installs.
   Names must be valid PEP 508 distribution names and compare after PEP 503 normalisation.
   The default empty list leaves existing manifests unchanged.
+
+### Bug Fixes
+
+- Keep deferred TUI header title updates within the title widget's mounted lifetime,
+  so an update queued before shutdown cannot query a removed child.
