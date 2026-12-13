@@ -180,12 +180,13 @@ import time
 
 from pivot.compose import Pipeline, stage
 
-_EFFECTS = dict(del_calls=0)
-
 
 class _HeldFinalizer:
+    def __init__(self, effects: dict[str, int]) -> None:
+        self.effects = effects
+
     def __del__(self) -> None:
-        _EFFECTS["del_calls"] += 1
+        self.effects["del_calls"] += 1
         sys.modules["sitecustomize"]._helper_hold_callback()
 
 
@@ -194,7 +195,8 @@ def short_try() -> str:
     child = subprocess.Popen(["sleep", "600"])
     pathlib.Path({child_pid!r}).write_text(str(child.pid))
     gate = pathlib.Path({gate!r})
-    obj = _HeldFinalizer()
+    effects = dict(del_calls=0)
+    obj = _HeldFinalizer(effects)
     (gate / "started").write_text("started")
     try:
         del obj
@@ -202,7 +204,7 @@ def short_try() -> str:
         x += 1
     except KeyboardInterrupt:
         (gate / "cleanup-started").write_text("cleanup started")
-        (gate / "effects.json").write_text(json.dumps(_EFFECTS))
+        (gate / "effects.json").write_text(json.dumps(effects))
         time.sleep(0.2)
         (gate / "cleanup-complete").write_text("cleanup complete")
         raise
@@ -220,7 +222,7 @@ _IMM_RETURN_SAME_LINE_BODY = """\
         del handler; return "done"
     except KeyboardInterrupt:
         (gate / "cleanup-started").write_text("cleanup started")
-        (gate / "effects.json").write_text(json.dumps(_EFFECTS))
+        (gate / "effects.json").write_text(json.dumps(effects))
         time.sleep(0.2)
         (gate / "cleanup-complete").write_text("cleanup complete")
         raise
@@ -232,7 +234,7 @@ _IMM_RETURN_MULTI_LINE_BODY = """\
         return "done"
     except KeyboardInterrupt:
         (gate / "cleanup-started").write_text("cleanup started")
-        (gate / "effects.json").write_text(json.dumps(_EFFECTS))
+        (gate / "effects.json").write_text(json.dumps(effects))
         time.sleep(0.2)
         (gate / "cleanup-complete").write_text("cleanup complete")
         raise
@@ -243,7 +245,7 @@ _IMM_RETURN_BARE_END_BODY = """\
         del handler
     except KeyboardInterrupt:
         (gate / "cleanup-started").write_text("cleanup started")
-        (gate / "effects.json").write_text(json.dumps(_EFFECTS))
+        (gate / "effects.json").write_text(json.dumps(effects))
         time.sleep(0.2)
         (gate / "cleanup-complete").write_text("cleanup complete")
         raise
@@ -255,24 +257,28 @@ import pathlib
 import subprocess
 import sys
 import time
+from typing import Annotated
 
+from pivot import loaders
 from pivot.compose import Pipeline, stage
-
-_EFFECTS = dict(del_calls=0)
 
 
 class _HeldFinalizer:
+    def __init__(self, effects: dict[str, int]) -> None:
+        self.effects = effects
+
     def __del__(self) -> None:
-        _EFFECTS["del_calls"] += 1
+        self.effects["del_calls"] += 1
         sys.modules["sitecustomize"]._helper_hold_callback()
 
 
 @stage
-def imm_return() -> str | None:
+def imm_return() -> Annotated[str | None, loaders.JSON()]:
     child = subprocess.Popen(["sleep", "600"])
     pathlib.Path({child_pid!r}).write_text(str(child.pid))
     gate = pathlib.Path({gate!r})
-    handler = _HeldFinalizer()
+    effects = dict(del_calls=0)
+    handler = _HeldFinalizer(effects)
     (gate / "started").write_text("started")
 {try_body}
 
@@ -290,11 +296,9 @@ import time
 
 from pivot.compose import Pipeline, stage
 
-_EFFECTS = dict(tick_calls=0)
 
-
-def _helper_tick() -> int:
-    _EFFECTS["tick_calls"] += 1
+def _helper_tick(effects: dict[str, int]) -> int:
+    effects["tick_calls"] += 1
     value = 1
     return value + 1
 
@@ -304,22 +308,24 @@ def observer_imm_return() -> str:
     child = subprocess.Popen(["sleep", "600"])
     pathlib.Path({child_pid!r}).write_text(str(child.pid))
     gate = pathlib.Path({gate!r})
+    effects = dict(try_entries=0, tick_calls=0)
     observer = sys.modules["sitecustomize"]
     observer._helper_install_observer(_helper_tick)
     for _ in range(3):
-        _helper_tick()
-    _EFFECTS["tick_calls"] = 0
+        _helper_tick(effects)
+    effects["tick_calls"] = 0
     (gate / "started").write_text("started")
     observer._helper_arm_observer()
     try:
-        _helper_tick()
+        effects["try_entries"] += 1
+        _helper_tick(effects)
         return "done"
     except KeyboardInterrupt:
         (gate / "cleanup-started").write_text("cleanup started")
-        (gate / "effects.json").write_text(json.dumps(_EFFECTS))
+        (gate / "effects.json").write_text(json.dumps(effects))
         observer._helper_record_observer_snapshot("observer-resumed")
         for _ in range(5):
-            _helper_tick()
+            _helper_tick(effects)
         observer._helper_record_observer_snapshot("observer-after")
         time.sleep(0.2)
         (gate / "cleanup-complete").write_text("cleanup complete")
@@ -563,6 +569,9 @@ def test_plain_watch_immediate_return_try_cleanup(
             private_tmp=private_tmp,
             child_pid=child,
         )
+        assert not (project / "data" / "test" / "imm_return.json").exists(), (
+            f"the interrupted stage's output was committed after {described}"
+        )
         effects: dict[str, int] = json.loads((gate / "effects.json").read_text())
         assert effects["del_calls"] == 1, f"del finalizer ran more than once: {effects}"
         assert not watch_signals._helper_read_jsonl(gate / "reports.jsonl"), (
@@ -636,7 +645,8 @@ def test_plain_watch_observer_immediate_return_try_cleanup(
             child_pid=child,
         )
         effects: dict[str, int] = json.loads((gate / "effects.json").read_text())
-        assert effects["tick_calls"] == 1, f"tick() ran more than once before cleanup: {effects}"
+        assert effects["try_entries"] == 1, f"try body ran more than once before cleanup: {effects}"
+        assert effects["tick_calls"] <= 1, f"tick() ran more than once before cleanup: {effects}"
         before = json.loads((gate / "observer-before.json").read_text())
         after = json.loads((gate / "observer-after.json").read_text())
         after["resumed"] = json.loads((gate / "observer-resumed.json").read_text())
