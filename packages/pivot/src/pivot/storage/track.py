@@ -152,14 +152,24 @@ def pvt_field_error(data: Mapping[str, object]) -> str | None:
 
 @functools.cache
 def _warn_old_format(pvt_path: pathlib.Path) -> None:
-    """Warn once per process for each directory .pvt an older pivot wrote, naming the command
-    that converts it as typed from the working directory."""
+    """Warn once per process about an older directory record and how to rename or convert it."""
+    data_name = _data_filename(pvt_path)
+    if data_name is None:
+        advice = (
+            "Its name has no data filename before '.pvt'. Move the .pvt beside its data "
+            + "and give it the data's name plus '.pvt'."
+        )
+    else:
+        repair_path = shlex.quote(os.path.relpath(pvt_path.with_name(data_name)))
+        advice = (
+            f"Run `pivot track --force {repair_path}` to convert it to a .pvt "
+            + "and a committed .pvt.listing file"
+        )
     logger.warning(
         "%s was written by an older pivot, with its files listed inside it; pivot reads that "
-        + "list as the directory's listing. Run `pivot track --force %s` to convert it to a "
-        + ".pvt and a committed .pvt.listing file",
+        + "list as the directory's listing. %s",
         os.path.relpath(pvt_path),
-        shlex.quote(os.path.relpath(get_data_path(pvt_path))),
+        advice,
     )
 
 
@@ -323,6 +333,12 @@ def get_data_path(pvt_path: pathlib.Path) -> pathlib.Path:
     return pvt_path.with_suffix("")
 
 
+def _data_filename(pvt_path: pathlib.Path) -> str | None:
+    """Return the filename before one .pvt ending, or None when it names no data."""
+    name = pvt_path.name.removesuffix(".pvt")
+    return name if name not in ("", ".", "..") else None
+
+
 def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
     """Resolve data or sidecar; None when a sidecar has no usable data filename.
 
@@ -336,8 +352,8 @@ def data_path_for(path: pathlib.Path) -> pathlib.Path | None:
         # Another suffix can exceed a filesystem limit on an otherwise valid sidecar.
         if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
             raise
-        data_name = path.name.removesuffix(".pvt")
-        return path.with_name(data_name) if data_name not in ("", ".", "..") else None
+        data_name = _data_filename(path)
+        return path.with_name(data_name) if data_name is not None else None
     return path
 
 
@@ -427,8 +443,8 @@ def restore_target(
             f"Skipping {display}: its path {data_path_value!r} names no file; set path: to the "
             + "name of the file or directory beside the .pvt.",
         )
-    own_name = pvt_path.name.removesuffix(".pvt")
-    if data_path_value == own_name:
+    own_name = _data_filename(pvt_path)
+    if own_name is not None and data_path_value == own_name:
         return RestoreTarget(pvt_path.parent / own_name, None)
 
     data_path = pathlib.Path(os.path.normpath(pvt_path.parent / data_path_value))
@@ -442,7 +458,7 @@ def restore_target(
             + "A .pvt restores its file only inside the project; move it beside its data and "
             + "set path: to the data's name.",
         )
-    if not own_name:
+    if own_name is None:
         return RestoreTarget(
             data_path,
             f"{display}: its path {data_path_value!r} is restored by 'pivot checkout' with no "
@@ -731,8 +747,9 @@ def refuse_unreadable_pvt_files(
                 break
         else:
             repair = ""
-            if path.suffix == ".pvt":
-                repair_path = shlex.quote(os.fspath(get_data_path(path)))
+            data_name = _data_filename(path)
+            if data_name is not None:
+                repair_path = shlex.quote(os.fspath(path.with_name(data_name)))
                 repair = f" or run `pivot track --force {repair_path}` to repair it"
             raise exceptions.ValidationError(
                 f"Cannot read .pvt file {path}: {reason}; restore the sidecar from version "

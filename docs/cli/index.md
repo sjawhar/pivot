@@ -225,6 +225,8 @@ tracking sidecar still resolves to the file it tracks.
 Discovery still reads records named `.pvt`, `..pvt` or `...pvt` when they have no own sidecar.
 It uses each record's stored `path:` field, keeps the name-mismatch warning, and collection
 retains the objects that a valid record names.
+Recovery diagnostics name the record and do not suggest tracking the current or parent directory,
+including for directory records written by older Pivot versions.
 These names can also be data: `pivot track ..pvt`, for example, writes `..pvt.pvt`.
 A tracked directory records these names as members, not as standalone tracked paths.
 A stage's recorded members keep their ownership semantics. Ownership checks still refuse to

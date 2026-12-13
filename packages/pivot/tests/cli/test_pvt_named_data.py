@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import boto3
 import pytest
+import xxhash
 import yaml
 
 from pivot import cli, discovery, project
@@ -184,6 +186,16 @@ def _helper_workspace_bytes(root: pathlib.Path) -> dict[str, bytes]:
     }
 
 
+def _helper_assert_no_directory_repair_target(
+    output: str, root: pathlib.Path, sidecar: pathlib.Path
+) -> None:
+    forbidden = {sidecar.parent.resolve(), root.resolve(), root.parent.resolve()}
+    for hint in output.split("`pivot track --force ")[1:]:
+        (target,) = shlex.split(hint.split("`", 1)[0])
+        assert target.rstrip("/").rsplit("/", 1)[-1] not in ("", ".", ".."), output
+        assert (root / target).resolve() not in forbidden, output
+
+
 def _helper_name_boundary_file(
     runner: click.testing.CliRunner, root: pathlib.Path, shortfall: int, suffix: str
 ) -> pathlib.Path:
@@ -356,6 +368,44 @@ def test_invalid_derived_name_stray_preserves_unrelated_tracked_data(
     assert _helper_workspace_bytes(root) == before
 
 
+@pytest.mark.parametrize("name", [pytest.param("junk.pvt", id="ordinary"), *_DOT_NAMES])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["checkout"], id="checkout"),
+        pytest.param(["checkout", "--all", "--force"], id="checkout-all-force"),
+        pytest.param(["verify"], id="verify"),
+    ],
+)
+def test_invalid_derived_name_stray_refuses_without_directory_repair_or_mutation(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    name: str,
+    command: list[str],
+) -> None:
+    data = _helper_tracked_payload(runner, pipeline_dir, "x")
+    output = _helper_committed_stage(runner, pipeline_dir)
+    stray = pipeline_dir / "sub" / name
+    stray.parent.mkdir()
+    stray.write_text(_PAYLOAD)
+    sibling = stray.parent / "other.txt"
+    sibling.write_bytes(b"unrelated local edit")
+    data.unlink()
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    result = runner.invoke(cli.cli, command)
+
+    assert result.exit_code == 1, result.output
+    assert f"Cannot read .pvt file {stray}:" in result.output, result.output
+    assert "restore the sidecar from version control" in result.output, result.output
+    assert "Unexpected" not in result.output
+    _helper_assert_no_directory_repair_target(result.output, pipeline_dir, stray)
+    assert not data.exists()
+    assert output.read_bytes() == b"stage output"
+    assert sibling.read_bytes() == b"unrelated local edit"
+    assert _helper_workspace_bytes(pipeline_dir) == before
+
+
 @pytest.mark.parametrize("name", _DOT_NAMES)
 def test_invalid_derived_name_update_refuses_literal_target_without_mutation(
     runner: click.testing.CliRunner, pipeline_dir: pathlib.Path, name: str
@@ -521,10 +571,75 @@ def test_exact_pvt_record_status_lists_recorded_path_with_warning(
     assert [row["path"] for row in json.loads(status.stdout)["tracked_files"]] == ["x"]
     assert sidecar.name in status.stderr
     assert repr(data.name) in status.stderr
+    assert "has no data filename before '.pvt'" in status.stderr, status.output
+    assert "use the file named" not in status.stderr
+    assert "Set path: to that name" not in status.stderr
+    assert "Unexpected" not in status.output
     assert data.read_bytes() == b"ordinary payload"
     assert sidecar.read_bytes() == recorded
     assert object_path.read_bytes() == b"ordinary payload"
     assert not (pipeline_dir / "x.pvt").exists()
+
+
+@pytest.mark.parametrize(
+    "name, warning_fragment",
+    [
+        pytest.param("ordinary.pvt", "Run `pivot track --force ordinary`", id="ordinary"),
+        pytest.param(".pvt", "has no data filename before '.pvt'", id="dot1"),
+        pytest.param("..pvt", "has no data filename before '.pvt'", id="dot2"),
+        pytest.param("...pvt", "has no data filename before '.pvt'", id="dot3"),
+    ],
+)
+def test_old_format_directory_record_status_warns_without_directory_repair_or_mutation(
+    runner: click.testing.CliRunner,
+    pipeline_dir: pathlib.Path,
+    name: str,
+    warning_fragment: str,
+) -> None:
+    member, sibling = _helper_tracked_directory_member(runner, pipeline_dir, "a.txt")
+    original = pipeline_dir / "tracked.pvt"
+    current = yaml.safe_load(original.read_text())
+    manifest: list[dict[str, object]] = [
+        {
+            "relpath": path.relative_to(member.parent).as_posix(),
+            "hash": cache.hash_file(path)[0],
+            "size": path.stat().st_size,
+            "isexec": False,
+        }
+        for path in (member, sibling)
+    ]
+    inline: dict[str, object] = {"manifest": manifest, "empty_dirs": list[str]()}
+    old_hash = xxhash.xxh64(
+        json.dumps(inline, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    legacy = {
+        "path": "tracked",
+        "hash": old_hash,
+        "size": 32,
+        "num_files": 2,
+        **inline,
+    }
+    sidecar = pipeline_dir / name
+    sidecar.write_text(yaml.safe_dump(legacy, sort_keys=False))
+    original.unlink()
+    (pipeline_dir / "tracked.pvt.listing").unlink()
+    cache.get_cache_path(pipeline_dir / ".pivot" / "cache" / "files", current["hash"]).unlink()
+    before = _helper_workspace_bytes(pipeline_dir)
+
+    status = _helper_ok(runner, "status", "--tracked-only", "--json")
+
+    assert [(row["path"], row["status"]) for row in json.loads(status.stdout)["tracked_files"]] == [
+        ("tracked", "clean")
+    ]
+    assert f"{name} was written by an older pivot" in status.stderr, status.output
+    assert status.stderr.count("written by an older pivot") == 1, status.output
+    assert warning_fragment in status.stderr, status.output
+    assert "Unexpected" not in status.output
+    _helper_assert_no_directory_repair_target(status.output, pipeline_dir, sidecar)
+    assert member.read_bytes() == b"directory member"
+    assert sibling.read_bytes() == b"recorded sibling"
+    assert not (pipeline_dir / f"{name}.listing").exists()
+    assert _helper_workspace_bytes(pipeline_dir) == before
 
 
 @pytest.mark.parametrize("name", _DOT_NAMES)
@@ -616,11 +731,26 @@ def test_exact_pvt_payload_with_own_sidecar_remains_data(
 
 @pytest.mark.parametrize("name", _DOT_NAMES)
 @pytest.mark.parametrize(
-    "command",
+    "command, refusal, remedy",
     [
-        pytest.param(["checkout", "--all", "--force"], id="checkout"),
-        pytest.param(["verify"], id="verify"),
-        pytest.param(["gc", "--yes", "--grace-hours", "0"], id="gc"),
+        pytest.param(
+            ["checkout", "--all", "--force"],
+            "Cannot read .pvt file {sidecar}:",
+            "restore the sidecar from version control",
+            id="checkout",
+        ),
+        pytest.param(
+            ["verify"],
+            "Cannot read .pvt file {sidecar}:",
+            "restore the sidecar from version control",
+            id="verify",
+        ),
+        pytest.param(
+            ["gc", "--yes", "--grace-hours", "0"],
+            "Refusing to collect {cache_dir}:",
+            "Nothing was removed.",
+            id="gc",
+        ),
     ],
 )
 def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
@@ -628,6 +758,8 @@ def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     command: list[str],
+    refusal: str,
+    remedy: str,
     name: str,
 ) -> None:
     workspace = gc_project.internal_workspace(tmp_path, monkeypatch)
@@ -646,6 +778,12 @@ def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
 
     assert result.exit_code == 1, result.output
     assert str(sidecar) in result.output
+    assert refusal.format(sidecar=sidecar, cache_dir=workspace["cache_dir"]) in result.output, (
+        result.output
+    )
+    assert remedy in result.output, result.output
+    assert "Unexpected" not in status.output + result.output
+    _helper_assert_no_directory_repair_target(result.output, root, sidecar)
     assert json.loads(status.stdout)["tracked_files"] == []
     assert str(sidecar) in status.stderr
     assert sidecar.read_bytes() == _PAYLOAD.encode()
@@ -661,11 +799,26 @@ def test_corrupt_exact_pvt_record_warns_and_refuses_without_mutation(
 
 @pytest.mark.parametrize("name", _DOT_NAMES)
 @pytest.mark.parametrize(
-    "command",
+    "command, refusal, remedy",
     [
-        pytest.param(["checkout", "--all", "--force"], id="checkout"),
-        pytest.param(["verify"], id="verify"),
-        pytest.param(["gc", "--yes", "--grace-hours", "0"], id="gc"),
+        pytest.param(
+            ["checkout", "--all", "--force"],
+            "Cannot read .pvt file {sidecar}:",
+            "restore the sidecar from version control",
+            id="checkout",
+        ),
+        pytest.param(
+            ["verify"],
+            "Cannot read .pvt file {sidecar}:",
+            "restore the sidecar from version control",
+            id="verify",
+        ),
+        pytest.param(
+            ["gc", "--yes", "--grace-hours", "0"],
+            "Refusing to collect {cache_dir}:",
+            "Nothing was removed.",
+            id="gc",
+        ),
     ],
 )
 def test_unreadable_exact_pvt_record_warns_and_refuses_without_mutation(
@@ -673,6 +826,8 @@ def test_unreadable_exact_pvt_record_warns_and_refuses_without_mutation(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     command: list[str],
+    refusal: str,
+    remedy: str,
     name: str,
 ) -> None:
     assert os.geteuid() != 0, "Permission-boundary coverage requires a non-root process"
@@ -702,6 +857,12 @@ def test_unreadable_exact_pvt_record_warns_and_refuses_without_mutation(
 
     assert result.exit_code == 1, result.output
     assert str(sidecar) in result.output
+    assert refusal.format(sidecar=sidecar, cache_dir=workspace["cache_dir"]) in result.output, (
+        result.output
+    )
+    assert remedy in result.output, result.output
+    assert "Unexpected" not in status.output + result.output
+    _helper_assert_no_directory_repair_target(result.output, root, sidecar)
     assert json.loads(status.stdout)["tracked_files"] == []
     assert str(sidecar) in status.stderr
     assert sidecar.read_bytes() == recorded
