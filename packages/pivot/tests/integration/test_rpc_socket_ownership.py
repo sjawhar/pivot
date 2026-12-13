@@ -2710,7 +2710,8 @@ def test_watch_tui_quit_does_not_wait_for_an_rpc_worker(
                     command, functools.partial(_helper_native_event, reports, "native_entry")
                 ), "the owned real native watcher did not enter its armed callback"
                 naming_path = naming.naming_lock_paths(cache_dir)[1]
-                holder = os.open(naming_path, os.O_RDWR)
+                naming_path.parent.mkdir(parents=True, exist_ok=True)
+                holder = os.open(naming_path, os.O_RDWR | os.O_CREAT, 0o644)
                 fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held = os.fstat(holder)
                 (reports / "naming-holder.json").write_text(
