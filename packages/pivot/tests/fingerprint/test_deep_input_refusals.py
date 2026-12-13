@@ -855,12 +855,13 @@ def test_loader_config_deep_callables_collect_each_refusal_by_field(
         "from pivot import loaders\n\n"
         f"def deep_a(value=1):\n    return {terms}\n\n"
         f"def deep_b(value=1):\n    return {terms}\n\n"
+        f"def deep_c(value=1):\n    return {terms}\n\n"
         "@dataclasses.dataclass(frozen=True)\n"
         "class ConfigLoader(loaders.Loader[int]):\n"
         "    first: Any\n    second: Any\n    guard: Any\n\n"
         "    def load(self, path):\n        return 1\n\n"
         "    def save(self, data, path):\n        return None\n\n"
-        "LOADER = ConfigLoader(first=deep_a, second=deep_b, guard=threading.Lock())\n"
+        "LOADER = ConfigLoader(first=(deep_a, deep_c), second=deep_b, guard=threading.Lock())\n"
     )
     module = helpers.project_module(same_stat_project, source, name="loader_config_deep")
     before = _helper_snapshot(same_stat_project)
@@ -870,7 +871,11 @@ def test_loader_config_deep_callables_collect_each_refusal_by_field(
     refusals = message.split("\n\n")
     assert (
         "Source of 'deep_a' is nested too deep to fingerprint\n"
-        "Reached through: config field 'first'."
+        "Reached through: config field 'first' -> item 0."
+    ) in refusals, message
+    assert (
+        "Source of 'deep_c' is nested too deep to fingerprint\n"
+        "Reached through: config field 'first' -> item 1."
     ) in refusals, message
     assert (
         "Source of 'deep_b' is nested too deep to fingerprint\n"
@@ -886,7 +891,7 @@ def test_loader_config_deep_callables_collect_each_refusal_by_field(
 
 
 @pytest.mark.parametrize(
-    ("kind", "source", "reach"),
+    ("kind", "source", "reaches"),
     [
         pytest.param(
             "dataclass",
@@ -895,13 +900,16 @@ import dataclasses
 
 @dataclasses.dataclass
 class Cfg:
-    f: Any = (deep_a,)
+    f: Any = (deep_a, deep_b)
 
 def target() -> None:
     _ = BAD
     _ = Cfg()
 """,
-            "Reached through: global 'Cfg' -> the default of field 'f'.",
+            (
+                "Reached through: global 'Cfg' -> the default of field 'f' -> item 0.",
+                "Reached through: global 'Cfg' -> the default of field 'f' -> item 1.",
+            ),
             id="dataclass-default",
         ),
         pytest.param(
@@ -912,11 +920,14 @@ from pivot import StageParams
 class P(StageParams):
     f: Any = None
 
-def target(params: P = P(f=deep_a)) -> None:
+def target(params: P = P(f=(deep_a, deep_b))) -> None:
     _ = BAD
     _ = params.f
 """,
-            "Reached through: the default of parameter 'params'.",
+            (
+                "Reached through: the default of parameter 'params' -> attribute 'f' -> item 0.",
+                "Reached through: the default of parameter 'params' -> attribute 'f' -> item 1.",
+            ),
             id="params-default",
         ),
         pytest.param(
@@ -925,7 +936,9 @@ def target(params: P = P(f=deep_a)) -> None:
 import pydantic
 
 class M(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(alias_generator=deep_a)
+    model_config = pydantic.ConfigDict(
+        alias_generator=pydantic.AliasGenerator(alias=deep_a, validation_alias=deep_b)
+    )
 
     def cfg(self):
         return self.model_config
@@ -934,7 +947,12 @@ def target() -> None:
     _ = BAD
     _ = M().cfg()
 """,
-            "Reached through: global 'M' -> its model_config.",
+            (
+                "Reached through: global 'M' -> its model_config -> the value at key "
+                + '"alias_generator" -> slot 0:AliasGenerator.alias.',
+                "Reached through: global 'M' -> its model_config -> the value at key "
+                + '"alias_generator" -> slot 0:AliasGenerator.validation_alias.',
+            ),
             id="model-config",
         ),
         pytest.param(
@@ -942,16 +960,19 @@ def target() -> None:
             """\
 import functools
 
-def use(func):
-    return func()
+def use(func, other):
+    return func() + other()
 
-BOUND = functools.partial(use, deep_a)
+BOUND = functools.partial(use, deep_a, deep_b)
 
 def target() -> None:
     _ = BAD
     _ = BOUND()
 """,
-            "Reached through: global 'BOUND'.",
+            (
+                "Reached through: global 'BOUND' -> argument 0.",
+                "Reached through: global 'BOUND' -> argument 1.",
+            ),
             id="partial-args",
         ),
         pytest.param(
@@ -960,9 +981,10 @@ def target() -> None:
 class Holder:
     def __init__(self):
         self.func = deep_a
+        self.other = deep_b
 
     def __call__(self):
-        return self.func()
+        return self.func() + self.other()
 
 def plain():
     return 1
@@ -973,36 +995,411 @@ def target() -> None:
     _ = BAD
     _ = plain()
 """,
-            "Reached through: global 'plain' -> the function it wraps.",
+            (
+                "Reached through: global 'plain' -> the function it wraps -> attribute 'func'.",
+                "Reached through: global 'plain' -> the function it wraps -> attribute 'other'.",
+            ),
             id="wrapped-instance",
+        ),
+        pytest.param(
+            "enum_attribute",
+            """\
+import enum
+
+class Op(enum.Enum):
+    ADD = (deep_a, deep_b)
+
+class Holder:
+    op = Op.ADD
+
+    def run(self):
+        return self.op
+
+def target() -> None:
+    _ = BAD
+    _ = Holder().run()
+""",
+            (
+                "Reached through: global 'Holder' -> class attribute 'op' -> item 0.",
+                "Reached through: global 'Holder' -> class attribute 'op' -> item 1.",
+            ),
+            id="enum-member-instance-read",
+        ),
+        pytest.param(
+            "enum_class_read",
+            """\
+import enum
+
+class Op(enum.Enum):
+    ADD = (deep_a, deep_b)
+
+class Holder:
+    op = Op.ADD
+
+def target() -> None:
+    _ = BAD
+    _ = Holder.op
+""",
+            (
+                "Reached through: global 'Holder' -> class attribute 'op' -> item 0.",
+                "Reached through: global 'Holder' -> class attribute 'op' -> item 1.",
+            ),
+            id="enum-member-class-read",
+        ),
+        pytest.param(
+            "local_loader",
+            """\
+import dataclasses
+from pivot import loaders
+
+def make():
+    @dataclasses.dataclass(frozen=True)
+    class LocalLoader(loaders.Loader[int]):
+        load = deep_a
+
+        def save(self, data, path):
+            return None
+
+    return LocalLoader
+
+@dataclasses.dataclass
+class Cfg:
+    f: Any = (make()(), deep_b)
+
+def target() -> None:
+    _ = BAD
+    _ = Cfg()
+""",
+            (
+                "Reached through: global 'Cfg' -> the default of field 'f' -> item 0.",
+                "Reached through: global 'Cfg' -> the default of field 'f' -> item 1.",
+            ),
+            id="local-loader-class-key",
         ),
     ],
 )
-def test_value_root_deep_source_collects_sibling_refusal(
-    same_stat_project: pathlib.Path, kind: str, source: str, reach: str
+def test_value_root_deep_sources_collect_each_refusal(
+    same_stat_project: pathlib.Path, kind: str, source: str, reaches: tuple[str, str]
 ) -> None:
-    terms = " + ".join(["value"] * 1200)
-    source = f"""\
-from typing import Any
-
-BAD = [1, 2]
-
-def deep_a(value=1):
-    return {terms}
-
-{source}
-"""
-    module = helpers.project_module(same_stat_project, source, name=f"deep_value_{kind}")
+    """Two deep functions in one value root are each refused, beside an independent refusal."""
+    module = helpers.project_module(
+        same_stat_project, _helper_two_deep_source(source), name=f"deep_value_{kind}"
+    )
     before = _helper_snapshot(same_stat_project)
     with pytest.raises(exceptions.StageDefinitionError) as caught:
         fingerprint.get_stage_fingerprint(_helper_func(module))
     message = str(caught.value)
-    expected = f"Source of 'deep_a' is nested too deep to fingerprint\n{reach}"
-    assert expected in message.split("\n\n"), message
+    for name, reach in zip(("deep_a", "deep_b"), reaches, strict=True):
+        assert reach in _helper_deep_reaches(message, name), message
     assert "captures non-scalar variable 'BAD' (type: list)." in message, message
-    assert "Reached through: global 'BAD'." in message, message
-    deep_input_support.assert_no_generic_report(message)
+    deep_input_support.assert_no_generic_report(str(caught.value))
     assert _helper_snapshot(same_stat_project) == before, "Refused stage mutated project files"
+
+
+def _helper_deep_reaches(message: str, name: str) -> list[str]:
+    """The reach lines of the deep-source refusal of `name` in `message`, or none."""
+    head = f"Source of '{name}' is nested too deep to fingerprint"
+    for refusal in message.split("\n\n"):
+        lines = refusal.split("\n")
+        if lines[0] == head:
+            return [line for line in lines[1:] if line.startswith("Reached through: ")]
+    return []
+
+
+def _helper_two_deep_source(body: str) -> str:
+    terms = " + ".join(["value"] * 1200)
+    return (
+        "from typing import Any\n\nBAD = [1, 2]\n\n"
+        f"def deep_a(value=1):\n    return {terms}\n\n"
+        f"def deep_b(value=1):\n    return {terms}\n\n"
+        f"{body}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("keywords", "expected"),
+    [
+        pytest.param(
+            "second=deep_b",
+            "Source of 'deep_b' is nested too deep to fingerprint\n"
+            + "Reached through: global 'BOUND' -> keyword argument 'second'.",
+            id="deep-keyword",
+        ),
+        pytest.param(
+            "guard=threading.Lock()",
+            "bound value 'deep_keyword.BOUND.kwargs[guard]' keeps state Pivot cannot read "
+            + "(type: _thread.lock).",
+            id="lock-keyword",
+        ),
+    ],
+)
+def test_partial_deep_argument_keeps_its_keywords_refusals(
+    same_stat_project: pathlib.Path, keywords: str, expected: str
+) -> None:
+    """A deep argument of a partial leaves its keywords walked; a cached call stores nothing."""
+    body = (
+        "import functools\nimport threading\n\n"
+        "def use(func, **kwargs):\n    return func()\n\n"
+        f"BOUND = functools.partial(use, deep_a, {keywords})\n\n"
+        "def target() -> None:\n    _ = BOUND()\n"
+    )
+    module = helpers.project_module(
+        same_stat_project, _helper_two_deep_source(body), name="deep_keyword"
+    )
+    func = _helper_func(module)
+    for call in (
+        functools.partial(fingerprint.get_stage_fingerprint, func),
+        functools.partial(fingerprint.get_stage_fingerprint_cached, "measure/target", func),
+        functools.partial(fingerprint.get_stage_fingerprint_cached, "measure/target", func),
+    ):
+        with pytest.raises(exceptions.StageDefinitionError) as caught:
+            call()
+        message = str(caught.value)
+        reaches = _helper_deep_reaches(message, "deep_a")
+        assert "Reached through: global 'BOUND' -> argument 0." in reaches, message
+        assert expected in message, message
+        deep_input_support.assert_no_generic_report(message)
+
+
+def test_deep_function_in_a_closure_cell_of_a_value_root_is_refused(
+    same_stat_project: pathlib.Path,
+) -> None:
+    """A deep function reached only through a closure cell of a function a value root holds is
+    refused, beside the root's other refusals."""
+    body = (
+        "import functools\nimport threading\n\n"
+        "def make():\n"
+        "    inner = deep_a\n"
+        "    def outer():\n        return inner()\n"
+        "    return outer\n\n"
+        "def use(func, guard=None):\n    return func()\n\n"
+        "BOUND = functools.partial(use, make(), guard=threading.Lock())\n\n"
+        "def target() -> None:\n    _ = BOUND()\n"
+    )
+    module = helpers.project_module(
+        same_stat_project, _helper_two_deep_source(body), name="deep_cell"
+    )
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.get_stage_fingerprint(_helper_func(module))
+    message = str(caught.value)
+    assert "Source of 'deep_a' is nested too deep to fingerprint\n" in message, message
+    assert "bound value 'deep_cell.BOUND.kwargs[guard]' keeps state Pivot cannot read" in message
+    deep_input_support.assert_no_generic_report(message)
+
+
+def test_deep_class_in_a_value_root_beside_a_deep_function_is_refused(
+    same_stat_project: pathlib.Path,
+) -> None:
+    """A class whose statement is too deep to hash, met inside a value (its key is its identity),
+    is refused beside a deep function in the same root."""
+    terms = " + ".join(["value"] * 1200)
+    body = (
+        "import functools\n\n"
+        "def make():\n"
+        "    class Deep:\n"
+        f"        def method(self, value=1):\n            return {terms}\n"
+        "    return Deep\n\n"
+        "def use(cls, func):\n    return cls, func\n\n"
+        "BOUND = functools.partial(use, make(), deep_b)\n\n"
+        "def target() -> None:\n    _ = BOUND()\n"
+    )
+    module = helpers.project_module(
+        same_stat_project, _helper_two_deep_source(body), name="deep_class"
+    )
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.get_stage_fingerprint(_helper_func(module))
+    message = str(caught.value)
+    assert "Source of 'make.<locals>.Deep.method' is nested too deep to fingerprint" in message
+    reaches = _helper_deep_reaches(message, "deep_b")
+    assert "Reached through: global 'BOUND' -> argument 1." in reaches, message
+    deep_input_support.assert_no_generic_report(message)
+
+
+def test_value_root_deep_sources_refuse_each_stage_of_one_pass(
+    same_stat_project: pathlib.Path,
+) -> None:
+    """Two stages sharing one value root with two deep functions are both refused in one pass."""
+    body = (
+        "import functools\n\n"
+        "def use(func, other):\n    return func() + other()\n\n"
+        "BOUND = functools.partial(use, deep_a, deep_b)\n\n"
+        "def stage_a() -> None:\n    _ = BOUND()\n\n"
+        "def stage_b() -> None:\n    _ = BOUND()\n"
+    )
+    module = helpers.project_module(
+        same_stat_project, _helper_two_deep_source(body), name="deep_shared"
+    )
+    with fingerprint.fingerprint_pass():
+        for name in ("stage_a", "stage_b"):
+            with pytest.raises(exceptions.StageDefinitionError) as caught:
+                fingerprint.get_stage_fingerprint(_helper_func(module, name))
+            message = str(caught.value)
+            for deep, step in (("deep_a", "argument 0"), ("deep_b", "argument 1")):
+                reach = f"Reached through: global 'BOUND' -> {step}."
+                assert reach in _helper_deep_reaches(message, deep), message
+
+
+_REFUSER = """\
+BAD = [1, 2]
+
+
+class Refuser(pydantic.BaseModel):
+    x: int = 1
+
+    def read(self):
+        return BAD
+
+
+_hint: Any = int
+for _ in range(1100):
+    _hint = list[_hint]
+"""
+
+_BAD_CAPTURE = "captures non-scalar variable 'BAD' (type: list)."
+
+
+@pytest.mark.parametrize(
+    ("kind", "body", "expected"),
+    [
+        pytest.param(
+            "hints",
+            """\
+def target() -> None:
+    return None
+
+
+target.__annotations__["a"] = _hint
+target.__annotations__["b"] = Refuser
+""",
+            ["Type hint on 'target' is nested too deep to fingerprint", _BAD_CAPTURE],
+            id="type-hints",
+        ),
+        pytest.param(
+            "fields",
+            """\
+class M(pydantic.BaseModel):
+    a: int = 1
+    b: Refuser | None = None
+
+
+M.model_fields["a"].annotation = _hint
+
+
+def target(model: M) -> None:
+    _ = model
+""",
+            ["Field annotations on 'M' are nested too deep to fingerprint", _BAD_CAPTURE],
+            id="field-annotations",
+        ),
+        pytest.param(
+            "schema",
+            """\
+def descend(depth: int) -> dict[str, str]:
+    if depth:
+        return descend(depth - 1)
+    return {"type": "integer"}
+
+
+class M(pydantic.BaseModel):
+    value: int = 1
+    guard: Any = threading.Lock()
+
+    @classmethod
+    def model_json_schema(cls, **kwargs: Any) -> dict[str, Any]:
+        return descend(1200)
+
+
+def target(model: M) -> None:
+    _ = model
+""",
+            [
+                "Schema of 'M' is nested too deep to fingerprint",
+                "keeps state pivot cannot read (type: _thread.lock).",
+            ],
+            id="schema",
+        ),
+        pytest.param(
+            "defaults",
+            """\
+class M(pydantic.BaseModel):
+    value: int = 1
+    cb: Any = deep_a
+    guard: Any = threading.Lock()
+
+
+def target(model: M) -> None:
+    _ = model
+""",
+            [
+                "Source of 'deep_a' is nested too deep to fingerprint\n"
+                + "Reached through: class 0 of its type hints -> the default of field 'cb'.",
+                "keeps state pivot cannot read (type: _thread.lock).",
+            ],
+            id="field-defaults",
+        ),
+        pytest.param(
+            "factory",
+            """\
+class M(pydantic.BaseModel):
+    value: int = 1
+    items: Any = pydantic.Field(default_factory=deep_a)
+    guard: Any = threading.Lock()
+
+
+def target(model: M) -> None:
+    _ = model
+""",
+            [
+                "Source of 'deep_a' is nested too deep to fingerprint",
+                "keeps state pivot cannot read (type: _thread.lock).",
+            ],
+            id="default-factory",
+        ),
+    ],
+)
+def test_deep_type_parts_keep_their_siblings_refusals(
+    same_stat_project: pathlib.Path, kind: str, body: str, expected: list[str]
+) -> None:
+    """A deep type hint, field annotation, schema, default or default factory refuses the stage,
+    and the parts beside it are still walked; no cached call stores a manifest for it."""
+    terms = " + ".join(["value"] * 1200)
+    source = (
+        "import threading\nimport pydantic\nfrom typing import Any\n\n"
+        f"def deep_a(value=1):\n    return {terms}\n\n{_REFUSER}\n{body}"
+    )
+    module = helpers.project_module(same_stat_project, source, name=f"deep_parts_{kind}")
+    func = _helper_func(module)
+    for call in (
+        functools.partial(fingerprint.get_stage_fingerprint, func),
+        functools.partial(fingerprint.get_stage_fingerprint_cached, "measure/target", func),
+        functools.partial(fingerprint.get_stage_fingerprint_cached, "measure/target", func),
+    ):
+        with pytest.raises(exceptions.StageDefinitionError) as caught:
+            call()
+        message = str(caught.value)
+        for part in expected:
+            assert part in message, message
+        deep_input_support.assert_no_generic_report(message)
+
+
+def test_loader_config_text_refuses_a_deep_field_by_name(same_stat_project: pathlib.Path) -> None:
+    """Outside the stage walk, a loader's config text (compose compares loaders by it) refuses a
+    deep field rather than naming it by a placeholder."""
+    terms = " + ".join(["value"] * 1200)
+    source = (
+        "import dataclasses\nfrom typing import Any\nfrom pivot import loaders\n\n"
+        f"def deep_a(value=1):\n    return {terms}\n\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class ConfigLoader(loaders.Loader[int]):\n"
+        "    first: Any\n\n"
+        "    def load(self, path):\n        return 1\n\n"
+        "    def save(self, data, path):\n        return None\n\n"
+        "LOADER = ConfigLoader(first=deep_a)\n"
+    )
+    module = helpers.project_module(same_stat_project, source, name="loader_text_deep")
+    with pytest.raises(exceptions.StageDefinitionError) as caught:
+        fingerprint.loader_config_text(vars(module)["LOADER"])
+    assert str(caught.value) == "Source of 'deep_a' is nested too deep to fingerprint"
 
 
 def test_partial_bound_callable_base_boundary_keeps_manifest(

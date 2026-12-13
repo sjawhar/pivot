@@ -1455,10 +1455,10 @@ def test_a_pydantic_model_walk_adds_its_schema_and_nested_models():
 
 def test_model_field_classes_tracks_nested_models():
     """Field annotations are walked into generics, so nested Pydantic models are found."""
-    assert fingerprint._model_field_classes(_PydanticOuterModel) == [
-        _PydanticInnerModel,
-        _PydanticInnerModel,
-    ]
+    assert fingerprint._model_field_classes(_PydanticOuterModel) == (
+        [_PydanticInnerModel, _PydanticInnerModel],
+        False,
+    )
 
 
 # ==============================================================================

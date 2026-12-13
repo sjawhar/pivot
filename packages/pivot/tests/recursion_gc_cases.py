@@ -2005,7 +2005,7 @@ def _helper_deep_list_hint(depth: int) -> Any:
 def _helper_w02_call(annotation: object) -> object:
     function = types.FunctionType(_helper_annotation_target.__code__, globals())
     function.__annotations__ = {"x": annotation, "return": int}
-    return fingerprint._hint_parts(function)
+    return fingerprint._complete_hint_parts(function)
 
 
 def _helper_prepare_w02(_path: pathlib.Path) -> _Call:
@@ -2045,7 +2045,7 @@ def _helper_cyclic_model() -> type[pydantic.BaseModel]:
 
 
 def _helper_schema_parts(model: type[pydantic.BaseModel]) -> object:
-    return fingerprint._compute_schema_parts(cast("Any", model))
+    return fingerprint._compute_schema_parts(cast("Any", model)).refusals
 
 
 def _helper_prepare_w03(_path: pathlib.Path) -> _Call:
@@ -2053,13 +2053,8 @@ def _helper_prepare_w03(_path: pathlib.Path) -> _Call:
 
 
 def _helper_check_w03(outcome: _Outcome, _path: pathlib.Path) -> None:
-    expected = (
-        fingerprint._DeepInputRefusal,
-        None,
-        "Schema of 'W03Level99' is nested too deep to fingerprint",
-    )
+    expected = (None, ["Schema of 'W03Level99' is nested too deep to fingerprint"], "")
     assert outcome == expected, f"Deep schema refusal changed: {outcome!r}"
-    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w03(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -2091,12 +2086,11 @@ def _helper_prepare_w03_serialized(_path: pathlib.Path) -> _Call:
 
 def _helper_check_w03_serialized(outcome: _Outcome, _path: pathlib.Path) -> None:
     expected = (
-        fingerprint._DeepInputRefusal,
         None,
-        "Schema of '_HelperW03SerializedSchema' is nested too deep to fingerprint",
+        ["Schema of '_HelperW03SerializedSchema' is nested too deep to fingerprint"],
+        "",
     )
     assert outcome == expected, f"Deep schema payload refusal changed: {outcome!r}"
-    deep_input_support.assert_no_generic_report(outcome[2])
 
 
 def _helper_error_w03_serialized(_path: pathlib.Path, _mocker: MockerFixture) -> _ErrorCase:
@@ -2118,7 +2112,7 @@ class _W04SimpleModel(pydantic.BaseModel):
 
 
 def _helper_prepare_w04(_path: pathlib.Path) -> _Call:
-    return functools.partial(fingerprint._model_field_classes, _W04DeepModel)
+    return functools.partial(fingerprint._complete_field_classes, _W04DeepModel)
 
 
 def _helper_check_w04(outcome: _Outcome, _path: pathlib.Path) -> None:
@@ -2134,7 +2128,7 @@ def _helper_check_w04(outcome: _Outcome, _path: pathlib.Path) -> None:
 def _helper_error_w04(_path: pathlib.Path, mocker: MockerFixture) -> _ErrorCase:
     mocker.patch.object(typing, "get_origin", side_effect=RuntimeError("w04 boom"))
     return _helper_error(
-        functools.partial(fingerprint._model_field_classes, _W04SimpleModel),
+        functools.partial(fingerprint._complete_field_classes, _W04SimpleModel),
         (RuntimeError, None, "w04 boom"),
     )
 

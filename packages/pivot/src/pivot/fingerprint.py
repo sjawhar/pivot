@@ -1553,9 +1553,9 @@ def _read_step(owner: Any, step: str) -> Any:
                 settings = _lru_cache_settings(attributes.get("cache_parameters"))
                 return _UNREAD if settings is None else settings
             case "hc":
-                return _hint_parts(owner).classes[int(arg)]
+                return _complete_hint_parts(owner).classes[int(arg)]
             case "fc":
-                return _model_field_classes(owner)[int(arg)]
+                return _complete_field_classes(owner)[int(arg)]
             case "lm":
                 method = _user_defined_method(owner, arg)
                 return _UNREAD if method is None else method
@@ -1663,13 +1663,13 @@ def _read_token(owner: Any, step: str) -> str:
     if step == "source":
         return _note_source(owner).token
     if step == "hints":
-        parts = _hint_parts(owner)
+        parts = _complete_hint_parts(owner)
         library = (f"byname:{name}" for name in parts.modules)
         return "|".join([*(_value_token(cls) for cls in parts.classes), *library])
     if step == "schema":
         if not hasattr(owner, "model_json_schema"):
             return "absent"
-        field_classes = "|".join(_value_token(cls) for cls in _model_field_classes(owner))
+        field_classes = "|".join(_value_token(cls) for cls in _complete_field_classes(owner))
         return f"{_schema_hash(owner)}|{field_classes}"
     if step == "ds":
         return _default_names_token(owner)
@@ -2633,7 +2633,7 @@ def _expand_function(func: Callable[..., Any]) -> None:
             settings = _read_step(func, "lc")
             binding = _current_node().key
             if settings is _UNREAD:
-                _admit(_form(func), binding, _bound_opaque_message(binding))
+                _admit(_form(func, recording=True), binding, _bound_opaque_message(binding))
                 return
             _entries()[f"default:{binding}.cache_parameters"] = xxhash.xxh64(
                 _form(settings).text.encode()
@@ -2644,14 +2644,9 @@ def _expand_function(func: Callable[..., Any]) -> None:
             stage_name = _current_stage_name.get() or "<unknown>"
             with _walking("wr"):
                 if _is_user_class_instance(wrapped) and _mark_decision(wrapped) is None:
-                    try:
-                        form = _form(wrapped)
-                    except _DeepInputRefusal as error:
-                        _record_refusal(str(error), downgradable=False)
-                    else:
-                        digest = xxhash.xxh64(form.text.encode()).hexdigest()
-                        _entries()[f"default:{binding}"] = digest
-                        _admit(form, binding, _bound_opaque_message(binding))
+                    form = _form(wrapped, recording=True)
+                    _entries()[f"default:{binding}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                    _admit(form, binding, _bound_opaque_message(binding))
                 else:
                     _process_captured_value(
                         "__wrapped__", binding, wrapped, func, stage_name, chain=None
@@ -2850,11 +2845,7 @@ def _process_dataclass_defaults(cls: type) -> None:
         binding_ref = f"{class_ref}.{name}"
         with _walking(step):
             if field.default is not dataclasses.MISSING:
-                try:
-                    form = _form(field.default)
-                except _DeepInputRefusal as error:
-                    _record_refusal(str(error), downgradable=False)
-                    continue
+                form = _form(field.default, recording=True)
                 _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
                 message = _field_opaque_message(f"{_definition_ref(cls)}.{name}")
                 _admit(form, binding_ref, message)
@@ -3697,18 +3688,12 @@ def _expand_loader(loader: Any, key: str) -> None:
     with _walking("cls"):
         _add_loader_class(_type_of(loader), key)
     texts = list[str]()
-    for field in dataclasses.fields(loader):
-        name = field.name
+    for name, form in _loader_config_forms(loader, recording=True):
+        texts.append(f"{name}={form.text}")
+        if not form.reports:
+            continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
+        binding = f"{key}.{name}"
         with _walking(f"cfg:{name}"):
-            try:
-                form = _form(getattr(loader, name))
-            except _DeepInputRefusal as error:
-                _record_refusal(str(error), downgradable=False)
-                continue
-            texts.append(f"{name}={form.text}")
-            if not form.reports:
-                continue  # nothing to act on (`_admit`): a scalar field, as most loaders' are
-            binding = f"{key}.{name}"
             _admit(form, binding, _bound_opaque_message(binding))
     if texts:
         _entries()[f"loader:{key}:config"] = xxhash.xxh64(",".join(texts).encode()).hexdigest()
@@ -3800,10 +3785,12 @@ def _expand_loader_class(loader_type: type[Any], key: str) -> None:
                 _record_code_contribution(entry, method, entries[entry])
 
 
-def _loader_config_forms(loader: Any) -> list[tuple[str, "_Form"]]:
-    """Each dataclass field of `loader`, a loader's config, with the form of its value."""
+def _loader_config_forms(loader: Any, *, recording: bool = False) -> list[tuple[str, "_Form"]]:
+    """Each dataclass field of `loader`, a loader's config, with the form of its value
+    (`recording` for the loader's node, which acts on them)."""
     return [
-        (field.name, _form(getattr(loader, field.name))) for field in dataclasses.fields(loader)
+        (field.name, _form(getattr(loader, field.name), recording=recording))
+        for field in dataclasses.fields(loader)
     ]
 
 
@@ -4287,7 +4274,8 @@ def _process_instance_class_attributes(cls: type) -> None:
                 _record_read(cls, step)
                 with _walking(step):
                     if _is_user_enum_member(value):
-                        _entries()[f"const:{binding_ref}"] = _enum_member_text(value)
+                        text = _enum_member_text(value, recording=True)
+                        _entries()[f"const:{binding_ref}"] = text
                     else:
                         _process_captured_value(
                             binding_ref, binding_ref, value, body, stage_name, chain=None
@@ -4313,13 +4301,9 @@ def _process_model_config(cls: type[Any], binding_ref: str) -> None:
         return
     _record_read(cls, "mc")
     with _walking("mc"):
-        try:
-            form = _form(value)
-        except _DeepInputRefusal as error:
-            _record_refusal(str(error), downgradable=False)
-        else:
-            _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
-            _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+        form = _form(value, recording=True)
+        _entries()[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+        _admit(form, binding_ref, _bound_opaque_message(binding_ref))
 
 
 def _class_attribute(cls: type[Any], name: str) -> Any:
@@ -4785,7 +4769,8 @@ def _process_class_reads(chain: str, cls: type, func: Callable[..., Any], stage_
             continue
         with _walking(step):
             if _is_user_enum_member(value):
-                _entries()[f"const:{class_ref}.{attribute}"] = _enum_member_text(value)
+                text = _enum_member_text(value, recording=True)
+                _entries()[f"const:{class_ref}.{attribute}"] = text
             else:
                 _process_captured_value(
                     f"{class_ref}.{attribute}",
@@ -4830,9 +4815,16 @@ def _is_user_enum_member(value: Any) -> bool:
     return _on_mro(value_type, enum.Enum) and is_user_code(value_type)
 
 
-def _enum_member_text(member: enum.Enum) -> str:
-    """An Enum member as its class, name and value form: constants of the class body."""
-    return f"{type(member).__qualname__}.{member.name}={_form(member.value).text}"
+def _enum_member_text(member: enum.Enum, *, recording: bool = False) -> str:
+    """An Enum member as its class, name and value form: constants of the class body. A
+    `recording` read, the stage walk's, refuses the stage for each source in the value too deep
+    to hash, where it is, and goes on; any other raises it."""
+    form = _form(member.value, recording=recording)
+    for path, kind, message in form.reports:
+        if kind is _ReportKind.DEEP:
+            with _walking(*path):
+                _record_refusal(message, downgradable=False)
+    return f"{type(member).__qualname__}.{member.name}={form.text}"
 
 
 def _process_default_values(func: Callable[..., Any]) -> None:
@@ -4878,15 +4870,10 @@ def _process_default_values(func: Callable[..., Any]) -> None:
         kind, expression = _classify_default(func, parameter, value, expressions, record=True)
         if kind in (_DefaultKind.FORMED, _DefaultKind.CHANGED_LITERAL):
             with _walking(step):
-                try:
-                    form = _form(value)
-                except _DeepInputRefusal as error:
-                    _record_refusal(str(error), downgradable=False)
-                else:
-                    if not scalar:
-                        digest = xxhash.xxh64(form.text.encode()).hexdigest()
-                        entries[f"default:{binding_ref}"] = digest
-                    _admit(form, binding_ref, _bound_opaque_message(binding_ref))
+                form = _form(value, recording=True)
+                if not scalar:
+                    entries[f"default:{binding_ref}"] = xxhash.xxh64(form.text.encode()).hexdigest()
+                _admit(form, binding_ref, _bound_opaque_message(binding_ref))
             continue
         if kind is not _DefaultKind.OTHER:
             continue
@@ -5180,21 +5167,13 @@ def _process_partial_dependency(binding_ref: str, partial_obj: Any) -> None:
     """
     if _read_step(partial_obj, "wr") is not _UNREAD:
         _add_child(partial_obj, _NodeKind.FUNCTION, f"{binding_ref}.<wrapper>")
-    # Inline at each value root, not in a helper function: a frame between this function and
-    # the form walk would lower the deepest source the base accepts.
-    try:
-        args_form, kwargs_form = _partial_forms(partial_obj)
-    except _DeepInputRefusal as error:
-        _record_refusal(str(error), downgradable=False)
-    else:
-        entries = _entries()
-        entries[f"partial:{binding_ref}.args"] = xxhash.xxh64(args_form.text.encode()).hexdigest()
-        entries[f"partial:{binding_ref}.kwargs"] = xxhash.xxh64(
-            kwargs_form.text.encode()
-        ).hexdigest()
-        message = _bound_opaque_message(binding_ref)
-        _admit(args_form, binding_ref, message)
-        _admit(kwargs_form, binding_ref, message)
+    args_form, kwargs_form = _partial_forms(partial_obj)
+    entries = _entries()
+    entries[f"partial:{binding_ref}.args"] = xxhash.xxh64(args_form.text.encode()).hexdigest()
+    entries[f"partial:{binding_ref}.kwargs"] = xxhash.xxh64(kwargs_form.text.encode()).hexdigest()
+    message = _bound_opaque_message(binding_ref)
+    _admit(args_form, binding_ref, message)
+    _admit(kwargs_form, binding_ref, message)
 
     underlying = partial_obj.func
     function_ref = f"{binding_ref}.func"
@@ -5279,27 +5258,45 @@ class _HintParts(typing.NamedTuple):
     classes: list[type]
     # The module of each library class in them that the walk records by name.
     modules: list[str]
+    # Whether a hint is nested too deep to read whole: the classes of the other hints are still
+    # here, and the stage is refused (`_process_type_hint_dependencies`).
+    too_deep: bool = False
 
 
 def _hint_parts(func: Callable[..., Any]) -> _HintParts:
     """The user classes in `func`'s type hints and the modules of the library classes in them that
-    the walk records by name (`_collect_hint_classes`). Within one `fingerprint_pass()` each
-    function's hints are collected once."""
+    the walk records by name (`_collect_hint_classes`), each hint read on its own, so one nested
+    too deep hides no other. Within one `fingerprint_pass()` each function's hints are collected
+    once."""
 
     def collect() -> _HintParts:
         parts = _HintParts(classes=[], modules=[])
+        too_deep = False
         try:
             with gc_guard.pause_gc():
                 for hint in _resolved_type_hints(func).values():
-                    _collect_hint_classes(hint, parts)
+                    try:
+                        _collect_hint_classes(hint, parts)
+                    except RecursionError:
+                        too_deep = True
         except RecursionError:
-            qualname = _get_qualname_for_cache(func)
-            raise _DeepInputRefusal(
-                f"Type hint on '{qualname}' is nested too deep to fingerprint"
-            ) from None
-        return parts
+            raise _DeepInputRefusal(_deep_hint_message(func)) from None
+        return parts._replace(too_deep=too_deep)
 
     return _memoized("hints", func, collect)
+
+
+def _deep_hint_message(func: Callable[..., Any]) -> str:
+    return f"Type hint on '{_get_qualname_for_cache(func)}' is nested too deep to fingerprint"
+
+
+def _complete_hint_parts(func: Callable[..., Any]) -> _HintParts:
+    """`_hint_parts` for a read that replays them (`_read_step`, `_read_token`): one with a hint
+    nested too deep is refused, so no replay matches a partial list."""
+    parts = _hint_parts(func)
+    if parts.too_deep:
+        raise _DeepInputRefusal(_deep_hint_message(func))
+    return parts
 
 
 def _collect_hint_classes(hint: Any, parts: _HintParts) -> None:
@@ -5339,7 +5336,10 @@ def _process_type_hint_dependencies(func: Callable[..., Any]) -> None:
     except _DeepInputRefusal as error:
         _record_refusal(str(error), downgradable=False)
         return
-    _record_read(func, "hints")
+    if parts.too_deep:
+        _record_refusal(_deep_hint_message(func), downgradable=False)
+    else:
+        _record_read(func, "hints")
     for index, hint_class in enumerate(parts.classes):
         with _walking(f"hc:{index}"):
             _add_callable(hint_class)
@@ -5394,38 +5394,50 @@ def _process_model_schema(model: type) -> None:
     state refuses the stage (`_admit`). A cache hit reads the schema hash again, field defaults
     included (`schema`)."""
     key = _current_node().key
-    refused = False
-    try:
-        field_classes = _model_field_classes(model)
-    except _DeepInputRefusal as error:
-        _record_refusal(str(error), downgradable=False)
-        field_classes = list[type]()
-        refused = True
-    try:
-        schema_hash, defaults = _schema_parts(cast("type[_PydanticModelProtocol]", model))
-    except _DeepInputRefusal as error:
-        _record_refusal(str(error), downgradable=False)
-        return
-    if not refused:
+    field_classes, fields_too_deep = _model_field_classes(model)
+    if fields_too_deep:
+        _record_refusal(_deep_fields_message(model), downgradable=False)
+    schema = _schema_parts(cast("type[_PydanticModelProtocol]", model))
+    for message in schema.refusals:
+        _record_refusal(message, downgradable=False)
+    if schema.hash is not None and not fields_too_deep:
         _record_read(model, "schema")
-    for index, field_class in enumerate(field_classes):
-        with _walking(f"fc:{index}"):
-            _add_callable(field_class)
-    _entries()[f"schema:{key}"] = schema_hash
-    for name, form in defaults:
+    # A schema too deep holds the schema of each model its fields name: walking those reports
+    # the same depth once per model of a chain.
+    if not schema.schema_too_deep:
+        for index, field_class in enumerate(field_classes):
+            with _walking(f"fc:{index}"):
+                _add_callable(field_class)
+    if schema.hash is not None:
+        _entries()[f"schema:{key}"] = schema.hash
+    for name, form in schema.defaults:
         binding = f"{key}.{name}"
         with _walking(f"sd:{name}"):
             _admit(form, binding, _field_opaque_message(f"{_definition_ref(model)}.{name}"))
 
 
 def _schema_hash(model: type[_PydanticModelProtocol]) -> str:
-    """Hash a pydantic model's JSON schema and field defaults (`_schema_parts`)."""
-    return _schema_parts(model)[0]
+    """Hash a pydantic model's JSON schema and field defaults (`_schema_parts`), for a read that
+    replays it: a model with a refused part has no hash, so no replay matches it."""
+    schema = _schema_parts(model)
+    if schema.hash is None:
+        deep = (message for _, form in schema.defaults for message in _deep_refusals(form))
+        raise _DeepInputRefusal([*schema.refusals, *deep][0])
+    return schema.hash
 
 
-def _schema_parts(
-    model: type[_PydanticModelProtocol],
-) -> tuple[str, list[tuple[str, "_Form"]]]:
+class _SchemaParts(typing.NamedTuple):
+    """A pydantic model's schema hash, None where a part is refused; the form of each field
+    default (each a value root the class node acts on); each refusal met; and whether the schema
+    itself is too deep, which holds the schema of each model its fields name."""
+
+    hash: str | None
+    defaults: list[tuple[str, "_Form"]]
+    refusals: list[str]
+    schema_too_deep: bool = False
+
+
+def _schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
     """The model's schema and live default forms, reused only within this fingerprint pass.
 
     Validators and default reports can retain model classes, so none outlives the pass. The next
@@ -5434,25 +5446,24 @@ def _schema_parts(
     return _memoized("schema-parts", model, lambda: _compute_schema_parts(model))
 
 
-def _compute_schema_parts(
-    model: type[_PydanticModelProtocol],
-) -> tuple[str, list[tuple[str, "_Form"]]]:
+def _compute_schema_parts(model: type[_PydanticModelProtocol]) -> _SchemaParts:
+    """`_schema_parts`: a schema, default factory or default nested too deep refuses the stage,
+    and the model's other defaults are still formed, so their refusals show beside it."""
     from pivot import parameters
 
+    deep_schema = f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
+    refusals = list[str]()
+    schema: dict[str, Any] | None = None
     try:
         with gc_guard.pause_gc():
             schema_raw = model.model_json_schema(schema_generator=parameters.SortedSetJsonSchema)
             schema = _strip_schema_metadata(schema_raw)
     except RecursionError:
-        raise _DeepInputRefusal(
-            f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
-        ) from None
+        refusals.append(deep_schema)
     except ValueError as error:
-        if str(error) in parameters.SERIALIZATION_DEPTH_ERRORS:
-            raise _DeepInputRefusal(
-                f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
-            ) from None
-        raise
+        if str(error) not in parameters.SERIALIZATION_DEPTH_ERRORS:
+            raise
+        refusals.append(deep_schema)
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     default_hashes = dict[str, str]()
     defaults = list[tuple[str, _Form]]()
@@ -5461,42 +5472,63 @@ def _compute_schema_parts(
         default_factory = getattr(field_info, "default_factory", None)
         if type(default).__name__ == "PydanticUndefinedType":
             if default_factory is not None and callable(default_factory):
-                default_hashes[field_name] = hash_function_ast(default_factory)
+                try:
+                    default_hashes[field_name] = hash_function_ast(default_factory)
+                except _DeepInputRefusal as error:
+                    refusals.append(str(error))
             continue
-        form = _form(default)
+        form = _form(default, recording=True)
         defaults.append((field_name, form))
         default_hashes[field_name] = xxhash.xxh64(form.text.encode()).hexdigest()
-
+    if schema is None or refusals or any(_deep_refusals(form) for _, form in defaults):
+        return _SchemaParts(None, defaults, refusals, schema_too_deep=schema is None)
     payload = {"schema": schema, "defaults": default_hashes}
     try:
         with gc_guard.pause_gc():
             serialized = json.dumps(payload, sort_keys=True)
     except RecursionError:
-        raise _DeepInputRefusal(
-            f"Schema of '{_class_qualname(model)}' is nested too deep to fingerprint"
-        ) from None
-    return (xxhash.xxh64(serialized.encode()).hexdigest(), defaults)
+        return _SchemaParts(None, defaults, [deep_schema], schema_too_deep=True)
+    return _SchemaParts(xxhash.xxh64(serialized.encode()).hexdigest(), defaults, [])
 
 
-def _model_field_classes(model: Any) -> list[type]:
-    """Return each user class in a pydantic model's field annotations, in field order."""
+def _deep_refusals(form: "_Form") -> list[str]:
+    """The refusal of each source too deep to hash in `form` (`_FormBuilder.too_deep`): a form with
+    one holds a placeholder in its text, so no hash or replay token may be made of it."""
+    return [obj for _, kind, obj in form.reports if kind is _ReportKind.DEEP]
+
+
+def _model_field_classes(model: Any) -> tuple[list[type], bool]:
+    """Each user class in a pydantic model's field annotations, in field order, and whether an
+    annotation is nested too deep to read: each is read on its own, so one hides no other."""
     model_fields = cast("Mapping[str, Any]", getattr(model, "model_fields", {}))
     found = list[type]()
-    try:
-        with gc_guard.pause_gc():
-            for field_info in model_fields.values():
-                annotation = getattr(field_info, "annotation", None)
-                if annotation is not None:
+    too_deep = False
+    with gc_guard.pause_gc():
+        for field_info in model_fields.values():
+            annotation = getattr(field_info, "annotation", None)
+            if annotation is not None:
+                try:
                     found.extend(_annotation_classes(annotation))
-    except RecursionError:
-        name = (
-            _class_qualname(model)
-            if isinstance(model, type)
-            else getattr(model, "__qualname__", "<unknown>")
-        )
-        raise _DeepInputRefusal(
-            f"Field annotations on '{name}' are nested too deep to fingerprint"
-        ) from None
+                except RecursionError:
+                    too_deep = True
+    return found, too_deep
+
+
+def _deep_fields_message(model: Any) -> str:
+    name = (
+        _class_qualname(model)
+        if isinstance(model, type)
+        else getattr(model, "__qualname__", "<unknown>")
+    )
+    return f"Field annotations on '{name}' are nested too deep to fingerprint"
+
+
+def _complete_field_classes(model: Any) -> list[type]:
+    """`_model_field_classes` for a read that replays them (`_read_step`, `_read_token`): one with
+    an annotation nested too deep is refused, so no replay matches a partial list."""
+    found, too_deep = _model_field_classes(model)
+    if too_deep:
+        raise _DeepInputRefusal(_deep_fields_message(model))
     return found
 
 
@@ -5535,6 +5567,10 @@ class _ReportKind(enum.Enum):
     # A class whose metaclass answers attribute reads with user code (`_attribute_hook`), or an
     # instance of one: the stage is refused (`_hooked_class_message`)
     HOOKED = "hooked"
+    # A function or class whose source is too deep to hash (`_DeepInputRefusal`), in a value a
+    # recording form builds: the stage is refused with that message, and the value's other parts
+    # are still formed
+    DEEP = "deep"
 
 
 # One thing a form reports: the steps from the value to it (`_read_step`), its kind, and the
@@ -5550,7 +5586,7 @@ class _Form:
     reports: tuple[_Report, ...]
 
 
-def _form(value: Any) -> _Form:
+def _form(value: Any, *, recording: bool = False) -> _Form:
     """The form of `value`: JSON text that depends only on its object graph, the same in any
     process, under any hash seed and in any visit order, recording or replaying, and what in it
     the walk acts on (`_admit`): the code it holds (functions, classes, loaders, modules) and the
@@ -5565,18 +5601,20 @@ def _form(value: Any) -> _Form:
     `Generator`), is `["opaque", <type>]` and reported; no `repr` is read but for the exact value
     types whose C repr writes all of their content. No code of a user class runs, and no text is
     rewritten. `_FormBuilder` says how cycles, sets and dicts are written, and how a value nested
-    deeper than the recursion limit is formed."""
+    deeper than the recursion limit is formed. A `recording` form, one the stage walk acts on
+    (`_admit`), reports a source too deep to hash and goes on; any other refuses it."""
     if id(_type_of(value)) in _SCALAR_TYPE_IDS:
         return _Form(json.dumps(value), ())  # the scalar row (`_FormBuilder.enter`), unbuilt
-    builder = _FormBuilder()
+    builder = _FormBuilder(recording=recording)
     return builder.finish(builder.build(value))
 
 
 def _partial_forms(partial_obj: Any) -> tuple[_Form, _Form]:
     """The forms of a partial's arguments and of its keywords, apart (the `partial:<ref>.args`
-    and `.kwargs` entries), each reporting at its step from the partial (`pa:INDEX`, `pk:KEY`)."""
-    args = _FormBuilder()
-    keywords = _FormBuilder()
+    and `.kwargs` entries), each reporting at its step from the partial (`pa:INDEX`, `pk:KEY`).
+    Recording: the stage walk acts on both (`_admit`)."""
+    args = _FormBuilder(recording=True)
+    keywords = _FormBuilder(recording=True)
     return (
         args.finish(args.parts(args.argument_rows(partial_obj.args))),
         keywords.finish(keywords.parts(keywords.keyword_rows(partial_obj.keywords))),
@@ -5616,6 +5654,9 @@ _CODE_FREE_MEMBER_TYPE_IDS = _SCALAR_TYPE_IDS | frozenset(
 )
 # The depth a cycle met nowhere points to (`_FormBuilder.low`).
 _NO_CYCLE = sys.maxsize
+# What a recording form writes for a function or class whose source is too deep to hash
+# (`_FormBuilder.too_deep`): the stage is refused, so no text holding it is kept.
+_TOO_DEEP = "<too deep>"
 # The step a set member or a dict key takes while its form is built: its step (`s:RANK`,
 # `kk:TEXT`) depends on its form and on the others'.
 _PENDING_STEP = "?"
@@ -5654,7 +5695,10 @@ class _FormBuilder:
     `["cycle", N]`, N steps up. `path` holds the steps from the value to the object being formed,
     and `reports` what the form reports, each at its path. While `quiet` is set, inside a
     function's identity (whose cells and defaults the function's own node walks: `_admit`),
-    nothing is reported. `memo` keeps, by id (the object held, so its id is not reused), the
+    nothing is reported but a source too deep to hash. A `recording` builder reports such a
+    source (`DEEP`) where it meets it, gives it a placeholder and goes on, so a deep function
+    hides none of its siblings; any other builder raises it, so no placeholder reaches a text
+    that is kept or compared. `memo` keeps, by id (the object held, so its id is not reused), the
     form of each subtree met whose cycles all point below its root, with its reports relative to
     it: no object in it then reaches its root, so none can be on the path where it is met again,
     and its text is the same wherever it is met. A subtree with a cycle to its root or above is
@@ -5681,15 +5725,17 @@ class _FormBuilder:
         "memo",
         "path",
         "quiet",
+        "recording",
         "reports",
         "routes",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, recording: bool = False) -> None:
         self.active = dict[int, int]()
         self.path = list[str]()
         self.reports = list[_Report]()
         self.quiet = 0
+        self.recording = recording
         self.low = _NO_CYCLE
         self.memo = dict[int, tuple[Any, Any, int, int, int]]()
         self.labels = dict[int, str]()
@@ -5702,6 +5748,13 @@ class _FormBuilder:
     def report(self, kind: _ReportKind, obj: Any, *steps: str) -> None:
         if not self.quiet:
             self.reports.append(((*self.path, *steps), kind, obj))
+
+    def too_deep(self, error: _DeepInputRefusal) -> None:
+        """Report `error`, a source too deep to hash, at the current path, quiet or not: a
+        recording builder's placeholder always ends in a refusal. Raise it from any other."""
+        if not self.recording:
+            raise error
+        self.reports.append(((*self.path,), _ReportKind.DEEP, str(error)))
 
     # -- the stack -------------------------------------------------------------------------------
 
@@ -5855,10 +5908,16 @@ class _FormBuilder:
         return ["hooked", _definition_ref(cls)]
 
     def label(self, cls: type[Any]) -> str:
-        """`cls`'s key inside a value (`_class_key`)."""
+        """`cls`'s key inside a value (`_class_key`), or a placeholder where hashing the class
+        is too deep (`too_deep`)."""
         found = self.labels.get(id(cls))
         if found is None:
-            found = self.labels[id(cls)] = _class_key(cls, in_value=True)
+            try:
+                found = _class_key(cls, in_value=True)
+            except _DeepInputRefusal as error:
+                self.too_deep(error)
+                found = _TOO_DEEP
+            self.labels[id(cls)] = found
         return found
 
     def layout(self, cls: type[Any]) -> "_Layout":
@@ -5945,12 +6004,18 @@ class _FormBuilder:
 
     def function(self, func: Any) -> Any:
         """A Python function: main's `["function", function_identity]`, reported for its function
-        node (a user function) or its module (a library one, `callable_module`)."""
+        node (a user function) or its module (a library one, `callable_module`). One whose source
+        is too deep to hash is reported as that (`too_deep`) in place of its node."""
+        try:
+            identity = self.identity(func)
+        except _DeepInputRefusal as error:
+            self.too_deep(error)
+            return ["function", _TOO_DEEP]
         if is_user_code(func):
             self.report(_ReportKind.FUNCTION, func)
         else:
             self.callable_module(func)
-        return ["function", self.identity(func)]
+        return ["function", identity]
 
     def identity(self, func: Any) -> FunctionIdentity:
         """`function_identity(func)`, its values formed in this call (`binding`), so a cell that
@@ -6398,10 +6463,12 @@ class _FormBuilder:
         fields = yield from self.field_rows(value, value_type, layout)
         if fields is None:
             return self.opaque(value)
-        self.report(_ReportKind.LOADER, value_type, "cls")
+        label = self.label(value_type)
+        if label != _TOO_DEEP:  # a class with no key has no loader-class node; its refusal stands
+            self.report(_ReportKind.LOADER, value_type, "cls")
         if _user_defined_method(value_type, "__call__") is not None:
             self.report(_ReportKind.CALLABLE, value)
-        return ["loader", self.label(value_type), fields]
+        return ["loader", label, fields]
 
     def exception(self, value: Any, value_type: type[Any]) -> Any:
         """An exception: its class, its `args`, the fields of the built-in exception classes on
@@ -7157,6 +7224,8 @@ def _admit(form: _Form, binding: str, opaque: Callable[[tuple[str, ...], Any], s
                     _record_refusal(message, downgradable=True)
                 case _ReportKind.HOOKED:
                     _record_refusal(_hooked_class_message(obj), downgradable=True)
+                case _ReportKind.DEEP:
+                    _record_refusal(obj, downgradable=False)
 
 
 def _binding_text(binding: str, path: tuple[str, ...]) -> str:
@@ -8117,7 +8186,7 @@ def _process_sourceless_namespace(cls: type) -> None:
             continue
         with _walking(f"ns:{name}"):
             message = _sourceless_opaque_message(_definition_ref(cls), name)
-            _admit(_form(value), f"{key}.{name}", message)
+            _admit(_form(value, recording=True), f"{key}.{name}", message)
 
 
 # The class members that hold a function for the class (`_class_member_parts`).
